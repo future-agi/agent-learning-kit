@@ -450,45 +450,118 @@ def _process_error_clues(guidance: str) -> str:
 
 
 def _explicit_dependency_candidate(
-    source_root: Path, contract: AgentContract, guidance: str
+    source_root: Path,
+    contract: AgentContract,
+    guidance: str,
+    diagnostics: tuple[HarnessDiagnostic, ...] = (),
 ) -> RuntimePlanPatch | None:
-    """Try one source-backed extra named explicitly by the failing target process."""
+    """Try one source-backed extra named explicitly by the failing target process or its error response."""
+    from packaging.requirements import InvalidRequirement, Requirement
     from packaging.utils import canonicalize_name
 
+    if contract.runtime is None:
+        return None
+    sources: list[str] = []
     marker = "<untrusted_current_target_process_logs>"
     closing = "</untrusted_current_target_process_logs>"
-    if marker not in guidance or closing not in guidance or contract.runtime is None:
+    if marker in guidance and closing in guidance:
+        sources.append(guidance.rsplit(marker, 1)[1].split(closing, 1)[0])
+    for item in diagnostics:
+        if item.code == "chat_ingress_failed" and item.redacted_message:
+            sources.append(item.redacted_message)
+    if not sources:
         return None
-    logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
-    hints = {
+    evidence_text = "\n".join(sources)
+    installs = {
         (canonicalize_name(package), canonicalize_name(extra))
         for package, extra in re.findall(
             r"\binstall\s+[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*)\[([A-Za-z0-9][A-Za-z0-9_.-]*)\]",
-            logs,
+            evidence_text,
             re.I,
         )
     }
-    if len(hints) != 1:
+    modules = {
+        canonicalize_name(mod.split(".", 1)[0])
+        for mod in re.findall(
+            r"\bNo module named ['\"]([A-Za-z_][A-Za-z0-9_.]*)['\"]",
+            evidence_text,
+        )
+    }
+    if (not installs and not modules) or len(installs) > 1 or len(modules) > 1:
         return None
-    package, extra = next(iter(hints))
-    matches = []
+
+    manifest_groups: list[tuple[Path, str, str | None, list[Requirement]]] = []
     for manifest, metadata in _source_project_manifests(source_root, contract.runtime):
         name = metadata.get("name")
+        project_name = canonicalize_name(name) if isinstance(name, str) and name.strip() else None
         groups = metadata.get("optional-dependencies", {})
-        if not isinstance(name, str) or canonicalize_name(name) != package:
-            continue
         if not isinstance(groups, dict):
             continue
-        matches.extend(
-            (manifest, group)
-            for group in groups
-            if isinstance(group, str) and canonicalize_name(group) == extra
-        )
-    if len(matches) != 1 or extra in {
+        for group, raw_reqs in groups.items():
+            if not isinstance(group, str):
+                continue
+            parsed_reqs: list[Requirement] = []
+            if isinstance(raw_reqs, list):
+                for raw_req in raw_reqs:
+                    if not isinstance(raw_req, str):
+                        continue
+                    try:
+                        parsed_reqs.append(Requirement(raw_req))
+                    except InvalidRequirement:
+                        continue
+            manifest_groups.append((manifest, group, project_name, parsed_reqs))
+
+    def _pick_unique(
+        exact: list[tuple[Path, str]], inferred: list[tuple[Path, str]]
+    ) -> tuple[Path, str] | None:
+        chosen = exact if exact else inferred
+        return chosen[0] if len(chosen) == 1 else None
+
+    picked_install: tuple[Path, str] | None = None
+    if installs:
+        package, extra = next(iter(installs))
+        exact_install: list[tuple[Path, str]] = []
+        for manifest, group, project_name, parsed_reqs in manifest_groups:
+            if (project_name == package and canonicalize_name(group) == extra) or any(
+                canonicalize_name(req.name) == package
+                and extra in {canonicalize_name(req_extra) for req_extra in req.extras}
+                for req in parsed_reqs
+            ):
+                exact_install.append((manifest, group))
+        picked_install = _pick_unique(exact_install, [])
+        if picked_install is None:
+            return None
+
+    picked_module: tuple[Path, str] | None = None
+    if modules:
+        mod = next(iter(modules))
+        exact_module: list[tuple[Path, str]] = []
+        inferred_module: list[tuple[Path, str]] = []
+        for manifest, group, _project_name, parsed_reqs in manifest_groups:
+            if canonicalize_name(group) == mod:
+                exact_module.append((manifest, group))
+            elif any(
+                canonicalize_name(req.name) == mod
+                or mod in {canonicalize_name(req_extra) for req_extra in req.extras}
+                for req in parsed_reqs
+            ):
+                inferred_module.append((manifest, group))
+        picked_module = _pick_unique(exact_module, inferred_module)
+        if picked_module is None:
+            return None
+
+    if picked_install is not None and picked_module is not None:
+        if picked_install != picked_module:
+            return None
+        chosen = picked_install
+    else:
+        chosen = picked_install or picked_module
+    assert chosen is not None
+    manifest, group = chosen
+    if canonicalize_name(group) in {
         canonicalize_name(item) for item in contract.runtime.extras
     }:
         return None
-    manifest, group = matches[0]
     patch = RuntimePlanPatch(
         base_contract_hash=_contract_hash(contract),
         runtime=contract.runtime.model_copy(
@@ -2807,7 +2880,9 @@ async def request_runtime_plan_patch(
             print("runtime repair: supplied config-file alias", flush=True)
             return candidate
     if allowed == {"chat_ingress_failed"}:
-        candidate = _explicit_dependency_candidate(source_root, contract, guidance)
+        candidate = _explicit_dependency_candidate(
+            source_root, contract, guidance, diagnostics
+        )
         if candidate is not None:
             print("runtime repair: source-declared dependency candidate", flush=True)
             return candidate

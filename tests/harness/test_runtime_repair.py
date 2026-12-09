@@ -1180,6 +1180,194 @@ def test_explicit_install_hint_rejects_excluded_or_external_manifest(tmp_path):
     assert _explicit_dependency_candidate(source, contract, guidance) is None
 
 
+def test_missing_module_in_diagnostic_selects_source_declared_optional_extra(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+    from fi.alk.harness.runtime_repair import _explicit_dependency_candidate
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "fastapi-strands-production-starter"\nversion = "0.1.0"\n'
+        'dependencies = ["strands-agents>=1.44.0"]\n'
+        "[project.optional-dependencies]\n"
+        'openai = ["strands-agents[openai]>=1.44.0"]\n'
+        'evals = ["strands-agents-evals>=1.0.0"]\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="strands",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "app"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message=(
+            "HTTP 503\n<untrusted_response>"
+            "Agent invocation failed against the 'openai' provider: No module named 'openai'."
+            "</untrusted_response>"
+        ),
+    )
+
+    patch = _explicit_dependency_candidate(tmp_path, contract, "", (diagnostic,))
+    assert patch is not None
+    assert patch.runtime.extras == ["openai"]
+    assert patch.evidence_paths == ("pyproject.toml",)
+
+    monkeypatch.setattr(
+        runtime_repair,
+        "Stage",
+        lambda *_args, **_kwargs: pytest.fail(
+            "explicit dependency candidate should bypass model repair"
+        ),
+    )
+    assert (
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(
+                tmp_path, contract, (diagnostic,), guidance=""
+            )
+        )
+        == patch
+    )
+
+
+@pytest.mark.parametrize(
+    ("optional_toml", "msg", "expected_extra"),
+    [
+        # Dotted module name -> top-level group match
+        ('openai = ["strands-agents[openai]>=1.44.0"]\n', "No module named 'openai.types'", "openai"),
+        # Inferred by requirement package name
+        ('claude = ["anthropic>=0.40"]\n', "No module named 'anthropic'", "claude"),
+        # Inferred by requirement extra name
+        ('llm = ["strands-agents[openai]>=1.44.0"]\n', "No module named 'openai'", "llm"),
+        # Exact group name outranks broader 'all' group
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n'
+            'all = ["strands-agents[openai,anthropic]>=1.44.0"]\n',
+            "No module named 'openai'",
+            "openai",
+        ),
+        # Tie in same inferred rank returns None
+        (
+            'gpt = ["strands-agents[openai]>=1.44.0"]\n'
+            'all = ["strands-agents[openai,anthropic]>=1.44.0"]\n',
+            "No module named 'openai'",
+            None,
+        ),
+        # Dependency-extra install hint matches group containing that dep[extra]
+        ('openai = ["strands-agents[openai]>=1.44.0"]\n', "pip install strands-agents[openai]", "openai"),
+        # Undeclared dependency extra returns None
+        ('openai = ["strands-agents[openai]>=1.44.0"]\n', "pip install strands-agents[bedrock]", None),
+        # Agreeing install + module hints return patch
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n',
+            "No module named 'openai'\nTry: pip install strands-agents[openai]",
+            "openai",
+        ),
+        # Conflicting install + module hints fail closed
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n'
+            'anthropic = ["strands-agents[anthropic]>=1.44.0"]\n',
+            "No module named 'openai'\nTry: pip install strands-agents[anthropic]",
+            None,
+        ),
+    ],
+)
+def test_explicit_dependency_candidate_module_and_install_matching(
+    tmp_path, optional_toml, msg, expected_extra
+):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+    from fi.alk.harness.runtime_repair import _explicit_dependency_candidate
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        "[project.optional-dependencies]\n" + optional_toml,
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="demo",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "app"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message=msg,
+    )
+    patch = _explicit_dependency_candidate(tmp_path, contract, "", (diagnostic,))
+    if expected_extra is None:
+        assert patch is None
+    else:
+        assert patch is not None
+        assert patch.runtime.extras == [expected_extra]
+
+
+def test_explicit_dependency_candidate_module_fail_closed_cases(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+    from fi.alk.harness.runtime_repair import _explicit_dependency_candidate
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        "[project.optional-dependencies]\n"
+        'openai = ["strands-agents[openai]>=1.44.0"]\n'
+        'anthropic = ["anthropic>=0.40"]\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="demo",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "app"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+    )
+
+    def diag(msg: str, code: str = "chat_ingress_failed") -> HarnessDiagnostic:
+        return HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="chat_ingress",
+            code=code,
+            message=msg,
+        )
+
+    # Redacted module name fails closed
+    assert _explicit_dependency_candidate(tmp_path, contract, "", (diag("No module named '<redacted>'"),)) is None
+    # Already selected extra fails closed
+    selected = AgentContract(agent="demo", runtime=Runtime(language="python", extras=["openai"]))
+    assert _explicit_dependency_candidate(tmp_path, selected, "", (diag("No module named 'openai'"),)) is None
+    # Two different missing modules fail closed
+    assert _explicit_dependency_candidate(
+        tmp_path, contract, "", (diag("No module named 'openai'; No module named 'anthropic'"),)
+    ) is None
+    # No group matches
+    assert _explicit_dependency_candidate(tmp_path, contract, "", (diag("No module named 'nonexistent'"),)) is None
+    # Non-chat_ingress_failed diagnostic ignored
+    assert _explicit_dependency_candidate(
+        tmp_path, contract, "", (diag("No module named 'openai'", code="external_service_unavailable"),)
+    ) is None
+    # Only in base guidance (outside target logs) or attempt logs ignored
+    assert _explicit_dependency_candidate(tmp_path, contract, "No module named 'openai'", ()) is None
+    assert _explicit_dependency_candidate(
+        tmp_path,
+        contract,
+        "<untrusted_current_attempt_process_logs>\nNo module named 'openai'\n</untrusted_current_attempt_process_logs>",
+        (),
+    ) is None
+
+
 @pytest.mark.parametrize(
     "diagnostic_code", ["chat_ingress_failed", "chat_tool_evidence_unverified"]
 )
