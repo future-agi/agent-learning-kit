@@ -41,17 +41,19 @@ graph keeps of a thread would see it twice. So:
 - not covered: a subgraph compiled with its own checkpointer under a parent with none, and a
   graph that keys a memory store of its own by the thread. Each keeps every turn of a
   conversation, and so sees the history again on each;
-- a LangGraph graph that declares a ``context_schema`` receives a fresh ``context={}`` on each
-  turn so LangGraph constructs its dataclass or Pydantic schema's defaults (rather than leaving
-  ``runtime.context`` as ``None``; ``TypedDict`` schemas still receive ``None`` per LangGraph's
-  ``Runtime.merge``); a schema with required fields that have no defaults fails the turn with
-  LangGraph's own validation error.
+- a LangGraph graph whose ``context_schema`` is a dataclass or Pydantic ``BaseModel`` receives a
+  fresh ``context={}`` on each turn so LangGraph constructs the schema's defaults (rather than
+  leaving ``runtime.context`` as ``None``); other schemas (such as ``TypedDict`` or non-class
+  annotations like ``Optional[dict]``) are called without ``context=`` as before; a dataclass or
+  Pydantic schema with required fields that have no defaults fails the turn with LangGraph's own
+  validation error.
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import dataclasses
 import importlib
 import inspect
 import json
@@ -175,10 +177,25 @@ def _takes_config(graph: Any) -> bool:
     )
 
 
+def _is_coercible_context_schema(schema: Any) -> bool:
+    """Whether LangGraph's ``_coerce_context`` constructs ``schema(**context)`` from ``{}``."""
+    if not isinstance(schema, type):
+        return False
+    if dataclasses.is_dataclass(schema):
+        return True
+    try:
+        from pydantic import BaseModel
+    except ImportError:
+        return False
+    return issubclass(schema, BaseModel)
+
+
 def _takes_context(graph: Any) -> bool:
-    """Whether the LangGraph graph declares a ``context_schema`` and its ``ainvoke`` takes ``context``."""
+    """Whether the LangGraph graph declares a dataclass or Pydantic ``context_schema`` and its
+    ``ainvoke`` takes ``context``."""
     compiled = _compiled_graph(graph)
-    if getattr(compiled, "context_schema", None) is None:
+    schema = getattr(compiled, "context_schema", None)
+    if not _is_coercible_context_schema(schema):
         return False
     try:
         return "context" in inspect.signature(compiled.ainvoke).parameters
@@ -217,7 +234,7 @@ async def _run_graph(
         if config is not None:
             options["config"] = config
         if _CONTEXTUAL:
-            options["context"] = {}  # fresh dict per call to guard against a shared mutable default
+            options["context"] = {}
         return await GRAPH.ainvoke({"messages": messages}, **options)
     except asyncio.CancelledError:
         # Once the request is abandoned nobody reads this task's result, so it ends cancelled.

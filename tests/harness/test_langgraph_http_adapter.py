@@ -772,14 +772,26 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
 
 
 CONTEXT_GRAPH = """
+from dataclasses import dataclass
+from typing import Optional
+from typing_extensions import TypedDict
 from langgraph.pregel import Pregel
 from langchain_core.runnables.base import RunnableBindingBase
 
 SEEN = []
 
 
+@dataclass
 class Context:
     pass
+
+
+class PlainContext:
+    pass
+
+
+class TypedDictContext(TypedDict, total=False):
+    model: str
 
 
 class Graph(Pregel):
@@ -799,6 +811,9 @@ graph = GRAPH
     [
         ("Context", "*, context='MISSING'", "context", "Graph()", [{}]),
         ("None", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("PlainContext", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("TypedDictContext", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("Optional[dict]", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
         ("Context", "**kwargs", "kwargs.get('context', 'MISSING')", "Graph()", ["MISSING"]),
         (
             "Context",
@@ -808,10 +823,25 @@ graph = GRAPH
             [{}],
         ),
     ],
-    ids=["with_schema", "without_schema", "without_context_param", "wrapped_binding"],
+    ids=[
+        "with_dataclass_schema",
+        "without_schema",
+        "plain_class_schema",
+        "typeddict_schema",
+        "non_class_schema",
+        "without_context_param",
+        "wrapped_binding",
+    ],
 )
 def test_context_schema_gating_with_stand_in_langgraph(
-    load, stand_in_langgraph, schema_expr, extra_param, received_expr, graph_expr, expected
+    load,
+    request,
+    stand_in_langgraph,
+    schema_expr,
+    extra_param,
+    received_expr,
+    graph_expr,
+    expected,
 ) -> None:
     source = (
         CONTEXT_GRAPH.replace("SCHEMA", schema_expr)
@@ -819,7 +849,7 @@ def test_context_schema_gating_with_stand_in_langgraph(
         .replace("RECEIVED", received_expr)
         .replace("GRAPH", graph_expr)
     )
-    pkg = f"ctx_graph_{abs(hash((schema_expr, extra_param, graph_expr)))}"
+    pkg = f"ctx_graph_{request.node.callspec.id}"
     adapter = load(source, pkg)
 
     assert adapter._invoke({"new_message": {"content": "hi"}}) == {"content": "ok"}
@@ -913,6 +943,7 @@ builder.add_edge("__start__", "agent")
 graph = builder.compile()
 """
     pydantic_adapter = load(pydantic_source, "real_pydantic_ctx_graph")
+    assert pydantic_adapter._CONTEXTUAL is True
     assert pydantic_adapter._invoke({"new_message": {"content": "hi"}}) == {
         "content": "pydantic=pydantic-default"
     }
@@ -938,9 +969,40 @@ builder.add_edge("__start__", "agent")
 graph = builder.compile()
 """
     td_adapter = load(typeddict_source, "real_typeddict_ctx_graph")
-    # LangGraph's Runtime.merge treats empty {} as falsy (keeps None), matching ainvoke(..., context={}).
+    assert td_adapter._CONTEXTUAL is False
     assert td_adapter._invoke({"new_message": {"content": "hi"}}) == {
         "content": "typeddict=None"
+    }
+
+
+def test_real_langgraph_non_class_context_schema_skips_context(load) -> None:
+    pytest.importorskip("langgraph.graph")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    non_class_source = """
+from typing import Optional
+from langchain_core.messages import AIMessage
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.runtime import Runtime
+
+
+async def node(state: MessagesState, runtime: Runtime[Optional[dict]]):
+    return {"messages": [AIMessage(content=f"optional_dict={runtime.context!r}")]}
+
+
+builder = StateGraph(MessagesState, context_schema=Optional[dict])
+builder.add_node("agent", node)
+builder.add_edge("__start__", "agent")
+graph = builder.compile()
+"""
+    non_class_adapter = load(non_class_source, "real_optional_dict_ctx_graph")
+    # Passing context={} to a non-class context_schema crashes LangGraph's issubclass() check;
+    # the adapter must skip context={} and leave runtime.context as None.
+    assert non_class_adapter._CONTEXTUAL is False
+    assert non_class_adapter._invoke({"new_message": {"content": "hi"}}) == {
+        "content": "optional_dict=None"
     }
 
 
