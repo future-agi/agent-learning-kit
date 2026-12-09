@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Path A RL episodes now enforce `step_limit` (`max(25, scenario.max_turns * 6)`) in both `BundleReleases` and
+  `LaneReleases`, and `LaneReleases` now enforces `turn_limit` (`max(1, scenario.max_turns)`) when serving a customer
+  so built-environment conversations end at `max_turns` like sealed releases. Calling a tool on the `step_limit`-th
+  step stops and auto-grades the episode (`finished=True`, `ended="step_limit"`), including when the final step
+  returns a tool refusal.
+- Build and certify-only runs now write `rl-serve.json` (unserved scenarios and pre-session tool specs) and the
+  sandbox server stamps `X-ORS-Server: alk` on handled HTTP responses.
 - Chat readiness (`fi.alk.harness.chat_readiness._failure_code`) now classifies 502/503/504 responses whose body
   reports missing local provider credentials (`Unable to locate credentials`, `NoCredentialsError`) or an
   unconfigured provider (`PROVIDER_UNCONFIGURED`, `PROVIDER_CREDENTIALS_MISSING` in `fi.alk.harness.diagnostics`)
