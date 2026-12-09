@@ -2242,7 +2242,9 @@ def test_provider_import_definitive_rejection_is_source_owned(status):
 @pytest.mark.parametrize(
     "detail",
     (
+        "provider_api_error: POST returned HTTP 408: request timeout",
         "provider_api_error: POST returned HTTP 429: rate limited",
+        "provider_api_error: POST returned HTTP 500: internal server error",
         "provider_api_error: POST returned HTTP 503: unavailable",
         "provider_api_unavailable: POST URLError: temporary failure",
         "provider_api_unavailable: POST ConnectionResetError: peer reset",
@@ -2287,16 +2289,23 @@ def test_provider_import_tool_name_with_timeout_is_not_misclassified_as_unavaila
         )
     )
 
-    assert diagnostic.code != "external_service_unavailable"
-    assert diagnostic.code != "external_service_request_rejected"
+    assert diagnostic.code == "generated_setup_invalid"
+    assert diagnostic.stage is HarnessStage.VALIDATING_ENVIRONMENT
 
 
-def test_provider_lifecycle_uses_final_http_status_after_retry():
+@pytest.mark.parametrize(
+    "detail",
+    (
+        "HTTP Error 503: unavailable\nretrying...\nHTTP Error 403: forbidden",
+        "HTTP Error 401: Unauthorized\ncleanup: HTTP Error 502: Bad Gateway",
+        "HTTP Error 429: rate limited\nretrying...\nHTTP Error 403: forbidden",
+    ),
+)
+def test_provider_lifecycle_definitive_4xx_wins_over_transient_status(detail):
     diagnostic = _fallback_diagnostic(
         RuntimeValidationError(
             "environment",
-            "ProcessRuntimeError: provider_lifecycle/spawn_failed (agent): "
-            "HTTP Error 503: unavailable\nretrying...\nHTTP Error 403: forbidden",
+            "ProcessRuntimeError: provider_lifecycle/spawn_failed (agent): " + detail,
         )
     )
 

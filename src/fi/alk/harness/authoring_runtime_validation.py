@@ -499,9 +499,14 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
         if import_match is not None:
             status = int(import_match.group(1))
     elif lifecycle_failure:
-        lifecycle_matches = re.findall(r"http error (\d{3})\b", normalized)
-        if lifecycle_matches:
-            status = int(lifecycle_matches[-1])
+        lifecycle_statuses = [int(s) for s in re.findall(r"http error (\d{3})\b", normalized)]
+        status = next(
+            (s for s in lifecycle_statuses if 400 <= s < 500 and s not in (408, 429)),
+            next(
+                (s for s in lifecycle_statuses if s >= 500 or s in (408, 429)),
+                None,
+            ),
+        )
     if status is not None and 400 <= status < 500 and status not in (408, 429):
         # A provider lifecycle command or import request is driven by submitted source and
         # credentials. A definitive external 4xx means that source/config/credential was
