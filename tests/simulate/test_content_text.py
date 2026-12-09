@@ -2007,3 +2007,70 @@ def test_a_streamed_message_with_a_list_content_gives_its_text(chunks, expected)
 )
 def test_a_single_message_as_the_whole_reply_follows_the_same_rule(reply, expected):
     assert _generic_reply(reply) == expected
+
+
+# --- A streamed message with no answer text gives nothing, never its content as JSON. ---
+
+_IMAGE_BLOCK = {"type": "image_url", "image_url": {"url": "https://example.test/i.png"}}
+
+
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        (
+            [
+                {"type": "AIMessageChunk", "content": "Your refund is approved."},
+                NS(type="AIMessageChunk", content=[], response_metadata={"id": "m"}),
+            ],
+            "Your refund is approved.",
+        ),
+        (
+            [
+                {"type": "AIMessageChunk", "content": "Looking it up."},
+                {
+                    "type": "AIMessageChunk",
+                    "content": [],
+                    "tool_call_chunks": [{"name": "f", "args": "{}", "index": 0}],
+                },
+            ],
+            "Looking it up.",
+        ),
+        (
+            [{"type": "MultiModalMessage", "source": "r", "content": [_IMAGE_BLOCK]}],
+            "",
+        ),
+        ([{"type": "AIMessageChunk", "content": [_IMAGE_BLOCK]}], ""),
+        ([NS(type="AIMessageChunk", content=[_IMAGE_BLOCK])], ""),
+        ([{"type": "refusal", "refusal": "Cannot help"}], "Cannot help"),
+        ([{"type": "message", "text": "Hi"}], "Hi"),
+        ([{"role": "assistant", "delta": "Hi"}], "Hi"),
+        ([{"content": "H"}, {"content": "i"}], "Hi"),
+        ([{"role": "assistant", "content": "Hi"}], "Hi"),
+    ],
+    ids=[
+        "trailing-empty-chunk-adds-nothing",
+        "tool-call-chunk-adds-nothing",
+        "multimodal-of-an-image-only",
+        "ai-chunk-of-an-image-only",
+        "ai-chunk-object-of-an-image-only",
+        "refusal-chunk-is-read",
+        "message-with-text-kept",
+        "delta-of-an-assistant-kept",
+        "untyped-chunks-kept",
+        "assistant-content-kept",
+    ],
+)
+def test_a_streamed_message_with_no_answer_text_gives_nothing(chunks, expected):
+    assert _generic_stream(chunks).content == expected
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "CalendarEvent", "source": "google", "title": "Standup"},
+        {"type": "ClickEvent", "source": "web", "x": 1},
+    ],
+    ids=["calendar-event", "click-event"],
+)
+def test_a_record_that_has_no_content_stays_json_even_with_an_event_type(record):
+    assert json.loads(_generic_reply(record)) == record
