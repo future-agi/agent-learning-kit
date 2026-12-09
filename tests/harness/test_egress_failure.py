@@ -227,9 +227,12 @@ def test_egress_blocked_failure_contract_single_and_multiple_hosts() -> None:
     assert single.stage is HarnessStage.VALIDATING_ENVIRONMENT
     assert single.retryable is False
     assert single.details == {"blocked_hosts": ["html.duckduckgo.com"]}
-    assert "html.duckduckgo.com" in single.message
-    assert "allowed egress hosts" in single.message
-    assert "rebuild" in single.message
+    assert single.message == (
+        "Your agent tried to reach html.duckduckgo.com, which isn't on this environment's "
+        "allowed egress hosts, so the connection was blocked. If your agent needs it, add "
+        "html.duckduckgo.com to the environment's allowed egress hosts (or configure it via a "
+        "*_BASE_URL credential) and rebuild."
+    )
     customer = single.for_customer()
     assert customer.category == "agent_failure"
     assert customer.message == single.message
@@ -428,7 +431,9 @@ def test_probe_chat_workflow_surfaces_egress_blocked_on_tls_eof_from_tool(
     assert error.failure.domain is FailureDomain.AGENT
     assert error.failure.stage is HarnessStage.VALIDATING_ENVIRONMENT
     assert error.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
-    assert "html.duckduckgo.com" in error.failure.message
+    assert error.failure.message == egress_blocked_message(
+        ["html.duckduckgo.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+    )
     assert_platform_reads(error.failure.model_dump(mode="json"))
 
 
@@ -636,7 +641,7 @@ def test_hosted_authoring_entrypoint_writes_failure_file_and_cause_on_egress_blo
     assert written["stage"] == HarnessStage.VALIDATING_ENVIRONMENT.value
     assert written["retryable"] is False
     assert written["details"] == {"blocked_hosts": ["html.duckduckgo.com"]}
-    assert "html.duckduckgo.com" in written["message"]
+    assert written["message"] == failure.message
 
 
 def test_executor_and_failure_record_preserve_egress_blocked_failure(tmp_path: Path) -> None:
@@ -659,7 +664,7 @@ def test_executor_and_failure_record_preserve_egress_blocked_failure(tmp_path: P
     assert recorded["domain"] == "agent"
     assert recorded["code"] == EGRESS_BLOCKED
     assert recorded["stage"] == HarnessStage.VALIDATING_ENVIRONMENT.value
-    assert "html.duckduckgo.com" in recorded["message"]
+    assert recorded["message"] == failure.message
 
 
 def test_validate_once_detects_blocked_host_from_retained_process_logs(
@@ -793,8 +798,9 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_failed_call_and_unme
 
     assert raised.value.code == EGRESS_BLOCKED
     assert raised.value.blocked_hosts == ("html.duckduckgo.com",)
-    assert "html.duckduckgo.com" in str(raised.value)
-    assert "re-run" in str(raised.value)
+    assert str(raised.value) == egress_blocked_message(
+        ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+    )
 
 
 @pytest.mark.parametrize(
@@ -923,7 +929,9 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_unmeasured_evidence_
 
     assert raised.value.code == EGRESS_BLOCKED
     assert raised.value.blocked_hosts == ("html.duckduckgo.com",)
-    assert "html.duckduckgo.com" in str(raised.value)
+    assert str(raised.value) == egress_blocked_message(
+        ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+    )
 
 
 def test_hosted_scheduler_emits_non_retryable_agent_receipt_for_egress_blocked() -> None:
@@ -1003,7 +1011,9 @@ def test_hosted_scheduler_emits_non_retryable_agent_receipt_for_egress_blocked()
     assert receipt.failure.code == EGRESS_BLOCKED
     assert receipt.failure.domain == FailureDomain.AGENT.value
     assert receipt.failure.stage == HarnessStage.RUNNING.value
-    assert "html.duckduckgo.com" in receipt.failure.message
+    assert receipt.failure.message == egress_blocked_message(
+        ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+    )
 
     wire = build_result_receipt(
         job_id="job-1",
@@ -1176,4 +1186,6 @@ def test_hosted_entrypoint_surfaces_egress_blocked_when_provision_fails(
     assert failure["stage"] == HarnessStage.BUILDING_ENVIRONMENT.value
     assert failure["retryable"] is False
     assert failure["details"] == {"blocked_hosts": ["html.duckduckgo.com"]}
-    assert "html.duckduckgo.com" in failure["message"]
+    assert failure["message"] == egress_blocked_message(
+        ["html.duckduckgo.com"], stage=HarnessStage.BUILDING_ENVIRONMENT
+    )
