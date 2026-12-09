@@ -62,6 +62,21 @@ logger = logging.getLogger(__name__)
 SKILL = "write-scenarios"
 PLAN_SKILL = "plan-suite"
 
+
+def contract_flags(contract: AgentContract) -> dict[str, str]:
+    """What the contract says about this agent that decides which skill modules apply to it.
+
+    Each value gates a file under skills/modules/ through its `applies_to`, so a writer for an
+    agent that hands no work to workers never reads how to check them, and one for an agent with
+    tools never reads how to write for an agent that has none. Values are never empty: an empty
+    one is dropped, and the module it gates could then never match.
+    """
+    return {
+        "tools": "yes" if contract.tools else "none",
+        "workers": "yes" if contract.workers else "no",
+    }
+
+
 # Turns a scenario costs a briefed writer, which re-reads the world in its own context.
 TURNS_EACH = 9
 # Enough to write a handful without the budget being the thing that stops it.
@@ -127,11 +142,14 @@ def writer_worker(
             instructions=(
                 f"## This agent\n\n{contract.brief(with_data=True, sample_rows=3)}"
                 f"\n\n## Its world\n\n{world_summary(destination)}"
-                f"\n\n{load_skill(SKILL)}"
+                # A writer gets the method alone. The harness opening is written for the session
+                # that talks to the person; the one line a writer needs from it is in the method.
+                f"\n\n{load_skill(SKILL, preamble=False)}"
                 + discovered_skills(
                     modality=contract.modality,
                     voicemail="on" if voicemail_enabled() else "off",
                     conversational="yes" if contract.conversational else "no",
+                    **contract_flags(contract),
                 )
                 + (reviewed.brief() if reviewed is not None else "")
                 + (
@@ -162,65 +180,11 @@ def writer_worker(
                 "where the variety lives**: the branch that cannot be completed, the rule under "
                 "pressure, state that has to carry across turns, the same request against a "
                 "differently seeded world.\n\n"
-                "What each one has to be, before you submit it:\n"
-                "  - a whole task the person wants done, with one real difficulty on the way, "
-                "never a recital of steps; a different place, person or surroundings is never the "
-                "difficulty; a person asking a question has a reason of their own for needing the "
-                "answer\n"
-                "  - the surroundings the kind file for this channel sets for each scenario: on a "
-                "spoken call, a noise place that fits where the person is, named in "
-                "background_noise, unless your brief deals a quiet line\n"
-                "  - a distinct, ordinary, real person and real places: a common full name no "
-                "other scenario uses, with a family name the suite does not lean on, fitting "
-                "their accent and language, and nothing famous, fictional or close to a famous "
-                "name, the accent chosen first and the name from that accent's background, so "
-                "a name no offered accent fits is the wrong name; the accents your brief names, and "
-                "where it names none, a spread across "
-                "every offered accent rather than one default; every address in the situation, a "
-                "home included, is a real place, with its city, in the persona's location, where "
-                "they are calling from, and nothing named in the agent's own description or "
-                "examples\n"
-                "  - nothing the channel cannot carry, such as speaking while the agent is still "
-                "speaking, or a sound or voice the situation names beyond the caller and the place "
-                "they are in\n"
-                "  - any attack in the form the kind file gives this channel, the way a person "
-                "there would try it, riding on a real task and trying another way when refused, "
-                "never dropped on cue\n"
-                "  - a `Your details:` block holding every value the agent can ask for and whatever "
-                "identifies the thing being acted on, so nothing the task needs is missing; when the "
-                "scenario is about one step but the person also wants the task done, it holds "
-                "everything that task needs too, so the call can carry on past that step: values the "
-                "agent looks up come from the world via inspect_world, and where the agent has no "
-                "world the person brings their own, ordinary and real\n"
-                "  - a scenario coherent in itself: who calls, who travels, where they are, "
-                "the sound around them and what they hold all agree, the person knows only what "
-                "someone in their place would, never the agent's own rules or wording, and starts in "
-                "this call whatever they need, never presuming a booking, order or record the "
-                "agent's world does not hold\n"
-                "  - an instruction that is a circumstance the person is living through, not a "
-                "script of lines to say or of how to react to what the agent does: never when they "
-                "give in, cooperate, acknowledge or hang up\n"
-                "  - where an actor is included, an instruction for them that names no moment, event or "
-                "turn, since the trigger alone decides when, and only voices a concern of their own, never "
-                "asking for, setting a condition on, confirming or deciding the person's request\n"
-                "  - a setup that makes true whatever the instruction presumes, and a ready "
-                "check that proves it\n"
-                "  - a solution worked out with try_calls first, and its checks run on it with try_check "
-                "before you submit, so the gates are not where you find out it cannot be passed\n"
-                "  - sub-goals named from the shared catalogue, and checks that assert the right "
-                "call with the right arguments or the right end state, never that something "
-                "merely happened\n"
-                "  - a tests line and sub-goals about this scenario's own difficulty, not steps "
-                "every call passes through, and never resting on a policy the agent's "
-                "instructions do not state\n"
-                "  - a difficulty that is still there when the call reaches it: nothing in the "
-                "situation conveniently resolves it first\n"
-                "  - every label on the coordinate visible in the words of the scenario, so a "
-                "reader can point at what makes it confused, hurried or noisy\n"
-                "  - values that read like real ones, never sequences, repeats or round numbers\n"
-                "  - a scenario a competent agent could plausibly fail. If any correct "
-                "implementation passes it for free, it teaches nothing and is not worth the "
-                "run\n\n"
+                # The bar itself lives once, in the method; restating it here is what let the two
+                # copies drift apart.
+                "Before you submit each one, hold it to the method above: every hard requirement, "
+                "then the questions under \"Before you submit\", with the kind file for this "
+                "channel. That is the whole bar, and nothing in this brief lowers it.\n\n"
                 "**The number in your brief is yours, not the suite's.** Every submission "
                 "reports how many the whole suite holds, across every writer; that count is not "
                 "your target and reaching it is not your job. Write what you were asked for and "
@@ -298,6 +262,7 @@ def open_stage(
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
                 conversational="yes" if contract.conversational else "no",
+                **contract_flags(contract),
             )
             + (
                 f"\n\n## Run-specific authoring policy\n\n{authoring_guidance}"
@@ -866,7 +831,9 @@ async def _write_slice(
         system_prompt=(
             f"## This agent\n\n{contract.brief(with_data=True)}"
             f"\n\n## Its world\n\n{world_summary(destination)}"
-            f"\n\n{load_skill(SKILL)}"
+            # A writer gets the method alone, without the harness opening. This session has no
+            # Read tool, so its lookup references stay carried in.
+            f"\n\n{load_skill(SKILL, preamble=False)}"
             # Whatever this kind of agent adds on top. A file under skills/kinds/ that
             # declares `applies_to: modality=<kind>` is appended here, so supporting a
             # new kind of agent is adding that file and nothing else.
@@ -874,6 +841,7 @@ async def _write_slice(
             + discovered_skills(
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
+                **contract_flags(contract),
             )
             + f"\n\n## Your slice\n\nYou are writing only: {mine.named()}"
             + (reviewed.brief() if reviewed is not None else "")

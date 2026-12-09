@@ -3199,7 +3199,8 @@ def test_the_run_specific_policy_reaches_writers_and_planner_before_their_checkl
         )
     said = planner._spec.system_prompt
 
-    assert writer.index(policy) < writer.index("a scenario coherent in itself")
+    # The writer's checklist is stated once, in the method; the brief points at it after the policy.
+    assert writer.index(policy) < writer.index('the questions under "Before you submit"')
     assert said.index(policy) < said.index("Before you brief anyone")
 
 
