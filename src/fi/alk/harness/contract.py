@@ -1284,6 +1284,11 @@ class Runtime(BaseModel):
                 )
         if self.execution == "native" and (self.compose_file or self.service):
             raise ValueError("runtime_selection_conflict: native cannot select Compose")
+        if self.execution == "native" and self.dockerfile:
+            raise ValueError(
+                "runtime_selection_conflict: native cannot select a Dockerfile; "
+                "leave dockerfile empty, the process runs command"
+            )
         if self.execution == "native" and not self.command:
             raise ValueError(
                 "runtime_native_command_missing: explicit native selection needs command"

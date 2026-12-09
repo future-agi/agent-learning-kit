@@ -245,6 +245,44 @@ def test_native_configuration_ref_must_reach_process(tmp_path):
     assert plan.control_service == "agent"
 
 
+def test_runtime_rejects_native_with_dockerfile():
+    from fi.alk.harness.contract import Runtime
+
+    with pytest.raises(ValueError, match="native cannot select a Dockerfile"):
+        Runtime(
+            execution="native",
+            command=["python", "server.py"],
+            dockerfile="Dockerfile",
+        )
+
+
+def test_explicit_native_runs_beside_the_repositorys_dockerfile(tmp_path):
+    (tmp_path / "server.py").write_text("print('source')")
+    (tmp_path / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "other.py"]\n')
+    plan = resolve_environment_plan(
+        tmp_path,
+        job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=native(),
+    )
+    assert plan.processes[-1].run_command == ["python", "server.py"]
+
+
+def test_process_lane_still_refuses_a_selected_dockerfile_under_auto(tmp_path):
+    (tmp_path / "server.py").write_text("print('source')")
+    (tmp_path / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "server.py"]\n')
+    runtime = {**native(), "execution": "auto", "dockerfile": "Dockerfile"}
+    with pytest.raises(BundleAuthorError, match="runtime_dockerfile_unsupported"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime=runtime,
+        )
+
+
 @pytest.mark.parametrize("operator", [":?", "?"])
 def test_aliased_compose_requirement_cannot_be_satisfied_by_sibling_literal(
     tmp_path, operator
