@@ -36,12 +36,15 @@ import json
 import keyword
 import re
 import threading
+import time
 import warnings
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import httpx
 
 from .. import trainer as sdk
 from ._core import (
@@ -57,6 +60,20 @@ from ._core import (
     label,
     observation,
     speech_tool_from_listing,
+)
+
+try:
+    from transformers import TrainerCallback as _TrainerCallback
+except ImportError:  # pragma: no cover - optional extra
+
+    class _TrainerCallback:  # type: ignore[no-redef]
+        pass
+
+
+DEFAULT_MAX_TOOL_CALLING_ITERATIONS = 40
+DEFAULT_VLLM_GPU_MEMORY_UTILIZATION = 0.8
+DEFAULT_WEIGHT_SYNC_PROMPT = (
+    "Customer: Hi, I need to check my recent savings transfer.\nAgent:"
 )
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -740,7 +757,8 @@ def make_rollout_func(
                 getattr(trainer, "args", None), "max_tool_calling_iterations", None
             )
         if max_iters is None:
-            max_iters = 16
+            max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
+        clipped_by_max_completion = False
         pad_id = getattr(tokenizer, "eos_token_id", None)
         if pad_id is None:
             pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
@@ -879,6 +897,7 @@ def make_rollout_func(
                             max_completion_length is not None
                             and total_len > max_completion_length
                         ):
+                            clipped_by_max_completion = True
                             continue
                         env = envs[idx]
                         if env._ended or env.dropped is not None or env._fatal_error is not None:
@@ -918,6 +937,7 @@ def make_rollout_func(
                                 - len(suffix)
                             )
                             if budget < len(post_seq):
+                                clipped_by_max_completion = True
                                 post_seq = post_seq[: max(0, budget)]
                                 if post_lp is not None:
                                     post_lp = post_lp[: max(0, budget)]
@@ -938,6 +958,13 @@ def make_rollout_func(
             # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
             # episodes to the coordinator's ThreadPoolExecutor at once.
             rewards = [env.get_reward() for env in envs]
+            if clipped_by_max_completion and max_completion_length is not None:
+                longest = max((len(c) for c in completion_ids), default=0)
+                warnings.warn(
+                    f"episode completion reached max_completion_length={max_completion_length} "
+                    f"(longest={longest}); increase max_completion_length so episodes are not truncated",
+                    stacklevel=2,
+                )
 
             return {
                 "prompt_ids": prompt_ids,
@@ -953,7 +980,345 @@ def make_rollout_func(
     return rollout_func
 
 
+def check_completion_length_headroom(
+    completion_ids: Sequence[Sequence[int]],
+    max_completion_length: int | None,
+) -> int:
+    """Return the longest completion length and warn if it hits ``max_completion_length``."""
+    longest = max((len(seq) for seq in completion_ids), default=0)
+    if max_completion_length is not None and longest >= max_completion_length:
+        warnings.warn(
+            f"longest episode ({longest} tokens) reached max_completion_length={max_completion_length}; "
+            "increase max_completion_length so episodes are not clipped",
+            stacklevel=2,
+        )
+    return longest
+
+
+class WeightSyncCallback(_TrainerCallback):
+    """Verify vLLM weights update after non-zero gradient steps using greedy text and logprobs."""
+
+    def __init__(
+        self,
+        vllm_url: str,
+        model_name: str,
+        *,
+        prompt: str = DEFAULT_WEIGHT_SYNC_PROMPT,
+        max_tokens: int = 24,
+        max_unchanged_steps: int = 2,
+        timeout: float = 15.0,
+        raise_on_failure: bool = True,
+        http_post: Callable[..., Any] | None = None,
+    ) -> None:
+        self.vllm_url = vllm_url.rstrip("/")
+        self.model_name = model_name
+        self.prompt = prompt
+        self.max_tokens = max_tokens
+        self.max_unchanged_steps = max(1, int(max_unchanged_steps))
+        self.timeout = timeout
+        self.raise_on_failure = raise_on_failure
+        self._post = http_post or httpx.post
+        self.base_text: str | None = None
+        self.base_lp: float | None = None
+        self.noise_floor: float = 0.0
+        self.saw_nonzero_grad = False
+        self.unchanged_streak = 0
+        self.verified_updates = 0
+
+    def probe_greedy(self) -> str:
+        resp = self._post(
+            f"{self.vllm_url}/v1/completions",
+            json={
+                "model": self.model_name,
+                "prompt": self.prompt,
+                "max_tokens": self.max_tokens,
+                "temperature": 0.0,
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        choices = resp.json().get("choices") or [{}]
+        return str(choices[0].get("text") or "").strip()
+
+    def probe_logprob_sum(self) -> float:
+        resp = self._post(
+            f"{self.vllm_url}/v1/completions",
+            json={
+                "model": self.model_name,
+                "prompt": self.prompt,
+                "max_tokens": 0,
+                "echo": True,
+                "logprobs": 1,
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        choices = resp.json().get("choices") or [{}]
+        token_lps = (choices[0].get("logprobs") or {}).get("token_logprobs") or []
+        return float(sum(float(lp) for lp in token_lps if lp is not None))
+
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+        self.base_text = self.probe_greedy()
+        lp1 = self.probe_logprob_sum()
+        lp2 = self.probe_logprob_sum()
+        self.noise_floor = abs(lp2 - lp1)
+        self.base_lp = lp2
+
+    def on_log(
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        logs: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not logs:
+            return
+        step = int(getattr(state, "global_step", 0) or 0)
+        is_gen_step = ("reward" in logs or "num_tokens" in logs) and step > 1
+        if is_gen_step and self.saw_nonzero_grad:
+            cur_text = self.probe_greedy()
+            cur_lp = self.probe_logprob_sum()
+            baseline = self.base_lp if self.base_lp is not None else cur_lp
+            lp_diff = abs(cur_lp - baseline)
+            threshold = max(1e-7, 10.0 * self.noise_floor)
+            text_changed = cur_text != self.base_text
+            if lp_diff <= threshold and not text_changed:
+                self.unchanged_streak += 1
+                if self.unchanged_streak >= self.max_unchanged_steps:
+                    msg = (
+                        f"vLLM weight sync failed at step {step}: greedy output and logprobs "
+                        f"stayed within noise floor ({lp_diff:.2e} <= {threshold:.2e}) "
+                        f"for {self.unchanged_streak} updates after grad_norm > 0"
+                    )
+                    if self.raise_on_failure:
+                        raise RuntimeError(msg)
+                    warnings.warn(msg, stacklevel=2)
+                    control.should_training_stop = True
+            else:
+                self.unchanged_streak = 0
+                self.verified_updates += 1
+            self.base_text = cur_text
+            self.base_lp = cur_lp
+            self.saw_nonzero_grad = False
+        if float(logs.get("grad_norm") or 0.0) > 0.0:
+            self.saw_nonzero_grad = True
+
+
+class ZeroStdStopCallback(_TrainerCallback):
+    """Stop training after N consecutive rounds where ``frac_reward_zero_std >= threshold``."""
+
+    def __init__(
+        self,
+        consecutive_rounds: int = 3,
+        threshold: float = 0.9,
+        *,
+        on_stop: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.consecutive_rounds = max(1, int(consecutive_rounds))
+        self.threshold = float(threshold)
+        self.on_stop = on_stop
+        self.streak = 0
+        self.stopped_at_step: int | None = None
+        self.stop_reason: str | None = None
+
+    def on_log(
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        logs: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not logs or "frac_reward_zero_std" not in logs or logs["frac_reward_zero_std"] is None:
+            return
+        val = float(logs["frac_reward_zero_std"])
+        if val >= self.threshold:
+            self.streak += 1
+            if self.streak >= self.consecutive_rounds:
+                step = int(getattr(state, "global_step", 0) or 0)
+                reason = (
+                    f"stopped at step {step}: {self.streak} consecutive rounds with "
+                    f"frac_reward_zero_std >= {self.threshold}"
+                )
+                self.stopped_at_step = step
+                self.stop_reason = reason
+                control.should_training_stop = True
+                if self.on_stop is not None:
+                    self.on_stop(
+                        {
+                            "step": step,
+                            "streak": self.streak,
+                            "frac_reward_zero_std": val,
+                            "threshold": self.threshold,
+                            "reason": reason,
+                        }
+                    )
+        else:
+            self.streak = 0
+
+
+def wait_for_evaluation(
+    rl_base_url: str,
+    evaluation_id: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    poll_interval: float = 5.0,
+    timeout: float | None = None,
+    http_get: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Poll ``GET /evaluations/{evaluation_id}`` until the evaluation leaves pending/running."""
+    get = http_get or httpx.get
+    sleep = sleep_fn or time.sleep
+    url = f"{rl_base_url.rstrip('/')}/evaluations/{evaluation_id}"
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    while True:
+        resp = get(url, headers=dict(headers or {}), timeout=30.0)
+        resp.raise_for_status()
+        ev = dict(resp.json())
+        state = ev.get("state")
+        if state not in ("pending", "running"):
+            if state != "completed":
+                raise RuntimeError(
+                    f"evaluation {evaluation_id} ended in state={state!r}: {ev}"
+                )
+            unreach = (ev.get("ungraded_by") or {}).get("checkpoint_unreachable", 0)
+            if unreach:
+                warnings.warn(
+                    f"evaluation {evaluation_id} recorded checkpoint_unreachable={unreach}; "
+                    "keep the eval server and tunnel alive until state == 'completed'",
+                    stacklevel=2,
+                )
+            return ev
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"evaluation {evaluation_id} still {state!r} after {timeout}s"
+            )
+        sleep(poll_interval)
+
+
+class EvalServerSession:
+    """Context manager that keeps an eval server running until all registered evals finish."""
+
+    def __init__(self, stop_server: Callable[[], Any]) -> None:
+        self._stop_server = stop_server
+        self._waiters: list[Callable[[], Mapping[str, Any]]] = []
+        self.results: list[Mapping[str, Any]] = []
+
+    def register(self, waiter: Callable[[], Mapping[str, Any]]) -> None:
+        self._waiters.append(waiter)
+
+    def wait_all(self) -> list[Mapping[str, Any]]:
+        while self._waiters:
+            waiter = self._waiters.pop(0)
+            self.results.append(waiter())
+        return list(self.results)
+
+    def __enter__(self) -> EvalServerSession:
+        return self
+
+    def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        try:
+            if exc_type is None:
+                self.wait_all()
+        finally:
+            self._stop_server()
+
+
+def run_nograd_parity_check(
+    environment_factory: type[FutureAgiEnvironment],
+    trainer: Any,
+    dataset: Any,
+    *,
+    num_tasks: int = 30,
+    batch_size: int | None = None,
+    pass_threshold: float = 0.6,
+    baseline_pass_rate: float | None = None,
+    max_rate_diff: float = 0.15,
+    max_completion_length: int | None = None,
+) -> dict[str, Any]:
+    """Run ``num_tasks`` training tasks through ``rollout_func`` with no gradient to verify eval parity."""
+    total = len(dataset)
+    n = min(max(0, int(num_tasks)), total)
+    if n == 0:
+        raise ValueError("dataset has no tasks for parity check")
+    rows = (
+        [dataset.select(range(n))[i] for i in range(n)]
+        if hasattr(dataset, "select")
+        else [dataset[i] for i in range(n)]
+    )
+    chunk = batch_size or min(environment_factory.gate.limit, n)
+    chunk = max(1, int(chunk))
+
+    try:
+        import torch
+
+        no_grad_ctx: Any = torch.no_grad()
+    except ImportError:  # pragma: no cover - optional extra
+        no_grad_ctx = nullcontext()
+
+    rewards: list[float | None] = []
+    comp_ids: list[list[int]] = []
+    prev_inputs = getattr(trainer, "_alk_batch_inputs", None)
+    with no_grad_ctx:
+        for start in range(0, n, chunk):
+            batch_rows = rows[start : start + chunk]
+            trainer._alk_batch_inputs = batch_rows
+            try:
+                out = environment_factory.rollout_func(
+                    [r["prompt"] for r in batch_rows], trainer
+                )
+            finally:
+                trainer._alk_batch_inputs = prev_inputs
+            rewards.extend(out["rewards"])
+            comp_ids.extend(out["completion_ids"])
+
+    usable = [float(r) for r in rewards if r is not None]
+    passed = sum(1 for r in usable if r >= pass_threshold)
+    graded = len(usable)
+    pass_rate = passed / graded if graded else 0.0
+
+    cap = (
+        max_completion_length
+        if max_completion_length is not None
+        else getattr(trainer, "max_completion_length", None)
+    )
+    longest_completion = check_completion_length_headroom(comp_ids, cap)
+    completion_length_ok = cap is None or longest_completion < cap
+
+    rate_diff: float | None = None
+    parity_ok: bool | None = None
+    if baseline_pass_rate is not None:
+        rate_diff = abs(pass_rate - float(baseline_pass_rate))
+        parity_ok = rate_diff <= max_rate_diff
+
+    return {
+        "num_tasks": n,
+        "graded": graded,
+        "dropped": len(rewards) - graded,
+        "passed": passed,
+        "pass_rate": pass_rate,
+        "baseline_pass_rate": baseline_pass_rate,
+        "rate_diff": rate_diff,
+        "parity_ok": parity_ok,
+        "max_completion_length_seen": longest_completion,
+        "completion_length_ok": completion_length_ok,
+        "rewards": rewards,
+    }
+
+
 _GRPO_TRAINER_CACHE: dict[type, type] = {}
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+    )
 
 
 def _get_grpo_trainer_class() -> type:
@@ -972,9 +1337,33 @@ def _get_grpo_trainer_class() -> type:
             environment_factory: Any = None,
             rollout_func: Any = None,
             reward_funcs: Any = None,
+            zero_std_stop_rounds: int | None = 3,
+            zero_std_threshold: float = 0.9,
             **kwargs: Any,
         ) -> None:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
+            train_args = kwargs.get("args")
+            if (
+                train_args is not None
+                and getattr(train_args, "use_vllm", False)
+                and float(getattr(train_args, "vllm_gpu_memory_utilization", 0.0) or 0.0)
+                > 0.85
+            ):
+                warnings.warn(
+                    f"vllm_gpu_memory_utilization={train_args.vllm_gpu_memory_utilization} "
+                    f"leaves little GPU headroom for weight updates; use <= {DEFAULT_VLLM_GPU_MEMORY_UTILIZATION}",
+                    stacklevel=2,
+                )
+            if zero_std_stop_rounds and _accepts_kwarg(BaseGRPOTrainer.__init__, "callbacks"):
+                callbacks = list(kwargs.get("callbacks") or [])
+                if not any(isinstance(cb, ZeroStdStopCallback) for cb in callbacks):
+                    callbacks.append(
+                        ZeroStdStopCallback(
+                            consecutive_rounds=zero_std_stop_rounds,
+                            threshold=zero_std_threshold,
+                        )
+                    )
+                kwargs["callbacks"] = callbacks
             if (
                 environment_factory is not None
                 and rollout_func is None
