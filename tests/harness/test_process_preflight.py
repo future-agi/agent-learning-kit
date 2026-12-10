@@ -1784,3 +1784,76 @@ def test_non_path_b_still_requires_target_provider_secret_for_agent_process(
             secret_refs={},
             policy_endpoint=False,
         )
+
+
+def _with_provider_lifecycle(required_secrets: list[str]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"]["agent_http"] = {
+            "protocol": "http",
+            "service": "agent",
+            "configuration_name": "AGENT_URL",
+        }
+        body["metadata"]["provider_lifecycle"] = {
+            "type": "vapi",
+            "scope": "world",
+            "provision": {"command": ["python", "provision.py"]},
+            "destroy": {"command": ["python", "destroy.py"]},
+            "public_capability": "agent_http",
+            "required_secrets": required_secrets,
+        }
+        return body
+
+    return mutate
+
+
+def test_path_b_allows_omitted_model_secret_in_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(
+        tmp_path,
+        body_overrides=_with_provider_lifecycle(["OPENAI_API_KEY"]),
+    )
+    assert (
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+        is None
+    )
+
+
+def test_path_b_still_requires_non_model_secret_in_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(
+        tmp_path,
+        body_overrides=_with_provider_lifecycle(["OPENAI_API_KEY", "VAPI_API_KEY"]),
+    )
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+
+
+def test_non_path_b_still_requires_target_provider_secret_for_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(
+        tmp_path,
+        body_overrides=_with_provider_lifecycle(["OPENAI_API_KEY"]),
+    )
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={},
+            policy_endpoint=False,
+        )

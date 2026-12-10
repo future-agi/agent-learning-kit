@@ -565,6 +565,7 @@ def _verify_secret_purposes(
                 + ", ".join(sorted(claimants)),
             )
 
+    from .policy_relay import is_known_model_env_var
     from .secrets import process_secret_environment_names
 
     target_names = process_secret_environment_names(
@@ -594,8 +595,12 @@ def _verify_secret_purposes(
         if isinstance(process, SourceProcess)
     )
     lifecycle = manifest.metadata.get("provider_lifecycle")
-    lifecycle_claims_target_provider = bool(
-        isinstance(lifecycle, dict) and lifecycle.get("required_secrets")
+    lifecycle_required_secrets = (
+        lifecycle.get("required_secrets") if isinstance(lifecycle, dict) else None
+    ) or ()
+    lifecycle_claims_target_provider = bool(lifecycle_required_secrets)
+    lifecycle_requires_non_model_secret = any(
+        not is_known_model_env_var(str(name)) for name in lifecycle_required_secrets
     )
     provider_import_claims_target_provider = isinstance(
         manifest.metadata.get("provider_import"), dict
@@ -623,14 +628,19 @@ def _verify_secret_purposes(
         or connect_only_claims_target_provider
     )
     # On RL Path B, the platform omits the agent's model target_provider key so PolicyRelay supplies
-    # the loopback token instead; non-agent processes (e.g. svc-tools) still require theirs.
+    # the loopback token instead; non-agent processes (e.g. svc-tools) and non-model lifecycle
+    # secrets (e.g. provider API or tool keys) still require theirs.
     requires_target_provider_ref = (
         (
             non_agent_process_claims_target_provider
             if has_policy_endpoint
             else process_claims_target_provider
         )
-        or lifecycle_claims_target_provider
+        or (
+            lifecycle_requires_non_model_secret
+            if has_policy_endpoint
+            else lifecycle_claims_target_provider
+        )
         or provider_import_claims_target_provider
         or connect_only_claims_target_provider
     )
