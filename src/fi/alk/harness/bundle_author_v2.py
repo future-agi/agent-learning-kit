@@ -42,6 +42,8 @@ from .actors import (
 from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
+from .source_schema.alembic import AlembicSchemaError, alembic_revision_sql
+from .source_schema.ddl import documented_ddl_statements as _documented_ddl_statements
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
@@ -897,76 +899,11 @@ class _SourceSchemaArtifact:
     sql: str
 
 
-_DOCUMENTED_DDL = re.compile(
-    r"^(?:CREATE\s+(?:UNIQUE\s+)?(?:EXTENSION|INDEX|SEQUENCE|TABLE|TYPE)|ALTER\s+TABLE)\b",
-    re.IGNORECASE,
-)
 _CREATED_TABLE = re.compile(
     r"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
     r"(?:(?:\"?[A-Za-z_]\w*\"?)\.)?(\"?[A-Za-z_]\w*\"?)\b",
     re.IGNORECASE,
 )
-
-
-def _documented_ddl_statements(sql: str) -> list[str]:
-    """Extract source schema DDL from a documented SQL block.
-
-    The hosted world owns its database and rows. README setup blocks may define schema objects,
-    but database creation, psql commands, and fixture mutations stay out of the adopted schema.
-    """
-
-    source = "\n".join(
-        line for line in sql.splitlines() if not line.lstrip().startswith("\\")
-    )
-    cleaned_chars: list[str] = []
-    quote: str | None = None
-    index = 0
-    while index < len(source):
-        char = source[index]
-        if quote is not None:
-            cleaned_chars.append(char)
-            if char == quote:
-                if index + 1 < len(source) and source[index + 1] == quote:
-                    index += 1
-                    cleaned_chars.append(source[index])
-                else:
-                    quote = None
-        elif char in {"'", '"'}:
-            quote = char
-            cleaned_chars.append(char)
-        elif char == "-" and index + 1 < len(source) and source[index + 1] == "-":
-            index = source.find("\n", index)
-            if index == -1:
-                break
-            cleaned_chars.append("\n")
-        else:
-            cleaned_chars.append(char)
-        index += 1
-    cleaned = "".join(cleaned_chars)
-    statements: list[str] = []
-    start = 0
-    quote = None
-    index = 0
-    while index < len(cleaned):
-        char = cleaned[index]
-        if quote is not None:
-            if char == quote:
-                if index + 1 < len(cleaned) and cleaned[index + 1] == quote:
-                    index += 1
-                else:
-                    quote = None
-        elif char in {"'", '"'}:
-            quote = char
-        elif char == ";":
-            statement = cleaned[start : index + 1].strip()
-            if _DOCUMENTED_DDL.match(statement):
-                statements.append(statement + "\n")
-            start = index + 1
-        index += 1
-    tail = cleaned[start:].strip()
-    if tail and _DOCUMENTED_DDL.match(tail):
-        statements.append(tail + ";\n")
-    return statements
 
 
 def _documented_source_schemas(
@@ -1105,7 +1042,7 @@ def _source_schema_paths(
                     for candidate in sorted(path.rglob("*.sql"))
                     if candidate.is_file() and _schema_like(candidate)
                 )
-        elif declared.lower().endswith(".sql") and not candidates:
+        elif declared.lower().endswith((".sql", ".py")) and not candidates:
             raise BundleAuthorError(f"source_schema_missing: {declared}")
 
     unique: dict[str, Path] = {}
@@ -1113,6 +1050,73 @@ def _source_schema_paths(
         relative = path.relative_to(source.resolve()).as_posix()
         unique.setdefault(relative, path)
     return [unique[key] for key in sorted(unique)]
+
+
+_ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
+
+
+def _alembic_versions_candidates(
+    source: Path, contract: dict[str, Any] | None = None
+) -> list[Path]:
+    candidates: list[Path] = []
+    store = (contract or {}).get("data_store")
+    declared = (
+        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
+    )
+    if declared:
+        path = _contained_source_path(source, declared)
+        if path is not None:
+            if path.is_file() and path.suffix.lower() == ".py":
+                nested = path.parent / "versions"
+                if nested.is_dir() and not nested.is_symlink():
+                    candidates.append(nested)
+                candidates.append(path.parent)
+            elif path.is_dir():
+                nested = path / "versions"
+                if nested.is_dir() and not nested.is_symlink():
+                    candidates.append(nested)
+                candidates.append(path)
+    folder = recorded_folder((contract or {}).get("runtime"))
+    for conventional in _ALEMBIC_VERSION_DIRS:
+        rel = f"{folder}/{conventional}" if folder else conventional
+        path = _contained_source_path(source, rel)
+        if path is not None and path.is_dir():
+            candidates.append(path)
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(candidate)
+    return unique
+
+
+def _alembic_source_schemas(
+    source: Path, contract: dict[str, Any] | None = None
+) -> list[_SourceSchemaArtifact]:
+    store = (contract or {}).get("data_store")
+    kind = str(store.get("kind") or "") if isinstance(store, dict) else ""
+    # shortcut: SQLite-targeted Alembic not adopted, upgrade when a SQLite+Alembic repo needs it
+    if "sqlite" in kind.lower():
+        return []
+    first_error: AlembicSchemaError | None = None
+    for versions in _alembic_versions_candidates(source, contract):
+        try:
+            translated = alembic_revision_sql(versions, root=source)
+        except AlembicSchemaError as exc:
+            first_error = first_error or exc
+            continue
+        if translated:
+            return [
+                _SourceSchemaArtifact(relative_path=relpath, sql=sql)
+                for relpath, sql in translated
+            ]
+    if first_error is not None:
+        raise BundleAuthorError(
+            f"source_schema_alembic_unsupported: {first_error}"
+        ) from first_error
+    return []
 
 
 def _source_schema_artifacts(
@@ -1127,6 +1131,9 @@ def _source_schema_artifacts(
             )
             for path in paths
         ]
+    alembic_schemas = _alembic_source_schemas(source, contract=contract)
+    if alembic_schemas:
+        return alembic_schemas
     return _documented_source_schemas(
         source, recorded_folder((contract or {}).get("runtime"))
     )
@@ -8084,13 +8091,13 @@ def _column_kind(definition: str) -> str | None:
     return None
 
 
-def _schema_column_types(paths: list[Path]) -> dict[tuple[str, str], str]:
+def _schema_column_types(sql_blocks: Sequence[str]) -> dict[tuple[str, str], str]:
     """Apply public-table column declarations in schema file and statement order."""
     declared: dict[tuple[str, str], str | None] = {}
     created: set[str] = set()
     column = r'"?(?P<column>[A-Za-z_]\w*)"?\s+'
-    for path in paths:
-        for statement in _sql_code(path.read_text(encoding="utf-8")).split(";"):
+    for sql_text in sql_blocks:
+        for statement in _sql_code(sql_text).split(";"):
             found = re.search(
                 rf"(?:\b(?P<create>CREATE)\s+TABLE\s+(?P<conditional>IF\s+NOT\s+EXISTS\s+)?|"
                 rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?){_SQL_TABLE}(?=\s|\()",
@@ -8161,15 +8168,14 @@ def declared_json_columns(
 
     These are the types the validation seed imports against (``inspect_postgres`` on the same
     schema), known here before any database exists, so a world can be checked where it is
-    written. Empty when the source declares no schema file, for example when its tables exist
-    only in ORM migrations.
+    written. Empty when the source exposes no parseable SQL, Alembic migration, or documented
+    README schema, for example when its tables exist only in ORM model classes.
     """
     if not source:
         return set()
     try:
-        declared = _schema_column_types(
-            _source_schema_paths(Path(source), contract=contract)
-        )
+        artifacts = _source_schema_artifacts(Path(source), contract=contract)
+        declared = _schema_column_types([artifact.sql for artifact in artifacts])
     except (OSError, ValueError, BundleAuthorError):
         # A missing or unreadable schema is reported where the bundle is compiled.
         return set()
