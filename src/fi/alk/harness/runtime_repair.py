@@ -838,7 +838,6 @@ def _workdir_config_paths(root: Path, runtime: Runtime) -> tuple[str, ...]:
     rel = PurePosixPath(trimmed) if trimmed else PurePosixPath(".")
     if (
         raw.startswith("/")
-        or rel.is_absolute()
         or ".." in rel.parts
         or any(part in {".git", ".aws", ".ssh"} for part in rel.parts)
     ):

@@ -1252,15 +1252,15 @@ class Runtime(BaseModel):
     config_files: dict[str, RuntimeConfigFile] = Field(
         default_factory=dict,
         description=(
-            "Repository-relative dotenv paths inside runtime.workdir (the process working "
-            'directory), e.g. "backend/.env" when runtime.workdir is "backend".'
+            "Repository-relative dotenv paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/.env" when runtime.workdir is "backend".'
         ),
     )
     directories: list[str] = Field(
         default_factory=list,
         description=(
-            "Repository-relative directory paths inside runtime.workdir (the process working "
-            'directory), e.g. "backend/data" when runtime.workdir is "backend".'
+            "Repository-relative directory paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/data" when runtime.workdir is "backend".'
         ),
     )
     dockerfile: str = ""
