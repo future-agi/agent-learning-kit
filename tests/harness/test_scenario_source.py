@@ -2856,7 +2856,7 @@ def test_the_seed_renders_a_boolean_the_agent_schema_declares(tmp_path) -> None:
         ");\n",
         encoding="utf-8",
     )
-    found = _schema_column_types([tmp_path / "schema.sql"])
+    found = _schema_column_types([(tmp_path / "schema.sql").read_text(encoding="utf-8")])
     assert found[("payment_methods", "is_default")] == "boolean"
     assert ("payment_methods", "last4") not in found
 
@@ -2891,7 +2891,7 @@ def test_an_array_column_is_typed_from_the_adopted_schema(tmp_path) -> None:
         ");\n",
         encoding="utf-8",
     )
-    found = _schema_column_types([tmp_path / "schema.sql"])
+    found = _schema_column_types([(tmp_path / "schema.sql").read_text(encoding="utf-8")])
     assert found[("places", "aliases")] == "text[]"
     assert found[("places", "is_open")] == "boolean"
 

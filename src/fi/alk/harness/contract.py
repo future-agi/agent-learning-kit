@@ -1346,8 +1346,33 @@ class RuntimeToolService(BaseModel):
     )
     url_environment: str = Field(
         pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
-        description="The environment variable the agent reads the tools server's base URL from.",
+        description="The environment variable the agent reads the tools server's URL from; ALK sets it to the tool proxy's address plus url_path.",
     )
+    url_path: str = Field(
+        default="",
+        max_length=256,
+        pattern=r"^((/[A-Za-z0-9._~-]+)+/?)?$",
+        description="The path the source's own default value of url_environment carries after its origin, "
+        'copied from that default (e.g. MCP_SERVER_URL=http://localhost:8001/mcp -> "/mcp"). Empty when the '
+        "default is a bare origin or the client appends its own path.",
+    )
+
+    @field_validator("url_path")
+    @classmethod
+    def _validate_url_path(cls, value: str) -> str:
+        if not value:
+            return value
+        segments = [seg for seg in value.split("/") if seg]
+        if any(seg in {".", ".."} for seg in segments) or segments[0] == "w":
+            raise ValueError("runtime_tool_service_url_path_invalid")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_url_path(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if not data.get("url_path"):
+            data.pop("url_path", None)
+        return data
 
 
 class Runtime(BaseModel):
@@ -1358,13 +1383,16 @@ class Runtime(BaseModel):
     language: str = Field(
         default="",
         description="Source language. Native process supports Python, Bun or Node. Bun needs "
-        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
-        "and that exact Bun version in the image. Node supports npm (package-lock.json with "
-        "packageManager npm@x.y.z) and pnpm (pnpm-lock.yaml, optionally inside a single "
-        "workspace package selected via runtime.workdir); yarn and bare workspace roots are "
-        "refused. Node installs without lifecycle scripts and runs on the image's Node 22 "
-        "whatever version the source asks for. Node supports node (including node --import tsx), "
-        "npx tsx, and pnpm exec tsx commands; Bun needs a command starting with bun.",
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb, "
+        "that exact Bun version in the image, and a command starting with bun. Node "
+        "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
+        "holds the package's package.json, and either that folder or its workspace root holds "
+        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); packageManager "
+        "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
+        "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
+        "whatever version the source asks for, and supports node (including node --import tsx), "
+        "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
+        "and pnpm exec tsx).",
     )
     version: str = ""
     install: str = Field(
@@ -1411,8 +1439,20 @@ class Runtime(BaseModel):
         ),
     )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
-    config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
-    directories: list[str] = Field(default_factory=list)
+    config_files: dict[str, RuntimeConfigFile] = Field(
+        default_factory=dict,
+        description=(
+            "Repository-relative dotenv paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/.env" when runtime.workdir is "backend".'
+        ),
+    )
+    directories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Repository-relative directory paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/data" when runtime.workdir is "backend".'
+        ),
+    )
     dockerfile: str = ""
     # For repositories without container metadata, this is an argv vector for the submitted
     # process. It is optional when one conventional entrypoint can be proven from source.

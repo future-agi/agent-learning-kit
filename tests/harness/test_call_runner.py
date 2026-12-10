@@ -5647,6 +5647,50 @@ def test_a_voice_trial_whose_in_process_tool_ran_past_a_door_that_went_down_miss
     assert "1 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
 
 
+@pytest.mark.parametrize("has_world_door", [False, True])
+def test_a_voice_trial_on_a_pre_door_bundle_with_zero_door_rows_is_not_marked_evidence_incomplete(
+    tmp_path, monkeypatch, has_world_door: bool
+) -> None:
+    """A voice bundle sealed without a world_door/tool_proxy endpoint and with zero door rows in the log
+    (`sealed_without_door`) must not falsely mark every in-process agent call unmeasured; a bundle WITH
+    `world_door` and zero door rows still fails closed as evidence_incomplete."""
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=EvidenceSeam.TOOL_TRACE)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    (context.bundle_dir / "contract.json").write_text(
+        json.dumps({"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "module": "tools"}]})
+    )
+    trace = tmp_path / "trace.jsonl"
+    columns = ["name", "arguments", "result", "ok", "error", "at", "action_id", "actor_id", "outcome"]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg([], columns))
+
+    async def place_call(spec):
+        trace.write_text(
+            "".join(json.dumps({"name": "issue_refund", "arguments": {"order": n}, "output": "ok"}) + "\n" for n in (7, 8)),
+            encoding="utf-8",
+        )
+        return _report()
+
+    endpoints: dict[str, Any] = {"database": _postgres_endpoint()}
+    if has_world_door:
+        endpoints["world_door"] = RuntimeEndpoint(
+            capability="world_door", protocol="http", address="http://127.0.0.1:18082"
+        )
+    adapter = FakeAdapter()
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    outcome = _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(
+            endpoints=endpoints,
+            metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace)},
+        ),
+    )
+    if has_world_door:
+        assert "2 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
+    else:
+        assert "tool_calls" not in outcome.missing_evidence
+
+
 def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_an_actor_s_row_whatever_key_the_agent_sent(
     monkeypatch,
 ):

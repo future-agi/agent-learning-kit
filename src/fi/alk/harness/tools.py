@@ -320,20 +320,16 @@ def _build_writes_the_interface(
     runtime: Runtime | None, source_root: Path | None, subfolder: str | None
 ) -> bool:
     """Whether the build seals a framework server's own interface for this runtime (`server_runtime`:
-    `adk web`, `langgraph dev`), so the reading is not asked for one. The seal asks the same function."""
+    `adk web`, `adk api_server`, `uvicorn` serving `get_fast_api_app(...)`, or `langgraph dev`),
+    so the reading is not asked for one. The seal asks the same function."""
     if source_root is None or runtime is None or not runtime.command:
         return False
     if runtime.interface is not None and runtime.interface.kind:
         return False
-    from .framework_servers import (
-        _is_adk_web_command,
-        _is_langgraph_server_command,
-        server_runtime,
-    )
+    from .framework_servers import framework_server_command, server_runtime
 
-    command = list(runtime.command)
     # Asked of the command alone first, so no other command costs a lookup on disk.
-    if not (_is_adk_web_command(command) or _is_langgraph_server_command(command)):
+    if not framework_server_command(list(runtime.command)):
         return False
     try:
         with path_lookup_budget():

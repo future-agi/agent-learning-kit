@@ -192,6 +192,8 @@ class SourceProcess(BaseModel):
     source_origin: Literal["repository", "bundle"] = "repository"
     # Compiler-only coordinate for packaging member-relative inputs after workspace promotion.
     source_component: str = Field(default=".", exclude=True)
+    # Compiler-only workspace-root-relative files required by admitted build steps (e.g. TS compile configs).
+    workspace_required_files: tuple[str, ...] = Field(default=(), exclude=True)
     build_commands: list[list[str]] = Field(default_factory=list)
     run_command: list[str] = Field(min_length=1)
     workspaces: dict[str, str] = Field(default_factory=dict)
@@ -236,6 +238,8 @@ class SourceProcess(BaseModel):
         validate_runtime_resource_paths(self.config_files, self.directories)
         _safe_relative(self.working_directory)
         _safe_relative(self.source_component)
+        for req_path in self.workspace_required_files:
+            _safe_relative(req_path)
         for step in self.build_commands:
             if not step:
                 raise ValueError("build_command_step_empty")
