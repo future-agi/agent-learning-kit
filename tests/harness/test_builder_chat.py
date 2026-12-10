@@ -5268,12 +5268,13 @@ def test_a_remembered_note_loses_credentials_before_the_ledger_keeps_it(tmp_path
 
 def test_the_note_that_finishes_a_build_loses_credentials_where_it_is_written(tmp_path, monkeypatch):
     from fi.alk.harness import builder, scenario_tools
+    from fi.alk.harness.scenario import Scenario
 
     client = KeepingClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
     monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
-    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: ["one"])
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: [Scenario(name="one")])
     monkeypatch.setattr(builder, "suite_health", lambda *args, **kwargs: [])
     finish = _server_tool(runtime._builder_platform_server(), "finish_build")
 

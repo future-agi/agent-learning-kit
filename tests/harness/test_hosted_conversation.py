@@ -1432,6 +1432,10 @@ def test_a_turn_cut_off_while_its_session_database_was_left_out_of_the_checkpoin
         async def checkpoint(self, workspace):
             return {"digest": "sha256:" + "0" * 64, "size": 0}
 
+        async def publish(self, digest, failed_scenarios=None):
+            # The turn saves what it changed once it is answered; saving is not what this test is about.
+            return {"applied": True}
+
     class Conversation:
         stage = None
         stage_name = "run"
@@ -2134,10 +2138,10 @@ def test_a_workspace_holding_the_actor_list_and_the_simulator_prompt_packs_no_cr
 
     # What the builder sends first holds the key; each writer refuses it, then takes the placeholder.
     assert asyncio.run(
-        add.handler({"id": "it_desk", "name": "IT desk", "prompt": f"You hold the shared key {key}", "identities": {"aws": key}})
+        add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", "prompt": f"You hold the shared key {key}", "identities": {"aws": key}})
     ).get("is_error")
     assert asyncio.run(write({"prompt": f"{body} The caller reads out {key}"})).get("is_error")
-    assert not asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "prompt": "You hold the shared key $AWS_KEY_ID"})).get("is_error")
+    assert not asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", "prompt": "You hold the shared key $AWS_KEY_ID"})).get("is_error")
     assert not asyncio.run(write({"prompt": body + " The caller reads out $AWS_KEY_ID"})).get("is_error")
 
     members = _members(_workspace_archive(tmp_path))

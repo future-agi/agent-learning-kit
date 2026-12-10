@@ -1410,7 +1410,7 @@ def test_an_actor_holding_a_credential_is_refused_when_added_or_edited(tmp_path,
     from fi.alk.harness.world.tools import world_actor_tools
 
     add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {}))
-    out = asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", field: value}))
+    out = asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", field: value}))
     text = out["content"][0]["text"]
     assert out.get("is_error") and f"{field} holds a credential" in text and _AWS not in text
     assert load_actors(tmp_path).actors == []
@@ -1426,7 +1426,7 @@ def test_an_actor_with_a_placeholder_is_not_refused(tmp_path):
 
     add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {}))
     out = asyncio.run(
-        add.handler({"id": "it_desk", "name": "IT desk", "prompt": "You hold the shared key, $AWS_KEY_ID"})
+        add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", "prompt": "You hold the shared key, $AWS_KEY_ID"})
     )
     assert not out.get("is_error")
 
