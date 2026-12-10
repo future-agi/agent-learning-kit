@@ -11909,6 +11909,8 @@ def upgrade():
     )
     if op.get_bind().dialect.name == "postgresql":
         op.execute("CREATE INDEX IF NOT EXISTS ix_auth_exp ON auth_attempts (expires_at)")
+    if op.get_bind().dialect.name == "sqlite":
+        op.execute("CREATE TABLE sqlite_only_shadow (id INTEGER PRIMARY KEY AUTOINCREMENT)")
 """,
         encoding="utf-8",
     )
@@ -11939,8 +11941,44 @@ def upgrade():
     assert '"meta" JSON' in ddl
     assert '"token" UUID' in ddl
     assert "ix_auth_exp" in ddl
+    assert "sqlite_only_shadow" not in ddl
     assert '"expires_at" text' not in ddl.lower()
     assert "bigint" not in ddl.lower()
+
+
+@pytest.mark.parametrize(
+    ("slug", "default_expr", "expected_sql"),
+    [
+        ("func_now", "sa.func.now()", "DEFAULT now()"),
+        ("func_current_timestamp", "sa.func.current_timestamp()", "DEFAULT CURRENT_TIMESTAMP"),
+        ("text_current_timestamp", 'sa.text("CURRENT_TIMESTAMP")', "DEFAULT CURRENT_TIMESTAMP"),
+        ("text_paren_current_timestamp", 'sa.text("(CURRENT_TIMESTAMP)")', "DEFAULT (CURRENT_TIMESTAMP)"),
+        ("text_now", 'sa.text("now()")', "DEFAULT now()"),
+    ],
+)
+def test_sqlite_only_alembic_adopts_portable_server_defaults(
+    tmp_path: Path, slug: str, default_expr: str, expected_sql: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = tmp_path / slug
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_init.py").write_text(
+        "revision = 'r1'\ndown_revision = None\nfrom alembic import op\nimport sqlalchemy as sa\n\n"
+        "def upgrade():\n"
+        "    op.create_table(\n"
+        '        "events",\n'
+        '        sa.Column("id", sa.Integer(), primary_key=True),\n'
+        f'        sa.Column("created_at", sa.DateTime(timezone=True), server_default={default_expr}),\n'
+        "    )\n",
+        encoding="utf-8",
+    )
+    artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}})
+    assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
+    assert artifacts[0].is_postgres_ddl is True
+    assert '"created_at" TIMESTAMP WITH TIME ZONE' in artifacts[0].sql
+    assert expected_sql in artifacts[0].sql
 
 
 @pytest.mark.parametrize(
@@ -11998,7 +12036,13 @@ def test_sqlite_only_alembic_falls_back_on_unsupported_while_dual_fails_closed(
         encoding="utf-8",
     )
     assert _source_schema_artifacts(bad_repo, contract={"data_store": {"kind": "sqlite"}}) == []
-    for dual_kind in ("postgresql / sqlite", "sqlite / pg"):
+    for dual_kind in (
+        "postgresql / sqlite",
+        "sqlite / pg",
+        "sqlite + asyncpg",
+        "pgsql+sqlite",
+        "sqlite / postgis",
+    ):
         with pytest.raises(BundleAuthorError, match="source_schema_alembic_unsupported"):
             _source_schema_artifacts(
                 bad_repo, contract={"data_store": {"kind": dual_kind}}

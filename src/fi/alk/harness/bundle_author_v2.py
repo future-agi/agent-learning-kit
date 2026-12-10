@@ -1098,23 +1098,28 @@ def _alembic_versions_candidates(
     return unique
 
 
+_POSTGRES_STORE_MARKERS = ("postgres", "psycopg", "asyncpg", "pgsql", "postgis", "pgvector")
+
+
+def _store_kind(contract: dict[str, Any] | None) -> str:
+    store = (contract or {}).get("data_store")
+    return str(store.get("kind") or "") if isinstance(store, dict) else ""
+
+
 def _store_is_sqlite_only(kind: str) -> bool:
     """Return True when the store kind mentions SQLite without mentioning PostgreSQL."""
     lower = kind.lower()
-    return (
-        "sqlite" in lower
-        and "postgres" not in lower
-        and "psycopg" not in lower
-        and re.search(r"\bpg\b", lower) is None
-    )
+    if "sqlite" not in lower:
+        return False
+    if any(marker in lower for marker in _POSTGRES_STORE_MARKERS):
+        return False
+    return re.search(r"\bpg\b", lower) is None
 
 
 def _alembic_source_schemas(
     source: Path, contract: dict[str, Any] | None = None
 ) -> list[_SourceSchemaArtifact]:
-    store = (contract or {}).get("data_store")
-    kind = str(store.get("kind") or "") if isinstance(store, dict) else ""
-    sqlite_only = _store_is_sqlite_only(kind)
+    sqlite_only = _store_is_sqlite_only(_store_kind(contract))
     first_error: AlembicSchemaError | None = None
     for versions in _alembic_versions_candidates(source, contract):
         try:
@@ -1185,8 +1190,7 @@ def _postgres_schema_sql(
     (such as Alembic revisions) and every non-SQLite store's schema are adopted as written.
     """
     schema_sql = "\n".join(artifact.sql for artifact in source_schemas)
-    data_store = (contract or {}).get("data_store")
-    kind = str(data_store.get("kind") or "") if isinstance(data_store, dict) else ""
+    kind = _store_kind(contract)
     if (source_schemas and all(artifact.is_postgres_ddl for artifact in source_schemas)) or (
         "sqlite" not in kind.lower()
     ):
@@ -1277,9 +1281,7 @@ def _generic_postgres_seed_artifacts(
     source_schemas = _source_schema_artifacts(source, contract=contract)
     canonical_world = authoring / "generic-harness" / "world-ir.json"
     legacy_world = authoring / "world.sqlite"
-    data_store = contract.get("data_store")
-    data_store = data_store if isinstance(data_store, dict) else {}
-    store_kind = str(data_store.get("kind") or "").strip().lower()
+    store_kind = _store_kind(contract).strip().lower()
     normalized_store_kind = store_kind.replace("-", "_").replace(" ", "_")
     embedded_store = any(
         marker in normalized_store_kind

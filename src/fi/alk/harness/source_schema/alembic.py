@@ -61,6 +61,16 @@ _ANSI_NO_PAREN_FUNCS = frozenset(
         "user",
     }
 )
+_PORTABLE_SERVER_DEFAULT_FUNCS = _ANSI_NO_PAREN_FUNCS | frozenset({"now"})
+_PORTABLE_SERVER_DEFAULT_TEXT = _ANSI_NO_PAREN_FUNCS | frozenset({"now()"})
+
+
+def _is_portable_server_default_text(sql: str) -> bool:
+    """Return True for ANSI/PostgreSQL-safe server_default text expressions."""
+    text = sql.strip()
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    return text.lower() in _PORTABLE_SERVER_DEFAULT_TEXT
 
 
 class AlembicSchemaError(ValueError):
@@ -693,8 +703,10 @@ class _RevisionTranslator:
             tail = _call_tail(resolved)
             if tail == "text" and len(resolved.args) == 1 and not resolved.keywords:
                 sql = _eval_str(resolved.args[0], env, where=where)
-                self._mark_unguarded_raw_sql()
-                return _sql_fragment(sql, "server_default text", where=where)
+                fragment = _sql_fragment(sql, "server_default text", where=where)
+                if not _is_portable_server_default_text(fragment):
+                    self._mark_unguarded_raw_sql()
+                return fragment
             if (
                 isinstance(resolved.func, ast.Attribute)
                 and not resolved.args
@@ -707,8 +719,10 @@ class _RevisionTranslator:
                 if is_func:
                     fn_name = resolved.func.attr
                     if fn_name.isidentifier():
-                        self._mark_unguarded_raw_sql()
-                        if fn_name.lower() in _ANSI_NO_PAREN_FUNCS:
+                        lower_fn = fn_name.lower()
+                        if lower_fn not in _PORTABLE_SERVER_DEFAULT_FUNCS:
+                            self._mark_unguarded_raw_sql()
+                        if lower_fn in _ANSI_NO_PAREN_FUNCS:
                             return fn_name.upper()
                         return f"{fn_name}()"
         raise AlembicSchemaError(f"{where}: unsupported server_default expression")
@@ -1721,12 +1735,3 @@ def alembic_revision_ddl(versions: Path, *, root: Path) -> list[AlembicRevisionD
                 )
             )
     return output
-
-
-def alembic_revision_sql(versions: Path, *, root: Path) -> list[tuple[str, str]]:
-    """Return ``(repo-relative path, PostgreSQL DDL)`` per revision, base revision first.
-
-    Reads the migrations as syntax trees; never imports or runs them. Returns ``[]`` if
-    ``versions`` holds no revision files.
-    """
-    return [(item.relative_path, item.sql) for item in alembic_revision_ddl(versions, root=root)]
