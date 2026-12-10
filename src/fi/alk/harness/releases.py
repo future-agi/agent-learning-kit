@@ -2088,7 +2088,9 @@ def seal_suite_release(
 
     splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
     (root / PROOFS).unlink(missing_ok=True)
-    proofs = _prove_all(root, environment_root, policy, profile, loaded, on_progress=on_progress)
+    proofs = _prove_all(
+        root, environment_root, policy, profile, loaded, on_progress=on_progress
+    )
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
     ):
@@ -2099,7 +2101,12 @@ def seal_suite_release(
         )
     runtime = (
         _prove_on_postgres(
-            root, environment_root, profile, loaded, postgres_dsn, on_progress=on_progress
+            root,
+            environment_root,
+            profile,
+            loaded,
+            postgres_dsn,
+            on_progress=on_progress,
         )
         if postgres_dsn
         else None
@@ -2771,8 +2778,11 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
-        has_passthrough = stdio is not None and stdio.passthrough
-        if not bound and not stdio_tools and not has_passthrough:
+        if (
+            not bound
+            and not stdio_tools
+            and not (stdio is not None and stdio.passthrough)
+        ):
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "none of the agent's tools runs in its own process, so none can be routed to the world",

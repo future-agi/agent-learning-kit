@@ -7,9 +7,11 @@ rules, its transaction and its call log answer and record the call exactly as th
 
 Standard library only, started with `python3 -I`: the agent's interpreter has nothing of ALK's.
 
-    ALK_WORLD_MCP_URL     the world's endpoint, without `/mcp`
-    ALK_MCP_STDIO_SERVER  the server name in the agent's file
-    ALK_MCP_STDIO_TOOLS   JSON: the name the agent sees -> the name the world knows, for this server's tools only
+    ALK_WORLD_MCP_URL       the world's endpoint, without `/mcp`
+    ALK_MCP_STDIO_SERVER    the server name in the agent's file
+    ALK_MCP_STDIO_TOOLS     JSON map (`shown -> world`), or `*` for single-server passthrough
+    ALK_MCP_STDIO_VALIDATION  set to `1` during validation without a world URL (`tools/list` -> `[]`,
+                              `tools/call` -> tool error)
 
 It exits when its input closes, because the MCP client starts it in a session of its own, out of reach of the
 harness stopping the agent's process group."""
@@ -33,12 +35,17 @@ def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
         url,
         data=json.dumps(message, default=str).encode(),
         method="POST",
-        headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        headers={
+            "content-type": "application/json",
+            "accept": "application/json, text/event-stream",
+        },
     )
     with request.urlopen(outgoing, timeout=timeout) as response:
         raw = response.read().decode("utf-8", "replace")
     if raw.lstrip().startswith(("event:", "data:")):
-        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+        raw = "\n".join(
+            line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
+        )
     if not raw.strip():
         return None
     return json.loads(raw)
@@ -58,7 +65,11 @@ class StandIn:
         self.url = url.rstrip("/") + "/mcp" if url else ""
         self.server = server
         self.tools = None if tools is None else dict(tools)
-        self.shown = None if self.tools is None else {world: shown for shown, world in self.tools.items()}
+        self.shown = (
+            None
+            if self.tools is None
+            else {world: shown for shown, world in self.tools.items()}
+        )
         self.out = out
         self.timeout = timeout
         self.validation = validation
@@ -75,7 +86,9 @@ class StandIn:
         expects_reply = "id" in message and isinstance(method, str)
         if not isinstance(method, str):
             return None  # a response to a request of ours; we send none
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        params = (
+            message.get("params") if isinstance(message.get("params"), dict) else {}
+        )
         request_id = message.get("id")
         if method == "tools/call":
             name = str(params.get("name") or "")
@@ -100,14 +113,33 @@ class StandIn:
         if not expects_reply:
             return None
         if not isinstance(reply, dict):
-            return _error(request_id, -32603, "the service answered with something that is not JSON-RPC")
+            return _error(
+                request_id,
+                -32603,
+                "the service answered with something that is not JSON-RPC",
+            )
         reply = {**reply, "id": request_id}
-        if method == "initialize" and isinstance(reply.get("result"), dict) and self.server:
+        if (
+            method == "initialize"
+            and isinstance(reply.get("result"), dict)
+            and self.server
+        ):
             # The agent sees the server it started, under the name its file gives it.
             result = reply["result"]
-            info = result.get("serverInfo") if isinstance(result.get("serverInfo"), dict) else {}
-            reply = {**reply, "result": {**result, "serverInfo": {**info, "name": self.server}}}
-        if method == "tools/list" and isinstance(reply.get("result"), dict) and self.shown is not None:
+            info = (
+                result.get("serverInfo")
+                if isinstance(result.get("serverInfo"), dict)
+                else {}
+            )
+            reply = {
+                **reply,
+                "result": {**result, "serverInfo": {**info, "name": self.server}},
+            }
+        if (
+            method == "tools/list"
+            and isinstance(reply.get("result"), dict)
+            and self.shown is not None
+        ):
             result = reply["result"]
             listed = []
             for tool in result.get("tools") or []:
@@ -116,7 +148,9 @@ class StandIn:
             reply = {**reply, "result": {**result, "tools": listed}}
         return reply
 
-    def _validation_answer(self, method: str, request_id: Any, expects_reply: bool) -> dict[str, Any] | None:
+    def _validation_answer(
+        self, method: str, request_id: Any, expects_reply: bool
+    ) -> dict[str, Any] | None:
         if not expects_reply:
             return None
         if method == "initialize":
@@ -131,16 +165,16 @@ class StandIn:
             }
         if method == "tools/list":
             tools = [
-                {"name": shown, "description": "", "inputSchema": {"type": "object", "properties": {}}}
+                {
+                    "name": shown,
+                    "description": "",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
                 for shown in sorted(self.tools or {})
             ]
             return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
         if method == "tools/call":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}], "isError": False},
-            }
+            return self._tool_error(request_id, "not available during validation")
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
 
     def _tool_error(self, request_id: Any, text: str) -> dict[str, Any]:
@@ -158,7 +192,13 @@ class StandIn:
             return
         if not isinstance(message, dict):
             # A batch among them: MCP since 2025-06-18 has none, and the world's endpoint takes none either.
-            self.write(_error(None, -32600, "not a single JSON-RPC message; batches are not supported"))
+            self.write(
+                _error(
+                    None,
+                    -32600,
+                    "not a single JSON-RPC message; batches are not supported",
+                )
+            )
             return
         reply = self.answer(message)
         if reply is not None:
@@ -175,13 +215,19 @@ class StandIn:
             worker = threading.Thread(target=self.handle, args=(line,), daemon=True)
             worker.start()
             running = [one for one in running if one.is_alive()] + [worker]
-        deadline = time.monotonic() + (self.timeout + 1 if drain_seconds is None else drain_seconds)
+        deadline = time.monotonic() + (
+            self.timeout + 1 if drain_seconds is None else drain_seconds
+        )
         for worker in running:
             worker.join(max(0.0, deadline - time.monotonic()))
 
 
 def _error(request_id: Any, code: int, text: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": text}}
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": code, "message": text},
+    }
 
 
 def main() -> int:
@@ -197,11 +243,15 @@ def main() -> int:
         except ValueError:
             parsed = {}
         if not isinstance(parsed, dict):
-            sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n")
+            sys.stderr.write(
+                "world_mcp_stdio: ALK_MCP_STDIO_TOOLS must be a JSON object or '*'\n"
+            )
             return 2
         tools = {str(k): str(v) for k, v in parsed.items()}
     if not url and not validation:
-        sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n")
+        sys.stderr.write(
+            "world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n"
+        )
         return 2
     server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
     StandIn(url, server, tools, sys.stdout, validation=validation).serve(sys.stdin)

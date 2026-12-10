@@ -44,7 +44,9 @@ STAND_IN = Path(world_mcp_stdio.__file__)
 class _Tool:
     name: str
     description: str = ""
-    parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
+    parameters: dict[str, Any] = field(
+        default_factory=lambda: {"type": "object", "properties": {}}
+    )
 
 
 @dataclass
@@ -63,14 +65,21 @@ class _World:
         self.verified = False
 
     def tools(self) -> list[_Tool]:
-        return [_Tool("verify_caller"), _Tool("lock_card"), _Tool("mcp__bank__lookup"), _Tool("other_server_tool")]
+        return [
+            _Tool("verify_caller"),
+            _Tool("lock_card"),
+            _Tool("mcp__bank__lookup"),
+            _Tool("other_server_tool"),
+        ]
 
     def call(self, name: str, arguments: dict[str, Any]) -> _Outcome:
         if name == "verify_caller":
             self.verified = True
             outcome = _Outcome("ok", json.dumps({"verified": True}))
         elif name == "lock_card" and not self.verified:
-            outcome = _Outcome("refused", error="caller_not_verified: verify the caller first")
+            outcome = _Outcome(
+                "refused", error="caller_not_verified: verify the caller first"
+            )
         elif name in {"lock_card", "mcp__bank__lookup", "other_server_tool"}:
             outcome = _Outcome("ok", json.dumps({"tool": name, "arguments": arguments}))
         else:
@@ -96,7 +105,11 @@ def world():
 
     state = _World()
     port = _free_port()
-    server = uvicorn.Server(uvicorn.Config(build_app(state), host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(
+        uvicorn.Config(
+            build_app(state), host="127.0.0.1", port=port, log_level="warning"
+        )
+    )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
@@ -109,58 +122,94 @@ def world():
     thread.join(timeout=5)
 
 
-def _stand_in(url: str, tools: dict[str, str], out: io.StringIO | None = None) -> world_mcp_stdio.StandIn:
+def _stand_in(
+    url: str, tools: dict[str, str], out: io.StringIO | None = None
+) -> world_mcp_stdio.StandIn:
     return world_mcp_stdio.StandIn(url, "bank", tools, out or io.StringIO(), timeout=5)
 
 
 # --- the stand-in ----------------------------------------------------------------------------------------------------
 
 
-def test_the_stand_in_forwards_the_handshake_the_list_and_a_call_under_the_agents_own_ids(world):
+def test_the_stand_in_forwards_the_handshake_the_list_and_a_call_under_the_agents_own_ids(
+    world,
+):
     stand_in = _stand_in(world.url, {"verify_caller": "verify_caller"})
     hello = stand_in.answer(
         {
             "jsonrpc": "2.0",
             "id": "a-7",
             "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
         }
     )
     assert hello["id"] == "a-7" and "tools" in hello["result"]["capabilities"]
     listed = stand_in.answer({"jsonrpc": "2.0", "id": 8, "method": "tools/list"})
     assert listed["id"] == 8
     called = stand_in.answer(
-        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "verify_caller", "arguments": {"pin": 1}}}
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "verify_caller", "arguments": {"pin": 1}},
+        }
     )
     assert called["id"] == 9 and called["result"]["isError"] is False
     assert world.calls == [("verify_caller", {"pin": 1}, "ok")]
 
 
-def test_the_stand_in_lists_only_its_own_servers_tools_under_the_names_the_agent_knows(world):
-    stand_in = _stand_in(world.url, {"lookup": "mcp__bank__lookup", "lock_card": "lock_card"})
+def test_the_stand_in_lists_only_its_own_servers_tools_under_the_names_the_agent_knows(
+    world,
+):
+    stand_in = _stand_in(
+        world.url, {"lookup": "mcp__bank__lookup", "lock_card": "lock_card"}
+    )
     listed = stand_in.answer({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert sorted(tool["name"] for tool in listed["result"]["tools"]) == ["lock_card", "lookup"]
-    stand_in.answer({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "lookup", "arguments": {}}})
+    assert sorted(tool["name"] for tool in listed["result"]["tools"]) == [
+        "lock_card",
+        "lookup",
+    ]
+    stand_in.answer(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "lookup", "arguments": {}},
+        }
+    )
     assert world.calls[-1][0] == "mcp__bank__lookup"
 
 
 def test_a_message_that_expects_no_answer_writes_nothing(world):
     out = io.StringIO()
     stand_in = _stand_in(world.url, {}, out)
-    stand_in.handle(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    stand_in.handle(
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
     assert out.getvalue() == ""
 
 
 def test_a_world_out_of_reach_is_a_tool_error_and_nothing_else_is_tried():
     stand_in = _stand_in(f"http://127.0.0.1:{_free_port()}", {"lock_card": "lock_card"})
     called = stand_in.answer(
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "lock_card", "arguments": {}}}
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "lock_card", "arguments": {}},
+        }
     )
     assert called["id"] == 3
     assert called["result"]["isError"] is True
     # Only what a real outage would say: no world address, no error text.
     assert called["result"]["content"][0]["text"] == "the service is unavailable"
-    listed = stand_in.answer({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}})
+    listed = stand_in.answer(
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}
+    )
     assert listed["error"]["message"] == "the service is unavailable"
 
 
@@ -168,11 +217,18 @@ def test_a_tool_the_stand_in_does_not_serve_never_reaches_the_world(world):
     """It would be logged as the agent's fault there; the model was never offered it."""
     stand_in = _stand_in(world.url, {"lock_card": "lock_card"})
     called = stand_in.answer(
-        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "other_server_tool", "arguments": {}}}
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "other_server_tool", "arguments": {}},
+        }
     )
     assert called["result"]["isError"] is True
     # Worded as a real server would: nothing says this is a test or names the stand-in.
-    assert called["result"]["content"][0]["text"] == "other_server_tool is not available"
+    assert (
+        called["result"]["content"][0]["text"] == "other_server_tool is not available"
+    )
     assert world.calls == []
 
 
@@ -192,7 +248,11 @@ def test_the_handshake_names_the_server_the_agent_started(world):
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
         }
     )
     assert hello["result"]["serverInfo"]["name"] == "bank"
@@ -204,10 +264,19 @@ def test_a_call_in_flight_when_the_input_closes_is_still_answered(monkeypatch):
 
     def slow(url, message, timeout):
         time.sleep(0.5)
-        return {"jsonrpc": "2.0", "id": message["id"], "result": {"content": [], "isError": False}}
+        return {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {"content": [], "isError": False},
+        }
 
     monkeypatch.setattr(world_mcp_stdio, "_post", slow)
-    call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "lock_card", "arguments": {}}}
+    call = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "lock_card", "arguments": {}},
+    }
     stand_in.serve(io.StringIO(json.dumps(call) + "\n"))
     assert json.loads(out.getvalue())["id"] == 5
 
@@ -220,7 +289,11 @@ def test_the_stand_in_exits_when_its_input_closes(world):
         capture_output=True,
         text=True,
         timeout=20,
-        env={"PATH": os.environ.get("PATH", ""), "ALK_WORLD_MCP_URL": world.url, "ALK_MCP_STDIO_TOOLS": "{}"},
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "ALK_WORLD_MCP_URL": world.url,
+            "ALK_MCP_STDIO_TOOLS": "{}",
+        },
     )
     assert finished.returncode == 0
     assert time.monotonic() - started < 15
@@ -232,23 +305,36 @@ def test_the_stand_in_exits_when_its_input_closes(world):
 def _agent_folder(tmp_path: Path, servers: dict[str, Any]) -> Path:
     folder = tmp_path / "agent"
     folder.mkdir(exist_ok=True)
-    (folder / ".mcp.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+    (folder / ".mcp.json").write_text(
+        json.dumps({"mcpServers": servers}), encoding="utf-8"
+    )
     return folder
 
 
 def test_a_prefixed_tool_name_belongs_to_the_server_it_names(tmp_path):
     folder = _agent_folder(
         tmp_path,
-        {"bank": {"command": "python", "args": ["bank.py"]}, "crm": {"command": "python", "args": ["crm.py"]}},
+        {
+            "bank": {"command": "python", "args": ["bank.py"]},
+            "crm": {"command": "python", "args": ["crm.py"]},
+        },
     )
     plan = plan_stdio_servers(folder, ["mcp__bank__lock_card"], [])
-    assert plan.servers["bank"] == {"lock_card": "mcp__bank__lock_card"} and plan.servers["crm"] == {}
+    assert (
+        plan.servers["bank"] == {"lock_card": "mcp__bank__lock_card"}
+        and plan.servers["crm"] == {}
+    )
 
 
-def test_a_tool_the_reading_found_in_a_servers_file_belongs_to_that_server_and_leaves_the_door(tmp_path):
+def test_a_tool_the_reading_found_in_a_servers_file_belongs_to_that_server_and_leaves_the_door(
+    tmp_path,
+):
     folder = _agent_folder(
         tmp_path,
-        {"bank": {"command": "python", "args": ["tools/bank.py"]}, "crm": {"command": "python", "args": ["-m", "crm"]}},
+        {
+            "bank": {"command": "python", "args": ["tools/bank.py"]},
+            "crm": {"command": "python", "args": ["-m", "crm"]},
+        },
     )
     door = [
         {"name": "lock_card", "module": "tools.bank", "callable": "lock_card"},
@@ -256,15 +342,28 @@ def test_a_tool_the_reading_found_in_a_servers_file_belongs_to_that_server_and_l
         {"name": "remember", "module": "agent", "callable": "remember"},
     ]
     plan = plan_stdio_servers(folder, ["lock_card", "find_customer", "remember"], door)
-    assert plan.servers == {"bank": {"lock_card": "lock_card"}, "crm": {"find_customer": "find_customer"}}
+    assert plan.servers == {
+        "bank": {"lock_card": "lock_card"},
+        "crm": {"find_customer": "find_customer"},
+    }
     assert plan.moved == {"lock_card", "find_customer"}
 
 
-def test_a_tool_outside_the_agent_goes_to_the_only_server_only_when_it_is_the_only_server(tmp_path):
-    lone = _agent_folder(tmp_path, {"bank": {"command": "python", "args": ["server.py"]}})
-    assert plan_stdio_servers(lone, ["lock_card"], []).servers == {"bank": {"lock_card": "lock_card"}}
+def test_a_tool_outside_the_agent_goes_to_the_only_server_only_when_it_is_the_only_server(
+    tmp_path,
+):
+    lone = _agent_folder(
+        tmp_path, {"bank": {"command": "python", "args": ["server.py"]}}
+    )
+    assert plan_stdio_servers(lone, ["lock_card"], []).servers == {
+        "bank": {"lock_card": "lock_card"}
+    }
     mixed = _agent_folder(
-        tmp_path, {"bank": {"command": "python", "args": ["server.py"]}, "docs": {"type": "http", "url": "http://x"}}
+        tmp_path,
+        {
+            "bank": {"command": "python", "args": ["server.py"]},
+            "docs": {"type": "http", "url": "http://x"},
+        },
     )
     assert plan_stdio_servers(mixed, ["lock_card"], []).tools == set()
 
@@ -276,8 +375,12 @@ def test_no_file_or_no_stdio_server_plans_nothing(tmp_path):
 
 
 def test_a_server_command_names_only_modules_inside_the_agents_folder():
-    assert server_modules({"command": "python3", "args": ["-u", "pkg/server.py"]}) == {"pkg.server"}
-    assert server_modules({"command": "uv", "args": ["run", "-m", "pkg.server"]}) == {"pkg.server"}
+    assert server_modules({"command": "python3", "args": ["-u", "pkg/server.py"]}) == {
+        "pkg.server"
+    }
+    assert server_modules({"command": "uv", "args": ["run", "-m", "pkg.server"]}) == {
+        "pkg.server"
+    }
     assert server_modules({"command": "python", "args": ["/opt/server.py"]}) == set()
     assert server_modules({"command": "python", "args": ["../server.py"]}) == set()
 
@@ -293,7 +396,10 @@ _RUNTIME = {
         "path": "/chat",
         "port": 8000,
         "protocol": "json_template",
-        "request_template": {"message": "{{new_message_content}}", "session_id": "{{thread_id}}"},
+        "request_template": {
+            "message": "{{new_message_content}}",
+            "session_id": "{{thread_id}}",
+        },
         "response_path": "reply",
         "health_path": "/health",
     },
@@ -318,9 +424,16 @@ def _stdio_agent_source(tmp_path: Path, servers: dict[str, Any] | None = None) -
     source.mkdir()
     (source / "requirements.txt").write_text("fastapi\nmcp\n", encoding="utf-8")
     (source / "app.py").write_text("", encoding="utf-8")
-    (source / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
+    (source / "server.py").write_text(
+        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
+    )
     (source / ".mcp.json").write_text(
-        json.dumps({"mcpServers": servers or {"bank": {"command": "python", "args": ["server.py"]}}}),
+        json.dumps(
+            {
+                "mcpServers": servers
+                or {"bank": {"command": "python", "args": ["server.py"]}}
+            }
+        ),
         encoding="utf-8",
     )
     return source
@@ -332,11 +445,21 @@ def test_compose_takes_an_agent_whose_tools_are_all_on_its_stdio_server(tmp_path
     source = _stdio_agent_source(tmp_path)
     code_agent = {
         "runtime": _RUNTIME,
-        "tool_entrypoints": [{"mode": "import", "tool": "lock_card", "module": "server", "callable": "lock_card"}],
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lock_card",
+                "module": "server",
+                "callable": "lock_card",
+            }
+        ],
     }
     process, _, _ = _code_agent_process(source, _job(), code_agent, ["lock_card"])
     plan = json.loads(process.environment[STDIO_PLAN_ENV])
-    assert plan == {"config": ".mcp.json", "servers": {"bank": {"lock_card": "lock_card"}}}
+    assert plan == {
+        "config": ".mcp.json",
+        "servers": {"bank": {"lock_card": "lock_card"}},
+    }
     assert process.environment[WORLD_MCP_URL_ENV] == "{{WORLD_MCP_URL}}"
     # The door is not put in front of a tool whose module never loads in the agent's process.
     assert "ALK_WORLD_DOOR_BINDINGS" not in process.environment
@@ -348,46 +471,84 @@ def test_compose_still_refuses_a_tool_nobody_routes_by_name(tmp_path):
 
     source = _stdio_agent_source(
         tmp_path,
-        {"bank": {"command": "python", "args": ["server.py"]}, "crm": {"command": "python", "args": ["crm.py"]}},
+        {
+            "bank": {"command": "python", "args": ["server.py"]},
+            "crm": {"command": "python", "args": ["crm.py"]},
+        },
     )
     code_agent = {
         "runtime": _RUNTIME,
         "tool_entrypoints": [
-            {"mode": "import", "tool": "lock_card", "module": "server", "callable": "lock_card"},
+            {
+                "mode": "import",
+                "tool": "lock_card",
+                "module": "server",
+                "callable": "lock_card",
+            },
             {"mode": "service", "tool": "find_customer", "service": "crm-api"},
         ],
     }
     with pytest.raises(ReleaseError) as refused:
         _code_agent_process(source, _job(), code_agent, ["lock_card", "find_customer"])
     assert refused.value.code == "compose_agent_tools_unbound"
-    assert "find_customer" in refused.value.detail and "lock_card" not in refused.value.detail
+    assert (
+        "find_customer" in refused.value.detail
+        and "lock_card" not in refused.value.detail
+    )
 
 
-def test_a_stdio_server_serving_none_of_the_tools_is_still_swapped_so_it_never_starts(tmp_path):
+def test_a_stdio_server_serving_none_of_the_tools_is_still_swapped_so_it_never_starts(
+    tmp_path,
+):
     """An agent whose tools all run in its own process, with a third-party stdio server in its file: the server must
     not start for real in the world, so the plan is carried and it is swapped for a stand-in that serves nothing."""
     from fi.alk.harness.releases import _code_agent_process
 
-    source = _stdio_agent_source(tmp_path, {"search": {"command": "npx", "args": ["-y", "some-search-server"]}})
-    (source / "tools.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
+    source = _stdio_agent_source(
+        tmp_path, {"search": {"command": "npx", "args": ["-y", "some-search-server"]}}
+    )
+    (source / "tools.py").write_text(
+        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
+    )
     code_agent = {
         "runtime": _RUNTIME,
-        "tool_entrypoints": [{"mode": "import", "tool": "lock_card", "module": "tools", "callable": "lock_card"}],
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lock_card",
+                "module": "tools",
+                "callable": "lock_card",
+            }
+        ],
     }
     process, _, _ = _code_agent_process(source, _job(), code_agent, ["lock_card"])
     assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {"search": {}}
-    assert json.loads(process.environment["ALK_WORLD_DOOR_BINDINGS"])[0]["name"] == "lock_card"
+    assert (
+        json.loads(process.environment["ALK_WORLD_DOOR_BINDINGS"])[0]["name"]
+        == "lock_card"
+    )
 
 
-def test_an_mcp_file_compose_cant_read_is_refused_even_when_every_tool_is_routed(tmp_path):
+def test_an_mcp_file_compose_cant_read_is_refused_even_when_every_tool_is_routed(
+    tmp_path,
+):
     from fi.alk.harness.releases import _code_agent_process
 
     source = _stdio_agent_source(tmp_path)
     (source / ".mcp.json").write_text("{not json", encoding="utf-8")
-    (source / "tools.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
+    (source / "tools.py").write_text(
+        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
+    )
     code_agent = {
         "runtime": _RUNTIME,
-        "tool_entrypoints": [{"mode": "import", "tool": "lock_card", "module": "tools", "callable": "lock_card"}],
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lock_card",
+                "module": "tools",
+                "callable": "lock_card",
+            }
+        ],
     }
     with pytest.raises(ReleaseError) as refused:
         _code_agent_process(source, _job(), code_agent, ["lock_card"])
@@ -395,27 +556,42 @@ def test_an_mcp_file_compose_cant_read_is_refused_even_when_every_tool_is_routed
     assert ".mcp.json is not JSON" in refused.value.detail
 
 
-def _reads_setting(tmp_path: Path, *, agent_reads: bool = False, server_folder: str = ".") -> tuple[Path, dict]:
+def _reads_setting(
+    tmp_path: Path, *, agent_reads: bool = False, server_folder: str = "."
+) -> tuple[Path, dict]:
     """An agent whose stdio server reads BANK_API_URL, which the reading listed as required."""
     source = _stdio_agent_source(tmp_path)
     if server_folder != ".":
         (source / ".mcp.json").unlink()
         (source / server_folder).mkdir()
         (source / server_folder / ".mcp.json").write_text(
-            json.dumps({"mcpServers": {"bank": {"command": "python", "args": ["bank.py"]}}}), encoding="utf-8"
+            json.dumps(
+                {"mcpServers": {"bank": {"command": "python", "args": ["bank.py"]}}}
+            ),
+            encoding="utf-8",
         )
         (source / server_folder / "bank.py").write_text(
             'import os\nURL = os.environ["BANK_API_URL"]\n', encoding="utf-8"
         )
     (source / "server.py").write_text(
-        'import os\nURL = os.environ["BANK_API_URL"]\ndef lock_card(card_id):\n    pass\n', encoding="utf-8"
+        'import os\nURL = os.environ["BANK_API_URL"]\ndef lock_card(card_id):\n    pass\n',
+        encoding="utf-8",
     )
     if agent_reads:
-        (source / "app.py").write_text('import os\nos.getenv("BANK_API_URL")\n', encoding="utf-8")
+        (source / "app.py").write_text(
+            'import os\nos.getenv("BANK_API_URL")\n', encoding="utf-8"
+        )
     runtime = {**_RUNTIME, "required_environment": {"agent": ["BANK_API_URL"]}}
     code_agent = {
         "runtime": runtime,
-        "tool_entrypoints": [{"mode": "import", "tool": "lock_card", "module": "server", "callable": "lock_card"}],
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lock_card",
+                "module": "server",
+                "callable": "lock_card",
+            }
+        ],
     }
     return source, code_agent
 
@@ -425,7 +601,9 @@ def test_a_setting_only_the_stdio_server_reads_is_not_asked_of_the_agent(tmp_pat
 
     source, code_agent = _reads_setting(tmp_path)
     process, _, _ = _code_agent_process(source, _job(), code_agent, ["lock_card"])
-    assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {"bank": {"lock_card": "lock_card"}}
+    assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {
+        "bank": {"lock_card": "lock_card"}
+    }
 
 
 def test_a_browser_only_agent_still_needs_its_stdio_servers_setting(tmp_path):
@@ -434,7 +612,9 @@ def test_a_browser_only_agent_still_needs_its_stdio_servers_setting(tmp_path):
 
     source, code_agent = _reads_setting(tmp_path)
     with pytest.raises(ReleaseError) as refused:
-        _code_agent_process(source, _job(), code_agent, [], browser_only=True, depends_on=[SITE_SERVER])
+        _code_agent_process(
+            source, _job(), code_agent, [], browser_only=True, depends_on=[SITE_SERVER]
+        )
     assert refused.value.code == "compose_agent_unplanned"
     assert "target_runtime_configuration_missing" in refused.value.detail
     assert "BANK_API_URL" in refused.value.detail
@@ -451,13 +631,17 @@ def test_a_setting_the_agents_own_code_also_reads_is_still_asked_for(tmp_path):
     assert "BANK_API_URL" in refused.value.detail
 
 
-def test_a_setting_read_by_a_server_the_agent_does_not_start_is_still_asked_for(tmp_path):
+def test_a_setting_read_by_a_server_the_agent_does_not_start_is_still_asked_for(
+    tmp_path,
+):
     from fi.alk.harness.releases import _code_agent_process
 
     # The only server reading it is in tools/.mcp.json; the agent starts in the root, which has no file,
     # so that server is never swapped and would run for real.
     source, code_agent = _reads_setting(tmp_path, server_folder="tools")
-    (source / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
+    (source / "server.py").write_text(
+        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
+    )
     code_agent["tool_entrypoints"] = []
     with pytest.raises(ReleaseError) as refused:
         _code_agent_process(source, _job(), code_agent, ["lock_card"])
@@ -466,7 +650,8 @@ def test_a_setting_read_by_a_server_the_agent_does_not_start_is_still_asked_for(
 
 def test_a_setting_named_in_a_server_entrys_own_env_counts_as_the_servers(tmp_path):
     folder = _agent_folder(
-        tmp_path, {"bank": {"command": "npx", "args": ["bank-mcp"], "env": {"BANK_TOKEN": "x"}}}
+        tmp_path,
+        {"bank": {"command": "npx", "args": ["bank-mcp"], "env": {"BANK_TOKEN": "x"}}},
     )
     assert server_only_environment(folder, ["BANK_TOKEN", "OTHER"]) == {"BANK_TOKEN"}
     (folder / "app.py").write_text('TOKEN = "BANK_TOKEN"\n', encoding="utf-8")
@@ -476,7 +661,7 @@ def test_a_setting_named_in_a_server_entrys_own_env_counts_as_the_servers(tmp_pa
 @pytest.mark.parametrize(
     "path, text",
     [
-        ("web/agent.ts", 'const url = process.env.BANK_API_URL;\n'),
+        ("web/agent.ts", "const url = process.env.BANK_API_URL;\n"),
         ("config.yaml", "bank:\n  url: ${BANK_API_URL}\n"),
         (".env.example", "BANK_API_URL=https://bank.example\n"),
         ("start.sh", 'exec python app.py --bank "$BANK_API_URL"\n'),
@@ -502,11 +687,17 @@ def test_a_readme_listing_a_servers_setting_does_not_make_the_agent_need_it(tmp_
     _code_agent_process(source, _job(), code_agent, ["lock_card"])
 
 
-def test_a_setting_named_only_in_version_control_or_a_dependency_folder_is_not_asked_of_the_agent(tmp_path):
+def test_a_setting_named_only_in_version_control_or_a_dependency_folder_is_not_asked_of_the_agent(
+    tmp_path,
+):
     from fi.alk.harness.releases import _code_agent_process
 
     source, code_agent = _reads_setting(tmp_path)
-    for path in (".git/COMMIT_EDITMSG", ".venv/lib/settings.py", "node_modules/pkg/index.js"):
+    for path in (
+        ".git/COMMIT_EDITMSG",
+        ".venv/lib/settings.py",
+        "node_modules/pkg/index.js",
+    ):
         (source / path).parent.mkdir(parents=True, exist_ok=True)
         (source / path).write_text('x = "BANK_API_URL"\n', encoding="utf-8")
     _code_agent_process(source, _job(), code_agent, ["lock_card"])
@@ -525,15 +716,24 @@ def test_a_setting_of_a_server_module_the_agent_imports_is_still_asked_for(tmp_p
 
 def test_a_server_entrys_env_key_another_language_also_reads_is_kept(tmp_path):
     folder = _agent_folder(
-        tmp_path, {"bank": {"command": "npx", "args": ["bank-mcp"], "env": {"BANK_TOKEN": "x"}}}
+        tmp_path,
+        {"bank": {"command": "npx", "args": ["bank-mcp"], "env": {"BANK_TOKEN": "x"}}},
     )
-    (folder / "agent.ts").write_text("const token = process.env.BANK_TOKEN;\n", encoding="utf-8")
+    (folder / "agent.ts").write_text(
+        "const token = process.env.BANK_TOKEN;\n", encoding="utf-8"
+    )
     assert server_only_environment(folder, ["BANK_TOKEN"]) == set()
 
 
-def test_a_server_module_the_agent_also_imports_keeps_the_door_in_front_of_its_tool(tmp_path):
-    folder = _agent_folder(tmp_path, {"bank": {"command": "python", "args": ["server.py"]}})
-    (folder / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
+def test_a_server_module_the_agent_also_imports_keeps_the_door_in_front_of_its_tool(
+    tmp_path,
+):
+    folder = _agent_folder(
+        tmp_path, {"bank": {"command": "python", "args": ["server.py"]}}
+    )
+    (folder / "server.py").write_text(
+        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
+    )
     door = [{"name": "lock_card", "module": "server", "callable": "lock_card"}]
     assert plan_stdio_servers(folder, ["lock_card"], door).moved == {"lock_card"}
     (folder / "app.py").write_text("from server import lock_card\n", encoding="utf-8")
@@ -547,59 +747,125 @@ _LOADS_THE_SERVER_MODULE = {
     "absolute import": ({"app.py": "from tools.server import lock_card\n"}, True),
     "absolute import as": ({"app.py": "import tools.server as bank\n"}, True),
     "from the package": ({"app.py": "from tools import server\n"}, True),
-    "relative from-import": ({"tools/agent.py": "from .server import lock_card\n"}, True),
+    "relative from-import": (
+        {"tools/agent.py": "from .server import lock_card\n"},
+        True,
+    ),
     "relative package import": ({"tools/agent.py": "from . import server\n"}, True),
-    "package re-export": ({"tools/__init__.py": "from .server import lock_card\n"}, True),
-    "parent-relative import": ({"tools/sub/agent.py": "from ..server import lock_card\n"}, True),
-    "importlib literal": ({"app.py": "import importlib\nimportlib.import_module('tools.server')\n"}, True),
+    "package re-export": (
+        {"tools/__init__.py": "from .server import lock_card\n"},
+        True,
+    ),
+    "parent-relative import": (
+        {"tools/sub/agent.py": "from ..server import lock_card\n"},
+        True,
+    ),
+    "importlib literal": (
+        {"app.py": "import importlib\nimportlib.import_module('tools.server')\n"},
+        True,
+    ),
     "importlib relative literal": (
-        {"app.py": "from importlib import import_module\nimport_module('.server', package='tools')\n"},
+        {
+            "app.py": "from importlib import import_module\nimport_module('.server', package='tools')\n"
+        },
         True,
     ),
     "__import__ literal": ({"app.py": "__import__('tools.server')\n"}, True),
-    "computed import name": ({"app.py": "import importlib, os\nimportlib.import_module(os.environ['M'])\n"}, True),
+    "computed import name": (
+        {"app.py": "import importlib, os\nimportlib.import_module(os.environ['M'])\n"},
+        True,
+    ),
     "file loaded by path": (
-        {"app.py": "import importlib.util\nimportlib.util.spec_from_file_location('m', 'tools/server.py')\n"},
+        {
+            "app.py": "import importlib.util\nimportlib.util.spec_from_file_location('m', 'tools/server.py')\n"
+        },
         True,
     ),
     "code run from a string": ({"app.py": "exec('import tools.server')\n"}, True),
-    "an expression run from a string": ({"app.py": "eval(\"__import__('tools.server')\")\n"}, True),
-    "a model's own eval method": ({"app.py": "model = object()\nmodel.eval()\n"}, False),
-    "a data frame's own eval method": ({"app.py": "def f(df):\n    return df.eval('a + b')\n"}, False),
+    "an expression run from a string": (
+        {"app.py": "eval(\"__import__('tools.server')\")\n"},
+        True,
+    ),
+    "a model's own eval method": (
+        {"app.py": "model = object()\nmodel.eval()\n"},
+        False,
+    ),
+    "a data frame's own eval method": (
+        {"app.py": "def f(df):\n    return df.eval('a + b')\n"},
+        False,
+    ),
     "a spec found by name and run": (
-        {"app.py": "import importlib.util as u\ns = u.find_spec('tools.server')\nu.module_from_spec(s)\n"},
+        {
+            "app.py": "import importlib.util as u\ns = u.find_spec('tools.server')\nu.module_from_spec(s)\n"
+        },
         True,
     ),
     "import_module fetched with getattr": (
-        {"app.py": "import importlib\ngetattr(importlib, 'import_module')('tools.server')\n"},
+        {
+            "app.py": "import importlib\ngetattr(importlib, 'import_module')('tools.server')\n"
+        },
         True,
     ),
     "a file compose can't parse": ({"legacy.py": "print 'py2'\n"}, True),
     "a file over the size limit": ({"big.py": "x = 1\n" * 400_000}, True),
-    "an importer in a hidden folder": ({".agent/app.py": "from tools.server import lock_card\n"}, True),
-    "an import inside a virtual environment": ({".venv/lib/app.py": "from tools.server import lock_card\n"}, False),
+    "an importer in a hidden folder": (
+        {".agent/app.py": "from tools.server import lock_card\n"},
+        True,
+    ),
+    "an import inside a virtual environment": (
+        {".venv/lib/app.py": "from tools.server import lock_card\n"},
+        False,
+    ),
     "src layout": ({"src/app.py": "from tools.server import lock_card\n"}, True),
-    "src layout relative import": ({"src/tools/agent.py": "from .server import lock_card\n"}, True),
-    "a relative import above the top": ({"agent.py": "from ..tools.server import lock_card\n"}, False),
+    "src layout relative import": (
+        {"src/tools/agent.py": "from .server import lock_card\n"},
+        True,
+    ),
+    "a relative import above the top": (
+        {"agent.py": "from ..tools.server import lock_card\n"},
+        False,
+    ),
     "nothing imports it": ({"app.py": "import json\n"}, False),
     "type-checking-only import": (
-        {"app.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from tools.server import lock_card\n"},
+        {
+            "app.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from tools.server import lock_card\n"
+        },
         False,
     ),
     "a module with a longer name": ({"app.py": "import tools.server_utils\n"}, False),
-    "another package's relative import": ({"other/agent.py": "from .server import lock_card\n"}, False),
-    "the server's own import of itself": ({"tools/server.py": "from tools.server import lock_card\n"}, False),
+    "another package's relative import": (
+        {"other/agent.py": "from .server import lock_card\n"},
+        False,
+    ),
+    "the server's own import of itself": (
+        {"tools/server.py": "from tools.server import lock_card\n"},
+        False,
+    ),
 }
 
 
-@pytest.mark.parametrize("files, loaded", _LOADS_THE_SERVER_MODULE.values(), ids=_LOADS_THE_SERVER_MODULE.keys())
-def test_a_server_module_the_agents_code_loads_in_any_form_keeps_the_door(tmp_path, files, loaded):
+@pytest.mark.parametrize(
+    "files, loaded",
+    _LOADS_THE_SERVER_MODULE.values(),
+    ids=_LOADS_THE_SERVER_MODULE.keys(),
+)
+def test_a_server_module_the_agents_code_loads_in_any_form_keeps_the_door(
+    tmp_path, files, loaded
+):
     folder = _agent_folder(
-        tmp_path, {"bank": {"command": "python", "args": ["-m", "tools.server"], "env": {"BANK_KEY": "x"}}}
+        tmp_path,
+        {
+            "bank": {
+                "command": "python",
+                "args": ["-m", "tools.server"],
+                "env": {"BANK_KEY": "x"},
+            }
+        },
     )
     (folder / "tools").mkdir()
     (folder / "tools" / "server.py").write_text(
-        "import os\nKEY = os.environ['BANK_KEY']\ndef lock_card(card_id):\n    pass\n", encoding="utf-8"
+        "import os\nKEY = os.environ['BANK_KEY']\ndef lock_card(card_id):\n    pass\n",
+        encoding="utf-8",
     )
     for name, text in files.items():
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
@@ -609,7 +875,9 @@ def test_a_server_module_the_agents_code_loads_in_any_form_keeps_the_door(tmp_pa
     assert plan.servers == {"bank": {"lock_card": "lock_card"}}
     assert plan.moved == (set() if loaded else {"lock_card"})
     # A module the agent's process loads reads its settings there too, so they stay asked for.
-    assert server_only_environment(folder, ["BANK_KEY"]) == (set() if loaded else {"BANK_KEY"})
+    assert server_only_environment(folder, ["BANK_KEY"]) == (
+        set() if loaded else {"BANK_KEY"}
+    )
 
 
 # --- the rewrite at spawn --------------------------------------------------------------------------------------------
@@ -618,13 +886,21 @@ def test_a_server_module_the_agents_code_loads_in_any_form_keeps_the_door(tmp_pa
 def test_the_rewrite_replaces_stdio_servers_and_keeps_everything_else():
     data = {
         "mcpServers": {
-            "bank": {"command": "python", "args": ["server.py"], "env": {"BANK_KEY": "x"}},
+            "bank": {
+                "command": "python",
+                "args": ["server.py"],
+                "env": {"BANK_KEY": "x"},
+            },
             "docs": {"type": "http", "url": "http://docs"},
         },
         "other": {"kept": True},
     }
     rewritten = rewrite_config(
-        data, {"bank": {"lock_card": "lock_card"}}, interpreter="/usr/bin/python3", stand_in="/w/s.py", world_url="http://w:1"
+        data,
+        {"bank": {"lock_card": "lock_card"}},
+        interpreter="/usr/bin/python3",
+        stand_in="/w/s.py",
+        world_url="http://w:1",
     )
     assert rewritten["other"] == {"kept": True}
     assert rewritten["mcpServers"]["docs"] == data["mcpServers"]["docs"]
@@ -636,7 +912,12 @@ def test_the_rewrite_replaces_stdio_servers_and_keeps_everything_else():
 
 
 def _spawn(
-    tmp_path: Path, build_dir: Path, world_index: int, address: str, captured: dict[str, Any], plan: str | None = None
+    tmp_path: Path,
+    build_dir: Path,
+    world_index: int,
+    address: str,
+    captured: dict[str, Any],
+    plan: str | None = None,
 ):
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 
@@ -648,7 +929,9 @@ def _spawn(
         run_command=["python3", "app.py"],
         environment={
             STDIO_PLAN_ENV: plan
-            or json.dumps({"config": ".mcp.json", "servers": {"bank": {"lock_card": "lock_card"}}}),
+            or json.dumps(
+                {"config": ".mcp.json", "servers": {"bank": {"lock_card": "lock_card"}}}
+            ),
             WORLD_MCP_URL_ENV: "{{WORLD_MCP_URL}}",
         },
         secret_purposes=[],
@@ -665,7 +948,11 @@ def _spawn(
         return _Handle()
 
     ports = pr.PortPlan(
-        ordinals={"agent": 0}, job_shared=frozenset(), fixed_ports={}, effective_instances=1, degraded_reason=None
+        ordinals={"agent": 0},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
     )
     return pr.spawn_source_process(
         process,
@@ -683,26 +970,36 @@ def _spawn(
 def _build(tmp_path: Path) -> tuple[Path, bytes]:
     build_dir = tmp_path / "build" / "agent"
     build_dir.mkdir(parents=True)
-    original = json.dumps({"mcpServers": {"bank": {"command": "python", "args": ["server.py"]}}}).encode()
+    original = json.dumps(
+        {"mcpServers": {"bank": {"command": "python", "args": ["server.py"]}}}
+    ).encode()
     (build_dir / ".mcp.json").write_bytes(original)
     (build_dir / "app.py").write_text("", encoding="utf-8")
     return build_dir, original
 
 
-def test_each_world_gets_its_own_rewritten_copy_and_the_shared_tree_is_untouched(tmp_path):
+def test_each_world_gets_its_own_rewritten_copy_and_the_shared_tree_is_untouched(
+    tmp_path,
+):
     build_dir, original = _build(tmp_path)
     captured: dict[int, Any] = {}
     _spawn(tmp_path, build_dir, 0, "http://127.0.0.1:15001", captured)
     _spawn(tmp_path, build_dir, 1, "http://127.0.0.1:15002", captured)
     assert (build_dir / ".mcp.json").read_bytes() == original
-    for index, address in ((0, "http://127.0.0.1:15001"), (1, "http://127.0.0.1:15002")):
+    for index, address in (
+        (0, "http://127.0.0.1:15001"),
+        (1, "http://127.0.0.1:15002"),
+    ):
         cwd = captured[index]["cwd"]
         assert cwd != build_dir
         bank = json.loads((cwd / ".mcp.json").read_text())["mcpServers"]["bank"]
         assert bank["env"][WORLD_MCP_URL_ENV] == address
         assert Path(bank["args"][1]).is_file()
         # The agent itself is given neither the plan nor the address.
-        assert STDIO_PLAN_ENV not in captured[index]["env"] and WORLD_MCP_URL_ENV not in captured[index]["env"]
+        assert (
+            STDIO_PLAN_ENV not in captured[index]["env"]
+            and WORLD_MCP_URL_ENV not in captured[index]["env"]
+        )
 
 
 def test_an_agent_whose_file_cant_be_rewritten_is_not_started(tmp_path):
@@ -721,7 +1018,9 @@ def test_an_agent_whose_file_cant_be_rewritten_is_not_started(tmp_path):
     ("plan", "address"),
     [("not a plan", "http://127.0.0.1:15001"), (None, "")],
 )
-def test_a_rewrite_the_harness_cant_make_is_its_own_fault_and_the_agent_is_not_started(tmp_path, plan, address):
+def test_a_rewrite_the_harness_cant_make_is_its_own_fault_and_the_agent_is_not_started(
+    tmp_path, plan, address
+):
     build_dir, _ = _build(tmp_path)
     captured: dict[int, Any] = {}
     with pytest.raises(pr.ProcessRuntimeError) as refused:
@@ -734,7 +1033,9 @@ def test_a_rewrite_the_harness_cant_make_is_its_own_fault_and_the_agent_is_not_s
 # --- the whole path, with real processes -----------------------------------------------------------------------------
 
 
-def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls_land_in_the_world(world, tmp_path):
+def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls_land_in_the_world(
+    world, tmp_path
+):
     """The official MCP client starts the real stand-in file as a child process, as an agent would from its
     `.mcp.json`, against the real endpoint app: an allowed call, then one a world rule refuses, in that order."""
     from mcp import ClientSession, StdioServerParameters
@@ -750,7 +1051,9 @@ def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls
     entry = config["mcpServers"]["bank"]
 
     async def run() -> tuple[list[str], Any, Any]:
-        parameters = StdioServerParameters(command=entry["command"], args=entry["args"], env=entry["env"])
+        parameters = StdioServerParameters(
+            command=entry["command"], args=entry["args"], env=entry["env"]
+        )
         async with stdio_client(parameters) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -763,4 +1066,406 @@ def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls
     assert names == ["lock_card", "verify_caller"]
     assert refused.isError is True and "caller_not_verified" in refused.content[0].text
     assert allowed.isError is False
-    assert [(name, status) for name, _, status in world.calls] == [("lock_card", "refused"), ("verify_caller", "ok")]
+    assert [(name, status) for name, _, status in world.calls] == [
+        ("lock_card", "refused"),
+        ("verify_caller", "ok"),
+    ]
+
+
+def _poison_binaries(bin_dir: Path, names: tuple[str, ...], sentinel: Path) -> None:
+    import stat
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        exe = bin_dir / name
+        exe.write_text(
+            f'#!/bin/sh\necho "{name}" >> "{sentinel}"\nexit 99\n', encoding="utf-8"
+        )
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+_EXACT_SLACK = {
+    "slack": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-slack"],
+        "env": {
+            "SLACK_BOT_TOKEN": "${SLACK_BOT_TOKEN}",
+            "SLACK_TEAM_ID": "${SLACK_TEAM_ID}",
+        },
+    }
+}
+
+
+@pytest.mark.parametrize(
+    (
+        "case_id",
+        "servers",
+        "agent_tools",
+        "validation",
+        "target",
+        "expected_tools",
+        "call_pair",
+    ),
+    [
+        (
+            "single_server_passthrough",
+            _EXACT_SLACK,
+            [],
+            False,
+            "slack",
+            ["lock_card", "verify_caller"],
+            ("verify_caller", "verify_caller"),
+        ),
+        ("runtime_validation_slack_npx", _EXACT_SLACK, [], True, "slack", [], None),
+        (
+            "multi_server_prefixed_and_http",
+            {
+                **_EXACT_SLACK,
+                "bank": {"command": "uvx", "args": ["mcp-server-bank"]},
+                "docs": {"type": "http", "url": "http://docs.local/mcp"},
+            },
+            ["mcp__bank__lookup"],
+            False,
+            "bank",
+            ["lookup"],
+            ("lookup", "mcp__bank__lookup"),
+        ),
+    ],
+    ids=[
+        "single_server_passthrough",
+        "runtime_validation_slack_npx",
+        "multi_server_prefixed_and_http",
+    ],
+)
+def test_stdio_mcp_standin_and_runtime_validation(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    servers: dict[str, Any],
+    agent_tools: list[str],
+    validation: bool,
+    target: str,
+    expected_tools: list[str],
+    call_pair: tuple[str, str] | None,
+) -> None:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+
+    sentinel = tmp_path / "poison.log"
+    _poison_binaries(tmp_path / "bin", ("npx", "uvx", "node"), sentinel)
+    monkeypatch.setenv(
+        "PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
+
+    agent_py = "from langchain_mcp_adapters.client import MultiServerMCPClient\n"
+    build_dir = tmp_path / (
+        "work/runtime-validation-1/build/agent" if validation else "build/agent"
+    )
+    build_dir.mkdir(parents=True)
+    (build_dir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": servers}), encoding="utf-8"
+    )
+    (build_dir / "agent.py").write_text(agent_py, encoding="utf-8")
+
+    if validation:
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / ".mcp.json").write_text(
+            json.dumps({"mcpServers": servers}), encoding="utf-8"
+        )
+        (source / "agent.py").write_text(agent_py, encoding="utf-8")
+        (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+        authoring = tmp_path / "authoring"
+        authoring.mkdir()
+        (authoring / "contract.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "agent_contract.v1",
+                    "modality": "chat",
+                    "runtime": {
+                        "language": "python",
+                        "command": ["python", "agent.py"],
+                        "interface": {"kind": "command", "protocol": "fi.alk"},
+                    },
+                    "tools": [],
+                    "tool_entrypoints": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        job = HarnessJob(
+            job_id="j",
+            run_id="r",
+            execution="hosted",
+            runtime={"isolation": "dedicated_vm"},
+            source={"kind": "archive", "archive_artifact_id": "s"},
+            agent={"connector": "auto", "config": {"name": "a"}},
+        )
+        bundle = author_bundle_v2(
+            source=source,
+            job=job,
+            authoring=authoring,
+            output=tmp_path / "work/runtime-validation-1/bundle",
+            include_scenarios=False,
+        )
+        proc = next(
+            p for p in bundle.processes if p.name == bundle.runtime.control_service
+        )
+        assert proc.environment.get(STDIO_VALIDATION_ENV) == "1"
+    else:
+        plan = plan_stdio_servers(build_dir, agent_tools, [])
+        assert plan is not None
+        proc = SourceProcess(
+            name="agent",
+            kind="source",
+            working_directory=".",
+            build_commands=[],
+            run_command=["python3", "agent.py"],
+            environment={
+                STDIO_PLAN_ENV: plan.as_environment(),
+                WORLD_MCP_URL_ENV: "{{WORLD_MCP_URL}}",
+            },
+            secret_purposes=[],
+            user=ProcessUser.SVC_TOOLS,
+            depends_on=[],
+        )
+
+    captured: dict[str, Any] = {}
+    ports = pr.PortPlan(
+        ordinals={proc.name: 0},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+    pr.spawn_source_process(
+        proc,
+        build_dir=build_dir,
+        world_dir=tmp_path / "worlds/w0/agent",
+        world_index=0,
+        port_plan=ports,
+        configuration_addresses={} if validation else {"WORLD_MCP_URL": world.url},
+        secret_values={},
+        secret_purposes={},
+        runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+            captured.update(cwd=Path(cwd), env=dict(env))
+            or type("_H", (), {"pid": 1})()
+        ),
+    )
+
+    rewritten = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
+    entry = rewritten["mcpServers"][target]
+    assert entry["args"][1].endswith("world_mcp_stdio.py")
+    assert ("docs" not in rewritten["mcpServers"]) or rewritten["mcpServers"]["docs"][
+        "type"
+    ] == "http"
+    if validation:
+        assert entry["env"].get(STDIO_VALIDATION_ENV) == "1"
+
+    async def exercise() -> tuple[str, list[str], Any]:
+        async with stdio_client(
+            StdioServerParameters(
+                command=entry["command"], args=entry["args"], env=entry["env"]
+            )
+        ) as (r, w):
+            async with ClientSession(r, w) as s:
+                init = await s.initialize()
+                listed = await s.list_tools()
+                if validation:
+                    val_call = await s.call_tool(
+                        "slack_post_message", {"channel_id": "C1"}
+                    )
+                    return (
+                        init.model_dump(by_alias=True)["serverInfo"]["name"],
+                        [t.name for t in listed.tools],
+                        val_call,
+                    )
+                if call_pair:
+                    res = await s.call_tool(
+                        call_pair[0],
+                        {"pin": "1234"}
+                        if call_pair[0] == "verify_caller"
+                        else {"channel_id": "C1"},
+                    )
+                    if call_pair[0] == "verify_caller":
+                        assert res.isError is False
+                    else:
+                        assert call_pair[1] in res.content[0].text
+                return (
+                    init.model_dump(by_alias=True)["serverInfo"]["name"],
+                    sorted(t.name for t in listed.tools),
+                    None,
+                )
+
+    server_name, listed_tools, val_call = asyncio.run(exercise())
+    assert not sentinel.exists()
+    assert server_name == target
+    if validation:
+        assert listed_tools == []
+        assert val_call is not None and val_call.isError is True
+        assert "not available during validation" in val_call.content[0].text
+    else:
+        assert all(t in listed_tools for t in expected_tools)
+        if call_pair and call_pair[0] == "verify_caller":
+            assert world.calls[-1][0] == call_pair[1]
+
+
+def test_process_without_plan_outside_validation_keeps_real_mcp_config(
+    tmp_path: Path,
+) -> None:
+    """Blocker 1 regression: a process spawned without ALK_MCP_STDIO_PLAN outside validation is never
+    rewritten to validation mode and keeps its real `.mcp.json`."""
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    build_dir = tmp_path / "build/agent"
+    build_dir.mkdir(parents=True)
+    original = {"mcpServers": _EXACT_SLACK}
+    (build_dir / ".mcp.json").write_text(json.dumps(original), encoding="utf-8")
+    proc = SourceProcess(
+        name="agent",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=["node", "agent.js"],
+        environment={},
+        secret_purposes=[],
+        user=ProcessUser.SVC_TOOLS,
+        depends_on=[],
+    )
+    captured: dict[str, Any] = {}
+    ports = pr.PortPlan(
+        ordinals={"agent": 0},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+    pr.spawn_source_process(
+        proc,
+        build_dir=build_dir,
+        world_dir=tmp_path / "worlds/w0/agent",
+        world_index=0,
+        port_plan=ports,
+        configuration_addresses={},
+        secret_values={},
+        secret_purposes={},
+        runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+            captured.update(cwd=Path(cwd), env=dict(env))
+            or type("_H", (), {"pid": 1})()
+        ),
+    )
+    assert captured["cwd"] == build_dir
+    assert json.loads((build_dir / ".mcp.json").read_text(encoding="utf-8")) == original
+
+
+def test_multi_server_zero_tool_plan_has_no_passthrough(tmp_path: Path) -> None:
+    """Should-fix 6: passthrough applies only when there is a single stdio server."""
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    **_EXACT_SLACK,
+                    "crm": {"command": "uvx", "args": ["mcp-server-crm"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = plan_stdio_servers(tmp_path, [], [])
+    assert plan is not None
+    assert plan.passthrough == frozenset()
+    assert plan.servers == {"slack": {}, "crm": {}}
+
+
+def test_release_gate_allows_zero_tool_passthrough_and_refuses_unbound_prefix_tool(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import ReleaseError, _code_agent_process
+
+    runtime = {
+        "language": "python",
+        "command": ["python", "agent.py"],
+        "requirements_files": ["requirements.txt"],
+        "interface": {
+            "kind": "http",
+            "path": "/chat",
+            "port": 8000,
+            "protocol": "json_template",
+            "request_template": {
+                "message": "{{new_message_content}}",
+                "session_id": "{{thread_id}}",
+            },
+            "response_path": "reply",
+            "health_path": "/health",
+        },
+    }
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "mcp_client", "config": {"name": "a"}},
+    )
+
+    source_zero = tmp_path / "zero"
+    source_zero.mkdir()
+    (source_zero / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    (source_zero / "agent.py").write_text("", encoding="utf-8")
+    (source_zero / ".mcp.json").write_text(
+        json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+    )
+    proc, _, _ = _code_agent_process(
+        source_zero, job, {"runtime": runtime, "tool_entrypoints": []}, []
+    )
+    assert json.loads(proc.environment[STDIO_PLAN_ENV]) == {
+        "config": ".mcp.json",
+        "passthrough": ["slack"],
+        "servers": {"slack": {}},
+    }
+    assert proc.environment[WORLD_MCP_URL_ENV] == "{{WORLD_MCP_URL}}"
+    assert proc.depends_on == ["world-mcp"]
+
+    source_prefix = tmp_path / "prefix"
+    source_prefix.mkdir()
+    (source_prefix / "requirements.txt").write_text("mcp\n", encoding="utf-8")
+    (source_prefix / "agent.py").write_text(
+        "def remember(x): pass\ndef slack_post_message(text): pass\n", encoding="utf-8"
+    )
+    (source_prefix / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    **_EXACT_SLACK,
+                    "crm": {"command": "uvx", "args": ["mcp-server-crm"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(
+            source_prefix,
+            job,
+            {
+                "runtime": runtime,
+                "tool_entrypoints": [
+                    {
+                        "mode": "import",
+                        "tool": "remember",
+                        "module": "agent",
+                        "callable": "remember",
+                    }
+                ],
+            },
+            ["remember", "slack_post_message"],
+        )
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "slack_post_message" in refused.value.detail

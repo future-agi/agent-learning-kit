@@ -903,7 +903,9 @@ class _SourceSchemaArtifact:
 
     relative_path: str
     sql: str
-    is_postgres_ddl: bool = False  # already PostgreSQL DDL; never re-read through SQLite
+    is_postgres_ddl: bool = (
+        False  # already PostgreSQL DDL; never re-read through SQLite
+    )
 
 
 _CREATED_TABLE = re.compile(
@@ -1099,7 +1101,14 @@ def _alembic_versions_candidates(
     return unique
 
 
-_POSTGRES_STORE_MARKERS = ("postgres", "psycopg", "asyncpg", "pgsql", "postgis", "pgvector")
+_POSTGRES_STORE_MARKERS = (
+    "postgres",
+    "psycopg",
+    "asyncpg",
+    "pgsql",
+    "postgis",
+    "pgvector",
+)
 
 
 def _store_kind(contract: dict[str, Any] | None) -> str:
@@ -1192,9 +1201,9 @@ def _postgres_schema_sql(
     """
     schema_sql = "\n".join(artifact.sql for artifact in source_schemas)
     kind = _store_kind(contract)
-    if (source_schemas and all(artifact.is_postgres_ddl for artifact in source_schemas)) or (
-        "sqlite" not in kind.lower()
-    ):
+    if (
+        source_schemas and all(artifact.is_postgres_ddl for artifact in source_schemas)
+    ) or ("sqlite" not in kind.lower()):
         return schema_sql
     with tempfile.TemporaryDirectory() as scratch:
         database = Path(scratch) / "source-schema.sqlite"
@@ -1639,12 +1648,18 @@ def _plan_python(
                     if grp in selected_groups and isinstance(items, list):
                         dep_entries.extend(str(d) for d in items if isinstance(d, str))
             if any(
-                re.match(r"^qwen[-_]agent(?:\s|\[|[<>=!~@;]|$)", dep.strip(), re.IGNORECASE)
+                re.match(
+                    r"^qwen[-_]agent(?:\s|\[|[<>=!~@;]|$)", dep.strip(), re.IGNORECASE
+                )
                 for dep in dep_entries
             ):
                 commands.append(
                     [
-                        *(["uv", "pip"] if version else [".venv/bin/python", "-m", "pip"]),
+                        *(
+                            ["uv", "pip"]
+                            if version
+                            else [".venv/bin/python", "-m", "pip"]
+                        ),
                         "install",
                         *(["--python", ".venv/bin/python"] if version else []),
                         "soundfile",
@@ -1778,7 +1793,14 @@ _COREPACK_ENV = (
     "COREPACK_DEFAULT_TO_LATEST=0",
 )
 # Pinned npm keeps the byte-identical v1 argv so already-sealed bundles stay recognized.
-_NPM_INSTALL = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
+_NPM_INSTALL = [
+    "env",
+    "COREPACK_ENV_FILE=0",
+    "corepack",
+    "npm",
+    "ci",
+    "--ignore-scripts",
+]
 _NPM_INSTALL_UNPINNED = [*_COREPACK_ENV, "corepack", "npm", "ci", "--ignore-scripts"]
 # Unpinned pnpm installs use the image's bundled Corepack pnpm version; repos with older lockfile
 # formats (e.g. pnpm 8 lockfile v6) should pin an exact packageManager in package.json.
@@ -1858,7 +1880,19 @@ _NODE_BIN_PREFIX = "./node_modules/.bin/"
 # Reject shells, interpreters, and package-manager/downloader wrappers early at plan time so
 # non-bin commands fail with runtime_node_command_required instead of rewriting to .bin/<name>.
 _NODE_BIN_DENYLIST = frozenset(
-    {"node", "npm", "pnpm", "yarn", "npx", "corepack", "env", "sh", "bash", "dlx", "bunx"}
+    {
+        "node",
+        "npm",
+        "pnpm",
+        "yarn",
+        "npx",
+        "corepack",
+        "env",
+        "sh",
+        "bash",
+        "dlx",
+        "bunx",
+    }
 )
 _NODE_LAUNCHER_HEADS = frozenset({"node", "npm", "pnpm", "yarn", "npx"})
 _NODE_PIN_RE = re.compile(
@@ -1972,21 +2006,17 @@ def _offline_uv_run_command(command: Sequence[str]) -> list[str]:
     while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "--":
         flag = tokens[idx].partition("=")[0]
         flags.add(flag)
-        if (
-            "=" not in tokens[idx]
-            and flag
-            in {
-                "--python",
-                "-p",
-                "--project",
-                "--directory",
-                "--with",
-                "--extra",
-                "--group",
-                "--package",
-                "--env-file",
-            }
-        ):
+        if "=" not in tokens[idx] and flag in {
+            "--python",
+            "-p",
+            "--project",
+            "--directory",
+            "--with",
+            "--extra",
+            "--group",
+            "--package",
+            "--env-file",
+        }:
             idx += 2
         else:
             idx += 1
@@ -2023,7 +2053,11 @@ def _node_command_body(command: Sequence[str]) -> tuple[str, int] | None:
     if Path(tokens[0]).name == "npx":
         if tokens[1:2] == ["tsx"]:
             return ("tsx", 2)
-        if len(tokens) >= 3 and tokens[1] in {"--no-install", "--no"} and tokens[2] == "tsx":
+        if (
+            len(tokens) >= 3
+            and tokens[1] in {"--no-install", "--no"}
+            and tokens[2] == "tsx"
+        ):
             return ("tsx", 3)
     if tokens[:3] == ["pnpm", "exec", "tsx"]:
         return ("tsx", 3)
@@ -2066,8 +2100,7 @@ def _is_node(language: str, command: Sequence[str]) -> bool:
             (
                 bool(command)
                 and (
-                    command[0] in _NODE_LAUNCHER_HEADS
-                    or Path(command[0]).name == "npx"
+                    command[0] in _NODE_LAUNCHER_HEADS or Path(command[0]).name == "npx"
                 )
             )
             or _is_node_command(command)
@@ -2163,8 +2196,12 @@ def _check_node_options_environment(process: SourceProcess) -> None:
     NODE_OPTIONS for scripts; the process environment carries the agent's value (alk.yaml
     runtime.environment, a config file's values) to the spawn: both get the argv check. A path
     preload or a quote is refused too, since sealing keeps only the files the command names."""
+
     def _is_node_options_key(name: str) -> bool:
-        return name == "NODE_OPTIONS" or name.lower().replace("-", "_") == "npm_config_node_options"
+        return (
+            name == "NODE_OPTIONS"
+            or name.lower().replace("-", "_") == "npm_config_node_options"
+        )
 
     for resource in process.config_files.values():
         for key in resource.secret_aliases:
@@ -2173,16 +2210,22 @@ def _check_node_options_environment(process: SourceProcess) -> None:
                     f"{key} (secret)", "", "a secret's value cannot be checked at seal"
                 )
     entries: list[tuple[str, str]] = [
-        (key, value) for key, value in process.environment.items() if _is_node_options_key(key) and value
+        (key, value)
+        for key, value in process.environment.items()
+        if _is_node_options_key(key) and value
     ]
     for resource in process.config_files.values():
         entries.extend(
-            (key, value) for key, value in resource.values.items() if _is_node_options_key(key) and value
+            (key, value)
+            for key, value in resource.values.items()
+            if _is_node_options_key(key) and value
         )
     for key, value in entries:
         if any(char in value for char in "\"'\\"):
             # Node's NODE_OPTIONS quoting differs from a shell's: refuse it rather than guess the split.
-            raise _node_option_unsupported(f"{key} (quoting)", "", "use plain space-separated options")
+            raise _node_option_unsupported(
+                f"{key} (quoting)", "", "use plain space-separated options"
+            )
         tokens = value.split()
         for index, role, _value in _node_startup_operands(["node", *tokens], key):
             raise _node_option_unsupported(
@@ -2256,7 +2299,9 @@ def _node_local_bin_argv(command: Sequence[str]) -> list[str]:
     return [f"{_NODE_BIN_PREFIX}{command[0]}", *command[1:]]
 
 
-def _node_script_run_argv(manager: str, script: str, rest: Sequence[str], *, yarn_berry: bool) -> list[str]:
+def _node_script_run_argv(
+    manager: str, script: str, rest: Sequence[str], *, yarn_berry: bool
+) -> list[str]:
     yarn_env: tuple[str, ...] = ()
     if manager == "yarn":
         yarn_env = (
@@ -2397,7 +2442,9 @@ def _node_run_command(
             )
         return _node_local_bin_argv(rest)
 
-    if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(head.removeprefix(_NODE_BIN_PREFIX)):
+    if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
+        head.removeprefix(_NODE_BIN_PREFIX)
+    ):
         return list(command)
 
     # node_modules/.bin is populated during the install build step (lockfiles do not carry full bin
@@ -2444,7 +2491,10 @@ def _check_yarnrc_plugins(root: Path, source: Path) -> None:
                     raise BundleAuthorError(
                         "runtime_node_yarn_plugins_unsupported: .yarnrc.yml plugins execute code at install time"
                     )
-                if "injectEnvironmentFiles" in doc and doc.get("injectEnvironmentFiles") != []:
+                if (
+                    "injectEnvironmentFiles" in doc
+                    and doc.get("injectEnvironmentFiles") != []
+                ):
                     raise BundleAuthorError(
                         "runtime_node_yarn_env_files_unsupported: .yarnrc.yml injectEnvironmentFiles injects unchecked environment variables"
                     )
@@ -2508,10 +2558,17 @@ def _check_pnpm_node_version(
                     raise BundleAuthorError("runtime_node_manifest_invalid") from exc
                 for line in text.splitlines():
                     stripped = line.strip()
-                    if not stripped or stripped.startswith(("#", ";")) or "=" not in stripped:
+                    if (
+                        not stripped
+                        or stripped.startswith(("#", ";"))
+                        or "=" not in stripped
+                    ):
                         continue
                     key, val = stripped.split("=", 1)
-                    if key.strip().lower() in {"use-node-version", "usenodeversion"} and val.strip().strip("\"'"):
+                    if key.strip().lower() in {
+                        "use-node-version",
+                        "usenodeversion",
+                    } and val.strip().strip("\"'"):
                         raise BundleAuthorError(err)
 
 
@@ -2575,13 +2632,21 @@ def _node_workspace_root(
         # Check strictly between member (inclusive) and ws_root (exclusive): no nested lockfiles or workspace yamls.
         cur = member
         while cur != ws_root:
-            if (cur / "pnpm-workspace.yaml").exists() or (cur / "pnpm-workspace.yaml").is_symlink():
+            if (cur / "pnpm-workspace.yaml").exists() or (
+                cur / "pnpm-workspace.yaml"
+            ).is_symlink():
                 raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-            if any((cur / name).exists() or (cur / name).is_symlink() for name in _NODE_ALL_LOCKS):
+            if any(
+                (cur / name).exists() or (cur / name).is_symlink()
+                for name in _NODE_ALL_LOCKS
+            ):
                 raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
             cur = cur.parent
         ws_manifest_path = ws_root / "package.json"
-        if ws_manifest_path.is_symlink() or not ws_manifest_path.resolve().is_relative_to(source):
+        if (
+            ws_manifest_path.is_symlink()
+            or not ws_manifest_path.resolve().is_relative_to(source)
+        ):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
         if ws_pkg is None:
             raise BundleAuthorError(
@@ -2594,9 +2659,13 @@ def _node_workspace_root(
         for parent in ws_root.parents:
             if not parent.is_relative_to(source):
                 break
-            if (parent / "pnpm-workspace.yaml").exists() or (parent / "pnpm-workspace.yaml").is_symlink() or (
-                not ws_has_supported_lock
-                and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+            if (
+                (parent / "pnpm-workspace.yaml").exists()
+                or (parent / "pnpm-workspace.yaml").is_symlink()
+                or (
+                    not ws_has_supported_lock
+                    and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+                )
             ):
                 raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
             if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
@@ -2612,9 +2681,13 @@ def _node_workspace_root(
     for parent in member.parents:
         if not parent.is_relative_to(source):
             break
-        if (parent / "pnpm-workspace.yaml").exists() or (parent / "pnpm-workspace.yaml").is_symlink() or (
-            not has_supported_lock
-            and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+        if (
+            (parent / "pnpm-workspace.yaml").exists()
+            or (parent / "pnpm-workspace.yaml").is_symlink()
+            or (
+                not has_supported_lock
+                and any((parent / name).exists() for name in _NODE_PARENT_LOCKS)
+            )
         ):
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
         if (parent / "package.json").is_file() and "workspaces" in _node_manifest(
@@ -2646,6 +2719,7 @@ def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile."""
     from .instrumentation_evidence import names_workspace_member
+
     command = list(kwargs.get("run_override") or [])
     if (
         kwargs.get("extras")
@@ -2724,7 +2798,9 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
         if pnpm_ws.is_symlink() or not pnpm_ws.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
-        ws_doc = ws_pnpm_doc if ws_pnpm_doc is not None else _load_node_yaml_mapping(pnpm_ws)
+        ws_doc = (
+            ws_pnpm_doc if ws_pnpm_doc is not None else _load_node_yaml_mapping(pnpm_ws)
+        )
         if "configDependencies" in ws_doc:
             raise BundleAuthorError(
                 "runtime_node_pnpm_config_dependencies_unsupported: pnpm configDependencies can run install-time code"
@@ -2756,10 +2832,16 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
-    run_command = _node_run_command(command, lock_manager, member_manifest, yarn_berry=yarn_berry)
+    run_command = _node_run_command(
+        command, lock_manager, member_manifest, yarn_berry=yarn_berry
+    )
     if run_command[:1] == ["node"]:
         _node_startup_files(member, run_command)
-    elif member != ws_root and run_command and run_command[0].startswith(_NODE_BIN_PREFIX):
+    elif (
+        member != ws_root
+        and run_command
+        and run_command[0].startswith(_NODE_BIN_PREFIX)
+    ):
         member_depth = len(member.relative_to(ws_root).parts)
         bin_name = run_command[0].removeprefix(_NODE_BIN_PREFIX)
         run_command = [
@@ -2788,16 +2870,18 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     workspace_required_files: list[str] = []
     if is_workspace:
         try:
-            workspace_build_steps, workspace_required_files = plan_node_workspace_compile(
-                source,
-                ws_root,
-                ws_manifest,
-                ws_spec,
-                member,
-                member_manifest,
-                load_manifest=_node_manifest,
-                source_process_wrapper=_SOURCE_PROCESS_WRAPPER,
-                node_workspace_bin=_NODE_WORKSPACE_BIN,
+            workspace_build_steps, workspace_required_files = (
+                plan_node_workspace_compile(
+                    source,
+                    ws_root,
+                    ws_manifest,
+                    ws_spec,
+                    member,
+                    member_manifest,
+                    load_manifest=_node_manifest,
+                    source_process_wrapper=_SOURCE_PROCESS_WRAPPER,
+                    node_workspace_bin=_NODE_WORKSPACE_BIN,
+                )
             )
         except NodeWorkspaceCompileError as exc:
             raise BundleAuthorError(str(exc)) from exc
@@ -3355,21 +3439,17 @@ def _unwrap_runner_prefix(command: Sequence[str]) -> list[str]:
         idx = 2
         while idx < len(tokens) and tokens[idx].startswith("-"):
             flag = tokens[idx].partition("=")[0]
-            if (
-                "=" not in tokens[idx]
-                and flag
-                in {
-                    "--python",
-                    "-p",
-                    "--project",
-                    "--directory",
-                    "--with",
-                    "--extra",
-                    "--group",
-                    "--package",
-                    "--env-file",
-                }
-            ):
+            if "=" not in tokens[idx] and flag in {
+                "--python",
+                "-p",
+                "--project",
+                "--directory",
+                "--with",
+                "--extra",
+                "--group",
+                "--package",
+                "--env-file",
+            }:
                 idx += 2
             else:
                 idx += 1
@@ -3419,7 +3499,11 @@ def _extract_asgi_adapter_target(
         idx = 1
         while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-m":
             idx += 1
-        if idx + 1 < len(tokens) and tokens[idx] == "-m" and tokens[idx + 1] == "uvicorn":
+        if (
+            idx + 1 < len(tokens)
+            and tokens[idx] == "-m"
+            and tokens[idx + 1] == "uvicorn"
+        ):
             rest = tokens[idx + 2 :]
     if not rest:
         return None
@@ -3446,9 +3530,7 @@ def _extract_asgi_adapter_target(
     extra_args = [arg for pos, arg in enumerate(rest) if pos != target_idx]
     _, _, attr = target.partition(":")
     needs_adapter = (
-        "." in attr
-        or (bool(attr) and attr[0].isupper())
-        or "--factory" in extra_args
+        "." in attr or (bool(attr) and attr[0].isupper()) or "--factory" in extra_args
     )
     if not needs_adapter:
         return None
@@ -3670,7 +3752,10 @@ def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
         if process.run_command[:3] == ["uv", "run", "--no-sync"]:
             return [*process.run_command[:4], *normalized[1:]]
         return [process.run_command[0], *normalized[1:]]
-    if process.run_command[:3] == ["uv", "run", "--no-sync"] and Path(normalized[0]).name != "uv":
+    if (
+        process.run_command[:3] == ["uv", "run", "--no-sync"]
+        and Path(normalized[0]).name != "uv"
+    ):
         return ["uv", "run", "--no-sync", *normalized]
     return normalized
 
@@ -3684,14 +3769,18 @@ def _subprocess_adapter_environment(
     if command_input.mode is CommandInputMode.STDIN_TEXT:
         return {
             "ALK_SUBPROCESS_COMMAND": json.dumps(command),
-            "ALK_SUBPROCESS_INPUT": json.dumps({"mode": CommandInputMode.STDIN_TEXT.value}),
+            "ALK_SUBPROCESS_INPUT": json.dumps(
+                {"mode": CommandInputMode.STDIN_TEXT.value}
+            ),
         }
     placeholder = (
         COMMAND_INPUT_FILE_PLACEHOLDER
         if command_input.mode is CommandInputMode.TEMP_FILE
         else COMMAND_MESSAGE_PLACEHOLDER
     )
-    matched_indices = [index for index, token in enumerate(command) if token == placeholder]
+    matched_indices = [
+        index for index, token in enumerate(command) if token == placeholder
+    ]
     if len(matched_indices) != 1 or matched_indices[0] < 1:
         raise BundleAuthorError(
             f"runtime_command_input_placeholder_invalid: expected one non-launcher {placeholder}"
@@ -4761,7 +4850,9 @@ def with_in_process_door(
     world's database, its address and the bound tools in the agent's environment, and the agent started after it. A
     plan whose tools sit behind the tool proxy, with no world database, a desktop surface, or nothing to bind, is
     returned as it is."""
-    if any(str(need).strip().lower() == "desktop" for need in (environment_needs or ())):
+    if any(
+        str(need).strip().lower() == "desktop" for need in (environment_needs or ())
+    ):
         return plan
     names = {process.name for process in plan.processes}
     bound = in_process_door_bindings(tool_entrypoints, language)
@@ -5181,7 +5272,11 @@ def _split_database_families(
     eligible: list[tuple[str, str, str, str, str]] = []
     for family in SPLIT_DATABASE_SETTINGS:
         conflict = next(
-            (name for name in family if controller_name_reserved(name) or name in reserved),
+            (
+                name
+                for name in family
+                if controller_name_reserved(name) or name in reserved
+            ),
             None,
         )
         if conflict is not None:
@@ -5219,7 +5314,10 @@ def _process_reads_any(
     if members & {str(item).partition("=")[0] for item in compose_env}:
         return True
     return any(
-        bool(members & {*file.values, *file.secret_aliases, *file.secret_aliases.values()})
+        bool(
+            members
+            & {*file.values, *file.secret_aliases, *file.secret_aliases.values()}
+        )
         for file in process.config_files.values()
     )
 
@@ -5341,9 +5439,7 @@ def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
     )
 
 
-def _unwired_environment_message(
-    topology: Any, required: dict[str, list[str]]
-) -> str:
+def _unwired_environment_message(topology: Any, required: dict[str, list[str]]) -> str:
     """Which required settings each Compose service is not given, and where to add them. Names only."""
     compose = topology.compose_file.name
     parts = []
@@ -5903,7 +5999,11 @@ def resolve_environment_plan(
                 raise BundleAuthorError("runtime_node_http_interface_required")
             # A Node control service, declared or inferred, starts in runtime.workdir when that folder
             # is inside its build context; else in the context, as every Compose service does on dev.
-            if service_node and service_name == control_name and runtime_workdir.strip():
+            if (
+                service_node
+                and service_name == control_name
+                and runtime_workdir.strip()
+            ):
                 _reject_node_workdir_symlinks(root, runtime_workdir)
             start = (
                 _runtime_component(root, runtime_workdir, python_project=False)
@@ -5912,7 +6012,9 @@ def resolve_environment_plan(
                 and runtime_workdir.strip()
                 else service_root
             )
-            node_planning_root = start if start.is_relative_to(service_root) else service_root
+            node_planning_root = (
+                start if start.is_relative_to(service_root) else service_root
+            )
             process = _plan_source_process(
                 root,
                 language=service_language,
@@ -6009,9 +6111,9 @@ def resolve_environment_plan(
                         ),
                     }
                 )
-            if service_node and not (root / process.working_directory).resolve().is_relative_to(
-                service_root.resolve()
-            ):
+            if service_node and not (
+                root / process.working_directory
+            ).resolve().is_relative_to(service_root.resolve()):
                 raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
             # Declared Bun starts from its own package folder; Python and Node workspace members wrap cd.
             if not (declared_runtime and runtime_model.language.lower() == "bun"):
@@ -6078,7 +6180,9 @@ def resolve_environment_plan(
             and not is_graph
             and (contract_is_callback or discovered_callback is not None)
         )
-        contract_interface_protocol = str(interface.get("protocol") or "").strip().lower()
+        contract_interface_protocol = (
+            str(interface.get("protocol") or "").strip().lower()
+        )
         is_streamlit_adapter = bool(
             not is_livekit
             and not is_callback
@@ -6224,7 +6328,10 @@ def resolve_environment_plan(
                 }
             )
         if js_runtime and not (
-            is_http_runtime or is_command_adapter or is_mcp_adapter or is_streamlit_adapter
+            is_http_runtime
+            or is_command_adapter
+            or is_mcp_adapter
+            or is_streamlit_adapter
         ):
             raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         process = _plan_source_process(
@@ -6480,9 +6587,7 @@ def resolve_environment_plan(
         split_families = _split_database_families(
             data_store, kept_database_names, compose_has_postgres=False
         )
-        native_split_names = {
-            name for family in split_families for name in family
-        }
+        native_split_names = {name for family in split_families for name in family}
         for path, resource in runtime_model.config_files.items():
             try:
                 relative = Path(path).relative_to(process.working_directory).as_posix()
@@ -6598,7 +6703,8 @@ def resolve_environment_plan(
                         "environment": {
                             **candidate.environment,
                             runtime_model.tool_service.url_environment: (
-                                "{{TOOLS_API_URL}}" + runtime_model.tool_service.url_path
+                                "{{TOOLS_API_URL}}"
+                                + runtime_model.tool_service.url_path
                             ),
                         }
                     }
@@ -7106,7 +7212,9 @@ def _package_process_sources(
             command, folder = _unwrapped_start(process.run_command)
             if node_install_folder != ".":
                 if folder != node_install_folder:
-                    raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
+                    raise GeneratedRuntimeError(
+                        "generated_runtime_context_component_mismatch"
+                    )
                 command, folder = _unwrapped_start(command)
             adapter_command = False
             if (
@@ -7136,13 +7244,17 @@ def _package_process_sources(
             if adapter_command and folder == ".":
                 command, folder = _unwrapped_start(command)
             if folder != process.source_component:
-                raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
+                raise GeneratedRuntimeError(
+                    "generated_runtime_context_component_mismatch"
+                )
             if command[:2] == ["sh", "-c"] and len(command) == 3:
                 command = shlex.split(
                     command[2]
                 )  # a listen port rewritten by _consumable_source_process
             member_rel_path = declared_component.relative_to(node_root)
-            member_depth = 0 if member_rel_path == Path(".") else len(member_rel_path.parts)
+            member_depth = (
+                0 if member_rel_path == Path(".") else len(member_rel_path.parts)
+            )
             if _is_node_command(command):
                 startup_files = _node_startup_files(declared_component, command)
             elif _is_admitted_node_run_command(command, member_depth=member_depth):
@@ -7155,7 +7267,10 @@ def _package_process_sources(
                 return (node_prefix / rel_name).as_posix()
 
             required = ["package.json", *startup_files]
-            root_required = [_at_node_root(node_lockfile), _at_node_root("package.json")]
+            root_required = [
+                _at_node_root(node_lockfile),
+                _at_node_root("package.json"),
+            ]
             pnpm_ws_path = node_root / "pnpm-workspace.yaml"
             if pnpm_ws_path.exists():
                 root_required.append(_at_node_root("pnpm-workspace.yaml"))
@@ -7167,9 +7282,13 @@ def _package_process_sources(
             if selected_runtime:
                 required = list(selected_runtime.command)
             elif "ALK_STREAMLIT_COMMAND" in process.environment:
-                required = list(json.loads(process.environment["ALK_STREAMLIT_COMMAND"]))
+                required = list(
+                    json.loads(process.environment["ALK_STREAMLIT_COMMAND"])
+                )
             elif "ALK_SUBPROCESS_COMMAND" in process.environment:
-                required = list(json.loads(process.environment["ALK_SUBPROCESS_COMMAND"]))
+                required = list(
+                    json.loads(process.environment["ALK_SUBPROCESS_COMMAND"])
+                )
             elif "ALK_MCP_COMMAND" in process.environment:
                 required = list(json.loads(process.environment["ALK_MCP_COMMAND"]))
             else:
@@ -7550,6 +7669,48 @@ def _files(root: Path) -> list[BundleFileV2]:
     return records
 
 
+def _with_validation_stdio_plan(
+    processes: Sequence[Any],
+    *,
+    control_service: str,
+    source: Path,
+) -> tuple[Any, ...]:
+    """Attach a validation-mode stdio MCP plan to the control process when authoring a
+    validation bundle (no scenarios), so `.mcp.json` stdio servers are stubbed without
+    scanning the whole build tree at spawn time."""
+    from .mcp_stdio_plan import (
+        MCP_CONFIG_FILE,
+        STDIO_PLAN_ENV,
+        STDIO_VALIDATION_ENV,
+        plan_stdio_servers,
+    )
+
+    updated: list[Any] = []
+    for process in processes:
+        if (
+            isinstance(process, SourceProcess)
+            and process.name == control_service
+            and STDIO_PLAN_ENV not in process.environment
+        ):
+            root = (source / process.working_directory).resolve()
+            _, folder = _unwrapped_start(list(process.run_command))
+            start = (root / folder).resolve()
+            if start.is_relative_to(root):
+                relative = start.relative_to(root) / MCP_CONFIG_FILE
+                stdio = plan_stdio_servers(
+                    start, (), (), config_path=relative.as_posix()
+                )
+                if stdio is not None and not stdio.unreadable:
+                    env = {
+                        **process.environment,
+                        STDIO_PLAN_ENV: stdio.as_environment(),
+                        STDIO_VALIDATION_ENV: "1",
+                    }
+                    process = process.model_copy(update={"environment": env})
+        updated.append(process)
+    return tuple(updated)
+
+
 def author_bundle_v2(
     *,
     source: str | Path,
@@ -7779,6 +7940,15 @@ def author_bundle_v2(
         environment_needs=contract_body.get("environment_needs") or (),
     )
     plan = with_in_process_workers(plan, contract_body)
+    if not include_scenarios:
+        plan = replace(
+            plan,
+            processes=_with_validation_stdio_plan(
+                plan.processes,
+                control_service=plan.control_service or "",
+                source=source_root,
+            ),
+        )
     if contract_body:
         contract_body = with_door_unreached(
             contract_body,
