@@ -150,6 +150,10 @@ from .world_door import (
     method_action,
     world_action,
 )
+from .node_workspace_compile import (
+    NodeWorkspaceCompileError,
+    plan_node_workspace_compile,
+)
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 
 
@@ -2027,15 +2031,25 @@ def _is_node_command(command: Sequence[str]) -> bool:
     return _node_command_body(command) is not None
 
 
-def _node_install_step(process: Any) -> str | None:
-    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+def _node_install_step_info(process: Any) -> tuple[str, str] | None:
+    """Return ``(lockfile, install_folder)`` when ``process`` carries an admitted Node install step."""
     if not isinstance(process, SourceProcess):
         return None
     for step in process.build_commands:
         lockfile = _NODE_INSTALLS.get(tuple(step))
         if lockfile is not None:
-            return lockfile
+            return lockfile, "."
+        unwrapped, folder = _unwrapped_start(step)
+        lockfile = _NODE_INSTALLS.get(tuple(unwrapped))
+        if lockfile is not None:
+            return lockfile, folder
     return None
+
+
+def _node_install_step(process: Any) -> str | None:
+    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+    info = _node_install_step_info(process)
+    return info[0] if info is not None else None
 
 
 def _is_node(language: str, command: Sequence[str]) -> bool:
@@ -2765,6 +2779,24 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
         node_env.setdefault("COREPACK_ENABLE_STRICT", "0")
         node_env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+    workspace_build_steps: list[list[str]] = []
+    workspace_required_files: list[str] = []
+    if is_workspace:
+        try:
+            workspace_build_steps, workspace_required_files = plan_node_workspace_compile(
+                source,
+                ws_root,
+                ws_manifest,
+                ws_spec,
+                member,
+                member_manifest,
+                load_manifest=_node_manifest,
+                source_process_wrapper=_SOURCE_PROCESS_WRAPPER,
+                node_workspace_bin=_NODE_WORKSPACE_BIN,
+            )
+        except NodeWorkspaceCompileError as exc:
+            raise BundleAuthorError(str(exc)) from exc
+
     process = _python_process(
         name=kwargs["name"],
         working_directory=ws_root.relative_to(source).as_posix(),
@@ -2780,9 +2812,11 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             "build_commands": [
                 ["python3", "-I", "-c", _NODE_TOOLCHAIN_PROBE],
                 install_cmd,
+                *workspace_build_steps,
             ],
             "run_command": run_command,
             "source_component": member.relative_to(ws_root).as_posix(),
+            "workspace_required_files": tuple(workspace_required_files),
         }
     )
 
@@ -6968,16 +7002,25 @@ def _package_process_sources(
                 f"generated_runtime_component_invalid: {process.working_directory}"
             )
         selected_runtime = runtime if process.name == plan.control_service else None
-        declared_component = (component / process.source_component).resolve()
-        if not declared_component.is_relative_to(component):
-            raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
         root_required: list[str] = []
-        node_lockfile = _node_install_step(process)
+        node_info = _node_install_step_info(process)
+        node_lockfile = node_info[0] if node_info is not None else None
+        node_install_folder = node_info[1] if node_info is not None else "."
+        node_root = (component / node_install_folder).resolve()
+        if not node_root.is_relative_to(component) or not node_root.is_dir():
+            raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
+        declared_component = (node_root / process.source_component).resolve()
+        if not declared_component.is_relative_to(node_root):
+            raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
         prefix = declared_component.relative_to(component)
         if node_lockfile is not None:
             # Node installs need the lockfile and manifest admission checked, plus the entry script
             # and preloads for node/tsx commands (also from a Dockerfile CMD, adapter, or workspace wrapper).
             command, folder = _unwrapped_start(process.run_command)
+            if node_install_folder != ".":
+                if folder != node_install_folder:
+                    raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
+                command, folder = _unwrapped_start(command)
             adapter_command = False
             if (
                 command[:2] == ["python3", "-c"]
@@ -7011,17 +7054,28 @@ def _package_process_sources(
                 command = shlex.split(
                     command[2]
                 )  # a listen port rewritten by _consumable_source_process
-            member_depth = 0 if prefix == Path(".") else len(prefix.parts)
+            member_rel_path = declared_component.relative_to(node_root)
+            member_depth = 0 if member_rel_path == Path(".") else len(member_rel_path.parts)
             if _is_node_command(command):
                 startup_files = _node_startup_files(declared_component, command)
             elif _is_admitted_node_run_command(command, member_depth=member_depth):
                 startup_files = []
             else:
                 raise GeneratedRuntimeError("generated_runtime_node_command_unparsed")
+            node_prefix = node_root.relative_to(component)
+
+            def _at_node_root(rel_name: str) -> str:
+                return (node_prefix / rel_name).as_posix()
+
             required = ["package.json", *startup_files]
-            root_required = [node_lockfile, "package.json"]
-            if (component / "pnpm-workspace.yaml").exists():
-                root_required.append("pnpm-workspace.yaml")
+            root_required = [_at_node_root(node_lockfile), _at_node_root("package.json")]
+            pnpm_ws_path = node_root / "pnpm-workspace.yaml"
+            if pnpm_ws_path.exists():
+                root_required.append(_at_node_root("pnpm-workspace.yaml"))
+            for req_path in process.workspace_required_files:
+                prefixed = _at_node_root(req_path)
+                if prefixed not in root_required:
+                    root_required.append(prefixed)
         else:
             if selected_runtime:
                 required = list(selected_runtime.command)

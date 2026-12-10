@@ -312,16 +312,45 @@ class _Work:
             raise _OverBudget()
 
 
-def _visible_tokens(data: bytes, work: _Work) -> Iterator[tokenize.TokenInfo]:
+def _visible_tokens(
+    data: bytes, work: _Work, *, fstrings: bool = False
+) -> Iterator[tokenize.TokenInfo]:
     fstring_depth = 0
+    fstring_start = (0, 0)
+    encoding = "utf-8"
+    lines: list[str] = []
     for token in tokenize.tokenize(io.BytesIO(data).readline):
         work.charge(len(token.line))
-        if token.type == _FSTRING_START:
+        if token.type == tokenize.ENCODING:
+            encoding = token.string
+        elif token.type == _FSTRING_START:
+            if not fstring_depth:
+                fstring_start = token.start
             fstring_depth += 1
         elif token.type == _FSTRING_END:
             fstring_depth -= 1
+            if fstrings and not fstring_depth:
+                if not lines:
+                    lines = data.decode(encoding).split("\n")
+                yield token._replace(
+                    type=tokenize.STRING,
+                    string=_span(lines, fstring_start, token.end),
+                    start=fstring_start,
+                )
         elif not fstring_depth and token.type not in _HIDDEN_TOKENS:
             yield token
+
+
+def _span(lines: list[str], start: tuple[int, int], end: tuple[int, int]) -> str:
+    if start[0] == end[0]:
+        return lines[start[0] - 1][start[1] : end[1]]
+    return "\n".join(
+        [
+            lines[start[0] - 1][start[1] :],
+            *lines[start[0] : end[0] - 1],
+            lines[end[0] - 1][: end[1]],
+        ]
+    )
 
 
 def _is_type_checking_header(words: list[str]) -> bool:

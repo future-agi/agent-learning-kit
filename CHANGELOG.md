@@ -4,6 +4,14 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Native Node workspace builds (`fi.alk.harness.node_workspace_compile`) now statically detect unbuilt local
+  TypeScript workspace dependencies and safely compile them in topological order using lockfile-installed
+  `tsc` / `tsc-multi` (preserving `--ignore-scripts`), followed by an isolated `python3 -I` dist probe.
+  Root-widened Node processes are now recognized as Node across `NODE_OPTIONS` checks, Python tool-tracer
+  suppression, and sealing. Workspaces with unbuilt dependencies using unsupported build scripts (e.g.
+  `tsup`, `rollup`, `vite`) now fail closed at plan time with `runtime_node_workspace_unbuilt`, and
+  workspace package `main`/`exports` entries containing `..` or symlinks are refused with
+  `runtime_node_manifest_unsafe`.
 - Native and Compose Node runtimes (`fi.alk.harness.bundle_author_v2`) now support `pnpm` and Yarn (v1 and pinned
   Berry) alongside `npm`, accept `npm` projects without a `packageManager` pin, support `npm`/`pnpm`/`yarn`
   workspace members installed from the workspace root lockfile, accept package script and local-binary launchers
@@ -90,8 +98,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
   into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
   `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
-  function, or a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument. Words in docstrings,
-  comments, log strings or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  function, a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument, Agno `Team(members=...)`
+  or LlamaIndex `AgentWorkflow(agents=...)`. A call in a parameter default or an f-string field counts. Words
+  in docstrings, comments, log strings, f-string text or variable names do not count. Sub-agents named by `graph_id` in a delegating file
   (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
 - Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
   and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
