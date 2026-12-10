@@ -1388,12 +1388,13 @@ class Runtime(BaseModel):
         "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
         "holds the package's package.json, and either that folder or its workspace root holds "
         "at most one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); with none, "
-        "npm installs unlocked from package.json, and a pnpm/yarn pin needs its lockfile. "
+        "npm installs unlocked from package.json (commit a lockfile for reproducible installs; "
+        "pnpm/yarn pins, launchers, or workspace: dependencies require their lockfile). "
         "packageManager is optional except for Yarn 2+ (unpinned installs use the image's "
-        "bundled package manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
-        "whatever version the source asks for, and supports node (including node --import tsx), "
-        "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
-        "and pnpm exec tsx).",
+        "bundled package manager version). Node installs without lifecycle scripts, runs on "
+        "the image's Node 22 whatever version the source asks for, and supports node "
+        "(including node --import tsx), a package.json script via npm/pnpm/yarn, or a local "
+        "package binary (including npx tsx and pnpm exec tsx).",
     )
     version: str = ""
     install: str = Field(

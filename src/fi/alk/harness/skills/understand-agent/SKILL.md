@@ -358,7 +358,9 @@ Find, in roughly this order:
    source starts (node, a package.json script via npm/pnpm/yarn, or a local package
    binary) and, as `workdir`, the package folder holding its package.json (with its
    lockfile, if any — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
-   the workspace root); record Bun only when its source
+   the workspace root; without a lockfile, npm installs unlocked from package.json, though
+   committing a lockfile is recommended for reproducible builds and required for pnpm/yarn);
+   record Bun only when its source
    pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published

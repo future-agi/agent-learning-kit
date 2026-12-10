@@ -155,6 +155,7 @@ from .world_door import (
 )
 from .node_workspace_compile import (
     NodeWorkspaceCompileError,
+    discover_node_workspace_packages,
     plan_node_workspace_compile,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
@@ -2071,7 +2072,7 @@ def _node_install_step_info(process: Any) -> tuple[str, str] | None:
 
 
 def _node_install_step(process: Any) -> str | None:
-    """Lockfile name (or ``package.json`` when unlocked) when ``process`` carries an admitted Node install step, else None."""
+    """Lockfile name (or ``package.json`` when unlocked) for an admitted Node install step."""
     info = _node_install_step_info(process)
     return info[0] if info is not None else None
 
@@ -2334,12 +2335,33 @@ def _is_admitted_node_run_command(
     )
 
 
+_NODE_DEPENDENCY_SECTIONS = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+)
+
+
+def _manifest_uses_workspace_protocol(manifest: dict[str, Any]) -> bool:
+    """Whether ``manifest`` declares any pnpm/yarn ``workspace:`` dependency specifier."""
+    for section in _NODE_DEPENDENCY_SECTIONS:
+        mapping = manifest.get(section)
+        if not isinstance(mapping, dict):
+            continue
+        for raw_spec in mapping.values():
+            if isinstance(raw_spec, str) and raw_spec.strip().startswith("workspace:"):
+                return True
+    return False
+
+
 def _node_run_command(
     command: list[str],
     manager: str,
     manifest: dict[str, Any],
     *,
     yarn_berry: bool,
+    unlocked: bool = False,
 ) -> list[str]:
     """Validate and normalize a Node process command.
 
@@ -2370,21 +2392,23 @@ def _node_run_command(
             raise BundleAuthorError(
                 "runtime_node_command_required: dlx downloads packages at run time; install it as a dependency"
             )
-        if sub == "exec":
-            if head != manager:
+        if head != manager:
+            if unlocked:
+                expected_lock = "pnpm-lock.yaml" if head == "pnpm" else "yarn.lock"
                 raise BundleAuthorError(
-                    f"runtime_node_launcher_mismatch: package uses {manager}, not {head}"
+                    f"runtime_node_lock_required: command uses {head}, so commit {expected_lock} "
+                    "(only npm installs without a lockfile)"
                 )
+            raise BundleAuthorError(
+                f"runtime_node_launcher_mismatch: package uses {manager}, not {head}"
+            )
+        if sub == "exec":
             rest = command[2:]
             if rest[:1] == ["--"]:
                 rest = rest[1:]
             if not rest or rest[0].startswith("-") or not _is_valid_node_bin(rest[0]):
                 raise BundleAuthorError(f"runtime_node_command_required: {hint}")
             return _node_local_bin_argv(rest)
-        if head != manager:
-            raise BundleAuthorError(
-                f"runtime_node_launcher_mismatch: package uses {manager}, not {head}"
-            )
         if sub == "start":
             script = "start"
             rest = command[2:]
@@ -2781,6 +2805,21 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             if not names_workspace_member(ws_spec, member_rel):
                 raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
 
+    if lock_name == "package.json":
+        manifests_to_check = [ws_manifest]
+        if member != ws_root:
+            manifests_to_check.append(member_manifest)
+        if is_workspace:
+            _, discovered = discover_node_workspace_packages(
+                source, ws_root, ws_spec, load_manifest=_node_manifest
+            )
+            manifests_to_check.extend(pkg_manifest for _, pkg_manifest in discovered.values())
+        if any(_manifest_uses_workspace_protocol(doc) for doc in manifests_to_check):
+            raise BundleAuthorError(
+                "runtime_node_lock_required: workspace: protocol is not supported by npm; "
+                "commit pnpm-lock.yaml or yarn.lock"
+            )
+
     if lock_manager == "yarn":
         _check_yarnrc_plugins(member, source)
     elif lock_manager == "pnpm":
@@ -2790,7 +2829,13 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
-    run_command = _node_run_command(command, lock_manager, member_manifest, yarn_berry=yarn_berry)
+    run_command = _node_run_command(
+        command,
+        lock_manager,
+        member_manifest,
+        yarn_berry=yarn_berry,
+        unlocked=lock_name == "package.json",
+    )
     if run_command[:1] == ["node"]:
         _node_startup_files(member, run_command)
     elif member != ws_root and run_command and run_command[0].startswith(_NODE_BIN_PREFIX):
