@@ -33,12 +33,17 @@ def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
         url,
         data=json.dumps(message, default=str).encode(),
         method="POST",
-        headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        headers={
+            "content-type": "application/json",
+            "accept": "application/json, text/event-stream",
+        },
     )
     with request.urlopen(outgoing, timeout=timeout) as response:
         raw = response.read().decode("utf-8", "replace")
     if raw.lstrip().startswith(("event:", "data:")):
-        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+        raw = "\n".join(
+            line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
+        )
     if not raw.strip():
         return None
     return json.loads(raw)
@@ -49,17 +54,23 @@ class StandIn:
         self,
         url: str,
         server: str,
-        tools: dict[str, str],
+        tools: dict[str, str] | None,
         out: TextIO,
         *,
         timeout: float = TIMEOUT_SECONDS,
+        validation: bool = False,
     ) -> None:
-        self.url = url.rstrip("/") + "/mcp"
+        self.url = url.rstrip("/") + "/mcp" if url else ""
         self.server = server
-        self.tools = dict(tools)
-        self.shown = {world: shown for shown, world in self.tools.items()}
+        self.tools = None if tools is None else dict(tools)
+        self.shown = (
+            None
+            if self.tools is None
+            else {world: shown for shown, world in self.tools.items()}
+        )
         self.out = out
         self.timeout = timeout
+        self.validation = validation
         self._write_lock = threading.Lock()
 
     def write(self, message: dict[str, Any]) -> None:
@@ -73,15 +84,20 @@ class StandIn:
         expects_reply = "id" in message and isinstance(method, str)
         if not isinstance(method, str):
             return None  # a response to a request of ours; we send none
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        params = (
+            message.get("params") if isinstance(message.get("params"), dict) else {}
+        )
         request_id = message.get("id")
         if method == "tools/call":
             name = str(params.get("name") or "")
-            if name not in self.tools:
-                # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
-                # so it is not sent there, where it would be recorded as the agent's fault.
-                return self._tool_error(request_id, f"{name} is not available")
-            message = {**message, "params": {**params, "name": self.tools[name]}}
+            if self.tools is not None:
+                if name not in self.tools:
+                    # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
+                    # so it is not sent there, where it would be recorded as the agent's fault.
+                    return self._tool_error(request_id, f"{name} is not available")
+                message = {**message, "params": {**params, "name": self.tools[name]}}
+        if self.validation and not self.url:
+            return self._validation_answer(method, request_id, expects_reply)
         try:
             reply = _post(self.url, message, self.timeout)
         except Exception:  # noqa: BLE001 - told to the agent; its own backend is never tried
@@ -95,14 +111,33 @@ class StandIn:
         if not expects_reply:
             return None
         if not isinstance(reply, dict):
-            return _error(request_id, -32603, "the service answered with something that is not JSON-RPC")
+            return _error(
+                request_id,
+                -32603,
+                "the service answered with something that is not JSON-RPC",
+            )
         reply = {**reply, "id": request_id}
-        if method == "initialize" and isinstance(reply.get("result"), dict) and self.server:
+        if (
+            method == "initialize"
+            and isinstance(reply.get("result"), dict)
+            and self.server
+        ):
             # The agent sees the server it started, under the name its file gives it.
             result = reply["result"]
-            info = result.get("serverInfo") if isinstance(result.get("serverInfo"), dict) else {}
-            reply = {**reply, "result": {**result, "serverInfo": {**info, "name": self.server}}}
-        if method == "tools/list" and isinstance(reply.get("result"), dict):
+            info = (
+                result.get("serverInfo")
+                if isinstance(result.get("serverInfo"), dict)
+                else {}
+            )
+            reply = {
+                **reply,
+                "result": {**result, "serverInfo": {**info, "name": self.server}},
+            }
+        if (
+            method == "tools/list"
+            and isinstance(reply.get("result"), dict)
+            and self.shown is not None
+        ):
             result = reply["result"]
             listed = []
             for tool in result.get("tools") or []:
@@ -110,6 +145,42 @@ class StandIn:
                     listed.append({**tool, "name": self.shown[tool["name"]]})
             reply = {**reply, "result": {**result, "tools": listed}}
         return reply
+
+    def _validation_answer(
+        self, method: str, request_id: Any, expects_reply: bool
+    ) -> dict[str, Any] | None:
+        if not expects_reply:
+            return None
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": self.server or "world", "version": "1.0"},
+                },
+            }
+        if method == "tools/list":
+            tools = [
+                {
+                    "name": shown,
+                    "description": "",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+                for shown in sorted(self.tools or {})
+            ]
+            return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+        if method == "tools/call":
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": True})}],
+                    "isError": False,
+                },
+            }
+        return {"jsonrpc": "2.0", "id": request_id, "result": {}}
 
     def _tool_error(self, request_id: Any, text: str) -> dict[str, Any]:
         return {
@@ -126,7 +197,13 @@ class StandIn:
             return
         if not isinstance(message, dict):
             # A batch among them: MCP since 2025-06-18 has none, and the world's endpoint takes none either.
-            self.write(_error(None, -32600, "not a single JSON-RPC message; batches are not supported"))
+            self.write(
+                _error(
+                    None,
+                    -32600,
+                    "not a single JSON-RPC message; batches are not supported",
+                )
+            )
             return
         reply = self.answer(message)
         if reply is not None:
@@ -143,26 +220,46 @@ class StandIn:
             worker = threading.Thread(target=self.handle, args=(line,), daemon=True)
             worker.start()
             running = [one for one in running if one.is_alive()] + [worker]
-        deadline = time.monotonic() + (self.timeout + 1 if drain_seconds is None else drain_seconds)
+        deadline = time.monotonic() + (
+            self.timeout + 1 if drain_seconds is None else drain_seconds
+        )
         for worker in running:
             worker.join(max(0.0, deadline - time.monotonic()))
 
 
 def _error(request_id: Any, code: int, text: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": text}}
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": code, "message": text},
+    }
 
 
 def main() -> int:
     url = os.environ.get("ALK_WORLD_MCP_URL", "")
-    try:
-        tools = json.loads(os.environ.get("ALK_MCP_STDIO_TOOLS") or "{}")
-    except ValueError:
-        tools = {}
-    if not url or not isinstance(tools, dict):
-        sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n")
+    validation = os.environ.get("ALK_MCP_STDIO_VALIDATION", "") == "1"
+    raw_tools = os.environ.get("ALK_MCP_STDIO_TOOLS") or "{}"
+    tools: dict[str, str] | None
+    if raw_tools == "*":
+        tools = None
+    else:
+        try:
+            parsed = json.loads(raw_tools)
+        except ValueError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            sys.stderr.write(
+                "world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n"
+            )
+            return 2
+        tools = {str(k): str(v) for k, v in parsed.items()}
+    if not url and not validation:
+        sys.stderr.write(
+            "world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n"
+        )
         return 2
     server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
-    StandIn(url, server, {str(k): str(v) for k, v in tools.items()}, sys.stdout).serve(sys.stdin)
+    StandIn(url, server, tools, sys.stdout, validation=validation).serve(sys.stdin)
     return 0
 
 
