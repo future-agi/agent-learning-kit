@@ -16,7 +16,7 @@ import shlex
 import shutil
 import stat
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -402,28 +402,27 @@ def _language_version(value: str, default: str) -> str:
 _NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
 
 
-def _python_language_version(
-    root: Path, configured: str, *, interpreter_selector: bool = False
-) -> str:
-    """Choose an image version or a native interpreter constraint.
-
-    ``>=3.10`` is a compatibility floor, not an instruction to use 3.10. Selecting the first
-    number from it makes otherwise reproducible projects fail as transitive dependencies retire
-    old interpreter wheels. Exact patch values remain exact; native minor selectors let uv
-    resolve a compatible patch. Image ranges prefer the harness' stable default.
-    """
-    from packaging.markers import InvalidMarker, Marker
-    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+def _minor_in_specifier(minor: str, specifier: Any) -> bool:
+    """Return True if any patch release of ``minor`` satisfies ``specifier``."""
     from packaging.version import Version
 
-    declared = configured.strip()
-    document = _pyproject_document(root / "pyproject.toml")
-    requires = str(document.get("project", {}).get("requires-python", "") or "").strip()
-    environments = document.get("tool", {}).get("uv", {}).get("environments", [])
+    return Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier
+
+
+def _uv_environment_filter(
+    document: dict[str, Any],
+) -> tuple[Any, Callable[[str], bool]]:
+    """Return ``(raw_environments, supported)`` from ``[tool.uv].environments``."""
+    from packaging.markers import InvalidMarker, Marker
+
+    tool = document.get("tool")
+    uv_cfg = tool.get("uv") if isinstance(tool, dict) else None
+    environments = uv_cfg.get("environments", []) if isinstance(uv_cfg, dict) else []
     # shortcut: uv validates platform and patch markers until selection models the target environment.
     python_only = isinstance(environments, list) and all(
         isinstance(item, str)
-        and set(re.findall(r"[A-Za-z_]\w*", item)) <= {"python_version", "and", "or", "in", "not"}
+        and set(re.findall(r"[A-Za-z_]\w*", item))
+        <= {"python_version", "and", "or", "in", "not"}
         for item in environments
     )
     try:
@@ -436,28 +435,66 @@ def _python_language_version(
             marker.evaluate({"python_version": ".".join(version.split(".")[:2])})
             for marker in markers
         )
+
+    return environments, supported
+
+
+def _native_python_minor(
+    declared: str,
+    project: Any,
+    supported: Callable[[str], bool],
+) -> str:
+    """Substitute an unprovisioned minor with a preinstalled native Python when admitted."""
+    from packaging.version import Version
+
+    if (
+        not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
+        or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
+    ):
+        return declared
+    minor_allowed = (
+        Version(declared) in project
+        if declared.count(".") >= 2
+        else _minor_in_specifier(declared, project)
+    )
+    if not minor_allowed:
+        return declared
+    return next(
+        (
+            v
+            for v in _NATIVE_PYTHONS
+            if _minor_in_specifier(v, project) and supported(v)
+        ),
+        declared,
+    )
+
+
+def _python_language_version(
+    root: Path, configured: str, *, interpreter_selector: bool = False
+) -> str:
+    """Choose an image version or a native interpreter constraint.
+
+    ``>=3.10`` is a compatibility floor, not an instruction to use 3.10. Selecting the first
+    number from it makes otherwise reproducible projects fail as transitive dependencies retire
+    old interpreter wheels. Exact patch values remain exact; native minor selectors let uv
+    resolve a compatible patch. Image ranges prefer the harness' stable default.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.version import Version
+
+    declared = configured.strip()
+    document = _pyproject_document(root / "pyproject.toml")
+    project_table = document.get("project")
+    requires = (
+        str(project_table.get("requires-python", "") or "").strip()
+        if isinstance(project_table, dict)
+        else ""
+    )
+    environments, supported = _uv_environment_filter(document)
     try:
         project = SpecifierSet(requires)
-        if (
-            interpreter_selector
-            and re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
-            and ".".join(declared.split(".")[:2]) not in _NATIVE_PYTHONS
-        ):
-            minor_allowed = (
-                Version(declared) in project
-                if declared.count(".") >= 2
-                else Version(f"{declared}.0") in project
-                or Version(f"{declared}.9999") in project
-            )
-            if minor_allowed:
-                declared = next(
-                    (
-                        v
-                        for v in _NATIVE_PYTHONS
-                        if Version(v) in project and supported(v)
-                    ),
-                    declared,
-                )
+        if interpreter_selector:
+            declared = _native_python_minor(declared, project, supported)
         if re.fullmatch(r"3\.\d+", declared) and supported(declared):
             if interpreter_selector:
                 return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))
@@ -472,8 +509,17 @@ def _python_language_version(
                 return declared
         else:
             specifier = SpecifierSet(declared)
-            for candidate in ("3.12", "3.13", "3.11", "3.10", "3.14", "3.9"):
-                if Version(candidate) in specifier and Version(candidate) in project and supported(candidate):
+            candidates = (
+                (*_NATIVE_PYTHONS, "3.10", "3.9")
+                if interpreter_selector
+                else ("3.12", "3.13", "3.11", "3.10", "3.14", "3.9")
+            )
+            for candidate in candidates:
+                if (
+                    Version(candidate) in specifier
+                    and Version(candidate) in project
+                    and supported(candidate)
+                ):
                     return candidate
     except (InvalidSpecifier, ValueError):
         pass

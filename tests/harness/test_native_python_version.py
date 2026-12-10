@@ -156,7 +156,7 @@ def test_unlocked_project_installs_when_only_other_python_split_fails(
         in normalized_stderr
     ), build_result.stderr
     assert (
-        "uv sync: unsatisfiable only for other Python versions; installing for the selected interpreter"
+        "uv sync: universal Python resolution failed; retrying for the selected interpreter only"
         in build_result.stderr
     )
 
