@@ -3602,6 +3602,34 @@ async def _validate_and_repair(
                             repair_history=repair_controller.history,
                         )
                     raise
+                if deadline_at is not None:
+                    needed = (
+                        decision.retry_after_seconds or 0.0
+                        if decision.action is RepairAction.RETRY_INFRASTRUCTURE
+                        else 0.0
+                    )
+                    if _wall_clock() + needed >= deadline_at:
+                        print(
+                            "runtime validation: build deadline reached; stopping repair loop",
+                            flush=True,
+                        )
+                        repair_controller.record_result(
+                            decision.sequence,
+                            after_candidate_hash=candidate_hash,
+                            outcome=RepairOutcome.FAILED,
+                        )
+                        write_history()
+                        if not readiness_only and _is_soft_only_error(exc):
+                            return _seal_soft_cua_outcome(
+                                job=job,
+                                authoring=authoring,
+                                source=source,
+                                exc=exc,
+                                attempts=len(repair_controller.history.decisions),
+                                generic=True,
+                                repair_history=repair_controller.history,
+                            )
+                        raise
                 if decision.action is RepairAction.RETRY_INFRASTRUCTURE:
                     await sleeper(decision.retry_after_seconds or 0)
                     repair_controller.record_result(

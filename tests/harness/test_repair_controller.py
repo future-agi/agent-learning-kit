@@ -402,3 +402,111 @@ def test_an_unreadable_generated_world_ir_ends_the_candidate(
     )
     assert decision.action is RepairAction.REJECT
     assert diagnostics[0].repair_strategy is None
+
+
+def test_infrastructure_stagnation_caps_identical_failure_across_patched_candidates() -> None:
+    """Patches that change candidate_hash without changing the infrastructure failure must stop
+    after infrastructure_stagnation_patches instead of burning all 8 runtime patches."""
+    controller = RepairController(
+        RepairBudgets(
+            runtime_patches=8,
+            infrastructure_retries_per_candidate=1,
+            infrastructure_stagnation_patches=2,
+        )
+    )
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="runtime",
+        code="process_dependency_timeout",
+        message="agent readiness probe did not pass within 180.0s",
+    )
+
+    def _exhaust_and_decide(cand: str, d: HarnessDiagnostic):
+        first = controller.decide(
+            CandidateObservation(candidate_hash=cand, phase=RepairPhase.RUNTIME, diagnostics=(d,))
+        )
+        assert first.action is RepairAction.RETRY_INFRASTRUCTURE
+        controller.record_result(
+            first.sequence, after_candidate_hash=cand, outcome=RepairOutcome.APPLIED
+        )
+        return controller.decide(
+            CandidateObservation(candidate_hash=cand, phase=RepairPhase.RUNTIME, diagnostics=(d,))
+        )
+
+    # Candidate 1 -> patch 1 allowed
+    d1 = _exhaust_and_decide("cand-1", diag)
+    assert d1.action is RepairAction.PATCH_ENVIRONMENT
+    controller.record_result(d1.sequence, after_candidate_hash="cand-2", outcome=RepairOutcome.APPLIED)
+
+    # Candidate 2 (same failure) -> patch 2 allowed
+    d2 = _exhaust_and_decide("cand-2", diag)
+    assert d2.action is RepairAction.PATCH_ENVIRONMENT
+    controller.record_result(d2.sequence, after_candidate_hash="cand-3", outcome=RepairOutcome.APPLIED)
+
+    # Candidate 3 (still same failure) -> REJECT due to stagnation, well before 8 runtime patches
+    d3 = _exhaust_and_decide("cand-3", diag)
+    assert d3.action is RepairAction.REJECT
+    assert "did not move the failure" in d3.reason
+    assert controller.history.runtime_patches_used == 2
+
+    # A *different* infrastructure failure fingerprint still gets its own fresh stagnation budget
+    other_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="tools-api",
+        code="tool_endpoint_unreachable",
+        message="tools-api refused connection",
+    )
+    d4 = _exhaust_and_decide("cand-4", other_diag)
+    assert d4.action is RepairAction.PATCH_ENVIRONMENT
+
+
+def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
+    tmp_path, monkeypatch
+) -> None:
+    """When deadline_at has been reached, _validate_and_repair must not launch another repair round."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness import authoring_runtime_validation as arv
+
+    source = tmp_path / "src"
+    source.mkdir()
+    authoring = tmp_path / "auth"
+    (authoring / "generic-harness").mkdir(parents=True)
+    (authoring / "contract.json").write_text('{"modality": "chat"}\n', encoding="utf-8")
+
+    now = [1000.0]
+    monkeypatch.setattr(arv, "_wall_clock", lambda: now[0])
+
+    calls = {"validate": 0, "repair": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        # Simulate the first validation consuming time past deadline_at
+        now[0] = 1050.0
+        diag = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="runtime",
+            code="process_dependency_timeout",
+            message="timed out",
+        )
+        raise arv.RuntimeValidationError("runtime", "timed out", diagnostics=(diag,))
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    with pytest.raises(arv.RuntimeValidationError, match="timed out"):
+        asyncio.run(
+            arv.validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=fake_validate,
+                repair=fake_repair,
+                deadline_at=1020.0,
+            )
+        )
+    assert calls["validate"] == 1
+    assert calls["repair"] == 0
