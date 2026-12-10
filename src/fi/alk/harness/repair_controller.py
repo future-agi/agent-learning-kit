@@ -100,6 +100,10 @@ class RepairBudgets(BaseModel):
     # Rounds of handing held cases back (`ALK_HELD_CASE_ROUNDS`); each round is followed by a full live validation.
     held_case_rounds: int = Field(default_factory=held_case_rounds, ge=0, le=HELD_CASE_MAX_ROUNDS)
     infrastructure_retries_per_candidate: int = Field(default=2, ge=0, le=5)
+    # Max environment/runtime patches allowed for the exact same infrastructure diagnostic
+    # fingerprint set across distinct candidate hashes (alternating sets remain capped by
+    # runtime_patches / environment_patches).
+    infrastructure_stagnation_patches: int = Field(default=2, ge=1, le=10)
     infrastructure_initial_backoff_seconds: float = Field(default=1.0, ge=0, le=60)
     infrastructure_max_backoff_seconds: float = Field(default=30.0, ge=0, le=300)
     infrastructure_jitter_ratio: float = Field(default=0.2, ge=0, le=1)
@@ -180,6 +184,7 @@ class RepairController:
         self._environment_patches = 0
         self._scenario_patches = 0
         self._infrastructure_retries: dict[str, int] = {}
+        self._infrastructure_stagnation: dict[tuple[str, ...], int] = {}
         self._repair_signatures: set[tuple[str, tuple[str, ...]]] = set()
         self._history: list[RepairDecision] = []
         self._results: list[RepairAttemptResult] = []
@@ -357,9 +362,22 @@ class RepairController:
                     fingerprints = tuple(
                         sorted({item.fingerprint for item in infrastructure})
                     )
+                    if (
+                        self._infrastructure_stagnation.get(fingerprints, 0)
+                        >= self.budgets.infrastructure_stagnation_patches
+                    ):
+                        return self._decision(
+                            observation,
+                            RepairAction.REJECT,
+                            "infrastructure patches did not move the failure",
+                            infrastructure,
+                        )
                     signature = (observation.candidate_hash, fingerprints)
                     if signature not in self._repair_signatures:
                         self._repair_signatures.add(signature)
+                        self._infrastructure_stagnation[fingerprints] = (
+                            self._infrastructure_stagnation.get(fingerprints, 0) + 1
+                        )
                         if observation.phase is RepairPhase.RUNTIME:
                             self._runtime_patches += 1
                         else:

@@ -16,7 +16,6 @@ from fi.alk.harness.authoring_runtime_validation import (
     _database_lanes,
     _fallback_diagnostic,
     _make_local_seed_files_readable,
-    _provider_owns_tool_execution,
     RuntimeValidationError,
     _setup_check_keys,
     _generic_candidate_hash,
@@ -33,7 +32,11 @@ from fi.alk.harness.certification import (
     GenericHarnessArtifactStore,
     RuntimeValidationEvidence,
 )
-from fi.alk.harness.job import HarnessJob, ProviderExecutionMode
+from fi.alk.harness.job import (
+    HarnessJob,
+    ProviderExecutionMode,
+    provider_owns_tool_execution,
+)
 from fi.alk.harness.bundle_v2 import BundleRuntimeV2, EvidenceSeam, RuntimeKindV2
 from fi.alk.harness.diagnostics import DiagnosticLocation, HarnessDiagnostic
 from fi.alk.harness.job import HarnessStage
@@ -82,7 +85,7 @@ from fi.alk.harness.world_ir import (
 def test_provider_connector_owns_tool_execution(connector, mode) -> None:
     job = SimpleNamespace(agent=SimpleNamespace(connector=connector, mode=mode))
 
-    assert _provider_owns_tool_execution(job)
+    assert provider_owns_tool_execution(job)
 
 
 def test_database_lanes_default_to_one_per_cpu(monkeypatch):

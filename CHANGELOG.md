@@ -20,6 +20,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
   holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
+- Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
+  made on a Mac carries next to each file. They were counted as unread Python, which marked an
+  upload's scan as truncated even when it found its one agent.
 - Native Node workspace builds (`fi.alk.harness.node_workspace_compile`) now statically detect unbuilt local
   TypeScript workspace dependencies and safely compile them in topological order using lockfile-installed
   `tsc` / `tsc-multi` (preserving `--ignore-scripts`), followed by an isolated `python3 -I` dist probe.
