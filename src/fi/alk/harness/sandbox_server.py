@@ -2901,13 +2901,15 @@ class ServeRequest(BaseModel):
     desktop_environment: dict[str, Any] | bool | None = None
 
 
-def _lock_owner_only(path: Path) -> None:
+def _lock_owner_only(path: Path, *, skip_names: frozenset[str] = frozenset()) -> None:
     """Force a staged bundle tree to owner-only modes (0o700 dirs, 0o600 files) without following symlinks."""
     if path.is_symlink() or not path.exists():
         return
     if path.is_dir():
         path.chmod(0o700)
         for root_dir, dirs, files in os.walk(path, followlinks=False):
+            if root_dir == str(path) and skip_names:
+                dirs[:] = [name for name in dirs if name not in skip_names]
             root_path = Path(root_dir)
             for name in dirs:
                 sub = root_path / name
@@ -3080,14 +3082,20 @@ class _ServedReleases:
                 "source_missing",
                 "a built environment needs the agent's source in source/",
             )
-        # Runtime children execute as svc-* users and must traverse sandbox_root to reach
-        # their chowned trees under rl-lanes-*; lock staged bundles owner-only first so
-        # opening sandbox_root to 0o711 (traverse-only) never exposes held-out cases.
-        _lock_owner_only(sandbox_root / "bundle")
+        # Runtime children execute as svc-* users and must traverse sandbox_root (and bundle
+        # when it holds source/) to reach their chowned trees and bundle/source; lock staged
+        # bundles owner-only first so opening those parents to 0o711 never exposes held-out cases.
+        staged_bundle = sandbox_root / "bundle"
+        _lock_owner_only(staged_bundle, skip_names=frozenset({"source"}))
+        if (staged_bundle / "source").is_dir():
+            staged_bundle.chmod(0o711)
         if bundle != sandbox_root:
-            _lock_owner_only(bundle)
+            if bundle != staged_bundle:
+                _lock_owner_only(bundle, skip_names=frozenset({"source"}))
+            if (bundle / "source").is_dir():
+                bundle.chmod(0o711)
         else:
-            for name in (BUNDLE, "environment", "suite", "source"):
+            for name in (BUNDLE, "environment", "suite"):
                 _lock_owner_only(bundle / name)
         sandbox_root.chmod(0o711)
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))

@@ -479,11 +479,20 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, mo
     sandbox.mkdir()
     built = lane_fixture.build(sandbox / "authoring")
 
-    # Simulate E2B staging: sandbox_root starts at 0o700 and sandbox_root/bundle has loose 0o755/0o644 modes.
+    # Simulate E2B staging: sandbox_root starts at 0o700 and sandbox_root/bundle has loose 0o755/0o644 modes
+    # plus a source/ directory that svc-agent must reach and import from.
     bundle_dir = sandbox / "bundle"
     shutil.copytree(built.bundle, bundle_dir)
-    held_out = bundle_dir / "held_out.json"
-    held_out.write_text('{"secret": true}', encoding="utf-8")
+    bundle_source = bundle_dir / "source"
+    bundle_source.mkdir(exist_ok=True)
+    (bundle_source / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    scenarios_dir = bundle_dir / "scenarios"
+    scenarios_dir.mkdir(exist_ok=True)
+    (scenarios_dir / "held_out.json").write_text('{"secret": true}', encoding="utf-8")
+    contract_file = bundle_dir / "contract.json"
+    contract_file.write_text("{}", encoding="utf-8")
+    credentials_file = bundle_dir / "credentials.json"
+    credentials_file.write_text('{"token": "x"}', encoding="utf-8")
     bundle_dir.chmod(0o755)
     for root_dir, dirs, files in os.walk(bundle_dir):
         for name in dirs:
@@ -539,8 +548,14 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, mo
         assert mode == 0o711, f"{ancestor} mode {oct(mode)} != 0o711"
         assert (mode & 0o001) != 0 and (mode & 0o004) == 0 and (mode & 0o002) == 0
 
-    assert stat.S_IMODE(bundle_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(bundle_dir.stat().st_mode) == 0o711
+    assert (stat.S_IMODE(bundle_source.stat().st_mode) & 0o005) == 0o005
+    assert (stat.S_IMODE((bundle_source / "agent.py").stat().st_mode) & 0o004) == 0o004
+    for protected in (scenarios_dir, scenarios_dir / "held_out.json", contract_file, credentials_file):
+        assert (stat.S_IMODE(protected.stat().st_mode) & 0o077) == 0
     for root_dir, dirs, files in os.walk(bundle_dir):
+        if Path(root_dir) == bundle_dir:
+            dirs[:] = [name for name in dirs if name != "source"]
         for name in dirs:
             mode = stat.S_IMODE((Path(root_dir) / name).stat().st_mode)
             assert mode == 0o700 and (mode & 0o077) == 0
