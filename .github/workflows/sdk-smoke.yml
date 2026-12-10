@@ -386,9 +386,10 @@ jobs:
   kit-tests:
     # The engine, dispatch, acceptance and harness suites, split out of clean-install, where they
     # took 8.5 to 11.5 of its 15 minutes and cancelled runs at random. Same install and SDK pin
-    # as clean-install's. 40 minutes: a run takes 12 to 27.
+    # as clean-install's. 60 minutes: a run took 12 to 27 when this job was split out; by
+    # December 2026 the minimum-livekit row took 35 to 38 on loaded runners and hit a 40 cap.
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
