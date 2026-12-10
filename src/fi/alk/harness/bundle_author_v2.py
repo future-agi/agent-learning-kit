@@ -5697,7 +5697,16 @@ def resolve_environment_plan(
         else ""
     )
     interface_port = interface.get("port")
-    interface_health_path = str(interface.get("health_path") or "/health")
+    raw_health_path = str(interface.get("health_path") or "").strip()
+    interface_health_path: str | None = (
+        (
+            raw_health_path
+            if raw_health_path.startswith("/")
+            else "/" + raw_health_path
+        )
+        if raw_health_path
+        else None
+    )
 
     # A connect-only provider target is hosted by Vapi/Retell and is addressed by the
     # provider ID in the job.  When no repository was submitted there is deliberately no
@@ -6037,7 +6046,11 @@ def resolve_environment_plan(
                 readiness.append(
                     ReadinessProbeV2(
                         capability=slug,
-                        path=interface_health_path if declared_runtime else "/health",
+                        path=(
+                            interface_health_path
+                            if declared_runtime and interface
+                            else "/health"
+                        ),
                         timeout_seconds=180,
                     )
                 )
@@ -6576,9 +6589,10 @@ def resolve_environment_plan(
                         "/health"
                         if is_command_adapter
                         or is_callback
+                        or is_graph
                         or is_mcp_adapter
                         or is_streamlit_adapter
-                        else interface_health_path
+                        else (interface_health_path if interface else "/health")
                     ),
                     timeout_seconds=server_start_seconds(runtime_command, 180),
                 )
