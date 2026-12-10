@@ -4,6 +4,14 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,
+  runs rollout phases concurrently inside `SessionGate`, defaults `max_tool_calling_iterations` to 40,
+  configures TRL's `add_response_schema` and prefix-preserving chat template lazily inside `make_rollout_func`,
+  prepends the eval system prompt with sanitized tool names when missing, joins multi-block prompts with
+  `\n\n` in `fi.alk.trainer.Episode._parse_prompt`, drops per-task generation failures cleanly, and splits
+  callbacks (`fi.alk.trainer_adapters.trl_callbacks`) and the no-gradient parity check
+  (`fi.alk.trainer_adapters.trl_parity`) out of `trl.py` (with `EvalServerSession` and
+  `wait_for_evaluation` in `fi.alk.trainer`).
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

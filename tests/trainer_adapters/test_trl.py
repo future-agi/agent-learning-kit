@@ -1619,3 +1619,224 @@ def test_trl_real_parse_response_qwen25_tool_call_without_custom_parser() -> Non
         for _, body in svc.calls
     )
     assert Env.gate.active == 0
+
+
+def test_trl_env_rollout_func_configures_schema_lazily_without_grpo_init() -> None:
+    """B2 regression: Env.rollout_func / trainer_kwargs() configures response schema lazily on first use."""
+    pytest.importorskip("trl")
+    ctu = pytest.importorskip("trl.chat_template_utils")
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    assert getattr(tok, "response_template", None) is None
+    assert getattr(tok, "response_schema", None) is None
+
+    svc = Service(reward=1.0)
+    tools = [
+        {
+            "name": "refund",
+            "description": "Refund an order.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    Env = environment_factory(
+        ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS
+    )
+
+    tool_call_text = '<tool_call>\n{"name": "refund", "arguments": {"order_id": "ORD-42"}}\n</tool_call><|im_end|>'
+    tool_call_ids = tok(tool_call_text, add_special_tokens=False)["input_ids"]
+    done_ids = tok("All done.<|im_end|>", add_special_tokens=False)["input_ids"]
+
+    class _RawTrlLikeTrainer:
+        def __init__(self) -> None:
+            self.processing_class = tok
+            self._tokenizer = tok
+            self.chat_template = None
+            self.chat_template_kwargs: dict[str, Any] = {}
+            self.max_completion_length = 256
+            self.args = SimpleNamespace(max_tool_calling_iterations=None)
+            self._alk_batch_inputs = [
+                {"prompt": [{"role": "user", "content": ""}], "task": "h1"}
+            ]
+            self.turn = 0
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.turn += 1
+            if self.turn == 1:
+                return [list(tool_call_ids) for _ in prompt_ids], None, None
+            return [list(done_ids) for _ in prompt_ids], None, None
+
+    t = _RawTrlLikeTrainer()
+    out = Env.rollout_func([[{"role": "user", "content": ""}]], t)
+    assert out["rewards"] == [1.0]
+    assert (
+        getattr(t.processing_class, "response_template", None) is not None
+        or getattr(t.processing_class, "response_schema", None) is not None
+    )
+    assert t.chat_template is not None or ctu.is_chat_template_prefix_preserving(
+        t.processing_class
+    )
+    assert any(
+        isinstance(body, dict)
+        and body.get("name") == "refund"
+        and body.get("input") == {"order_id": "ORD-42"}
+        for _, body in svc.calls
+    )
+    assert Env.gate.active == 0
+
+
+def test_trl_ensure_tool_chat_template_raises_loudly_when_trl_missing(
+    monkeypatch,
+) -> None:
+    """Missing trl.chat_template_utils raises ImportError instead of silently skipping."""
+    from fi.alk.trainer_adapters.trl import _ensure_tool_chat_template
+
+    svc = Service(reward=1.0)
+    Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+
+    class _TokWithTemplate:
+        chat_template = "{{ messages }}"
+
+    class _TrainerWithoutCustomParser:
+        processing_class = _TokWithTemplate()
+        _tokenizer = processing_class
+        chat_template = None
+
+    monkeypatch.setitem(sys.modules, "trl", None)
+    monkeypatch.setitem(sys.modules, "trl.chat_template_utils", None)
+    with pytest.raises(ImportError, match="trl.chat_template_utils"):
+        _ensure_tool_chat_template(_TrainerWithoutCustomParser(), Env)
+
+
+def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_matches() -> (
+    None
+):
+    """SF6 guard: parity_ok is False when graded < required_graded even if pass_rate == baseline."""
+    import threading
+
+    from fi.alk.trainer_adapters.trl import run_nograd_parity_check
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _ParityTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], None, None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    class _SparseGradedService(Service):
+        def __init__(self) -> None:
+            super().__init__(reward=0.0)
+            self._finish_idx = 0
+            self._lock = threading.Lock()
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if json_body and json_body.get("name") == TERMINAL:
+                with self._lock:
+                    self._finish_idx += 1
+                    idx = self._finish_idx
+                    if idx > 2:
+                        yield "end", json.dumps(ok({"ended": True}, finished=True))
+                        return
+                    self.reward = 1.0 if idx == 1 else 0.0
+                    yield from super().stream(
+                        method, url, headers=headers, json_body=json_body
+                    )
+                return
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _SparseGradedService()
+    Env = environment_factory(
+        ENV,
+        max_concurrent_sessions=6,
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    dataset = [
+        {"prompt": [{"role": "user", "content": ""}], "task": f"t-{i}"}
+        for i in range(10)
+    ]
+    report = run_nograd_parity_check(
+        Env,
+        _ParityTrainer(),
+        dataset,
+        num_tasks=10,
+        baseline_pass_rate=0.5,
+    )
+    assert report["graded"] == 2
+    assert report["pass_rate"] == pytest.approx(0.5)
+    assert report["rate_diff"] == pytest.approx(0.0)
+    assert report["parity_ok"] is False
+
+
+def test_trl_default_system_prompt_uses_sanitized_tool_names() -> None:
+    """N1 regression: default system prompt names tools as the model sees them (sanitized)."""
+    from fi.alk.trainer_adapters.trl import _default_system_prompt
+
+    class _HyphenToolSvc(Service):
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(
+                method, url, headers=headers, json_body=json_body
+            )
+            if "/task_tools" in url and isinstance(body, dict):
+                body["tools"] = [
+                    {
+                        "name": "say-text",
+                        "description": "Speak.",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"message": {"type": "string"}},
+                            "required": ["message"],
+                        },
+                    },
+                    {
+                        "name": "end-conversation",
+                        "description": "End.",
+                        "input_schema": {},
+                    },
+                ]
+                body["terminal_tool"] = {"name": "end-conversation"}
+                if "?format=openai" in url:
+                    body["speech_tool"] = {"name": "say-text"}
+            return status, body
+
+    Env = environment_factory(
+        ENV, transport=_HyphenToolSvc(), keepalive_seconds=None, **KEYS
+    )
+    prompt = _default_system_prompt(Env)
+    assert "calling say_text." in prompt
+    assert "call end_conversation." in prompt
+    assert "say-text" not in prompt
+    assert "end-conversation" not in prompt
+
+
+def test_trainer_parse_prompt_joins_text_blocks_with_double_newline() -> None:
+    """N2 regression: Episode._parse_prompt joins text blocks with '\\n\\n' like eval."""
+    from fi.alk.trainer import Episode
+
+    joined = Episode._parse_prompt(
+        [
+            {"type": "text", "text": "First block."},
+            {"type": "image", "url": "ignored"},
+            {"type": "text", "text": "Second block."},
+        ]
+    )
+    assert joined == "First block.\n\nSecond block."

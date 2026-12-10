@@ -774,7 +774,7 @@ class Episode:
     @staticmethod
     def _parse_prompt(body: Any) -> str:
         blocks = body if isinstance(body, list) else []
-        return "\n".join(
+        return "\n\n".join(
             str(block.get("text") or "")
             for block in blocks
             if block.get("type") == "text"

@@ -40,11 +40,9 @@ import threading
 import warnings
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
-
-import httpx
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from .. import trainer as sdk
 from ._core import (
@@ -63,21 +61,27 @@ from ._core import (
 )
 from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
 from .policy_capture import make_path_b_rollout_func
-
-try:
-    from transformers import TrainerCallback as _TrainerCallback
-except ImportError:  # pragma: no cover - optional extra
-
-    class _TrainerCallback:  # type: ignore[no-redef]
-        pass
-
+from .trl_callbacks import (
+    DEFAULT_WEIGHT_SYNC_PROMPT as DEFAULT_WEIGHT_SYNC_PROMPT,
+)
+from .trl_callbacks import (
+    WeightSyncCallback as WeightSyncCallback,
+)
+from .trl_callbacks import (
+    ZeroStdStopCallback as ZeroStdStopCallback,
+)
+from .trl_parity import (
+    check_completion_length_headroom as check_completion_length_headroom,
+)
+from .trl_parity import (
+    run_nograd_parity_check as run_nograd_parity_check,
+)
 
 DEFAULT_MAX_TOOL_CALLING_ITERATIONS = 40
 DEFAULT_EVAL_SYSTEM_PROMPT = (
     "You are an agent helping a customer. Use the tools to act. {speech_line}"
     "When the conversation is over, call {terminal}."
 )
-DEFAULT_WEIGHT_SYNC_PROMPT = "Hello, how can you help me today?"
 
 logger = logging.getLogger(__name__)
 
@@ -627,8 +631,15 @@ def _is_futureagi_environment(obj: Any) -> bool:
 
 
 def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+    raw_to_method = {
+        raw: method for method, raw in getattr(env_cls, "_tool_name_map", {}).items()
+    }
     speech = getattr(env_cls, "_speech_tool", None)
+    if speech:
+        speech = raw_to_method.get(speech, speech)
     terminal = getattr(env_cls, "_terminal_tool", None)
+    if terminal:
+        terminal = raw_to_method.get(terminal, terminal)
     speech_line = f"Speak to the customer only by calling {speech}. " if speech else ""
     if terminal:
         return DEFAULT_EVAL_SYSTEM_PROMPT.format(
@@ -894,6 +905,55 @@ def _drop_rollout(env: FutureAgiEnvironment, reason: str, detail: str) -> None:
     env.gate.record_drop(reason, detail=detail)
 
 
+def _ensure_tool_chat_template(trainer: Any, env_factory: Any) -> None:
+    if isinstance(env_factory, Mapping):
+        has_tools = any(cls._tool_methods() for cls in env_factory.values())
+    else:
+        has_tools = bool(env_factory._tool_methods())
+    if not has_tools:
+        return
+    processing = getattr(trainer, "processing_class", None)
+    tok = getattr(trainer, "_tokenizer", None) or processing
+    if tok is None or getattr(tok, "chat_template", None) is None:
+        return
+    try:
+        from trl.chat_template_utils import (
+            add_response_schema,
+            get_training_chat_template,
+            is_chat_template_prefix_preserving,
+        )
+    except ImportError as exc:
+        if callable(getattr(trainer, "_parse_response", None)):
+            logger.warning(
+                "trl.chat_template_utils unavailable; skipping response schema setup: %s",
+                exc,
+            )
+            return
+        logger.error(
+            "trl.chat_template_utils is required to configure tool response parsing: %s",
+            exc,
+        )
+        raise ImportError(
+            "trl.chat_template_utils is required for tool-calling rollouts; install trl>=1.19.0"
+        ) from exc
+    has_template = getattr(tok, "response_template", None) is not None
+    has_schema = getattr(tok, "response_schema", None) is not None
+    if not has_template and not has_schema and processing is not None:
+        processing = add_response_schema(processing)
+        trainer.processing_class = processing
+        if getattr(trainer, "_tokenizer", None) is not None and hasattr(
+            processing, "decode"
+        ):
+            trainer._tokenizer = processing
+    target = processing if processing is not None else tok
+    if (
+        getattr(trainer, "chat_template", None) is None
+        and target is not None
+        and not is_chat_template_prefix_preserving(target)
+    ):
+        trainer.chat_template = get_training_chat_template(target)
+
+
 def make_rollout_func(
     environment_factory: type[FutureAgiEnvironment]
     | Mapping[str, type[FutureAgiEnvironment]],
@@ -944,6 +1004,8 @@ def make_rollout_func(
         coordinator = distinct_classes[0]._coordinator
         executor = coordinator._get_executor() if coordinator is not None else None
         envs = [cls() for cls in env_classes]
+
+        _ensure_tool_chat_template(trainer, environment_factory)
 
         tokenizer = getattr(trainer, "_tokenizer", None) or getattr(
             trainer, "processing_class", None
@@ -1239,292 +1301,6 @@ def make_rollout_func(
     return rollout_func
 
 
-def check_completion_length_headroom(
-    completion_ids: Sequence[Sequence[int]],
-    max_completion_length: int | None,
-) -> int:
-    """Return the longest completion length and warn if it hits ``max_completion_length``."""
-    longest = max((len(seq) for seq in completion_ids), default=0)
-    if max_completion_length is not None and longest >= max_completion_length:
-        warnings.warn(
-            f"longest episode ({longest} tokens) reached max_completion_length={max_completion_length}; "
-            "increase max_completion_length so episodes are not clipped",
-            stacklevel=2,
-        )
-    return longest
-
-
-class WeightSyncCallback(_TrainerCallback):
-    """Verify vLLM weights update after non-zero gradient steps using greedy text and logprobs.
-
-    Not attached by default; pass an instance in ``callbacks=[WeightSyncCallback(...)]`` to enable.
-    """
-
-    def __init__(
-        self,
-        vllm_url: str,
-        model_name: str,
-        *,
-        prompt: str = DEFAULT_WEIGHT_SYNC_PROMPT,
-        max_tokens: int = 24,
-        max_unchanged_steps: int = 2,
-        timeout: float = 15.0,
-        raise_on_failure: bool = True,
-        http_post: Callable[..., Any] | None = None,
-    ) -> None:
-        self.vllm_url = vllm_url.rstrip("/")
-        self.model_name = model_name
-        self.prompt = prompt
-        self.max_tokens = max_tokens
-        self.max_unchanged_steps = max(1, int(max_unchanged_steps))
-        self.timeout = timeout
-        self.raise_on_failure = raise_on_failure
-        self._post = http_post or httpx.post
-        self.base_text: str | None = None
-        self.base_lp: float | None = None
-        self.noise_floor: float = 0.0
-        self.saw_nonzero_grad = False
-        self.unchanged_streak = 0
-        self.verified_updates = 0
-
-    def probe_greedy(self) -> str:
-        resp = self._post(
-            f"{self.vllm_url}/v1/completions",
-            json={
-                "model": self.model_name,
-                "prompt": self.prompt,
-                "max_tokens": self.max_tokens,
-                "temperature": 0.0,
-            },
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        choices = resp.json().get("choices") or [{}]
-        return str(choices[0].get("text") or "").strip()
-
-    def probe_logprob_sum(self) -> float:
-        resp = self._post(
-            f"{self.vllm_url}/v1/completions",
-            json={
-                "model": self.model_name,
-                "prompt": self.prompt,
-                "max_tokens": 0,
-                "echo": True,
-                "logprobs": 1,
-            },
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        choices = resp.json().get("choices") or [{}]
-        token_lps = (choices[0].get("logprobs") or {}).get("token_logprobs") or []
-        return float(sum(float(lp) for lp in token_lps if lp is not None))
-
-    def on_train_begin(
-        self, args: Any, state: Any, control: Any, **kwargs: Any
-    ) -> None:
-        self.base_text = self.probe_greedy()
-        lp1 = self.probe_logprob_sum()
-        lp2 = self.probe_logprob_sum()
-        self.noise_floor = abs(lp2 - lp1)
-        self.base_lp = lp2
-
-    def on_log(
-        self,
-        args: Any,
-        state: Any,
-        control: Any,
-        logs: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        if not logs:
-            return
-        step = int(getattr(state, "global_step", 0) or 0)
-        is_gen_step = ("reward" in logs or "num_tokens" in logs) and step > 1
-        if is_gen_step and self.saw_nonzero_grad:
-            cur_text = self.probe_greedy()
-            cur_lp = self.probe_logprob_sum()
-            baseline = self.base_lp if self.base_lp is not None else cur_lp
-            lp_diff = abs(cur_lp - baseline)
-            threshold = max(1e-7, 10.0 * self.noise_floor)
-            text_changed = cur_text != self.base_text
-            if lp_diff <= threshold and not text_changed:
-                self.unchanged_streak += 1
-                if self.unchanged_streak >= self.max_unchanged_steps:
-                    msg = (
-                        f"vLLM weight sync failed at step {step}: greedy output and logprobs "
-                        f"stayed within noise floor ({lp_diff:.2e} <= {threshold:.2e}) "
-                        f"for {self.unchanged_streak} updates after grad_norm > 0"
-                    )
-                    if self.raise_on_failure:
-                        raise RuntimeError(msg)
-                    warnings.warn(msg, stacklevel=2)
-                    control.should_training_stop = True
-            else:
-                self.unchanged_streak = 0
-                self.verified_updates += 1
-            self.base_text = cur_text
-            self.base_lp = cur_lp
-            self.saw_nonzero_grad = False
-        if float(logs.get("grad_norm") or 0.0) > 0.0:
-            self.saw_nonzero_grad = True
-
-
-class ZeroStdStopCallback(_TrainerCallback):
-    """Opt-in callback to stop training after N consecutive rounds where ``frac_reward_zero_std >= threshold``."""
-
-    def __init__(
-        self,
-        consecutive_rounds: int = 3,
-        threshold: float = 0.9,
-        *,
-        warmup_steps: int = 0,
-        on_stop: Callable[[dict[str, Any]], None] | None = None,
-    ) -> None:
-        self.consecutive_rounds = max(1, int(consecutive_rounds))
-        self.threshold = float(threshold)
-        self.warmup_steps = max(0, int(warmup_steps))
-        self.on_stop = on_stop
-        self.streak = 0
-        self.stopped_at_step: int | None = None
-        self.stop_reason: str | None = None
-
-    def on_log(
-        self,
-        args: Any,
-        state: Any,
-        control: Any,
-        logs: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        if (
-            not logs
-            or "frac_reward_zero_std" not in logs
-            or logs["frac_reward_zero_std"] is None
-        ):
-            return
-        step = int(getattr(state, "global_step", 0) or 0)
-        if step < self.warmup_steps:
-            return
-        val = float(logs["frac_reward_zero_std"])
-        if val >= self.threshold:
-            self.streak += 1
-            if self.streak >= self.consecutive_rounds:
-                reason = (
-                    f"stopped at step {step}: {self.streak} consecutive rounds with "
-                    f"frac_reward_zero_std >= {self.threshold}"
-                )
-                self.stopped_at_step = step
-                self.stop_reason = reason
-                control.should_training_stop = True
-                if self.on_stop is not None:
-                    self.on_stop(
-                        {
-                            "step": step,
-                            "streak": self.streak,
-                            "frac_reward_zero_std": val,
-                            "threshold": self.threshold,
-                            "reason": reason,
-                        }
-                    )
-        else:
-            self.streak = 0
-
-
-def run_nograd_parity_check(
-    environment_factory: type[FutureAgiEnvironment],
-    trainer: Any,
-    dataset: Any,
-    *,
-    num_tasks: int = 30,
-    batch_size: int | None = None,
-    pass_threshold: float = 0.6,
-    baseline_pass_rate: float | None = None,
-    max_rate_diff: float | None = None,
-    min_graded: int | None = None,
-    max_completion_length: int | None = None,
-) -> dict[str, Any]:
-    """Run ``num_tasks`` training tasks through ``rollout_func`` with no gradient to verify eval parity."""
-    total = len(dataset)
-    n = min(max(0, int(num_tasks)), total)
-    if n == 0:
-        raise ValueError("dataset has no tasks for parity check")
-    rows = (
-        [dataset.select(range(n))[i] for i in range(n)]
-        if hasattr(dataset, "select")
-        else [dataset[i] for i in range(n)]
-    )
-    chunk = batch_size or min(environment_factory.gate.limit, n)
-    chunk = max(1, int(chunk))
-
-    try:
-        import torch
-
-        no_grad_ctx: Any = torch.no_grad()
-    except ImportError:  # pragma: no cover - optional extra
-        no_grad_ctx = nullcontext()
-
-    rewards: list[float | None] = []
-    comp_ids: list[list[int]] = []
-    prev_inputs = getattr(trainer, "_alk_batch_inputs", None)
-    with no_grad_ctx:
-        for start in range(0, n, chunk):
-            batch_rows = rows[start : start + chunk]
-            trainer._alk_batch_inputs = batch_rows
-            try:
-                out = environment_factory.rollout_func(
-                    [r["prompt"] for r in batch_rows], trainer
-                )
-            finally:
-                trainer._alk_batch_inputs = prev_inputs
-            rewards.extend(out["rewards"])
-            comp_ids.extend(out["completion_ids"])
-
-    usable = [float(r) for r in rewards if r is not None]
-    passed = sum(1 for r in usable if r >= pass_threshold)
-    graded = len(usable)
-    pass_rate = passed / graded if graded else 0.0
-
-    cap = (
-        max_completion_length
-        if max_completion_length is not None
-        else getattr(trainer, "max_completion_length", None)
-    )
-    longest_completion = check_completion_length_headroom(comp_ids, cap)
-    completion_length_ok = cap is None or longest_completion < cap
-
-    rate_diff: float | None = None
-    parity_ok: bool | None = None
-    required_graded = (
-        max(1, int(min_graded)) if min_graded is not None else max(1, n // 2)
-    )
-    if baseline_pass_rate is not None:
-        baseline = float(baseline_pass_rate)
-        rate_diff = abs(pass_rate - baseline)
-        if graded < required_graded:
-            parity_ok = False
-        else:
-            tol = (
-                float(max_rate_diff)
-                if max_rate_diff is not None
-                else min(0.15, max(0.02, 0.5 * baseline))
-            )
-            parity_ok = rate_diff <= tol
-
-    return {
-        "num_tasks": n,
-        "graded": graded,
-        "dropped": len(rewards) - graded,
-        "passed": passed,
-        "pass_rate": pass_rate,
-        "baseline_pass_rate": baseline_pass_rate,
-        "rate_diff": rate_diff,
-        "parity_ok": parity_ok,
-        "max_completion_length_seen": longest_completion,
-        "completion_length_ok": completion_length_ok,
-        "rewards": rewards,
-    }
-
-
 _GRPO_TRAINER_CACHE: dict[type, type] = {}
 
 
@@ -1614,37 +1390,7 @@ def _get_grpo_trainer_class() -> type:
                 )
 
         def _configure_tool_chat_template(self, env_factory: Any) -> None:
-            if isinstance(env_factory, Mapping):
-                has_tools = any(cls._tool_methods() for cls in env_factory.values())
-            else:
-                has_tools = bool(env_factory._tool_methods())
-            if not has_tools:
-                return
-            processing = getattr(self, "processing_class", None)
-            tok = getattr(self, "_tokenizer", None) or processing
-            if tok is None or getattr(tok, "chat_template", None) is None:
-                return
-            try:
-                from trl.chat_template_utils import (
-                    add_response_schema,
-                    get_training_chat_template,
-                    is_chat_template_prefix_preserving,
-                )
-            except ImportError:
-                return
-            has_template = getattr(tok, "response_template", None) is not None
-            has_schema = getattr(tok, "response_schema", None) is not None
-            if not has_template and not has_schema and processing is not None:
-                processing = add_response_schema(processing)
-                self.processing_class = processing
-                if getattr(self, "_tokenizer", None) is not None and hasattr(
-                    processing, "decode"
-                ):
-                    self._tokenizer = processing
-            if processing is not None and not is_chat_template_prefix_preserving(
-                processing
-            ):
-                self.chat_template = get_training_chat_template(processing)
+            _ensure_tool_chat_template(self, env_factory)
 
         def _generate_and_score_completions(self, inputs: list[dict[str, Any]]) -> Any:
             self._alk_batch_inputs = inputs
