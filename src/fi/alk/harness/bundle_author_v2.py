@@ -69,6 +69,7 @@ from .bundle_v2 import (
     StoreEntry,
     compute_inputs_digest,
     load_bundle_v2,
+    readiness_probe_path,
     seal_bundle_v2,
 )
 from .contract import (
@@ -5697,16 +5698,7 @@ def resolve_environment_plan(
         else ""
     )
     interface_port = interface.get("port")
-    raw_health_path = str(interface.get("health_path") or "").strip()
-    interface_health_path: str | None = (
-        (
-            raw_health_path
-            if raw_health_path.startswith("/")
-            else "/" + raw_health_path
-        )
-        if raw_health_path
-        else None
-    )
+    interface_health_path = readiness_probe_path(interface.get("health_path"))
 
     # A connect-only provider target is hosted by Vapi/Retell and is addressed by the
     # provider ID in the job.  When no repository was submitted there is deliberately no
@@ -6048,7 +6040,7 @@ def resolve_environment_plan(
                         capability=slug,
                         path=(
                             interface_health_path
-                            if declared_runtime and interface
+                            if slug == "target_http" and declared_runtime and interface
                             else "/health"
                         ),
                         timeout_seconds=180,

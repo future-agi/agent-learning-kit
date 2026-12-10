@@ -19,6 +19,7 @@ from .bundle_v2 import (
     ReadinessProbeV2,
     RuntimeKindV2,
     load_bundle_v2,
+    readiness_probe_path,
     seal_bundle_v2,
 )
 from .process_preflight import preflight_bundle
@@ -293,16 +294,6 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             # scenario relies on.
             write_worker_limits(temporary)
         (temporary / "compose.json").write_text(json.dumps(document, indent=2))
-        raw_health_path = str(interface.get("health_path") or "").strip()
-        compose_health_path = (
-            (
-                raw_health_path
-                if raw_health_path.startswith("/")
-                else "/" + raw_health_path
-            )
-            if raw_health_path
-            else None
-        )
         manifest = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest="sha256:" + "0" * 64,
@@ -322,7 +313,8 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             },
             readiness=[
                 ReadinessProbeV2(
-                    capability="target_http", path=compose_health_path
+                    capability="target_http",
+                    path=readiness_probe_path(interface.get("health_path")),
                 )
             ],
             files=_files(temporary),

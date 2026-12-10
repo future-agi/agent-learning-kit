@@ -14844,3 +14844,26 @@ def test_compose_http_agent_without_health_path_emits_tcp_readiness_probe(
     assert target_probe.path is None
     tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
     assert tools_probe.path == "/health"
+
+
+def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() -> None:
+    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    runtime = {
+        "language": "python", "execution": "native", "command": ["python", "agent.py"],
+        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
+                      "path": "/v1/chat/completions", "health_path": ""},
+    }
+    entrypoints = [
+        {"tool": "get_order", "mode": "service", "service": "tools-api", "endpoint": "orders/get", "method": "POST"},
+    ]
+
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="http", contract_runtime=runtime, tool_entrypoints=entrypoints,
+    )
+
+    assert plan.packaging == "compose"
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"

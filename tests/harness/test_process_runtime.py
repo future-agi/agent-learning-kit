@@ -3490,6 +3490,75 @@ def test_probe_http_without_path_reports_not_ready_when_nothing_listens() -> Non
     )
 
 
+def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    serving = tmp_path / "serving"
+    script = (
+        "import http.server, sys, time\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n"
+        "print(server.server_address[1], flush=True)\n"
+        "release, serving = sys.argv[1], sys.argv[2]\n"
+        "deadline = time.monotonic() + 10\n"
+        "while time.monotonic() < deadline:\n"
+        "    try:\n"
+        "        open(release).close()\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.05)\n"
+        "open(serving, 'w').close()\n"
+        "server.serve_forever()\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(release), str(serving)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        port = int(process.stdout.readline())
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert not serving.exists()
+        release.touch()
+        deadline = time.monotonic() + 10
+        while not serving.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert serving.exists()
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path="/health",
+            )
+            is True
+        )
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+
+
 def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(
     tmp_path: Path,
 ) -> None:
