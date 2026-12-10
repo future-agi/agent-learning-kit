@@ -1484,7 +1484,10 @@ def test_hosted_chat_call_runner_unmeasured_trial_confirms_proxy_and_notes_uncon
 
         monkeypatch.setattr(chat_call_runner, "_drive_conversation", text_only_unmeasured)
         text_only_outcome = asyncio.run(runner.run(scenario, runtime))
-        assert text_only_outcome.unmeasured
+        assert (
+            "1 of the agent's calls ran without the world's door recording them"
+            in text_only_outcome.missing_evidence["tool_calls"]
+        )
         assert text_only_outcome.blocked_egress_notes == ("html.duckduckgo.com",)
 
         # 3. Background refused host + unrelated unmeasured trial -> outcome survives with note.
@@ -1510,7 +1513,10 @@ def test_hosted_chat_call_runner_unmeasured_trial_confirms_proxy_and_notes_uncon
             chat_call_runner, "_drive_conversation", background_refusal_unmeasured
         )
         background_outcome = asyncio.run(runner.run(scenario, runtime))
-        assert background_outcome.unmeasured
+        assert (
+            "1 of the agent's calls ran without the world's door recording them"
+            in background_outcome.missing_evidence["tool_calls"]
+        )
         assert background_outcome.blocked_egress_notes == ("telemetry.example.com",)
     finally:
         proxy.close()
@@ -1594,10 +1600,16 @@ def test_voice_call_runner_preserves_unrelated_failure_and_clears_blocked_betwee
     def _failed_report(code: str, message: str) -> SimulationReport:
         now = datetime.now(timezone.utc)
         persona = SimPersona(persona={"name": "customer"}, situation="s", outcome="o")
+        failure = SimulationFailure(
+            stage=FailureStage.RUNNING,
+            code=code,
+            message=message,
+        )
         return SimulationReport(
             run_id="sim-run-1",
             spec_hash="hash",
             status=RunStatus.FAILED,
+            failure=failure,
             started_at=now,
             ended_at=now + timedelta(seconds=5),
             test_cases=[
@@ -1611,11 +1623,7 @@ def test_voice_call_runner_preserves_unrelated_failure_and_clears_blocked_betwee
                         messages=[{"role": "user", "content": "hi"}],
                         metadata={},
                     ),
-                    failure=SimulationFailure(
-                        stage=FailureStage.RUNNING,
-                        code=code,
-                        message=message,
-                    ),
+                    failure=failure,
                     started_at=now,
                     ended_at=now + timedelta(seconds=5),
                 )
