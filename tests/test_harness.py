@@ -13490,3 +13490,152 @@ def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
 
     assert reported.ui_url == provision_link
     assert reported.url == provision_link
+
+
+# The harness's own binds at runtime start follow the same rule as a job's: where the harness runs
+# in a container, a bind is written only from a folder shown at the same path on the Docker host.
+
+
+def _runner_with_mounts(monkeypatch, mounts):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+    monkeypatch.setattr(
+        provisioning, "_docker", lambda *_args, **_kwargs: json.dumps(mounts)
+    )
+
+
+def test_a_credential_bind_is_written_as_before_without_a_runner_container(
+    monkeypatch, tmp_path
+):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    credential = tmp_path / "key.json"
+
+    assert provisioning._credential_volume(credential, "/run/harness-secrets/key") == [
+        "--volume",
+        f"{credential}:/run/harness-secrets/key:ro",
+    ]
+
+
+def test_a_credential_bind_is_written_where_its_folder_is_shown(monkeypatch, tmp_path):
+    from fi.alk.harness import provision as provisioning
+
+    folder = tmp_path.resolve()
+    _runner_with_mounts(
+        monkeypatch, [{"Type": "bind", "Source": str(folder), "Destination": str(folder)}]
+    )
+
+    assert provisioning._credential_volume(folder / "key.json", "/run/k") == [
+        "--volume",
+        f"{folder / 'key.json'}:/run/k:ro",
+    ]
+
+
+@pytest.mark.parametrize(
+    "mounts",
+    [
+        [],
+        [{"Type": "bind", "Source": "/srv/other", "Destination": "/"}],
+        [{"Type": "volume", "Name": "secrets", "Destination": "/"}],
+    ],
+)
+def test_a_credential_bind_is_refused_where_its_folder_is_not_shown(
+    monkeypatch, tmp_path, mounts
+):
+    from fi.alk.harness import provision as provisioning
+
+    _runner_with_mounts(monkeypatch, mounts)
+
+    with pytest.raises(provisioning.ProvisionError) as refused:
+        provisioning._credential_volume(tmp_path / "key.json", "/run/k")
+
+    message = str(refused.value)
+    assert message == (
+        "a credential file the harness mounts is not at the same path on the Docker host"
+    )
+    assert str(tmp_path) not in message
+
+
+def test_every_credential_bind_at_runtime_start_goes_through_the_check():
+    import ast
+    import inspect
+
+    from fi.alk.harness import provision as provisioning
+
+    tree = ast.parse(inspect.getsource(provisioning.start_runtime))
+    named = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "_credential_volume"
+    ]
+    raw = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and node.value == "--volume"
+    ]
+    assert len(named) == 3
+    assert raw == []
+
+
+def test_runtime_trace_is_left_out_where_no_runner_mount_covers_it(
+    monkeypatch, tmp_path, caplog
+):
+    from fi.alk.harness import provision as provisioning
+
+    _runner_with_mounts(
+        monkeypatch,
+        [{"Type": "bind", "Source": "/srv/other", "Destination": "/somewhere-else"}],
+    )
+    trace = tmp_path / "case" / "agent-tool-calls.jsonl"
+
+    with caplog.at_level("INFO"):
+        assert provisioning._runtime_trace_mount(trace) == ([], "")
+        assert provisioning._runtime_trace_settings(trace) == ([], "", {}, "")
+
+    assert "tool trace not mounted" in caplog.text
+
+
+def test_runtime_trace_settings_mount_and_name_the_file_without_a_runner(
+    monkeypatch, tmp_path
+):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    trace = tmp_path / "case" / "agent-tool-calls.jsonl"
+
+    arguments, volume, settings, destination = provisioning._runtime_trace_settings(
+        trace
+    )
+
+    container = "/run/harness-trace/agent-tool-calls.jsonl"
+    assert arguments == ["--volume", f"{trace.resolve().parent}:/run/harness-trace"]
+    assert volume == ""
+    assert settings == {
+        "HARNESS_AGENT_TOOL_TRACE": container,
+        "HARNESS_TOOL_TRACE": container,
+    }
+    assert destination == str(trace.resolve())
+    assert trace.is_file()
+
+
+def test_runtime_trace_takes_the_deepest_runner_mount(monkeypatch):
+    from fi.alk.harness import provision as provisioning
+
+    _runner_with_mounts(
+        monkeypatch,
+        [
+            {"Type": "volume", "Name": "harness-artifacts", "Destination": "/var/lib/alk-sandbox"},
+            {
+                "Type": "bind",
+                "Source": "/srv/harness-artifacts",
+                "Destination": "/var/lib/alk-sandbox/artifacts",
+            },
+        ],
+    )
+
+    assert provisioning._runtime_trace_mount(
+        Path("/var/lib/alk-sandbox/artifacts/job/case/agent-tool-calls.jsonl")
+    ) == (["--volume", "/srv/harness-artifacts/job/case:/run/harness-trace"], "")

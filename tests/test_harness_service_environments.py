@@ -4297,3 +4297,39 @@ def test_the_harness_schema_mount_follows_the_same_rule(monkeypatch, tmp_path):
 
     with pytest.raises(ProvisionError, match="postgres: bind not shown"):
         _validate_compose_security(managed, source)
+
+
+def test_the_managed_store_schema_mount_built_by_the_harness_follows_the_rule(
+    monkeypatch, tmp_path
+):
+    source = tmp_path / "job"
+    source.mkdir()
+    (source / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (source / "init.sql").write_text("CREATE TABLE canary (id Int32) ENGINE = Memory;\n")
+    contract = AgentContract(
+        agent="schema-canary",
+        tools=[ToolSpec(name="chart", args=["metric"])],
+        real_use_cases=["answer a question"],
+        dependencies=[Dependency(name="analytics", kind="datastore", engine="clickhouse")],
+        data_store=DataStore(
+            kind="clickhouse",
+            configured_by="CLICKHOUSE_URL",
+            database="canary",
+            user="canary",
+            schema_from="init.sql",
+        ),
+        runtime=Runtime(dockerfile="Dockerfile"),
+    )
+    target = _managed_compose(source, tmp_path / "session", contract)
+    assert target is not None
+    volumes = json.loads(target.read_text())["services"]["clickhouse"]["volumes"]
+    assert volumes and volumes[0].startswith(os.path.realpath(source / "init.sql") + ":")
+    stack = {"services": {"clickhouse": {"image": "clickhouse", "volumes": volumes}}}
+    root = os.path.realpath(source)
+
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    _validate_compose_security(stack, root)
+
+    _runner_mounts(monkeypatch, [_bind("/elsewhere")])
+    with pytest.raises(ProvisionError, match="clickhouse: bind not shown"):
+        _validate_compose_security(stack, root)
