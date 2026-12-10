@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import time
 import warnings
+from collections.abc import Mapping
+from typing import Any
 
 import httpx
 import pytest

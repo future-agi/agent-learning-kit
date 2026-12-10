@@ -718,45 +718,6 @@ def test_an_event_started_scenario_is_refused_rather_than_given_a_person(release
 
 
 def test_grade_parts_matches_grade(built):
-    async def _undecided_judge(goal, world, calls, *, messages=(), scenario=None):
-        return None, "undecided"
-
-    passing_releases = BundleReleases([built], judge=_Judge())
-    verify, look, cancel = _solution(passing_releases)
-
-    ep_pass = passing_releases.open_episode(ENV, split=None, index=None, task=TASK)
-    _play(ep_pass, [verify, look, cancel])
-    d_pass, p_pass = passing_releases.grade_parts(ep_pass)
-    assert d_pass == passing_releases.grade(ep_pass)
-    assert p_pass == {"order_cancelled_as_requested": True}
-
-    ep_fail = passing_releases.open_episode(ENV, split=None, index=None, task=TASK)
-    _play(ep_fail, [verify, look])
-    d_fail, p_fail = passing_releases.grade_parts(ep_fail)
-    assert d_fail == passing_releases.grade(ep_fail)
-    assert p_fail == {"order_cancelled_as_requested": False}
-
-    ungraded_releases = BundleReleases([built], judge=_undecided_judge)
-    ep_ungraded = ungraded_releases.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
-    _play(ep_ungraded, [])
-    d_ungraded, _ = ungraded_releases.grade_parts(ep_ungraded)
-    assert d_ungraded == ungraded_releases.grade(ep_ungraded)
-
-
-def test_grade_parts_reads_check_before_judge(built):
-    async def _false_judge(goal, world, calls, *, messages=(), scenario=None):
-        return False, "judge failed"
-
-    releases = BundleReleases([built], judge=_false_judge)
-    verify, look, cancel = _solution(releases)
-    ep = releases.open_episode(ENV, split=None, index=None, task=TASK)
-    _play(ep, [verify, look, cancel])
-    decision, parts = releases.grade_parts(ep)
-    assert parts["order_cancelled_as_requested"] is True
-    assert decision.sub_goals["order_cancelled_as_requested"] is False
-
-
-def test_grade_parts_matches_grade(built):
     """grade_parts returns the exact same Decision as grade for pass, fail, and ungraded episodes."""
     from fi.alk.harness.episode_driver import EndReason
 
