@@ -13512,3 +13512,300 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
         [*ba._SOURCE_PROCESS_WRAPPER, "packages/lib", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
         ["python3", "-I", "-c", ba._NODE_WORKSPACE_DIST_PROBE, "packages/lib/index.js"],
     ]
+
+
+
+def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: Path) -> None:
+    """Validate tsconfig `files`/`include` containment, bare npm `extends`, and JSONC trailing commas."""
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    def _make_ws(name: str, tsconfig_text: str) -> tuple[Path, Path]:
+        src = tmp_path / name
+        (src / "apps/web/src").mkdir(parents=True)
+        (src / "packages/core/src").mkdir(parents=True)
+        (src / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+        (src / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+        (src / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        (src / "packages/core/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/core",
+                    "main": "./dist/index.js",
+                    "scripts": {"build": "tsc"},
+                }
+            )
+        )
+        (src / "packages/core/tsconfig.json").write_text(tsconfig_text)
+        (src / "apps/web/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/web",
+                    "dependencies": {"@x/core": "workspace:*"},
+                    "scripts": {"start": "tsx src/index.ts"},
+                }
+            )
+        )
+        (src / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+        auth = _authoring(tmp_path / f"auth_{name}")
+        _write_node_workspace_contract(auth)
+        return src, auth
+
+    # 1. `include` escaping workspace root (direct or after glob) is refused.
+    for label, tsconfig in [
+        ("include_escape", json.dumps({"include": ["../../../outside/**/*"]})),
+        ("include_glob_escape", json.dumps({"include": ["src/*/../../../../outside/*.ts"]})),
+        ("files_escape", json.dumps({"files": ["../../../outside/secret.ts"]})),
+        (
+            "bare_extends_traversal",
+            json.dumps({"extends": "@tsconfig/node20/../../../outside/tsconfig.json"}),
+        ),
+    ]:
+        src, auth = _make_ws(label, tsconfig)
+        with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
+            author_bundle_v2(
+                source=src, authoring=auth, job=_job(connector="auto"), output=tmp_path / f"out_{label}"
+            )
+
+    # 2. Valid bare npm `extends` + JSONC trailing comma followed by comments + sibling `include` inside ws_root.
+    jsonc_ok = (
+        "{\n"
+        '  "extends": "@tsconfig/node20/tsconfig.json",\n'
+        '  "compilerOptions": {\n'
+        '    "outDir": "./dist", /* inline comment after trailing comma */\n'
+        "    // line comment before closing brace\n"
+        "  },\n"
+        '  "include": ["src/**/*", "../shared/src/**/*",],\n'
+        "}\n"
+    )
+    src_ok, auth_ok = _make_ws("bare_extends_ok", jsonc_ok)
+    out_ok = tmp_path / "out_bare_extends_ok"
+    res_ok = author_bundle_v2(
+        source=src_ok, authoring=auth_ok, job=_job(connector="auto"), output=out_ok
+    )
+    agent_ok = next(p for p in res_ok.processes if p.name == res_ok.runtime.control_service)
+    assert agent_ok.build_commands[-2:] == [
+        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
+        ["python3", "-I", "-c", ba._NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+    ]
+    # Compiler-only `workspace_required_files` must not leak into serialized manifest.json.
+    assert "workspace_required_files" not in agent_ok.model_dump(mode="json")
+    manifest_doc = json.loads((out_ok / "manifest.json").read_text(encoding="utf-8"))
+    for proc_doc in manifest_doc["processes"]:
+        assert "workspace_required_files" not in proc_doc
+
+
+def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_path: Path) -> None:
+    """Execute planned compile steps (wrapper, ../.. bin lookup, tsc-multi, root widening, dist probe) with real node."""
+    import shutil
+    import stat
+    import subprocess
+
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+
+    tsc_stub = (
+        "#!/usr/bin/env node\n"
+        "const fs = require('fs');\n"
+        "const path = require('path');\n"
+        "const cwd = process.cwd();\n"
+        "const pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));\n"
+        "if (pkg.name === '@acme/agents') {\n"
+        "  const coreOut = path.resolve(cwd, '../core/dist/index.mjs');\n"
+        "  if (!fs.existsSync(coreOut)) {\n"
+        "    console.error('topo order violated: @acme/core not built before @acme/agents');\n"
+        "    process.exit(1);\n"
+        "  }\n"
+        "}\n"
+        "fs.mkdirSync(path.join(cwd, 'dist'), { recursive: true });\n"
+        "fs.writeFileSync(path.join(cwd, 'dist/index.mjs'), 'export const ok = true;\\n');\n"
+        "fs.writeFileSync(path.join(cwd, 'dist/index.js'), 'module.exports = { ok: true };\\n');\n"
+    )
+    tsc_multi_stub = (
+        "#!/usr/bin/env node\n"
+        "const fs = require('fs');\n"
+        "const path = require('path');\n"
+        "const args = process.argv.slice(2);\n"
+        "const idx = args.indexOf('--maxWorkers');\n"
+        "if (idx === -1 || args[idx + 1] !== '1') {\n"
+        "  console.error('expected --maxWorkers 1');\n"
+        "  process.exit(1);\n"
+        "}\n"
+        "const projects = args.filter((a, i) => i !== idx && i !== idx + 1);\n"
+        "if (projects.length !== 2) {\n"
+        "  console.error('expected 2 positional projects, got: ' + projects.join(','));\n"
+        "  process.exit(1);\n"
+        "}\n"
+        "for (const proj of projects) {\n"
+        "  const dir = path.dirname(path.resolve(process.cwd(), proj));\n"
+        "  fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });\n"
+        "  fs.writeFileSync(path.join(dir, 'dist/index.mjs'), 'export const ok = true;\\n');\n"
+        "  fs.writeFileSync(path.join(dir, 'dist/index.js'), 'module.exports = { ok: true };\\n');\n"
+        "}\n"
+    )
+
+    def _install_bin(root: Path, name: str, script: str) -> None:
+        bin_dir = root / "node_modules/.bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        target = bin_dir / name
+        target.write_text(script, encoding="utf-8")
+        target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    # 1. Two-package pnpm workspace (mirrors openai-agents-js/examples/nextjs) with per-package tsc.
+    ws1 = tmp_path / "ws_tsc"
+    for folder in ("packages/core/src", "packages/agents/src", "examples/nextjs/src"):
+        (ws1 / folder).mkdir(parents=True)
+    (ws1 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (ws1 / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n  - 'examples/*'\n")
+    (ws1 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (ws1 / "packages/core/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/core",
+                "exports": {".": {"import": "./dist/index.mjs", "require": "./dist/index.js"}},
+                "scripts": {"build": "tsc -p tsconfig.json"},
+            }
+        )
+    )
+    (ws1 / "packages/core/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws1 / "packages/agents/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/agents",
+                "dependencies": {"@acme/core": "workspace:*"},
+                "exports": {".": {"import": "./dist/index.mjs", "require": "./dist/index.js"}},
+                "scripts": {"build": "tsc"},
+            }
+        )
+    )
+    (ws1 / "packages/agents/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws1 / "examples/nextjs/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/nextjs",
+                "dependencies": {"@acme/agents": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (ws1 / "examples/nextjs/src/index.ts").write_text("console.log('ok');\n")
+
+    auth1 = _authoring(tmp_path / "auth_ws1")
+    _write_node_workspace_contract(auth1, workdir="examples/nextjs")
+    out1 = tmp_path / "b_ws1"
+    bundle1 = author_bundle_v2(
+        source=ws1, authoring=auth1, job=_job(connector="auto"), output=out1
+    )
+    proc1 = next(p for p in bundle1.processes if p.name == bundle1.runtime.control_service)
+    sealed1 = out1 / proc1.working_directory
+    _install_bin(sealed1, "tsc", tsc_stub)
+    # Run the planned compile steps + dist probe inside the sealed source tree (skipping toolchain probe and pnpm install).
+    compile_and_probe_1 = proc1.build_commands[2:]
+    assert len(compile_and_probe_1) == 3
+    for step in compile_and_probe_1:
+        subprocess.run(step, cwd=sealed1, check=True, capture_output=True, text=True)
+    assert (sealed1 / "packages/core/dist/index.mjs").is_file()
+    assert (sealed1 / "packages/agents/dist/index.mjs").is_file()
+
+    # 2. Root-widened workspace (sibling directory widens working_directory to `.`).
+    ws2 = tmp_path / "ws_widened"
+    for folder in ("apps/repo/packages/core/src", "apps/repo/examples/nextjs/src", "shared"):
+        (ws2 / folder).mkdir(parents=True)
+    (ws2 / "apps/repo/package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (ws2 / "apps/repo/pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'packages/*'\n  - 'examples/*'\n"
+    )
+    (ws2 / "apps/repo/pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (ws2 / "apps/repo/packages/core/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/core",
+                "exports": {".": {"import": "./dist/index.mjs"}},
+                "scripts": {"build": "tsc"},
+            }
+        )
+    )
+    (ws2 / "apps/repo/packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
+    (ws2 / "apps/repo/examples/nextjs/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/nextjs",
+                "dependencies": {"@acme/core": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (ws2 / "apps/repo/examples/nextjs/src/index.ts").write_text("console.log('ok');\n")
+    auth2 = _authoring(tmp_path / "auth_ws2")
+    _write_node_workspace_contract(
+        auth2,
+        workdir="apps/repo/examples/nextjs",
+        directories=["shared"],
+    )
+    out2 = tmp_path / "b_ws2"
+    bundle2 = author_bundle_v2(
+        source=ws2, authoring=auth2, job=_job(connector="auto"), output=out2
+    )
+    proc2 = next(p for p in bundle2.processes if p.name == bundle2.runtime.control_service)
+    sealed2 = out2 / proc2.working_directory
+    _install_bin(sealed2 / "apps/repo", "tsc", tsc_stub)
+    for step in proc2.build_commands[2:]:
+        subprocess.run(step, cwd=sealed2, check=True, capture_output=True, text=True)
+    assert (sealed2 / "apps/repo/packages/core/dist/index.mjs").is_file()
+
+    # 3. Root tsc-multi.json workspace with positional projects and `--maxWorkers 1`.
+    ws3 = tmp_path / "ws_tsc_multi"
+    for folder in ("packages/core/src", "packages/agents/src", "examples/nextjs/src"):
+        (ws3 / folder).mkdir(parents=True)
+    (ws3 / "package.json").write_text(
+        json.dumps({"name": "mono", "private": True, "devDependencies": {"tsc-multi": "^1.1.0"}})
+    )
+    (ws3 / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n  - 'examples/*'\n")
+    (ws3 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (ws3 / "tsc-multi.json").write_text(
+        json.dumps(
+            {
+                "targets": [{"extname": ".mjs", "module": "esnext"}],
+                "projects": ["packages/core/tsconfig.json", "packages/agents/tsconfig.json"],
+            }
+        )
+    )
+    (ws3 / "packages/core/package.json").write_text(
+        json.dumps({"name": "@acme/core", "exports": {".": {"import": "./dist/index.mjs"}}})
+    )
+    (ws3 / "packages/core/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws3 / "packages/agents/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/agents",
+                "dependencies": {"@acme/core": "workspace:*"},
+                "exports": {".": {"import": "./dist/index.mjs"}},
+            }
+        )
+    )
+    (ws3 / "packages/agents/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws3 / "examples/nextjs/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/nextjs",
+                "dependencies": {"@acme/agents": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (ws3 / "examples/nextjs/src/index.ts").write_text("console.log('ok');\n")
+
+    auth3 = _authoring(tmp_path / "auth_ws3")
+    _write_node_workspace_contract(auth3, workdir="examples/nextjs")
+    out3 = tmp_path / "b_ws3"
+    bundle3 = author_bundle_v2(
+        source=ws3, authoring=auth3, job=_job(connector="auto"), output=out3
+    )
+    proc3 = next(p for p in bundle3.processes if p.name == bundle3.runtime.control_service)
+    sealed3 = out3 / proc3.working_directory
+    _install_bin(sealed3, "tsc-multi", tsc_multi_stub)
+    for step in proc3.build_commands[2:]:
+        subprocess.run(step, cwd=sealed3, check=True, capture_output=True, text=True)
+    assert (sealed3 / "packages/core/dist/index.mjs").is_file()
+    assert (sealed3 / "packages/agents/dist/index.mjs").is_file()

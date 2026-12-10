@@ -4,6 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Native Node workspace builds (`fi.alk.harness.node_workspace_compile`) now statically detect unbuilt local
+  TypeScript workspace dependencies and safely compile them in topological order using lockfile-installed
+  `tsc` / `tsc-multi` (preserving `--ignore-scripts`), followed by an isolated `python3 -I` dist probe.
+  Workspaces with unbuilt dependencies using unsupported build scripts (e.g. `tsup`, `rollup`, `vite`) now
+  fail closed at plan time with `runtime_node_workspace_unbuilt`, and workspace package `main`/`exports`
+  entries containing `..` or symlinks are refused with `runtime_node_manifest_unsafe`.
 - Native and Compose Node runtimes (`fi.alk.harness.bundle_author_v2`) now support `pnpm` and Yarn (v1 and pinned
   Berry) alongside `npm`, accept `npm` projects without a `packageManager` pin, support `npm`/`pnpm`/`yarn`
   workspace members installed from the workspace root lockfile, accept package script and local-binary launchers
