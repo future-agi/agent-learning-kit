@@ -2138,6 +2138,59 @@ def test_a_certificate_the_gate_refuses_fails_reuse_with_a_named_error(
     assert "world_isolation" in str(raised.value)
 
 
+_CREW_CONTRACT = {"agent": "game_builder_crew", "modality": "chat", "conversational": False, "tools": []}
+
+
+def _crew(tmp_path: Path) -> tuple[Path, Path]:
+    """A tool-free crew that does not converse and declares no data store (data_store unset): TH-13978."""
+    source, authoring, _ = _assembled(tmp_path, {"one": ["works"]})
+    (authoring / "contract.json").write_text(json.dumps(_CREW_CONTRACT), encoding="utf-8")
+    return source, authoring
+
+
+class _EmptyWorld:
+    def state(self):
+        return {}
+
+
+def test_a_stateless_crew_gets_a_not_applicable_invariant_review(tmp_path) -> None:
+    source, authoring = _crew(tmp_path)
+
+    assert asyncio.run(author_invariants(source, authoring, _EmptyWorld())) == []
+
+    assert json.loads((authoring / ARTIFACT).read_text())["status"] == "not_applicable"
+
+
+def test_certify_only_does_not_ask_a_stateless_crew_for_a_saved_review(tmp_path) -> None:
+    _, authoring = _crew(tmp_path)
+
+    assert _prepare_source_data_invariants(_job(1), authoring) == []
+
+
+def test_the_review_while_writing_skips_a_stateless_crew(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness.world import snapshot
+
+    source, authoring = _crew(tmp_path)
+    monkeypatch.setattr(snapshot, "saved", lambda _output: True)
+
+    async def never(*_args, **_kwargs):
+        raise AssertionError("a stateless crew has no source data to review")
+
+    monkeypatch.setattr(validation, "validate_once", never)
+    done = threading.Event()
+    finished = threading.Thread(
+        target=authoring_entrypoint._review_while_writing, args=(_job(1), source, authoring, done)
+    )
+    finished.start()
+    finished.join(10)
+    done.set()
+
+    assert not finished.is_alive()
+
+
 def _saved_review_matching_source(
     source: Path, authoring: Path, checks: list[tuple[str, str, str]]
 ) -> None:

@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -387,6 +387,9 @@ class PolicyEndpoint(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     base_url: str = Field(min_length=1)
+    url_mode: Literal["header", "path"] = "header"
+    model: str | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")
     @classmethod
@@ -442,6 +445,7 @@ class HarnessJobMetadata(BaseModel):
     # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
 
 def actors_switch(
@@ -766,6 +770,7 @@ class FailureDomain(str, Enum):
     GRADING = "grading"
     ARTIFACT = "artifact"
     PLATFORM_SYNC = "platform_sync"
+    TRAINER = "trainer"
 
 
 class FailureCause(str, Enum):
