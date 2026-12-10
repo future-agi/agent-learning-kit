@@ -347,8 +347,18 @@ def test_sql_role_scanning_ignores_comments_and_pg_prefix_and_handles_multi_gran
         grant_roles=(),
     )
     stmt = executed[0]
-    not_exists_idx = stmt.index("IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'schema_only_role')")
-    world_grant_idx = stmt.index(f'GRANT "schema_only_role" TO "{process_runtime.WORLD_ROLE_GROUP}"')
-    outer_end_if_idx = stmt.rindex("END IF;")
-    assert not_exists_idx < world_grant_idx < outer_end_if_idx
-    assert "AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT rolcanlogin AND NOT rolreplication" in stmt
+    not_exists_prefix = "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'schema_only_role') THEN "
+    expected_world_grant = (
+        f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{process_runtime.WORLD_ROLE_GROUP}') "
+        f"AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'schema_only_role' "
+        f"AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb "
+        f"AND NOT rolbypassrls AND NOT rolcanlogin AND NOT rolreplication) THEN "
+        f'GRANT "schema_only_role" TO "{process_runtime.WORLD_ROLE_GROUP}"; '
+        f"END IF;"
+    )
+    not_exists_idx = stmt.index(not_exists_prefix)
+    world_grant_idx = stmt.index(expected_world_grant)
+    inner_end_if_idx = world_grant_idx + len(expected_world_grant)
+    outer_end_if_idx = stmt.index("END IF;", inner_end_if_idx)
+    assert "END IF;" not in stmt[not_exists_idx + len(not_exists_prefix) : world_grant_idx]
+    assert not_exists_idx < world_grant_idx < inner_end_if_idx < outer_end_if_idx
