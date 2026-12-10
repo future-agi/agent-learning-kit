@@ -1,4 +1,4 @@
-"""Regression tests for monorepo subfolder requirements.txt ancestor build roots (A40)."""
+"""Regression tests for monorepo subfolder requirements.txt ancestor build roots."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from fi.alk.harness.bundle_author_v2 import (
 )
 from fi.alk.harness.generated_runtime import (
     GeneratedRuntimeError,
+    _copy_sanitized_context,
     python_requirements_root,
     python_workspace_root,
 )
@@ -56,13 +57,26 @@ def test_mcp_agent_file_uri_widens_to_repo_root(tmp_path: Path) -> None:
     "req_line",
     [
         "-e ../../..",
+        "-e../../..",
+        "-e=../../..",
         "--editable ../../..",
         "--editable=../../..",
         "../../..",
         "../../../[extra]",
         "pkg @ file:../../..",
         "pkg @ file://../../..#egg=mcp-agent  # inline comment",
+        "mcp-agent @ file://../../../ --hash=sha256:0123456789abcdef",
+        "mcp-agent @ file://../../../ --hash sha256:0123456789abcdef",
+        'mcp-agent @ file://../../../ ; python_version >= "3.10" --hash=sha256:0123456789abcdef',
+        "mcp-agent @ file://../../../ -C setting=1",
+        "sub/../../../..",
         "mcp-agent @ \\\n  file://../../../",
+        "# comment ending in backslash \\\n-e ../../..",
+        "-f ../../../wheels",
+        "-f../../../wheels",
+        "--find-links ../../../wheels",
+        "--find-links=../../../wheels",
+        "--no-index -f ../../../wheels",
     ],
 )
 def test_relative_parent_requirement_variants_widen_to_repo_root(
@@ -79,7 +93,10 @@ def test_plain_and_remote_requirements_keep_component_unchanged(tmp_path: Path) 
         "https://example.com/pkg-0.1.0-py3-none-any.whl\n"
         "git+https://github.com/example/repo.git@main\n"
         "./local_pkg\n"
-        "--index-url https://pypi.org/simple\n",
+        "--index-url https://pypi.org/simple\n"
+        "--require-hashes\n"
+        "-r https://example.com/common.txt\n"
+        "-f https://download.pytorch.org/whl/torch_stable.html\n",
     )
     assert python_requirements_root(repo, sub) == sub.resolve()
 
@@ -101,10 +118,18 @@ def test_sibling_package_widens_to_common_parent(tmp_path: Path) -> None:
     [
         "mcp-agent @ file://../../../../",
         "-e ../../../..",
+        "-e../../../../outside",
+        "-r ../../../../outside.txt",
+        "-c ../../../../outside.txt",
+        "-f ../../../../outside",
         "mcp-agent @ file:///etc/passwd",
         "mcp-agent @ file://localhost/etc/passwd",
         "/etc/passwd",
         "-e /tmp/outside",
+        "sub/../../../../../outside",
+        r"..\..\..\..\outside",
+        r"C:\outside\pkg",
+        r"\\server\share\pkg",
     ],
 )
 def test_escaping_or_absolute_requirements_paths_are_rejected(
@@ -115,7 +140,7 @@ def test_escaping_or_absolute_requirements_paths_are_rejected(
         python_requirements_root(repo, sub)
 
 
-def test_symlink_targets_in_requirements_block_escape_and_allow_in_repo_links(
+def test_symlink_targets_in_requirements_block_escape_and_widen_to_cover_resolved_targets(
     tmp_path: Path,
 ) -> None:
     outside = tmp_path / "outside"
@@ -137,25 +162,138 @@ def test_symlink_targets_in_requirements_block_escape_and_allow_in_repo_links(
     with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_path_invalid"):
         python_requirements_root(repo, sub)
 
-    # In-repo symlink for requirements.txt (`svc/requirements.txt -> ../reqs/prod.txt`) is allowed
+    # In-repo symlink for requirements.txt (`sub/requirements.txt -> ../../reqs/prod.txt`)
+    # widens to the common ancestor so staging does not fail with symlink_forbidden.
     (repo / "reqs").mkdir()
     (repo / "reqs" / "prod.txt").write_text("requests\n", encoding="utf-8")
     (sub / "requirements.txt").unlink()
     (sub / "requirements.txt").symlink_to(repo / "reqs" / "prod.txt")
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+    # In-component symlink (`sub/local_vendor -> sub/real_vendor`) keeps component unchanged
+    (sub / "real_vendor" / "x").mkdir(parents=True)
+    (sub / "local_vendor").symlink_to(sub / "real_vendor")
+    (sub / "requirements.txt").unlink()
+    (sub / "requirements.txt").write_text("-e ./local_vendor/x\n", encoding="utf-8")
     assert python_requirements_root(repo, sub) == sub.resolve()
 
-    # In-repo symlink inside component (`sub/vendor -> ../../pkgs`, `-e ./vendor/x`) is allowed
+    # In-repo symlink inside component pointing outside component (`sub/vendor -> ../../pkgs`)
+    # widens to include the resolved target so staging succeeds.
     (repo / "pkgs" / "x").mkdir(parents=True)
     (sub / "vendor").symlink_to(repo / "pkgs")
-    (sub / "requirements.txt").unlink()
     (sub / "requirements.txt").write_text("-e ./vendor/x\n", encoding="utf-8")
-    assert python_requirements_root(repo, sub) == sub.resolve()
+    assert python_requirements_root(repo, sub) == repo.resolve()
 
     # In-repo symlink outside component widens cleanly to common parent inside source
     (repo / "real_pkg").mkdir()
     (repo / "alias_pkg").symlink_to(repo / "real_pkg")
     (sub / "requirements.txt").write_text("-e ../../alias_pkg\n", encoding="utf-8")
     assert python_requirements_root(repo, sub) == repo.resolve()
+
+
+def test_cross_folder_symlink_widens_to_resolved_ancestor_and_stages_cleanly(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "a" / "sub"
+    sub.mkdir(parents=True)
+    real = repo / "b" / "real"
+    real.mkdir(parents=True)
+    (real / "pyproject.toml").write_text('[project]\nname = "real"\nversion = "0.1.0"\n')
+    (repo / "a" / "link").symlink_to(real)
+    (sub / "requirements.txt").write_text("-e ../link\n", encoding="utf-8")
+
+    # Unresolved target sits in repo/a, resolved target sits in repo/b -> must widen to repo.
+    widened = python_requirements_root(repo, sub)
+    assert widened == repo.resolve()
+    dest = tmp_path / "staged"
+    dest.mkdir()
+    _copy_sanitized_context(widened, dest)
+    assert (dest / "a" / "link" / "pyproject.toml").is_file()
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "-r ../../reqs/common.txt",
+        "-r../../reqs/common.txt",
+        "-r=../../reqs/common.txt",
+        "--requirement ../../reqs/common.txt",
+        "--requirement=../../reqs/common.txt",
+        "-c ../../reqs/common.txt",
+        "-c../../reqs/common.txt",
+        "--constraint=../../reqs/common.txt",
+    ],
+)
+def test_nested_requirement_and_constraint_directives_widen_root(
+    tmp_path: Path, directive: str
+) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    (repo / "reqs").mkdir()
+    (repo / "reqs" / "common.txt").write_text("anthropic>=0.40\n", encoding="utf-8")
+    (sub / "requirements.txt").write_text(directive + "\n", encoding="utf-8")
+
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+
+def test_nested_include_recursion_cycle_and_uv_resolution(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    shared = repo / "shared"
+    shared.mkdir(parents=True)
+    (shared / "pyproject.toml").write_text(
+        '[project]\nname = "shared"\nversion = "0.1.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    reqs = repo / "examples" / "reqs"
+    reqs.mkdir(parents=True)
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    # Top-level points to sibling reqs/base.txt (common ancestor would only be repo/examples),
+    # base.txt includes nested leaf.txt (relative to reqs/), and leaf.txt references ../../shared
+    # (relative to component CWD, matching pip/uv) -> must widen all the way to repo.
+    (sub / "requirements.txt").write_text("-r ../reqs/base.txt\n", encoding="utf-8")
+    (reqs / "base.txt").write_text("-r leaf.txt\n", encoding="utf-8")
+    (reqs / "leaf.txt").write_text("-e ../../shared\n", encoding="utf-8")
+
+    widened = python_requirements_root(repo, sub)
+    assert widened == repo.resolve()
+
+    dest = tmp_path / "staged"
+    dest.mkdir()
+    _copy_sanitized_context(widened, dest)
+    if shutil.which("uv"):
+        proc = subprocess.run(
+            ["uv", "pip", "compile", "requirements.txt"],
+            cwd=dest / "examples" / "app",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    # Cycles in nested -r includes terminate cleanly without infinite recursion.
+    (reqs / "leaf.txt").write_text("-r base.txt\n-e ../../shared\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+    # Escaping requirement inside a nested -r file is rejected.
+    (reqs / "leaf.txt").write_text("-e ../../../outside\n", encoding="utf-8")
+    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_path_invalid"):
+        python_requirements_root(repo, sub)
+
+
+def test_nested_include_depth_limit_is_enforced(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "app"
+    sub.mkdir(parents=True)
+    (sub / "requirements.txt").write_text("-r r0.txt\n", encoding="utf-8")
+    for idx in range(20):
+        (sub / f"r{idx}.txt").write_text(f"-r r{idx + 1}.txt\n", encoding="utf-8")
+    (sub / "r20.txt").write_text("requests\n", encoding="utf-8")
+
+    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_limit"):
+        python_requirements_root(repo, sub)
 
 
 def test_plan_python_widens_requirements_context_and_wraps_build_commands(tmp_path: Path) -> None:

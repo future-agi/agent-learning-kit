@@ -1747,6 +1747,8 @@ def _plan_python(
             [*_SOURCE_PROCESS_WRAPPER, lift.as_posix(), *command]
             for command in commands
         ]
+        # The process runtime puts the build directory's .venv/bin on PATH (process_runtime.py),
+        # so expose the subfolder environment at the widened build root.
         commands.append(["ln", "-s", f"{lift.as_posix()}/.venv", ".venv"])
         run_component = lift / run_component
     updates: dict[str, Any] = {

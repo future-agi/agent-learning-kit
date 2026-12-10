@@ -634,6 +634,38 @@ _INLINE_REQ_COMMENT = re.compile(r"(?:^|\s)#.*$")
 _REMOTE_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
 _TRAILING_EXTRAS = re.compile(r"\[[^\]]*\]$")
+_TRAILING_REQ_OPTION = re.compile(r"\s+(?:--[A-Za-z]|-C(?:\s|=|$)).*$")
+_MAX_REQUIREMENTS_DEPTH = 16
+_MAX_REQUIREMENTS_FILES = 100
+_PATH_OPTION_FLAGS = (
+    ("-e", "--editable", "requirement"),
+    ("-r", "--requirement", "include"),
+    ("-c", "--constraint", "include"),
+    ("-f", "--find-links", "find_links"),
+)
+_OTHER_VALUE_OPTIONS = frozenset(
+    {
+        "-i",
+        "--index-url",
+        "--pypi-url",
+        "--extra-index-url",
+        "--no-binary",
+        "--only-binary",
+        "--trusted-host",
+        "--use-feature",
+        "--hash",
+        "-C",
+        "--config-settings",
+        "--global-option",
+        "--install-option",
+    }
+)
+
+
+def _strip_matching_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        return token[1:-1]
+    return token
 
 
 def _requirements_logical_lines(text: str) -> list[str]:
@@ -641,6 +673,8 @@ def _requirements_logical_lines(text: str) -> list[str]:
     joined: list[str] = []
     pending = ""
     for raw in text.splitlines():
+        if not pending and raw.lstrip().startswith("#"):
+            continue
         if raw.endswith("\\"):
             pending += raw[:-1]
             continue
@@ -656,83 +690,201 @@ def _requirements_logical_lines(text: str) -> list[str]:
     return joined
 
 
-def _local_requirement_token(line: str) -> str | None:
-    """Extract a local path or URL token from one logical requirements.txt line, or None."""
+def _requirement_directives(line: str) -> list[tuple[str, str]]:
+    """Extract ``(kind, token)`` path/URL directives from one logical requirements.txt line.
+
+    ``kind`` is one of ``"include"`` (``-r``/``-c``), ``"find_links"`` (``-f``), or
+    ``"requirement"`` (``-e``, bare local path, ``file:`` URI, or PEP 508 direct URL).
+    """
     try:
-        parts = shlex.split(line)
+        parts = shlex.split(line, posix=False)
     except ValueError:
         parts = line.split()
     if not parts:
-        return None
-    head = parts[0]
-    if head in {"-e", "--editable"}:
-        return parts[1] if len(parts) >= 2 else None
-    if head.startswith("--editable="):
-        return head.partition("=")[2] or None
-    if head.startswith("-"):
-        return None
+        return []
+    head = _strip_matching_quotes(parts[0])
+    if parts[0].startswith("-"):
+        directives: list[tuple[str, str]] = []
+        index = 0
+        while index < len(parts):
+            token = parts[index]
+            matched = False
+            for short, long_opt, kind in _PATH_OPTION_FLAGS:
+                if token in {short, long_opt}:
+                    if index + 1 < len(parts):
+                        value = _strip_matching_quotes(parts[index + 1])
+                        if value:
+                            directives.append((kind, value))
+                    index += 2
+                    matched = True
+                    break
+                if token.startswith(f"{long_opt}="):
+                    value = _strip_matching_quotes(token.partition("=")[2])
+                    if value:
+                        directives.append((kind, value))
+                    index += 1
+                    matched = True
+                    break
+                if (
+                    token.startswith(short)
+                    and not token.startswith("--")
+                    and len(token) > len(short)
+                ):
+                    raw = (
+                        token[len(short) + 1 :]
+                        if token.startswith(f"{short}=")
+                        else token[len(short) :]
+                    )
+                    value = _strip_matching_quotes(raw)
+                    if value:
+                        directives.append((kind, value))
+                    index += 1
+                    matched = True
+                    break
+            if matched:
+                continue
+            if token in _OTHER_VALUE_OPTIONS:
+                index += 2
+            else:
+                index += 1
+        return directives
     if head.startswith((".", "/")) or head.lower().startswith("file:"):
-        return head
+        return [("requirement", head)]
+    cleaned = _TRAILING_REQ_OPTION.sub("", line).strip()
     try:
-        req = Requirement(line)
+        req = Requirement(cleaned)
     except InvalidRequirement:
-        return None
-    return req.url
+        if "/" in head or "\\" in head or (len(head) >= 2 and head[1] == ":"):
+            return [("requirement", head)]
+        return []
+    return [("requirement", req.url)] if req.url else []
 
 
 def python_requirements_root(source: Path, component: Path) -> Path:
-    """Common ancestor inside ``source`` needed when ``component/requirements.txt`` references
-    parent or sibling packages via relative paths (e.g. ``-e ../../..`` or ``pkg @ file://../../../``).
+    """Common ancestor inside ``source`` needed when ``component/requirements.txt`` (or its
+    nested ``-r``/``-c`` includes) references parent or sibling paths (e.g. ``-e ../../..``,
+    ``pkg @ file://../../../``, ``-r ../../common.txt``, or ``-f ../../wheels``).
 
-    Rejects absolute local paths, paths escaping ``source``, and symlinks on the target path.
+    Rejects absolute local paths, paths escaping ``source``, and symlinks resolving outside
+    ``source``, and widens to include resolved in-repo symlink targets so staging succeeds.
     Returns ``component`` unchanged when no requirement points outside ``component``.
     """
     source, component = source.resolve(), component.resolve()
     if not component.is_relative_to(source):
         raise GeneratedRuntimeError("generated_runtime_workspace_path_invalid")
-    req_file = component / "requirements.txt"
-    if not req_file.is_file():
+    root_req = component / "requirements.txt"
+    if not root_req.is_file():
         return component
-    if not req_file.resolve().is_relative_to(source):
-        raise GeneratedRuntimeError("generated_runtime_requirements_path_invalid: requirements.txt")
-    if req_file.stat().st_size > _MAX_FILE_BYTES:
-        return component
-    text = req_file.read_text(encoding="utf-8", errors="replace")
+
     root = component
-    for line in _requirements_logical_lines(text):
-        token = _local_requirement_token(line)
-        if not token:
-            continue
-        bare = token.split("#", 1)[0].strip()
-        if not bare:
-            continue
-        lower = bare.lower()
-        if lower.startswith("file:"):
-            rest = bare[5:]
-            if rest.startswith("///") or rest.lower().startswith("//localhost/"):
-                raise GeneratedRuntimeError(
-                    f"generated_runtime_requirements_path_invalid: {token}"
-                )
-            if rest.startswith("//"):
-                # Match uv's handling of relative `file://../../../` URIs.
-                rest = rest[2:]
-            rel = urllib.parse.unquote(rest)
-        elif _REMOTE_URL_SCHEME.match(bare) or lower.startswith(_VCS_PREFIXES):
-            continue
-        else:
-            rel = urllib.parse.unquote(_TRAILING_EXTRAS.sub("", bare))
-        if not rel or "\x00" in rel or os.path.isabs(rel) or rel.startswith("/") or (
-            len(rel) >= 2 and rel[1] == ":"
-        ):
-            raise GeneratedRuntimeError(f"generated_runtime_requirements_path_invalid: {token}")
-        target = Path(os.path.normpath(os.path.join(str(component), rel)))
+    visited: set[Path] = set()
+
+    def _validate_target(base: Path, rel: str) -> tuple[Path, Path]:
+        target = Path(os.path.normpath(os.path.join(str(base), rel)))
         if not target.is_relative_to(source):
-            raise GeneratedRuntimeError(f"generated_runtime_requirements_path_invalid: {rel}")
-        if not target.resolve().is_relative_to(source):
-            raise GeneratedRuntimeError(f"generated_runtime_requirements_path_invalid: {rel}")
-        if target.is_relative_to(component):
-            continue
-        root = Path(os.path.commonpath([str(root), str(target)]))
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {rel}"
+            )
+        try:
+            resolved = target.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {rel}"
+            ) from exc
+        if not resolved.is_relative_to(source):
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {rel}"
+            )
+        return target, resolved
+
+    def _widen(target: Path, resolved: Path) -> None:
+        nonlocal root
+        if target.is_relative_to(root) and resolved.is_relative_to(root):
+            return
+        root = Path(os.path.commonpath([str(root), str(target), str(resolved)]))
+
+    def _scan(req_file: Path, depth: int) -> None:
+        if depth > _MAX_REQUIREMENTS_DEPTH:
+            raise GeneratedRuntimeError("generated_runtime_requirements_limit")
+        try:
+            resolved_req = req_file.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {req_file.name}"
+            ) from exc
+        if not resolved_req.is_relative_to(source):
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {req_file.name}"
+            )
+        _widen(req_file, resolved_req)
+        if resolved_req in visited:
+            return
+        if len(visited) >= _MAX_REQUIREMENTS_FILES:
+            raise GeneratedRuntimeError("generated_runtime_requirements_limit")
+        visited.add(resolved_req)
+        if not resolved_req.is_file():
+            return
+        if resolved_req.stat().st_size > _MAX_FILE_BYTES:
+            return
+        text = resolved_req.read_text(encoding="utf-8", errors="replace")
+        for line in _requirements_logical_lines(text):
+            for kind, token in _requirement_directives(line):
+                bare = token.split("#", 1)[0].strip()
+                if not bare:
+                    continue
+                lower = bare.lower()
+                if lower.startswith("file:"):
+                    rest = bare[5:]
+                    if rest.startswith("///") or rest.lower().startswith("//localhost/"):
+                        raise GeneratedRuntimeError(
+                            f"generated_runtime_requirements_path_invalid: {token}"
+                        )
+                    if rest.startswith("//"):
+                        # Match uv's handling of relative `file://../../../` URIs.
+                        rest = rest[2:]
+                    rel = urllib.parse.unquote(rest)
+                elif _REMOTE_URL_SCHEME.match(bare) or lower.startswith(_VCS_PREFIXES):
+                    continue
+                else:
+                    raw = _TRAILING_EXTRAS.sub("", bare) if kind == "requirement" else bare
+                    rel = urllib.parse.unquote(raw)
+                rel = rel.replace("\\", "/")
+                if (
+                    not rel
+                    or "\x00" in rel
+                    or os.path.isabs(rel)
+                    or rel.startswith("/")
+                    or (len(rel) >= 2 and rel[1] == ":")
+                ):
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {token}"
+                    )
+                if kind == "include":
+                    # pip and uv resolve nested -r/-c paths relative to the including file.
+                    target, resolved = _validate_target(req_file.parent, rel)
+                    _widen(target, resolved)
+                    _scan(target, depth + 1)
+                elif kind == "find_links":
+                    # pip resolves -f relative to the including file if that path exists, else CWD.
+                    if req_file.parent != component:
+                        candidate = Path(
+                            os.path.normpath(os.path.join(str(req_file.parent), rel))
+                        )
+                        if candidate.is_relative_to(source) and (
+                            candidate.exists() or candidate.is_symlink()
+                        ):
+                            target, resolved = _validate_target(req_file.parent, rel)
+                        else:
+                            target, resolved = _validate_target(component, rel)
+                    else:
+                        target, resolved = _validate_target(component, rel)
+                    _widen(target, resolved)
+                else:
+                    # pip and uv resolve requirement paths relative to the working directory.
+                    target, resolved = _validate_target(component, rel)
+                    _widen(target, resolved)
+
+    _scan(root_req, 0)
     return root
 
 
