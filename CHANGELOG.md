@@ -30,6 +30,18 @@ All notable release changes for Agent Learning Kit are tracked here.
   so existing serialized contracts stay byte-identical), and `fi.alk.harness.bundle_author_v2` appends it to
   `{{TOOLS_API_URL}}` (including matching separate worker channel addresses) while keeping `tool-proxy`'s
   `UPSTREAM_URL` as a bare origin.
+- The harness now supports PostgreSQL-backed agent repositories configured via split connection environment
+  variables (`POSTGRES_HOST/PORT/DB/USER/PASSWORD`, `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD`, and
+  `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD`) via `WORLD_DATABASE_HOST/PORT/NAME/USER/PASSWORD` derived
+  strictly from `WORLD_DATABASE_URL` (with `WORLD_DATABASE_PASSWORD` redacted from logs):
+  - `fi.alk.harness.bundle_author_v2` auto-wires referenced split families when the reading or Compose
+    topology uses Postgres, and ignores saved `POSTGRES_*`/`PG*`/`DB_*` values (with a warning) once wired
+    to the world database.
+  - `fi.alk.harness.process_preflight` and `fi.alk.harness.runtime_files` accept whole-value
+    `{{WORLD_DATABASE_*}}` part tokens only when a Postgres `WORLD_DATABASE_URL` capability exists, and fail
+    closed on unknown, door/reader, embedded, or unresolved `{{WORLD_*}}` tokens in `config_files`.
+  - `fi.alk.harness.runtime_repair` adds a kit-made split-PostgreSQL candidate for `localhost:5432`/user
+    `postgres` authentication and connection failures.
 - `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
   leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
   under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and

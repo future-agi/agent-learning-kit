@@ -32,6 +32,7 @@ from pydantic import ValidationError
 
 from .artifacts import _SECRET_FILES
 from .public_material import inspect_public_file, is_public_npm_config
+from .world_roles import WORLD_DATABASE_PARTS
 from .bundle import CapabilityProtocol
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -457,6 +458,15 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
         for slug, capability in manifest.capabilities.items()
         if not capability.configuration_name
     }
+    has_world_postgres = any(
+        capability.configuration_name == _WORLD_DATABASE_URL
+        and capability.protocol is CapabilityProtocol.POSTGRES
+        for capability in manifest.capabilities.values()
+    )
+    allowed_config_world_tokens = {
+        *({_WORLD_DATABASE_URL} if _WORLD_DATABASE_URL in known_configuration_names else ()),
+        *(WORLD_DATABASE_PARTS if has_world_postgres else ()),
+    }
     for process in manifest.processes:
         if not isinstance(process, SourceProcess):
             continue
@@ -498,6 +508,8 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
                     )
                 if token == _WORLD_READER_DATABASE_URL and _WORLD_DATABASE_URL in known_configuration_names:
                     continue
+                if token in WORLD_DATABASE_PARTS and has_world_postgres:
+                    continue
                 if _WORKER_CHANNEL_PLACEHOLDER.match(token):
                     if "tool-proxy" in known_names:
                         continue
@@ -527,6 +539,19 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
                     "unknown_placeholder",
                     f"{process.name}.environment.{key}: {{{{{token}}}}} is not in the closed "
                     "placeholder vocabulary",
+                )
+        for config_path, resource in process.config_files.items():
+            for key, value in resource.values.items():
+                if "{{WORLD_" not in value:
+                    continue
+                match = _PLACEHOLDER.fullmatch(value)
+                token = match.group(1) if match else ""
+                if token in allowed_config_world_tokens:
+                    continue
+                raise PreflightError(
+                    "unknown_placeholder",
+                    f"{process.name}.config_files.{config_path}.{key}: {value!r} is not an "
+                    "allowed world database placeholder",
                 )
 
 

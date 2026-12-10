@@ -44,6 +44,7 @@ from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_sql
 from .source_schema.ddl import documented_ddl_statements as _documented_ddl_statements
+from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
@@ -5071,15 +5072,29 @@ _WORLD_DATABASE, _KIT_SWITCHES = (
     "{{WORLD_DATABASE_URL}}",
     {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"},
 )
+_WORLD_DATABASE_PART_TOKENS: tuple[str, str, str, str, str] = tuple(
+    f"{{{{{part}}}}}" for part in WORLD_DATABASE_PARTS
+)
+_SPLIT_DATABASE_NAMES: frozenset[str] = frozenset(
+    name for family in SPLIT_DATABASE_SETTINGS for name in family
+)
+
+
+def _reading_is_postgres(data_store: Any) -> bool:
+    store = data_store if isinstance(data_store, dict) else {}
+    kind = str(store.get("kind") or "").strip().lower()
+    return re.split("[^a-z]", kind)[0] in {"postgres", "postgresql"}
 
 
 def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
     """The variable the reading names for the agent's own Postgres, "" where there is none or it is not ours to set."""
     store = data_store if isinstance(data_store, dict) else {}
-    kind, name = str(store.get("kind")).strip().lower(), store.get("configured_by")
-    if re.split("[^a-z]", kind)[0] not in {"postgres", "postgresql"}:
+    name = store.get("configured_by")
+    if not _reading_is_postgres(store):
         return ""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return ""
+    if name in _SPLIT_DATABASE_NAMES:
         return ""
     if (
         controller_name_reserved(name)
@@ -5093,18 +5108,140 @@ def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
     return name
 
 
+def _split_database_families(
+    data_store: Any, kept: set[str], *, compose_has_postgres: bool = False
+) -> tuple[tuple[str, str, str, str, str], ...]:
+    """Candidate split PostgreSQL setting families when the reading or Compose topology uses Postgres."""
+    if not _reading_is_postgres(data_store) and not compose_has_postgres:
+        return ()
+    reserved = CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES
+    eligible: list[tuple[str, str, str, str, str]] = []
+    for family in SPLIT_DATABASE_SETTINGS:
+        conflict = next(
+            (name for name in family if controller_name_reserved(name) or name in reserved),
+            None,
+        )
+        if conflict is not None:
+            logger.warning(
+                "plan: %s is not set to the environment's database: the name is kept for another use",
+                conflict,
+            )
+            continue
+        eligible.append(family)
+    return tuple(eligible)
+
+
+def _named_split_families(
+    data_store: Any, families: tuple[tuple[str, str, str, str, str], ...]
+) -> tuple[tuple[str, str, str, str, str], ...]:
+    """Split families explicitly named by the reading's configured_by or password_from."""
+    store = data_store if isinstance(data_store, dict) else {}
+    tokens: set[str] = set()
+    for field in ("configured_by", "password_from"):
+        raw = store.get(field)
+        if isinstance(raw, str):
+            tokens.update(part for part in re.split(r"[,\s]+", raw.strip()) if part)
+    return tuple(family for family in families if tokens & set(family))
+
+
+def _process_reads_any(
+    process: SourceProcess,
+    members: set[str],
+    required_env: Iterable[str],
+    compose_env: Iterable[Any],
+) -> bool:
+    """True when a source process declares or reads any variable in ``members``."""
+    if members & set(required_env) or members & set(process.environment):
+        return True
+    if members & {str(item).partition("=")[0] for item in compose_env}:
+        return True
+    return any(
+        bool(members & {*file.values, *file.secret_aliases, *file.secret_aliases.values()})
+        for file in process.config_files.values()
+    )
+
+
 def _config_file_on_the_world(
-    resource: RuntimeConfigFile, name: str
+    resource: RuntimeConfigFile, name: str, token: str = _WORLD_DATABASE
 ) -> RuntimeConfigFile:
-    """The config file with the world's database under the key of that name, and under each key its value fills."""
+    """The config file with the world's database token under the key of that name, and under each key its value fills."""
     keys = {name} & {*resource.values} | {
         k for k, alias in resource.secret_aliases.items() if name in (k, alias)
     }
     return RuntimeConfigFile(
-        values={**resource.values, **dict.fromkeys(keys, _WORLD_DATABASE)},
+        values={**resource.values, **dict.fromkeys(keys, token)},
         secret_aliases={
             k: alias for k, alias in resource.secret_aliases.items() if k not in keys
         },
+    )
+
+
+def _split_on_the_world(
+    process: SourceProcess, family: tuple[str, str, str, str, str]
+) -> SourceProcess:
+    """Wire all five members of a split PostgreSQL family to the world's part tokens and world-db."""
+    files = dict(process.config_files)
+    env = dict(process.environment)
+    for member, token in zip(family, _WORLD_DATABASE_PART_TOKENS, strict=True):
+        existing = env.get(member, "")
+        if "{{WORLD_DATABASE_" in existing:
+            continue
+        files = {
+            path: _config_file_on_the_world(file, member, token=token)
+            for path, file in files.items()
+        }
+        names = {
+            member,
+            *(
+                key
+                for file in files.values()
+                for key, value in file.values.items()
+                if value == token
+            ),
+        }
+        for name in names:
+            if "{{WORLD_DATABASE_" not in env.get(name, ""):
+                env[name] = token
+    return process.model_copy(
+        update={
+            "config_files": files,
+            "environment": env,
+            "depends_on": [
+                *process.depends_on,
+                *({"world-db"} - {*process.depends_on}),
+            ],
+        }
+    )
+
+
+def _explicit_split_config_on_the_world(
+    process: SourceProcess, kept: set[str]
+) -> SourceProcess:
+    """Propagate explicit {{WORLD_DATABASE_*}} part tokens declared in config_files to process env and world-db."""
+    token_set = set(_WORLD_DATABASE_PART_TOKENS)
+    reserved = CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES
+    pairs = {
+        key: value
+        for file in process.config_files.values()
+        for key, value in file.values.items()
+        if value in token_set
+        and not controller_name_reserved(key)
+        and key not in reserved
+    }
+    if not pairs:
+        return process
+    env = dict(process.environment)
+    for key, token in pairs.items():
+        if "{{WORLD_DATABASE_" not in env.get(key, ""):
+            env[key] = token
+    return process.model_copy(
+        update={
+            "environment": env,
+            "depends_on": [
+                *process.depends_on,
+                *({"world-db"} - {*process.depends_on}),
+            ],
+        }
     )
 
 
@@ -5322,12 +5459,12 @@ def resolve_environment_plan(
             )
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
-    database = _reading_database_variable(
-        data_store,
+    kept_database_names = (
         {local_auth.server_environment, local_auth.template_variable}
         if local_auth
-        else set(),
+        else set()
     )
+    database = _reading_database_variable(data_store, kept_database_names)
     if not compose and runtime_model.dockerfile:
         raise BundleAuthorError(
             "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
@@ -5446,6 +5583,7 @@ def resolve_environment_plan(
         # source services remain source processes.  Unknown image-only dependencies are rejected
         # explicitly instead of being silently emulated.
         managed_names: set[str] = set()
+        compose_has_postgres = False
         for service_name, raw in services.items():
             service = raw if isinstance(raw, dict) else {}
             image = str(service.get("image") or "")
@@ -5481,6 +5619,7 @@ def resolve_environment_plan(
                         "(depends_on, database host) at postgres"
                     )
                 managed_names.add(service_name)
+                compose_has_postgres = True
                 continue
             if image_name == "redis" and not service.get("build"):
                 processes.append(
@@ -5768,6 +5907,9 @@ def resolve_environment_plan(
                 declared_read_actions(tool_entrypoints),
             )
         packaging = "compose"
+        split_families = _split_database_families(
+            data_store, kept_database_names, compose_has_postgres=compose_has_postgres
+        )
     else:
         contract_is_callback = (contract_interface_kind or "").strip().lower().replace(
             "-", "_"
@@ -6190,6 +6332,12 @@ def resolve_environment_plan(
             for alias, reference in job.agent.secret_refs.items()
             if reference.purpose == "target_provider"
         )
+        split_families = _split_database_families(
+            data_store, kept_database_names, compose_has_postgres=False
+        )
+        native_split_names = {
+            name for family in split_families for name in family
+        }
         for path, resource in runtime_model.config_files.items():
             try:
                 relative = Path(path).relative_to(process.working_directory).as_posix()
@@ -6198,7 +6346,12 @@ def resolve_environment_plan(
                     "runtime_config_outside_process_source"
                 ) from exc
             for key, alias in resource.secret_aliases.items():
-                if alias not in target_names and database not in (key, alias):
+                if (
+                    alias not in target_names
+                    and database not in (key, alias)
+                    and key not in native_split_names
+                    and alias not in native_split_names
+                ):
                     raise BundleAuthorError("runtime_config_target_reference_required")
             resources[relative] = resource
         needs_root_widening = False
@@ -6387,6 +6540,50 @@ def resolve_environment_plan(
                 "plan: the saved value of %s is not used: the environment sets it to its own database",
                 database,
             )
+    if split_families:
+        services = selected.services if isinstance(selected, ComposeSelection) else {}
+        named_families = set(_named_split_families(data_store, split_families))
+        wired_split_names: set[str] = set()
+        for family in split_families:
+            members = set(family)
+            listed = {
+                process.name
+                for process in processes
+                if isinstance(process, SourceProcess)
+                and process.source_origin != "bundle"
+                and _process_reads_any(
+                    process,
+                    members,
+                    runtime_model.required_environment.get(process.name, ()),
+                    services.get(process.name, {}).get("environment") or (),
+                )
+            }
+            if not listed and family in named_families and control_name:
+                listed = {control_name}
+            if not listed:
+                continue
+            wired_split_names.update(family)
+            processes = [
+                _split_on_the_world(process, family)
+                if isinstance(process, SourceProcess) and process.name in listed
+                else process
+                for process in processes
+            ]
+        for member in sorted(wired_split_names & set(job.agent.secret_refs)):
+            if any(
+                "{{WORLD_DATABASE_" in getattr(p, "environment", {}).get(member, "")
+                for p in processes
+            ):
+                logger.warning(
+                    "plan: the saved value of %s is not used: the environment sets it to its own database",
+                    member,
+                )
+    processes = [
+        _explicit_split_config_on_the_world(process, kept_database_names)
+        if isinstance(process, SourceProcess) and process.source_origin != "bundle"
+        else process
+        for process in processes
+    ]
     bindings: dict[str, set[str]] = {}
     normalized_processes: list[ManagedProcess | SourceProcess] = []
     for process in processes:
