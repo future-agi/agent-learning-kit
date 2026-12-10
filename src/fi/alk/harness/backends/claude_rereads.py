@@ -3,12 +3,13 @@
 Tracks verified delivered line spans per ``(agent_id, canonical_path)`` together with a 5-tuple
 ``os.stat`` fingerprint. Fresh files, files modified on disk, sequential pagination, and reads
 with sufficient new coverage are never refused. Redundant overlapping reads increment a per-agent
-streak and stop the main agent after ``REREADS_BEFORE_STOP`` denials without a new file or
-non-read tool call in between.
+streak (at most once per model reply when reply ids are known) and stop the main agent after
+``REREADS_BEFORE_STOP`` denials without a new file or non-read tool call in between.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
 import os
 from typing import Any
@@ -21,6 +22,7 @@ DEFAULT_READ_LIMIT = 2000  # Claude Code's built-in default Read line limit
 READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
 
 StatFingerprint = tuple[int, int, int, int, int]
+CallLookup = Callable[[str | None], int | None]
 
 
 @dataclasses.dataclass
@@ -34,10 +36,12 @@ class _SeenRead:
 class Rereads:
     seen: dict[tuple[str, str], _SeenRead] = dataclasses.field(default_factory=dict)
     streak: dict[str, int] = dataclasses.field(default_factory=dict)
+    last_denied_call: dict[str, int] = dataclasses.field(default_factory=dict)
     pending: dict[str, tuple[str, StatFingerprint]] = dataclasses.field(default_factory=dict)
     stopped: str = ""
 
     def on_user_turn(self) -> None:
+        self.last_denied_call.clear()
         if self.stopped:
             # Nudging after a read-loop stop keeps the streak so a repeat stops on call 1.
             self.stopped = ""
@@ -48,10 +52,16 @@ class Rereads:
 
 def _read_stat(path: str) -> StatFingerprint | None:
     try:
-        st = os.stat(path)
+        stat_result = os.stat(path)
     except OSError:
         return None
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return (
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_size,
+        stat_result.st_mtime_ns,
+        stat_result.st_ctime_ns,
+    )
 
 
 def _read_path(payload: dict[str, Any]) -> str | None:
@@ -152,19 +162,19 @@ def _parse_read_response(response: Any) -> tuple[int, int, int] | None:
     if response.get("type") != "text" or not isinstance(response.get("file"), dict):
         return None
     file_info = response["file"]
-    sl = file_info.get("startLine")
-    nl = file_info.get("numLines")
-    tl = file_info.get("totalLines")
+    start_line = file_info.get("startLine")
+    line_count = file_info.get("numLines")
+    total_lines = file_info.get("totalLines")
     if not (
-        _is_plain_int(sl)
-        and _is_plain_int(nl)
-        and _is_plain_int(tl)
-        and sl >= 1
-        and nl > 0
-        and tl >= 0
+        _is_plain_int(start_line)
+        and _is_plain_int(line_count)
+        and _is_plain_int(total_lines)
+        and start_line >= 1
+        and line_count > 0
+        and total_lines >= 0
     ):
         return None
-    return (sl, sl + nl - 1, tl)
+    return (start_line, start_line + line_count - 1, total_lines)
 
 
 def _deny_reread(
@@ -176,9 +186,18 @@ def _deny_reread(
     start: int,
     end: int,
     past_eof: bool,
+    call_number: int | None,
 ) -> dict[str, Any]:
-    count = rereads.streak.get(agent, 0) + 1
-    rereads.streak[agent] = count
+    # Parallel redundant Reads emitted in one model reply are all denied, but count at most once
+    # toward the stop threshold so a single burst of parallel Reads cannot end the session.
+    if call_number is not None and rereads.last_denied_call.get(agent) == call_number:
+        count = max(1, rereads.streak.get(agent, 0))
+    else:
+        count = rereads.streak.get(agent, 0) + 1
+        rereads.streak[agent] = count
+        if call_number is not None:
+            rereads.last_denied_call[agent] = call_number
+
     if past_eof:
         reason = (
             f"File {path} only has {entry.total} lines (requested offset {start}), "
@@ -230,7 +249,11 @@ def _deny_reread(
     return result
 
 
-def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
+def guard_rereads(
+    options: ClaudeAgentOptions,
+    *,
+    call_of: CallLookup | None = None,
+) -> Rereads | None:
     """Attach PreToolUse/PostToolUse/PreCompact hooks that stop redundant Read loops.
 
     Tracks delivered line ranges per (agent, canonical file path) and stat fingerprint.
@@ -262,8 +285,9 @@ def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
 
         entry = rereads.seen.get((agent, path))
         if entry is None or entry.stat != stat:
+            # Drop stale coverage, but wait for PostToolUse to reset the streak so a Read
+            # denied by the permission/secret gate or budget guard cannot clear the counter.
             rereads.seen.pop((agent, path), None)
-            rereads.streak[agent] = 0
             return {}
 
         tool_input = payload.get("tool_input")
@@ -284,6 +308,7 @@ def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
 
         if key_id:
             rereads.pending.pop(key_id, None)
+        call_number = call_of(key_id) if call_of is not None and key_id else None
         return _deny_reread(
             rereads,
             agent=agent,
@@ -292,6 +317,7 @@ def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
             start=start,
             end=end,
             past_eof=past_eof,
+            call_number=call_number,
         )
 
     async def after(
@@ -303,6 +329,7 @@ def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
             # Reset only the streak; the stat fingerprint already invalidates modified files,
             # while keeping seen prevents interleaved non-read tools from bypassing dedup.
             rereads.streak[agent] = 0
+            rereads.last_denied_call.pop(agent, None)
             return {}
         if name != "Read":
             return {}
@@ -329,6 +356,9 @@ def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
                 total=total,
                 spans=[(span_start, span_end)],
             )
+            # Only a completed, verified read of a new or modified file resets the streak.
+            rereads.streak[agent] = 0
+            rereads.last_denied_call.pop(agent, None)
         else:
             existing.spans = merged_spans(existing.spans, span_start, span_end)
             existing.total = total
@@ -340,6 +370,7 @@ def guard_rereads(options: ClaudeAgentOptions) -> Rereads | None:
         # Compaction summarizes earlier file contents out of context, so cached ranges are stale.
         rereads.seen.clear()
         rereads.streak.clear()
+        rereads.last_denied_call.clear()
         rereads.pending.clear()
         return {}
 

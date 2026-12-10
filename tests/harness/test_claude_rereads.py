@@ -486,9 +486,61 @@ def test_no_limit_repeat_on_large_file_is_refused(tmp_path: Path) -> None:
 
 def test_gated_session_runs_gate_and_reread_guard_together(tmp_path: Path) -> None:
     f = _make_file(tmp_path / "app.py", 50)
+    secret = _make_file(tmp_path / ".env", 5)
     d = _Driver(tmp_path, gated=True)
     assert _decision(d.read(f, offset=1, limit=20)) is None
-    assert _decision(d.read(f, offset=1, limit=20)) == "deny"
+    first = d.read(f, offset=1, limit=20)
+    assert _decision(first) == "deny"
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(first)
+
+    # A secret-file Read denied by the permission gate must NOT reset the reread streak.
+    denied_secret = d.read(secret, offset=1, limit=5)
+    assert _decision(denied_secret) == "deny"
+    second = d.read(f, offset=1, limit=20)
+    assert _decision(second) == "deny"
+    assert f"Re-read 2/{REREADS_BEFORE_STOP}" in _reason(second)
+
+
+def test_ten_parallel_redundant_reads_in_one_reply_count_once_and_do_not_stop(
+    tmp_path: Path,
+) -> None:
+    files = [_make_file(tmp_path / f"f{i}.py", 20) for i in range(REREADS_BEFORE_STOP)]
+    d = _Driver(tmp_path)
+    for path in files:
+        assert _decision(d.read(path, offset=1, limit=20)) is None
+
+    # One model reply issues REREADS_BEFORE_STOP parallel redundant Reads under one message_id.
+    batch_ids = [f"toolu_batch_{i}" for i in range(REREADS_BEFORE_STOP)]
+    reply_msg = AssistantMessage(
+        content=[
+            ToolUseBlock(id=tid, name="Read", input={"file_path": str(path)})
+            for tid, path in zip(batch_ids, files, strict=True)
+        ],
+        model="gemini-3.7-flash",
+    )
+    reply_msg.message_id = "msg_parallel_verify"  # type: ignore[attr-defined]
+    d.session._calls.see(reply_msg)
+
+    for tid, path in zip(batch_ids, files, strict=True):
+        payload = d._build_read_payload(path, tool_use_id=tid, offset=1, limit=20)
+        res = d._run_pre(payload, tid)
+        assert _decision(res) == "deny"
+        assert res.get("continue_") is not False
+        assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(res)
+
+    # A separate later reply advances the streak to 2.
+    next_msg = AssistantMessage(
+        content=[ToolUseBlock(id="toolu_next_turn", name="Read", input={"file_path": str(files[0])})],
+        model="gemini-3.7-flash",
+    )
+    next_msg.message_id = "msg_next_turn"  # type: ignore[attr-defined]
+    d.session._calls.see(next_msg)
+    next_payload = d._build_read_payload(
+        files[0], tool_use_id="toolu_next_turn", offset=1, limit=20
+    )
+    next_res = d._run_pre(next_payload, "toolu_next_turn")
+    assert _decision(next_res) == "deny"
+    assert f"Re-read 2/{REREADS_BEFORE_STOP}" in _reason(next_res)
 
 
 def test_session_reports_a_read_loop_stop(tmp_path: Path) -> None:
@@ -727,4 +779,60 @@ def test_read_loop_classified_as_non_retryable_incomplete_with_reason(tmp_path: 
     assert failure["retryable"] is False
     assert "re-reading the same file lines" in failure["message"]
     assert failure["details"]["outcome"] == READ_LOOP
-    assert failure["details"]["reason"] == [stop_msg]
+    assert failure["details"]["reasons"] == [stop_msg]
+
+
+def test_read_loop_followed_by_empty_reminder_keeps_consistent_message_and_reasons(
+    tmp_path: Path,
+) -> None:
+    stop_msg = "stopped after 10 redundant re-reads of lines already in context"
+    first = StageDone(outcome=READ_LOOP, is_error=True, turns=5, errors=[stop_msg])
+    reminder = StageDone(outcome="success", is_error=False, turns=1, errors=[])
+    output = tmp_path / "out"
+    output.mkdir()
+    stage = SimpleNamespace(done=[first, reminder], forbidden_models=lambda: set())
+    rc = classify(SimpleNamespace(), tmp_path, output, stage, None)
+    assert rc == EXIT_REFUSED
+    failure = json.loads((output / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == AGENT_READING_INCOMPLETE
+    assert failure["retryable"] is False
+    assert "re-reading the same file lines" in failure["message"]
+    assert failure["details"]["outcome"] == "success"
+    assert failure["details"]["turns"] == 6
+    assert failure["details"]["reasons"] == [stop_msg]
+
+
+def test_replies_does_not_duplicate_stop_reason_already_in_result_errors(tmp_path: Path) -> None:
+    f = _make_file(tmp_path / "app.py", 100)
+    d = _Driver(tmp_path)
+    assert _decision(d.read(f)) is None
+    last: dict[str, Any] = {}
+    for _ in range(REREADS_BEFORE_STOP):
+        last = d.read(f, offset=1, limit=10)
+    stop_reason = last["stopReason"]
+
+    class FakeClient:
+        async def receive_response(self):
+            msg = ResultMessage(
+                subtype="success",
+                duration_ms=10,
+                duration_api_ms=10,
+                is_error=False,
+                num_turns=1,
+                session_id="sess_1",
+                total_cost_usd=0.01,
+                usage={},
+                result="done",
+            )
+            msg.errors = [stop_reason]  # type: ignore[attr-defined]
+            yield msg
+
+    d.session._client = FakeClient()
+
+    async def collect() -> list[Any]:
+        return [item async for item in d.session.replies()]
+
+    replies = asyncio.run(collect())
+    done = [item for item in replies if isinstance(item, StageDone)][-1]
+    assert done.outcome == READ_LOOP
+    assert done.errors.count(stop_reason) == 1
