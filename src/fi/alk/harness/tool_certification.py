@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Mapping
 from enum import Enum
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
+from .runtime_selection import charged_path
 from .source_tool_evidence import (
     adk_agent_tool_names,
     module_defines_top_level_function,
@@ -310,14 +312,24 @@ def _source_imports(source: Path, package: str) -> bool:
 
 def _source_modules(source: Path, package: str) -> list[Path]:
     """Where the submitted source holds the top-level module or package `package`, outside hidden directories."""
-    return [
-        path
-        for path in (*source.rglob(f"{package}.py"), *source.rglob(package))
-        if not any(
-            part.startswith(".") or part in {"site-packages", "node_modules"}
-            for part in path.relative_to(source).parts
-        )
-    ]
+    target_file = f"{package}.py"
+    matches: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(source):
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if not name.startswith(".") and name not in {"site-packages", "node_modules"}
+        ]
+        current = Path(dirpath)
+        try:
+            charged_path(current)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if target_file in filenames:
+            matches.append(current / target_file)
+        if package in dirnames or package in filenames:
+            matches.append(current / package)
+    return matches
 
 
 def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -> bool:
@@ -776,8 +788,22 @@ def unseamed_tool_problems(contract: AgentContract, source: Path) -> list[str]:
 
     from .bundle_author_v2 import BundleAuthorError
 
+    runtime_owned = runtime_owns_tools(contract)
+    # A voice contract saved before a runtime command/dockerfile/install is authored may gain
+    # one during runtime-plan repair, at which point runtime_owns_tools() accepts source-defined
+    # tools without entrypoints. Similarly, defined_tool_names() only inspects Python source
+    # today, so a JS/TS runtime-owned-tools agent would have real tools refused as not-in-source
+    # (tempting the reading model to drop them). In both cases only refuse duplicate entrypoints
+    # here; certification still handles missing tools against the final bundle contract.
+    skip_missing = (contract.modality == "voice" and not runtime_owned) or (
+        runtime_owned and javascript_runtime(contract)
+    )
     counts = Counter(entry.tool for entry in contract.tool_entrypoints)
-    suspects = [tool for tool in contract.tools if counts[tool.name] != 1]
+    suspects = [
+        tool
+        for tool in contract.tools
+        if counts[tool.name] > 1 or (counts[tool.name] == 0 and not skip_missing)
+    ]
     if not suspects:
         return []
     names = {tool.name for tool in suspects}
@@ -800,21 +826,12 @@ def unseamed_tool_problems(contract: AgentContract, source: Path) -> list[str]:
         external_provider=False,
         source=scoped,
     )
-    runtime_owned = runtime_owns_tools(narrowed)
-    # A voice contract saved before a runtime command/dockerfile/install is authored may gain
-    # one during runtime-plan repair, at which point runtime_owns_tools() accepts source-defined
-    # tools without entrypoints. Only refuse ambiguous duplicate entries here; certification
-    # still enforces missing voice tools against the final bundle contract.
-    voice_pending_runtime = narrowed.modality == "voice" and not runtime_owned
     rejected_rows = sorted(
         (
             row
             for row in report.tools
             if row.availability is ToolAvailability.REJECTED
-            and (
-                row.entrypoint_mode == "ambiguous"
-                or (row.entrypoint_mode == "missing" and not voice_pending_runtime)
-            )
+            and row.entrypoint_mode in {"ambiguous", "missing"}
         ),
         key=lambda row: row.tool,
     )

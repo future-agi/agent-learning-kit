@@ -10,8 +10,8 @@ import pytest
 
 from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.job import HarnessJob
-from fi.alk.harness.save_checker import Mode, Refused, SaveChecker, Saved
 from fi.alk.harness.runtime_selection import PathLookupsSpent
+from fi.alk.harness.save_checker import Mode, Refused, SaveChecker, Saved
 from fi.alk.harness.tool_certification import (
     ToolAvailability,
     certification_source,
@@ -450,3 +450,136 @@ def test_reading_settings_sets_provider_owned_tools_for_vapi_environment_backed(
     settings = reading_settings(job)
     assert settings["require_setup_contract"] is True
     assert settings["provider_owned_tools"] is True
+
+
+def test_javascript_runtime_owned_tools_allows_missing_but_refuses_duplicates(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "worker.ts").write_text("export function book(x: string) { return x; }\n", encoding="utf-8")
+    (repo / "server.ts").write_text("export const app = {};\n", encoding="utf-8")
+
+    # Node/TS voice worker owns its tools: missing entrypoints are not refused as not-in-source
+    # because defined_tool_names only scans Python source.
+    out1 = tmp_path / "out1"
+    out1.mkdir()
+    voice_missing = _base_payload(
+        modality="voice",
+        tools=[{"name": "book", "args": ["x"], "returns": "str"}],
+        tool_entrypoints=[],
+        runtime={"language": "typescript", "command": ["node", "worker.ts"]},
+    )
+    r1 = accept_contract(voice_missing, out1, source_root=repo, require_setup_contract=True)
+    assert not r1.get("is_error")
+
+    # Duplicate entrypoints on the same JS voice worker are still refused.
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    voice_dup = _base_payload(
+        modality="voice",
+        tools=[{"name": "book", "args": ["x"], "returns": "str"}],
+        tool_entrypoints=[
+            {"tool": "book", "mode": "unreachable", "module": "worker.ts", "callable": "book"},
+            {"tool": "book", "mode": "service", "endpoint": "/book", "method": "POST"},
+        ],
+        runtime={"language": "typescript", "command": ["node", "worker.ts"]},
+    )
+    r2 = accept_contract(voice_dup, out2, source_root=repo, require_setup_contract=True)
+    assert r2.get("is_error") is True
+    assert "tool[book]:several-entrypoints" in _text(r2)
+
+    # TS browser agent also has runtime_owns_tools=True and saves without missing-tool refusal.
+    out3 = tmp_path / "out3"
+    out3.mkdir()
+    browser_missing = _base_payload(
+        modality="chat",
+        tools=[{"name": "click_order", "args": [], "returns": "str"}],
+        tool_entrypoints=[],
+        environment_needs=["browser"],
+        runtime={
+            "language": "typescript",
+            "command": ["node", "server.ts"],
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8000,
+                "path": "/v1/chat/completions",
+            },
+        },
+    )
+    browser_missing["surface"] = {
+        "sites": [
+            {
+                "name": "Acme Portal",
+                "purpose": "Manage orders",
+                "host": "portal.acme.test",
+                "mode": "simulated",
+                "key_flows": ["approve_order"],
+            }
+        ],
+        "desktop_apps": [],
+        "collateral_kinds": [],
+    }
+    r3 = accept_contract(browser_missing, out3, source_root=repo, require_setup_contract=True)
+    assert not r3.get("is_error")
+
+    # Plain Node/TS chat agent (not runtime_owns_tools) still refuses missing tool_entrypoints.
+    out4 = tmp_path / "out4"
+    out4.mkdir()
+    chat_missing = _base_payload(
+        modality="chat",
+        tools=[{"name": "book", "args": ["x"], "returns": "str"}],
+        tool_entrypoints=[],
+        runtime={
+            "language": "typescript",
+            "command": ["node", "server.ts"],
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8000,
+                "path": "/v1/chat/completions",
+            },
+        },
+    )
+    r4 = accept_contract(chat_missing, out4, source_root=repo, require_setup_contract=True)
+    assert r4.get("is_error") is True
+    assert "tool[book]:no-entrypoint" in _text(r4)
+
+
+def test_source_walk_prunes_node_modules_and_honors_path_lookup_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_selection
+
+    repo = _write_ambient_repo(tmp_path / "repo")
+    # Populate an ignored node_modules tree that would blow a small lookup budget if descended.
+    nm = repo / "node_modules"
+    for i in range(40):
+        pkg = nm / f"pkg_{i}"
+        pkg.mkdir(parents=True)
+        (pkg / "index.py").write_text("def emit_expense_alert(): return {}\n", encoding="utf-8")
+
+    payload = _base_payload(
+        tools=[{"name": "emit_expense_alert", "args": [], "returns": "dict"}],
+        tool_entrypoints=[],
+    )
+
+    # With node_modules pruned, a modest budget is enough to finish the check and refuse.
+    monkeypatch.setattr(runtime_selection, "_SAVE_PATH_LOOKUPS", 300)
+    out1 = tmp_path / "out1"
+    out1.mkdir()
+    r1 = accept_contract(payload, out1, source_root=repo, require_setup_contract=True)
+    assert r1.get("is_error") is True
+    assert "tool[emit_expense_alert]:no-entrypoint" in _text(r1)
+
+    # When actual agent directories exceed the budget, PathLookupsSpent lets the save through.
+    for i in range(40):
+        sub = repo / "extra" / f"dir_{i}"
+        sub.mkdir(parents=True)
+        (sub / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_selection, "_SAVE_PATH_LOOKUPS", 120)
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    r2 = accept_contract(payload, out2, source_root=repo, require_setup_contract=True)
+    assert not r2.get("is_error")

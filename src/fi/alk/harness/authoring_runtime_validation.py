@@ -667,12 +667,6 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
     )
 
 
-def _provider_owns_tool_execution(job) -> bool:
-    from .job import provider_owns_tool_execution
-
-    return provider_owns_tool_execution(job)
-
-
 def _repair_guidance(diagnostics) -> str:
     """Render the complete secret-safe evidence needed for one constrained repair."""
 
@@ -1585,7 +1579,7 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind
+    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
@@ -1615,7 +1609,7 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = _provider_owns_tool_execution(job)
+    provider_owned_tools = provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True

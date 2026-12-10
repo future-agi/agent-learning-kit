@@ -248,6 +248,18 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     return None
 
 
+def provider_owns_tool_execution(job: Any) -> bool:
+    """Return True when a managed provider connector owns tool execution for ``job``."""
+    agent = getattr(job, "agent", None)
+    return str(
+        getattr(agent, "connector", "") or ""
+    ).strip().lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
+        ProviderExecutionMode.CONNECT_ONLY,
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }
+
+
 class ArtifactLevel(str, Enum):
     METADATA_ONLY = "metadata-only"
     TRACES = "traces"
@@ -886,20 +898,6 @@ def _reject_secret_fields(value: object, path: tuple[str, ...] = ()) -> None:
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _reject_secret_fields(item, (*path, str(index)))
-
-
-def provider_owns_tool_execution(job: Any) -> bool:
-    """Return True when a managed provider connector owns tool execution for ``job``."""
-    from .authoring_entrypoint import PROVIDER_MANAGED_CONNECTORS
-
-    agent = getattr(job, "agent", None)
-    return str(
-        getattr(agent, "connector", "")
-    ).lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
-        ProviderExecutionMode.CONNECT_ONLY,
-        ProviderExecutionMode.ENVIRONMENT_BACKED,
-        ProviderExecutionMode.PROVIDER_IMPORT,
-    }
 
 
 __all__ = [
