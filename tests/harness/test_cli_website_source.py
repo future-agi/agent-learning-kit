@@ -1296,7 +1296,7 @@ def test_sandbox_server_preflight_accepts_website_source(
 def test_sandbox_server_website_auth_secret_alias_mints_target_site_login_purpose(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from fi.simulate.runtime.spec import SecretPurpose
+    from fi.alk.harness.bundle_v2 import SecretPurpose
 
     client, _sandbox = _sandbox_client_for_website(tmp_path, monkeypatch)
     authed_website = _valid_website(
