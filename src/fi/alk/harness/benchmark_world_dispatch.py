@@ -210,6 +210,7 @@ def _invoke_agent_driver(
     facade: AgentWorldFacade,
     observation: dict[str, Any],
     tool_server_url: str | None,
+    leased_runtime: Any = None,
 ) -> Any:
     sig = inspect.signature(agent_driver)
     params = list(sig.parameters.values())
@@ -221,6 +222,8 @@ def _invoke_agent_driver(
         kwargs["tool_server_url"] = tool_server_url
     if has_var_kw or "server_url" in param_names:
         kwargs["server_url"] = tool_server_url
+    if leased_runtime is not None and (has_var_kw or "leased_runtime" in param_names):
+        kwargs["leased_runtime"] = leased_runtime
 
     positional_params = [
         p
@@ -308,20 +311,27 @@ def build_hosted_benchmark_agent_driver(
     ``tool_proxy``. Exposes ONLY the Agent Door URL + agent-visible observation —
     never controller tokens, user-simulator briefs, or held-out ground truth.
     """
-    scenario_by_key = {
-        str(getattr(sc, "scenario_key", "")): sc
-        for sc in scenarios
-        if getattr(sc, "scenario_key", None)
-    }
+    scenario_by_key: dict[str, Any] = {}
+    for sc in scenarios:
+        src_key = str(getattr(sc, "source_scenario_key", "") or "")
+        if src_key and src_key not in scenario_by_key:
+            scenario_by_key[src_key] = sc
+        sc_key = str(getattr(sc, "scenario_key", "") or "")
+        if sc_key:
+            scenario_by_key[sc_key] = sc
 
     def _driver(
         facade: AgentWorldFacade,
         observation: dict[str, Any],
         *,
         tool_server_url: str | None = None,
+        leased_runtime: Any = None,
     ) -> Any:
+        exec_key = str(observation.get("execution_scenario_key") or "")
         task_id = str(observation.get("task_id") or "")
-        scenario_obj = scenario_by_key.get(task_id)
+        scenario_obj = (
+            scenario_by_key.get(exec_key) if exec_key else None
+        ) or scenario_by_key.get(task_id)
         if callable(call_runner) and not hasattr(call_runner, "run"):
             return call_runner(
                 facade,
@@ -341,6 +351,8 @@ def build_hosted_benchmark_agent_driver(
         from .runtime import RuntimeState
 
         endpoints: dict[str, RuntimeEndpoint] = {}
+        if leased_runtime is not None and getattr(leased_runtime, "endpoints", None):
+            endpoints.update(leased_runtime.endpoints)
         if tool_server_url:
             base = tool_server_url.rstrip("/")
             endpoints["world_mcp"] = RuntimeEndpoint(
@@ -359,22 +371,41 @@ def build_hosted_benchmark_agent_driver(
                 address=base,
             )
         resolved_digest = str(
-            observation.get("bundle_digest") or bundle_digest or ("sha256:" + "0" * 64)
+            observation.get("bundle_digest")
+            or getattr(leased_runtime, "bundle_digest", None)
+            or bundle_digest
+            or ("sha256:" + "0" * 64)
         )
-        runtime = EnvironmentRuntime(
-            runtime_id=new_runtime_id(resolved_digest, 0),
-            world_index=0,
-            bundle_digest=resolved_digest,
-            state=RuntimeState.READY,
-            endpoints=endpoints,
-            metadata={
+        merged_metadata: dict[str, Any] = {}
+        if leased_runtime is not None and isinstance(
+            getattr(leased_runtime, "metadata", None), Mapping
+        ):
+            merged_metadata.update(leased_runtime.metadata)
+        merged_metadata.update(
+            {
                 "world_runtime": observation.get("world_runtime")
                 or getattr(facade, "world_runtime", None),
                 "domain": observation.get("domain") or getattr(facade, "domain", None),
                 "max_turns": observation.get("max_turns"),
                 "agent_instructions": agent_instructions,
-            },
+                "benchmark_observation": observation,
+            }
         )
+        runtime = EnvironmentRuntime(
+            runtime_id=getattr(leased_runtime, "runtime_id", None)
+            or new_runtime_id(resolved_digest, 0),
+            world_index=getattr(leased_runtime, "world_index", 0),
+            bundle_digest=resolved_digest,
+            state=RuntimeState.READY,
+            endpoints=endpoints,
+            metadata=merged_metadata,
+        )
+        if leased_runtime is not None and hasattr(leased_runtime, "_local_auth_values"):
+            setattr(
+                runtime,
+                "_local_auth_values",
+                getattr(leased_runtime, "_local_auth_values"),
+            )
         if scenario_obj is not None:
             target_scenario: Any = scenario_obj
         else:
@@ -1245,8 +1276,10 @@ def dispatch_benchmark_world_trial(
     expose_http_tool_door: bool = False,
     nl_judge: Callable[..., Any] | None = None,
     scenario_id: str | None = None,
+    receipt_scenario_key: str | None = None,
     scenario_attempt: int = 1,
     world_index: int = 0,
+    leased_runtime: Any = None,
 ) -> dict[str, Any]:
     """Execute one benchmark trial with true in-process ground-truth isolation.
 
@@ -1328,6 +1361,8 @@ def dispatch_benchmark_world_trial(
                 "tau2 dual-control hosted runs require a configured user_simulator_driver"
             )
         observation = runner.reset(task_id)
+        if receipt_scenario_key and isinstance(observation, Mapping):
+            observation = {**observation, "execution_scenario_key": receipt_scenario_key}
         resolved_suite = suite_path or suite_archive
         user_brief: dict[str, Any] | None = None
         if user_simulator_driver is not None:
@@ -1361,6 +1396,23 @@ def dispatch_benchmark_world_trial(
                 raise
             try:
                 tool_server_url = server.agent_base_url
+                proxy_target_file: Path | None = None
+                if leased_runtime is not None and isinstance(
+                    getattr(leased_runtime, "metadata", None), Mapping
+                ):
+                    raw_target = leased_runtime.metadata.get(
+                        "benchmark_proxy_target_file"
+                    )
+                    if isinstance(raw_target, str) and raw_target.strip():
+                        proxy_target_file = Path(raw_target.strip())
+                        proxy_target_file.parent.mkdir(parents=True, exist_ok=True)
+                        proxy_target_file.write_text(
+                            tool_server_url + "\n", encoding="utf-8"
+                        )
+                        try:
+                            proxy_target_file.chmod(0o644)
+                        except OSError:
+                            pass
                 if user_simulator_driver is not None:
                     import concurrent.futures
 
@@ -1383,6 +1435,7 @@ def dispatch_benchmark_world_trial(
                                 facade=facade,
                                 observation=observation,
                                 tool_server_url=tool_server_url,
+                                leased_runtime=leased_runtime,
                             )
                         except Exception as exc:  # noqa: BLE001
                             agent_exc = exc
@@ -1397,10 +1450,18 @@ def dispatch_benchmark_world_trial(
                             facade=facade,
                             observation=observation,
                             tool_server_url=tool_server_url,
+                            leased_runtime=leased_runtime,
                         )
                     except Exception as exc:  # noqa: BLE001
                         agent_exc = exc
             finally:
+                if proxy_target_file is not None:
+                    try:
+                        # Clear in-place rather than unlinking so harness-owned 0o644 file
+                        # stays reusable across trials inside a svc-tools-owned world_dir.
+                        proxy_target_file.write_text("", encoding="utf-8")
+                    except OSError:
+                        pass
                 server_cm.__exit__(None, None, None)
         else:
             if user_simulator_driver is not None:
@@ -1423,6 +1484,7 @@ def dispatch_benchmark_world_trial(
                             facade=facade,
                             observation=observation,
                             tool_server_url=None,
+                            leased_runtime=leased_runtime,
                         )
                     except Exception as exc:  # noqa: BLE001
                         agent_exc = exc
@@ -1437,6 +1499,7 @@ def dispatch_benchmark_world_trial(
                         facade=facade,
                         observation=observation,
                         tool_server_url=None,
+                        leased_runtime=leased_runtime,
                     )
                 except Exception as exc:  # noqa: BLE001
                     agent_exc = exc
@@ -1671,12 +1734,18 @@ def dispatch_benchmark_world_trial(
     )
     turns = int(receipt_artifacts.get("turns_used") or 0)
 
+    transcript_artifact = (
+        getattr(driver_result, "transcript_artifact", None)
+        if driver_result is not None and not isinstance(driver_result, Mapping)
+        else None
+    )
     call_outcome = CallOutcome(
         calls=recorded_calls,
         turns=turns,
         started_at=started_at,
         ended_at=ended_at,
         duration_ms=duration_ms,
+        transcript_artifact=transcript_artifact,
         messages=tuple(receipt_artifacts.get("outputs") or ()),
         evidence_collected=not errored,
         benchmark_artifacts=receipt_artifacts,
@@ -1688,6 +1757,7 @@ def dispatch_benchmark_world_trial(
         ended_at=ended_at,
         duration_ms=duration_ms,
         turns=turns,
+        transcript_artifact=transcript_artifact,
     )
     failure: ReceiptFailure | None = (
         ReceiptFailure(
@@ -1775,7 +1845,9 @@ def dispatch_benchmark_world_trial(
         receipt_reason = error_reason if errored else "pending_platform_grading"
 
     receipt = ResultReceipt(
-        scenario_key=str(receipt_artifacts.get("task_id") or task_id),
+        scenario_key=str(
+            receipt_scenario_key or receipt_artifacts.get("task_id") or task_id
+        ),
         scenario_id=str(scenario_id or receipt_artifacts.get("task_id") or task_id),
         scenario_attempt=scenario_attempt,
         world_index=world_index,

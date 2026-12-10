@@ -471,6 +471,12 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
         for key, value in process.environment.items():
             for match in _PLACEHOLDER.finditer(value):
                 token = match.group(1)
+                if key == "ALK_SUBPROCESS_COMMAND" and token in {
+                    "user_message",
+                    "new_message_content",
+                }:
+                    # Expanded per turn by subprocess_http_adapter.py, not at bundle boot.
+                    continue
                 if token == _SITE_KEY:
                     # The per-world site key belongs only to svc-tools (site-server), never the agent.
                     if process.user is ProcessUser.SVC_TOOLS:
@@ -945,6 +951,10 @@ def _verify_seed_files_on_disk_and_listed(
 
 def _verify_no_sql_store(manifest: EnvironmentBundleV2) -> None:
     if manifest.runtime.kind is not RuntimeKindV2.PROCESS:
+        return
+    if (manifest.metadata or {}).get("public_benchmark"):
+        # Public benchmark worlds own their per-trial domain state inside the benchmark world
+        # server / verifier rather than a managed Postgres store.
         return
     if not any(
         capability.protocol is CapabilityProtocol.POSTGRES
