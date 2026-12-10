@@ -7,9 +7,11 @@ rules, its transaction and its call log answer and record the call exactly as th
 
 Standard library only, started with `python3 -I`: the agent's interpreter has nothing of ALK's.
 
-    ALK_WORLD_MCP_URL     the world's endpoint, without `/mcp`
-    ALK_MCP_STDIO_SERVER  the server name in the agent's file
-    ALK_MCP_STDIO_TOOLS   JSON: the name the agent sees -> the name the world knows, for this server's tools only
+    ALK_WORLD_MCP_URL       the world's endpoint, without `/mcp`
+    ALK_MCP_STDIO_SERVER    the server name in the agent's file
+    ALK_MCP_STDIO_TOOLS     JSON map (`shown -> world`), or `*` for single-server passthrough
+    ALK_MCP_STDIO_VALIDATION  set to `1` during validation without a world URL (`tools/list` -> `[]`,
+                              `tools/call` -> tool error)
 
 It exits when its input closes, because the MCP client starts it in a session of its own, out of reach of the
 harness stopping the agent's process group."""
@@ -49,17 +51,23 @@ class StandIn:
         self,
         url: str,
         server: str,
-        tools: dict[str, str],
+        tools: dict[str, str] | None,
         out: TextIO,
         *,
         timeout: float = TIMEOUT_SECONDS,
+        validation: bool = False,
     ) -> None:
-        self.url = url.rstrip("/") + "/mcp"
+        self.url = url.rstrip("/") + "/mcp" if url else ""
         self.server = server
-        self.tools = dict(tools)
-        self.shown = {world: shown for shown, world in self.tools.items()}
+        self.tools = None if tools is None else dict(tools)
+        self.shown = (
+            None
+            if self.tools is None
+            else {world: shown for shown, world in self.tools.items()}
+        )
         self.out = out
         self.timeout = timeout
+        self.validation = validation
         self._write_lock = threading.Lock()
 
     def write(self, message: dict[str, Any]) -> None:
@@ -77,11 +85,14 @@ class StandIn:
         request_id = message.get("id")
         if method == "tools/call":
             name = str(params.get("name") or "")
-            if name not in self.tools:
-                # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
-                # so it is not sent there, where it would be recorded as the agent's fault.
-                return self._tool_error(request_id, f"{name} is not available")
-            message = {**message, "params": {**params, "name": self.tools[name]}}
+            if self.tools is not None:
+                if name not in self.tools:
+                    # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
+                    # so it is not sent there, where it would be recorded as the agent's fault.
+                    return self._tool_error(request_id, f"{name} is not available")
+                message = {**message, "params": {**params, "name": self.tools[name]}}
+        if self.validation and not self.url:
+            return self._validation_answer(method, request_id, expects_reply)
         try:
             reply = _post(self.url, message, self.timeout)
         except Exception:  # noqa: BLE001 - told to the agent; its own backend is never tried
@@ -102,7 +113,11 @@ class StandIn:
             result = reply["result"]
             info = result.get("serverInfo") if isinstance(result.get("serverInfo"), dict) else {}
             reply = {**reply, "result": {**result, "serverInfo": {**info, "name": self.server}}}
-        if method == "tools/list" and isinstance(reply.get("result"), dict):
+        if (
+            method == "tools/list"
+            and isinstance(reply.get("result"), dict)
+            and self.shown is not None
+        ):
             result = reply["result"]
             listed = []
             for tool in result.get("tools") or []:
@@ -110,6 +125,35 @@ class StandIn:
                     listed.append({**tool, "name": self.shown[tool["name"]]})
             reply = {**reply, "result": {**result, "tools": listed}}
         return reply
+
+    def _validation_answer(
+        self, method: str, request_id: Any, expects_reply: bool
+    ) -> dict[str, Any] | None:
+        if not expects_reply:
+            return None
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": self.server or "world", "version": "1.0"},
+                },
+            }
+        if method == "tools/list":
+            tools = [
+                {
+                    "name": shown,
+                    "description": "",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+                for shown in sorted(self.tools or {})
+            ]
+            return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+        if method == "tools/call":
+            return self._tool_error(request_id, "not available during validation")
+        return {"jsonrpc": "2.0", "id": request_id, "result": {}}
 
     def _tool_error(self, request_id: Any, text: str) -> dict[str, Any]:
         return {
@@ -154,15 +198,27 @@ def _error(request_id: Any, code: int, text: str) -> dict[str, Any]:
 
 def main() -> int:
     url = os.environ.get("ALK_WORLD_MCP_URL", "")
-    try:
-        tools = json.loads(os.environ.get("ALK_MCP_STDIO_TOOLS") or "{}")
-    except ValueError:
-        tools = {}
-    if not url or not isinstance(tools, dict):
-        sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n")
+    validation = os.environ.get("ALK_MCP_STDIO_VALIDATION", "") == "1"
+    raw_tools = os.environ.get("ALK_MCP_STDIO_TOOLS") or "{}"
+    tools: dict[str, str] | None
+    if raw_tools == "*":
+        tools = None
+    else:
+        try:
+            parsed = json.loads(raw_tools)
+        except ValueError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            sys.stderr.write(
+                "world_mcp_stdio: ALK_MCP_STDIO_TOOLS must be a JSON object or '*'\n"
+            )
+            return 2
+        tools = {str(k): str(v) for k, v in parsed.items()}
+    if not url and not validation:
+        sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL is required\n")
         return 2
     server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
-    StandIn(url, server, {str(k): str(v) for k, v in tools.items()}, sys.stdout).serve(sys.stdin)
+    StandIn(url, server, tools, sys.stdout, validation=validation).serve(sys.stdin)
     return 0
 
 

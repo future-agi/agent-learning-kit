@@ -772,3 +772,51 @@ def test_chat_modality_untouched_and_fallback_diagnostic_preserved(
     assert fallback.code == UNSUPPORTED_VOICE_TRANSPORT_CODE
     assert fallback.owner is RepairOwner.UNSUPPORTED
     assert fallback.retryable is False
+
+
+def test_authoring_validation_prebinds_voice_transport_contract_before_monkeypatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    from fi.alk.harness import contract as contract_module
+    from fi.alk.harness import voice_transport as voice_transport_module
+
+    src = tmp_path / "pipecat_repo"
+    src.mkdir()
+    (src / "bot.py").write_text(
+        "from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport\n",
+        encoding="utf-8",
+    )
+
+    # Fresh interpreter: importing authoring_runtime_validation first must bind
+    # voice_transport.AgentContract before a later test monkeypatches contract.AgentContract.
+    job_json = _voice_job(src, connector="auto").model_dump_json()
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from types import SimpleNamespace; from pathlib import Path; "
+                "from fi.alk.harness import authoring_runtime_validation as arv, "
+                "contract as cm, job as jm; "
+                "assert 'fi.alk.harness.voice_transport' in sys.modules; "
+                "real = cm.AgentContract.model_validate({'modality': 'voice'}); "
+                "cm.AgentContract = SimpleNamespace(); "
+                f"job = jm.HarnessJob.model_validate_json({job_json!r}); "
+                f"err = arv.check_unsupported_voice_transport(Path({str(src)!r}), real, job); "
+                "assert err is not None and err.cause is jm.FailureCause.VOICE_TRANSPORT_UNSUPPORTED"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr or probe.stdout
+
+    # Defense-in-depth guard if voice_transport.AgentContract itself is ever non-type.
+    monkeypatch.setattr(contract_module, "AgentContract", SimpleNamespace())
+    assert isinstance(voice_transport_module.AgentContract, type)
+    monkeypatch.setattr(voice_transport_module, "AgentContract", SimpleNamespace())
+    assert voice_transport_module._extract_contract_voice_scope(_voice_contract()) is None

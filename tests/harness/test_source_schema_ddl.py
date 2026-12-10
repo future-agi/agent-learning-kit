@@ -39,9 +39,34 @@ def test_rls_and_owner_alter_table_statements_are_filtered(stmt: str) -> None:
         "ALTER TABLE trips ADD COLUMN c text DEFAULT 'force row level security';",
         "ALTER TABLE trips ADD COLUMN note text;",
         "CREATE TABLE trips (id int primary key);",
+        "CREATE SCHEMA IF NOT EXISTS planner_internal;",
+        "CREATE SCHEMA planner_internal;",
     ],
 )
 def test_schema_alter_table_and_create_statements_are_kept(stmt: str) -> None:
     out = documented_ddl_statements(stmt)
     assert len(out) == 1
     assert out[0].strip() == stmt
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "CREATE SCHEMA IF NOT EXISTS planner_internal AUTHORIZATION app_user;",
+        "CREATE SCHEMA AUTHORIZATION app_user;",
+        "CREATE SCHEMA public;",
+        "CREATE SCHEMA IF NOT EXISTS information_schema;",
+        "CREATE SCHEMA IF NOT EXISTS pg_temp_1;",
+        "CREATE SCHEMA IF NOT EXISTS alk_w0;",
+        'CREATE SCHEMA "QuotedSchema";',
+        "CREATE SCHEMA s CREATE TABLE t (id int);",
+        "CREATE SCHEMA authorization;",
+        "CREATE SCHEMA default;",
+        "CREATE SCHEMA user;",
+        "CREATE SCHEMA IF NOT EXISTS select;",
+        "CREATE SCHEMA current_user;",
+        "CREATE SCHEMA k\u212aelvin;",
+    ],
+)
+def test_unsafe_create_schema_statements_are_filtered(stmt: str) -> None:
+    assert documented_ddl_statements(stmt) == []

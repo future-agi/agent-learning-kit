@@ -19,6 +19,7 @@ from .bundle_v2 import (
     ReadinessProbeV2,
     RuntimeKindV2,
     load_bundle_v2,
+    readiness_probe_path,
     seal_bundle_v2,
 )
 from .process_preflight import preflight_bundle
@@ -312,7 +313,8 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             },
             readiness=[
                 ReadinessProbeV2(
-                    capability="target_http", path=interface.get("health_path") or "/"
+                    capability="target_http",
+                    path=readiness_probe_path(interface.get("health_path")),
                 )
             ],
             files=_files(temporary),
