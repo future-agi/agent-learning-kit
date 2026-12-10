@@ -6671,10 +6671,11 @@ def test_world_slot_released_before_joint_judging_overlaps_next_call(
         assert len(cleanup_log) == 4
         # Sequential sum is 4 * (0.2 + 0.3) = 2.0s.
         assert elapsed < max_elapsed, f"judging did not overlap next call ({elapsed:.3f}s)"
-        # Deterministic ordering proof: each next call started before the previous judge ended.
-        assert call_starts["s1"] < judge_ends["s0"]
-        assert call_starts["s2"] < judge_ends["s1"]
-        assert call_starts["s3"] < judge_ends["s2"]
+        # Deterministic ordering proof: each next call started before the previous judge ended
+        # (WorldPool.lease() does not guarantee FIFO wakeup among queued waiters, so sort by start time).
+        order = sorted(call_starts, key=call_starts.__getitem__)
+        for prev_key, next_key in zip(order, order[1:]):
+            assert call_starts[next_key] < judge_ends[prev_key]
 
     asyncio.run(scenario())
 
@@ -7512,10 +7513,10 @@ def test_hosted_scheduler_bounds_live_judge_snapshots_to_judge_max_concurrency()
     assert rem1 == 0
     assert statuses1 == ["passed"] * 5
     first_judged = order1[0]
-    later_starts = [starts1[f"s{i}"] for i in range(2, 5)]
-    assert min(later_starts) < ends1[first_judged], (
+    exec_order = sorted(starts1, key=starts1.__getitem__)
+    assert starts1[exec_order[2]] < ends1[first_judged], (
         f"expected world reuse overlap before {first_judged} finished judging: "
-        f"starts={starts1}, ends={ends1}"
+        f"order={exec_order}, starts={starts1}, ends={ends1}"
     )
 
     # Opt-in concurrency=2 with W=3, N=6: peak clones stay <= 2 and all drop cleanly.
