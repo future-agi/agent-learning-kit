@@ -395,7 +395,7 @@ def test_a_chunked_result_is_reassembled() -> None:
 
 def test_the_prompt_reads_as_text_including_dialogue() -> None:
     with _open(_Transport()) as open_episode:
-        assert open_episode.prompt() == "Refund if policy allows.\nHello?"
+        assert open_episode.prompt() == "Refund if policy allows.\n\nHello?"
 
 
 def test_the_session_is_opened_from_the_sse_task_id() -> None:
@@ -1319,7 +1319,7 @@ def test_get_once_retries_coded_transient_5xx_but_not_admissions_closed(
     transport = _FlakyGetTransport()
     with _open(transport) as ep:
         if should_retry:
-            assert ep.prompt() == "Refund if policy allows.\nHello?"
+            assert ep.prompt() == "Refund if policy allows.\n\nHello?"
             assert transport.prompt_calls == 2
         else:
             with pytest.raises(TrainerError) as exc:
