@@ -340,6 +340,45 @@ def validate_release_name(name: str) -> str:
     return name
 
 
+def validate_inspect_image_ref(image_ref: str) -> str:
+    """Validate an OCI image reference for inspect, accepting either a pinned digest or a tag."""
+    if not isinstance(image_ref, str) or not image_ref:
+        detail = "image reference must be a non-empty string"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if image_ref.startswith("-") or _SHELL_META_RE.search(image_ref):
+        detail = "image reference contains disallowed whitespace, leading flag, or shell metacharacters"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if ".." in image_ref or "//" in image_ref:
+        detail = "image reference contains disallowed path sequence"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if "@" in image_ref:
+        return validate_pinned_image_ref(image_ref)
+    if not _OCI_NAME_RE.fullmatch(image_ref):
+        detail = f"invalid image reference {image_ref!r}"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    return image_ref
+
+
 def validate_pinned_image_ref(image_ref: str) -> str:
     """Enforce a pinned OCI image ref ``<registry/repo>@sha256:<64 lowercase hex>``."""
     if not isinstance(image_ref, str) or not image_ref:
@@ -589,6 +628,7 @@ __all__ = [
     "build_failed_stages",
     "default_not_read_items",
     "strip_example_values",
+    "validate_inspect_image_ref",
     "validate_inspect_runtime",
     "validate_pinned_image_ref",
     "validate_release_name",

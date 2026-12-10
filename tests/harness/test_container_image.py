@@ -65,6 +65,7 @@ from fi.alk.harness.container_image.probe import (
     _run_capped_subprocess,
     build_introspect_script,
     extract_sqlite_schema,
+    resolve_image_digest,
 )
 from fi.alk.harness.container_image.world_builder import (
     IMAGE_INSPECTION_FILE,
@@ -742,6 +743,67 @@ def test_validate_pinned_image_ref_rejects_invalid_and_injection(bad_ref: str) -
     with pytest.raises(ContainerImageError) as exc_info:
         validate_pinned_image_ref(bad_ref)
     assert exc_info.value.code == "image_ref_invalid"
+
+
+def test_resolve_image_digest_pins_tags_handles_docker_hub_and_rejects_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    digest = "b" * 64
+    pulled: list[str] = []
+
+    def _popen_ghcr(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            pulled.append(cmd[2])
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"RepoDigests": [f"ghcr.io/acme/app@sha256:{digest}"]}]
+                ).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_ghcr)
+    pinned = resolve_image_digest("ghcr.io/acme/app:v1.2")
+    assert pinned == f"ghcr.io/acme/app@sha256:{digest}"
+    assert pulled == ["ghcr.io/acme/app:v1.2"]
+
+    # Docker Hub short name matches docker.io/library/<repo> RepoDigests.
+    def _popen_hub(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"RepoDigests": [f"docker.io/library/alpine@sha256:{digest}"]}]
+                ).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_hub)
+    hub_pinned = resolve_image_digest("alpine:3.20")
+    assert hub_pinned == f"docker.io/library/alpine@sha256:{digest}"
+
+    # RepoDigests repo mismatch raises image_digest_mismatch.
+    def _popen_mismatch(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"RepoDigests": [f"evil.io/other/app@sha256:{digest}"]}]
+                ).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_mismatch)
+    with pytest.raises(ContainerImageError) as mm_exc:
+        resolve_image_digest("ghcr.io/acme/app:v1.2")
+    assert mm_exc.value.code == "image_digest_mismatch"
+    assert mm_exc.value.failed_stage == "resolve_digest"
 
 
 @pytest.mark.parametrize("bad_runtime", ["redis_rpc", "graphql_mongo", "", "sqlite"])
