@@ -344,7 +344,9 @@ class HTTPAgentWrapper(AgentWrapper):
             if (
                 self.protocol == "json_template"
                 and stream_result is None
-                and self._is_async_job_launch(status_code, response_payload)
+                and self._is_async_job_launch(
+                    status_code, response_payload, endpoint=endpoint
+                )
             ):
                 (
                     response_payload,
@@ -946,16 +948,22 @@ class HTTPAgentWrapper(AgentWrapper):
             "stream_last_event_id": reducer.last_event_id,
         }
 
-    def _is_async_job_launch(self, status_code: int, payload: Any) -> bool:
+    def _is_async_job_launch(
+        self, status_code: int, payload: Any, *, endpoint: str | None = None
+    ) -> bool:
         if not isinstance(payload, Mapping):
             return False
         stream_url = _extract_async_url(payload, _ASYNC_STREAM_URL_KEYS)
         poll_url = _extract_async_url(payload, _ASYNC_POLL_URL_KEYS)
         run_id = _extract_async_run_id(payload)
         if status_code == 202:
+            location_url = self._async_location_url(
+                endpoint or self.endpoint, status_code
+            )
             return bool(
                 stream_url
                 or poll_url
+                or location_url
                 or run_id
                 or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
             )
@@ -1012,6 +1020,33 @@ class HTTPAgentWrapper(AgentWrapper):
             if sys.exc_info()[0] is None:
                 raise ValueError("HTTP session cookies exceed safe limits")
 
+    def _async_location_url(self, endpoint: str, status_code: int) -> str | None:
+        if status_code != 202:
+            return None
+        location = self._response_headers.get("location", "").strip()
+        if not location:
+            return None
+        try:
+            resolved = _resolve_same_origin_url(
+                location,
+                base_url=endpoint,
+                target_origin_url=self.endpoint,
+                status_code=status_code,
+                error_message="Async status URL must match target origin",
+            )
+        except _ResponseFailure:
+            return None
+        resolved_parts = urlsplit(resolved)
+        if resolved_parts.username is not None or resolved_parts.password is not None:
+            return None
+        endpoint_parts = urlsplit(endpoint)
+        if (
+            resolved_parts.path.rstrip("/") == endpoint_parts.path.rstrip("/")
+            and resolved_parts.query == endpoint_parts.query
+        ):
+            return None
+        return resolved
+
     async def _complete_async_job(
         self,
         launch_payload: Mapping[str, Any],
@@ -1022,10 +1057,16 @@ class HTTPAgentWrapper(AgentWrapper):
     ) -> tuple[dict[str, Any], str, Any]:
         if self._deadline is None:
             self._deadline = time.monotonic() + self.timeout
+        # Capture Location before any follow-up GET overwrites self._response_headers.
+        location_url = self._async_location_url(endpoint, status_code)
         stream_url = _extract_async_url(launch_payload, _ASYNC_STREAM_URL_KEYS)
         poll_url = _extract_async_url(launch_payload, _ASYNC_POLL_URL_KEYS)
         replay_url = _extract_async_url(launch_payload, _ASYNC_REPLAY_URL_KEYS)
         run_id = _extract_async_run_id(launch_payload)
+        derived_urls = [
+            _child_resource_url(endpoint, candidate_id)
+            for candidate_id in _async_resource_ids(launch_payload, endpoint)
+        ]
 
         if stream_url:
             resolved_stream = _resolve_same_origin_url(
@@ -1064,17 +1105,11 @@ class HTTPAgentWrapper(AgentWrapper):
 
             detail_payload: Mapping[str, Any] | None = None
             if not final_text:
-                detail_candidates: list[str] = []
-                if poll_url:
-                    detail_candidates.append(poll_url)
-                if run_id:
-                    detail_candidates.append(
-                        urljoin(
-                            endpoint.rstrip("/") + "/", _encoded_path_segment(run_id)
-                        )
-                    )
-                if replay_url:
-                    detail_candidates.append(replay_url)
+                detail_candidates: list[str] = [
+                    *(u for u in (poll_url, location_url) if u),
+                    *derived_urls,
+                    *(u for u in (replay_url,) if u),
+                ]
                 seen_urls: set[str] = set()
                 for candidate in detail_candidates:
                     try:
@@ -1144,14 +1179,55 @@ class HTTPAgentWrapper(AgentWrapper):
             )
             return normalized, final_text, evidence
 
-        raw_poll_url = poll_url
-        if not raw_poll_url and run_id:
-            raw_poll_url = urljoin(
-                endpoint.rstrip("/") + "/", _encoded_path_segment(run_id)
+        if poll_url:
+            resolved_polls = [
+                _resolve_same_origin_url(
+                    poll_url,
+                    base_url=endpoint,
+                    target_origin_url=self.endpoint,
+                    status_code=status_code,
+                    error_message="Async event stream URL must match target origin",
+                )
+            ]
+        elif location_url:
+            resolved_polls = [location_url]
+        elif derived_urls:
+            resolved_polls = list(
+                dict.fromkeys(
+                    _resolve_same_origin_url(
+                        candidate,
+                        base_url=endpoint,
+                        target_origin_url=self.endpoint,
+                        status_code=status_code,
+                        error_message="Async event stream URL must match target origin",
+                    )
+                    for candidate in derived_urls
+                )
             )
-        if not raw_poll_url:
-            raw_poll_url = replay_url
-        if not raw_poll_url:
+            if replay_url:
+                try:
+                    resolved_replay = _resolve_same_origin_url(
+                        replay_url,
+                        base_url=endpoint,
+                        target_origin_url=self.endpoint,
+                        status_code=status_code,
+                        error_message="Async event stream URL must match target origin",
+                    )
+                except _ResponseFailure:
+                    resolved_replay = None
+                if resolved_replay and resolved_replay not in resolved_polls:
+                    resolved_polls.append(resolved_replay)
+        elif replay_url:
+            resolved_polls = [
+                _resolve_same_origin_url(
+                    replay_url,
+                    base_url=endpoint,
+                    target_origin_url=self.endpoint,
+                    status_code=status_code,
+                    error_message="Async event stream URL must match target origin",
+                )
+            ]
+        else:
             fallback_text = (
                 _extract_async_text(
                     launch_payload,
@@ -1162,15 +1238,8 @@ class HTTPAgentWrapper(AgentWrapper):
             )
             return dict(launch_payload), fallback_text, launch_payload
 
-        resolved_poll = _resolve_same_origin_url(
-            raw_poll_url,
-            base_url=endpoint,
-            target_origin_url=self.endpoint,
-            status_code=status_code,
-            error_message="Async event stream URL must match target origin",
-        )
         poll_payload, final_text = await self._poll_async_job(
-            resolved_poll,
+            resolved_polls,
             headers=headers,
             launch_status=status_code,
             run_id=run_id,
@@ -1478,23 +1547,28 @@ class HTTPAgentWrapper(AgentWrapper):
 
     async def _poll_async_job(
         self,
-        poll_url: str,
+        poll_urls: Sequence[str],
         *,
         headers: Mapping[str, str],
         launch_status: int,
         run_id: str | None = None,
     ) -> tuple[Any, str]:
+        poll_url, *fallbacks = poll_urls
         delay = 0.5
         max_delay = 2.0
         while True:
             self._remaining_timeout()
             status, payload = await self._async_get_json(poll_url, headers=headers)
+            if status == 404 and fallbacks:
+                poll_url = fallbacks.pop(0)
+                continue
             if not 200 <= status < 300:
                 raise _ResponseFailure(
                     "http",
                     status,
                     _http_error_message(status, payload, self._response_text),
                 )
+            fallbacks = []
             if isinstance(payload, Mapping):
                 terminal = _async_terminal_state(payload)
                 if terminal == "failed":
@@ -2703,8 +2777,8 @@ def _resolve_same_origin_url(
     status_code: int,
     error_message: str,
 ) -> str:
-    resolved = urljoin(base_url, str(raw_url).strip())
     try:
+        resolved = urljoin(base_url, str(raw_url).strip())
         resolved_origin = _origin_tuple(resolved)
         target_origin = _origin_tuple(target_origin_url)
     except ValueError as exc:
@@ -2759,7 +2833,7 @@ def _extract_async_url(
     return None
 
 
-def _extract_async_run_id(payload: Mapping[str, Any]) -> str | None:
+def _async_id_sources(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     sources: list[Mapping[str, Any]] = [payload]
     detail = payload.get("detail")
     if isinstance(detail, Mapping):
@@ -2770,14 +2844,48 @@ def _extract_async_run_id(payload: Mapping[str, Any]) -> str | None:
     run = payload.get("run")
     if isinstance(run, Mapping):
         sources.append(run)
-    for source in sources:
-        for key in _ASYNC_RUN_ID_KEYS:
+    return sources
+
+
+def _extract_async_ids(payload: Mapping[str, Any], keys: Sequence[str]) -> list[str]:
+    found: list[str] = []
+    for source in _async_id_sources(payload):
+        for key in keys:
             value = source.get(key)
             if isinstance(value, (str, int)) and not isinstance(value, bool):
                 text = str(value).strip()
-                if text:
-                    return text
-    return None
+                if text and text not in found:
+                    found.append(text)
+    return found
+
+
+def _extract_async_run_id(payload: Mapping[str, Any]) -> str | None:
+    ids = _extract_async_ids(payload, _ASYNC_RUN_ID_KEYS)
+    return ids[0] if ids else None
+
+
+def _async_resource_ids(payload: Mapping[str, Any], endpoint: str) -> list[str]:
+    ids = _extract_async_ids(payload, _ASYNC_RUN_ID_KEYS)
+    segment = urlsplit(endpoint).path.rstrip("/").rsplit("/", 1)[-1]
+    # Simple singularization handles standard REST plural segments (-ies / -s);
+    # hyphenated or irregular segments fall back to the generic ID keys.
+    if len(segment) > 3 and segment.endswith("ies"):
+        singular = segment[:-3] + "y"
+    else:
+        singular = segment.removesuffix("s")
+    resource = (
+        _extract_async_ids(payload, (f"{singular}_id", f"{singular}Id"))
+        if singular
+        else []
+    )
+    # Keep the primary run_id first so existing targets send the exact same first GET.
+    return list(dict.fromkeys([*ids[:1], *resource, *ids[1:]]))
+
+
+def _child_resource_url(endpoint: str, resource_id: str) -> str:
+    parts = urlsplit(endpoint)
+    path = parts.path.rstrip("/") + "/" + _encoded_path_segment(resource_id)
+    return urlunsplit(parts._replace(path=path, fragment=""))
 
 
 def _async_status_value(payload: Any) -> str:
