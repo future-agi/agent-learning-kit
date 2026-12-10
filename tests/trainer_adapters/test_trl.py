@@ -1840,3 +1840,51 @@ def test_trainer_parse_prompt_joins_text_blocks_with_double_newline() -> None:
         ]
     )
     assert joined == "First block.\n\nSecond block."
+
+
+def test_trl_ensure_tool_chat_template_preserves_existing_response_schema(
+    monkeypatch,
+) -> None:
+    """S1 regression: existing response_schema or response_template on tokenizer is kept, never overwritten."""
+    from fi.alk.trainer_adapters.trl import _ensure_tool_chat_template
+
+    svc = Service(reward=1.0)
+    Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+
+    def _forbid_add_schema(_tok):
+        raise AssertionError("add_response_schema must not overwrite existing schema")
+
+    _install(
+        monkeypatch,
+        "trl.chat_template_utils",
+        add_response_schema=_forbid_add_schema,
+        get_training_chat_template=lambda tok: tok.chat_template,
+        is_chat_template_prefix_preserving=lambda _tok: True,
+    )
+
+    custom_schema = {"type": "object", "properties": {"custom": {"type": "string"}}}
+
+    class _TokWithSchema:
+        chat_template = "{{ messages }}"
+        response_schema = custom_schema
+
+    class _TokWithTemplate:
+        chat_template = "{{ messages }}"
+        response_template = "<|custom_assistant|>"
+
+    for tok in (_TokWithSchema(), _TokWithTemplate()):
+        trainer = SimpleNamespace(
+            processing_class=tok,
+            _tokenizer=tok,
+            chat_template=None,
+        )
+        _ensure_tool_chat_template(trainer, Env)
+        assert trainer.processing_class is tok
+        assert getattr(trainer.processing_class, "response_schema", None) in (
+            custom_schema,
+            None,
+        )
+        assert getattr(trainer.processing_class, "response_template", None) in (
+            "<|custom_assistant|>",
+            None,
+        )
