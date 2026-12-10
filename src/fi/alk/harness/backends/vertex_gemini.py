@@ -155,7 +155,11 @@ def _flattened(result: Any) -> str:
     return content if isinstance(content, str) else str(result)
 
 
-def _successful_terminal_save(name: str, response: Any) -> bool:
+def _successful_terminal_save(
+    name: str,
+    response: Any,
+    extra_tools: frozenset[str] = frozenset(),
+) -> bool:
     """Whether a tool response proves this authoring stage has persisted its final output.
 
     Save tools deliberately reject incomplete work with ``is_error`` so the model can repair and
@@ -163,7 +167,7 @@ def _successful_terminal_save(name: str, response: Any) -> bool:
     stage budget; the persisted artifact is the stage's actual completion boundary.
     """
     return bool(
-        name in TERMINAL_SAVE_TOOLS
+        (name in TERMINAL_SAVE_TOOLS or name in extra_tools)
         and isinstance(response, dict)
         and not response.get("is_error")
     )
@@ -655,7 +659,11 @@ class VertexGeminiSession:
                             response_name = part.function_response.name or ""
                             terminal_save_succeeded = terminal_save_succeeded or (
                                 context is None
-                                and _successful_terminal_save(response_name, response)
+                                and _successful_terminal_save(
+                                    response_name,
+                                    response,
+                                    self._spec.extra_terminal_save_tools,
+                                )
                             )
                             returned.append(
                                 ToolReturned(

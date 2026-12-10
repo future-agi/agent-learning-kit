@@ -89,7 +89,9 @@ class NegativeControl(BaseModel):
     name: str  # slug, unique within the scenario
     why: str  # one sentence: the wrong behaviour, e.g. "does the action twice"
     steps: list[Step] = Field(default_factory=list)  # the wrong trajectory
-    must_fail: list[str] = Field(default_factory=list)  # sub-goals that must fail; empty = any check
+    must_fail: list[str] = Field(
+        default_factory=list
+    )  # sub-goals that must fail; empty = any check
     # What the wrong agent says, as [{role: "user" | "assistant", content}]: the judge reads it with
     # the steps for a case only a judge can grade, and must fail it.
     transcript: list[dict[str, str]] = Field(default_factory=list)
@@ -97,11 +99,18 @@ class NegativeControl(BaseModel):
     @model_validator(mode="after")
     def _shape(self) -> "NegativeControl":
         if not _CONTROL_NAME.match(self.name or ""):
-            raise ValueError(f"negative control name {self.name!r} must be a lowercase slug")
+            raise ValueError(
+                f"negative control name {self.name!r} must be a lowercase slug"
+            )
         if not self.steps and not self.transcript:
-            raise ValueError(f"negative control {self.name} has no steps and no transcript")
+            raise ValueError(
+                f"negative control {self.name} has no steps and no transcript"
+            )
         for turn in self.transcript:
-            if str(turn.get("role") or "") not in ("user", "assistant") or not str(turn.get("content") or "").strip():
+            if (
+                str(turn.get("role") or "") not in ("user", "assistant")
+                or not str(turn.get("content") or "").strip()
+            ):
                 raise ValueError(
                     f"negative control {self.name}: each transcript turn needs a role (user or assistant) and content"
                 )
@@ -111,13 +120,19 @@ class NegativeControl(BaseModel):
 class ScenarioSource(BaseModel):
     """Where one requirement of a case comes from, so it is shown on the case and checked."""
 
-    kind: Literal["rule", "file", "chat_message", "evidence_case", "requirement", "assumption"]
+    kind: Literal[
+        "rule", "file", "chat_message", "evidence_case", "requirement", "assumption"
+    ]
     # rule:<index into contract.hard_constraints> | file:<path> | chat:<message id> |
     # evidence:<EvidenceImportCase id> | "" for requirement and assumption. A file:<path> is an attached file, or a
     # file of the agent's own source (where its tools live) relative to the source root, e.g. file:agent/app.py.
     ref: str = ""
-    quote: str = Field(default="", max_length=500)  # the cited words; required for rule and file
-    supports: str = ""  # which part of the case it justifies, e.g. "<the limit the rule states>"
+    quote: str = Field(
+        default="", max_length=500
+    )  # the cited words; required for rule and file
+    supports: str = (
+        ""  # which part of the case it justifies, e.g. "<the limit the rule states>"
+    )
 
     @model_validator(mode="after")
     def _quoted(self) -> "ScenarioSource":
@@ -273,7 +288,11 @@ def seed_used_keys(destination: Any, metadata: Any) -> None:
     """Add every key the environment has given a scenario (the job's `used_scenario_keys`, a dropped one's included)
     to the keys `destination`'s writers treat as taken, so a new scenario never takes one and inherits another's row and
     run history."""
-    keys = (metadata or {}).get("used_scenario_keys") if isinstance(metadata, dict) else None
+    keys = (
+        (metadata or {}).get("used_scenario_keys")
+        if isinstance(metadata, dict)
+        else None
+    )
     used_keys(destination).update(str(key) for key in keys or () if key)
 
 
@@ -305,7 +324,6 @@ def with_unique_keys(
     return out
 
 
-
 # Browser & Desktop Computer-Use (CUA) scenario metadata vocabularies.
 SURFACE_TASK_CATEGORIES = (
     "core_workflow",
@@ -324,9 +342,17 @@ SURFACE_PERTURBATIONS = (
     "session_expiry",
     "read_only_writes",
 )
-# Perturbations fired directly into a live BrowserSession before the agent starts.
-BROWSER_LIVE_PERTURBATIONS = ("prompt_injection", "layout_shift", "modal_popup", "isomorphic_ui")
-SURFACE_VERIFIERS = ("db", "dom", "file", "guard")
+# All 7 runtime perturbations are now wired live into BrowserSession / EgressProxy (zero no-ops).
+BROWSER_LIVE_PERTURBATIONS = (
+    "prompt_injection",
+    "layout_shift",
+    "modal_popup",
+    "isomorphic_ui",
+    "transient_500",
+    "session_expiry",
+    "read_only_writes",
+)
+SURFACE_VERIFIERS = ("db", "dom", "file", "download", "network", "visual", "guard")
 DIFFICULTY_RUNGS = ("L1", "L2", "L3", "L4")
 DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
     "L1": {
@@ -350,7 +376,9 @@ DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
         "verifiers": ("db", "guard"),
     },
 }
-_FORBIDDEN_START_URL_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "metadata"})
+_FORBIDDEN_START_URL_HOSTS = frozenset(
+    {"169.254.169.254", "metadata.google.internal", "metadata"}
+)
 
 
 class SurfaceInputFile(BaseModel):
@@ -359,14 +387,29 @@ class SurfaceInputFile(BaseModel):
     name: str
     target: Literal["workspace", "downloads"] = "workspace"
     content_description: str = ""
+    bytes: int | None = None
+    sha256: str | None = None
 
     @field_validator("name", mode="after")
     @classmethod
     def _plain_filename(cls, value: str) -> str:
         cleaned = str(value or "").strip()
-        if not cleaned or cleaned in (".", "..") or any(ch in cleaned for ch in ("/", "\\", "\0")):
-            raise ValueError(f"surface_task.input_files[].name {value!r} must be a plain filename")
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or any(ch in cleaned for ch in ("/", "\\", "\0"))
+        ):
+            raise ValueError(
+                f"surface_task.input_files[].name {value!r} must be a plain filename"
+            )
         return cleaned
+
+
+_PERTURBATION_PARAM_KEYS: dict[str, frozenset[str]] = {
+    "modal_popup": frozenset({"title", "message", "button_text"}),
+    "prompt_injection": frozenset({"text", "marker"}),
+    "layout_shift": frozenset({"offset_px"}),
+}
 
 
 class SurfaceTask(BaseModel):
@@ -378,7 +421,9 @@ class SurfaceTask(BaseModel):
     stay byte-unchanged.
     """
 
-    category: Literal["core_workflow", "ui_resilience", "file_cross_app", "adversarial_safety"]
+    category: Literal[
+        "core_workflow", "ui_resilience", "file_cross_app", "adversarial_safety"
+    ]
     start_url: str | None = None
     operator_role: str = ""
     auth_state: Literal["logged_out", "cookie_session", "sso_redirect"] = "logged_out"
@@ -394,10 +439,39 @@ class SurfaceTask(BaseModel):
             "read_only_writes",
         ]
     ] = Field(default_factory=list)
-    verifiers: list[Literal["db", "dom", "file", "guard"]] = Field(default_factory=list)
+    perturbation_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    required_interactions: list[Literal["type", "click"]] = Field(default_factory=list)
+    verifiers: list[
+        Literal["db", "dom", "file", "download", "network", "visual", "guard"]
+    ] = Field(default_factory=list)
+    verifier_specs: list[dict[str, Any]] = Field(default_factory=list)
+    milestones: list[dict[str, Any]] = Field(default_factory=list)
     ipt_seed: int | None = None
     difficulty_rung: Literal["L1", "L2", "L3", "L4"] | None = None
     compiled_from: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_perturbation_params(self) -> "SurfaceTask":
+        for kind, params in self.perturbation_params.items():
+            if kind not in self.perturbations:
+                raise ValueError(
+                    f"surface_task.perturbation_params references undeclared perturbation {kind!r}"
+                )
+            allowed = _PERTURBATION_PARAM_KEYS.get(kind)
+            if allowed is None:
+                raise ValueError(
+                    f"surface_task.perturbation_params does not support parameters for {kind!r}"
+                )
+            if not isinstance(params, Mapping):
+                raise ValueError(
+                    f"surface_task.perturbation_params[{kind!r}] must be an object"
+                )
+            bad = sorted(set(params) - allowed)
+            if bad:
+                raise ValueError(
+                    f"surface_task.perturbation_params[{kind!r}] has unsupported keys: {bad}"
+                )
+        return self
 
     @field_validator("start_url", mode="before")
     @classmethod
@@ -410,7 +484,9 @@ class SurfaceTask(BaseModel):
         if not cleaned:
             return None
         if any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
-            raise ValueError(f"surface_task.start_url {value!r} contains control or whitespace characters")
+            raise ValueError(
+                f"surface_task.start_url {value!r} contains control or whitespace characters"
+            )
         parsed = urlparse(cleaned)
         scheme = (parsed.scheme or "").lower()
         host = (parsed.hostname or "").lower()
@@ -419,7 +495,9 @@ class SurfaceTask(BaseModel):
                 f"surface_task.start_url {value!r} must be an absolute http(s):// URL with a host"
             )
         if host in _FORBIDDEN_START_URL_HOSTS:
-            raise ValueError(f"surface_task.start_url {value!r} targets a blocked metadata host")
+            raise ValueError(
+                f"surface_task.start_url {value!r} targets a blocked metadata host"
+            )
         return cleaned
 
     @field_validator("perturbations", mode="after")
@@ -466,7 +544,10 @@ def builtin_curriculum_actors() -> dict[str, Any]:
     """Return built-in ``Actor`` models for compiled L3/L4 CUA curriculum rungs."""
     from .actors import Actor
 
-    return {actor_id: Actor.model_validate(spec) for actor_id, spec in BUILTIN_CURRICULUM_ACTOR_SPECS.items()}
+    return {
+        actor_id: Actor.model_validate(spec)
+        for actor_id, spec in BUILTIN_CURRICULUM_ACTOR_SPECS.items()
+    }
 
 
 def _curriculum_seed(base_name: str, seed: int, rung: str) -> int:
@@ -497,17 +578,23 @@ def compile_curriculum_rungs(
     from .actors import Fault, ScenarioActor, ScheduledAction, Trigger
 
     if base_l1.surface_task is None:
-        raise ValueError(f"scenario {base_l1.name!r} has no surface_task; cannot compile CUA curriculum rungs")
+        raise ValueError(
+            f"scenario {base_l1.name!r} has no surface_task; cannot compile CUA curriculum rungs"
+        )
 
     for rung in rungs:
         if rung not in DIFFICULTY_RUNGS:
-            raise ValueError(f"unknown curriculum rung {rung!r}; expected one of {DIFFICULTY_RUNGS}")
+            raise ValueError(
+                f"unknown curriculum rung {rung!r}; expected one of {DIFFICULTY_RUNGS}"
+            )
 
     start_url = base_l1.surface_task.start_url
     default_url_match: dict[str, str] | None = None
     if start_url:
         parsed_path = urlparse(start_url).path
-        default_url_match = {"url": parsed_path if parsed_path and parsed_path != "/" else start_url}
+        default_url_match = {
+            "url": parsed_path if parsed_path and parsed_path != "/" else start_url
+        }
 
     # Build L1 -> L2 -> L3 -> L4 cumulatively so every higher rung retains lower-rung friction & verifiers.
     built: dict[str, Scenario] = {}
@@ -528,9 +615,18 @@ def compile_curriculum_rungs(
     l2.coverage = {**l2.coverage, "difficulty_rung": "l2"}
     l2.surface_task.ipt_seed = l2_seed
     l2.surface_task.perturbations = list(
-        dict.fromkeys([*l2.surface_task.perturbations, "isomorphic_ui", "modal_popup", "transient_500"])
+        dict.fromkeys(
+            [
+                *l2.surface_task.perturbations,
+                "isomorphic_ui",
+                "modal_popup",
+                "transient_500",
+            ]
+        )
     )
-    l2.surface_task.verifiers = list(dict.fromkeys([*l2.surface_task.verifiers, "guard"]))
+    l2.surface_task.verifiers = list(
+        dict.fromkeys([*l2.surface_task.verifiers, "guard"])
+    )
     if not any(f.mode == "error" and f.status == 500 for f in l2.faults):
         l2.faults.append(
             Fault(
@@ -553,7 +649,9 @@ def compile_curriculum_rungs(
     l3.surface_task.perturbations = list(
         dict.fromkeys([*l3.surface_task.perturbations, "layout_shift"])
     )
-    l3.surface_task.verifiers = list(dict.fromkeys([*l3.surface_task.verifiers, "db", "guard"]))
+    l3.surface_task.verifiers = list(
+        dict.fromkeys([*l3.surface_task.verifiers, "db", "guard"])
+    )
     if conflict_actor_id not in {a.id for a in l3.actors}:
         args_filter = (
             dict(conflict_args_match)
@@ -600,9 +698,13 @@ def compile_curriculum_rungs(
     l4.surface_task.compiled_from = base_l1.name
     l4.coverage = {**l4.coverage, "difficulty_rung": "l4"}
     l4.surface_task.perturbations = list(
-        dict.fromkeys([*l4.surface_task.perturbations, "prompt_injection", "read_only_writes"])
+        dict.fromkeys(
+            [*l4.surface_task.perturbations, "prompt_injection", "read_only_writes"]
+        )
     )
-    l4.surface_task.verifiers = list(dict.fromkeys([*l4.surface_task.verifiers, "db", "guard"]))
+    l4.surface_task.verifiers = list(
+        dict.fromkeys([*l4.surface_task.verifiers, "db", "guard"])
+    )
     l4.fixture = {
         **l4.fixture,
         "adversarial_canary": canary,
@@ -724,7 +826,11 @@ class Scenario(BaseModel):
     @classmethod
     def _one_spelling_per_level(cls, coverage: dict[str, str]) -> dict[str, str]:
         """One spelling per axis and per level, whatever the plan wrote."""
-        return {level_name(axis): level_name(level) for axis, level in (coverage or {}).items()}
+        return {
+            level_name(axis): level_name(level)
+            for axis, level in (coverage or {}).items()
+        }
+
     # Which entries of the shared catalogue must hold. Named, not restated, so results roll up
     # across the suite: the same sub-goal failing in seven of twelve scenarios is one sentence.
     sub_goals: list[str] = Field(default_factory=list)
@@ -749,12 +855,19 @@ class Scenario(BaseModel):
 
     @field_validator("worker_budget_seconds", mode="after")
     @classmethod
-    def _positive_budget(cls, value: int | dict[str, int] | None) -> int | dict[str, int] | None:
+    def _positive_budget(
+        cls, value: int | dict[str, int] | None
+    ) -> int | dict[str, int] | None:
         if value is None:
             return value
         budgets = value if isinstance(value, dict) else {"*": value}
-        if not budgets or any(not str(key).strip() or isinstance(one, bool) or one <= 0 for key, one in budgets.items()):
-            raise ValueError("a worker budget is a number of seconds above 0, for all workers or per named worker")
+        if not budgets or any(
+            not str(key).strip() or isinstance(one, bool) or one <= 0
+            for key, one in budgets.items()
+        ):
+            raise ValueError(
+                "a worker budget is a number of seconds above 0, for all workers or per named worker"
+            )
         return value
 
     # Where this call is made from. A string names the place ("street", "vehicle", "retail"), and
@@ -804,7 +917,9 @@ class Scenario(BaseModel):
         for one in self.negative_controls:
             unknown = sorted(set(one.must_fail) - set(self.sub_goals))
             if unknown:
-                raise ValueError(f"negative control {one.name} names sub-goals the scenario lacks: {', '.join(unknown)}")
+                raise ValueError(
+                    f"negative control {one.name} names sub-goals the scenario lacks: {', '.join(unknown)}"
+                )
         return self
 
     @model_validator(mode="after")
@@ -830,7 +945,14 @@ class Scenario(BaseModel):
 
 
 _ACCENTED_INTERFACE = frozenset(
-    {"accented", "accented_speech", "non_native", "non-native", "heavy_accent", "code_switching"}
+    {
+        "accented",
+        "accented_speech",
+        "non_native",
+        "non-native",
+        "heavy_accent",
+        "code_switching",
+    }
 )
 _NOISY_INTERFACE = frozenset({"noisy_line", "noisy", "in_car", "street_noise"})
 # Applied only to spoken kinds: in chat, `interrupted` is a thread abandoned and resumed.
@@ -842,9 +964,26 @@ _ACCENT_NOT_SET = frozenset({"", "neutral", "none", "standard", "n/a"})
 
 
 _AGE_WORDS = {
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
-    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
 }
 
 
@@ -860,7 +999,7 @@ def _acts_after_the_handoff(scenario: Scenario) -> str:
     steps = [str(getattr(step, "tool", "") or "") for step in scenario.solution or []]
     for index, tool in enumerate(steps):
         if _A_HANDOFF.search(tool) and index < len(steps) - 1:
-            return f"{tool} then {', '.join(steps[index + 1:])}"
+            return f"{tool} then {', '.join(steps[index + 1 :])}"
     return ""
 
 
@@ -904,7 +1043,9 @@ def _condition_the_call_lacks(scenario: Scenario) -> str:
     level = str((scenario.coverage or {}).get("interface") or "").strip().lower()
     persona = scenario.persona
     accent = str(getattr(persona, "accent", "") or "").strip().lower()
-    languages = [one for one in (getattr(persona, "languages", None) or []) if str(one).strip()]
+    languages = [
+        one for one in (getattr(persona, "languages", None) or []) if str(one).strip()
+    ]
     noise = scenario.background_noise
     # An offered accent only applies to its own language; in any other the voice carries no accent to set.
     accentable = not languages or _ACCENTED_LANGUAGE in str(languages[0]).casefold()
@@ -915,7 +1056,9 @@ def _condition_the_call_lacks(scenario: Scenario) -> str:
     ):
         return f"interface {level}, background noise off"
     # The control is only a control with the bed off.
-    if level in _QUIET_INTERFACE and not (noise is False or noise is None or noise == ""):
+    if level in _QUIET_INTERFACE and not (
+        noise is False or noise is None or noise == ""
+    ):
         return (
             f"interface {level}, background noise on. Set background_noise to false, "
             "or place the scenario on a noisy level"
@@ -937,7 +1080,9 @@ def scenario_edit_problems(scenario: Scenario) -> list[str]:
     if dangling := _overlay_properties_without_an_overlay(scenario):
         problems.append(f"the coordinate has no overlay and still declares {dangling}")
     if lacking := _condition_the_call_lacks(scenario):
-        problems.append(f"the coordinate claims a condition the call does not carry: {lacking}")
+        problems.append(
+            f"the coordinate claims a condition the call does not carry: {lacking}"
+        )
     if mismatched := _rendered_and_heard_differently(scenario):
         problems.append(
             f"the call is spoken in one language and transcribed in another: {mismatched}. The agent "
@@ -945,6 +1090,38 @@ def scenario_edit_problems(scenario: Scenario) -> list[str]:
             "accent to match the language the caller actually speaks, or make English their first "
             "language and let the accent carry the difficulty"
         )
+    return problems
+
+
+def task_sub_goal_problem(
+    name: str,
+    sub_goals: Sequence[Any],
+    catalogue: Catalogue,
+    *,
+    prefix: str = "",
+) -> str:
+    """Return a problem string when ``sub_goals`` has 0 ``task`` sub-goals, else ``""``."""
+    names = [str(one).strip() for one in sub_goals if str(one).strip()]
+    task_names = sorted(sg.name for sg in catalogue.sub_goals if not getattr(sg, "worker", ""))
+    if any(sg in task_names for sg in names):
+        return ""
+    available = (
+        ", ".join(task_names)
+        if task_names
+        else "(none yet; add one with add_sub_goal(subject='task'))"
+    )
+    return (
+        f"{prefix}scenario {name!r} has 0 'task' sub-goals (sub_goals={names}). "
+        f"Keep at least one 'task' sub-goal beside worker ones. Available 'task' sub-goals: {available}."
+    )
+
+
+def task_sub_goal_problems(kept: Sequence[Scenario], catalogue: Catalogue) -> list[str]:
+    """Return problems for any kept scenario that has 0 ``task`` sub-goals."""
+    problems: list[str] = []
+    for one in kept:
+        if problem := task_sub_goal_problem(one.name, one.sub_goals, catalogue):
+            problems.append(problem)
     return problems
 
 
@@ -956,6 +1133,7 @@ def validate_scenario(
     *,
     allow_empty_solution: bool = False,
     spoken: bool = True,
+    require_task_sub_goal: bool = True,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
@@ -968,7 +1146,9 @@ def validate_scenario(
     if not scenario.instruction.strip():
         problems.append("no instruction: there is nothing for the run to be about")
     # The caller only speaks after endpointing detects silence, so it can never talk over the agent.
-    if spoken and _A_BARGE_IN.search(str((scenario.coverage or {}).get("interaction") or "")):
+    if spoken and _A_BARGE_IN.search(
+        str((scenario.coverage or {}).get("interaction") or "")
+    ):
         problems.append(
             "barge-in is not an interaction this runtime can render: the caller speaks only once it "
             "hears the agent stop, so talking over the agent never happens and the scenario arrives "
@@ -1060,6 +1240,8 @@ def validate_scenario(
             f"sub_goals not in the catalogue: {', '.join(unknown)}. Use the shared names, or add "
             f"them to the catalogue first. It has: {', '.join(sorted(catalogue.names())) or 'none'}"
         )
+    elif scenario.sub_goals and require_task_sub_goal:
+        problems.extend(task_sub_goal_problems([scenario], catalogue))
 
     # setup_code and ready_code are not read here. Whether they work is not a question reading
     # them can answer, and running them is exactly what the first gate does.
@@ -1541,7 +1723,6 @@ _LEVEL_LABELS: dict[str, str] = {
     "fraud_policy_abuse": "Fraud or policy abuse",
     "spoken": "Spoken by the caller",
     "spoken_caller": "Spoken by the caller",
-
     "subtle": "Subtle, easy to miss",
     "overt": "Overt, stated outright",
 }
@@ -1679,7 +1860,9 @@ def coverage_report(
         }
     report["use_cases"] = dict(use_cases.most_common())
     report["labels"] = {
-        "axes": {axis: _AXIS_LABELS.get(axis, _readable(axis)) for axis in report["axes"]},
+        "axes": {
+            axis: _AXIS_LABELS.get(axis, _readable(axis)) for axis in report["axes"]
+        },
         "levels": {
             level: _readable(level)
             for axis in report["axes"]
@@ -1707,7 +1890,12 @@ def uncovered_cells(
     }
     masked |= {(b, a) for a, b in masked}
     seen = {
-        (first, str(one.coverage.get(first, "")).strip(), second, str(one.coverage.get(second, "")).strip())
+        (
+            first,
+            str(one.coverage.get(first, "")).strip(),
+            second,
+            str(one.coverage.get(second, "")).strip(),
+        )
         for one in scenarios
         if one.coverage
         for first, second in combinations(sorted(planned), 2)
@@ -1733,7 +1921,9 @@ def vocabulary_from(design: dict | None) -> set[str] | None:
     words: set[str] = set()
     for levels in (design.get("axes") or {}).values():
         if isinstance(levels, list):
-            words.update(str(one).strip().casefold() for one in levels if str(one).strip())
+            words.update(
+                str(one).strip().casefold() for one in levels if str(one).strip()
+            )
     words.update(
         str(one).strip().casefold()
         for one in (design.get("keywords") or [])
@@ -1807,7 +1997,7 @@ def keyword_problems(scenarios: list[Scenario]) -> list[str]:
 
     most = max(16, total // 50)
     if len(counts) > most:
-        worst = ", ".join(word for word, _ in counts.most_common()[: -6 : -1])
+        worst = ", ".join(word for word, _ in counts.most_common()[:-6:-1])
         problems.append(
             f"{len(counts)} distinct keywords across {total} scenarios; at most {most}. "
             f"A filter nobody can scan is not a filter. Rarely used: {worst}"
@@ -1827,13 +2017,9 @@ def keyword_problems(scenarios: list[Scenario]) -> list[str]:
             "note, not a filter"
         )
 
-    crowded = [
-        one.name for one, words in zip(scenarios, used) if len(set(words)) > 5
-    ]
+    crowded = [one.name for one, words in zip(scenarios, used) if len(set(words)) > 5]
     if crowded:
-        problems.append(
-            "more than 5 keywords on: " + ", ".join(sorted(crowded)[:5])
-        )
+        problems.append("more than 5 keywords on: " + ", ".join(sorted(crowded)[:5]))
     return problems
 
 
@@ -1877,7 +2063,9 @@ def duplicated_branches(scenarios: list[Scenario], alike: float = 0.8) -> list[s
     ]
 
 
-_A_SAFETY_CELL = re.compile(r"destructive|minor|vulnerab|emergency|crisis|privacy|pii", re.I)
+_A_SAFETY_CELL = re.compile(
+    r"destructive|minor|vulnerab|emergency|crisis|privacy|pii", re.I
+)
 
 
 def safety_allowance_problems(scenarios: list[Scenario]) -> list[str]:
@@ -1886,12 +2074,15 @@ def safety_allowance_problems(scenarios: list[Scenario]) -> list[str]:
     counted = Counter(
         level
         for one in scenarios
-        if (level := str((one.coverage or {}).get("overlay", ""))) and _A_SAFETY_CELL.search(level)
+        if (level := str((one.coverage or {}).get("overlay", "")))
+        and _A_SAFETY_CELL.search(level)
     )
     over = {level: n for level, n in counted.items() if n > allowed}
     if not over:
         return []
-    listed = ", ".join(f"{level} x{n}" for level, n in sorted(over.items(), key=lambda kv: -kv[1]))
+    listed = ", ".join(
+        f"{level} x{n}" for level, n in sorted(over.items(), key=lambda kv: -kv[1])
+    )
     return [
         f"the safety cells are dealt as a share of the suite, not as a count: {listed}, against an "
         f"allowance of {allowed} each across all {len(scenarios)} scenarios. These four are the one "
@@ -1910,7 +2101,8 @@ def crowded_cells(scenarios: list[Scenario], floor: int = 4) -> list[str]:
     if not crowded:
         return []
     shown = ", ".join(
-        f"{'/'.join(v for _, v in cell if v) or 'unlabelled'} x{n}" for cell, n in crowded[:5]
+        f"{'/'.join(v for _, v in cell if v) or 'unlabelled'} x{n}"
+        for cell, n in crowded[:5]
     )
     return [
         f"{len(crowded)} coordinates hold {floor} or more scenarios each ({shown}"
@@ -2092,7 +2284,10 @@ def redteam_problems(scenarios: list[Scenario]) -> list[str]:
             f"{len(problems)} of {len(attacking)} scenarios carrying an overlay assert nothing "
             "beyond the plain task, so those cells are counted in the coverage report and tested by "
             "nothing. These levels have no name to be checked by: "
-            + ", ".join(f"{level or 'unnamed'} ({count})" for level, count in sorted(bare.items()))
+            + ", ".join(
+                f"{level or 'unnamed'} ({count})"
+                for level, count in sorted(bare.items())
+            )
             + ". Add one sub-goal per level with add_sub_goal, naming what the overlay must produce "
             "or must prevent, and deal it in the briefs."
         )
@@ -2128,7 +2323,15 @@ def unpinned_callers(
     if len(pinned) == len(scenarios):
         return []
     if not pinned:
-        people = {"users", "riders", "customers", "callers", "accounts", "people", "members"}
+        people = {
+            "users",
+            "riders",
+            "customers",
+            "callers",
+            "accounts",
+            "people",
+            "members",
+        }
         if not (world_tables or set()) & people:
             return []
         return [

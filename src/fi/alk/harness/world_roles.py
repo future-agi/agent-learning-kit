@@ -38,6 +38,20 @@ WORLD_DOOR_DATABASE_URL = "WORLD_DOOR_DATABASE_URL"
 WORLD_RECORDS_DATABASE_URL = "WORLD_RECORDS_DATABASE_URL"
 # The reader's address, given to the tool server of a release whose attached servers read the world's tables.
 WORLD_READER_DATABASE_URL = "WORLD_READER_DATABASE_URL"
+# Split connection parts derived from the world's own role address (`WORLD_DATABASE_URL`), never the door's or reader's.
+WORLD_DATABASE_PARTS: tuple[str, str, str, str, str] = (
+    "WORLD_DATABASE_HOST",
+    "WORLD_DATABASE_PORT",
+    "WORLD_DATABASE_NAME",
+    "WORLD_DATABASE_USER",
+    "WORLD_DATABASE_PASSWORD",
+)
+# Standard split-setting families for PostgreSQL, in the exact order of `WORLD_DATABASE_PARTS`.
+SPLIT_DATABASE_SETTINGS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"),
+    ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"),
+    ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"),
+)
 # The harness's tables in a world database, and what the door may do on each. The agent's own tools have no right on
 # any of them: they hold the call log grading reads, who may do what, and this trial's faults.
 DOOR_TABLE_RIGHTS = {

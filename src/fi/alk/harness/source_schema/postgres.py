@@ -245,14 +245,13 @@ def _columns(
 def _indexes(
     connection: Any,
     schema: str,
-    unsupported: list[UnsupportedSourceConstruct],
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[tuple[str, ...], ...]]]:
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in _execute_rows(connection, _INDEXES_SQL, (schema,)):
         grouped[(str(row["table_name"]), str(row["index_name"]))].append(row)
     primary: dict[str, tuple[str, ...]] = {}
     unique: dict[str, set[tuple[str, ...]]] = defaultdict(set)
-    for (table, name), rows in sorted(grouped.items()):
+    for (table, _name), rows in sorted(grouped.items()):
         first = rows[0]
         ordered = sorted(rows, key=lambda item: int(item["key_position"] or 0))
         if (
@@ -260,13 +259,9 @@ def _indexes(
             or bool(first["is_partial"])
             or any(row["column_name"] is None for row in ordered)
         ):
-            unsupported.append(
-                UnsupportedSourceConstruct(
-                    code="postgres_unique_index_not_column_only",
-                    component="schema",
-                    location=f"{table}.{name}",
-                )
-            )
+            # Partial and expression unique indexes cannot be modeled as unconditional
+            # column-only unique_keys; PostgreSQL enforces them directly at seed time and
+            # diagnose_postgres_error reports any 23505 violation as unique_key_duplicate.
             continue
         key = tuple(str(row["column_name"]) for row in ordered)
         if bool(first["is_primary"]):
@@ -329,7 +324,7 @@ def inspect_postgres(
     unsupported: list[UnsupportedSourceConstruct] = []
     enums = _enum_values(connection, schema)
     columns = _columns(connection, schema, enums, unsupported)
-    primary, unique = _indexes(connection, schema, unsupported)
+    primary, unique = _indexes(connection, schema)
     foreign = _foreign_keys(connection, schema)
     checks = _check_constraints(connection, schema)
     tables = tuple(

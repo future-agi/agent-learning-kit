@@ -20,7 +20,10 @@ import sqlite3
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from ..container_image.models import ContainerImageInspection
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
@@ -508,6 +511,7 @@ def seal_design(
     *,
     postgres_dsn: str,
     on_progress: Callable[[str, int, int], None] | None = None,
+    container_image: ContainerImageInspection | None = None,
 ) -> tuple[EnvironmentReleaseV1, SuiteReleaseV1]:
     """Seal the design into `out/environment` and `out/suite`, or raise `ReleaseError` and leave
     `out` as it was. Every scenario is proved on PostgreSQL, which hosted runs require."""
@@ -543,10 +547,21 @@ def seal_design(
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
         environment_root, suite_root = release_view(workspace, staging)
-        environment_metadata = {
+        environment_metadata: dict[str, JsonValue] = {
             **(_provenance(design, environment_root) or {}),
             **source_metadata,
         }
+        if container_image is not None:
+            from ..container_image.sealer import container_design_metadata
+
+            environment_metadata.update(
+                container_design_metadata(
+                    container_image,
+                    environment_root,
+                    suite_root,
+                    name=design.name,
+                )
+            )
         environment = seal_environment_release(
             environment_root,
             name=design.name,

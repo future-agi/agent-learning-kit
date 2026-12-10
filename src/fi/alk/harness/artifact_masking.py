@@ -74,6 +74,7 @@ MASKING: dict[ArtifactKind, str] = {
     ArtifactKind.VISUAL_TIMELINE: "sent as it is: step timeline metadata",
     ArtifactKind.SCREENSHOT: "sent as it is: image",
     ArtifactKind.CUA_GUARDS: "sent as it is: guard evaluation verdicts",
+    ArtifactKind.RLDS_TRAJECTORY: "sent as it is: content-addressed RLDS transitions (digests only)",
     ArtifactKind.RESULT: "sent as it is: the run's verdict, built from cleaned fields",
     ArtifactKind.BUILD: "sent as it is: the build's own output",
     ArtifactKind.LOG: "sent as it is: lines cleaned when they were logged",

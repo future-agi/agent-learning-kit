@@ -269,6 +269,9 @@ class SessionSpec:
     # Workers this session may run at once; zero takes MOST_WORKERS_AT_ONCE. The Claude backend
     # holds it; the Gemini backend has no such bound.
     workers_at_once: int = 0
+    # Additional save tools that end this specific unattended stage once they succeed (beyond the
+    # harness-wide TERMINAL_SAVE_TOOLS). Interactive callers leave this empty.
+    extra_terminal_save_tools: frozenset[str] = frozenset()
 
     def granted(self) -> list[str]:
         """Every tool name this session may call, qualified the way the model calls it."""

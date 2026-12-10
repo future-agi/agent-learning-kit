@@ -12,7 +12,10 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..container_image.models import ContainerImageInspection
 
 from ..backends import ASK_TOOL, FILE_TOOLS, SessionSpec
 from ..builder import (
@@ -72,6 +75,7 @@ def open_for_designing(
     attempt_id: str | None = None,
     before_validation: Callable[[], Awaitable[Any]] | None = None,
     validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+    container_image: ContainerImageInspection | None = None,
 ) -> tuple[Stage, DesignTools]:
     """The design's session for its current phase. `view_proof` is the caller's, kept across
     reopenings and closed when the design ends."""
@@ -87,6 +91,7 @@ def open_for_designing(
         "attempt_id": attempt_id,
         "before_validation": before_validation,
         "validation_update": validation_update,
+        "container_image": container_image,
     }
     if design.stage == "suite":
         tools = DesignTools(workspace, restore(workspace), contract, **options)

@@ -202,7 +202,9 @@ def _ends(**fields):
 async def _gate(live: _Live, arguments: dict) -> None:
     """What the model's call does: the real submit_contract from the reading's own spec."""
     tool = next(
-        spec for spec in live.spec.servers[CONTRACT_SERVER].tools if spec.name == "submit_contract"
+        spec
+        for spec in live.spec.servers[CONTRACT_SERVER].tools
+        if spec.name == "submit_contract"
     )
     output = live.backend.output
     # A first thin submission is sent back once, so the model submits again.
@@ -221,7 +223,9 @@ def _submits(arguments: dict, **fields):
     return turn
 
 
-def _save(output: Path, contract: dict | None = None, *, text: str | None = None) -> None:
+def _save(
+    output: Path, contract: dict | None = None, *, text: str | None = None
+) -> None:
     output.mkdir(parents=True, exist_ok=True)
     (output / "contract.json").write_text(
         text if text is not None else json.dumps(contract), encoding="utf-8"
@@ -246,7 +250,9 @@ async def _quiet(live):
 # -- the job, the source and the run ------------------------------------------------------------
 
 
-def _job(*, subfolder: str | None = None, source: dict | None = None, metadata=None) -> dict:
+def _job(
+    *, subfolder: str | None = None, source: dict | None = None, metadata=None
+) -> dict:
     job = {
         "job_id": "job",
         "run_id": "run",
@@ -273,7 +279,8 @@ def _repo(root: Path) -> Path:
     (source / SUPPORT / "agent.py").write_text("x = 1\n", encoding="utf-8")
     (source / SCRAPER).mkdir(parents=True)
     (source / SCRAPER / "agent.py").write_text(
-        "from playwright.sync_api import sync_playwright\nsync_playwright()\n", encoding="utf-8"
+        "from playwright.sync_api import sync_playwright\nsync_playwright()\n",
+        encoding="utf-8",
     )
     return source
 
@@ -360,7 +367,9 @@ def test_a_reading_leaves_the_contract_the_document_and_the_cost(tmp_path, model
         json.loads((output / "contract.json").read_text(encoding="utf-8"))
     ).model_dump(mode="json")
     framework = detect_framework(source / SUPPORT, repo_root=source, package_dir=None)
-    assert agent == build_authored_agent(contract, subfolder=SUPPORT, framework=framework)
+    assert agent == build_authored_agent(
+        contract, subfolder=SUPPORT, framework=framework
+    )
     _assert_cost(output, 0.25, True)
 
 
@@ -369,7 +378,8 @@ def test_a_reading_leaves_the_contract_the_document_and_the_cost(tmp_path, model
     [
         (
             lambda folder: (folder / "graph.py").write_text(
-                "from langgraph.graph import StateGraph\nStateGraph(int)\n", encoding="utf-8"
+                "from langgraph.graph import StateGraph\nStateGraph(int)\n",
+                encoding="utf-8",
             ),
             {"name": "langgraph", "version": None},
         ),
@@ -387,31 +397,42 @@ def test_the_framework_is_a_builds_shape(tmp_path, model, write, expected):
 
     assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
 
-    agent = json.loads((tmp_path / "reading" / "agent.json").read_text(encoding="utf-8"))
+    agent = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
     assert agent["agent"]["extension"]["framework"] == expected
 
 
 @pytest.mark.skipif(
-    sys.version_info >= (3, 13), reason="the kit's own interpreter is 3.12; 3.13 parses these"
+    sys.version_info >= (3, 13),
+    reason="the kit's own interpreter is 3.12; 3.13 parses these",
 )
-def test_a_file_the_kits_python_cannot_parse_is_named_in_the_agent_document(tmp_path, model):
+def test_a_file_the_kits_python_cannot_parse_is_named_in_the_agent_document(
+    tmp_path, model
+):
     # The kit reads the agent's source on Python 3.12; a file in 3.13's or 3.14's syntax isn't
     # read, and the agent document says which file and why, never a reading in part without a
     # word.
     source = _repo(tmp_path)
     (source / "box.py").write_text("class Box[T=int]:\n    item: T\n", encoding="utf-8")
-    (source / "greet.py").write_text("def greet(n):\n    return t'hi {n}'\n", encoding="utf-8")
+    (source / "greet.py").write_text(
+        "def greet(n):\n    return t'hi {n}'\n", encoding="utf-8"
+    )
     model(_writes(CHAT))
 
     assert _run(tmp_path) == 0
 
-    agent = json.loads((tmp_path / "reading" / "agent.json").read_text(encoding="utf-8"))
+    agent = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
     unparsed = agent["agent"]["extension"]["source"]["unparsed"]
     assert {one["path"]: one["python"] for one in unparsed} == {
         "box.py": "3.13",
         "greet.py": "3.14",
     }
-    assert all("the kit reads source with Python 3.12" in one["reason"] for one in unparsed)
+    assert all(
+        "the kit reads source with Python 3.12" in one["reason"] for one in unparsed
+    )
 
 
 def test_a_document_naming_an_unparsed_file_is_a_valid_stored_agent(tmp_path, model):
@@ -443,7 +464,9 @@ def test_a_document_naming_an_unparsed_file_is_a_valid_stored_agent(tmp_path, mo
         framework=document["agent"]["extension"].get("framework"),
         source=source,
     )
-    assert written == json.dumps(built, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert written == json.dumps(
+        built, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def test_an_agent_the_kits_python_reads_whole_has_no_unparsed_list(tmp_path, model):
@@ -452,11 +475,15 @@ def test_an_agent_the_kits_python_reads_whole_has_no_unparsed_list(tmp_path, mod
 
     assert _run(tmp_path) == 0
 
-    agent = json.loads((tmp_path / "reading" / "agent.json").read_text(encoding="utf-8"))
+    agent = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
     assert "unparsed" not in agent["agent"]["extension"].get("source", {})
 
 
-def test_an_agent_the_kits_python_reads_whole_gets_the_document_it_got_before(tmp_path, model):
+def test_an_agent_the_kits_python_reads_whole_gets_the_document_it_got_before(
+    tmp_path, model
+):
     # The platform keeps one description per version and refuses a second, different one, so a
     # reading with nothing unparsed writes the very bytes a build of the same contract writes.
     _repo(tmp_path)
@@ -468,12 +495,18 @@ def test_an_agent_the_kits_python_reads_whole_gets_the_document_it_got_before(tm
     written = (output / "agent.json").read_bytes()
     framework = json.loads(written)["agent"]["extension"].get("framework")
     before = scenario_source.authored_agent_document(
-        (output / "contract.json").read_text(encoding="utf-8"), subfolder=None, framework=framework
+        (output / "contract.json").read_text(encoding="utf-8"),
+        subfolder=None,
+        framework=framework,
     )
-    assert written == json.dumps(before, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert written == json.dumps(
+        before, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
 
 
-def test_with_no_folder_named_the_framework_comes_from_the_contracts_folder(tmp_path, model):
+def test_with_no_folder_named_the_framework_comes_from_the_contracts_folder(
+    tmp_path, model
+):
     source = _repo(tmp_path)
     shutil.copy(EXAMPLES / "llamaindex_agent.py", source / SUPPORT)
     # A different framework at the root, so reading the root instead would show.
@@ -484,7 +517,9 @@ def test_with_no_folder_named_the_framework_comes_from_the_contracts_folder(tmp_
 
     assert _run(tmp_path) == 0
 
-    agent = json.loads((tmp_path / "reading" / "agent.json").read_text(encoding="utf-8"))
+    agent = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
     assert agent["agent"]["extension"]["framework"] == {
         "name": "other",
         "version": None,
@@ -510,7 +545,9 @@ def test_a_crawler_agent_is_refused_by_the_real_gate(tmp_path, model):
     _assert_cost(output, 0.37, True)
 
 
-def test_a_computer_use_agent_is_read_as_a_chat_agent_that_needs_a_desktop(tmp_path, model):
+def test_a_computer_use_agent_is_read_as_a_chat_agent_that_needs_a_desktop(
+    tmp_path, model
+):
     _repo(tmp_path)
     fake = model(_submits({**CHAT, "modality": "computer_use"}))
     output = tmp_path / "reading"
@@ -518,21 +555,43 @@ def test_a_computer_use_agent_is_read_as_a_chat_agent_that_needs_a_desktop(tmp_p
     assert _run(tmp_path, _job(subfolder=SCRAPER)) == 0
 
     contract = json.loads((output / "contract.json").read_text(encoding="utf-8"))
-    assert (contract["modality"], contract["environment_needs"]) == ("chat", ["desktop"])
+    assert (contract["modality"], contract["environment_needs"]) == (
+        "chat",
+        ["desktop"],
+    )
     assert fake.submissions >= 2
     assert not (output / "failure.json").exists()
 
 
 def test_a_browser_agent_is_read_as_a_chat_agent_that_needs_a_browser(tmp_path, model):
     _repo(tmp_path)
-    fake = model(_submits({**CHAT, "modality": "browser"}))
+    fake = model(
+        _submits(
+            {
+                **CHAT,
+                "modality": "browser",
+                "surface": {
+                    "sites": [
+                        {
+                            "name": "portal",
+                            "purpose": "test web portal",
+                            "host": "portal.acme.test",
+                        }
+                    ]
+                },
+            }
+        )
+    )
     output = tmp_path / "reading"
 
     # A reading knows no job, so it never refuses for want of a browser: it records the need.
     assert _run(tmp_path, _job(subfolder=SCRAPER)) == 0
 
     contract = json.loads((output / "contract.json").read_text(encoding="utf-8"))
-    assert (contract["modality"], contract["environment_needs"]) == ("chat", ["browser"])
+    assert (contract["modality"], contract["environment_needs"]) == (
+        "chat",
+        ["browser"],
+    )
     # The second look comes first; what else the gate asks of this fixture is not this test's.
     assert fake.submissions >= 2
     assert not (output / "failure.json").exists()
@@ -546,7 +605,10 @@ def test_a_missing_folder_is_refused_as_a_build_refuses_it(tmp_path, model):
     assert _run(tmp_path, _job(subfolder="agents/missing")) == 78
 
     failure = _failure_in(output)
-    assert (failure["code"], failure["stage"]) == ("subfolder_not_found", "acquiring_source")
+    assert (failure["code"], failure["stage"]) == (
+        "subfolder_not_found",
+        "acquiring_source",
+    )
     assert fake.created == []
     _assert_cost(output, 0.0, True)
 
@@ -618,14 +680,18 @@ def test_only_github_or_an_upload_is_read(tmp_path, model, kind):
         assert (
             agent_reading._check_job(
                 parsed.model_copy(
-                    update={"source": parsed.source.model_copy(update={"kind": accepted})}
+                    update={
+                        "source": parsed.source.model_copy(update={"kind": accepted})
+                    }
                 )
             )
             is None
         )
 
     if kind is SourceKind.REMOTE:
-        remote = _job(source={"kind": "remote", "endpoint": "https://agent.example.com/chat"})
+        remote = _job(
+            source={"kind": "remote", "endpoint": "https://agent.example.com/chat"}
+        )
         HarnessJob.model_validate(remote)
         assert _run(tmp_path, remote) == 78
         assert _failure_in(tmp_path / "reading")["code"] == READING_JOB_INVALID
@@ -635,8 +701,16 @@ def test_only_github_or_an_upload_is_read(tmp_path, model, kind):
 @pytest.mark.parametrize(
     "agent",
     [
-        {"connector": "vapi", "mode": "provider_import", "config": {"assistant_id": "asst-1"}},
-        {"connector": "vapi", "mode": "connect_only", "config": {"assistant_id": "asst-1"}},
+        {
+            "connector": "vapi",
+            "mode": "provider_import",
+            "config": {"assistant_id": "asst-1"},
+        },
+        {
+            "connector": "vapi",
+            "mode": "connect_only",
+            "config": {"assistant_id": "asst-1"},
+        },
     ],
     ids=["provider_import", "connect_only"],
 )
@@ -696,8 +770,14 @@ def _p_agent(connector: str, mode: str | None) -> dict:
     if connector == "phone":
         config["phone_number"] = "+14155550123"
     if mode == "environment_backed":
-        config = {k: v for k, v in config.items() if k not in ("assistant_id", "agent_id")}
-    return {"connector": connector, "config": config, **({"mode": mode} if mode else {})}
+        config = {
+            k: v for k, v in config.items() if k not in ("assistant_id", "agent_id")
+        }
+    return {
+        "connector": connector,
+        "config": config,
+        **({"mode": mode} if mode else {}),
+    }
 
 
 def _p_admitted():
@@ -717,11 +797,15 @@ def test_the_reading_refuses_exactly_what_the_build_loads_a_profile_for(
     """Checks the build still uses the shared rule. Both sides call it, so a break inside the rule
     moves them together: the refused-pairs table below is the real guard on the rule itself."""
     monkeypatch.setattr(
-        authoring_entrypoint, "inspect_provider_target", lambda provider, **_: {"provider": provider}
+        authoring_entrypoint,
+        "inspect_provider_target",
+        lambda provider, **_: {"provider": provider},
     )
     job = HarnessJob.model_validate({**_job(), "agent": _p_agent(connector, mode)})
     secrets = tmp_path / "secrets.json"
-    secrets.write_text(json.dumps({"VAPI_API_KEY": "x", "RETELL_API_KEY": "y"}), encoding="utf-8")
+    secrets.write_text(
+        json.dumps({"VAPI_API_KEY": "x", "RETELL_API_KEY": "y"}), encoding="utf-8"
+    )
 
     assert (agent_reading._check_job(job) is not None) is (
         authoring_entrypoint._load_provider_import_profile(job, secrets) is not None
@@ -742,7 +826,12 @@ def test_a_connect_only_job_without_a_provider_is_read(tmp_path, model):
     _repo(tmp_path)
     fake = model(_writes(CHAT))
 
-    assert _run(tmp_path, {**_job(), "agent": {"connector": "auto", "mode": "connect_only"}}) == 0
+    assert (
+        _run(
+            tmp_path, {**_job(), "agent": {"connector": "auto", "mode": "connect_only"}}
+        )
+        == 0
+    )
 
     assert (tmp_path / "reading" / "agent.json").exists()
     assert len(fake.created) == 1
@@ -805,7 +894,12 @@ def test_a_session_whose_close_hangs_still_ends_with_its_saved_contract(
     )
 
     with caplog.at_level("WARNING", logger=agent_reading.__name__):
-        assert run_reading_mode(mode, job_path=job_path, source=tmp_path / "source", output=output) == 0
+        assert (
+            run_reading_mode(
+                mode, job_path=job_path, source=tmp_path / "source", output=output
+            )
+            == 0
+        )
 
     assert _names(output) == {"contract.json", "agent.json", "cost.json"}
     # Decided while the close still hung: it never got as far as recording itself.
@@ -837,7 +931,9 @@ def test_an_invalid_saved_contract_logs_no_values_from_it(tmp_path, model, caplo
         assert _run(tmp_path) == 78
 
     assert _failure_in(output)["details"] == {"class": "ValidationError", "code": ""}
-    [logged] = [record for record in caplog.records if record.name == reading_result.__name__]
+    [logged] = [
+        record for record in caplog.records if record.name == reading_result.__name__
+    ]
     assert logged.exc_text is None
     assert "hunter2" not in caplog.text
 
@@ -875,16 +971,21 @@ def test_the_contract_checked_is_the_contract_used(tmp_path, model, monkeypatch)
     # The checked contract's folder and framework, not the late one's.
     assert agent == build_authored_agent(
         AgentContract.model_validate(checked).model_dump(mode="json"),
-        framework=detect_framework(source / SUPPORT, repo_root=source, package_dir=None),
+        framework=detect_framework(
+            source / SUPPORT, repo_root=source, package_dir=None
+        ),
     )
-    assert detect_framework(source / "agents/graph", repo_root=source, package_dir=None) != (
-        detect_framework(source / SUPPORT, repo_root=source, package_dir=None)
-    )
+    assert detect_framework(
+        source / "agents/graph", repo_root=source, package_dir=None
+    ) != (detect_framework(source / SUPPORT, repo_root=source, package_dir=None))
 
 
 def test_an_environment_backed_job_is_read(tmp_path):
     job = HarnessJob.model_validate(
-        {**_job(), "agent": {"connector": "vapi", "mode": "environment_backed", "config": {}}}
+        {
+            **_job(),
+            "agent": {"connector": "vapi", "mode": "environment_backed", "config": {}},
+        }
     )
 
     assert agent_reading._check_job(job) is None
@@ -998,10 +1099,14 @@ def _read_in_a_child(root: Path, *, soft: float, margin: float, **behaviour):
     return finished, float((root / "started").read_text(encoding="utf-8"))
 
 
-def test_a_close_that_never_ends_still_leaves_the_document_well_inside_the_hard_limit(tmp_path):
+def test_a_close_that_never_ends_still_leaves_the_document_well_inside_the_hard_limit(
+    tmp_path,
+):
     soft, margin = 0.5, 6.0
 
-    finished, started = _read_in_a_child(tmp_path, soft=soft, margin=margin, close="hangs")
+    finished, started = _read_in_a_child(
+        tmp_path, soft=soft, margin=margin, close="hangs"
+    )
 
     output = tmp_path / "reading"
     assert finished.returncode == 0, finished.stderr
@@ -1016,7 +1121,9 @@ def test_a_close_that_never_ends_still_leaves_the_document_well_inside_the_hard_
 def test_an_interrupt_that_swallows_its_cancel_does_not_hold_the_reading(tmp_path):
     soft, margin = 0.5, 6.0
 
-    finished, started = _read_in_a_child(tmp_path, soft=soft, margin=margin, interrupt="swallows")
+    finished, started = _read_in_a_child(
+        tmp_path, soft=soft, margin=margin, interrupt="swallows"
+    )
 
     output = tmp_path / "reading"
     assert finished.returncode == 0, finished.stderr
@@ -1049,8 +1156,12 @@ def test_a_ctrl_c_after_the_save_passes_through_and_leaves_the_files(tmp_path):
     assert not (output / "agent.json").exists()
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups arrived in 3.11")
-def test_a_group_of_cancels_before_the_session_opens_is_a_crash_with_its_file(tmp_path, model):
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="exception groups arrived in 3.11"
+)
+def test_a_group_of_cancels_before_the_session_opens_is_a_crash_with_its_file(
+    tmp_path, model
+):
     _repo(tmp_path)
     fake = model()
     group = getattr(builtins, "BaseExceptionGroup")
@@ -1083,7 +1194,10 @@ def test_the_longest_stop_leaves_room_for_the_document_inside_the_margin():
     # Then the saved contract's document, whose framework scan can take over a minute on a
     # crafted repository: at least 150 s of the margin stays for it.
     assert sum(bounds) + 150.0 < agent_reading._HARD_LIMIT_MARGIN_SECONDS
-    assert agent_reading.READ_AGENT.limit_margin_seconds == agent_reading._HARD_LIMIT_MARGIN_SECONDS
+    assert (
+        agent_reading.READ_AGENT.limit_margin_seconds
+        == agent_reading._HARD_LIMIT_MARGIN_SECONDS
+    )
 
 
 def test_a_url_the_redaction_cannot_parse_leaves_no_password_anywhere(
@@ -1103,7 +1217,9 @@ def test_a_url_the_redaction_cannot_parse_leaves_no_password_anywhere(
     assert "hunter2" not in kept + captured.out + captured.err + caplog.text
 
 
-def test_a_failed_document_is_logged_with_its_masked_trace(tmp_path, model, monkeypatch, caplog):
+def test_a_failed_document_is_logged_with_its_masked_trace(
+    tmp_path, model, monkeypatch, caplog
+):
     secret = "sk-document-0123456789"
     secrets = tmp_path / "secrets.json"
     secrets.write_text(json.dumps({"KEY": secret}), encoding="utf-8")
@@ -1119,7 +1235,9 @@ def test_a_failed_document_is_logged_with_its_masked_trace(tmp_path, model, monk
     with caplog.at_level("WARNING", logger=reading_result.__name__):
         assert _run(tmp_path) == 78
 
-    [logged] = [record for record in caplog.records if record.name == reading_result.__name__]
+    [logged] = [
+        record for record in caplog.records if record.name == reading_result.__name__
+    ]
     assert "RuntimeError: the document builder broke on ***" in logged.exc_text
     assert secret not in caplog.text
 
@@ -1183,7 +1301,9 @@ def test_an_oversized_document_is_refused(tmp_path, model, monkeypatch, inner, p
     document = inner()
     if not passes and document["items"]:
         assert _body_size(document) <= MIB
-    monkeypatch.setattr(scenario_source, "build_authored_agent", lambda *a, **k: document)
+    monkeypatch.setattr(
+        scenario_source, "build_authored_agent", lambda *a, **k: document
+    )
     model(_writes(CHAT, cost_usd=0.05))
     output = tmp_path / "reading"
 
@@ -1195,7 +1315,10 @@ def test_an_oversized_document_is_refused(tmp_path, model, monkeypatch, inner, p
     else:
         assert code == 78
         failure = _failure_in(output)
-        assert (failure["code"], failure["retryable"]) == ("agent_reading_too_large", False)
+        assert (failure["code"], failure["retryable"]) == (
+            "agent_reading_too_large",
+            False,
+        )
         assert not (output / "agent.json").exists()
         assert (output / "contract.json").exists()
     _assert_cost(output, 0.05, True)
@@ -1236,7 +1359,10 @@ def test_no_contract_after_the_reminder_is_incomplete(tmp_path, model):
     assert len(fake.sent) == 2
     assert fake.sent[1] == SUBMIT_REMINDER
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_incomplete", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_incomplete",
+        False,
+    )
     assert failure["details"] == {"outcome": "success", "turns": 2}
     _assert_cost(output, 0.1575, True)
 
@@ -1250,7 +1376,9 @@ _TURN_LIMIT_SHAPES = [
 ]
 
 
-@pytest.mark.parametrize(("name", "ending"), _TURN_LIMIT_SHAPES, ids=["claude", "gemini"])
+@pytest.mark.parametrize(
+    ("name", "ending"), _TURN_LIMIT_SHAPES, ids=["claude", "gemini"]
+)
 def test_the_turn_limit_is_incomplete_not_a_model_error(tmp_path, model, name, ending):
     _repo(tmp_path)
     fake = model(_ends(cost_usd=0.2, **ending), name=name)
@@ -1260,7 +1388,10 @@ def test_the_turn_limit_is_incomplete_not_a_model_error(tmp_path, model, name, e
 
     assert len(fake.sent) == 1
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_incomplete", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_incomplete",
+        False,
+    )
     assert failure["details"]["outcome"] == ending["outcome"]
     _assert_cost(output, 0.2, True)
 
@@ -1268,13 +1399,20 @@ def test_the_turn_limit_is_incomplete_not_a_model_error(tmp_path, model, name, e
 @pytest.mark.parametrize("status", [408, 409, 429, 500, 529])
 def test_a_provider_error_is_retryable(tmp_path, model, status):
     _repo(tmp_path)
-    model(_ends(cost_usd=0.3, is_error=True, api_error_status=status, errors=["overloaded"]))
+    model(
+        _ends(
+            cost_usd=0.3, is_error=True, api_error_status=status, errors=["overloaded"]
+        )
+    )
     output = tmp_path / "reading"
 
     assert _run(tmp_path) == 1
 
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", True)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        True,
+    )
     assert failure["details"] == {"status": status}
     assert "overloaded" in failure["message"]
     _assert_cost(output, 0.3, True)
@@ -1289,7 +1427,9 @@ def test_a_provider_error_is_retryable(tmp_path, model, status):
     ],
     ids=["claude", "gemini"],
 )
-def test_a_failure_with_no_status_is_a_retryable_model_error(tmp_path, model, name, ending):
+def test_a_failure_with_no_status_is_a_retryable_model_error(
+    tmp_path, model, name, ending
+):
     _repo(tmp_path)
     fake = model(_ends(**ending), _ends(**ending), name=name)
     output = tmp_path / "reading"
@@ -1298,7 +1438,10 @@ def test_a_failure_with_no_status_is_a_retryable_model_error(tmp_path, model, na
 
     assert len(fake.sent) == 2
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", True)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        True,
+    )
     assert failure["details"] == {"status": None}
     # A request cut with no status may be billed without a total reaching the stage.
     assert _cost_in(output)["complete"] is False
@@ -1313,21 +1456,28 @@ def test_a_refusing_4xx_is_not_retried(tmp_path, model, status):
     assert _run(tmp_path) == 78
 
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        False,
+    )
     assert failure["details"] == {"status": status}
 
 
 def test_a_gemini_grpc_code_is_retryable(tmp_path, model):
     _repo(tmp_path)
     model(
-        _ends(outcome="failed", is_error=True, api_error_status=14), name="vertex-gemini"
+        _ends(outcome="failed", is_error=True, api_error_status=14),
+        name="vertex-gemini",
     )
     output = tmp_path / "reading"
 
     assert _run(tmp_path) == 1
 
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", True)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        True,
+    )
     assert failure["details"] == {"status": 14}
 
 
@@ -1342,7 +1492,9 @@ def test_a_failed_opening_gets_no_reminder(tmp_path, model):
     assert _failure_in(output)["code"] == "agent_reading_model_error"
 
 
-@pytest.mark.parametrize(("name", "ending"), _TURN_LIMIT_SHAPES, ids=["claude", "gemini"])
+@pytest.mark.parametrize(
+    ("name", "ending"), _TURN_LIMIT_SHAPES, ids=["claude", "gemini"]
+)
 def test_a_turn_limit_opening_gets_no_reminder(tmp_path, model, name, ending):
     _repo(tmp_path)
     fake = model(_ends(**ending), name=name)
@@ -1447,9 +1599,12 @@ def test_the_gemini_price_helper_works_past_the_check_by_date(monkeypatch):
     assert _gemini_priced(3) == 0.004725
 
 
-def test_a_gemini_call_limit_is_incomplete_with_no_reminder(tmp_path, model, monkeypatch):
+def test_a_gemini_call_limit_is_incomplete_with_no_reminder(
+    tmp_path, model, monkeypatch
+):
     sent, calls = _real_gemini(
-        monkeypatch, lambda who, calls: _gemini_calls("Glob", {"pattern": "*.py"}, len(calls))
+        monkeypatch,
+        lambda who, calls: _gemini_calls("Glob", {"pattern": "*.py"}, len(calls)),
     )
     _few_turns(monkeypatch, 3)
     _repo(tmp_path)
@@ -1460,7 +1615,10 @@ def test_a_gemini_call_limit_is_incomplete_with_no_reminder(tmp_path, model, mon
     assert len(sent) == 1
     assert len(calls) == 3
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_incomplete", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_incomplete",
+        False,
+    )
     # The backend's own count reaches the budget when ADK stops the calls.
     assert failure["details"] == {"outcome": "failed", "turns": 3}
     # ADK stops before the call it refuses, so every call made is in the total.
@@ -1474,7 +1632,9 @@ def test_a_gemini_call_limit_after_a_malformed_worker_reply_gets_no_reminder(
 
     def reply(who, calls):
         if who != "agent_reader":
-            return _gemini_calls("agent_reader", {"request": "Trace the add tool."}, len(calls))
+            return _gemini_calls(
+                "agent_reader", {"request": "Trace the add tool."}, len(calls)
+            )
         if calls.count("agent_reader") == 1:
             # Gemini's malformed call: no content, so the backend doesn't count it as a turn,
             # but ADK still spends a call on it.
@@ -1496,7 +1656,10 @@ def test_a_gemini_call_limit_after_a_malformed_worker_reply_gets_no_reminder(
     assert len(sent) == 1
     assert len(calls) == 6
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_incomplete", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_incomplete",
+        False,
+    )
     # The backend's count falls short of the budget; ADK's own words mark the stop.
     assert failure["details"]["turns"] < 6
     _assert_cost(output, _gemini_priced(6), True)
@@ -1526,7 +1689,10 @@ def test_a_cut_on_the_last_allowed_call_is_not_a_turn_limit(tmp_path, model):
 
     assert fake.sent[1:] == [SUBMIT_REMINDER]
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", True)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        True,
+    )
     # The cut request may be billed without its total reaching the stage.
     assert _cost_in(output)["complete"] is False
 
@@ -1540,10 +1706,14 @@ def test_a_cut_on_the_last_allowed_call_is_not_a_turn_limit(tmp_path, model):
     ],
     ids=["tool-name", "offset", "trailing"],
 )
-def test_the_call_limit_phrase_inside_other_text_is_a_model_error(tmp_path, model, said):
+def test_the_call_limit_phrase_inside_other_text_is_a_model_error(
+    tmp_path, model, said
+):
     _repo(tmp_path)
     fake = model(
-        _ends(outcome="failed", is_error=True, errors=[said]), _ends(), name="vertex-gemini"
+        _ends(outcome="failed", is_error=True, errors=[said]),
+        _ends(),
+        name="vertex-gemini",
     )
     output = tmp_path / "reading"
 
@@ -1585,7 +1755,10 @@ def test_a_turn_limit_on_the_reminder_wins_over_an_earlier_cut(
 
     assert len(fake.sent) == 2
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_incomplete", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_incomplete",
+        False,
+    )
     # The opening's cut may still be billed without its total reaching the stage.
     assert _cost_in(output)["complete"] is False
 
@@ -1619,7 +1792,10 @@ def test_an_idle_stream_is_not_replayed(tmp_path, model, monkeypatch):
     # Only this stage skips the replay; the process's own setting is left as it was.
     assert session.STAGE_IDLE_RETRIES == 1
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", True)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        True,
+    )
     _assert_cost(output, 0.0, False)
 
 
@@ -1642,7 +1818,9 @@ def test_a_contract_saved_before_an_idle_stream_is_kept(tmp_path, model, monkeyp
     _assert_cost(output, 0.0, False)
 
 
-def test_the_soft_limit_interrupts_once_and_charges_what_arrives(tmp_path, model, monkeypatch):
+def test_the_soft_limit_interrupts_once_and_charges_what_arrives(
+    tmp_path, model, monkeypatch
+):
     _repo(tmp_path)
     _short_limit(monkeypatch)
 
@@ -1661,7 +1839,9 @@ def test_the_soft_limit_interrupts_once_and_charges_what_arrives(tmp_path, model
     _assert_cost(output, 0.42, False)
 
 
-def test_the_soft_limit_marks_cost_incomplete_when_nothing_arrives(tmp_path, model, monkeypatch):
+def test_the_soft_limit_marks_cost_incomplete_when_nothing_arrives(
+    tmp_path, model, monkeypatch
+):
     _repo(tmp_path)
     _short_limit(monkeypatch)
     fake = model(_quiet)
@@ -1675,7 +1855,9 @@ def test_the_soft_limit_marks_cost_incomplete_when_nothing_arrives(tmp_path, mod
     _assert_cost(output, 0.0, False)
 
 
-def test_an_interrupt_that_raises_is_still_a_timeout(tmp_path, model, monkeypatch, caplog):
+def test_an_interrupt_that_raises_is_still_a_timeout(
+    tmp_path, model, monkeypatch, caplog
+):
     _repo(tmp_path)
     _short_limit(monkeypatch)
     fake = model(_quiet)
@@ -1689,7 +1871,8 @@ def test_an_interrupt_that_raises_is_still_a_timeout(tmp_path, model, monkeypatc
     [logged] = [
         record
         for record in caplog.records
-        if record.name == agent_reading.__name__ and "not delivered" in record.getMessage()
+        if record.name == agent_reading.__name__
+        and "not delivered" in record.getMessage()
     ]
     assert "RuntimeError: the interrupt control request timed out" in logged.exc_text
 
@@ -1711,7 +1894,8 @@ def test_the_readings_own_log_is_masked(tmp_path, model, monkeypatch, caplog):
     [logged] = [
         record
         for record in caplog.records
-        if record.name == agent_reading.__name__ and "not delivered" in record.getMessage()
+        if record.name == agent_reading.__name__
+        and "not delivered" in record.getMessage()
     ]
     assert "RuntimeError: the provider refused key ***" in logged.exc_text
     assert secret not in caplog.text
@@ -1738,7 +1922,8 @@ def test_a_session_that_breaks_after_the_stop_is_logged_and_still_a_timeout(
     [logged] = [
         record
         for record in caplog.records
-        if record.name == agent_reading.__name__ and "ended with an error" in record.getMessage()
+        if record.name == agent_reading.__name__
+        and "ended with an error" in record.getMessage()
     ]
     assert "ConnectionResetError: the stream broke after the stop" in logged.exc_text
 
@@ -1876,7 +2061,10 @@ def test_a_late_save_after_the_decision_is_cancelled(
 
     assert record.get("cancelled") is True
     assert "wrote" not in record
-    assert json.loads((output / "contract.json").read_text(encoding="utf-8"))["agent"] == "support"
+    assert (
+        json.loads((output / "contract.json").read_text(encoding="utf-8"))["agent"]
+        == "support"
+    )
     assert (output / "agent.json").exists()
     assert not (output / "failure.json").exists()
 
@@ -1918,7 +2106,10 @@ def test_a_late_save_after_a_cancel_that_escapes_the_turn_is_cancelled(
     assert _run(tmp_path) == 0
     assert record.get("cancelled") is True
     assert "wrote" not in record
-    assert json.loads((output / "contract.json").read_text(encoding="utf-8"))["agent"] == "support"
+    assert (
+        json.loads((output / "contract.json").read_text(encoding="utf-8"))["agent"]
+        == "support"
+    )
 
 
 def test_a_late_save_woken_in_the_deciding_turn_is_cancelled(tmp_path, model):
@@ -1941,7 +2132,9 @@ def test_a_late_save_woken_in_the_deciding_turn_is_cancelled(tmp_path, model):
         _save(live.backend.output, CHAT)
         loop = asyncio.get_running_loop()
         gate = loop.create_future()
-        asyncio.current_task().add_done_callback(lambda _t: gate.done() or gate.set_result(None))
+        asyncio.current_task().add_done_callback(
+            lambda _t: gate.done() or gate.set_result(None)
+        )
         record["task"] = loop.create_task(late(gate))
         yield _done()
 
@@ -1950,7 +2143,10 @@ def test_a_late_save_woken_in_the_deciding_turn_is_cancelled(tmp_path, model):
     assert _run(tmp_path, wait=0.3) == 0
 
     assert "wrote" not in record
-    assert json.loads((output / "contract.json").read_text(encoding="utf-8"))["agent"] == "support"
+    assert (
+        json.loads((output / "contract.json").read_text(encoding="utf-8"))["agent"]
+        == "support"
+    )
 
 
 def _reading_spec(tmp_path: Path, job: dict):
@@ -1970,7 +2166,9 @@ def _reading_spec(tmp_path: Path, job: dict):
 
 
 def _submit_contract(spec):
-    return next(t for t in spec.servers[CONTRACT_SERVER].tools if t.name == "submit_contract")
+    return next(
+        t for t in spec.servers[CONTRACT_SERVER].tools if t.name == "submit_contract"
+    )
 
 
 # Saved on its first call: no tools to nudge for, and one hard constraint.
@@ -1981,7 +2179,9 @@ SCAN_PAYLOAD = {k: v for k, v in CHAT.items() if k != "tools"} | {
 
 @pytest.mark.parametrize("cancelled", [True, False], ids=["cancelled", "uncancelled"])
 @pytest.mark.parametrize("where", ["scan", "checks", "scan-browser"])
-def test_a_cancelled_contract_save_writes_nothing(tmp_path, monkeypatch, where, cancelled):
+def test_a_cancelled_contract_save_writes_nothing(
+    tmp_path, monkeypatch, where, cancelled
+):
     """The real save, cancelled at each of its waits, writes nothing.
 
     The refusal path has nothing more to cancel: a refusal needs a second look, which is given
@@ -2061,13 +2261,18 @@ def test_the_readings_gemini_tools_run_on_its_loop(tmp_path, monkeypatch):
         if len(calls) == 1:
             assert llm_request.contents[-1].parts[0].text == "Hello"
             call = types.FunctionCall(
-                name=qualified(CONTRACT_SERVER, "submit_contract"), args=dict(SCAN_PAYLOAD)
+                name=qualified(CONTRACT_SERVER, "submit_contract"),
+                args=dict(SCAN_PAYLOAD),
             )
             yield LlmResponse(
-                content=types.Content(role="model", parts=[types.Part(function_call=call)])
+                content=types.Content(
+                    role="model", parts=[types.Part(function_call=call)]
+                )
             )
         else:
-            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text="ok")]))
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part(text="ok")])
+            )
 
     monkeypatch.setattr(Gemini, "generate_content_async", generate)
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
@@ -2279,11 +2484,19 @@ class _MessagesStub(BaseHTTPRequestHandler):
         )
         event(
             "content_block_start",
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
         )
         event(
             "content_block_delta",
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "done"},
+            },
         )
         event("content_block_stop", {"type": "content_block_stop", "index": 0})
         event(
@@ -2303,7 +2516,9 @@ def test_the_claude_cli_reports_running_totals(tmp_path):
 
     cli = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
     if not cli.is_file():
-        pytest.fail(f"the Claude CLI bundled with claude-agent-sdk was not found at {cli}")
+        pytest.fail(
+            f"the Claude CLI bundled with claude-agent-sdk was not found at {cli}"
+        )
     _MessagesStub.seen = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MessagesStub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -2379,7 +2594,10 @@ def test_a_forbidden_model_is_not_retried(tmp_path, model):
     assert _run(tmp_path) == 78
 
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_model_error", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_model_error",
+        False,
+    )
     # Spent before the stop, and that turn never finished being kept.
     _assert_cost(output, 0.2, False)
 
@@ -2400,23 +2618,43 @@ class _Opened(Exception):
         (
             {"generic_harness_v1": True, "available_evals": _EVALS},
             False,
-            {"available_evals": _EVALS, "require_setup_contract": True, "max_turns": 140},
+            {
+                "available_evals": _EVALS,
+                "require_setup_contract": True,
+                "provider_owned_tools": False,
+                "max_turns": 140,
+            },
         ),
         (
             {"available_evals": _EVALS},
             False,
-            {"available_evals": _EVALS, "require_setup_contract": False, "max_turns": 70},
+            {
+                "available_evals": _EVALS,
+                "require_setup_contract": False,
+                "provider_owned_tools": False,
+                "max_turns": 70,
+            },
         ),
         (
             {"generic_harness_v1": True},
             True,
-            {"available_evals": None, "require_setup_contract": False, "max_turns": 70},
+            {
+                "available_evals": None,
+                "require_setup_contract": False,
+                "provider_owned_tools": False,
+                "max_turns": 70,
+            },
         ),
         (
             # Only the flag itself, not a value that merely reads as true.
             {"generic_harness_v1": "true"},
             False,
-            {"available_evals": None, "require_setup_contract": False, "max_turns": 70},
+            {
+                "available_evals": None,
+                "require_setup_contract": False,
+                "provider_owned_tools": False,
+                "max_turns": 70,
+            },
         ),
     ],
     ids=["generic", "not_generic", "generic_with_an_operator", "flag_as_text"],
@@ -2454,7 +2692,10 @@ def test_the_build_opens_its_reading_as_it_always_has(
 def test_the_reading_opens_as_the_build_does(tmp_path, model, generic, turns):
     _repo(tmp_path)
     fake = model()
-    metadata = {"available_evals": _EVALS, **({"generic_harness_v1": True} if generic else {})}
+    metadata = {
+        "available_evals": _EVALS,
+        **({"generic_harness_v1": True} if generic else {}),
+    }
 
     _run(tmp_path, _job(metadata=metadata))
 
@@ -2530,7 +2771,9 @@ def test_the_soft_limit_counts_from_the_readings_start(tmp_path, model, monkeypa
     real = agent_reading.open_stage
     now = [1000.0]
     # The reading's own clock, so the time spent opening the stage is told, not slept.
-    monkeypatch.setattr(agent_reading, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(
+        agent_reading, "time", types.SimpleNamespace(monotonic=lambda: now[0])
+    )
 
     def slow(*args, **kwargs):
         now[0] += 29.9
@@ -2564,14 +2807,23 @@ def test_the_switch_runs_only_the_reading(tmp_path, model, monkeypatch):
     output = tmp_path / "reading"
 
     code = authoring_entrypoint.main(
-        [str(job_path), "--source", str(tmp_path / "source"), "--output", str(output), "--read-agent-only"]
+        [
+            str(job_path),
+            "--source",
+            str(tmp_path / "source"),
+            "--output",
+            str(output),
+            "--read-agent-only",
+        ]
     )
 
     assert code == 0
     assert (output / "agent.json").exists()
 
 
-def test_the_switch_sends_the_readings_start_to_stderr(tmp_path, model, monkeypatch, capfd):
+def test_the_switch_sends_the_readings_start_to_stderr(
+    tmp_path, model, monkeypatch, capfd
+):
     _repo(tmp_path)
     # As in the sandbox: nothing has set up logging before the switch runs.
     monkeypatch.setattr(logging.getLogger(), "handlers", [])
@@ -2583,7 +2835,14 @@ def test_the_switch_sends_the_readings_start_to_stderr(tmp_path, model, monkeypa
     output = tmp_path / "reading"
 
     code = authoring_entrypoint.main(
-        [str(job_path), "--source", str(tmp_path / "source"), "--output", str(output), "--read-agent-only"]
+        [
+            str(job_path),
+            "--source",
+            str(tmp_path / "source"),
+            "--output",
+            str(output),
+            "--read-agent-only",
+        ]
     )
 
     assert code == 0
@@ -2597,7 +2856,14 @@ def test_a_bad_job_through_main_is_refused(tmp_path, model):
     output = tmp_path / "reading"
 
     code = authoring_entrypoint.main(
-        [str(job_path), "--source", str(tmp_path / "source"), "--output", str(output), "--read-agent-only"]
+        [
+            str(job_path),
+            "--source",
+            str(tmp_path / "source"),
+            "--output",
+            str(output),
+            "--read-agent-only",
+        ]
     )
 
     assert code == 78
@@ -2618,15 +2884,22 @@ def test_nothing_is_written_outside_the_output(tmp_path, model, ends):
     source = _repo(tmp_path)
     work = tmp_path / "work"
     (work / "authoring").mkdir(parents=True)
-    (work / "authoring" / "kept.txt").write_text("the build's own folder", encoding="utf-8")
-    (work / "job.json").write_text(json.dumps(_job(subfolder=SUPPORT)), encoding="utf-8")
+    (work / "authoring" / "kept.txt").write_text(
+        "the build's own folder", encoding="utf-8"
+    )
+    (work / "job.json").write_text(
+        json.dumps(_job(subfolder=SUPPORT)), encoding="utf-8"
+    )
     output = work / "reading"
     # The real gate, so the contract lands wherever the reading's own stage writes it.
     model(_submits(CHAT) if ends == "succeeds" else _ends(), output=output)
     before = _everything_under(tmp_path)
 
     code = run_reading_mode(
-        agent_reading.READ_AGENT, job_path=work / "job.json", source=source, output=output
+        agent_reading.READ_AGENT,
+        job_path=work / "job.json",
+        source=source,
+        output=output,
     )
 
     assert code == (0 if ends == "succeeds" else 78)
@@ -2662,7 +2935,9 @@ def test_a_good_time_limit_is_read(monkeypatch):
     )
 
 
-def test_a_fault_after_a_saved_contract_still_leaves_the_document(tmp_path, model, caplog):
+def test_a_fault_after_a_saved_contract_still_leaves_the_document(
+    tmp_path, model, caplog
+):
     _repo(tmp_path)
     fake = model()
     # The contract lands, then the session fails to open: the fault the reading raises.
@@ -2680,7 +2955,8 @@ def test_a_fault_after_a_saved_contract_still_leaves_the_document(tmp_path, mode
     [logged] = [
         record
         for record in caplog.records
-        if record.name == agent_reading.__name__ and "saved contract" in record.getMessage()
+        if record.name == agent_reading.__name__
+        and "saved contract" in record.getMessage()
     ]
     assert "FileNotFoundError" in logged.getMessage()
     assert "was not found" not in logged.getMessage()
@@ -2762,23 +3038,28 @@ def test_a_password_in_the_prompt_reaches_no_file_the_reading_writes(tmp_path, m
         str(path.relative_to(tmp_path))
         for path in tmp_path.rglob("*")
         if path.is_file()
-        and any(
-            secret in path.read_bytes() for secret in (b"hunter2", b"sk-1")
-        )
+        and any(secret in path.read_bytes() for secret in (b"hunter2", b"sk-1"))
     )
     assert holding == [f"source/{SUPPORT}/prompt.txt"]
 
 
 # -- the reading's call limit -------------------------------------------------------------------
 
-_CALL_LIMIT_SENTENCE = (
-    "We stopped reading this agent because it was taking too many steps. Nothing was saved."
-)
+_CALL_LIMIT_SENTENCE = "We stopped reading this agent because it was taking too many steps. Nothing was saved."
 
 
 @pytest.mark.parametrize(
     ("raw", "calls"),
-    [(None, 60), ("", 60), ("25", 25), (" 7 ", 7), ("0", 60), ("-3", 60), ("1.5", 60), ("x", 60)],
+    [
+        (None, 60),
+        ("", 60),
+        ("25", 25),
+        (" 7 ", 7),
+        ("0", 60),
+        ("-3", 60),
+        ("1.5", 60),
+        ("x", 60),
+    ],
 )
 def test_the_call_limit_is_a_positive_whole_number_or_sixty(monkeypatch, raw, calls):
     if raw is None:
@@ -2790,7 +3071,9 @@ def test_the_call_limit_is_a_positive_whole_number_or_sixty(monkeypatch, raw, ca
 
 
 @pytest.mark.parametrize(("raw", "budget"), [(None, 60), ("25", 25)])
-def test_the_reading_session_carries_the_call_limit(tmp_path, model, monkeypatch, raw, budget):
+def test_the_reading_session_carries_the_call_limit(
+    tmp_path, model, monkeypatch, raw, budget
+):
     if raw is None:
         monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
     else:
@@ -2818,7 +3101,9 @@ def test_a_passing_reading_records_the_calls_it_made(tmp_path, model):
     assert stage["call_limit"] == 60
 
 
-def test_a_spent_call_budget_has_its_own_code_and_gets_no_reminder(tmp_path, model, monkeypatch):
+def test_a_spent_call_budget_has_its_own_code_and_gets_no_reminder(
+    tmp_path, model, monkeypatch
+):
     monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
     _repo(tmp_path)
     fake = model(
@@ -2831,7 +3116,10 @@ def test_a_spent_call_budget_has_its_own_code_and_gets_no_reminder(tmp_path, mod
 
     assert len(fake.sent) == 1
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_call_limit", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_call_limit",
+        False,
+    )
     assert failure["message"] == _CALL_LIMIT_SENTENCE
     assert failure["details"] == {"calls": 60, "limit": 60}
     # Every call the budget let through came back with its usage.
@@ -2855,7 +3143,9 @@ def test_one_gemini_budget_holds_the_main_loop_and_its_readers(
 ):
     def reply(who, calls):
         if delegates and who != "agent_reader":
-            return _gemini_calls("agent_reader", {"request": "Trace the add tool."}, len(calls))
+            return _gemini_calls(
+                "agent_reader", {"request": "Trace the add tool."}, len(calls)
+            )
         return _gemini_calls("Glob", {"pattern": "*.py"}, len(calls))
 
     sent, calls = _real_gemini(monkeypatch, reply)
@@ -2874,10 +3164,15 @@ def test_one_gemini_budget_holds_the_main_loop_and_its_readers(
         assert "agent_reader" in calls
         assert any(who != "agent_reader" for who in calls)
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_call_limit", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_call_limit",
+        False,
+    )
     assert failure["message"] == _CALL_LIMIT_SENTENCE
     assert failure["details"] == {"calls": 5, "limit": 5}
-    assert [(stage["calls"], stage["call_limit"]) for stage in _cost_in(output)["stages"]] == [(5, 5)]
+    assert [
+        (stage["calls"], stage["call_limit"]) for stage in _cost_in(output)["stages"]
+    ] == [(5, 5)]
     # No request went out past the budget, so every call made is in the total.
     _assert_cost(output, _gemini_priced(5), True)
 
@@ -2907,7 +3202,10 @@ def test_a_call_past_the_budget_stops_the_reading_like_the_time_limit(tmp_path, 
     assert len(fake.interrupts) == 1
     assert len(fake.sent) == 1
     failure = _failure_in(output)
-    assert (failure["code"], failure["retryable"]) == ("agent_reading_call_limit", False)
+    assert (failure["code"], failure["retryable"]) == (
+        "agent_reading_call_limit",
+        False,
+    )
     assert failure["message"] == _CALL_LIMIT_SENTENCE
     # The calls already on their way when the first call past the budget was seen count too.
     assert failure["details"] == {"calls": 63, "limit": 60}

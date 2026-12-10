@@ -86,6 +86,7 @@ _TERMINAL_STATUSES = {
     "finished",
     "gave-up",
     "ran-out-of-turns",
+    "simulator-failed",
 }
 
 

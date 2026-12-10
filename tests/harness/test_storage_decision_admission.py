@@ -339,8 +339,9 @@ def test_chat_interface_schema_teaches_the_supported_bridge(tmp_path, required):
     schema = server.tools[0].input_schema
     fields = schema["properties"]["runtime"]["properties"]["interface"]["properties"]
     assert "command" in fields["kind"]["enum"]
+    assert "mcp" in fields["kind"]["enum"]
     assert "websocket" in fields["kind"]["enum"]
-    assert "Generated chat supports http, callable, or command" in fields["kind"]["description"]
+    assert "Generated chat supports http, callable, command, or mcp" in fields["kind"]["description"]
     assert "JSON stdin" in fields["kind"]["description"]
     assert "require fi.alk" in fields["protocol"]["description"]
     canonical = RuntimeInterface.model_json_schema()["properties"]
@@ -382,3 +383,408 @@ def test_understand_passes_subfolder(tmp_path, monkeypatch):
     asyncio.run(cli._understand(args))
 
     assert captured["subfolder"] == "agents/a"
+
+
+def test_callable_rejected_early_when_repo_has_no_callback_or_langgraph(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "cli.py").write_text("def main():\n    print('ok')\n", encoding="utf-8")
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+
+    assert result["is_error"]
+    message = result["content"][0]["text"]
+    assert "callable-entrypoint-missing" in message
+    assert "agent_callback" in message
+    assert "langgraph.json" in message
+    assert "http" in message
+    assert "command" in message
+    assert "command_input" in message
+    assert not (out / "contract.json").exists()
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def agent_callback(messages):\n    return 'hi'\n",
+        "async def agent_callback(messages):\n    return 'hi'\n",
+    ],
+)
+def test_callable_accepted_with_module_level_agent_callback(tmp_path, definition):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text(definition, encoding="utf-8")
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+
+    assert not result.get("is_error"), result["content"][0]["text"]
+    assert (out / "contract.json").is_file()
+
+
+def test_callable_accepted_with_valid_langgraph_json_and_empty_command(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (source / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": "./graph.py:graph"}}), encoding="utf-8"
+    )
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+
+    assert not result.get("is_error"), result["content"][0]["text"]
+    assert (out / "contract.json").is_file()
+
+
+def test_callable_rejected_when_command_set_without_agent_callback(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (source / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": "./graph.py:graph"}}), encoding="utf-8"
+    )
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "command": ["python", "graph.py"],
+                "interface": {"kind": "callable", "protocol": "fi.alk"},
+            },
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+
+    assert result["is_error"]
+    message = result["content"][0]["text"]
+    assert "callable-entrypoint-missing" in message
+    assert "runtime.command" in message
+    assert not (out / "contract.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("config_text", "expected_code"),
+    [
+        ("{not-json", "langgraph_config_invalid"),
+        (
+            json.dumps({"graphs": {"first": "./graph.py:first", "second": "./graph.py:second"}}),
+            "langgraph_graph_ambiguous",
+        ),
+        (
+            json.dumps({"graphs": {"agent": "./missing.py:graph"}}),
+            "langgraph_graph_invalid",
+        ),
+    ],
+)
+def test_callable_rejected_with_invalid_langgraph_json(
+    tmp_path, config_text, expected_code
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "graph.py").write_text("first = second = object()\n", encoding="utf-8")
+    (source / "langgraph.json").write_text(config_text, encoding="utf-8")
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+
+    assert result["is_error"]
+    message = result["content"][0]["text"]
+    assert "callable-entrypoint-invalid" in message
+    assert expected_code in message
+    assert not (out / "contract.json").exists()
+
+
+def test_callable_rejected_when_multiple_agent_callbacks_exist(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "first.py").write_text(
+        "def agent_callback(messages):\n    return messages\n", encoding="utf-8"
+    )
+    (source / "second.py").write_text(
+        "def agent_callback(messages):\n    return messages\n", encoding="utf-8"
+    )
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+
+    assert result["is_error"]
+    message = result["content"][0]["text"]
+    assert "callable-entrypoint-invalid" in message
+    assert "callback_entrypoint_ambiguous" in message
+    assert not (out / "contract.json").exists()
+
+
+def test_callable_validation_respects_subfolder_scope(tmp_path):
+    source = tmp_path / "source"
+    (source / "agents" / "cli_only").mkdir(parents=True)
+    (source / "agents" / "cli_only" / "cli.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "agents" / "callback_agent").mkdir(parents=True)
+    (source / "agents" / "callback_agent" / "agent.py").write_text(
+        "def agent_callback(messages):\n    return 'ok'\n", encoding="utf-8"
+    )
+
+    rejected = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        tmp_path / "out-cli",
+        source_root=source,
+        require_setup_contract=True,
+        subfolder="agents/cli_only",
+    )
+    assert rejected["is_error"]
+    assert "callable-entrypoint-missing" in rejected["content"][0]["text"]
+
+    accepted = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        tmp_path / "out-cb",
+        source_root=source,
+        require_setup_contract=True,
+        subfolder="agents/callback_agent",
+    )
+    assert not accepted.get("is_error"), accepted["content"][0]["text"]
+    assert (tmp_path / "out-cb" / "contract.json").is_file()
+
+
+def test_callable_accepted_when_submitted_without_source_root(tmp_path):
+    out = tmp_path / "out"
+
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        out,
+        source_root=None,
+        require_setup_contract=True,
+    )
+
+    assert not result.get("is_error"), result["content"][0]["text"]
+    assert (out / "contract.json").is_file()
+
+
+def test_callable_validation_applies_only_when_setup_contract_required(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("def lookup(x):\n    return x\n", encoding="utf-8")
+
+    non_setup = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        tmp_path / "out-non-setup",
+        source_root=source,
+        require_setup_contract=False,
+    )
+    assert not non_setup.get("is_error"), non_setup["content"][0]["text"]
+    assert (tmp_path / "out-non-setup" / "contract.json").is_file()
+
+    setup_required = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"interface": {"kind": "callable", "protocol": "fi.alk"}},
+        ),
+        tmp_path / "out-setup",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert setup_required["is_error"]
+    assert "callable-entrypoint-missing" in setup_required["content"][0]["text"]
+    assert not (tmp_path / "out-setup" / "contract.json").exists()
+
+
+def _langgraph_source(root, graphs: dict[str, str]):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "langgraph.json").write_text(
+        json.dumps({"graphs": graphs}), encoding="utf-8"
+    )
+    return root
+
+
+@pytest.mark.parametrize("generic", [True, False])
+def test_conversational_build_refuses_a_command_without_an_interface(tmp_path, generic):
+    import asyncio
+    from types import SimpleNamespace
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.sources import RepoSource
+    from fi.alk.harness.tools import CONTRACT_SERVER
+
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "agent.py").write_text("def respond(x): return x\n", encoding="utf-8")
+    out = tmp_path / "out"
+    stage = open_for_building(
+        None,
+        out=out,
+        source=RepoSource(name="fixture", root=src),
+        job=SimpleNamespace(metadata={"generic_harness_v1": generic}),
+    )
+    submit = stage.spec.servers[CONTRACT_SERVER].tools[0].handler
+    result = asyncio.run(
+        submit(
+            payload(
+                hard_constraints=["Never fabricate data"],
+                data_store={"kind": "none"},
+                runtime={
+                    "command": [
+                        "uv",
+                        "run",
+                        "uvicorn",
+                        "app.fast_api_app:app",
+                        "--port",
+                        "8080",
+                    ]
+                },
+            )
+        )
+    )
+    if generic:
+        assert result.get("is_error")
+        assert "missing-chat-interface" in result["content"][0]["text"]
+        assert not (out / "contract.json").exists()
+    else:
+        assert not result.get("is_error"), result["content"][0]["text"]
+        assert (out / "contract.json").exists()
+
+
+def test_conversational_build_briefs_runtime_capabilities(tmp_path):
+    from types import SimpleNamespace
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.compose_integration import runtime_capability_briefing
+    from fi.alk.harness.sources import RepoSource
+
+    src = tmp_path / "source"
+    src.mkdir()
+    stage = open_for_building(
+        None,
+        out=tmp_path / "out",
+        source=RepoSource(name="fixture", root=src),
+        job=SimpleNamespace(metadata={"generic_harness_v1": True}),
+    )
+    assert runtime_capability_briefing() in stage.spec.system_prompt
+
+
+def test_langgraph_dev_command_is_saved_without_a_written_interface(tmp_path):
+    source = _langgraph_source(tmp_path / "source", {"agent": "./agent.py:graph"})
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"command": ["langgraph", "dev", "--config", "langgraph.json"]},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert not result.get("is_error"), result["content"][0]["text"]
+    assert (out / "contract.json").exists()
+
+
+def test_langgraph_dev_with_two_graphs_and_no_model_still_needs_an_interface(tmp_path):
+    source = _langgraph_source(
+        tmp_path / "source",
+        {"agent": "./agent.py:graph", "other": "./other.py:graph"},
+    )
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"command": ["langgraph", "dev", "--config", "langgraph.json"]},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result.get("is_error")
+    assert "missing-chat-interface" in result["content"][0]["text"]
+    assert not (out / "contract.json").exists()
+
+
+@pytest.mark.parametrize(
+    "kind,expected_ok",
+    [
+        ("adk_one", True),
+        ("adk_two", False),
+        ("langgraph_one", True),
+        ("langgraph_two", False),
+    ],
+)
+def test_save_and_seal_agree_on_framework_servers(tmp_path, kind, expected_ok):
+    from fi.alk.harness.framework_servers import server_runtime
+
+    source = tmp_path / "source"
+    if kind == "adk_one":
+        _adk_source(source, "support_agent")
+        runtime = {"command": ADK_WEB}
+    elif kind == "adk_two":
+        _adk_source(source, "support_agent", "billing_agent")
+        runtime = {"command": ADK_WEB}
+    elif kind == "langgraph_one":
+        _langgraph_source(source, {"agent": "./agent.py:graph"})
+        runtime = {"command": ["langgraph", "dev", "--config", "langgraph.json"]}
+    else:
+        _langgraph_source(
+            source, {"agent": "./agent.py:graph", "other": "./other.py:graph"}
+        )
+        runtime = {"command": ["langgraph", "dev", "--config", "langgraph.json"]}
+
+    seal_accepts = server_runtime(source, runtime) is not None
+    save_result = accept_contract(
+        payload(data_store={"kind": "none"}, runtime=runtime),
+        tmp_path / "out",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    save_accepts = not save_result.get("is_error")
+    assert save_accepts is expected_ok
+    assert save_accepts is seal_accepts

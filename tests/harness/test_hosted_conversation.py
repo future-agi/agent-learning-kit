@@ -1069,6 +1069,7 @@ def test_carrying_on_a_build_restates_how_many_scenarios_it_was_asked_for(tmp_pa
         "Client", (), {"turn_context": {"capabilities": {"control_only": True}}, "command_watermark": 3}
     )()
     runtime._last_progress, runtime._idle_turns, runtime._opened_with = None, 0, None
+    runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: (True, False)
     runtime._after_saved = lambda: None
     handled = []

@@ -107,8 +107,74 @@ def test_episodes_and_a_session_record_are_read_by_id() -> None:
     ]
     assert session_record("s1", transport=transport, **KEYS) == {"status": "complete"}
     assert [url for _, url, _, _ in transport.sent] == [
-        f"{BASE}/runs/r1/episodes",
+        f"{BASE}/runs/r1/episodes?limit=500&offset=0",
         f"{BASE}/sessions/s1",
+    ]
+
+
+def test_run_episodes_pages_across_128_episodes() -> None:
+    first_page = [{"episode_id": f"ep-{i}", "reward": 1.0} for i in range(100)]
+    second_page = [{"episode_id": f"ep-{i}", "reward": 0.0} for i in range(100, 128)]
+    transport = _Recorder(
+        (
+            200,
+            {
+                "run_id": "r128",
+                "state": "completed",
+                "episodes": first_page,
+                "total": 128,
+                "has_more": True,
+                "next_offset": 100,
+            },
+        ),
+        (
+            200,
+            {
+                "run_id": "r128",
+                "state": "completed",
+                "episodes": second_page,
+                "total": 128,
+                "has_more": False,
+                "next_offset": None,
+            },
+        ),
+    )
+    result = run_episodes("r128", transport=transport, **KEYS)
+    assert len(result["episodes"]) == 128
+    assert result["episodes"][0]["episode_id"] == "ep-0"
+    assert result["episodes"][127]["episode_id"] == "ep-127"
+    assert result["has_more"] is False
+    assert result["next_offset"] is None
+    assert [url for _, url, _, _ in transport.sent] == [
+        f"{BASE}/runs/r128/episodes?limit=500&offset=0",
+        f"{BASE}/runs/r128/episodes?limit=500&offset=100",
+    ]
+
+
+def test_run_episodes_falls_back_to_page_len_when_next_offset_omitted() -> None:
+    transport = _Recorder(
+        (
+            200,
+            {
+                "run_id": "r-fallback",
+                "episodes": [{"episode_id": "ep-0"}, {"episode_id": "ep-1"}],
+                "has_more": True,
+            },
+        ),
+        (
+            200,
+            {
+                "run_id": "r-fallback",
+                "episodes": [{"episode_id": "ep-2"}],
+                "has_more": False,
+            },
+        ),
+    )
+    result = run_episodes("r-fallback", transport=transport, **KEYS)
+    assert [ep["episode_id"] for ep in result["episodes"]] == ["ep-0", "ep-1", "ep-2"]
+    assert [url for _, url, _, _ in transport.sent] == [
+        f"{BASE}/runs/r-fallback/episodes?limit=500&offset=0",
+        f"{BASE}/runs/r-fallback/episodes?limit=500&offset=2",
     ]
 
 

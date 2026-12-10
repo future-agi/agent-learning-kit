@@ -1,5 +1,5 @@
 """The framework servers a source may start, recognised so the bundle reaches them the way each serves its agents:
-Google ADK's `adk web` / `adk api_server` and LangGraph's `langgraph dev`.
+Google ADK's `adk web` / `adk api_server` / `uvicorn` serving `get_fast_api_app(...)`, and LangGraph's `langgraph dev`.
 
 This module is the harness's one framework launch adapter. Each framework's own server command, options and app layout
 are known here and nowhere else in the bundle author, which only asks this module whether a command is one of them.
@@ -166,6 +166,30 @@ def _command_port(command: list[str], *, default: int) -> int:
     return default
 
 
+def _adk_app_in(root: Path, agents_dir: Path) -> str | None:
+    """The one ADK app ``agents_dir`` holds inside ``root``, by ADK's own loading rules;
+    None when ``agents_dir`` is outside ``root``, missing, or does not hold exactly one app."""
+    resolved_root = root.resolve()
+    resolved = agents_dir.resolve()
+    if not resolved.is_relative_to(resolved_root) or not resolved.is_dir():
+        return None
+    # ADK treats a directory as one app when it holds agent.py or root_agent.yaml.
+    if _is_adk_app_directory(resolved, package=False):
+        # The checkout root is renamed at run time, so its name here is not the app's.
+        if resolved == resolved_root or not _ADK_APP_NAME.fullmatch(resolved.name):
+            return None
+        return resolved.name
+    candidates = sorted(
+        path.name
+        for path in resolved.iterdir()
+        if path.is_dir()
+        and path.name not in _ignored_parts()
+        and _ADK_APP_NAME.fullmatch(path.name)
+        and _is_adk_app_directory(path, package=True)
+    )
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _adk_app_name(
     root: Path, configured_workdir: str, command: list[str] | None = None
 ) -> str | None:
@@ -190,21 +214,327 @@ def _adk_app_name(
         if not agents_dir.is_relative_to(root.resolve()) or not agents_dir.is_dir():
             return None
         workdir = agents_dir
-    # ADK treats a directory as one app when it holds agent.py or root_agent.yaml.
-    if _is_adk_app_directory(workdir, package=False):
-        # The checkout root is renamed at run time, so its name here is not the app's.
-        if workdir == root.resolve() or not _ADK_APP_NAME.fullmatch(workdir.name):
+    return _adk_app_in(root, workdir)
+
+
+_UVICORN_TARGET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
+_UVICORN_VALUE_OPTIONS = frozenset(
+    {
+        "--app-dir",
+        "--backlog",
+        "--env-file",
+        "--fd",
+        "--forwarded-allow-ips",
+        "--h11-max-incomplete-event-size",
+        "--header",
+        "--host",
+        "--http",
+        "--interface",
+        "--lifespan",
+        "--limit-concurrency",
+        "--limit-max-requests",
+        "--log-config",
+        "--log-level",
+        "--loop",
+        "--port",
+        "--reload-delay",
+        "--reload-dir",
+        "--reload-exclude",
+        "--reload-include",
+        "--root-path",
+        "--ssl-ca-certs",
+        "--ssl-cert-reqs",
+        "--ssl-certfile",
+        "--ssl-ciphers",
+        "--ssl-keyfile",
+        "--ssl-keyfile-password",
+        "--ssl-version",
+        "--timeout-graceful-shutdown",
+        "--timeout-keep-alive",
+        "--uds",
+        "--workers",
+        "--ws",
+        "--ws-max-queue",
+        "--ws-max-size",
+        "--ws-per-message-deflate",
+        "--ws-ping-interval",
+        "--ws-ping-timeout",
+    }
+)
+_NOT_ADK = object()
+
+
+def _uvicorn_target(command: list[str]) -> tuple[str, str, str] | None:
+    """``(module, attr, app_dir)`` for a ``uvicorn`` launch, or None for any other command or ``--factory``."""
+    normalized = [str(item).strip() for item in command]
+    start: int | None = None
+    for index, token in enumerate(normalized):
+        if Path(token).name == "uvicorn" or (
+            token == "uvicorn" and index > 0 and normalized[index - 1] == "-m"
+        ):
+            start = index + 1
+            break
+    if start is None:
+        return None
+    rest = normalized[start:]
+    if "--factory" in rest:
+        return None
+    app_dir = "."
+    target: tuple[str, str] | None = None
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token == "--":
+            index += 1
+            if index < len(rest) and target is None and _UVICORN_TARGET_RE.fullmatch(rest[index]):
+                module, attr = rest[index].split(":", 1)
+                target = (module, attr)
+            break
+        if token.startswith("--app-dir="):
+            app_dir = token.partition("=")[2] or "."
+            index += 1
+            continue
+        if token == "--app-dir":
+            if index + 1 < len(rest):
+                app_dir = rest[index + 1] or "."
+                index += 2
+                continue
+            break
+        if token in _UVICORN_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        if target is None and _UVICORN_TARGET_RE.fullmatch(token):
+            module, attr = token.split(":", 1)
+            target = (module, attr)
+        index += 1
+    if target is None:
+        return None
+    return target[0], target[1], app_dir
+
+
+def _dotted_name(node: ast.expr) -> str | None:
+    parts: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    return ".".join(reversed(parts))
+
+
+def _as_path(value: Path | str, workdir: Path) -> Path:
+    if isinstance(value, Path):
+        return value
+    candidate = Path(value)
+    return candidate if candidate.is_absolute() else workdir / candidate
+
+
+def _eval_path_expr(
+    expr: ast.expr,
+    bindings: dict[str, ast.expr | None],
+    module_file: Path,
+    workdir: Path,
+    *,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> Path | str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        if expr.id == "__file__":
+            return module_file
+        if depth >= 5 or expr.id in seen:
             return None
-        return workdir.name
-    candidates = sorted(
-        path.name
-        for path in workdir.iterdir()
-        if path.is_dir()
-        and path.name not in _ignored_parts()
-        and _ADK_APP_NAME.fullmatch(path.name)
-        and _is_adk_app_directory(path, package=True)
+        bound = bindings.get(expr.id)
+        if not isinstance(bound, ast.expr):
+            return None
+        return _eval_path_expr(
+            bound,
+            bindings,
+            module_file,
+            workdir,
+            depth=depth + 1,
+            seen=seen | {expr.id},
+        )
+    if isinstance(expr, ast.Attribute) and expr.attr == "parent":
+        inner = _eval_path_expr(expr.value, bindings, module_file, workdir, depth=depth, seen=seen)
+        if inner is None:
+            return None
+        return _as_path(inner, workdir).parent
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        left = _eval_path_expr(expr.left, bindings, module_file, workdir, depth=depth, seen=seen)
+        right = _eval_path_expr(expr.right, bindings, module_file, workdir, depth=depth, seen=seen)
+        if left is None or right is None:
+            return None
+        return _as_path(left, workdir) / str(right)
+    if isinstance(expr, ast.Call):
+        dotted = _dotted_name(expr.func)
+        if dotted == "os.path.dirname" and len(expr.args) == 1 and not expr.keywords:
+            inner = _eval_path_expr(expr.args[0], bindings, module_file, workdir, depth=depth, seen=seen)
+            if inner is None:
+                return None
+            return _as_path(inner, workdir).parent
+        if dotted in {
+            "os.path.abspath",
+            "os.path.realpath",
+            "os.path.normpath",
+            "str",
+        } and len(expr.args) == 1 and not expr.keywords:
+            return _eval_path_expr(expr.args[0], bindings, module_file, workdir, depth=depth, seen=seen)
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"resolve", "absolute"} and not expr.args and not expr.keywords:
+            return _eval_path_expr(expr.func.value, bindings, module_file, workdir, depth=depth, seen=seen)
+        if dotted in {"os.path.join", "Path", "pathlib.Path"} and expr.args and not expr.keywords:
+            evaluated = [
+                _eval_path_expr(arg, bindings, module_file, workdir, depth=depth, seen=seen)
+                for arg in expr.args
+            ]
+            if any(part is None for part in evaluated):
+                return None
+            first = evaluated[0]
+            assert first is not None
+            current = _as_path(first, workdir)
+            for part in evaluated[1:]:
+                assert part is not None
+                current = current / str(part)
+            return current
+        if dotted in {"os.getenv", "os.environ.get"}:
+            # shortcut: assumes the contract does not set the named environment variable
+            default_expr: ast.expr | None = None
+            if len(expr.args) >= 2:
+                default_expr = expr.args[1]
+            else:
+                for kw in expr.keywords:
+                    if kw.arg == "default":
+                        default_expr = kw.value
+                        break
+            if default_expr is None:
+                return None
+            return _eval_path_expr(default_expr, bindings, module_file, workdir, depth=depth, seen=seen)
+    return None
+
+
+def _fast_api_agents_dir(module_file: Path, workdir: Path, attr: str) -> Path | None | object:
+    """Resolve ``agents_dir`` when ``module_file`` binds ``attr`` directly to
+    ``google.adk.cli.fast_api.get_fast_api_app(...)``; ``_NOT_ADK`` when it is not an ADK app,
+    ``None`` when it is ADK but ``agents_dir`` cannot be resolved statically (or ``url_prefix`` moves routes)."""
+    try:
+        tree = ast.parse(module_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return _NOT_ADK
+
+    func_names: set[str] = set()
+    mod_names: set[str] = set()
+    bindings: dict[str, ast.expr | None] = {}
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                bindings[local] = None
+                if node.module == "google.adk.cli.fast_api" and alias.name == "get_fast_api_app":
+                    func_names.add(local)
+                elif node.module == "google.adk.cli" and alias.name == "fast_api":
+                    mod_names.add(local)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                bindings[local] = None
+                if alias.name == "google.adk.cli.fast_api":
+                    mod_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id] = node.value
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name):
+                bindings[node.target.id] = node.value
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] = None
+
+    bound = bindings.get(attr)
+    if not isinstance(bound, ast.Call):
+        return _NOT_ADK
+    callee = _dotted_name(bound.func)
+    is_adk_call = callee in func_names or any(
+        callee == f"{mod}.get_fast_api_app" for mod in mod_names
     )
-    return candidates[0] if len(candidates) == 1 else None
+    if not is_adk_call:
+        return _NOT_ADK
+
+    agents_expr: ast.expr | None = bound.args[0] if bound.args else None
+    for kw in bound.keywords:
+        if kw.arg is None:
+            # **kwargs could carry url_prefix or override agents_dir dynamically.
+            return None
+        if kw.arg == "url_prefix":
+            if not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                return None
+        elif kw.arg == "agents_dir":
+            agents_expr = kw.value
+    if agents_expr is None:
+        return None
+    evaluated = _eval_path_expr(agents_expr, bindings, module_file, workdir)
+    if evaluated is None:
+        return None
+    return _as_path(evaluated, workdir)
+
+
+def _adk_server_app(root: Path, runtime: dict[str, Any]) -> str | None:
+    """``None`` when ``runtime`` is not an ADK server; ``""`` when it is ADK with no resolvable
+    single app; otherwise the resolved ADK app name."""
+    command = [str(item) for item in (runtime.get("command") or [])]
+    configured_workdir = str(runtime.get("workdir") or "")
+    if _is_adk_web_command(command):
+        return _adk_app_name(root, configured_workdir, command) or ""
+    target = _uvicorn_target(command)
+    if target is None:
+        return None
+    module, attr, app_dir = target
+    resolved_root = root.resolve()
+    configured = configured_workdir.strip()
+    workdir = (
+        (root / configured).resolve()
+        if configured not in {"", ".", "/"}
+        else resolved_root
+    )
+    if not workdir.is_relative_to(resolved_root) or not workdir.is_dir():
+        return None
+    base = (workdir / app_dir).resolve()
+    if not base.is_relative_to(resolved_root) or not base.is_dir():
+        return None
+    rel = Path(*module.split("."))
+    candidates = [
+        (base / rel).with_suffix(".py"),
+        base / rel / "__init__.py",
+    ]
+    module_file: Path | None = None
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(resolved_root) and resolved.is_file():
+            module_file = resolved
+            break
+    if module_file is None:
+        return None
+    agents_dir = _fast_api_agents_dir(module_file, workdir, attr)
+    if agents_dir is _NOT_ADK:
+        return None
+    if not isinstance(agents_dir, Path):
+        return ""
+    return _adk_app_in(root, agents_dir) or ""
+
+
+def framework_server_command(command: list[str]) -> bool:
+    """Cheap command-only check for commands that may be a framework server handled by this module."""
+    return (
+        _is_adk_web_command(command)
+        or _is_langgraph_server_command(command)
+        or _uvicorn_target(command) is not None
+    )
 
 
 # ADK loads only apps whose name is a Python identifier made of these characters.
@@ -247,10 +577,8 @@ def _adk_web_interface(root: Path, runtime: dict[str, Any]) -> dict[str, Any] | 
     """Compile ADK's documented web API into the generic JSON HTTP interface."""
 
     command = [str(item) for item in (runtime.get("command") or [])]
-    if not _is_adk_web_command(command):
-        return None
-    app_name = _adk_app_name(root, str(runtime.get("workdir") or ""), command)
-    if app_name is None:
+    app_name = _adk_server_app(root, runtime)
+    if not app_name:
         return None
     return _adk_interface_for(command, app_name)
 
@@ -288,14 +616,21 @@ def _adk_interface_for(command: list[str], app_name: str) -> dict[str, Any]:
 
 
 def _is_langgraph_server_command(command: list[str]) -> bool:
-    """Return whether argv starts the LangGraph development server (``langgraph dev``, by any path to the CLI).
-    ``langgraph up`` builds and runs a Docker image of the app, which a sandbox does not run."""
-
+    """Return whether argv starts the Python or JS LangGraph ``dev`` server, by any path to the CLI:
+    ``langgraph`` (Python) or ``langgraphjs`` (LangGraph.js, also run as its npm package
+    ``@langchain/langgraph-cli[@version]``). Both serve the same threads and runs API and support ``--port``
+    (recent versions also support ``--no-reload``). ``langgraph up`` builds and runs a Docker image of the app,
+    which a sandbox does not run."""
     normalized = [str(item).strip() for item in command]
-    return any(
-        Path(normalized[index]).name == "langgraph" and normalized[index + 1] == "dev"
-        for index in range(max(0, len(normalized) - 1))
-    )
+    for token, following in zip(normalized, normalized[1:]):
+        if following != "dev":
+            continue
+        if Path(token).name in {"langgraph", "langgraphjs"} or token.split("@")[:2] == [
+            "",
+            "langchain/langgraph-cli",
+        ]:
+            return True
+    return False
 
 
 def _langgraph_config_argument(command: list[str]) -> str | None:
@@ -518,38 +853,40 @@ def server_start_folder(root: Path, runtime: dict[str, Any], component: Path) ->
     return component
 
 
-def serves_port_option(command: list[str]) -> bool:
-    """Whether the command is a framework server that takes its port as ``--port``."""
-    return _is_adk_web_command(command) or _is_langgraph_server_command(command)
+def serves_port_option(root: Path, runtime: dict[str, Any]) -> bool:
+    """Whether ``runtime`` is a framework server that takes its port as ``--port``."""
+    command = [str(item) for item in (runtime.get("command") or [])]
+    return _is_langgraph_server_command(command) or _adk_server_app(root, runtime) is not None
 
 
 def server_app(source: Path, contract: dict[str, Any]) -> dict[str, str]:
-    """The ADK app a build resolves for an ``adk web`` runtime, as manifest metadata."""
+    """The ADK app a build resolves for an ADK server runtime, as manifest metadata."""
     runtime = contract.get("runtime")
     runtime = runtime if isinstance(runtime, dict) else {}
-    command = [str(item) for item in (runtime.get("command") or [])]
-    if not _is_adk_web_command(command):
+    app_name = _adk_server_app(source, runtime)
+    if app_name is None:
         return {}
-    app_name = _adk_app_name(source, str(runtime.get("workdir") or ""), command)
-    return {"adk_web_app": app_name or ""}
+    return {"adk_web_app": app_name}
 
 
 def server_interface_rewritten(sealed: dict[str, Any], metadata: dict[str, Any]) -> bool:
-    """Whether a chat ``adk web`` bundle seals an HTTP interface other than the one its
-    build derived from the app it resolved. A bundle that recorded no app predates that."""
+    """Whether a chat ADK server bundle seals an HTTP interface other than the one its
+    build derived from the app it resolved. An ``adk web`` bundle that recorded no app predates that."""
     runtime = sealed.get("runtime") or {}
     command = [str(item) for item in (runtime.get("command") or [])]
     interface = runtime.get("interface")
+    is_adk_cli = _is_adk_web_command(command)
     if (
         str(sealed.get("modality") or "").strip().lower() != "chat"
-        or not _is_adk_web_command(command)
+        or not (is_adk_cli or _uvicorn_target(command) is not None)
         or not isinstance(interface, dict)
         or str(interface.get("kind") or "").strip().lower() not in {"", "http"}
     ):
         return False
     app_name = metadata.get("adk_web_app")
     if not isinstance(app_name, str):
-        return True
+        # Missing metadata flags pre-metadata `adk web` bundles; plain uvicorn apps carry no key.
+        return is_adk_cli
     if not app_name:
         # With no resolvable app a build keeps the written interface too.
         return False

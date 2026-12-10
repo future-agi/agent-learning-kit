@@ -24,6 +24,10 @@ from fi.alk.bench.hosted_benchmark_entrypoint import (
 from fi.alk.bench.hosted_benchmark_entrypoint import (
     main as entrypoint_main,
 )
+from fi.alk.bench.public_benchmarks import (
+    export_public_benchmark_catalog,
+    list_public_benchmarks,
+)
 from fi.alk.bench.tau_world_runner import (
     WORLD_RUNTIME_TAU2_BENCH,
     WORLD_RUNTIME_TAU_BENCH,
@@ -506,12 +510,22 @@ def test_parity_action_fails_closed_without_real_upstream_source(
     assert rc_cat == 0
     cat_res = json.loads((cat_out / "result.json").read_text(encoding="utf-8"))
     assert cat_res["status"] == "completed"
-    assert {b["id"] for b in cat_res["benchmarks"]} == {
+    assert cat_res["action"] == "catalog"
+    assert cat_res["failure"] is None
+    expected_catalog = export_public_benchmark_catalog()
+    expected_ids = {s.id for s in list_public_benchmarks()}
+    exported_ids = {b["id"] for b in cat_res["benchmarks"]}
+    assert len(cat_res["benchmarks"]) == len(expected_ids)
+    assert exported_ids == expected_ids
+    assert cat_res["benchmarks"] == expected_catalog["benchmarks"]
+    assert {
         "tau-bench-retail",
         "tau-bench-airline",
         "tau2-bench",
         "terminal-bench",
-    }
+        "terminal-bench-2",
+        "swe-bench-verified",
+    }.issubset(exported_ids)
 
 
 def test_parity_action_live_checkout_and_error_exit_code_2(

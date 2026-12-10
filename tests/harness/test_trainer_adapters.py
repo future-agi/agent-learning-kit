@@ -243,8 +243,8 @@ def test_trl_environment_runs_an_episode_and_returns_its_reward() -> None:
     env = _trl_env(service)
     assert "Refund order" in env.reset(task="h1")
     assert json.loads(env.refund(order_id="ORD-1")) == {"refunded": True}
-    assert not hasattr(type(env), TERMINAL), (
-        "the terminal tool is called by get_reward, not by the model"
+    assert hasattr(type(env), TERMINAL), (
+        "the terminal tool is exposed to the model on the environment class"
     )
     assert env.get_reward() == 1.0
     assert service.paths()[-2:] == ["delete", "delete_session"]
@@ -293,7 +293,9 @@ def test_trl_refused_key_and_cancelled_run_reach_the_trainer() -> None:
         env.get_reward()
 
 
-def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> None:
+def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> (
+    None
+):
     from fi.alk.trainer import TrainerError
 
     service = Service()
@@ -301,7 +303,10 @@ def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample(
     env.reset(task="h1")
     service.refuse_call = (
         410,
-        {"error": "sandbox_isolation_unavailable", "message": "rebuild the E2B template"},
+        {
+            "error": "sandbox_isolation_unavailable",
+            "message": "rebuild the E2B template",
+        },
     )
     assert env.refund(order_id="ORD-1") == "error: the episode ended"
     with pytest.raises(TrainerError) as stopped:
@@ -630,7 +635,8 @@ def test_a_tool_whose_argument_is_a_python_keyword_is_skipped_with_a_warning() -
     with pytest.warns(UserWarning) as caught:
         cls = environment_factory(ENV, tools=tools, transport=Service(), **KEYS)
     assert hasattr(cls, "refund") and not hasattr(cls, "book")
-    assert len(caught) == 2
+    assert hasattr(cls, "class_")
+    assert len(caught) == 1
 
 
 def test_a_cap_above_the_org_limit_warns() -> None:

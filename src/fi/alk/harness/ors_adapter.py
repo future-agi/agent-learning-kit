@@ -78,7 +78,14 @@ _TERMINAL_DESCRIPTION = (
 )
 # The customer ending the conversation ends the episode, either way it ended.
 # A conversation that ended on a line to the customer: they left, or it ran out of turns.
-_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
+_CONVERSATION_OVER = frozenset(
+    {
+        EndReason.CUSTOMER_DONE,
+        EndReason.CUSTOMER_GAVE_UP,
+        EndReason.STEP_LIMIT,
+        EndReason.SIMULATOR_FAILED,
+    }
+)
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
@@ -245,10 +252,11 @@ def tasks_response(env_name: str, handles: list[str]) -> dict[str, Any]:
 
 
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
-    """The prompt as ORS Blocks. Text only here; the spec also allows base64 images."""
+    """The prompt as ORS Blocks (text plus any multimodal image/DOM blocks on CUA episodes)."""
     # An episode with a customer has no prompt of its own: the customer's opening is the first block.
     blocks: list[dict[str, Any]] = [{"type": "text", "text": observation.prompt}] if observation.prompt else []
     blocks.extend({"type": "text", "text": message} for message in observation.messages)
+    blocks.extend(dict(block) for block in getattr(observation, "blocks", ()))
     return blocks
 
 
@@ -386,7 +394,7 @@ def tools_response(
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
         raise UnknownToolFormat(fmt)
-    listing = _ors_tools_response(tools)
+    listing = ors_tools_response(tools)
     if fmt == "ors":
         return listing
     terminal = listing["terminal_tool"]
@@ -446,7 +454,7 @@ def _with_speech(
     return shaped
 
 
-def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+def ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
@@ -802,19 +810,33 @@ def _run_tool(
     try:
         receipt = episode.step(action_id=action_id, tool=name, arguments=arguments)
     except EpisodeClosed as exc:
+        if not session.finished and episode.observe().end_reason is EndReason.STEP_LIMIT:
+            return _finish(session, episode, grade, [{"type": "text", "text": str(exc)}])
         return run_tool_error(str(exc), "episode_finished")
     except ToolNotPermitted as exc:
         return run_tool_error(str(exc), "input_validation" if name in published else "not_found")
 
     public = receipt.public
     if not public.ok:
+        if episode.observe().end_reason in _CONVERSATION_OVER:
+            return _finish(
+                session,
+                episode,
+                grade,
+                [{"type": "text", "text": refusal_error(name, public.error)}],
+            )
         return run_tool_error(refusal_error(name, public.error))
-    blocks = [{"type": "text", "text": json.dumps(public.output)}]
+    blocks = (
+        [dict(block) for block in public.blocks]
+        if getattr(public, "blocks", ())
+        else [{"type": "text", "text": json.dumps(public.output)}]
+    )
     if episode.observe().end_reason in _CONVERSATION_OVER:
         # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
-    return run_tool_success(blocks)
+    step_reward = getattr(public, "step_reward", None)
+    return run_tool_success(blocks, reward=step_reward)
 
 
 def _finish(

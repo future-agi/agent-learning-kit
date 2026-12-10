@@ -805,3 +805,18 @@ def test_grade_parts_reads_check_before_judge(built):
     decision, parts = releases.grade_parts(ep)
     assert parts["order_cancelled_as_requested"] is True
     assert decision.sub_goals["order_cancelled_as_requested"] is False
+
+
+def test_bundle_releases_wires_step_limit(built):
+    releases = BundleReleases([(built / "environment", built / "suite")], customer=_scripted(), judge=_Judge())
+    ep_default = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    scenario = releases._release(ENV).scenarios[TASK]
+    expected = max(25, scenario.max_turns * 6)
+    assert ep_default.step_limit == expected
+    ep_default.close()
+
+    # Verify small max_turns clamps to the 25-step minimum and default 10 -> 60.
+    from fi.alk.harness.episode_driver import default_step_limit
+
+    assert default_step_limit(10) == 60
+    assert default_step_limit(2) == 25

@@ -48,8 +48,8 @@ HELPERS = {"chat_model": MODEL_HELPER, "client": CLIENT}
 PLAIN = "def main():\n    return 1\n"
 COMMIT = "AB" * 20
 # Plain code outside the side folders and one client inside them: the walk lists only a side
-# agent, so the model is asked.
-SIDE_ONLY = {"app/main.py": PLAIN, "tests/test_bot.py": CLIENT}
+# agent, so the model is asked. A test file is never an agent, so the client is an example.
+SIDE_ONLY = {"app/main.py": PLAIN, "examples/bot.py": CLIENT}
 AI_SENTENCE = "Found by the AI step, not by the code check."
 
 
@@ -391,6 +391,20 @@ def test_an_upload_gives_one_agent_at_the_root(tmp_path) -> None:
     assert document["commit_sha"] == COMMIT.lower()
 
 
+def test_an_upload_zipped_on_macos_is_not_truncated(tmp_path) -> None:
+    source = _write(tmp_path / "source", {"agent/graph.py": GRAPH})
+    (source / "agent" / "._graph.py").write_bytes(
+        b"\x00\x05\x16\x07\x00\x02\x00\x00\xff\xfe"
+    )
+
+    assert _scan(_job("archive"), source, tmp_path / "upload") == 0
+
+    document = _agents(tmp_path / "upload")
+    assert document["status"] == "found"
+    assert _entries(document) == ["agent/graph.py"]
+    assert document["truncated"] is False
+
+
 def test_an_uploads_ai_row_is_at_the_root(tmp_path, ai) -> None:
     source = _write(tmp_path / "source", {"svc/main.py": PLAIN, "svc/bot.py": PLAIN})
     ai.outcome = _outcome("pairs", [("svc", "svc/main.py"), ("svc", "svc/bot.py")])
@@ -413,7 +427,7 @@ def test_the_ai_runs_unless_an_agent_is_found_outside_side_folders(tmp_path, mon
     monkeypatch.setattr(agent_scan, "CLOCK", 1000.0)
     assert _scan(_job(), side_only, tmp_path / "out-1000") == 0
     assert [call["seconds"] for call in ai.calls] == [600.0]
-    assert "test_bot" not in ai.calls[0]["hints"]
+    assert "examples" not in ai.calls[0]["hints"]
 
     ai.calls.clear()
     monkeypatch.setattr(agent_scan, "CLOCK", 500.0)
@@ -433,7 +447,7 @@ def test_the_ai_runs_unless_an_agent_is_found_outside_side_folders(tmp_path, mon
     assert ai.calls == []
     assert "bot/graph.py" in _entries(_agents(tmp_path / "out-found"))
 
-    only_side = _write(tmp_path / "only-side", {"tests/test_bot.py": CLIENT})
+    only_side = _write(tmp_path / "only-side", {"examples/bot.py": CLIENT})
     assert _scan(_job(), only_side, tmp_path / "out-only-side") == 0
     assert ai.calls == []
 
@@ -459,13 +473,14 @@ def test_hints_carry_no_path(tmp_path, monkeypatch, ai) -> None:
 
 
 def test_side_rows_and_ai_rows_together_keep_fifty(tmp_path, checker, ai) -> None:
-    files = {f"tests/test_bot_{index:02d}.py": CLIENT for index in range(30)}
+    files = {f"examples/bot_{index:02d}.py": CLIENT for index in range(30)}
     files.update({f"ai/bot_{index:02d}.py": PLAIN for index in range(30)})
     source = _write(tmp_path / "source", files)
     # The last pair repeats a walk entry under a different folder.
     ai.outcome = _outcome(
         "pairs",
-        [("ai", f"ai/bot_{index:02d}.py") for index in range(30)] + [("", "tests/test_bot_00.py")],
+        [("ai", f"ai/bot_{index:02d}.py") for index in range(30)]
+        + [("", "examples/bot_00.py")],
     )
 
     assert _scan(_job(), source, tmp_path / "out") == 0
@@ -473,8 +488,10 @@ def test_side_rows_and_ai_rows_together_keep_fifty(tmp_path, checker, ai) -> Non
     document = _agents(tmp_path / "out")
     assert len(document["agents"]) == 50
     assert document["truncated"] is True
-    repeated = [agent for agent in document["agents"] if agent["entry"] == "tests/test_bot_00.py"]
-    assert [agent["subfolder"] for agent in repeated] == ["tests"]
+    repeated = [
+        agent for agent in document["agents"] if agent["entry"] == "examples/bot_00.py"
+    ]
+    assert [agent["subfolder"] for agent in repeated] == ["examples"]
     assert AI_SENTENCE not in repeated[0]["evidence"]
     # 30 walk rows and 30 new AI rows; the repeated entry is never checked.
     assert len(checker.calls) == 60
@@ -482,16 +499,16 @@ def test_side_rows_and_ai_rows_together_keep_fifty(tmp_path, checker, ai) -> Non
 
 def test_a_walk_row_beats_an_ai_row_for_the_same_entry(tmp_path, checker, ai) -> None:
     source = _write(tmp_path / "source", SIDE_ONLY)
-    ai.outcome = _outcome("pairs", [("", "tests/test_bot.py")])
+    ai.outcome = _outcome("pairs", [("", "examples/bot.py")])
 
     assert _scan(_job(), source, tmp_path / "out") == 0
 
     document = _agents(tmp_path / "out")
     assert len(ai.calls) == 1
-    assert _entries(document) == ["tests/test_bot.py"]
-    assert document["agents"][0]["subfolder"] == "tests"
+    assert _entries(document) == ["examples/bot.py"]
+    assert document["agents"][0]["subfolder"] == "examples"
     assert AI_SENTENCE not in document["agents"][0]["evidence"]
-    assert checker.calls == ["tests"]
+    assert checker.calls == ["examples"]
 
 
 def test_a_crash_after_the_ai_step_keeps_what_was_paid_for(
@@ -506,7 +523,7 @@ def test_a_crash_after_the_ai_step_keeps_what_was_paid_for(
 
     document = _agents(tmp_path / "broken-check")
     assert document["status"] == "found"
-    assert sorted(_entries(document)) == ["app/main.py", "tests/test_bot.py"]
+    assert sorted(_entries(document)) == ["app/main.py", "examples/bot.py"]
     assert document["truncated"] is True
     paid = next(agent for agent in document["agents"] if agent["entry"] == "app/main.py")
     assert paid["framework"]["name"] == "unknown"
@@ -523,7 +540,7 @@ def test_a_crash_after_the_ai_step_keeps_what_was_paid_for(
         assert _scan(_job(), source, tmp_path / "describe") == 0
 
     document = _agents(tmp_path / "describe")
-    assert (document["status"], _entries(document)) == ("found", ["tests/test_bot.py"])
+    assert (document["status"], _entries(document)) == ("found", ["examples/bot.py"])
     assert document["truncated"] is True
 
     real_write = agent_scan.write_agents_json
@@ -578,7 +595,7 @@ def test_a_model_error_with_walk_rows_keeps_them(tmp_path, ai, retryable) -> Non
     assert _scan(_job(), with_rows, tmp_path / "out-rows") == 0
 
     document = _agents(tmp_path / "out-rows")
-    assert (document["status"], _entries(document)) == ("found", ["tests/test_bot.py"])
+    assert (document["status"], _entries(document)) == ("found", ["examples/bot.py"])
     assert document["truncated"] is True
     assert not (tmp_path / "out-rows" / "failure.json").exists()
 
@@ -852,21 +869,21 @@ def test_an_uploads_crash_after_the_ai_step_still_writes_one_row(tmp_path, check
 
 
 def test_an_upload_with_only_side_rows_keeps_the_walks_row(tmp_path, ai) -> None:
-    source = _write(tmp_path / "source", {**SIDE_ONLY, "tests/test_other.py": PLAIN})
-    ai.outcome = _outcome("pairs", [("tests", "tests/test_other.py")])
+    source = _write(tmp_path / "source", {**SIDE_ONLY, "examples/other.py": PLAIN})
+    ai.outcome = _outcome("pairs", [("examples", "examples/other.py")])
 
     assert _scan(_job("archive"), source, tmp_path / "out") == 0
 
     document = _agents(tmp_path / "out")
     assert len(ai.calls) == 1
-    assert _entries(document) == ["tests/test_bot.py"]
+    assert _entries(document) == ["examples/bot.py"]
     assert document["agents"][0]["subfolder"] == ""
     assert document["truncated"] is True
 
 
 def test_hints_count_an_uploads_other_side_files(tmp_path) -> None:
     walk = _walk(
-        agents=(_candidate("tests/test_bot.py", ""),),
+        agents=(_candidate("examples/bot.py", ""),),
         upload_others=2,
         upload_others_side=2,
         unread_files=0,
@@ -992,9 +1009,13 @@ def test_an_uploads_model_row_in_a_side_folder_loses_to_a_python_client(tmp_path
 
 
 @pytest.mark.parametrize("helper", sorted(HELPERS))
-def test_hints_count_the_model_helpers_outside_side_folders(tmp_path, ai, helper) -> None:
+def test_hints_count_the_model_helpers_outside_side_folders(
+    tmp_path, ai, helper
+) -> None:
     source = _write(
-        tmp_path / "source", {**_beside_a_script_agent(helper), "tests/test_bot.py": CLIENT}
+        # A framework agent, so the side row stays beside the helper outside side folders.
+        tmp_path / "source",
+        {**_beside_a_script_agent(helper), "examples/bot.py": GRAPH},
     )
 
     assert _read_mode("github", source, tmp_path / "out") == 0
@@ -1011,7 +1032,7 @@ def test_an_uploads_hints_count_each_unlisted_file_where_it_sits(tmp_path, ai) -
         "a/one.py": CLIENT,
         "b/two.py": CLIENT,
         "c/three.py": MODEL_HELPER,
-        "tests/test_four.py": CLIENT,
+        "examples/four.py": GRAPH,
         "web/agent.ts": SCRIPT_AGENT,
     }
     source = _write(tmp_path / "source", files)
@@ -1118,7 +1139,7 @@ def test_every_hazard_look_gets_the_scans_one_memo_and_its_deadline(
     end = time.monotonic()
     assert len(ai.calls) == 1
     # The walk's side row first, then each row the model found.
-    assert [subfolder for subfolder, _, _ in looks] == ["tests", "app", "web"]
+    assert [subfolder for subfolder, _, _ in looks] == ["examples", "app", "web"]
     memo = looks[0][2]
     assert isinstance(memo, dict)
     assert all(hazards is memo for _, _, hazards in looks)
