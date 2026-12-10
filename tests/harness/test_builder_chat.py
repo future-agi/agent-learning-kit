@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -521,6 +522,10 @@ def test_write_variations_skill_is_indexed_and_loads_without_write_scenarios(tmp
     text = reply["content"][0]["text"]
     assert len(text.splitlines()) <= 80
     assert "aim_for" in text and "scenario_writer" in text and "save_changes" in text
+    assert "variations=True" in text
+    aim_for_calls = re.findall(r"aim_for\([^)]*\)", text)
+    assert aim_for_calls and all("variations=True" in call for call in aim_for_calls)
+    assert "reuse" in text.lower()
     assert "## Before you submit" not in text
     assert "What a scenario is" not in text
 
