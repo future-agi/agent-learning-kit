@@ -638,18 +638,17 @@ _TRAILING_REQ_OPTION = re.compile(r"\s+(?:--[A-Za-z]|-C(?:\s|=|$)).*$")
 _MAX_REQUIREMENTS_DEPTH = 16
 _MAX_REQUIREMENTS_FILES = 100
 _MAX_REQUIREMENTS_FILE_BYTES = 1024 * 1024
-_PATH_OPTION_FLAGS = (
+_PATH_OPTION_FLAGS: tuple[tuple[str | None, str, str], ...] = (
     ("-e", "--editable", "requirement"),
     ("-r", "--requirement", "include"),
     ("-c", "--constraint", "include"),
     ("-f", "--find-links", "find_links"),
+    ("-i", "--index-url", "find_links"),
+    (None, "--pypi-url", "find_links"),
+    (None, "--extra-index-url", "find_links"),
 )
 _OTHER_VALUE_OPTIONS = frozenset(
     {
-        "-i",
-        "--index-url",
-        "--pypi-url",
-        "--extra-index-url",
         "--no-binary",
         "--only-binary",
         "--trusted-host",
@@ -702,7 +701,6 @@ def _walk_requirements_graph(
     resolve_file: Callable[[Path], tuple[Path, Path] | None],
     on_line: Callable[[Path, Path, str], list[Path]],
     allow_cycles: bool = False,
-    read_errors: str = "strict",
 ) -> None:
     """Walk a requirements.txt include graph with shared limits, cycle handling, and line parsing."""
     visited: set[Path] = set()
@@ -729,7 +727,7 @@ def _walk_requirements_graph(
         visited.add(key)
         active.add(key)
         try:
-            text = disk_path.read_text(encoding="utf-8", errors=read_errors)
+            text = disk_path.read_text(encoding="utf-8", errors="replace")
             for line in _requirements_logical_lines(text):
                 for child in on_line(ref, key, line):
                     visit(child, depth + 1)
@@ -741,19 +739,25 @@ def _walk_requirements_graph(
 
 
 def _split_requirement_tokens(line: str) -> list[str]:
+    # Normalize Windows path separators (preserving POSIX `\ ` space escapes) so POSIX
+    # shlex keeps `--flag='a b.txt'` intact without stripping Windows backslashes.
+    normalized = re.sub(r"\\(?! )", "/", line)
     try:
-        return shlex.split(line, posix=False)
+        return shlex.split(normalized, posix=True)
     except ValueError:
-        return line.split()
+        try:
+            return shlex.split(normalized, posix=False)
+        except ValueError:
+            return normalized.split()
 
 
 def _match_path_option_flag(
     parts: list[str], index: int
 ) -> tuple[str, str | None, int] | None:
-    """Match a ``-e``/``-r``/``-c``/``-f`` (or long) option at ``parts[index]``."""
+    """Match a ``-e``/``-r``/``-c``/``-f``/``-i`` (or long) option at ``parts[index]``."""
     token = parts[index]
     for short, long_opt, kind in _PATH_OPTION_FLAGS:
-        if token in {short, long_opt}:
+        if token == long_opt or (short is not None and token == short):
             value = (
                 _strip_matching_quotes(parts[index + 1])
                 if index + 1 < len(parts)
@@ -764,7 +768,8 @@ def _match_path_option_flag(
             value = _strip_matching_quotes(token.partition("=")[2])
             return kind, (value or None), index + 1
         if (
-            token.startswith(short)
+            short is not None
+            and token.startswith(short)
             and not token.startswith("--")
             and len(token) > len(short)
         ):
@@ -987,7 +992,6 @@ def python_requirements_root(source: Path, component: Path) -> Path:
         resolve_file=_resolve_req_file,
         on_line=_handle_line,
         allow_cycles=True,
-        read_errors="replace",
     )
     return root
 
@@ -1642,15 +1646,23 @@ def _context_excludes(
 
 
 def _context_path_excluded(relative: Path, exclusions: tuple[str, ...]) -> bool:
-    def matches(value: str) -> bool:
-        return relative.match(value) or (
-            value.startswith("**/") and relative.match(value.removeprefix("**/"))
-        )
+    def matches(path: Path, value: str) -> bool:
+        if path.match(value):
+            return True
+        if value.startswith("**/"):
+            return matches(path, value.removeprefix("**/"))
+        if "/**/" in value:
+            head, _, tail = value.partition("/**/")
+            head_path = Path(head)
+            if head and path.is_relative_to(head_path):
+                sub = path.relative_to(head_path)
+                return matches(sub, tail) or matches(sub, f"**/{tail}")
+        return False
 
     return any(
         relative == Path(value)
         or Path(value) in relative.parents
-        or ("*" in value and matches(value))
+        or ("*" in value and matches(relative, value))
         for value in exclusions
     )
 

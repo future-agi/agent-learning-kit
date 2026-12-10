@@ -17,6 +17,7 @@ from fi.alk.harness.bundle_author_v2 import (
 )
 from fi.alk.harness.generated_runtime import (
     GeneratedRuntimeError,
+    _context_path_excluded,
     _copy_sanitized_context,
     python_requirements_root,
     python_workspace_root,
@@ -77,6 +78,9 @@ def test_mcp_agent_file_uri_widens_to_repo_root(tmp_path: Path) -> None:
         "--find-links ../../../wheels",
         "--find-links=../../../wheels",
         "--no-index -f ../../../wheels",
+        "-i ../../../idx",
+        "--index-url ../../../idx",
+        "--extra-index-url file://../../../idx",
     ],
 )
 def test_relative_parent_requirement_variants_widen_to_repo_root(
@@ -485,6 +489,88 @@ def test_percent_encoding_applies_to_file_uris_not_plain_paths(tmp_path: Path) -
     # Plain paths are not URL-decoded: `%2e%2e` is a literal name, not `..`.
     (sub / "requirements.txt").write_text("-e ./%2e%2e/pkg\n", encoding="utf-8")
     assert python_requirements_root(repo, sub) == sub.resolve()
+
+
+def test_quoted_option_path_with_spaces_widens_root(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    reqs = repo / "reqs"
+    reqs.mkdir()
+    (reqs / "my constraints.txt").write_text("anthropic>=0.40\n", encoding="utf-8")
+    (sub / "requirements.txt").write_text(
+        "--constraint='../../reqs/my constraints.txt'\n", encoding="utf-8"
+    )
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+
+@pytest.mark.parametrize("pattern", ["**/*.secret", "*.secret"])
+def test_widened_requirements_root_glob_context_excludes_filter_entire_staged_tree(
+    tmp_path: Path, pattern: str
+) -> None:
+    from test_bundle_author_v2 import _authoring, _job
+
+    # Direct check that prefixed `**/` globs match both direct children and nested paths.
+    assert _context_path_excluded(
+        Path("examples/basic/mcp_basic_agent/y.secret"),
+        ("examples/basic/mcp_basic_agent/**/*.secret",),
+    )
+    assert _context_path_excluded(
+        Path("examples/basic/mcp_basic_agent/nested/z.secret"),
+        ("examples/basic/mcp_basic_agent/**/*.secret",),
+    )
+
+    repo, sub = _write_mcp_agent_repo(
+        tmp_path / "repo",
+        "mcp-agent @ file://../../../\n",
+    )
+    (repo / "notes.secret").write_text("root secret\n", encoding="utf-8")
+    other = repo / "examples" / "other"
+    other.mkdir(parents=True)
+    (other / "x.secret").write_text("sibling secret\n", encoding="utf-8")
+    (sub / "y.secret").write_text("subfolder direct secret\n", encoding="utf-8")
+    (sub / "nested").mkdir()
+    (sub / "nested" / "z.secret").write_text("subfolder nested secret\n", encoding="utf-8")
+
+    authoring = _authoring(tmp_path / "auth")
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "version": "3.12",
+                    "execution": "native",
+                    "source_subfolder": "examples/basic/mcp_basic_agent",
+                    "workdir": "examples/basic/mcp_basic_agent",
+                    "command": ["python", "main.py"],
+                    "context_excludes": [pattern],
+                    "interface": {
+                        "kind": "callable",
+                        "entrypoint": "main:agent_callback",
+                    },
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "bundle"
+    job = _job(connector="auto").model_copy(
+        update={
+            "source": _job(connector="auto").source.model_copy(
+                update={"subfolder": "examples/basic/mcp_basic_agent"}
+            )
+        }
+    )
+    author_bundle_v2(source=repo, job=job, authoring=authoring, output=bundle)
+    staged = bundle / "generated" / "source" / "agent"
+    assert not (staged / "notes.secret").exists()
+    assert not (staged / "examples" / "other" / "x.secret").exists()
+    assert not (staged / "examples" / "basic" / "mcp_basic_agent" / "y.secret").exists()
+    assert not (staged / "examples" / "basic" / "mcp_basic_agent" / "nested" / "z.secret").exists()
+    assert (staged / "pyproject.toml").is_file()
 
 
 def test_plan_python_widens_requirements_context_and_wraps_build_commands(tmp_path: Path) -> None:

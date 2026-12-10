@@ -7209,15 +7209,19 @@ def _package_process_sources(
             matches = root.glob(path) if "*" in path else (root / path,)
             return any(match.exists() or match.is_symlink() for match in matches)
 
-        if process.requirements_widened and declared_component != component:
-            # Prefer the declared subfolder when a requirements-widened build root shares an
-            # excluded name (e.g. `data` or `src`), falling back to repository-relative excludes.
+        if process.requirements_widened:
+            # Prefer the declared subfolder for plain colliding names (e.g. `data` or `src`)
+            # when the build root widened for requirements.txt; route glob patterns to both
+            # levels when matched so `*.secret` / `**/*.secret` still filters the widened tree.
             # Existing uv/Node workspace layouts keep repository-root-first precedence below.
             component_excludes = tuple(
                 path for path in runtime_excludes if exists_from(declared_component, path)
             )
             workspace_excludes = tuple(
-                path for path in runtime_excludes if path not in component_excludes
+                path
+                for path in runtime_excludes
+                if path not in component_excludes
+                or ("*" in path and exists_from(component, path))
             )
         else:
             workspace_excludes = tuple(
