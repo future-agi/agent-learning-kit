@@ -20,10 +20,12 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import mimetypes
 import os
+import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -239,6 +241,98 @@ def _direct_access_name(path: str) -> str:
     return SITE_DIRECT_ACCESS
 
 
+_EXACT_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _schema_types(prop: Mapping[str, Any]) -> set[str]:
+    types: set[str] = set()
+    raw_type = prop.get("type")
+    if isinstance(raw_type, str):
+        types.add(raw_type)
+    elif isinstance(raw_type, (list, tuple)):
+        for item in raw_type:
+            if isinstance(item, str):
+                types.add(item)
+    for branch_key in ("anyOf", "oneOf"):
+        branches = prop.get(branch_key)
+        if isinstance(branches, (list, tuple)):
+            for branch in branches:
+                if isinstance(branch, Mapping):
+                    types.update(_schema_types(branch))
+    return types
+
+
+def _find_tool_properties(world: WorldTools, tool_name: str) -> Mapping[str, Any] | None:
+    candidates: list[Any] = list(getattr(world, "environment_tools", ()) or ())
+    if not candidates and hasattr(world, "tools") and callable(world.tools):
+        try:
+            candidates = list(world.tools() or ())
+        except Exception:  # noqa: BLE001
+            candidates = []
+    for tool_def in candidates:
+        name = (
+            tool_def.get("name")
+            if isinstance(tool_def, Mapping)
+            else getattr(tool_def, "name", None)
+        )
+        if name != tool_name:
+            continue
+        params = (
+            tool_def.get("parameters")
+            if isinstance(tool_def, Mapping)
+            else getattr(tool_def, "parameters", None)
+        )
+        if isinstance(params, Mapping):
+            props = params.get("properties")
+            if isinstance(props, Mapping):
+                return props
+    return None
+
+
+def _coerce_form_string(value: str, types: set[str]) -> Any:
+    if not types or "string" in types:
+        return value
+    stripped = value.strip()
+    if not stripped:
+        return value
+    if "integer" in types and _EXACT_INT_RE.fullmatch(stripped):
+        return int(stripped)
+    if "number" in types:
+        try:
+            num = float(stripped)
+        except ValueError:
+            num = math.nan
+        if math.isfinite(num):
+            return int(stripped) if _EXACT_INT_RE.fullmatch(stripped) else num
+    if "boolean" in types:
+        lower = stripped.lower()
+        if lower == "true":
+            return True
+        if lower == "false":
+            return False
+    return value
+
+
+def _coerce_form_arguments(
+    world: WorldTools, tool_name: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    """Losslessly coerce string form values to declared integer/number/boolean parameter types.
+
+    Invalid strings (e.g. ``"0.5"`` or ``"abc"`` for an ``integer`` field) are left untouched so
+    strict JSON Schema validation inside ``WorldTools.call`` still refuses them.
+    """
+    props = _find_tool_properties(world, tool_name)
+    if not props:
+        return arguments
+    coerced: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if isinstance(value, str) and key in props and isinstance(props[key], Mapping):
+            coerced[key] = _coerce_form_string(value, _schema_types(props[key]))
+        else:
+            coerced[key] = value
+    return coerced
+
+
 def build_app(
     world: WorldTools,
     *,
@@ -305,7 +399,10 @@ def build_app(
                 {"ok": False, "error": "Request body must be a JSON object."},
                 status_code=400,
             )
-        outcome = await anyio.to_thread.run_sync(lambda: world.call(tool, arguments))
+        coerced_arguments = _coerce_form_arguments(world, tool, arguments)
+        outcome = await anyio.to_thread.run_sync(
+            lambda: world.call(tool, coerced_arguments)
+        )
         if outcome.status == "ok":
             return JSONResponse({"ok": True, "result": outcome.result}, status_code=200)
         status_code = _ERROR_STATUS.get(outcome.status, 500)

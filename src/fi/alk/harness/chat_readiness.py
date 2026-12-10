@@ -12,6 +12,10 @@ from uuid import uuid4
 
 from fi._diagnostics import _SECRET_FIELD, sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
+from fi.simulate.agent.wrappers.http import (
+    _SINGLE_STRING_TEMPLATE_HINT,
+    _STRING_TYPE_ERROR_MARKERS,
+)
 
 from .chat_transport import create_chat_wrapper
 from .diagnostics import HarnessDiagnostic
@@ -82,6 +86,23 @@ def _reached_world(call):
     return code == "world_rule" or (code in _WORKER_LIMIT_REFUSALS and bool(getattr(call, "worker_id", "")))
 
 
+def _enrich_422_detail(trace, detail: str) -> str:
+    if trace.get("status_code") != 422:
+        return detail
+    excerpt = str(trace.get("response_excerpt") or "").strip()
+    if excerpt and detail.strip() == "HTTP target returned status 422":
+        snippet = " ".join(excerpt.split())[:500]
+        detail = f"HTTP target returned status 422: {snippet}"
+    searchable = f"{detail}\n{excerpt}".lower()
+    if (
+        any(marker in searchable for marker in _STRING_TYPE_ERROR_MARKERS)
+        and "{{new_message_content}}" not in detail
+        and "{{user_message}}" not in detail
+    ):
+        detail = f"{detail}. {_SINGLE_STRING_TEMPLATE_HINT}"
+    return detail
+
+
 def _usable_tool_call(call):
     function = call.get("function") if isinstance(call.get("function"), dict) else {}
     name = call.get("name") or function.get("name")
@@ -110,6 +131,7 @@ async def probe_chat_ingress(
     scenario_key=None,
     timeout=120.0,
     local_auth_values=None,
+    headers=None,
 ):
     from .authoring_runtime_validation import RuntimeValidationError
 
@@ -139,6 +161,7 @@ async def probe_chat_ingress(
             total_timeout=timeout,
             secret_values=secret_values,
             local_auth_values=local_auth_values,
+            headers=headers,
         )
         response = await wrapper.call(
             AgentInput(
@@ -180,6 +203,7 @@ async def probe_chat_ingress(
                 if not valid_tools
                 else "Chat returned no text or tool calls"
             )
+            detail = _enrich_422_detail(trace, str(detail))
             if code == "chat_ingress_timeout":
                 detail = f"Chat ingress request timed out with a {timeout:g}s deadline"
             excerpt = trace.get("response_excerpt")

@@ -1,7 +1,7 @@
 # Desktop / Computer-Use sandbox image layered on top of Dockerfile.hosted.
 # Pass --build-arg ALK_HOSTED_BASE_IMAGE=<immutable-digest-image> (set by scripts/e2b-template.py --surface desktop).
 ARG ALK_HOSTED_BASE_IMAGE
-FROM ${ALK_HOSTED_BASE_IMAGE:?ALK_HOSTED_BASE_IMAGE must be set to a pinned hosted image digest}
+FROM ${ALK_HOSTED_BASE_IMAGE}
 
 USER root
 ARG DEBIAN_FRONTEND=noninteractive
