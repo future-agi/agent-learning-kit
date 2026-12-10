@@ -1347,17 +1347,19 @@ class WeightSyncCallback(_TrainerCallback):
 
 
 class ZeroStdStopCallback(_TrainerCallback):
-    """Stop training after N consecutive rounds where ``frac_reward_zero_std >= threshold``."""
+    """Opt-in callback to stop training after N consecutive rounds where ``frac_reward_zero_std >= threshold``."""
 
     def __init__(
         self,
         consecutive_rounds: int = 3,
         threshold: float = 0.9,
         *,
+        warmup_steps: int = 0,
         on_stop: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.consecutive_rounds = max(1, int(consecutive_rounds))
         self.threshold = float(threshold)
+        self.warmup_steps = max(0, int(warmup_steps))
         self.on_stop = on_stop
         self.streak = 0
         self.stopped_at_step: int | None = None
@@ -1373,11 +1375,13 @@ class ZeroStdStopCallback(_TrainerCallback):
     ) -> None:
         if not logs or "frac_reward_zero_std" not in logs or logs["frac_reward_zero_std"] is None:
             return
+        step = int(getattr(state, "global_step", 0) or 0)
+        if step < self.warmup_steps:
+            return
         val = float(logs["frac_reward_zero_std"])
         if val >= self.threshold:
             self.streak += 1
             if self.streak >= self.consecutive_rounds:
-                step = int(getattr(state, "global_step", 0) or 0)
                 reason = (
                     f"stopped at step {step}: {self.streak} consecutive rounds with "
                     f"frac_reward_zero_std >= {self.threshold}"
@@ -1476,7 +1480,8 @@ def run_nograd_parity_check(
     batch_size: int | None = None,
     pass_threshold: float = 0.6,
     baseline_pass_rate: float | None = None,
-    max_rate_diff: float = 0.15,
+    max_rate_diff: float | None = None,
+    min_graded: int | None = None,
     max_completion_length: int | None = None,
 ) -> dict[str, Any]:
     """Run ``num_tasks`` training tasks through ``rollout_func`` with no gradient to verify eval parity."""
@@ -1530,9 +1535,21 @@ def run_nograd_parity_check(
 
     rate_diff: float | None = None
     parity_ok: bool | None = None
+    required_graded = (
+        max(1, int(min_graded)) if min_graded is not None else max(1, n // 2)
+    )
     if baseline_pass_rate is not None:
-        rate_diff = abs(pass_rate - float(baseline_pass_rate))
-        parity_ok = rate_diff <= max_rate_diff
+        baseline = float(baseline_pass_rate)
+        rate_diff = abs(pass_rate - baseline)
+        if graded < required_graded:
+            parity_ok = False
+        else:
+            tol = (
+                float(max_rate_diff)
+                if max_rate_diff is not None
+                else min(0.15, max(0.02, 0.5 * baseline))
+            )
+            parity_ok = rate_diff <= tol
 
     return {
         "num_tasks": n,
@@ -1578,7 +1595,7 @@ def _get_grpo_trainer_class() -> type:
             environment_factory: Any = None,
             rollout_func: Any = None,
             reward_funcs: Any = None,
-            zero_std_stop_rounds: int | None = 3,
+            zero_std_stop_rounds: int | None = None,
             zero_std_threshold: float = 0.9,
             **kwargs: Any,
         ) -> None:
