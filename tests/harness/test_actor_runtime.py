@@ -1415,7 +1415,7 @@ def test_an_actor_holding_a_credential_is_refused_when_added_or_edited(tmp_path,
     assert out.get("is_error") and f"{field} holds a credential" in text and _AWS not in text
     assert load_actors(tmp_path).actors == []
 
-    assert not asyncio.run(add.handler({"id": "it_desk", "name": "IT desk"})).get("is_error")
+    assert not asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate"})).get("is_error")
     edited = asyncio.run(add.handler({"id": "it_desk", field: value}))
     assert edited.get("is_error") and f"{field} holds a credential" in edited["content"][0]["text"]
     assert _AWS not in (tmp_path / "actors.json").read_text()

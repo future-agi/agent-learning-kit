@@ -1436,6 +1436,9 @@ def test_a_turn_cut_off_while_its_session_database_was_left_out_of_the_checkpoin
             # The turn saves what it changed once it is answered; saving is not what this test is about.
             return {"applied": True}
 
+        async def append_session(self, key, lines):
+            return None
+
     class Conversation:
         stage = None
         stage_name = "run"
