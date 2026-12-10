@@ -2421,7 +2421,7 @@ def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
         keepalive_seconds=None,
         **KEYS,
     )
-    cb = FutureAGILabels("qwen-grpo-dec10", checkpoint_prefix="ckpt")
+    cb = FutureAGILabels("qwen-grpo-dec10", checkpoint_prefix="ckpt", environment=Env)
     cb.on_step_begin(None, SimpleNamespace(global_step=5), None)
     cb.on_save(None, SimpleNamespace(global_step=5), None)
 
@@ -2444,6 +2444,47 @@ def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
     assert rollout_headers[1]["X-FI-Training-Run"] == "qwen-grpo-dec10"
     assert rollout_headers[1]["X-FI-Round"] == "6"
     assert rollout_headers[1]["X-FI-Checkpoint"] == "ckpt-5"
+
+
+def test_trl_futureagi_labels_binds_mapping_and_keeps_identity() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer_adapters.trl import FutureAGILabels, environment_factory
+
+    svc = Service()
+    env_a = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+    env_b = environment_factory(
+        ENV,
+        training_run="run-1",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    env_other = environment_factory(
+        ENV,
+        training_run="run-1",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+
+    cb = FutureAGILabels("run-1", checkpoint_prefix="ckpt")
+    cb.bind({"a": env_a, "b": env_b})
+    cb.on_step_begin(None, SimpleNamespace(global_step=3), None)
+    cb.on_save(None, SimpleNamespace(global_step=3), None)
+
+    assert env_a._label_state.as_kwargs() == {
+        "training_run": "run-1",
+        "round": 3,
+        "checkpoint": "ckpt-3",
+    }
+    assert env_b._label_state.as_kwargs() == {
+        "training_run": "run-1",
+        "round": 3,
+        "checkpoint": "ckpt-3",
+    }
+    # Separate unbound env with the same training_run must not be cross-wired.
+    assert env_other._label_state.as_kwargs() == {"training_run": "run-1"}
 
 
 def test_trl_trainer_kwargs_and_stock_trainer_fail_closed() -> None:

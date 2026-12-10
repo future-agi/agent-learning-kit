@@ -87,7 +87,7 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPEECH_NAME = re.compile(r"^say_*$")
 
 
-@dataclass
+@dataclass(eq=False)
 class _LabelState:
     """Mutable per-environment label state shared between ``FutureAGILabels`` and opened episodes."""
 
@@ -125,15 +125,6 @@ class _LabelState:
             return out
 
 
-_LABEL_STATES_LOCK = threading.Lock()
-_LABEL_STATES_BY_RUN: dict[str, list[_LabelState]] = {}
-
-
-def _register_label_state(training_run: str, state: _LabelState) -> None:
-    with _LABEL_STATES_LOCK:
-        _LABEL_STATES_BY_RUN.setdefault(training_run, []).append(state)
-
-
 class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
     """TRL ``TrainerCallback`` that updates ``round`` on each step and ``checkpoint`` on each save."""
 
@@ -142,7 +133,9 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
         training_run: str,
         checkpoint_prefix: str = "step",
         *,
-        environment: type[FutureAgiEnvironment] | None = None,
+        environment: type[FutureAgiEnvironment]
+        | Mapping[str, type[FutureAgiEnvironment]]
+        | None = None,
     ) -> None:
         self.training_run = sdk._validate_label_str("training_run", training_run)
         self.checkpoint_prefix = sdk._validate_label_str(
@@ -154,8 +147,16 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
         if environment is not None:
             self.bind(environment)
 
-    def bind(self, environment: type[FutureAgiEnvironment]) -> None:
-        """Attach an environment class created by ``environment_factory`` to receive label updates."""
+    def bind(
+        self,
+        environment: type[FutureAgiEnvironment]
+        | Mapping[str, type[FutureAgiEnvironment]],
+    ) -> None:
+        """Attach environment class(es) created by ``environment_factory`` to receive label updates."""
+        if isinstance(environment, Mapping):
+            for env_cls in environment.values():
+                self.bind(env_cls)
+            return
         state = getattr(environment, "_label_state", None)
         if isinstance(state, _LabelState) and state not in self._bound:
             self._bound.append(state)
@@ -171,12 +172,7 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
         round: int | None = None,  # noqa: A002
         checkpoint: str | None = None,
     ) -> None:
-        with _LABEL_STATES_LOCK:
-            targets = list(_LABEL_STATES_BY_RUN.get(self.training_run, ()))
         for state in self._bound:
-            if state not in targets:
-                targets.append(state)
-        for state in targets:
             state.set_labels(
                 training_run=self.training_run,
                 round=round,
@@ -669,18 +665,16 @@ def environment_factory(
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
     """
     if training_run is not None:
-        sdk._validate_label_str("training_run", training_run)
+        training_run = sdk._validate_label_str("training_run", training_run)
     if round is not None:
         sdk._validate_round(round)
     if checkpoint is not None:
-        sdk._validate_label_str("checkpoint", checkpoint)
+        checkpoint = sdk._validate_label_str("checkpoint", checkpoint)
     label_state = _LabelState(
         training_run=training_run,
         round=round,
         checkpoint=checkpoint,
     )
-    if training_run is not None:
-        _register_label_state(training_run, label_state)
     if tools is None:
         with sdk.episode(
             environment,
@@ -964,11 +958,7 @@ def make_rollout_func(
         env_classes: list[type[FutureAgiEnvironment]] = []
         openings: list[dict[str, Any]] = []
         for i in range(n):
-            row = (
-                batch_inputs[i]
-                if batch_inputs is not None and i < len(batch_inputs)
-                else None
-            )
+            row = batch_inputs[i] if i < len(batch_inputs) else None
             if is_multi:
                 env_name = row.get("environment") if isinstance(row, Mapping) else None
                 if env_name not in environment_factory:
