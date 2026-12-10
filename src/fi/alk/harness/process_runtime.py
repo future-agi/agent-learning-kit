@@ -364,12 +364,7 @@ class PortPlan:
         ordinal = self.ordinals[process_name]
         if process_name in self.job_shared:
             return _JOB_SHARED_BASE + self.port_offset + ordinal
-        return (
-            _PER_WORLD_BASE
-            + self.port_offset
-            + _PER_WORLD_STRIDE * world_index
-            + ordinal
-        )
+        return _PER_WORLD_BASE + self.port_offset + _PER_WORLD_STRIDE * world_index + ordinal
 
 
 def _is_loopback_port_free(port: int) -> bool:
@@ -417,10 +412,7 @@ def _select_available_port_offset(
             else:
                 for world_idx in range(effective_instances):
                     ports_to_check.append(
-                        _PER_WORLD_BASE
-                        + offset
-                        + _PER_WORLD_STRIDE * world_idx
-                        + ordinal
+                        _PER_WORLD_BASE + offset + _PER_WORLD_STRIDE * world_idx + ordinal
                     )
         if all(_is_loopback_port_free(port) for port in ports_to_check):
             return offset
@@ -4093,10 +4085,7 @@ def spawn_source_process(
         output_redactions["SITE_KEY"] = site_key
     world_password = world_parts.get("WORLD_DATABASE_PASSWORD")
     if world_password and (
-        any(
-            "{{WORLD_DATABASE_PASSWORD}}" in value
-            for value in process.environment.values()
-        )
+        any("{{WORLD_DATABASE_PASSWORD}}" in value for value in process.environment.values())
         or any(
             value == "{{WORLD_DATABASE_PASSWORD}}"
             for resource in process.config_files.values()
@@ -8664,7 +8653,7 @@ def _reset_template_database(
         if role is not None:
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(role.username)}) THEN CREATE ROLE "{role.username}" LOGIN IN ROLE '
+                f"{_literal(role.username)}) THEN CREATE ROLE \"{role.username}\" LOGIN IN ROLE "
                 f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{role.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 f"PASSWORD {_literal(role.password)}",
@@ -8675,7 +8664,7 @@ def _reset_template_database(
             store = _store_role_of(credentials, role)
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(store.username)}) THEN CREATE ROLE "{store.username}" LOGIN IN ROLE '
+                f"{_literal(store.username)}) THEN CREATE ROLE \"{store.username}\" LOGIN IN ROLE "
                 f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{store.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS '
                 f"PASSWORD {_literal(store.password)}",
@@ -8691,7 +8680,7 @@ def _reset_template_database(
             log = _log_role_of(credentials, role)
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(log.username)}) THEN CREATE ROLE "{log.username}" LOGIN IN ROLE '
+                f"{_literal(log.username)}) THEN CREATE ROLE \"{log.username}\" LOGIN IN ROLE "
                 f'"{LOG_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{log.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS '
                 f"PASSWORD {_literal(log.password)}",
@@ -8701,7 +8690,7 @@ def _reset_template_database(
         if role is not None and door is not None:
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(door.username)}) THEN CREATE ROLE "{door.username}" LOGIN IN ROLE '
+                f"{_literal(door.username)}) THEN CREATE ROLE \"{door.username}\" LOGIN IN ROLE "
                 f'"{DOOR_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{door.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 f"PASSWORD {_literal(door.password)}",
@@ -9594,9 +9583,7 @@ def _read_policy_endpoint(
         if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
     ]
     if len(keys) != 1:
-        raise _policy_unusable(
-            "a policy endpoint needs exactly one policy_endpoint secret"
-        )
+        raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
     if isolation_mode() is not IsolationMode.PER_USER:
         # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
         # user keeps them out of reach, so a sandbox that runs every process as one user does not run path B.
@@ -11977,9 +11964,7 @@ class ProcessRuntimeProvider:
             }
         )
 
-    def policy_calls(
-        self, episode: str, attempt: int | str | None = None
-    ) -> int | None:
+    def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
         """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
         endpoint, so every other run's receipts stay as they were."""
         if self._context is None or self._context.policy_endpoint is None:
