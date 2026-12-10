@@ -248,6 +248,18 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     return None
 
 
+def provider_owns_tool_execution(job: Any) -> bool:
+    """Return True when a managed provider connector owns tool execution for ``job``."""
+    agent = getattr(job, "agent", None)
+    return str(
+        getattr(agent, "connector", "") or ""
+    ).strip().lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
+        ProviderExecutionMode.CONNECT_ONLY,
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }
+
+
 class ArtifactLevel(str, Enum):
     METADATA_ONLY = "metadata-only"
     TRACES = "traces"
@@ -915,4 +927,5 @@ __all__ = [
     "SandboxSecurityPolicy",
     "SourceKind",
     "SourceVisibility",
+    "provider_owns_tool_execution",
 ]

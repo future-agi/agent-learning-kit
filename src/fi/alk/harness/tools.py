@@ -221,6 +221,7 @@ def accept_contract(
     *,
     source_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
 ) -> dict[str, Any]:
     """The gate itself: validate, and write only if it passes.
@@ -232,6 +233,7 @@ def accept_contract(
         payload,
         source_root=source_root,
         require_setup_contract=require_setup_contract,
+        provider_owned_tools=provider_owned_tools,
         subfolder=subfolder,
     )
     if isinstance(checked, dict):
@@ -245,6 +247,7 @@ def _checked_contract(
     source_root: Path | None,
     require_setup_contract: bool,
     subfolder: str | None,
+    provider_owned_tools: bool = False,
     reached: list[Path] | None = None,
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
@@ -313,6 +316,7 @@ def _checked_contract(
             asked,
             held,
             require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
             instrumentation=instrumentation,
             progress=progress,
         )
@@ -430,6 +434,7 @@ def _checked_against_source(
     held: dict[str, str] | None = None,
     *,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     instrumentation: str | None = None,
     progress: Callable[[str, list[str]], None] | None = None,
 ) -> AgentContract | dict[str, Any]:
@@ -687,6 +692,25 @@ def _checked_against_source(
                 runtime, source_root, subfolder
             ):
                 problems.append(callable_problem)
+    if (
+        require_setup_contract
+        and not provider_owned_tools
+        and source_root is not None
+        and not subfolder_failed
+    ):
+        from .tool_certification import unseamed_tool_problems
+
+        try:
+            with path_lookup_budget():
+                problems.extend(
+                    unseamed_tool_problems(
+                        contract.model_copy(update={"runtime": runtime}),
+                        source_root,
+                    )
+                )
+        except PathLookupsSpent:
+            # Unproven under this budget; runtime certification still enforces it.
+            pass
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
@@ -1338,6 +1362,7 @@ def contract_tools(
     source_root: Path | None = None,
     scan_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
     save_checks: Mode | None = None,
     save_stand_in: str | None = None,
@@ -2911,6 +2936,7 @@ def contract_tools(
             checked = await checker.check(
                 payload,
                 require_setup_contract=require_setup_contract,
+                provider_owned_tools=provider_owned_tools,
                 asked=asked_before,
                 held=held,
                 deadline=deadline,
