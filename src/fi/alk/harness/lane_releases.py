@@ -46,6 +46,7 @@ import logging
 import concurrent.futures
 import enum
 import os
+import random
 import re
 import shutil
 import threading
@@ -78,12 +79,19 @@ from .bundle_releases import (
 from .bundle_v2 import BundleV2Error, RuntimeKindV2, load_bundle_v2
 from .catalogue import Catalogue, load_catalogue
 from .certification import GenericHarnessArtifactStore
-from .chat_call_runner import _tools, chat_door, handler_child_at, service_actions, tool_world
+from .chat_call_runner import (
+    _tools,
+    chat_door,
+    handler_child_at,
+    service_actions,
+    tool_world,
+)
 from .contract import AgentContract
 from .episode_customer import CustomerTimeout
 from .episode_driver import Episode, PublicTool, default_step_limit
 from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
+from .hosted_scheduler import NoWorldsAvailable, WorldPool
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
 from .ors_adapter import OrsError, ors_tools_response
@@ -98,10 +106,23 @@ from .proofs import load_shown_proofs, proof_key, proof_status
 from .prove import BlockedReason
 from .releases import ReleaseError
 from .scenario import Scenario
+from .scenario_source import (
+    ScenarioDocumentInvalid,
+    _CompiledScenario,
+    load_scenarios as load_compiled_scenarios,
+)
 from .scenario_tools import load_scenarios
 from .terminal_verdict import Decision, Status
 from .tool_certification import drivable_tools
-from .world_door import AGENT, UPSTREAM_UNREACHABLE, ToolCall, world_action, world_failed
+from .world_door import (
+    AGENT,
+    BROWSER_CUA_TOOLS,
+    DESKTOP_CUA_TOOLS,
+    UPSTREAM_UNREACHABLE,
+    ToolCall,
+    world_action,
+    world_failed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +145,9 @@ LANE_TIMEOUT_MARGIN_SECONDS = 60.0
 
 
 def _busy(detail: str) -> OrsError:
-    return OrsError(503, detail, code=LANES_BUSY, headers={"Retry-After": str(RETRY_AFTER_SECONDS)})
+    return OrsError(
+        503, detail, code=LANES_BUSY, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}
+    )
 
 
 class _TurnRefused(Exception):
@@ -156,7 +179,9 @@ _MOVES: Mapping[_Lane, frozenset[_Lane]] = {
     _Lane.CHECK: frozenset({_Lane.REPAIRING}),
     _Lane.OWED: frozenset({_Lane.REPAIRING}),
     _Lane.DEAD: frozenset({_Lane.REPAIRING}),
-    _Lane.REPAIRING: frozenset({_Lane.FREE, _Lane.OWED, _Lane.CHECK, _Lane.DEAD, _Lane.LATE}),
+    _Lane.REPAIRING: frozenset(
+        {_Lane.FREE, _Lane.OWED, _Lane.CHECK, _Lane.DEAD, _Lane.LATE}
+    ),
 }
 # Which mendable lane a mend takes first: a lane owed its re-provision, then one left by a late job, then a dead one that
 # reads ready again (whose probe may keep failing, so it must never be what keeps the others waiting).
@@ -189,24 +214,45 @@ def redact(text: str, secrets: Mapping[str, tuple[str, str]] | None) -> str:
     is cleaned only where it appears whole: cut into lines or JSON leaves, it would garble the text."""
     if not secrets:
         return text
-    for value in sorted({value for purpose, value in secrets.values() if purpose == _AGENT_VALUE}, key=len, reverse=True):
+    for value in sorted(
+        {value for purpose, value in secrets.values() if purpose == _AGENT_VALUE},
+        key=len,
+        reverse=True,
+    ):
         text = text.replace(value, "<redacted>")
-    injected = {alias: value for alias, (purpose, value) in secrets.items() if purpose != _AGENT_VALUE}
+    injected = {
+        alias: value
+        for alias, (purpose, value) in secrets.items()
+        if purpose != _AGENT_VALUE
+    }
     return sanitize_diagnostic(text, injected, limit=max(8192, 4 * len(text)))
 
 
 def _with_agent_values(
-    secrets: Mapping[str, tuple[str, str]], agent: AgentProcess | None, lane: EnvironmentRuntime
+    secrets: Mapping[str, tuple[str, str]],
+    agent: AgentProcess | None,
+    lane: EnvironmentRuntime,
 ) -> dict[str, tuple[str, str]]:
     """The injected secrets, the lane's local auth tokens, and each value the agent's process was started with that is a
     secret by its name or a URL carrying credentials: its code runs in the handler child with all of them, and may quote
     any in a refusal. Its ordinary settings (a host, a user name, a flag) are left, and so is any short value."""
     environment = agent.environment if agent is not None else {}
     values = {
-        **{name: value for name, value in environment.items() if _SECRET_NAME.search(name.upper()) or _has_userinfo(value)},
+        **{
+            name: value
+            for name, value in environment.items()
+            if _SECRET_NAME.search(name.upper()) or _has_userinfo(value)
+        },
         **lane._local_auth_values,
     }
-    return {**secrets, **{f"agent:{name}": (_AGENT_VALUE, value) for name, value in values.items() if len(value) >= 8}}
+    return {
+        **secrets,
+        **{
+            f"agent:{name}": (_AGENT_VALUE, value)
+            for name, value in values.items()
+            if len(value) >= 8
+        },
+    }
 
 
 def _has_userinfo(value: str) -> bool:
@@ -226,16 +272,32 @@ def declare_resources(work: Path, *, meminfo: Path = Path("/proc/meminfo")) -> N
     if path.exists():
         return
     try:
-        total_kb = next(int(line.split()[1]) for line in meminfo.read_text(encoding="utf-8").splitlines() if line.startswith("MemTotal:"))
+        total_kb = next(
+            int(line.split()[1])
+            for line in meminfo.read_text(encoding="utf-8").splitlines()
+            if line.startswith("MemTotal:")
+        )
     except (OSError, StopIteration, ValueError, IndexError):
         return
     work.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"runtime": {"cpu_units": os.cpu_count() or 1, "memory_mb": total_kb // 1024}}), encoding="utf-8")
+    path.write_text(
+        json.dumps(
+            {
+                "runtime": {
+                    "cpu_units": os.cpu_count() or 1,
+                    "memory_mb": total_kb // 1024,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def default_lane_timeout(manifest: Any) -> float:
     """The lane timeout of a bundle: its slowest readiness probe, and a margin, but never under `LANE_TIMEOUT_SECONDS`."""
-    slowest = max((float(probe.timeout_seconds) for probe in manifest.readiness), default=0.0)
+    slowest = max(
+        (float(probe.timeout_seconds) for probe in manifest.readiness), default=0.0
+    )
     return max(LANE_TIMEOUT_SECONDS, slowest + LANE_TIMEOUT_MARGIN_SECONDS)
 
 
@@ -259,7 +321,9 @@ async def provision_lanes(
     except BundleV2Error as exc:
         raise ReleaseError("bundle_unreadable", str(exc)) from exc
     if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
-        raise ReleaseError("bundle_compose", "a compose app has no world a trainer could play on")
+        raise ReleaseError(
+            "bundle_compose", "a compose app has no world a trainer could play on"
+        )
     declare_resources(work)
     # Inside the runtime's own work directory, as certification lays it: per-user isolation lets declared users pass
     # through that directory only.
@@ -268,41 +332,83 @@ async def provision_lanes(
     where: dict[str, Any] = {}
     try:
         if secrets:
-            descriptor = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            descriptor = os.open(
+                secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump({alias: value for alias, (_, value) in secrets.items()}, handle)
+                json.dump(
+                    {alias: value for alias, (_, value) in secrets.items()}, handle
+                )
             where["secrets_path"] = secrets_file
         provider = ProcessRuntimeProvider(
-            secret_purpose_map={alias: purpose for alias, (purpose, _) in (secrets or {}).items()},
+            secret_purpose_map={
+                alias: purpose for alias, (purpose, _) in (secrets or {}).items()
+            },
             provider_targets=False,  # the trainer is the agent: nothing calls a provider-hosted one
             **where,
             **hosted_user_resolution(),
         )
-        runtimes = await provider.provision(manifest, source=source, bundle_dir=bundle, work_directory=work, instances=instances)
+        runtimes = await provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle,
+            work_directory=work,
+            instances=instances,
+        )
     finally:
-        secrets_file.unlink(missing_ok=True)  # the provider deletes it on load; this is for a write or provision that never got there
-    return Lanes(provider, runtimes, ProcessWorldFactory(work, bundle), work, bundle, dict(secrets or {}))
+        secrets_file.unlink(
+            missing_ok=True
+        )  # the provider deletes it on load; this is for a write or provision that never got there
+    return Lanes(
+        provider,
+        runtimes,
+        ProcessWorldFactory(
+            work,
+            bundle,
+            surface_lookup=getattr(provider, "world_surface", None),
+        ),
+        work,
+        bundle,
+        dict(secrets or {}),
+    )
 
 
 class _LaneCatalogue:
     """The tools an episode publishes: those a trainer can drive, plus the speech tool when it serves customers."""
 
-    def __init__(self, contract: AgentContract, drivable: Mapping[str, str | None], *, speaks: bool) -> None:
+    def __init__(
+        self,
+        contract: AgentContract,
+        drivable: Mapping[str, str | None],
+        *,
+        speaks: bool,
+    ) -> None:
         typed = {one["name"]: one for one in _tools(contract)}
         names = [name for name in typed if drivable.get(name, "") is None]
         entries = {name: contract.entry_for(name) for name in names}
-        published = [PublicTool(name, typed[name]["description"], typed[name]["parameters"]) for name in names]
+        published = [
+            PublicTool(name, typed[name]["description"], typed[name]["parameters"])
+            for name in names
+        ]
         # A route is often named otherwise than its tool (`<tool>` -> `<resource>.get`): the door names a call by it.
         self._actions = {
-            name: world_action(entry.endpoint) for name, entry in entries.items() if entry and entry.endpoint.strip("/")
+            name: world_action(entry.endpoint)
+            for name, entry in entries.items()
+            if entry and entry.endpoint.strip("/")
         }
         self._effects = {name: entry.effect for name, entry in entries.items() if entry}
         # What a service tool's route is called with: the door forwards it as it came.
-        self.methods = {name: entry.method.upper() for name, entry in entries.items() if entry and entry.mode == "service"}
+        self.methods = {
+            name: entry.method.upper()
+            for name, entry in entries.items()
+            if entry and entry.mode == "service"
+        }
         self.speech_tool: str | None = None
         if speaks:
             self.speech_tool = speech_tool_name(contract.tool_names())
-            published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, _SPEECH_SCHEMA))
+            published.append(
+                PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, _SPEECH_SCHEMA)
+            )
         self._published = tuple(published)
 
     def published(self) -> Sequence[PublicTool]:
@@ -315,13 +421,25 @@ class _LaneCatalogue:
         return self._effects.get(tool, "")
 
 
+class _SurfaceLaneCatalogue:
+    """Published browser/desktop CUA tools for a built environment with ``environment_needs``."""
+
+    def __init__(self, mode: str) -> None:
+        self._published = DESKTOP_CUA_TOOLS if mode == "desktop" else BROWSER_CUA_TOOLS
+        self.speech_tool: str | None = None
+        self.methods: dict[str, str] = {}
+
+    def published(self) -> Sequence[PublicTool]:
+        return self._published
+
+
 @dataclass(frozen=True)
 class _BuiltEnvironment:
     """One built environment, verified on load and ready to open episodes from."""
 
     name: str
     contract: AgentContract
-    tools: _LaneCatalogue
+    tools: _LaneCatalogue | _SurfaceLaneCatalogue
     catalogue: Catalogue
     # The folder with the suite's `simulator_prompt.md`: the authoring tree.
     simulator_root: Path
@@ -332,12 +450,16 @@ class _BuiltEnvironment:
     unserved: Mapping[str, str]
     # The bundle and the suite by name and digest, stamped on every grade.
     identity: Mapping[str, Any]
+    surface_mode: str | None = None
+    compiled_scenarios: Mapping[str, _CompiledScenario] = field(default_factory=dict)
 
 
 class _Lease:
     """What one episode holds: a lane and the handler child that runs its sealed handlers. Given back once."""
 
-    def __init__(self, give_back: Callable[[EnvironmentRuntime], None], lane: EnvironmentRuntime) -> None:
+    def __init__(
+        self, give_back: Callable[[EnvironmentRuntime], None], lane: EnvironmentRuntime
+    ) -> None:
         self.lane = lane
         self.child: HandlerChild | None = None
         self.sound = True
@@ -367,7 +489,12 @@ class _LaneTrial(_Trial):
     """An episode's door over the lane's world: the tools run in `world`, the checks read the hosted world."""
 
     def __init__(
-        self, *args: Any, methods: Mapping[str, str], lease: _Lease, secrets: Mapping[str, tuple[str, str]], **kwargs: Any
+        self,
+        *args: Any,
+        methods: Mapping[str, str],
+        lease: _Lease,
+        secrets: Mapping[str, tuple[str, str]],
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._methods = methods
@@ -377,9 +504,19 @@ class _LaneTrial(_Trial):
 
     def enter(self, call: ToolCall) -> Any:
         # The call as the hosted chat lane makes it: named by the agent's own tool, with the route's own method.
-        outcome = super().enter(replace(call, name=call.tool or call.name, method=self._methods.get(call.tool, call.method)))
+        outcome = super().enter(
+            replace(
+                call,
+                name=call.tool or call.name,
+                method=self._methods.get(call.tool, call.method),
+            )
+        )
         # A refusal's reason reaches the trainer (`episode_driver._receipt`): never with a value the agent was started with.
-        return replace(outcome, reason=redact(outcome.reason, self._secrets)) if outcome.reason else outcome
+        return (
+            replace(outcome, reason=redact(outcome.reason, self._secrets))
+            if outcome.reason
+            else outcome
+        )
 
 
 class LaneReleases(Served):
@@ -412,7 +549,9 @@ class LaneReleases(Served):
         self._lanes = lanes
         self._source = None if source is None else Path(source)
         # None until the bundle is read (`_load`): its readiness probes set the default.
-        override = os.environ.get(LANE_TIMEOUT_ENV) if lane_timeout is None else lane_timeout
+        override = (
+            os.environ.get(LANE_TIMEOUT_ENV) if lane_timeout is None else lane_timeout
+        )
         self._timeout: float | None = None if override is None else float(override)
         # Each lane's state, by `world_index`, and whether a provider job holds the turn (`_busy`): both under one lock,
         # which is also what a job waiting for the turn waits on. A turn held by a late job is one whose lane is `LATE`.
@@ -423,36 +562,76 @@ class LaneReleases(Served):
         self._next = 0
         # The provider's own calls are one at a time (`ProcessRuntimeProvider` is not reentrant) and run on one loop.
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, name="lane-releases", daemon=True)
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, name="lane-releases", daemon=True
+        )
         self._thread.start()
+        self._world_pool: WorldPool | None = None
         try:
             self._releases = {name: self._load(Path(bundle_root), name, roster)}
         except BaseException:
             self.close()
             raise
 
-    def _load(self, root: Path, name: str, roster: Mapping[str, str] | None) -> _BuiltEnvironment:
+    def _load(
+        self, root: Path, name: str, roster: Mapping[str, str] | None
+    ) -> _BuiltEnvironment:
         try:
             manifest = load_bundle_v2(root / BUNDLE)
-            contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
-            report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
+            contract = AgentContract.model_validate_json(
+                (root / BUNDLE / "contract.json").read_text(encoding="utf-8")
+            )
         except (BundleV2Error, OSError, ValueError) as exc:
-            raise ReleaseError("bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]) from exc
+            raise ReleaseError(
+                "bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]
+            ) from exc
         if self._timeout is None:
             self._timeout = default_lane_timeout(manifest)
+        surface_needs = tuple(
+            contract.environment_needs
+            or (
+                manifest.metadata.get("environment_needs")
+                if isinstance(manifest.metadata, Mapping)
+                else None
+            )
+            or ()
+        )
+        if surface_needs:
+            return self._load_surface(
+                root, name, roster, manifest, contract, surface_needs
+            )
+        try:
+            report = GenericHarnessArtifactStore(
+                root / CERTIFICATIONS
+            ).read_tool_certification()
+        except (OSError, ValueError) as exc:
+            raise ReleaseError(
+                "bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]
+            ) from exc
         endpoints = self._lanes.runtimes[0].endpoints
         drivable = drivable_tools(contract, report, endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
         proofs = load_shown_proofs(root)
         unserved = _classify_unserved_from(scenarios, proofs, drivable)
         if roster is None:
-            split = plan([Task(key, category(one.use_case)) for key, one in scenarios.items()], {}, seed=name).splits
+            split = plan(
+                [Task(key, category(one.use_case)) for key, one in scenarios.items()],
+                {},
+                seed=name,
+            ).splits
         else:
             # A roster that disagrees with the suite is a Platform/sandbox mismatch, never served around.
             if unknown := sorted(set(roster) - set(scenarios)):
-                raise ReleaseError("roster_mismatch", f"roster names scenarios not in the suite: {unknown}")
-            if bad := sorted({one for one in roster.values() if one not in (TRAIN, TEST)}):
-                raise ReleaseError("roster_mismatch", f"roster names unknown splits: {bad}")
+                raise ReleaseError(
+                    "roster_mismatch",
+                    f"roster names scenarios not in the suite: {unknown}",
+                )
+            if bad := sorted(
+                {one for one in roster.values() if one not in (TRAIN, TEST)}
+            ):
+                raise ReleaseError(
+                    "roster_mismatch", f"roster names unknown splits: {bad}"
+                )
             split = roster
             unserved = {key: why for key, why in unserved.items() if key in roster}
         return _BuiltEnvironment(
@@ -468,6 +647,94 @@ class LaneReleases(Served):
                 "environment": {"name": name, "digest": manifest.digest},
                 "suite": {"name": name, "digest": _authoring_digest(root)},
             },
+        )
+
+    def _load_surface(
+        self,
+        root: Path,
+        name: str,
+        roster: Mapping[str, str] | None,
+        manifest: Any,
+        contract: AgentContract,
+        surface_needs: tuple[str, ...],
+    ) -> _BuiltEnvironment:
+        surface_mode = "desktop" if "desktop" in surface_needs else "browser"
+        scenario_root = (
+            root / BUNDLE if (root / BUNDLE / "scenarios").is_dir() else root
+        )
+        try:
+            loaded_compiled = load_compiled_scenarios(scenario_root)
+        except (ScenarioDocumentInvalid, OSError, ValueError) as exc:
+            raise ReleaseError(
+                "bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]
+            ) from exc
+        compiled_by_key: dict[str, _CompiledScenario] = {}
+        for one in loaded_compiled:
+            key = str(
+                one.scenario_key
+                or (one.presented_fields or {}).get("name")
+                or (one.presented or {}).get("name")
+                or ""
+            )
+            if not key:
+                continue
+            compiled_by_key[key] = (
+                one if one.scenario_key else replace(one, scenario_key=key)
+            )
+        if roster is None:
+            split = plan(
+                [
+                    Task(
+                        key,
+                        category(
+                            str(
+                                (one.presented_fields or {}).get("use_case")
+                                or (one.presented or {}).get("use_case")
+                                or ""
+                            )
+                        ),
+                    )
+                    for key, one in compiled_by_key.items()
+                ],
+                {},
+                seed=name,
+            ).splits
+        else:
+            if unknown := sorted(set(roster) - set(compiled_by_key)):
+                raise ReleaseError(
+                    "roster_mismatch",
+                    f"roster names scenarios not in the suite: {unknown}",
+                )
+            if bad := sorted(
+                {one for one in roster.values() if one not in (TRAIN, TEST)}
+            ):
+                raise ReleaseError(
+                    "roster_mismatch", f"roster names unknown splits: {bad}"
+                )
+            split = dict(roster)
+        self._world_pool = WorldPool.from_provisioned(
+            self._lanes.provider,
+            runtimes=self._lanes.runtimes,
+            bundle=manifest,
+            source=self._source or self._lanes.work,
+            bundle_dir=self._lanes.bundle,
+            work_directory=self._lanes.work,
+        )
+        return _BuiltEnvironment(
+            name=name,
+            contract=contract,
+            tools=_SurfaceLaneCatalogue(surface_mode),
+            catalogue=load_catalogue(root),
+            simulator_root=root,
+            scenarios={},
+            splits=dict(split),
+            unserved={},
+            identity={
+                "environment": {"name": name, "digest": manifest.digest},
+                "suite": {"name": name, "digest": _authoring_digest(root)},
+            },
+            surface_mode=surface_mode,
+            compiled_scenarios=compiled_by_key,
         )
 
     def close(self) -> None:
@@ -489,10 +756,22 @@ class LaneReleases(Served):
 
     # --- episodes ----------------------------------------------------------------------
 
-    def open_episode(self, environment: str, *, split: str | None, index: int | None, task: str | None) -> Episode:
+    def open_episode(
+        self,
+        environment: str,
+        *,
+        split: str | None,
+        index: int | None,
+        task: str | None,
+    ) -> Any:
         built, task = self._task(environment, split, index, task)
+        if built.surface_mode is not None:
+            return self._open_surface_episode(built, task)
         scenario, prompt = playable(
-            task, built.scenarios[task], {one.name for one in built.tools.published()}, customer=self._customer is not None
+            task,
+            built.scenarios[task],
+            {one.name for one in built.tools.published()},
+            customer=self._customer is not None,
         )
         lane, mended = self._lease()
         lease = _Lease(self._give_back, lane)
@@ -503,23 +782,125 @@ class LaneReleases(Served):
             lease.release()
             raise
 
+    def _open_surface_episode(self, built: _BuiltEnvironment, task: str) -> Any:
+        from .cua_rl_lane import CuaEpisode
+
+        if self._world_pool is None:
+            raise OrsError(
+                503, "no runtime lane of this sandbox is usable", code=LANES_UNAVAILABLE
+            )
+        compiled = built.compiled_scenarios[task]
+        timeout = self._timeout or LANE_TIMEOUT_SECONDS
+        pool = self._world_pool
+        loop = self._loop
+        lease_future = asyncio.run_coroutine_threadsafe(pool.lease(wait=False), loop)
+
+        def _release_if_leased(fut: concurrent.futures.Future[Any]) -> None:
+            if fut.cancelled():
+                return
+            try:
+                late = fut.result()
+            except BaseException:
+                return
+            if late is not None and not loop.is_closed():
+                idx = late[0]
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.ensure_future(pool.release(idx), loop=loop)
+                )
+
+        try:
+            leased = lease_future.result(timeout=timeout)
+        except NoWorldsAvailable as exc:
+            raise _busy(str(exc) or "every runtime lane is busy; try again") from None
+        except concurrent.futures.TimeoutError:
+            lease_future.add_done_callback(_release_if_leased)
+            lease_future.cancel()
+            raise _busy("timed out leasing a runtime lane; try again") from None
+        except BaseException:
+            lease_future.add_done_callback(_release_if_leased)
+            lease_future.cancel()
+            raise
+        if leased is None:
+            raise _busy("every runtime lane is busy; try again")
+        world_index, runtime = leased
+
+        released = False
+        release_lock = threading.Lock()
+
+        def _release_world() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            if self._world_pool is not None and not self._loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self._world_pool.release(world_index), self._loop
+                    ).result(timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "failed releasing CUA world %s back to pool", world_index
+                    )
+
+        try:
+            world = asyncio.run_coroutine_threadsafe(
+                self._lanes.factory.create(runtime, rng=random.Random(0)),
+                self._loop,
+            ).result(timeout=timeout)
+            egress_proxy = getattr(world, "egress_proxy", None) or getattr(
+                getattr(world, "browser_session", None), "_egress_proxy", None
+            )
+            ep_id = uuid.uuid4().hex
+            return CuaEpisode(
+                episode_id=ep_id,
+                scenario=compiled,
+                world=world,
+                mode=built.surface_mode or "browser",
+                provenance={
+                    **built.identity,
+                    "task": task,
+                    "split": built.splits[task],
+                },
+                catalogue=built.catalogue,
+                egress_proxy=egress_proxy,
+                trajectory_dir=self._lanes.work / "trajectories" / ep_id,
+                release=_release_world,
+            )
+        except BaseException:
+            _release_world()
+            raise
+
     def _lease(self) -> tuple[EnvironmentRuntime, bool]:
         """A free lane, now or never (a create that waited would hold a thread of the shared pool the lane holder's own
         calls need), and whether a mend ran a provider job to find it."""
         if lane := self._take_free():
             return lane, False
-        mended = self._mend()  # one lane, never waiting: a create that finds a mend under way is busy
+        mended = (
+            self._mend()
+        )  # one lane, never waiting: a create that finds a mend under way is busy
         if lane := self._take_free():
             return lane, mended
         with self._changed:
             # A lane in any other state is held, being judged or owed its repair: not lost.
             if all(state is _Lane.DEAD for state in self._state.values()):
-                raise OrsError(503, "no runtime lane of this sandbox is usable", code=LANES_UNAVAILABLE)
+                raise OrsError(
+                    503,
+                    "no runtime lane of this sandbox is usable",
+                    code=LANES_UNAVAILABLE,
+                )
         raise _busy("every runtime lane is busy; try again")
 
     def _take_free(self) -> EnvironmentRuntime | None:
         with self._changed:
-            lane = next((one for one in self._lanes.runtimes if self._state[one.world_index] is _Lane.FREE), None)
+            lane = next(
+                (
+                    one
+                    for one in self._lanes.runtimes
+                    if self._state[one.world_index] is _Lane.FREE
+                ),
+                None,
+            )
             if lane is not None:
                 self._move(lane, _Lane.FREE, _Lane.LEASED)
             return lane
@@ -532,23 +913,43 @@ class LaneReleases(Served):
         with self._changed:
             now = self._state[lane.world_index]
             if now is not was or to not in _MOVES[was]:
-                raise RuntimeError(f"runtime lane {lane.world_index}: no move {was.name} -> {to.name} from {now.name}")
+                raise RuntimeError(
+                    f"runtime lane {lane.world_index}: no move {was.name} -> {to.name} from {now.name}"
+                )
             self._state[lane.world_index] = to
             self._changed.notify_all()
 
     def _open(
-        self, built: _BuiltEnvironment, task: str, scenario: Scenario, prompt: str, lease: _Lease, *, wait: bool
+        self,
+        built: _BuiltEnvironment,
+        task: str,
+        scenario: Scenario,
+        prompt: str,
+        lease: _Lease,
+        *,
+        wait: bool,
     ) -> Episode:
         lane, lanes = lease.lane, self._lanes
         late = False
         try:
-            world = self._run(lane, lambda: self._fresh(lane, built.contract), then=_Lane.CHECK, wait=wait)
+            world = self._run(
+                lane,
+                lambda: self._fresh(lane, built.contract),
+                then=_Lane.CHECK,
+                wait=wait,
+            )
             healthy = lane.state is RuntimeState.READY
         except _TurnRefused:
             # The reset never ran: the lane is as it was and goes back to the pool; the trainer retries.
-            raise _busy("the runtime is still finishing an earlier job; try again") from None
+            raise _busy(
+                "the runtime is still finishing an earlier job; try again"
+            ) from None
         except Exception as exc:  # noqa: BLE001 - a reset that raised or hung, or a world that would not open on the lane
-            logger.warning("runtime lane %s: reset failed\n%s", lane.runtime_id, self._failure(lane))
+            logger.warning(
+                "runtime lane %s: reset failed\n%s",
+                lane.runtime_id,
+                self._failure(lane),
+            )
             late, healthy = isinstance(exc, _JobTimedOut), False
         if not healthy:
             lease.sound = False
@@ -571,21 +972,38 @@ class LaneReleases(Served):
         try:
             # Only a tool bound to the agent's code needs its process; a world with none (a provider-hosted agent) has none.
             if agent is None and any(
-                (entry := built.contract.entry_for(tool)) is not None and entry.mode in {"import", "construct"}
+                (entry := built.contract.entry_for(tool)) is not None
+                and entry.mode in {"import", "construct"}
                 for tool in built.contract.tool_names()
             ):
-                raise RuntimeError("the lane's agent process is unknown, and its code runs only as that process ran")
-            lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane, agent)
+                raise RuntimeError(
+                    "the lane's agent process is unknown, and its code runs only as that process ran"
+                )
+            lease.child = handler_child_at(
+                lanes.bundle, self._source, lanes.work, lane, agent
+            )
         except Exception as exc:  # noqa: BLE001 - a child that cannot start is ours, never the trainer's
-            logger.warning("runtime lane %s: handler child did not start\n%s", lane.runtime_id, self._failure(lane))
+            logger.warning(
+                "runtime lane %s: handler child did not start\n%s",
+                lane.runtime_id,
+                self._failure(lane),
+            )
             raise OrsError(
                 503,
-                f"{task}: its tools could not start: {redact(f'{type(exc).__name__}: {exc}', secrets)}"[:500],
+                f"{task}: its tools could not start: {redact(f'{type(exc).__name__}: {exc}', secrets)}"[
+                    :500
+                ],
                 code=ENVIRONMENT_FAILED,
                 headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
             ) from exc
         # No source: the agent's code is never imported here, whatever the child does.
-        tools = tool_world(lanes.bundle, built.contract, lane, None, None if lease.child is None else HandlerChannel(lease.child.sock))
+        tools = tool_world(
+            lanes.bundle,
+            built.contract,
+            lane,
+            None,
+            None if lease.child is None else HandlerChannel(lease.child.sock),
+        )
         service = lane.endpoints.get("tools_api")
         speech = built.tools.speech_tool
         trial = _LaneTrial(
@@ -610,7 +1028,9 @@ class LaneReleases(Served):
         customer = (
             None
             if self._customer is None
-            else open_customer(self._customer, task, scenario, built.contract, built.simulator_root)
+            else open_customer(
+                self._customer, task, scenario, built.contract, built.simulator_root
+            )
         )
         try:
             return Episode(
@@ -624,7 +1044,9 @@ class LaneReleases(Served):
                 turn_limit=max(1, scenario.max_turns) if customer is not None else None,
                 release=lease.release,
             )
-        except CustomerTimeout as exc:  # the opening line: the lane is sound and goes back to the pool
+        except (
+            CustomerTimeout
+        ) as exc:  # the opening line: the lane is sound and goes back to the pool
             raise OrsError(
                 503,
                 f"{task}: the simulated customer did not open the conversation",
@@ -636,15 +1058,25 @@ class LaneReleases(Served):
         """The one re-provision of a lane claimed for it (`REPAIRING`): free when it reads ready after, dead when not,
         owed again when it could not start. Whether a job ran."""
         try:
-            self._run(lane, lambda: self._reprovision(lane), then=_Lane.DEAD, wait=False)
+            self._run(
+                lane, lambda: self._reprovision(lane), then=_Lane.DEAD, wait=False
+            )
         except _TurnRefused:
             self._move(lane, _Lane.REPAIRING, _Lane.OWED)
             return False
         except Exception as exc:  # noqa: BLE001 - a lane that cannot be rebuilt stays dead
-            logger.warning("runtime lane %s: re-provision failed\n%s", lane.runtime_id, self._failure(lane))
+            logger.warning(
+                "runtime lane %s: re-provision failed\n%s",
+                lane.runtime_id,
+                self._failure(lane),
+            )
             if isinstance(exc, _JobTimedOut):
                 return True
-        self._move(lane, _Lane.REPAIRING, _Lane.FREE if lane.state is RuntimeState.READY else _Lane.DEAD)
+        self._move(
+            lane,
+            _Lane.REPAIRING,
+            _Lane.FREE if lane.state is RuntimeState.READY else _Lane.DEAD,
+        )
         return True
 
     def _mend(self) -> bool:
@@ -659,11 +1091,17 @@ class LaneReleases(Served):
             if self._busy or _Lane.REPAIRING in self._state.values():
                 return False
             runtimes = self._lanes.runtimes
-            mendable = [(at, one) for at, one in enumerate(runtimes) if self._mendable(one)]
+            mendable = [
+                (at, one) for at, one in enumerate(runtimes) if self._mendable(one)
+            ]
             if not mendable:
                 return False
             at, lane = min(
-                mendable, key=lambda pair: (_MEND_ORDER[self._state[pair[1].world_index]], (pair[0] - self._next) % len(runtimes))
+                mendable,
+                key=lambda pair: (
+                    _MEND_ORDER[self._state[pair[1].world_index]],
+                    (pair[0] - self._next) % len(runtimes),
+                ),
             )
             self._next = at + 1
             was = self._state[lane.world_index]
@@ -673,27 +1111,46 @@ class LaneReleases(Served):
             return self._repair(lane)
         lanes = self._lanes
         try:
-            sound = self._run(lane, lambda: lanes.provider.healthy(lane, work_directory=lanes.work), then=was, wait=False)
+            sound = self._run(
+                lane,
+                lambda: lanes.provider.healthy(lane, work_directory=lanes.work),
+                then=was,
+                wait=False,
+            )
         except _TurnRefused:
             self._move(lane, _Lane.REPAIRING, was)
             return False
         except Exception as exc:  # noqa: BLE001 - a lane that cannot be probed stays out
-            logger.warning("runtime lane %s: health check failed\n%s", lane.runtime_id, self._failure(lane))
+            logger.warning(
+                "runtime lane %s: health check failed\n%s",
+                lane.runtime_id,
+                self._failure(lane),
+            )
             if isinstance(exc, _JobTimedOut):
                 return True
             sound = False
         # Unhealthy after a late job, it is owed its re-provision; unhealthy after that re-provision, it stays dead.
-        self._move(lane, _Lane.REPAIRING, _Lane.FREE if sound else _Lane.OWED if was is _Lane.CHECK else _Lane.DEAD)
+        self._move(
+            lane,
+            _Lane.REPAIRING,
+            _Lane.FREE if sound else _Lane.OWED if was is _Lane.CHECK else _Lane.DEAD,
+        )
         return True
 
     def _mendable(self, lane: EnvironmentRuntime) -> bool:
         state = self._state[lane.world_index]
-        return state in (_Lane.OWED, _Lane.CHECK) or (state is _Lane.DEAD and lane.state is RuntimeState.READY)
+        return state in (_Lane.OWED, _Lane.CHECK) or (
+            state is _Lane.DEAD and lane.state is RuntimeState.READY
+        )
 
     def _lane_secrets(self, lane: EnvironmentRuntime) -> dict[str, tuple[str, str]]:
         """What `lane`'s failure text is cleaned of: the injected secrets and the agent's own (`_with_agent_values`)."""
         lanes = self._lanes
-        return _with_agent_values(lanes.secrets, None if self._source is None else lanes.provider.agent_process(lane), lane)
+        return _with_agent_values(
+            lanes.secrets,
+            None if self._source is None else lanes.provider.agent_process(lane),
+            lane,
+        )
 
     def _failure(self, lane: EnvironmentRuntime) -> str:
         """The exception being handled, as a log would show it, without a secret the agent was started with."""
@@ -712,9 +1169,18 @@ class LaneReleases(Served):
         )
 
     async def _fresh(self, lane: EnvironmentRuntime, contract: AgentContract) -> Any:
-        return await fresh_world(self._lanes.provider, self._lanes.factory, lane, contract, self._lanes.work)
+        return await fresh_world(
+            self._lanes.provider, self._lanes.factory, lane, contract, self._lanes.work
+        )
 
-    def _run(self, lane: EnvironmentRuntime, work: Callable[[], Awaitable[Any]], *, then: _Lane, wait: bool = True) -> Any:
+    def _run(
+        self,
+        lane: EnvironmentRuntime,
+        work: Callable[[], Awaitable[Any]],
+        *,
+        then: _Lane,
+        wait: bool = True,
+    ) -> Any:
         """`work()`, a provider job on `lane`, run on the provider's loop on its turn: jobs never overlap, and the lane
         timeout runs from when this one has the turn. The provider's jobs run in worker threads that nothing can stop, so
         a job that outlives the timeout moves its lane to `LATE` and keeps the turn until it has really ended, when the
@@ -758,17 +1224,29 @@ class LaneReleases(Served):
         """The episode's terminal decision, stamped with what it scored. Its lane goes back only once it is graded: a
         grader that raised leaves the episode held and gradable again (until `/delete` or expiry), and an episode whose
         lane is no longer its own is refused, never graded off a lane another episode may be playing on."""
+        from .cua_rl_lane import CuaEpisode
+
+        if isinstance(episode, CuaEpisode):
+            decision = episode.grade()
+            episode.close()
+            return decision
         trial = episode.door
         if not isinstance(trial, _LaneTrial):
-            raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
+            raise ValueError(
+                f"episode {episode.episode_id} was not opened by these releases"
+            )
         if not trial.lease.held:
-            raise RuntimeError(f"episode {episode.episode_id} was released: its lane is not its own to grade")
+            raise RuntimeError(
+                f"episode {episode.episode_id} was released: its lane is not its own to grade"
+            )
         episode.freeze()  # no action may land while the log is read
         if failed := _our_failures(trial):
             # A trainer's model is the agent here, so the tools service and the door are ours: an answer they did not give
             # is no behaviour of the model's to score. (`grade_trial` keeps passing `decide` its `world_failures`, as every
             # grader must; the tools service not answering is the one failure it counts as the agent's own world.)
-            decision = Decision(Status.ERRORED, ENVIRONMENT_FAILED, "; ".join(failed), trial.provenance)
+            decision = Decision(
+                Status.ERRORED, ENVIRONMENT_FAILED, "; ".join(failed), trial.provenance
+            )
         else:
             decision = grade_trial(episode, self._judge, self._joint_judge)
         episode.close()
@@ -790,7 +1268,11 @@ def _our_failures(trial: _LaneTrial) -> list[str]:
     ]
 
 
-def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: Mapping[str, str | None]) -> str:
+def _unplayable(
+    proof: Mapping[str, Any] | None,
+    scenario: Scenario,
+    drivable: Mapping[str, str | None],
+) -> str:
     """Why a scenario is not served: its build proof is not one that says its reference can run, or its solution plays a
     tool a trainer cannot drive. Empty when it is served.
 
@@ -810,7 +1292,12 @@ def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: M
         for step in scenario.solution
         if drivable.get(str(step.tool), "it is not a tool of this agent") is not None
     }
-    return "its solution needs " + "; ".join(f"{tool} ({reason})" for tool, reason in sorted(stuck.items())) if stuck else ""
+    return (
+        "its solution needs "
+        + "; ".join(f"{tool} ({reason})" for tool, reason in sorted(stuck.items()))
+        if stuck
+        else ""
+    )
 
 
 def _classify_unserved_from(
