@@ -265,7 +265,7 @@ def _make_read_only_scenario() -> Scenario:
                 {
                     "name": "order_visible_dom",
                     "kind": "dom",
-                    "contains": "ORD-1:pending",
+                    "contains": "ORDER-DETAIL-VIEW",
                 }
             ],
         ),
