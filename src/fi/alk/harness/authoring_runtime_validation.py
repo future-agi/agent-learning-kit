@@ -1536,6 +1536,7 @@ async def _certify_surface(
         pre_checks=pre_checks,
         simulated_sites=declared_simulated_sites,
         url_gym_metadata=probe_url_gym_meta,
+        bundle_root=bundle,
     )
     if report.certified:
         return True, None, ()

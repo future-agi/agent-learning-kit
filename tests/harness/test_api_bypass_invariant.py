@@ -595,3 +595,18 @@ def test_write_evidence_helpers_support_flat_timeline_and_domain_diff() -> None:
         }
     )
     assert domain == [{"table": "orders"}]
+
+
+def test_launch_gate_ignores_non_agent_and_browser_desktop_tool_trace_rows() -> None:
+    writes, ui = launch_gate._extract_t7_timestamps(
+        {},
+        {"steps": [{"action": "click", "at": 100.0}]},
+        [
+            {"action": "add_to_cart", "actor_id": "system", "effect": "write", "ok": True, "at": 200.0},
+            {"action": "browser.click", "actor_id": "agent", "effect": "write", "ok": True, "at": 201.0},
+            {"action": "desktop.type", "actor_id": "agent", "effect": "write", "ok": True, "at": 202.0},
+            {"action": "add_to_cart", "actor_id": "agent", "effect": "write", "ok": True, "at": 102.0},
+        ],
+    )
+    assert ui == [100.0]
+    assert writes == [102.0]

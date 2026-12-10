@@ -1025,9 +1025,14 @@ def _check_json_shape_superset(
     captured: Any,
     actual: Any,
     path: str = "$",
+    *,
+    _depth: int = 0,
+    _max_depth: int = 32,
 ) -> list[str]:
     """Recursively verify that ``actual`` is a structural JSON superset of ``captured``."""
     errors: list[str] = []
+    if _depth >= _max_depth:
+        return errors
     if isinstance(captured, Mapping):
         if not isinstance(actual, Mapping):
             errors.append(
@@ -1042,7 +1047,13 @@ def _check_json_shape_superset(
             if cap_val is None:
                 continue
             errors.extend(
-                _check_json_shape_superset(cap_val, actual[key], f"{path}.{key}")
+                _check_json_shape_superset(
+                    cap_val,
+                    actual[key],
+                    f"{path}.{key}",
+                    _depth=_depth + 1,
+                    _max_depth=_max_depth,
+                )
             )
         return errors
 
@@ -1056,7 +1067,13 @@ def _check_json_shape_superset(
             return errors
         if actual:
             errors.extend(
-                _check_json_shape_superset(captured[0], actual[0], f"{path}[0]")
+                _check_json_shape_superset(
+                    captured[0],
+                    actual[0],
+                    f"{path}[0]",
+                    _depth=_depth + 1,
+                    _max_depth=_max_depth,
+                )
             )
         return errors
 

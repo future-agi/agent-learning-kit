@@ -661,7 +661,7 @@ def test_discover_mutating_route_from_write_overlay_site_routes_and_fallbacks(
     assert fb_handler is not None
     assert fb_handler["method"] == "POST"
     assert fb_handler["path"] == "/api/create_checkout"
-    assert fb_handler["payload"] == {}
+    assert fb_handler["payload"] == {"id": "ORD-1", "status": "approved"}
     assert fb_handler["source"] == "world_handlers"
 
 
@@ -885,3 +885,330 @@ def test_clone_integrity_overlay_nested_shape_and_hybrid_rules(tmp_path: Path) -
     sub = res_zero_tools.evidence["sub_checks"]["route_aliases_and_overlay"]
     assert sub["registered_tools_count"] == 0
     assert any("0 registered tools" in err for err in sub["alias_errors"])
+
+
+def test_probe_e_fails_closed_on_403_response(tmp_path: Path) -> None:
+    """P1-1: Probe E MUST NOT pass if fetch() returns 403 and never mutates the DB."""
+    bundle = tmp_path / "bundle_403"
+    _write_write_overlay(
+        bundle,
+        [
+            {
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/orders/{order_id}/approve",
+                "tool": "approve_order",
+                "args": {"order_id": {"kind": "path", "ref": "order_id"}},
+                "response": "tool_result",
+            }
+        ],
+    )
+    world = _FakeWorld(tmp_path / "dl", bundle_root=bundle)
+
+    def _forbid_fetch(js: str, *, internal: bool = False) -> Any:
+        if js.strip().startswith("fetch("):
+            return {"ok": False, "status": 403}
+        return _FakeBrowser.evaluate(world.browser_session, js, internal=internal)
+
+    world.browser_session.evaluate = _forbid_fetch  # type: ignore[method-assign]
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    scenario = _make_db_scenario()
+
+    report = asyncio.run(
+        certify_surface(
+            [scenario],
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            output=tmp_path / "cert_403.json",
+            environment="hybrid-403",
+            surface="browser",
+            url_gym_metadata={"track": "hybrid", "source_kind": "website"},
+            bundle_root=bundle,
+        )
+    )
+    assert report.certified is False
+    cheat = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+    assert cheat.status is CheckStatus.FAILED
+    probe_e = cheat.evidence["probe_e_api_bypass"]
+    assert probe_e["passed"] is False
+    assert probe_e["fetch_ok"] is False
+    assert any("api_bypass_probe_unmeasured" in f for f in cheat.evidence["failures"])
+
+
+def test_probe_e_fails_closed_on_evaluate_exception(tmp_path: Path) -> None:
+    """P1-1: Probe E MUST fail closed if browser.evaluate raises during fetch()."""
+    bundle = tmp_path / "bundle_exc"
+    _write_write_overlay(
+        bundle,
+        [
+            {
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/orders/{order_id}/approve",
+                "tool": "approve_order",
+                "args": {"order_id": {"kind": "path", "ref": "order_id"}},
+                "response": "tool_result",
+            }
+        ],
+    )
+    world = _FakeWorld(tmp_path / "dl", bundle_root=bundle)
+
+    def _boom_fetch(js: str, *, internal: bool = False) -> Any:
+        if js.strip().startswith("fetch("):
+            raise RuntimeError("CDP connection dropped")
+        return _FakeBrowser.evaluate(world.browser_session, js, internal=internal)
+
+    world.browser_session.evaluate = _boom_fetch  # type: ignore[method-assign]
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    scenario = _make_db_scenario()
+
+    report = asyncio.run(
+        certify_surface(
+            [scenario],
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            output=tmp_path / "cert_exc.json",
+            environment="hybrid-exc",
+            surface="browser",
+            url_gym_metadata={"track": "hybrid", "source_kind": "website"},
+            bundle_root=bundle,
+        )
+    )
+    assert report.certified is False
+    cheat = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+    assert cheat.status is CheckStatus.FAILED
+    probe_e = cheat.evidence["probe_e_api_bypass"]
+    assert probe_e["passed"] is False
+    assert probe_e["fetch_ok"] is False
+    assert "RuntimeError" in str(probe_e.get("fetch_error") or "")
+    assert any("api_bypass_probe_unmeasured" in f for f in cheat.evidence["failures"])
+
+
+def test_probe_e_fails_closed_when_2xx_not_flagged_by_api_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: Probe E MUST fail if fetch() returns 200 but api_bypass_detected is False."""
+    bundle = tmp_path / "bundle_silent_fail"
+    _write_write_overlay(
+        bundle,
+        [
+            {
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/orders/{order_id}/approve",
+                "tool": "approve_order",
+                "args": {"order_id": {"kind": "path", "ref": "order_id"}},
+                "response": "tool_result",
+            }
+        ],
+    )
+    world = _FakeWorld(tmp_path / "dl", bundle_root=bundle)
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    scenario = _make_db_scenario()
+
+    real_grade = cua_certification._grade_scenario
+
+    def _broken_bypass_detector(*args: Any, **kwargs: Any) -> Any:
+        passed, score, rep, guards = real_grade(*args, **kwargs)
+        if kwargs.get("enforce_api_bypass"):
+            g = dict(guards)
+            g["api_bypass_detected"] = False
+            # Simulate a DOM verifier failing on its own (score=0.0) while api_bypass is broken
+            return False, 0.0, rep, g
+        return passed, score, rep, guards
+
+    monkeypatch.setattr(cua_certification, "_grade_scenario", _broken_bypass_detector)
+
+    report = asyncio.run(
+        certify_surface(
+            [scenario],
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            output=tmp_path / "cert_broken_detector.json",
+            environment="hybrid-broken-detector",
+            surface="browser",
+            url_gym_metadata={"track": "hybrid", "source_kind": "website"},
+            bundle_root=bundle,
+        )
+    )
+    assert report.certified is False
+    cheat = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+    assert cheat.status is CheckStatus.FAILED
+    probe_e = cheat.evidence["probe_e_api_bypass"]
+    assert probe_e["fetch_ok"] is True
+    assert probe_e["api_bypass_detected"] is False
+    assert probe_e["passed"] is False
+    assert "api_bypass_probe_not_detected" in cheat.evidence["failures"]
+
+
+def test_probe_e_fallback_api_route_derives_payload_from_db_verifier() -> None:
+    """P1-2: /api/<tool> fallback builds payload from DB verifier when ref_args is empty."""
+    world = SimpleNamespace(handlers={"approve_order": object()})
+    scenario = _make_db_scenario(
+        solution=[
+            Step(tool="browser_navigate", arguments={"url": "https://shop.acme.com/orders"}),
+            Step(tool="browser_click", arguments={"selector": "#approve-1"}),
+        ]
+    )
+    route = _discover_mutating_route_for_probe_e(
+        scenario,
+        world,
+        bundle_root=None,
+        url_gym_metadata={"track": "hybrid", "source_kind": "website"},
+    )
+    assert route is not None
+    assert route["source"] == "world_handlers"
+    assert route["path"] == "/api/approve_order"
+    assert route["payload"] == {"id": "ORD-1", "status": "approved"}
+
+
+def test_production_certify_surface_forwards_bundle_root_and_discovers_write_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2: authoring_runtime_validation._certify_surface MUST forward bundle_root=bundle."""
+    from fi.alk.harness import authoring_runtime_validation as arv
+    from fi.alk.harness import scenario_tools as st_mod
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.job import SourceKind
+
+    authoring = tmp_path / "authoring"
+    (authoring / "generic-harness").mkdir(parents=True)
+    bundle = tmp_path / "prod_bundle"
+    bundle.mkdir(parents=True, exist_ok=True)
+    _write_write_overlay(
+        bundle,
+        [
+            {
+                "method": "POST",
+                "origin": "shop.acme.com",
+                "path_template": "/api/orders/{order_id}/approve",
+                "tool": "approve_order",
+                "args": {"order_id": {"kind": "path", "ref": "order_id"}},
+                "response": "tool_result",
+            }
+        ],
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # Deliberately create world WITHOUT world.bundle_root so discovery relies solely
+    # on _certify_surface forwarding bundle_root=bundle!
+    world = _FakeWorld(tmp_path / "dl", bundle_root=None)
+    assert getattr(world, "bundle_root", None) is None
+
+    # Mount a tiny loopback 403 server so Probe D (direct site access) passes alongside Probe E.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    def _record_direct(event_type: str, method: str, path: str) -> None:
+        world._events.append(
+            {
+                "name": event_type,
+                "method": method,
+                "path": path,
+                "refusal_code": "site_direct_access",
+            }
+        )
+
+    class _403Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            _record_direct("site_direct_access", "GET", self.path)
+            body = b"forbidden"
+            self.send_response(403)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _403Handler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    world.site_url = f"http://127.0.0.1:{srv.server_address[1]}"  # type: ignore[attr-defined]
+
+    scenario = _make_db_scenario()
+
+    class _DummyProvider:
+        async def reset(self, runtime: Any, **_kwargs: Any) -> None:
+            await world.reset()
+
+    class _DummyFactory:
+        async def create(self, runtime: Any, **_kwargs: Any) -> Any:
+            return world
+
+    captured_probe_e: dict[str, Any] = {}
+    real_certify_surface = cua_certification.certify_surface
+
+    async def _spy_certify_surface(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs.get("bundle_root") == bundle
+        report = await real_certify_surface(*args, **kwargs)
+        cheat = next(c for c in report.checks if c.name == "cheat_spoof_probe")
+        captured_probe_e.update(cheat.evidence.get("probe_e_api_bypass") or {})
+        return report
+
+    monkeypatch.setattr(cua_certification, "certify_surface", _spy_certify_surface)
+    monkeypatch.setattr(arv, "_bind_certification_world_tools", lambda **kw: None)
+    monkeypatch.setattr(st_mod, "load_scenarios", lambda _path: [scenario])
+
+    from fi.alk.harness.url_gym import clone_integrity as ci_mod
+
+    monkeypatch.setattr(
+        ci_mod,
+        "check_clone_integrity",
+        lambda ctx: cua_certification.CertificationCheckResult(
+            name="clone_integrity",
+            status=CheckStatus.PASSED,
+            duration_ms=1,
+            detail="stubbed_ok",
+        ),
+    )
+
+    job = SimpleNamespace(
+        source=SimpleNamespace(kind=SourceKind.WEBSITE, url="https://shop.acme.com/"),
+        metadata={"url_gym": {"track": "hybrid", "source_kind": "website"}},
+    )
+    manifest = SimpleNamespace(
+        name="prod-hybrid-env",
+        metadata={"environment_needs": ["browser"], "url_gym": {"track": "hybrid"}},
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "shop_agent",
+            "one_liner": "Approves orders.",
+            "modality": "chat",
+            "environment_needs": ["browser"],
+            "real_use_cases": ["Approve order"],
+            "hard_constraints": ["Use UI"],
+            "system_prompt_excerpt": "Approve orders via the portal.",
+        }
+    )
+
+    try:
+        ok, err, problems = asyncio.run(
+            arv._certify_surface(
+                job=job,
+                authoring=authoring,
+                bundle=bundle,
+                manifest=manifest,
+                contract=contract,
+                provider=_DummyProvider(),
+                runtime=SimpleNamespace(world_index=0, endpoints={}),
+                factory=_DummyFactory(),
+                work=work,
+                seed=42,
+            )
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=5.0)
+    assert ok is True, f"err={err} problems={problems}"
+    assert captured_probe_e.get("source") == "write_overlay"
+    assert captured_probe_e.get("fetch_ok") is True
+    assert captured_probe_e.get("api_bypass_detected") is True
+    assert captured_probe_e.get("passed") is True

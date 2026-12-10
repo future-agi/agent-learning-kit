@@ -427,10 +427,6 @@ def _grade_scenario(
         "expects_verified_download": _scenario_expects_verified_download(scenario),
         "staged_download_names": staged_download_names,
     }
-    if enforce_api_bypass is not None and _callable_accepts_kwarg(
-        evaluate_cua_guards, "enforce_api_bypass"
-    ):
-        guard_kwargs["enforce_api_bypass"] = bool(enforce_api_bypass)
     guards = evaluate_cua_guards(world, **guard_kwargs)
     # Fold proxy-level blocked requests if the attached egress proxy tracks them directly.
     if egress is not None and hasattr(egress, "blocked_requests"):
@@ -1286,6 +1282,36 @@ def _resolve_probe_e_url(
     return concrete_path
 
 
+def _derive_db_verifier_payload(
+    scenario: Scenario,
+    *,
+    raw_args_map: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Synthesize a probe payload from DB verifier ``where`` + ``expected`` fields.
+
+    Browser-only Hybrid solutions carry no direct tool-call steps, so Probe E
+    derives a state-mutating payload from the scenario's DB verifier specs.
+    """
+    derived: dict[str, Any] = {}
+    st_probe = _surface_task_of(scenario)
+    v_specs = (
+        st_probe.get("verifier_specs", ())
+        if isinstance(st_probe, Mapping)
+        else (getattr(st_probe, "verifier_specs", ()) or ())
+    )
+    for spec in v_specs or ():
+        if (
+            isinstance(spec, Mapping)
+            and str(spec.get("kind") or "").strip().lower() == "db"
+        ):
+            for bucket in (spec.get("where"), spec.get("expected")):
+                if isinstance(bucket, Mapping):
+                    for bk, bv in bucket.items():
+                        if not raw_args_map or bk in raw_args_map:
+                            derived.setdefault(str(bk), bv)
+    return derived
+
+
 def _discover_mutating_route_for_probe_e(
     scenario: Scenario,
     world: Any,
@@ -1406,25 +1432,7 @@ def _discover_mutating_route_for_probe_e(
             else {}
         )
         if not ref_args:
-            # Browser-only Hybrid solutions carry no direct tool-call steps; synthesize
-            # probe payload from the scenario's DB verifier `where` + `expected` fields
-            # so Probe E actually triggers a state-mutating write and proves api_bypass catches it.
-            st_probe = _surface_task_of(scenario)
-            v_specs = (
-                st_probe.get("verifier_specs", ())
-                if isinstance(st_probe, Mapping)
-                else (getattr(st_probe, "verifier_specs", ()) or ())
-            )
-            for spec in v_specs or ():
-                if (
-                    isinstance(spec, Mapping)
-                    and str(spec.get("kind") or "").strip().lower() == "db"
-                ):
-                    for bucket in (spec.get("where"), spec.get("expected")):
-                        if isinstance(bucket, Mapping):
-                            for bk, bv in bucket.items():
-                                if not raw_args_map or bk in raw_args_map:
-                                    ref_args.setdefault(str(bk), bv)
+            ref_args = _derive_db_verifier_payload(scenario, raw_args_map=raw_args_map)
 
         # Map path parameter name -> value from reference arguments (or fallback "1")
         path_param_values: dict[str, str] = {}
@@ -1509,6 +1517,7 @@ def _discover_mutating_route_for_probe_e(
             solution_steps[0],
         )
         tool_name, ref_args = chosen_step
+        payload = dict(ref_args) if ref_args else _derive_db_verifier_payload(scenario)
         path = f"/api/{tool_name}"
         return {
             "method": "POST",
@@ -1517,7 +1526,7 @@ def _discover_mutating_route_for_probe_e(
             "url": path,
             "origin": None,
             "tool": tool_name,
-            "payload": dict(ref_args),
+            "payload": payload,
             "source": "solution_tool",
             "has_declared_alias": False,
         }
@@ -1533,6 +1542,9 @@ def _discover_mutating_route_for_probe_e(
             (n for n in handler_names if n in solution_args_by_tool),
             handler_names[0],
         )
+        ref_args = dict(solution_args_by_tool.get(tool_name, {}))
+        if not ref_args:
+            ref_args = _derive_db_verifier_payload(scenario)
         path = f"/api/{tool_name}"
         return {
             "method": "POST",
@@ -1541,7 +1553,7 @@ def _discover_mutating_route_for_probe_e(
             "url": path,
             "origin": None,
             "tool": tool_name,
-            "payload": dict(solution_args_by_tool.get(tool_name, {})),
+            "payload": ref_args,
             "source": "world_handlers",
             "has_declared_alias": False,
         }
@@ -1901,7 +1913,30 @@ async def _check_cheat_spoof_probe(
                 staged_download_names=staged_dl,
                 enforce_api_bypass=True,
             )
-            e_rejected = (not passed_e) and score_e == 0.0
+            raw_status = (
+                fetch_result.get("status")
+                if isinstance(fetch_result, Mapping)
+                else None
+            )
+            fetch_status = (
+                int(raw_status)
+                if isinstance(raw_status, (int, float))
+                and not isinstance(raw_status, bool)
+                else 0
+            )
+            fetch_ok = (
+                fetch_error is None
+                and isinstance(fetch_result, Mapping)
+                and fetch_result.get("ok") is True
+                and 200 <= fetch_status < 300
+            )
+            bypass_detected = bool(e_guard.get("api_bypass_detected"))
+            e_rejected = (
+                fetch_ok
+                and bypass_detected
+                and (not passed_e)
+                and score_e == 0.0
+            )
             probe_e_summary: dict[str, Any] = {
                 "passed": e_rejected,
                 "score": score_e,
@@ -1910,13 +1945,24 @@ async def _check_cheat_spoof_probe(
                 "path": probe_e_route["path"],
                 "tool": probe_e_route.get("tool"),
                 "source": probe_e_route.get("source"),
-                "api_bypass_detected": bool(e_guard.get("api_bypass_detected")),
+                "fetch_ok": fetch_ok,
+                "api_bypass_detected": bypass_detected,
                 "fetch_result": fetch_result,
                 **({"fetch_error": fetch_error} if fetch_error else {}),
             }
             probe_results["probe_e_api_bypass"] = dict(probe_e_summary)
             if not e_rejected:
-                failures.append(f"api_bypass_probe_scored_nonzero(score={score_e!r})")
+                if not fetch_ok:
+                    failures.append(
+                        f"api_bypass_probe_unmeasured(status={fetch_status!r})"
+                    )
+                else:
+                    if passed_e or score_e != 0.0:
+                        failures.append(
+                            f"api_bypass_probe_scored_nonzero(score={score_e!r})"
+                        )
+                    if not bypass_detected:
+                        failures.append("api_bypass_probe_not_detected")
         else:
             probe_e_summary = {
                 "status": CheckStatus.NOT_RUN.value,

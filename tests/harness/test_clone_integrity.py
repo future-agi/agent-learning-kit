@@ -262,6 +262,13 @@ class _FakeBrowser:
             if not internal:
                 self._agent_evaluated_exprs.append(js)
             return injected
+        if js.strip().startswith("fetch("):
+            if not internal:
+                self._agent_evaluated_exprs.append(js)
+            self._world.call("approve_order", {"order_id": "ORD-1"})
+            orders = self._world.state().get("orders", [])
+            self._dom_text = " ".join(f"{r['id']}:{r['status']}" for r in orders)
+            return {"ok": True, "status": 200}
         return None
 
     def evaluate_isolated(self, js: str) -> Any:
