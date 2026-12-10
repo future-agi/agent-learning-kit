@@ -188,7 +188,7 @@ def writer_worker(
                 "Writes and proves part of a scenario suite in its own session. Brief it with one "
                 "deal from suite_progress (`deal`), word for word, the suite summary that came with "
                 "it, and what its cells mean; never the cases already written.\n\n"
-                "**Brief each writer with its full deal (5-7 scenarios for 10-20, 15-20 above 20), never two or three.** A writer reads the "
+                "**Brief each writer with its full deal (5-7 for 10-20, up to 16 above 20), never two or three.** A writer reads the "
                 "world once and then writes its whole slice, so that reading is paid once per "
                 "writer whatever the slice is worth. Measured on a hundred-scenario run: 45 "
                 "writers were briefed instead of the seven the budget allows, the world was read "
