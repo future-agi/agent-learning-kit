@@ -4,6 +4,18 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
+  `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
+  - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,
+    `start_run`, and `environment_factory`, plus `finish_training_run` and the `FutureAGILabels` TRL callback.
+  - Added `GET /episode_log` on the ORS router (snapshotted on terminal grade so it keeps serving after `/delete`
+    until `/delete_session` or expiry), returning action-log rows and train-split `sub_goal_reasons` for user-built
+    environments while omitting `sub_goal_reasons` from `/call`.
+  - Added user-built environment support to `POST /rl/serve` via `LaneReleases`.
+  - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
+    returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
+    `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.
