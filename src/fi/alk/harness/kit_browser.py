@@ -733,6 +733,7 @@ class BrowserProxy(EgressProxy):
         host_overrides: Mapping[str, str] | None = None,
         host_aliases: Mapping[str, str] | str | None = None,
         read_only_writes: bool = False,
+        fetch_guard_active: bool = False,
         allow_local_world_ports: Iterable[int] | None = None,
         agent_uid: int | None = None,
         harness_uid: int | None = None,
@@ -767,6 +768,7 @@ class BrowserProxy(EgressProxy):
             host_overrides=host_overrides,
             host_aliases=host_aliases,
             read_only_writes=read_only_writes,
+            fetch_guard_active=fetch_guard_active,
             resolve=resolve,
             site_tls=site_tls,
         )
@@ -1300,6 +1302,7 @@ class KitBrowser:
         host_overrides: Mapping[str, str] | None = None,
         host_aliases: Mapping[str, str] | str | None = None,
         read_only_writes: bool = False,
+        fetch_guard_active: bool = False,
         allow_local_world_ports: Iterable[int] | None = None,
         width: int = 1280,
         height: int = 800,

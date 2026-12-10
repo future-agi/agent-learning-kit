@@ -22,9 +22,15 @@ import hashlib
 import json
 import keyword
 import logging
+import os
 import re
+import shutil
 import sqlite3
+import stat
+import subprocess
+import tempfile
 import textwrap
+import uuid
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -33,6 +39,7 @@ from fi.simulate.simulation.call_actors import CHANNELS, available_channels, des
 
 from ..backends import tool, tool_server
 from ..job import actors_on, current_actors_switch
+from ..releases import _SITE_BINARY_EXTENSIONS
 
 from ..actors import (
     Actor,
@@ -1719,6 +1726,334 @@ def _serialize_route_alias(alias: Any) -> dict[str, Any]:
             for arg_name, src in alias.args.items()
         }
     return entry
+
+
+BUILD_SITE_BUNDLE_MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per file
+BUILD_SITE_BUNDLE_MAX_TOTAL_BYTES = 20 * 1024 * 1024  # 20 MiB total
+BUILD_SITE_BUNDLE_TIMEOUT_SECONDS = 120
+BUILD_SITE_BUNDLE_ALLOWED_EXTENSIONS: frozenset[str] = (
+    _SITE_BINARY_EXTENSIONS
+    | frozenset({".html", ".htm", ".js", ".mjs", ".css", ".json", ".svg", ".txt"})
+)
+URL_GYM_TEMPLATE_ENV = "ALK_URL_GYM_TEMPLATE_DIR"
+DEFAULT_URL_GYM_TEMPLATE_DIR = Path("/opt/url-gym-frontend-template")
+_PACKAGE_URL_GYM_TEMPLATE_DIR = (
+    Path(__file__).resolve().parent.parent / "url_gym" / "frontend_template"
+)
+_BUILD_SITE_RESERVED_ROOTS = frozenset(
+    {"site", "handlers", "world", "replay", "scenarios", "attached"}
+)
+_TEMPLATE_SKIP_NAMES = frozenset(
+    {"node_modules", "dist", ".vite-cache", "package-lock.json", "__pycache__"}
+)
+
+
+def locate_frontend_template() -> Path:
+    """Locate the pre-installed React/Vite frontend template directory.
+
+    Lookup order:
+      1. ``ALK_URL_GYM_TEMPLATE_DIR`` env var (fails loud if explicitly set to a missing path)
+      2. ``/opt/url-gym-frontend-template`` (baked into ``Dockerfile.hosted``)
+      3. Package-bundled ``url_gym/frontend_template``
+    """
+    env_override = os.environ.get(URL_GYM_TEMPLATE_ENV, "").strip()
+    if env_override:
+        candidate = Path(env_override)
+        if candidate.is_dir():
+            return candidate
+        raise FileNotFoundError(
+            f"frontend_template_missing: {URL_GYM_TEMPLATE_ENV}={env_override!r} is not a directory"
+        )
+    if DEFAULT_URL_GYM_TEMPLATE_DIR.is_dir():
+        return DEFAULT_URL_GYM_TEMPLATE_DIR
+    if _PACKAGE_URL_GYM_TEMPLATE_DIR.is_dir():
+        return _PACKAGE_URL_GYM_TEMPLATE_DIR
+    raise FileNotFoundError(
+        "frontend_template_missing: could not locate url_gym/frontend_template"
+    )
+
+
+def _resolve_site_source_dir(workspace: Path, raw_source_dir: str) -> tuple[Path, str]:
+    """Validate and resolve ``source_dir`` strictly inside ``workspace`` without symlink escapes."""
+    if not isinstance(raw_source_dir, str):
+        raise ValueError("site_bundle_invalid_source_dir: source_dir must be a string")
+    cleaned = raw_source_dir.strip()
+    if not cleaned:
+        cleaned = "site-src"
+    if (
+        "\x00" in cleaned
+        or "\\" in cleaned
+        or cleaned.startswith("/")
+        or cleaned.startswith("~")
+    ):
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} must be a relative path inside the workspace"
+        )
+    stripped = cleaned.rstrip("/")
+    if not stripped:
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} must name a subdirectory"
+        )
+    raw_segments = stripped.split("/")
+    if any(seg in ("", ".", "..") or ":" in seg for seg in raw_segments):
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} must not contain '.', '..', empty segments, or drive letters"
+        )
+    if raw_segments[0] in _BUILD_SITE_RESERVED_ROOTS:
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} cannot target reserved directory {raw_segments[0]!r}"
+        )
+
+    workspace_root = workspace.resolve()
+    cur = workspace
+    for part in raw_segments:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(
+                f"site_bundle_invalid_source_dir: symlink forbidden in source_dir path {raw_source_dir!r}"
+            )
+    try:
+        resolved = cur.resolve()
+        resolved.relative_to(workspace_root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} escapes workspace root"
+        ) from exc
+    if resolved == workspace_root:
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} must be a subdirectory of the workspace"
+        )
+    if cur.exists() and not cur.is_dir():
+        raise ValueError(
+            f"site_bundle_invalid_source_dir: {raw_source_dir!r} exists and is not a directory"
+        )
+    return cur, "/".join(raw_segments)
+
+
+def _write_regular_file_no_symlink(target: Path, data: bytes, *, root: Path) -> None:
+    """Write ``data`` to ``target`` under ``root`` without following any symlinks."""
+    rel = target.relative_to(root)
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(
+                f"site_bundle_symlink_forbidden: {cur.relative_to(root).as_posix()} must not be a symlink"
+            )
+        cur.mkdir(exist_ok=True)
+    if target.is_symlink():
+        target.unlink()
+    elif target.is_dir():
+        raise ValueError(
+            f"site_bundle_invalid_file: {rel.as_posix()} is a directory, expected a file"
+        )
+    elif target.exists() and not os.access(target, os.W_OK):
+        target.unlink()
+    target.write_bytes(data)
+
+
+def seed_frontend_template(
+    workspace: Path,
+    source_dir: str = "site-src",
+    *,
+    overwrite: bool = False,
+    template_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Scaffold the pre-installed React/Vite template into ``workspace / source_dir``.
+
+    Always enforces the fixed CSP-safe ``vite.config.js`` from the template directory.
+    """
+    src_root, rel_source_dir = _resolve_site_source_dir(Path(workspace), source_dir)
+    tpl = Path(template_dir) if template_dir is not None else locate_frontend_template()
+    fixed_vite_cfg = tpl / "vite.config.js"
+    template_pkg = tpl / "package.json"
+    if not fixed_vite_cfg.is_file() or not template_pkg.is_file():
+        raise FileNotFoundError(
+            f"frontend_template_incomplete: {tpl} must contain package.json and vite.config.js"
+        )
+
+    src_root.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(tpl, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _TEMPLATE_SKIP_NAMES)
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            if filename in _TEMPLATE_SKIP_NAMES:
+                continue
+            src_file = base / filename
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            rel = src_file.relative_to(tpl)
+            dst_file = src_root / rel
+            must_write = overwrite or rel.as_posix() == "vite.config.js" or not dst_file.exists()
+            if must_write:
+                _write_regular_file_no_symlink(
+                    dst_file, src_file.read_bytes(), root=src_root
+                )
+                written.append(rel.as_posix())
+    return {
+        "source_dir": rel_source_dir,
+        "files_written": sorted(written),
+        "template_dir": str(tpl),
+    }
+
+
+def _ensure_locked_node_modules(src_root: Path, template_dir: Path) -> Path | None:
+    """Link locked read-only ``node_modules`` from ``template_dir`` into ``src_root``."""
+    tpl_nm = template_dir / "node_modules"
+    if not tpl_nm.is_dir():
+        return None
+    resolved_tpl_nm = tpl_nm.resolve()
+    target_nm = src_root / "node_modules"
+    if target_nm.is_symlink():
+        try:
+            current = target_nm.resolve()
+        except OSError:
+            current = None
+        if current != resolved_tpl_nm:
+            target_nm.unlink()
+            target_nm.symlink_to(resolved_tpl_nm, target_is_directory=True)
+    elif target_nm.exists():
+        raise ValueError(
+            "site_bundle_node_modules_conflict: remove local node_modules from source_dir; "
+            "locked template node_modules is linked automatically"
+        )
+    else:
+        target_nm.symlink_to(resolved_tpl_nm, target_is_directory=True)
+    return resolved_tpl_nm
+
+
+def _find_vite_command(template_dir: Path, src_root: Path) -> list[str]:
+    """Return the argv to invoke Vite from the locked template without npm egress."""
+    config_path = src_root / "vite.config.js"
+    vite_bin = template_dir / "node_modules" / ".bin" / "vite"
+    if vite_bin.exists():
+        return [str(vite_bin), "build", "--config", str(config_path)]
+    vite_js = template_dir / "node_modules" / "vite" / "bin" / "vite.js"
+    if vite_js.is_file():
+        node_bin = shutil.which("node22") or shutil.which("node")
+        if not node_bin:
+            raise FileNotFoundError(
+                "site_bundle_node_missing: node runtime not found on PATH"
+            )
+        return [node_bin, str(vite_js), "build", "--config", str(config_path)]
+    raise FileNotFoundError(
+        f"site_bundle_vite_missing: pre-installed vite binary not found under {template_dir / 'node_modules'}"
+    )
+
+
+def _run_vite_build(
+    src_root: Path,
+    template_dir: Path,
+    *,
+    timeout: int = BUILD_SITE_BUNDLE_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``vite build`` offline against ``src_root`` using locked template ``node_modules``."""
+    _ensure_locked_node_modules(src_root, template_dir)
+    cmd = _find_vite_command(template_dir, src_root)
+    env = dict(os.environ)
+    env["npm_config_offline"] = "true"
+    env["NPM_CONFIG_OFFLINE"] = "true"
+    env["CI"] = "true"
+    env["NODE_ENV"] = "production"
+    env["VITE_CACHE_DIR"] = str(src_root / ".vite-cache")
+    return subprocess.run(
+        cmd,
+        cwd=src_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _trim_build_output(stdout: str, stderr: str, *, limit: int = 2000) -> str:
+    """Format concise tail of Vite stdout/stderr for tool error messages."""
+    parts: list[str] = []
+    err_clean = (stderr or "").strip()
+    out_clean = (stdout or "").strip()
+    if err_clean:
+        parts.append(f"stderr:\n{err_clean}")
+    if out_clean:
+        parts.append(f"stdout:\n{out_clean}")
+    combined = "\n".join(parts).strip()
+    if not combined:
+        return "(no build output)"
+    if len(combined) <= limit:
+        return combined
+    return "...\n" + combined[-limit:]
+
+
+def _collect_validated_dist_files(
+    dist_dir: Path,
+) -> tuple[list[tuple[str, Path, int]], int]:
+    """Validate every file in ``dist_dir`` against symlink, path, extension, and size caps."""
+    if dist_dir.is_symlink():
+        raise ValueError("site_bundle_symlink_forbidden: dist/ must not be a symlink")
+    if not dist_dir.is_dir():
+        raise ValueError("site_bundle_missing_dist: vite build did not produce dist/")
+
+    collected: list[tuple[str, Path, int]] = []
+    total_bytes = 0
+    seen_index = False
+    for dirpath, dirnames, filenames in os.walk(dist_dir, followlinks=False):
+        base = Path(dirpath)
+        dirnames.sort()
+        for dname in dirnames:
+            dpath = base / dname
+            rel = dpath.relative_to(dist_dir).as_posix()
+            if dpath.is_symlink():
+                raise ValueError(
+                    f"site_bundle_symlink_forbidden: symlink directory dist/{rel} is forbidden"
+                )
+            if ".." in PurePosixPath(rel).parts:
+                raise ValueError(
+                    f"site_bundle_invalid_path: unsafe directory path dist/{rel}"
+                )
+        for fname in sorted(filenames):
+            fpath = base / fname
+            rel = fpath.relative_to(dist_dir).as_posix()
+            if fpath.is_symlink():
+                raise ValueError(
+                    f"site_bundle_symlink_forbidden: symlink file dist/{rel} is forbidden"
+                )
+            rel_parts = PurePosixPath(rel).parts
+            if not rel_parts or ".." in rel_parts or rel.startswith("/"):
+                raise ValueError(
+                    f"site_bundle_invalid_path: unsafe file path dist/{rel}"
+                )
+            st = fpath.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"site_bundle_invalid_file: non-regular file dist/{rel} is forbidden"
+                )
+            suffix = fpath.suffix.lower()
+            if suffix not in BUILD_SITE_BUNDLE_ALLOWED_EXTENSIONS:
+                raise ValueError(
+                    f"site_bundle_disallowed_extension: dist/{rel} has disallowed extension {suffix!r}"
+                )
+            size = st.st_size
+            if size > BUILD_SITE_BUNDLE_MAX_FILE_BYTES:
+                raise ValueError(
+                    f"site_bundle_file_too_large: dist/{rel} is {size} bytes "
+                    f"(max {BUILD_SITE_BUNDLE_MAX_FILE_BYTES})"
+                )
+            total_bytes += size
+            if total_bytes > BUILD_SITE_BUNDLE_MAX_TOTAL_BYTES:
+                raise ValueError(
+                    f"site_bundle_too_large: total dist/ size {total_bytes} bytes "
+                    f"exceeds limit {BUILD_SITE_BUNDLE_MAX_TOTAL_BYTES}"
+                )
+            if rel == "index.html":
+                seen_index = True
+            collected.append((rel, fpath, size))
+
+    if not seen_index:
+        raise ValueError(
+            "site_bundle_missing_index: vite build did not produce dist/index.html"
+        )
+    return collected, total_bytes
 
 
 def world_tools(
@@ -3661,12 +3996,7 @@ def world_tools(
             "Call save_site to verify."
         )
 
-    @tool(
-        "save_site",
-        "Validate site.json and every static asset under site/ against the world's handlers.",
-        schema({}, []),
-    )
-    async def save_site(_args: dict[str, Any]) -> dict[str, Any]:
+    async def _run_save_site() -> dict[str, Any]:
         nonlocal site_saved
         from ..releases import (
             REPLAY,
@@ -3718,9 +4048,8 @@ def world_tools(
                 f"Replay site {manifest.name!r} ({manifest.host}) passed validation "
                 f"against replay archive and {len(tools)} world handler(s)."
             )
-        if (destination / SITE_ROUTES).is_file() or (
-            destination / REPLAY / "manifest.json"
-        ).is_file():
+        has_site_routes = (destination / SITE_ROUTES).is_file()
+        if has_site_routes or (destination / REPLAY / "manifest.json").is_file():
             try:
                 _check_site_routes(destination, tools)
             except ReleaseError as exc:
@@ -3770,19 +4099,23 @@ def world_tools(
                 )
             )
             js_renders_ui = False
-            app_js_path = site_dir / "app.js"
             if (
-                app_js_path.is_file()
-                and EMPTY_ACTIONS_PLACEHOLDER not in index_html
+                EMPTY_ACTIONS_PLACEHOLDER not in index_html
                 and re.search(r"<script\b[^>]*\bsrc\s*=", index_clean, flags=re.IGNORECASE)
             ):
-                app_js = app_js_path.read_text(encoding="utf-8", errors="replace")
-                js_renders_ui = bool(
-                    re.search(
-                        r"""createElement\(\s*['"](?:form|button|input|select|textarea)['"]\s*\)""",
-                        app_js,
-                    )
+                js_candidates = sorted(site_dir.rglob("*.js")) + sorted(
+                    site_dir.rglob("*.mjs")
                 )
+                for js_path in js_candidates:
+                    if not js_path.is_file():
+                        continue
+                    js_src = js_path.read_text(encoding="utf-8", errors="replace")
+                    if re.search(
+                        r"""(?:createElement|jsxs?|jsxDEV|[A-Za-z_$][\w$]*)\(\s*['"](?:form|button|input|select|textarea)['"]""",
+                        js_src,
+                    ):
+                        js_renders_ui = True
+                        break
             if EMPTY_ACTIONS_PLACEHOLDER in index_html and interactive_controls < 2:
                 site_saved = False
                 return _err(
@@ -3803,29 +4136,213 @@ def world_tools(
                 return _err(
                     "site_not_interactive: site/index.html has zero visible interactive controls "
                     "(<form>, <button>, <input>, <select>, <textarea>), fewer than 2 internal "
-                    "page links, and no JS-rendered interactive controls in app.js. Use "
-                    "write_site_handler + scaffold_site or write_site_file to build a genuinely "
-                    "interactive, domain-authentic web app before calling save_site."
+                    "page links, and no JS-rendered interactive controls in site JS bundles. Use "
+                    "write_site_handler + scaffold_site, write_site_file, or build_site_bundle "
+                    "to build a genuinely interactive, domain-authentic web app before calling "
+                    "save_site."
                 )
-            for js_file in sorted(site_dir.rglob("*.js")):
-                if not js_file.is_file():
-                    continue
-                js_text = js_file.read_text(encoding="utf-8", errors="replace")
-                if "/api/" in js_text and not re.search(
-                    r"""method\s*:\s*['"]POST['"]""", js_text, flags=re.IGNORECASE
-                ):
-                    site_saved = False
-                    return _err(
-                        f"site_api_method_not_post: site/{js_file.relative_to(site_dir).as_posix()} "
-                        "references /api/ without HTTP POST. site_server ONLY accepts POST "
-                        '/api/<tool> with Content-Type: application/json and returns '
-                        '{"ok": true, "result": <handler_dict>}. Update fetch() calls to use '
-                        'method: "POST" and unwrap data.result.'
-                    )
+            if not has_site_routes:
+                for js_file in sorted(site_dir.rglob("*.js")):
+                    if not js_file.is_file():
+                        continue
+                    js_text = js_file.read_text(encoding="utf-8", errors="replace")
+                    if "/api/" in js_text and not re.search(
+                        r"""method\s*:\s*['"]POST['"]""", js_text, flags=re.IGNORECASE
+                    ):
+                        site_saved = False
+                        return _err(
+                            f"site_api_method_not_post: site/{js_file.relative_to(site_dir).as_posix()} "
+                            "references /api/ without HTTP POST. site_server ONLY accepts POST "
+                            '/api/<tool> with Content-Type: application/json and returns '
+                            '{"ok": true, "result": <handler_dict>}. Update fetch() calls to use '
+                            'method: "POST" and unwrap data.result.'
+                        )
         site_saved = True
         return _ok(
             f"Site {manifest.name!r} ({manifest.host}) passed validation against "
             f"{len(tools)} world handler(s)."
+        )
+
+    @tool(
+        "save_site",
+        "Validate site.json and every static asset under site/ against the world's handlers.",
+        schema({}, []),
+    )
+    async def save_site(_args: dict[str, Any]) -> dict[str, Any]:
+        return await _run_save_site()
+
+    @tool(
+        "build_site_bundle",
+        "Build a React/Vite frontend bundle from source_dir (default 'site-src') into site/ "
+        "using the pre-installed offline frontend template (zero npm egress, fixed CSP-safe "
+        "Vite config), enforce bundle size/extension caps (<= 2 MiB/file, <= 20 MiB total), "
+        "and run _check_site + save_site. Set init_template=true to scaffold starter files "
+        "into source_dir without running vite build yet.",
+        schema(
+            {
+                "source_dir": str,
+                "init_template": bool,
+            },
+            [],
+        ),
+    )
+    async def build_site_bundle(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal site_saved
+        raw_source_dir = args.get("source_dir")
+        source_dir_arg = "site-src" if raw_source_dir is None else raw_source_dir
+        raw_init = args.get("init_template", False)
+        if not isinstance(raw_init, bool):
+            return _err(
+                "site_bundle_invalid_arg: init_template must be a boolean"
+            )
+
+        try:
+            src_root, rel_source_dir = _resolve_site_source_dir(
+                destination, source_dir_arg
+            )
+            template_dir = locate_frontend_template()
+        except (ValueError, FileNotFoundError) as exc:
+            return _err(str(exc))
+
+        if raw_init:
+            try:
+                seeded = seed_frontend_template(
+                    destination,
+                    rel_source_dir,
+                    overwrite=False,
+                    template_dir=template_dir,
+                )
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                return _err(str(exc))
+            return _ok(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "initialized": True,
+                        "source_dir": seeded["source_dir"],
+                        "files_written": seeded["files_written"],
+                    },
+                    indent=2,
+                )
+            )
+
+        site_dir = destination / "site"
+        if site_dir.is_symlink():
+            return _err(
+                "site_bundle_invalid_site_dir: site/ must not be a symlink"
+            )
+
+        try:
+            if not src_root.exists():
+                seed_frontend_template(
+                    destination,
+                    rel_source_dir,
+                    overwrite=False,
+                    template_dir=template_dir,
+                )
+            else:
+                fixed_vite_cfg = template_dir / "vite.config.js"
+                template_pkg = template_dir / "package.json"
+                if not fixed_vite_cfg.is_file() or not template_pkg.is_file():
+                    return _err(
+                        f"frontend_template_incomplete: {template_dir} must contain "
+                        "package.json and vite.config.js"
+                    )
+                if not (src_root / "package.json").exists():
+                    _write_regular_file_no_symlink(
+                        src_root / "package.json",
+                        template_pkg.read_bytes(),
+                        root=src_root,
+                    )
+                # Always overwrite vite.config.js with the fixed CSP-safe config so the agent
+                # cannot enable assetsInlineLimit > 0, modulePreload.polyfill, or sourcemaps.
+                _write_regular_file_no_symlink(
+                    src_root / "vite.config.js",
+                    fixed_vite_cfg.read_bytes(),
+                    root=src_root,
+                )
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            return _err(str(exc))
+
+        try:
+            proc = await asyncio.to_thread(
+                _run_vite_build, src_root, template_dir
+            )
+        except subprocess.TimeoutExpired:
+            return _err(
+                f"site_bundle_build_timeout: vite build exceeded "
+                f"{BUILD_SITE_BUNDLE_TIMEOUT_SECONDS}s"
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return _err(str(exc))
+
+        if proc.returncode != 0:
+            detail = _trim_build_output(proc.stdout, proc.stderr)
+            return _err(
+                f"site_bundle_build_failed: vite build exited with code {proc.returncode}\n{detail}"
+            )
+
+        dist_dir = src_root / "dist"
+        try:
+            dist_files, total_bytes = _collect_validated_dist_files(dist_dir)
+        except (ValueError, OSError) as exc:
+            return _err(str(exc))
+
+        destination.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(
+            tempfile.mkdtemp(prefix=".site-staging-", dir=destination)
+        )
+        backup_dir = destination / f".site-backup-{uuid.uuid4().hex}"
+        swapped = False
+        had_backup = False
+        try:
+            for rel, src_path, _size in dist_files:
+                dst_path = staging_dir / rel
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_path, dst_path, follow_symlinks=False)
+
+            if site_dir.exists():
+                site_dir.rename(backup_dir)
+                had_backup = True
+            staging_dir.rename(site_dir)
+            swapped = True
+
+            save_result = await _run_save_site()
+            if save_result.get("is_error"):
+                # Roll back so a failed bundle never clobbers a working baseline site/.
+                if site_dir.exists():
+                    shutil.rmtree(site_dir)
+                if had_backup and backup_dir.exists():
+                    backup_dir.rename(site_dir)
+                site_saved = False
+                return save_result
+
+            if had_backup and backup_dir.exists():
+                shutil.rmtree(backup_dir)
+        except OSError as exc:
+            if swapped:
+                if site_dir.exists():
+                    shutil.rmtree(site_dir, ignore_errors=True)
+                if had_backup and backup_dir.exists():
+                    backup_dir.rename(site_dir)
+            site_saved = False
+            return _err(f"site_bundle_copy_failed: {exc}")
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+        return _ok(
+            json.dumps(
+                {
+                    "ok": True,
+                    "files_copied": len(dist_files),
+                    "total_bytes": total_bytes,
+                    "site_dir": "site",
+                    "source_dir": rel_source_dir,
+                    "files": [rel for rel, _, _ in dist_files],
+                },
+                indent=2,
+            )
         )
 
     @tool(
@@ -4171,6 +4688,7 @@ def world_tools(
                     scaffold_site_tool,
                     write_site_file,
                     save_site,
+                    build_site_bundle,
                     inspect_blueprint,
                     save_route_aliases,
                 )
@@ -4226,6 +4744,7 @@ SITE_TOOL_NAMES = (
     "scaffold_site",
     "write_site_file",
     "save_site",
+    "build_site_bundle",
     "inspect_blueprint",
     "save_route_aliases",
 )

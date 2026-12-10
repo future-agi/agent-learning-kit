@@ -30,6 +30,12 @@ def _load_steel() -> ProviderFactory:
     return SteelProvider
 
 
+def _load_anchor() -> ProviderFactory:
+    from .anchor import AnchorBrowserProvider
+
+    return AnchorBrowserProvider
+
+
 def _load_remote_cdp() -> ProviderFactory:
     from .remote_cdp import RemoteCdpProvider
 
@@ -39,6 +45,7 @@ def _load_remote_cdp() -> ProviderFactory:
 _BUILTIN_LOADERS: dict[str, Callable[[], ProviderFactory]] = {
     "browserbase": _load_browserbase,
     "steel": _load_steel,
+    "anchor": _load_anchor,
     "remote_cdp": _load_remote_cdp,
 }
 _CUSTOM_REGISTRY: dict[str, ProviderFactory] = {}

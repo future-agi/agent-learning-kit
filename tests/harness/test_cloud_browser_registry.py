@@ -45,8 +45,7 @@ class _DummyProvider(CloudBrowserProvider):
 def test_registered_returns_implemented_builtin_providers() -> None:
     names = registered()
     assert isinstance(names, frozenset)
-    assert names == frozenset({"browserbase", "steel", "remote_cdp"})
-    assert "anchor" not in names
+    assert names == frozenset({"browserbase", "steel", "remote_cdp", "anchor"})
 
 
 def test_registered_does_not_invoke_lazy_loaders(

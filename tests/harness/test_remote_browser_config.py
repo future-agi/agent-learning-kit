@@ -466,16 +466,28 @@ def test_disabled_or_empty_local_fields_do_not_conflict_with_remote():
 
 
 @pytest.mark.parametrize("policy", ["top_level_and_subresources", "open_read_only"])
-def test_non_strict_egress_policy_without_remote_raises_conflict(policy):
-    failure = _surface_problem(
+def test_non_strict_egress_policy_allowed_on_local_live_web_and_rejected_with_simulated_sites(
+    policy,
+):
+    cfg = surface_config(
         {
             "browser_allowed_sites": ["www.example.com"],
             "browser_egress_policy": policy,
             "browser_read_only_writes": True,
         }
+    )
+    assert cfg.remote is None
+    assert cfg.egress_policy.value == policy
+
+    failure = _surface_problem(
+        {
+            "browser_allowed_sites": ["www.example.com"],
+            "simulated_sites": [{"host": "portal.example.test", "title": "Portal"}],
+            "browser_egress_policy": policy,
+            "browser_read_only_writes": True,
+        }
     ).failure
     assert failure.code == BROWSER_REMOTE_CONFLICT
-    assert failure.details["reason"] == "egress_policy_requires_remote"
 
 
 @pytest.mark.parametrize("read_only", [None, False])

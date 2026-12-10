@@ -396,6 +396,7 @@ class EgressProxy:
         host_aliases: Mapping[str, str] | str | None = None,
         routes: Mapping[str, tuple[int, str]] | None = None,
         read_only_writes: bool = False,
+        fetch_guard_active: bool = False,
         resolve: Callable[[str], list[str]] = resolve_addresses,
         site_tls: SiteTls | None = None,
     ) -> None:
@@ -434,6 +435,13 @@ class EgressProxy:
         # overriding example.com never admits *.example.com to the public internet.
         self.allowed = tuple(allowed)
         self.read_only_writes = bool(read_only_writes)
+        if fetch_guard_active and self.via != "browser":
+            raise ValueError(
+                "fetch_guard_active cannot be enabled on a non-browser EgressProxy"
+            )
+        self._fetch_guard_active: bool = (
+            bool(fetch_guard_active) if self.via == "browser" else False
+        )
         self._log_lock = threading.Lock()
         self._requests: list[dict[str, Any]] = []
         self._fault_rules: list[HttpFaultRule] = []
@@ -762,6 +770,37 @@ class EgressProxy:
             return False
         return self.allows(host)
 
+    @property
+    def fetch_guard_active(self) -> bool:
+        """Whether a browser-side CDP Fetch write guard is actively enforcing read-only writes.
+
+        Always ``False`` on raw non-browser ``EgressProxy`` instances so non-browser HTTP clients
+        never bypass the fail-closed ``read_only_writes`` CONNECT refusal.
+        """
+        if self.via != "browser":
+            return False
+        return self._fetch_guard_active
+
+    @fetch_guard_active.setter
+    def fetch_guard_active(self, value: bool) -> None:
+        if value and self.via != "browser":
+            raise ValueError(
+                "fetch_guard_active cannot be enabled on a non-browser EgressProxy"
+            )
+        self._fetch_guard_active = bool(value)
+
+    def allows_read_only_connect(self, host: str) -> bool:
+        """Whether HTTPS ``CONNECT`` to ``host`` may proceed under ``read_only_writes``.
+
+        Only a browser proxy (``via == "browser"``) with ``fetch_guard_active=True`` and an
+        allowed ``CONNECT`` target may tunnel HTTPS when ``read_only_writes`` is active.
+        """
+        return (
+            self.via == "browser"
+            and self.fetch_guard_active
+            and self.allows_connect(host)
+        )
+
     def stripped_request_headers(self) -> Iterable[str]:
         """Header names always stripped from client requests before forwarding upstream."""
         from .releases import (
@@ -901,11 +940,13 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 self._refuse(host, f"{host} is reached over http only")
                 return
             # Fail-closed HTTPS write guard: CONNECT tunnels opaque TLS so HTTP methods cannot be
-            # inspected; refuse non-loopback, non-overridden HTTPS tunnels when read_only_writes is on.
+            # inspected; refuse non-loopback, non-overridden HTTPS tunnels when read_only_writes is on,
+            # unless a browser proxy has an active CDP Fetch write guard and permits CONNECT to host.
             if (
                 proxy.read_only_writes
                 and host.lower() not in LOOPBACK
                 and not proxy.is_overridden(host)
+                and not proxy.allows_read_only_connect(host)
             ):
                 proxy.refuse_write(host, "CONNECT", "")
                 self.send_error(

@@ -1166,14 +1166,33 @@ def surface_config(metadata: Mapping[str, Any] | None) -> SurfaceConfig:
                 )
             )
     elif egress_policy is not BrowserEgressPolicy.STRICT:
-        raise SitesProblem(
-            _failure(
-                BROWSER_REMOTE_CONFLICT,
-                "browser_egress_policy other than 'strict' requires remote_browser.",
-                reason="egress_policy_requires_remote",
-                egress_policy=egress_policy.value,
+        if sim_hosts:
+            raise SitesProblem(
+                _failure(
+                    BROWSER_REMOTE_CONFLICT,
+                    "browser_egress_policy other than 'strict' cannot be combined with simulated_sites.",
+                    conflict=SIMULATED_SITES,
+                    egress_policy=egress_policy.value,
+                )
             )
-        )
+        if local_world_flag:
+            raise SitesProblem(
+                _failure(
+                    BROWSER_REMOTE_CONFLICT,
+                    "browser_egress_policy other than 'strict' cannot be combined with browser_local_world.",
+                    conflict=BROWSER_LOCAL_WORLD,
+                    egress_policy=egress_policy.value,
+                )
+            )
+        if desktop.enabled:
+            raise SitesProblem(
+                _failure(
+                    BROWSER_REMOTE_CONFLICT,
+                    "browser_egress_policy other than 'strict' cannot be combined with desktop_environment.",
+                    conflict=DESKTOP_ENVIRONMENT,
+                    egress_policy=egress_policy.value,
+                )
+            )
     if egress_policy is BrowserEgressPolicy.OPEN_READ_ONLY and not read_only_writes:
         raise SitesProblem(
             _failure(

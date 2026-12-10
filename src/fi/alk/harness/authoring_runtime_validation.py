@@ -1372,6 +1372,273 @@ def _extract_declared_simulated_sites(
     return sites
 
 
+def _parse_remote_browser_for_readiness(metadata: Any) -> Any:
+    """Parse ``metadata.remote_browser`` for soft readiness probing, returning None if absent/invalid."""
+    from .browser_environment import SitesProblem, remote_browser_config
+
+    if isinstance(metadata, Mapping):
+        raw_meta: Mapping[str, Any] = metadata
+    else:
+        raw_remote = getattr(metadata, "remote_browser", None)
+        if raw_remote is None:
+            return None
+        if hasattr(raw_remote, "model_dump"):
+            raw_meta = {"remote_browser": raw_remote.model_dump()}
+        elif isinstance(raw_remote, Mapping):
+            raw_meta = {"remote_browser": raw_remote}
+        else:
+            return None
+    try:
+        return remote_browser_config(raw_meta)
+    except SitesProblem:
+        return None
+
+
+def _resolve_remote_browser_secret_alias(
+    alias: str,
+    *,
+    job: Any,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+) -> str | None:
+    """Resolve one remote-browser secret alias without reading raw host env in hosted mode."""
+    cleaned = alias.strip()
+    if not cleaned:
+        return None
+    if isinstance(resolved_secrets, Mapping):
+        raw = resolved_secrets.get(cleaned)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+
+    from .secrets import RUNTIME_CONFIGURATION_NAMES_ENV, runtime_configuration_value
+    from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH
+
+    candidate_paths: list[Path] = [DEFAULT_HOSTED_SECRETS_PATH]
+    if secrets_path is not None:
+        candidate_paths.append(Path(secrets_path))
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(loaded, Mapping):
+                val = loaded.get(cleaned)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+
+    resolver = getattr(job, "secret_resolver", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(cleaned)
+        except Exception:  # noqa: BLE001
+            resolved = None
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+
+    exec_mode = getattr(job, "execution", None)
+    exec_val = str(getattr(exec_mode, "value", exec_mode) or "").strip().lower()
+    is_hosted = exec_val == "hosted" or RUNTIME_CONFIGURATION_NAMES_ENV in os.environ
+    runtime_env: Mapping[str, str] = (
+        {**os.environ, RUNTIME_CONFIGURATION_NAMES_ENV: ""}
+        if is_hosted and RUNTIME_CONFIGURATION_NAMES_ENV not in os.environ
+        else os.environ
+    )
+    from_runtime = runtime_configuration_value(cleaned, environment=runtime_env)
+    if isinstance(from_runtime, str) and from_runtime.strip():
+        return from_runtime.strip()
+    return None
+
+
+def _instantiate_readiness_provider(
+    remote_cfg: Any,
+    *,
+    api_key: str,
+    proxy_url: str | None,
+    work_dir: Path | None,
+    provider_factory: Callable[..., Any] | None,
+) -> Any:
+    import inspect
+
+    from . import cloud_browser
+    from .cloud_browser.base import CloudBrowserProvider
+
+    if provider_factory is None:
+        cls = cloud_browser.resolve(remote_cfg.provider)
+        return cls(
+            remote_cfg,
+            api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+        )
+    if isinstance(provider_factory, type) and issubclass(
+        provider_factory, CloudBrowserProvider
+    ):
+        return provider_factory(
+            remote_cfg,
+            api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+        )
+    sig = inspect.signature(provider_factory)
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if len(pos_params) == 0:
+        return provider_factory()
+    if len(pos_params) == 1:
+        return provider_factory(remote_cfg)
+    return provider_factory(remote_cfg, api_key)
+
+
+def _run_live_web_readiness_probe(
+    remote_cfg: Any,
+    *,
+    provider_factory: Callable[..., Any] | None = None,
+    cdp_version_probe: Callable[[Any], Mapping[str, Any]] | None = None,
+    api_key: str = "",
+    proxy_url: str | None = None,
+    work_dir: Path | None = None,
+    timeout_s: float = 15.0,
+) -> Any:
+    """Soft readiness probe for a remote cloud browser: create -> Browser.getVersion -> release.
+
+    Always releases the created session in ``finally`` even when probing fails, redacts URL and
+    credential secrets from diagnostics, and never enables RL eligibility.
+    """
+    from .cua_certification import CertificationCheckResult
+    from .visual_evidence import _strip_url_secrets
+
+    t0 = time.monotonic()
+    provider_obj: Any = None
+    session: Any = None
+    release_error: str | None = None
+    result: CertificationCheckResult | None = None
+
+    def _safe_text(text: str) -> str:
+        cleaned = _strip_url_secrets(text)
+        if api_key and api_key in cleaned:
+            cleaned = cleaned.replace(api_key, "***")
+        return cleaned
+
+    try:
+        provider_obj = _instantiate_readiness_provider(
+            remote_cfg,
+            api_key=api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+            provider_factory=provider_factory,
+        )
+        if hasattr(provider_obj, "open"):
+            session = provider_obj.open()
+        else:
+            session = provider_obj.create_session()
+
+        if cdp_version_probe is not None:
+            version_info = cdp_version_probe(session)
+        else:
+            from .cdp_transport import CdpWebSocketTransport
+
+            transport = CdpWebSocketTransport(
+                session.ws_url,
+                headers=getattr(session, "headers", None) or {},
+                connect_timeout=timeout_s,
+            )
+            try:
+                version_info = transport.call(
+                    "Browser.getVersion", {}, timeout=timeout_s
+                )
+            finally:
+                transport.close()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(version_info, Mapping):
+            result = CertificationCheckResult(
+                name="live_web_readiness",
+                status=CheckStatus.FAILED,
+                duration_ms=duration_ms,
+                detail="live_web_readiness_failed: Browser.getVersion returned non-mapping payload",
+                evidence={
+                    "provider": remote_cfg.provider,
+                    "session_id": str(getattr(session, "session_id", "") or ""),
+                },
+            )
+        else:
+            product = str(version_info.get("product") or "").strip()
+            protocol_version = str(version_info.get("protocolVersion") or "").strip()
+            if not product and not protocol_version:
+                result = CertificationCheckResult(
+                    name="live_web_readiness",
+                    status=CheckStatus.FAILED,
+                    duration_ms=duration_ms,
+                    detail="live_web_readiness_failed: Browser.getVersion returned empty payload",
+                    evidence={
+                        "provider": remote_cfg.provider,
+                        "session_id": str(getattr(session, "session_id", "") or ""),
+                    },
+                )
+            else:
+                result = CertificationCheckResult(
+                    name="live_web_readiness",
+                    status=CheckStatus.PASSED,
+                    duration_ms=duration_ms,
+                    detail="ok",
+                    evidence={
+                        "provider": remote_cfg.provider,
+                        "session_id": str(getattr(session, "session_id", "") or ""),
+                        "product": product,
+                        "protocol_version": protocol_version,
+                    },
+                )
+    except Exception as exc:  # noqa: BLE001
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        evidence: dict[str, Any] = {
+            "provider": remote_cfg.provider,
+            "error_type": type(exc).__name__,
+        }
+        sid = str(getattr(session, "session_id", "") or "")
+        if sid:
+            evidence["session_id"] = sid
+        result = CertificationCheckResult(
+            name="live_web_readiness",
+            status=CheckStatus.FAILED,
+            duration_ms=duration_ms,
+            detail=f"live_web_readiness_failed: {type(exc).__name__}: {_safe_text(str(exc))}",
+            evidence=evidence,
+        )
+    finally:
+        if session is not None and provider_obj is not None:
+            try:
+                if hasattr(provider_obj, "close"):
+                    provider_obj.close(session)
+                elif hasattr(provider_obj, "close_session"):
+                    provider_obj.close_session(session.session_id)
+            except Exception as exc:  # noqa: BLE001
+                release_error = f"{type(exc).__name__}: {_safe_text(str(exc))}"
+                logging.getLogger(__name__).warning(
+                    "live_web_readiness: failed releasing session %s (%s)",
+                    getattr(session, "session_id", "<unknown>"),
+                    release_error,
+                )
+
+    assert result is not None
+    if release_error:
+        result = CertificationCheckResult(
+            name=result.name,
+            status=result.status,
+            duration_ms=result.duration_ms,
+            detail=result.detail,
+            evidence={**result.evidence, "release_error": release_error},
+        )
+    return result
+
+
 async def _certify_surface(
     *,
     job: Any,
@@ -1386,6 +1653,8 @@ async def _certify_surface(
     seed: int,
     resolved_secrets: Mapping[str, Any] | None = None,
     secrets_path: Path | None = None,
+    live_web_provider_factory: Callable[..., Any] | None = None,
+    live_web_cdp_version_probe: Callable[[Any], Mapping[str, Any]] | None = None,
 ) -> tuple[bool, str | None, tuple[RepairProblem, ...]]:
     """Run the CUA surface certification (with ``clone_integrity`` pre-check for URL-to-Gym) inside ``validate_once``.
 
@@ -1407,6 +1676,7 @@ async def _certify_surface(
 
     from .cua_certification import (
         CertificationCheckResult,
+        CuaCertificationReport,
         certify_surface,
         live_site_certification_report,
     )
@@ -1416,12 +1686,70 @@ async def _certify_surface(
     surface_kind = "desktop" if "desktop" in env_needs else "browser"
     cert_output = authoring / "generic-harness" / "cua-certification.json"
     if _is_live_site_environment(contract, job):
-        live_site_certification_report(
+        base_report = live_site_certification_report(
             environment=manifest.name,
             surface=surface_kind,
-            output=cert_output,
+            output=None,
         )
-        return False, "live_site", ()
+        readiness_problems: tuple[RepairProblem, ...] = ()
+        probe_result: CertificationCheckResult | None = None
+        remote_cfg = _parse_remote_browser_for_readiness(getattr(job, "metadata", None))
+        if remote_cfg is not None:
+            api_key = (
+                _resolve_remote_browser_secret_alias(
+                    remote_cfg.credential_alias,
+                    job=job,
+                    resolved_secrets=resolved_secrets,
+                    secrets_path=secrets_path,
+                )
+                if remote_cfg.credential_alias
+                else None
+            )
+            proxy_url = (
+                _resolve_remote_browser_secret_alias(
+                    remote_cfg.proxy_url_alias,
+                    job=job,
+                    resolved_secrets=resolved_secrets,
+                    secrets_path=secrets_path,
+                )
+                if remote_cfg.proxy_url_alias
+                else None
+            )
+            if (
+                live_web_provider_factory is not None
+                or live_web_cdp_version_probe is not None
+                or bool(api_key)
+            ):
+                probe_result = await asyncio.to_thread(
+                    _run_live_web_readiness_probe,
+                    remote_cfg,
+                    provider_factory=live_web_provider_factory,
+                    cdp_version_probe=live_web_cdp_version_probe,
+                    api_key=api_key or "",
+                    proxy_url=proxy_url,
+                    work_dir=work,
+                )
+                if not probe_result.passed:
+                    readiness_problems = (
+                        RepairProblem(
+                            code="live_web_readiness_failed",
+                            detail=probe_result.detail,
+                            severity="soft",
+                        ),
+                    )
+        final_report = (
+            CuaCertificationReport(
+                environment=base_report.environment,
+                surface=base_report.surface,
+                certified=False,
+                checks=(*base_report.checks, probe_result),
+                timestamp=base_report.timestamp,
+            )
+            if probe_result is not None
+            else base_report
+        )
+        final_report.save(cert_output)
+        return False, "live_site", readiness_problems
 
     authored = load_authored_scenarios(authoring)
     try:
