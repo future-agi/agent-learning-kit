@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -121,7 +122,10 @@ def _load_callback() -> Any:
     return obj
 
 
-CALLBACK = _load_callback()
+# Set by main(): the callback is loaded after the loop exists, and every coroutine runs
+# on that one loop so loop-bound resources survive between turns.
+CALLBACK: Any = None
+LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def _extract_content_blocks(value: Any) -> str:
@@ -368,17 +372,32 @@ async def _invoke_in_loop(payload: dict[str, Any]) -> Any:
     return result
 
 
+async def _guarded(awaitable: Any) -> Any:
+    # An exit in the callback must not stop the shared loop; answer it as an error.
+    try:
+        return await awaitable
+    except (SystemExit, KeyboardInterrupt) as exc:
+        raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
+
+
+def _run_on_loop(coro: Any) -> Any:
+    if LOOP is None:
+        coro.close()
+        raise RuntimeError("the callback event loop is not running")
+    return asyncio.run_coroutine_threadsafe(coro, LOOP).result()
+
+
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         result = _call_with_introspection(CALLBACK, payload)
     except RuntimeError as exc:
         if "no running event loop" in str(exc).lower():
-            return _json_body(asyncio.run(_invoke_in_loop(payload)))
+            return _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
         raise
     if inspect.isasyncgen(result):
-        result = asyncio.run(_drain_async_gen(result))
+        result = _run_on_loop(_guarded(_drain_async_gen(result)))
     elif inspect.isawaitable(result):
-        result = asyncio.run(result)
+        result = _run_on_loop(_guarded(result))
     elif inspect.isgenerator(result):
         last: Any = None
         for item in result:
@@ -449,8 +468,25 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global CALLBACK, LOOP
     port = int(os.environ.get("PORT", "8080"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    loop = asyncio.new_event_loop()
+    # Set before the callback import so it sees a current loop on the main thread.
+    asyncio.set_event_loop(loop)
+    try:
+        LOOP = loop
+        CALLBACK = _load_callback()
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            loop.run_forever()
+        finally:
+            server.shutdown()
+            listener.join()
+            server.server_close()
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":
