@@ -1582,7 +1582,7 @@ async def validate_once(
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import ToolAvailability, certify_tool_inventory
+    from .tool_certification import ToolAvailability, certify_tool_inventory, javascript_runtime
 
     broker_socket = None
     if not local_runtime:
@@ -1796,9 +1796,15 @@ async def validate_once(
                     external_provider=provider_owned_tools,
                     # What the agent's install can import: its folder, or the project above
                     # it, shared code included. A tool outside that is not this agent's.
-                    source=_runtime_component(source.resolve(), folder)
-                    if folder
-                    else source,
+                    source=(
+                        _runtime_component(
+                            source.resolve(),
+                            folder,
+                            python_project=not javascript_runtime(contract),
+                        )
+                        if folder
+                        else source
+                    ),
                 )
                 rejected = {
                     item.tool: item.reason

@@ -22,6 +22,7 @@ from .contract import AgentContract, runtime_owns_tools
 from .source_tool_evidence import (
     adk_agent_tool_names,
     module_defines_top_level_function,
+    script_module_defines,
 )
 from .world_door import READ_METHODS
 
@@ -215,6 +216,81 @@ def _watched_in_source(entry: Any, source: Path) -> bool:
     return module_defines_top_level_function(source, entry.module.strip(), entry.callable.strip())
 
 
+def javascript_runtime(contract: AgentContract) -> bool:
+    """Whether the contract selects a Node/TypeScript/JavaScript or Bun runtime.
+
+    Intentionally fail-closed: requires an explicit JS/TS/Bun ``runtime.language`` or a
+    ``node``/``bun`` launcher (``runs_javascript(...) is True``). Empty-language contracts
+    with ambiguous launchers (e.g. ``pnpm``/``npm``/``yarn``) stay out of scope here.
+    """
+    runtime = contract.runtime
+    if runtime is None:
+        return False
+    from .instrumentation_evidence import runs_javascript
+
+    return runs_javascript(runtime.language, runtime.command) is True
+
+
+def _script_search_bases(contract: AgentContract, source: Path) -> list[Path]:
+    root = source.resolve()
+    start = root
+    runtime = contract.runtime
+    if runtime is not None and runtime.workdir.strip():
+        workdir = runtime.workdir.strip().strip("/")
+        subfolder = (runtime.source_subfolder or "").strip().strip("/")
+        if subfolder and (workdir == subfolder or workdir.startswith(subfolder + "/")):
+            rel = workdir[len(subfolder) :].lstrip("/")
+        else:
+            rel = workdir
+        if rel and "\\" not in rel and ".." not in Path(rel).parts:
+            candidate_raw = root / rel
+            try:
+                candidate = candidate_raw.resolve()
+                if candidate.is_relative_to(root) and candidate.is_dir():
+                    start = candidate
+            except OSError:
+                pass
+    bases: list[Path] = []
+    seen: set[Path] = set()
+    cur = start
+    while True:
+        for folder in (cur, cur / "src"):
+            if folder not in seen:
+                seen.add(folder)
+                bases.append(folder)
+        if cur == root or not cur.is_relative_to(root):
+            break
+        cur = cur.parent
+    return bases
+
+
+def _script_defined_in_source(
+    contract: AgentContract, tool_name: str, entry: Any, source: Path
+) -> bool:
+    return script_module_defines(
+        source,
+        _script_search_bases(contract, source),
+        entry.module,
+        entry.callable,
+        tool_name,
+    )
+
+
+def _js_runtime_only_certification(tool_name: str, entry: Any) -> ToolCertification:
+    return ToolCertification(
+        tool=tool_name,
+        entrypoint_mode=entry.mode or "unreachable",
+        probe_mode=ToolProbeMode.RUNTIME_ONLY,
+        availability=ToolAvailability.RUNTIME_ONLY,
+        schema_validated=True,
+        implementation_validated=False,
+        reason=(
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            "no harness tracer binds it, so its calls are observed only in the agent's responses"
+        ),
+    )
+
+
 def _source_imports(source: Path, package: str) -> bool:
     """Whether the submitted source's own Python code imports `package`."""
     pattern = re.compile(rf"^\s*(?:from\s+{re.escape(package)}(?:\.|\s)|import\s+{re.escape(package)}\b)", re.M)
@@ -334,6 +410,7 @@ def certify_tool_inventory(
     adk_tools = adk_agent_tool_lookup(source) if source is not None else None
 
     results: list[ToolCertification] = []
+    is_js = javascript_runtime(contract)
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
         if external_provider and not _http_seam(matches):
@@ -452,25 +529,30 @@ def certify_tool_inventory(
         elif entry.mode in {"import", "construct"}:
             handler = bundle_dir / "handlers" / f"{tool.name}.py"
             reachable = handler.is_file() and not handler.is_symlink()
-            results.append(
-                ToolCertification(
-                    tool=tool.name,
-                    entrypoint_mode=entry.mode,
-                    probe_mode=ToolProbeMode.DISPOSABLE_WORLD,
-                    availability=(
-                        ToolAvailability.CERTIFIED
-                        if reachable
-                        else ToolAvailability.REJECTED
-                    ),
-                    schema_validated=True,
-                    implementation_validated=reachable,
-                    reason=(
-                        "compiled source handler is present; effects run in a disposable world"
-                        if reachable
-                        else "compiled source handler is absent from the bundle"
-                    ),
+            if not reachable and is_js and source is not None and _script_defined_in_source(
+                contract, tool.name, entry, source
+            ):
+                results.append(_js_runtime_only_certification(tool.name, entry))
+            else:
+                results.append(
+                    ToolCertification(
+                        tool=tool.name,
+                        entrypoint_mode=entry.mode,
+                        probe_mode=ToolProbeMode.DISPOSABLE_WORLD,
+                        availability=(
+                            ToolAvailability.CERTIFIED
+                            if reachable
+                            else ToolAvailability.REJECTED
+                        ),
+                        schema_validated=True,
+                        implementation_validated=reachable,
+                        reason=(
+                            "compiled source handler is present; effects run in a disposable world"
+                            if reachable
+                            else "compiled source handler is absent from the bundle"
+                        ),
+                    )
                 )
-            )
         elif entry.mode == "service" and (entry.endpoint or entry.service) and entry.method:
             results.append(
                 ToolCertification(
@@ -483,7 +565,14 @@ def certify_tool_inventory(
                     reason="service seam is declared; semantic effects are captured during calls",
                 )
             )
-        elif source is not None and _watched_in_source(entry, source):
+        elif (
+            source is not None
+            and is_js
+            and entry.mode in {"", "unreachable"}
+            and _script_defined_in_source(contract, tool.name, entry, source)
+        ):
+            results.append(_js_runtime_only_certification(tool.name, entry))
+        elif source is not None and not is_js and _watched_in_source(entry, source):
             # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
             # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,
             # so its calls and effects are observed in the run, not probed here.
