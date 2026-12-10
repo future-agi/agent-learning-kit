@@ -3578,7 +3578,7 @@ def test_a_cell_holds_its_share_of_a_large_suite_before_a_like_case_is_refused()
     assert "already occupies this cell" in _already_in_the_suite(ask, kept[:1])
 
 
-def test_the_build_s_authoring_stage_keeps_parallel_writers_for_readable_and_native_worlds(
+def test_the_build_s_authoring_stage_keeps_parallel_writers_and_deals_from_ten(
     tmp_path: Path,
 ) -> None:
     from fi.alk.harness import scenarios as stage
@@ -3586,19 +3586,14 @@ def test_the_build_s_authoring_stage_keeps_parallel_writers_for_readable_and_nat
 
     readable = tmp_path / "readable"
     readable.mkdir()
-    native = tmp_path / "native"
-    native.mkdir()
-    (native / "manifest.json").write_text(
-        json.dumps({"native_runtime": True}), encoding="utf-8"
-    )
-    for out in (readable, native):
-        with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
-            stage, "load_skill", lambda *a, **k: "s"
-        ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
-            planner, _ = stage.open_stage(
-                AgentContract(agent="a"), out=out, wanted=200
-            )
-        assert stage.WRITER in planner._spec.workers
-        assert stage.DELEGATE_TOOL in planner._spec.builtins
-        offered = {t.name for t in planner._spec.servers[stage.SCENARIO_SERVER].tools}
-        assert not (set(stage.WRITES_A_SCENARIO) & offered)
+    with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
+        stage, "load_skill", lambda *a, **k: "s"
+    ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
+        planner, _ = stage.open_stage(
+            AgentContract(agent="a"), out=readable, wanted=200
+        )
+    assert "From ten scenarios up" in planner._spec.system_prompt
+    assert stage.WRITER in planner._spec.workers
+    assert stage.DELEGATE_TOOL in planner._spec.builtins
+    offered = {t.name for t in planner._spec.servers[stage.SCENARIO_SERVER].tools}
+    assert not (set(stage.WRITES_A_SCENARIO) & offered)

@@ -216,6 +216,13 @@ def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
 
 def test_a_writer_brief_stays_the_same_size_at_a_thousand_cases():
     grid = _grid()
+    large_records = {
+        f"t{t:02d}": {
+            f"c{c:02d}_id": [f"r-{t}-{c}-{r}" for r in range(30)]
+            for c in range(20)
+        }
+        for t in range(10)
+    }
 
     def brief_at(size: int) -> str:
         kept = [
@@ -228,13 +235,13 @@ def test_a_writer_brief_stays_the_same_size_at_a_thousand_cases():
         ]
         [share, *_] = deal_cells(grid, kept, 1000 - size, writers_at_once=48)
         return (
-            deal_brief("d1", share, ["task", "disposition"])
+            deal_brief("d1", share, ["task", "disposition"], records=large_records)
             + "\n\n"
             + suite_summary(kept, grid)
         )
 
     small, large = brief_at(10), brief_at(999)
-    assert len(large) < 3000
+    assert len(large) < 5000
     assert len(large) - len(small) < 400
 
 
@@ -579,6 +586,24 @@ def test_deal_brief_lists_bounded_readable_record_ids(tmp_path, monkeypatch):
     assert "t11.id:" not in said
 
 
+def test_deal_briefs_offset_record_slices_per_deal(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, [f"ORD-{i:03d}" for i in range(1, 21)])
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=15, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 15, "axes": _grid()})).get("is_error")
+
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = [part for part in said.split("\n\nDeal ") if "orders.orderId:" in part]
+    assert len(sections) == 3
+    first_ids = [
+        part.split("orders.orderId: ")[1].split(",")[0].strip()
+        for part in sections
+    ]
+    assert len(set(first_ids)) == 3
+
+
 @pytest.mark.parametrize(
     "native,dealt,tool,arg_name,oid,setup_code,extra_tables,strip_entrypoints,want_error",
     [
@@ -587,6 +612,9 @@ def test_deal_brief_lists_bounded_readable_record_ids(tmp_path, monkeypatch):
         (False, True, "start_return", "order_id", "ORD-101", "", 0, False, False),
         (False, True, "get_order", "order_id", "ORD-404", "", 0, True, False),
         (False, True, "create_order", "order_id", "O-NEW", "", 0, False, False),
+        (False, True, "create_return", "order_id", "ORD-999", "", 0, False, True),
+        (False, True, "cancel_order", "order_id", "ORD-999", "", 0, False, True),
+        (False, True, "check_out_order", "order_id", "ORD-999", "", 0, False, True),
         (False, True, "update_customer", "customer_id", "r-0", "", 1, False, False),
         (
             False,
@@ -621,6 +649,11 @@ def test_submit_scenario_record_id_check_and_native_runtime(
     contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"], native=native, extra_tables=extra_tables)
     if strip_entrypoints:
         contract.tool_entrypoints = []
+    elif tool == "check_out_order":
+        contract.tool_entrypoints = [
+            *contract.tool_entrypoints,
+            {"tool": "check_out_order", "method": "POST", "effect": "write", "endpoint": "/orders/checkout"},
+        ]
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
     assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")

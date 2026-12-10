@@ -1173,8 +1173,8 @@ DEAL_ABOVE_MAX = 100_000
 
 
 def deal_above() -> int:
-    """How many cases must be left to write before a round of writers is dealt without being asked: below it one
-    session writes the suite, unless the builder deals one itself; native-runtime agents always write in one session."""
+    """How many cases must be left to write before `suite_progress` allows dealing a round of writers: at or
+    below it one session writes the suite; native-runtime agents always write in one session."""
     return _count_setting("ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_MAX)
 
 
@@ -1294,6 +1294,54 @@ def deal_cells(
     return [share for share in shares if share]
 
 
+def _bounded_records(
+    records: dict[str, dict[str, list[str]]] | None,
+    *,
+    limit_per_column: int = 20,
+    limit_tables: int = 8,
+    limit_columns: int = 16,
+) -> dict[str, dict[str, list[str]]]:
+    """Cap readable record ids across tables and total columns."""
+    out: dict[str, dict[str, list[str]]] = {}
+    col_count = 0
+    for table, cols in sorted((records or {}).items()):
+        if len(out) >= limit_tables or col_count >= limit_columns:
+            break
+        kept_cols: dict[str, list[str]] = {}
+        for col, ids in sorted((cols or {}).items()):
+            if col_count >= limit_columns:
+                break
+            trimmed = [str(one) for one in (ids or ())[:limit_per_column]]
+            if trimmed:
+                kept_cols[col] = trimmed
+                col_count += 1
+        if kept_cols:
+            out[table] = kept_cols
+    return out
+
+
+def _slice_records_for_deal(
+    records: dict[str, dict[str, list[str]]],
+    deal_index: int,
+    total_deals: int,
+) -> dict[str, dict[str, list[str]]]:
+    """Rotate each column's id slice by `deal_index` so parallel writers see different starting records."""
+    if not records or total_deals <= 1 or deal_index <= 0:
+        return records
+    sliced: dict[str, dict[str, list[str]]] = {}
+    for table, cols in records.items():
+        sliced_cols: dict[str, list[str]] = {}
+        for col, ids in cols.items():
+            if len(ids) <= 1:
+                sliced_cols[col] = list(ids)
+            else:
+                step = max(1, len(ids) // total_deals)
+                shift = (deal_index * step) % len(ids)
+                sliced_cols[col] = list(ids[shift:]) + list(ids[:shift])
+        sliced[table] = sliced_cols
+    return sliced
+
+
 def deal_brief(
     deal: str,
     share: Counter[tuple[str, ...]],
@@ -1302,16 +1350,17 @@ def deal_brief(
     records: dict[str, dict[str, list[str]]] | None = None,
 ) -> str:
     """What one writer is dealt, sized by its own share and never by the suite, plus bounded readable record ids."""
+    bounded = _bounded_records(records)
     extra = (
         [
             "Readable record ids in the world (use only these for reference steps; do not invent ids):",
             *(
                 f"  * {table}.{col}: {', '.join(ids)}"
-                for table, cols in sorted((records or {}).items())
-                for col, ids in sorted(cols.items())
+                for table, cols in bounded.items()
+                for col, ids in cols.items()
             ),
         ]
-        if records
+        if bounded
         else []
     )
     return "\n".join(
@@ -2185,7 +2234,9 @@ def _only_looked_up(
     if contract is None:
         try:
             contract = (
-                json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+                json.loads(
+                    (Path(world_root) / "contract.json").read_text(encoding="utf-8")
+                )
                 if world_root
                 else {}
             )
@@ -5370,20 +5421,7 @@ def scenario_tools(
     full_world_records = world_record_ids(
         world_root, limit_per_column=None, limit_tables=None, limit_columns=None
     )
-    world_records = {
-        table: {col: ids[:20] for col, ids in list(cols.items())[:16]}
-        for table, cols in list(full_world_records.items())[:8]
-    }
-
-    def needs_a_round() -> bool:
-        """Whether what is left to write is more than one writer's share, with a grid and readable records to deal."""
-        return (
-            bool(target.get("axes"))
-            and not target.get("no_rounds")
-            and cap() - len(kept) > deal_above()
-            and not _round_out()
-            and bool(world_records)
-        )
+    world_records = _bounded_records(full_world_records)
 
     def _name_clash(args: dict[str, Any], same: str) -> str:
         """The case that already has this caller's full name, as a refusal, or "" when the name is free. Cheap: read
@@ -5472,9 +5510,9 @@ def scenario_tools(
         # Cheap label checks run before the gates, since proving is expensive.
         deal = str(args.get("deal") or "").strip()
         held = next((one for one in kept if one.name == same), None)
-        strayed = _off_the_grid(args.get("coverage"), target.get("axes")) or _off_its_deal(
-            deal, held, args.get("coverage") or {}
-        )
+        strayed = _off_the_grid(
+            args.get("coverage"), target.get("axes")
+        ) or _off_its_deal(deal, held, args.get("coverage") or {})
         if strayed:
             return _refuse(strayed)
         keys_before = {one.scenario_key for one in kept}
@@ -6367,8 +6405,8 @@ def scenario_tools(
             f"({deal_above()}), pass `deal: true` to deal the next round for speed; "
             "below it one session may write the suite, or deal a round with `deal: true`. "
             "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-            "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on, "
-            "and suites of any size may also be written in one session without dealing, until `deal: true` deals again."
+            "deal=<its name> on each submit_scenario. Suites of any size may also be written in one session "
+            "without dealing (`deal: false` or omitting `deal`), until `deal: true` deals a round."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool}, []),
     )
@@ -6405,9 +6443,6 @@ def scenario_tools(
                 else f"Not dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write the suite in this session."
             )
             return _err("\n".join(lines) + f"\n\n{reason}")
-        if args.get("deal") is not None:
-            # An explicit choice for the build: false writes it without rounds, true deals again.
-            target["no_rounds"] = not bool(args["deal"])
         dealing = args.get("deal") is True
         if bool(args.get("end_round")) or dealing:
             for one in deals.values():
@@ -6432,11 +6467,13 @@ def scenario_tools(
                         [*lines, "Nothing is left to deal: the suite is at its count."]
                     )
                 )
-            records = world_records
             briefs = []
-            for share in shares:
+            for deal_index, share in enumerate(shares):
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
+                records = _slice_records_for_deal(
+                    world_records, deal_index, len(shares)
+                )
                 briefs.append(deal_brief(name, share, axes, records=records))
             return _ok(
                 "\n".join(lines)
@@ -7754,17 +7791,26 @@ def _record_ids_from_state(
     for table, raw in sorted((rows or {}).items()):
         if limit_tables is not None and len(out) >= limit_tables:
             break
-        listed = [r for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict)]
+        listed = [
+            r for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict)
+        ]
         cols: dict[str, list[str]] = {}
         for col in sorted({str(k) for r in listed for k in r if _is_id_column(str(k))}):
             if limit_columns is not None and col_count >= limit_columns:
                 break
-            ids = list(dict.fromkeys(
-                str(r[col]).strip() for r in listed
-                if r.get(col) is not None and not isinstance(r[col], bool) and str(r[col]).strip()
-            ))
+            ids = list(
+                dict.fromkeys(
+                    str(r[col]).strip()
+                    for r in listed
+                    if r.get(col) is not None
+                    and not isinstance(r[col], bool)
+                    and str(r[col]).strip()
+                )
+            )
             if ids:
-                cols[col] = ids[:limit_per_column] if limit_per_column is not None else ids
+                cols[col] = (
+                    ids[:limit_per_column] if limit_per_column is not None else ids
+                )
                 col_count += 1
         if cols:
             out[table] = cols
@@ -7807,6 +7853,50 @@ _READ_TOOL_PREFIXES = (
 )
 
 
+def _classified_tools(contract: Any) -> set[str]:
+    """The agent's tools whose read/write effect is classified by `contract.tool_entrypoints`."""
+    if not contract:
+        return set()
+    listed = (
+        contract.get("tool_entrypoints")
+        if isinstance(contract, dict)
+        else contract.tool_entrypoints
+    )
+    entries = [
+        one if isinstance(one, dict) else one.model_dump() for one in (listed or [])
+    ]
+    return (
+        {str(entry.get("tool") or "") for entry in entries}
+        | {route_action(str(entry.get("endpoint") or "")) for entry in entries}
+    ) - {""}
+
+
+def _created_id_arg(tool_lower: str, arg_name: str) -> bool:
+    """Whether `arg_name` on a `create_<noun>` step names the record the step itself creates."""
+    if not tool_lower.startswith("create_"):
+        return False
+    key = str(arg_name).strip().lower()
+    if key == "id":
+        return True
+    noun = tool_lower.removeprefix("create_").strip("_")
+    if not noun:
+        return False
+    compact_key = re.sub(r"[^a-z0-9]", "", key)
+    nouns = {noun}
+    if noun.endswith("s") and not noun.endswith("ss"):
+        nouns.add(noun[:-1])
+    for one in nouns:
+        compact_noun = re.sub(r"[^a-z0-9]", "", one)
+        if compact_key in {
+            f"{compact_noun}id",
+            f"{compact_noun}ref",
+            f"{compact_noun}reference",
+            f"{compact_noun}number",
+        }:
+            return True
+    return False
+
+
 def _invented_record_id(
     candidate: Scenario,
     world_root: Path,
@@ -7825,27 +7915,31 @@ def _invented_record_id(
     if not by_table:
         return ""
     reads = _read_tools(contract)
+    classified = _classified_tools(contract)
     exempt = _only_looked_up(candidate, world_root, contract)
     to_check: list[tuple[str, str]] = []
     for step in candidate.solution:
         tool_name = str(step.tool or "").strip()
         lower = tool_name.lower()
-        if (
-            tool_name in reads
-            or lower.startswith(_READ_TOOL_PREFIXES)
-            or lower.startswith("create_")
+        if tool_name in reads or (
+            tool_name not in classified and lower.startswith(_READ_TOOL_PREFIXES)
         ):
             continue
         fixed = step.fixed or {}
         for key, value in (step.arguments or {}).items():
             if (
                 key in fixed
+                and not _created_id_arg(lower, str(key))
                 and _AN_ID_ARGUMENT.search(str(key))
                 and isinstance(value, (str, int))
                 and not isinstance(value, bool)
             ):
                 cleaned = str(value).strip()
-                if cleaned and not cleaned.startswith("$call") and cleaned not in exempt:
+                if (
+                    cleaned
+                    and not cleaned.startswith("$call")
+                    and cleaned not in exempt
+                ):
                     to_check.append((str(key), cleaned))
     if not to_check:
         return ""
@@ -7854,17 +7948,17 @@ def _invented_record_id(
             trial, _applied, _ready = prepared(candidate, world_root)
             try:
                 by_table = _record_ids_from_state(
-                    trial.state(), limit_per_column=None, limit_tables=None, limit_columns=None
+                    trial.state(),
+                    limit_per_column=None,
+                    limit_tables=None,
+                    limit_columns=None,
                 )
             finally:
                 trial.close()
         except Exception:  # noqa: BLE001 - broken setup is reported by accept_scenario
             pass
     all_ids = [
-        oid
-        for cols in by_table.values()
-        for ids in cols.values()
-        for oid in ids
+        oid for cols in by_table.values() for ids in cols.values() for oid in ids
     ]
     if not all_ids:
         return ""
