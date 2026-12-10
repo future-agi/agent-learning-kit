@@ -4065,3 +4065,235 @@ def test_service_names_that_look_like_booleans_keep_their_spelling(
         tmp_path, monkeypatch, "services:\n  on:\n    env_file: /etc/hosts\n"
     )
     assert config["x-alk-env-file-declared"] == ["on"]
+
+
+# A runner in a container hands Compose paths as it sees them, and Docker reads bind sources on its
+# own host. A bind or a file spec is accepted only where each of the job's folders is shown to sit
+# at the same path there; otherwise those references are refused and the rest of the job is not.
+
+
+def _job_folders(tmp_path):
+    source = tmp_path / "job"
+    (source / "deploy").mkdir(parents=True)
+    (source / "data").mkdir()
+    (source / "token.txt").write_text("canary\n")
+    return os.path.realpath(source), os.path.realpath(source / "deploy")
+
+
+def _bind(path, destination=None):
+    return {"Type": "bind", "Source": path, "Destination": destination or path}
+
+
+def _runner_mounts(monkeypatch, mounts):
+    calls = []
+
+    def docker(*arguments, **_kwargs):
+        calls.append(arguments)
+        if isinstance(mounts, Exception):
+            raise mounts
+        return mounts if isinstance(mounts, str) else json.dumps(mounts)
+
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+    monkeypatch.setattr(provisioning, "_docker", docker)
+    return calls
+
+
+def _with_bind(volume="./data:/data"):
+    return {"services": {"agent": {"image": "busybox", "volumes": [volume]}}}
+
+
+def _with_file_spec(key):
+    return {
+        "services": {"agent": {"image": "busybox", key: ["token"]}},
+        key: {"token": {"file": "./token.txt"}},
+    }
+
+
+def test_references_are_checked_as_before_without_a_runner_container(
+    monkeypatch, tmp_path
+):
+    source, _ = _job_folders(tmp_path)
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    monkeypatch.setattr(
+        provisioning, "_docker", lambda *_a, **_k: pytest.fail("no inspect expected")
+    )
+
+    _validate_compose_security(_with_bind(), source)
+    _validate_compose_security(_with_file_spec("secrets"), source)
+
+
+def test_references_are_accepted_where_the_runner_shares_the_host_path(
+    monkeypatch, tmp_path
+):
+    source, compose_folder = _job_folders(tmp_path)
+    calls = _runner_mounts(monkeypatch, [_bind(str(tmp_path.resolve()))])
+
+    _validate_compose_security(_with_bind(), (source, compose_folder))
+    _validate_compose_security(_with_file_spec("secrets"), (source, compose_folder))
+    _validate_compose_security(_with_file_spec("configs"), (source, compose_folder))
+
+    assert calls and all(call[0] == "inspect" and call[-1] == "runner" for call in calls)
+
+
+def test_the_runner_named_self_is_found_by_its_host_name(monkeypatch, tmp_path):
+    source, _ = _job_folders(tmp_path)
+    calls = _runner_mounts(monkeypatch, [_bind(str(tmp_path.resolve()))])
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "self")
+    monkeypatch.setattr(socket, "gethostname", lambda: "runner-host")
+
+    _validate_compose_security(_with_bind(), source)
+
+    assert calls[0][-1] == "runner-host"
+
+
+def _unproven_cases(tmp_path):
+    job = str(tmp_path.resolve())
+    inside = os.path.join(job, "job")
+    return {
+        "inspect fails": ProvisionError("docker inspect failed"),
+        "unreadable answer": "not json",
+        "not a list": json.dumps({"Mounts": []}),
+        "no covering mount": [_bind("/elsewhere")],
+        "sibling folder is not a cover": [_bind(job + "-other")],
+        "named volume": [
+            {"Type": "volume", "Name": "jobs", "Destination": job, "Source": "/v"}
+        ],
+        "mount inside the folder": [_bind(job), _bind(os.path.join(inside, "data"))],
+        "different host path": [_bind("/srv/host-jobs", job)],
+        "deeper volume decides": [
+            _bind("/"),
+            {"Type": "volume", "Name": "jobs", "Destination": inside},
+        ],
+        "tmpfs": [{"Type": "tmpfs", "Destination": job}],
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "inspect fails",
+        "unreadable answer",
+        "not a list",
+        "no covering mount",
+        "sibling folder is not a cover",
+        "named volume",
+        "mount inside the folder",
+        "different host path",
+        "deeper volume decides",
+        "tmpfs",
+    ],
+)
+def test_a_bind_is_refused_where_the_host_path_is_not_shown(monkeypatch, tmp_path, case):
+    source, compose_folder = _job_folders(tmp_path)
+    _runner_mounts(monkeypatch, _unproven_cases(tmp_path)[case])
+
+    with pytest.raises(ProvisionError) as refused:
+        _validate_compose_security(_with_bind(), (source, compose_folder))
+
+    message = str(refused.value)
+    assert "agent: bind not shown at the same path on the Docker host" in message
+    assert source not in message and "/srv/host-jobs" not in message
+
+
+@pytest.mark.parametrize("key", ["secrets", "configs"])
+def test_a_file_spec_is_refused_where_the_host_path_is_not_shown(
+    monkeypatch, tmp_path, key
+):
+    source, _ = _job_folders(tmp_path)
+    _runner_mounts(monkeypatch, [_bind("/elsewhere")])
+
+    with pytest.raises(
+        ProvisionError,
+        match=f"agent: {key} file not shown at the same path on the Docker host",
+    ):
+        _validate_compose_security(_with_file_spec(key), source)
+
+
+def test_the_deepest_mount_decides(monkeypatch, tmp_path):
+    source, _ = _job_folders(tmp_path)
+    _runner_mounts(
+        monkeypatch,
+        [
+            {"Type": "volume", "Name": "root", "Destination": "/"},
+            _bind(str(tmp_path.resolve())),
+        ],
+    )
+
+    _validate_compose_security(_with_bind(), source)
+
+
+def test_the_compose_file_folder_must_also_be_shown(monkeypatch, tmp_path):
+    source, _ = _job_folders(tmp_path)
+    other = tmp_path / "compose-folder"
+    other.mkdir()
+    _runner_mounts(monkeypatch, [_bind(source)])
+
+    with pytest.raises(ProvisionError, match="agent: bind not shown"):
+        _validate_compose_security(_with_bind(), (source, os.path.realpath(other)))
+
+
+def test_a_folder_reached_through_a_link_must_be_shown_both_ways(monkeypatch, tmp_path):
+    source, _ = _job_folders(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(source)
+    # The link's own folder is shared; the folder it leads to is not.
+    _runner_mounts(monkeypatch, [_bind(str(link))])
+
+    with pytest.raises(ProvisionError, match="agent: bind not shown"):
+        _validate_compose_security(_with_bind(), str(link))
+
+
+def test_a_job_without_binds_or_file_specs_runs_when_the_runner_cannot_be_read(
+    monkeypatch, tmp_path
+):
+    source, _ = _job_folders(tmp_path)
+    calls = _runner_mounts(monkeypatch, ProvisionError("docker inspect failed"))
+
+    _validate_compose_security(
+        {
+            "services": {
+                "agent": {
+                    "image": "busybox",
+                    "volumes": ["data:/data", {"type": "tmpfs", "target": "/tmp"}],
+                    "configs": ["inline"],
+                }
+            },
+            "volumes": {"data": {}},
+            "configs": {"inline": {"content": "a=b"}},
+        },
+        source,
+    )
+    _validate_compose_security(_with_bind("/dev/null:/run/token"), source)
+
+    assert calls == []
+
+
+def test_a_reference_already_outside_the_job_is_refused_once(monkeypatch, tmp_path):
+    source, _ = _job_folders(tmp_path)
+    calls = _runner_mounts(monkeypatch, ProvisionError("docker inspect failed"))
+
+    with pytest.raises(ProvisionError) as refused:
+        _validate_compose_security(_with_bind("/etc:/host-etc"), source)
+
+    assert "agent: mount outside the project" in str(refused.value)
+    assert "not shown" not in str(refused.value)
+    assert calls == []
+
+
+def test_the_harness_schema_mount_follows_the_same_rule(monkeypatch, tmp_path):
+    """A managed data store's schema is mounted from the job's folder, so it is a bind like any
+    other: it is refused where the runner's host path is not shown."""
+    source, _ = _job_folders(tmp_path)
+    schema = os.path.join(source, "token.txt")
+    managed = {
+        "services": {
+            "postgres": {
+                "image": "postgres:16",
+                "volumes": [f"{schema}:/docker-entrypoint-initdb.d/001-source.sql:ro"],
+            }
+        }
+    }
+    _runner_mounts(monkeypatch, [_bind("/elsewhere")])
+
+    with pytest.raises(ProvisionError, match="postgres: bind not shown"):
+        _validate_compose_security(managed, source)
