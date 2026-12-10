@@ -1325,14 +1325,15 @@ def _slice_records_for_deal(
     deal_index: int,
     total_deals: int,
 ) -> dict[str, dict[str, list[str]]]:
-    """Window each column's ids and rotate tables by `deal_index` so parallel writers see distinct records."""
+    """Window each column's ids and rotate overflow tables by `deal_index` while pinning core tables."""
     if not records or total_deals <= 1 or deal_index <= 0:
         return records
     tables = list(records.keys())
-    if len(tables) > 1:
-        t_step = max(1, len(tables) // total_deals)
-        t_shift = (deal_index * t_step) % len(tables)
-        tables = tables[t_shift:] + tables[:t_shift]
+    if len(tables) > 4:
+        core, rest = tables[:4], tables[4:]
+        t_step = max(1, len(rest) // total_deals)
+        t_shift = (deal_index * t_step) % len(rest)
+        tables = core + rest[t_shift:] + rest[:t_shift]
     sliced: dict[str, dict[str, list[str]]] = {}
     for table in tables:
         sliced_cols: dict[str, list[str]] = {}
@@ -7889,7 +7890,7 @@ _READ_TOOL_PREFIXES = (
 
 
 def _classified_tools(contract: Any) -> set[str]:
-    """The agent's tools whose read/write effect is classified by `contract.tool_entrypoints`."""
+    """The agent's tools whose read/write effect is explicitly declared by `contract.tool_entrypoints`."""
     if not contract:
         return set()
     listed = (
@@ -7898,7 +7899,11 @@ def _classified_tools(contract: Any) -> set[str]:
         else contract.tool_entrypoints
     )
     entries = [
-        one if isinstance(one, dict) else one.model_dump() for one in (listed or [])
+        one if isinstance(one, dict) else one.model_dump()
+        for one in (listed or [])
+        if str(
+            (one.get("effect") if isinstance(one, dict) else one.effect) or ""
+        ).strip()
     ]
     return (
         {str(entry.get("tool") or "") for entry in entries}
@@ -7949,17 +7954,15 @@ def _step_creates_value(
     except Exception:  # noqa: BLE001
         return False
     try:
-        for idx, step in enumerate(candidate.solution[: step_index + 1]):
-            before = _world_scalar_values(trial.state()) if idx == step_index else set()
+        before = _world_scalar_values(trial.state())
+        for step in candidate.solution[: step_index + 1]:
             trial.call(str(step.tool or ""), dict(step.arguments or {}))
-            if idx == step_index:
-                after = _world_scalar_values(trial.state())
-                return any(same_id(one, value) for one in (after - before))
+        after = _world_scalar_values(trial.state())
+        return any(same_id(one, value) for one in (after - before))
     except Exception:  # noqa: BLE001
         return False
     finally:
         trial.close()
-    return False
 
 
 def _invented_record_id(

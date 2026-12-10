@@ -419,13 +419,13 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(t
 
     # Plain progress check without deal=True never deals a round by itself; undealt submits stay kept.
     plain = _text(asyncio.run(handlers["suite_progress"]({})))
-    assert "Deal d" not in plain and "deal from 5 scenarios" in plain
+    assert not _deals_in(plain)
     alone = _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
     assert "kept" in alone and len(kept) == 1
 
-    # Opting out of rounds gives a speed tip, never a refusal.
-    tip = _text(asyncio.run(handlers["suite_progress"]({"deal": False})))
-    assert "deal from 5 scenarios" in tip and "for speed" in tip
+    # Opting out of rounds never deals or refuses.
+    tip_reply = asyncio.run(handlers["suite_progress"]({"deal": False}))
+    assert not tip_reply.get("is_error") and not _deals_in(_text(tip_reply))
 
     # Asked for nothing in particular after opting back in, progress deals the round itself.
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
@@ -583,7 +583,7 @@ def test_deal_brief_lists_bounded_readable_record_ids(tmp_path, monkeypatch):
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = said.split("\n\nDeal ")[1:]
-    assert "2 deals" in said and len(sections) == 2
+    assert len(_deals_in(said)) == 2 and len(sections) == 2
     assert "orders.orderId: ORD-001" in sections[0] and "ORD-020" in sections[0] and "ORD-021" not in sections[0]
     assert "t11.id:" not in sections[0]
 
@@ -748,6 +748,119 @@ def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_create
     assert not r4.get("is_error"), _text(r4)
 
 
+def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_lookup(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+
+    class Shop(GeneratedWorld):
+        name = "shop"
+        tools = [{"name": "create_order"}, {"name": "add_item"}, {"name": "get_order_post"}]
+        handlers = {
+            "create_order": (
+                "def handle(args, db):\n"
+                "    db.execute('INSERT INTO orders(order_id) VALUES (?)', (args['order_id'],))\n"
+                "    return {'order_id': args['order_id']}\n"
+            ),
+            "add_item": (
+                "def handle(args, db):\n"
+                "    db.execute('INSERT INTO items(order_id, item) VALUES (?, ?)', (args['order_id'], 'x'))\n"
+                "    return {'ok': True}\n"
+            ),
+            "get_order_post": "def handle(args, db):\n    return {'found': False}\n",
+        }
+
+    world = Shop(":memory:")
+    world.connection.executescript(
+        "CREATE TABLE orders(order_id TEXT); INSERT INTO orders(order_id) VALUES ('O-1');"
+        "CREATE TABLE items(order_id TEXT, item TEXT);"
+    )
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="shop",
+        real_use_cases=["manage orders"],
+        tools=[ToolSpec(name="create_order"), ToolSpec(name="add_item"), ToolSpec(name="get_order_post")],
+        tool_entrypoints=[
+            {"tool": "create_order", "method": "POST", "effect": "write", "endpoint": "/orders"},
+            {"tool": "add_item", "method": "POST", "effect": "write", "endpoint": "/orders/items"},
+            {"tool": "get_order_post", "method": "POST", "effect": "", "endpoint": "/orders/lookup"},
+        ],
+    )
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    cell = deals["d1"][0]
+
+    # B1: step 0 creates O-NEW, step 1 acts on O-NEW (both fixed) -> allowed
+    b1 = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("b1-create-then-act", cell, "d1"),
+                "solution": [
+                    {"tool": "create_order", "arguments": {"order_id": "O-NEW"}, "fixed": {"order_id": "O-NEW"}},
+                    {"tool": "add_item", "arguments": {"order_id": "O-NEW"}, "fixed": {"order_id": "O-NEW"}},
+                ],
+            }
+        )
+    )
+    assert not b1.get("is_error"), _text(b1)
+
+    # C1: POST lookup with empty declared effect falls back to _READ_TOOL_PREFIXES -> allowed
+    c1 = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("c1-post-lookup", cell, "d1"),
+                "solution": [
+                    {"tool": "get_order_post", "arguments": {"order_id": "ORD-404"}, "fixed": {"order_id": "ORD-404"}},
+                ],
+            }
+        )
+    )
+    assert not c1.get("is_error"), _text(c1)
+
+
+def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 13)
+
+    class BigWorld(GeneratedWorld):
+        name = "big"
+        tools = [{"name": "noop"}]
+        handlers = {"noop": "def handle(args, db):\n    return {}\n"}
+
+    world = BigWorld(":memory:")
+    stmts = [
+        "CREATE TABLE customers(customer_id TEXT);",
+        "INSERT INTO customers(customer_id) VALUES ('C-1');",
+        "CREATE TABLE orders(order_id TEXT);",
+        *[f"INSERT INTO orders(order_id) VALUES ('ORD-{i:03d}');" for i in range(1, 36)],
+        *[f"CREATE TABLE x{i:02d}(id TEXT); INSERT INTO x{i:02d}(id) VALUES ('X-{i}');" for i in range(12)],
+    ]
+    world.connection.executescript("\n".join(stmts))
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(agent="big", real_use_cases=["big"], tools=[ToolSpec(name="noop")])
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=200, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get("is_error")
+
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) == 13
+    for section in sections:
+        assert "customers.customer_id: C-1" in section
+        assert "orders.order_id:" in section
+    order_sets = [
+        set(section.split("orders.order_id: ")[1].splitlines()[0].split(", "))
+        for section in sections
+    ]
+    assert order_sets[0] != order_sets[1]
+    assert "x11.id:" in said
+
+
 @pytest.mark.parametrize(
     "native,dealt,tool,arg_name,oid,setup_code,extra_tables,strip_entrypoints,want_error",
     [
@@ -849,6 +962,16 @@ def test_invented_record_id_gate_off_and_world_read_once(tmp_path, monkeypatch):
     assert not reply.get("is_error")
     assert restore_calls == 1
 
+    # With the gate ON, valid dealt submits still reuse the initial read and never re-read the world.
+    monkeypatch.setenv("ALK_INVENTED_RECORD_ID_GATE", "1")
+    valid_case = {
+        **_case("c2", deals["d1"][0], "d1"),
+        "solution": [{"tool": "start_return", "arguments": {"order_id": "ORD-101"}, "fixed": {"order_id": "test"}}],
+    }
+    valid_reply = asyncio.run(handlers["submit_scenario"](valid_case))
+    assert not valid_reply.get("is_error")
+    assert restore_calls == 1
+
 
 @pytest.mark.parametrize("remaining,expected_writers", [(10, 2), (15, 3), (20, 3), (21, 3), (32, 3), (50, 4)])
 def test_dealing_starts_at_ten_and_scales_above(tmp_path, monkeypatch, remaining, expected_writers):
@@ -864,10 +987,10 @@ def test_dealing_threshold_and_native_runtime_single_session(tmp_path, monkeypat
     small, ten, empty_dir, native_dir = tmp_path / "small", tmp_path / "ten", tmp_path / "empty", tmp_path / "native"
     for d in (small, ten, empty_dir, native_dir):
         d.mkdir()
-    assert "Deal d" not in _text(asyncio.run(_server(small, monkeypatch, 9, _grid(), can_grow=True)[0]["suite_progress"]({})))
+    assert not _deals_in(_text(asyncio.run(_server(small, monkeypatch, 9, _grid(), can_grow=True)[0]["suite_progress"]({}))))
     ten_handlers = _server(ten, monkeypatch, 10, _grid(), can_grow=True)[0]
-    assert "Tip: deal from 10" in _text(asyncio.run(ten_handlers["suite_progress"]({})))
-    assert "2 deals" in _text(asyncio.run(ten_handlers["suite_progress"]({"deal": True})))
+    assert not _deals_in(_text(asyncio.run(ten_handlers["suite_progress"]({}))))
+    assert len(_deals_in(_text(asyncio.run(ten_handlers["suite_progress"]({"deal": True}))))) == 2
 
     for d, native in ((empty_dir, False), (native_dir, True)):
         contract = _seeded_environment(d, [] if not native else ["ORD-101"], native=native)

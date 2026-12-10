@@ -941,11 +941,12 @@ one.
 
 ## 7. Hand it out, one round at a time
 
-**From ten scenarios up, delegate (unless the agent's data lives in-process).** Below ten scenarios, write
+**From ten scenarios up, delegate (unless the agent's data lives in-process or its world has no readable records).** Below ten scenarios, write
 the suite yourself: briefing a writer, having it read the world and having it report back costs real turns,
 and below ten that overhead is the whole bill. For 10 to 20 scenarios, `suite_progress` deals 2-3 writers
 (about 5+ scenarios each), scaling up to the concurrency cap above 20. Agents whose data is in-process
-(`native_runtime`) keep self-briefed writers.
+(`native_runtime`) or whose world has no readable records stay in this session rather than using
+self-briefed writers.
 
 When you delegate, delegate the writing entirely. Splitting a suite and then writing half of it
 yourself gives you the overhead of both.

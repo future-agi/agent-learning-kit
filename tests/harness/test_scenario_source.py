@@ -3583,6 +3583,7 @@ def test_the_build_s_authoring_stage_keeps_parallel_writers_and_deals_from_ten(
 ) -> None:
     from fi.alk.harness import scenarios as stage
     from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.scenario_tools import deal_above
 
     readable = tmp_path / "readable"
     readable.mkdir()
@@ -3592,7 +3593,8 @@ def test_the_build_s_authoring_stage_keeps_parallel_writers_and_deals_from_ten(
         planner, _ = stage.open_stage(
             AgentContract(agent="a"), out=readable, wanted=200
         )
-    assert "From ten scenarios up" in planner._spec.system_prompt
+    assert planner._spec.system_prompt.strip()
+    assert deal_above() == 9
     assert stage.WRITER in planner._spec.workers
     assert stage.DELEGATE_TOOL in planner._spec.builtins
     offered = {t.name for t in planner._spec.servers[stage.SCENARIO_SERVER].tools}

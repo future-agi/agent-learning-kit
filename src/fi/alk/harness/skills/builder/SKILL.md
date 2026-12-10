@@ -185,7 +185,8 @@ what the gates check. Then:
   scenario and submit it again to edit or rename it: it would come back as a new one, without its
   history.
 - **Add**: `aim_for` the new total first, then write and submit each one. From ten scenarios up (unless the
-  agent's data lives in-process), call `suite_progress` with `deal` and brief one `scenario_writer` per deal in
+  agent's data lives in-process or its world has no readable records — keep those in this session), call
+  `suite_progress` with `deal` and brief one `scenario_writer` per deal in
   one message, each with its deal (including the readable record ids) and the suite summary as given. When the
   person asks for a level of an axis (no background noise, only one kind of caller), pass it in `aim_for`'s
   `asked_for` so it is not held to its usual share.
