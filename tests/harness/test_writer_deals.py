@@ -582,8 +582,10 @@ def test_deal_brief_lists_bounded_readable_record_ids(tmp_path, monkeypatch):
     assert not asyncio.run(handlers["aim_for"]({"count": 12, "axes": _grid()})).get("is_error")
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
-    assert "2 deals" in said and "orders.orderId: ORD-001" in said and "ORD-020" in said and "ORD-021" not in said
-    assert "t11.id:" not in said
+    sections = said.split("\n\nDeal ")[1:]
+    assert "2 deals" in said and len(sections) == 2
+    assert "orders.orderId: ORD-001" in sections[0] and "ORD-020" in sections[0] and "ORD-021" not in sections[0]
+    assert "t11.id:" not in sections[0]
 
 
 def test_deal_briefs_offset_record_slices_per_deal(tmp_path, monkeypatch):
@@ -602,6 +604,148 @@ def test_deal_briefs_offset_record_slices_per_deal(tmp_path, monkeypatch):
         for part in sections
     ]
     assert len(set(first_ids)) == 3
+
+
+def test_deal_briefs_window_over_twenty_ids_and_rotate_tables(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, [f"ORD-{i:03d}" for i in range(1, 36)], extra_tables=10)
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=15, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 15, "axes": _grid()})).get("is_error")
+
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) == 3
+    order_sections = [part for part in sections if "orders.orderId:" in part]
+    assert len(order_sections) >= 2
+    id_sets = [
+        set(part.split("orders.orderId: ")[1].splitlines()[0].split(", "))
+        for part in order_sections
+    ]
+    assert len(id_sets[0]) == 20 and len(id_sets[1]) == 20 and id_sets[0] != id_sets[1]
+    assert "t09.id:" in said
+
+
+def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_created_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+
+    class Store(GeneratedWorld):
+        name = "store"
+        tools = [
+            {"name": "update_contact"},
+            {"name": "adjust_stock"},
+            {"name": "create_support_ticket"},
+        ]
+        handlers = {
+            "update_contact": "def handle(args, db):\n    return {'ok': 1}\n",
+            "adjust_stock": "def handle(args, db):\n    return {'ok': 1}\n",
+            "create_support_ticket": (
+                "def handle(args, db):\n"
+                "    db.execute('INSERT INTO tickets(ticket_id) VALUES (?)', (args['ticket_id'],))\n"
+                "    return {'ticket_id': args['ticket_id']}\n"
+            ),
+        }
+
+    world = Store(":memory:")
+    world.connection.executescript(
+        "CREATE TABLE customers(customer_id TEXT, phone_number TEXT);"
+        "INSERT INTO customers(customer_id, phone_number) VALUES ('C1', '555-0100');"
+        "CREATE TABLE products(sku TEXT, name TEXT, stock INT);"
+        "INSERT INTO products(sku, name, stock) VALUES ('SKU-42', 'Widget', 5);"
+        "CREATE TABLE tickets(ticket_id TEXT);"
+        "INSERT INTO tickets(ticket_id) VALUES ('T-1');"
+        "CREATE TABLE orders(orderId TEXT);"
+        "INSERT INTO orders(orderId) VALUES ('ORD-101');"
+    )
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="store",
+        real_use_cases=["manage store"],
+        tools=[
+            ToolSpec(name="update_contact"),
+            ToolSpec(name="adjust_stock"),
+            ToolSpec(name="create_support_ticket"),
+        ],
+        tool_entrypoints=[
+            {"tool": "update_contact", "method": "POST", "effect": "write", "endpoint": "/contact"},
+            {"tool": "adjust_stock", "method": "POST", "effect": "write", "endpoint": "/stock"},
+            {"tool": "create_support_ticket", "method": "POST", "effect": "write", "endpoint": "/tickets"},
+        ],
+    )
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    cell = deals["d1"][0]
+
+    # 1.1: non-key phone_number updated to new value is allowed even when column exists
+    r1 = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("c-1-1", cell, "d1"),
+                "solution": [
+                    {
+                        "tool": "update_contact",
+                        "arguments": {"customer_id": "C1", "phone_number": "555-0142"},
+                        "fixed": {"customer_id": "C1", "phone_number": "555-0142"},
+                    }
+                ],
+            }
+        )
+    )
+    assert not r1.get("is_error"), _text(r1)
+
+    # 1.2: real record value in non-id-named column (products.sku) is allowed; invented value is refused
+    r2_ok = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("c-1-2-ok", cell, "d1"),
+                "solution": [
+                    {
+                        "tool": "adjust_stock",
+                        "arguments": {"product_id": "SKU-42"},
+                        "fixed": {"product_id": "SKU-42"},
+                    }
+                ],
+            }
+        )
+    )
+    assert not r2_ok.get("is_error"), _text(r2_ok)
+    r2_bad = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("c-1-2-bad", cell, "d1"),
+                "solution": [
+                    {
+                        "tool": "adjust_stock",
+                        "arguments": {"product_id": "SKU-999"},
+                        "fixed": {"product_id": "SKU-999"},
+                    }
+                ],
+            }
+        )
+    )
+    assert r2_bad.get("is_error")
+
+    # 1.4: creator tool that inserts a new row with the fixed id is allowed
+    r4 = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("c-1-4", cell, "d1"),
+                "solution": [
+                    {
+                        "tool": "create_support_ticket",
+                        "arguments": {"ticket_id": "T-NEW"},
+                        "fixed": {"ticket_id": "T-NEW"},
+                    }
+                ],
+            }
+        )
+    )
+    assert not r4.get("is_error"), _text(r4)
 
 
 @pytest.mark.parametrize(

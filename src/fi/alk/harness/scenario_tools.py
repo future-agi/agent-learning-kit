@@ -1304,11 +1304,11 @@ def _bounded_records(
     """Cap readable record ids across tables and total columns."""
     out: dict[str, dict[str, list[str]]] = {}
     col_count = 0
-    for table, cols in sorted((records or {}).items()):
+    for table, cols in (records or {}).items():
         if len(out) >= limit_tables or col_count >= limit_columns:
             break
         kept_cols: dict[str, list[str]] = {}
-        for col, ids in sorted((cols or {}).items()):
+        for col, ids in (cols or {}).items():
             if col_count >= limit_columns:
                 break
             trimmed = [str(one) for one in (ids or ())[:limit_per_column]]
@@ -1325,15 +1325,23 @@ def _slice_records_for_deal(
     deal_index: int,
     total_deals: int,
 ) -> dict[str, dict[str, list[str]]]:
-    """Rotate each column's id slice by `deal_index` so parallel writers see different starting records."""
+    """Window each column's ids and rotate tables by `deal_index` so parallel writers see distinct records."""
     if not records or total_deals <= 1 or deal_index <= 0:
         return records
+    tables = list(records.keys())
+    if len(tables) > 1:
+        t_step = max(1, len(tables) // total_deals)
+        t_shift = (deal_index * t_step) % len(tables)
+        tables = tables[t_shift:] + tables[:t_shift]
     sliced: dict[str, dict[str, list[str]]] = {}
-    for table, cols in records.items():
+    for table in tables:
         sliced_cols: dict[str, list[str]] = {}
-        for col, ids in cols.items():
+        for col, ids in records[table].items():
             if len(ids) <= 1:
                 sliced_cols[col] = list(ids)
+            elif len(ids) > 20:
+                start = (deal_index * 20) % len(ids)
+                sliced_cols[col] = (list(ids[start:]) + list(ids[:start]))[:20]
             else:
                 step = max(1, len(ids) // total_deals)
                 shift = (deal_index * step) % len(ids)
@@ -2712,6 +2720,8 @@ def _read_tools(contract: Any) -> set[str]:
     """The agent's tools that only read, by the rule the world's door applies (the declared effect, else the method:
     GET, HEAD and OPTIONS read), each by its name and by its route's world action, the two names a fault can give it.
     `contract` is the model or its saved JSON."""
+    if not contract:
+        return set()
     listed = (
         contract.get("tool_entrypoints")
         if isinstance(contract, dict)
@@ -5418,9 +5428,11 @@ def scenario_tools(
             if one["open"] and len(one["owned"]) < sum(one["cells"].values())
         )
 
-    full_world_records = world_record_ids(
-        world_root, limit_per_column=None, limit_tables=None, limit_columns=None
+    base_state = _world_state(world_root)
+    full_world_records = _record_ids_from_state(
+        base_state, limit_per_column=None, limit_tables=None, limit_columns=None
     )
+    base_world_values = _world_scalar_values(base_state)
     world_records = _bounded_records(full_world_records)
 
     def _name_clash(args: dict[str, Any], same: str) -> str:
@@ -5573,6 +5585,7 @@ def scenario_tools(
                         world_root,
                         contract,
                         base_records=full_world_records,
+                        base_values=base_world_values,
                     )
                     if deal and gate_on(INVENTED_RECORD_ID_GATE, default=True)
                     else ""
@@ -6472,7 +6485,7 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 records = _slice_records_for_deal(
-                    world_records, deal_index, len(shares)
+                    full_world_records, deal_index, len(shares)
                 )
                 briefs.append(deal_brief(name, share, axes, records=records))
             return _ok(
@@ -7817,6 +7830,31 @@ def _record_ids_from_state(
     return out
 
 
+def _world_state(world_root: Path) -> dict[str, Any]:
+    """Saved world state dict, or empty when native_runtime or unreadable."""
+    if native_runtime(world_root):
+        return {}
+    try:
+        return restore(world_root).state()
+    except Exception:  # noqa: BLE001 - unreadable world returns empty
+        return {}
+
+
+def _world_scalar_values(rows: Any) -> set[str]:
+    """Every non-empty scalar value in a world state dict, for record-id membership checks."""
+    out: set[str] = set()
+    for table in (rows or {}).values():
+        for row in table if isinstance(table, list) else []:
+            if not isinstance(row, dict):
+                continue
+            for value in row.values():
+                if value is not None and not isinstance(value, bool):
+                    text = str(value).strip()
+                    if text:
+                        out.add(text)
+    return out
+
+
 def world_record_ids(
     world_root: Path,
     *,
@@ -7825,11 +7863,8 @@ def world_record_ids(
     limit_columns: int | None = 16,
 ) -> dict[str, dict[str, list[str]]]:
     """Bounded readable record ids per table and id-like column; empty when native_runtime or unreadable."""
-    if native_runtime(world_root):
-        return {}
-    try:
-        rows = restore(world_root).state()
-    except Exception:  # noqa: BLE001 - unreadable world returns empty
+    rows = _world_state(world_root)
+    if not rows:
         return {}
     return _record_ids_from_state(
         rows,
@@ -7897,12 +7932,43 @@ def _created_id_arg(tool_lower: str, arg_name: str) -> bool:
     return False
 
 
+_ID_KEY_ARGUMENT = re.compile(r"(?:^|_)id$", re.IGNORECASE)
+_CAMEL_ID_KEY_ARGUMENT = re.compile(r"[a-z]Id$")
+
+
+def _is_id_key_argument(name: str) -> bool:
+    return bool(_ID_KEY_ARGUMENT.search(name) or _CAMEL_ID_KEY_ARGUMENT.search(name))
+
+
+def _step_creates_value(
+    candidate: Scenario, world_root: Path, step_index: int, value: str
+) -> bool:
+    """Whether running `candidate.solution[:step_index + 1]` in `prepared` creates a row holding `value`."""
+    try:
+        trial, _applied, _ready = prepared(candidate, world_root)
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        for idx, step in enumerate(candidate.solution[: step_index + 1]):
+            before = _world_scalar_values(trial.state()) if idx == step_index else set()
+            trial.call(str(step.tool or ""), dict(step.arguments or {}))
+            if idx == step_index:
+                after = _world_scalar_values(trial.state())
+                return any(same_id(one, value) for one in (after - before))
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        trial.close()
+    return False
+
+
 def _invented_record_id(
     candidate: Scenario,
     world_root: Path,
-    contract: dict[str, Any] | AgentContract | None = None,
+    contract: dict[str, Any] | AgentContract,
     *,
     base_records: dict[str, dict[str, list[str]]] | None = None,
+    base_values: set[str] | None = None,
 ) -> str:
     """Why a dealt reference write step names a fixed record id the readable world does not hold after setup, or ""."""
     by_table = (
@@ -7912,13 +7978,18 @@ def _invented_record_id(
             world_root, limit_per_column=None, limit_tables=None, limit_columns=None
         )
     )
-    if not by_table:
+    known_values = (
+        base_values
+        if base_values is not None
+        else _world_scalar_values(_world_state(world_root))
+    )
+    if not known_values:
         return ""
     reads = _read_tools(contract)
     classified = _classified_tools(contract)
     exempt = _only_looked_up(candidate, world_root, contract)
-    to_check: list[tuple[str, str]] = []
-    for step in candidate.solution:
+    to_check: list[tuple[int, str, str]] = []
+    for step_index, step in enumerate(candidate.solution):
         tool_name = str(step.tool or "").strip()
         lower = tool_name.lower()
         if tool_name in reads or (
@@ -7930,7 +8001,7 @@ def _invented_record_id(
             if (
                 key in fixed
                 and not _created_id_arg(lower, str(key))
-                and _AN_ID_ARGUMENT.search(str(key))
+                and _is_id_key_argument(str(key))
                 and isinstance(value, (str, int))
                 and not isinstance(value, bool)
             ):
@@ -7940,33 +8011,38 @@ def _invented_record_id(
                     and not cleaned.startswith("$call")
                     and cleaned not in exempt
                 ):
-                    to_check.append((str(key), cleaned))
+                    to_check.append((step_index, str(key), cleaned))
     if not to_check:
         return ""
     if candidate.setup_code:
         try:
             trial, _applied, _ready = prepared(candidate, world_root)
             try:
+                post_state = trial.state()
                 by_table = _record_ids_from_state(
-                    trial.state(),
+                    post_state,
                     limit_per_column=None,
                     limit_tables=None,
                     limit_columns=None,
                 )
+                known_values = _world_scalar_values(post_state)
             finally:
                 trial.close()
         except Exception:  # noqa: BLE001 - broken setup is reported by accept_scenario
             pass
+    if not known_values:
+        return ""
     all_ids = [
         oid for cols in by_table.values() for ids in cols.values() for oid in ids
     ]
-    if not all_ids:
-        return ""
-    for argument, value in to_check:
-        if not any(same_id(one, value) for one in all_ids):
-            shown = ", ".join(list(dict.fromkeys(all_ids))[:20])
-            return (
-                f"Reference step uses {argument}={value!r}, which is not in the world's readable records. "
-                f"Use one of the readable ids: {shown}"
-            )
+    for step_index, argument, value in to_check:
+        if any(same_id(one, value) for one in known_values):
+            continue
+        if _step_creates_value(candidate, world_root, step_index, value):
+            continue
+        shown = ", ".join(list(dict.fromkeys(all_ids or sorted(known_values)))[:20])
+        return (
+            f"Reference step uses {argument}={value!r}, which is not in the world's readable records. "
+            f"Use one of the readable ids: {shown}"
+        )
     return ""
