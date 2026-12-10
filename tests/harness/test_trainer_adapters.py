@@ -2102,7 +2102,7 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
         eos_token_id = 99
         pad_token_id = 0
 
-        def apply_chat_template(self, _conv, **_kw):
+        def apply_chat_template(self, conversation, **_kw):
             return {"input_ids": [1, 2]}
 
     class _LongLoopService(Service):
@@ -2332,7 +2332,7 @@ def test_trl_run_nograd_parity_check_matches_baseline_and_checks_length() -> Non
         eos_token_id = 99
         pad_token_id = 0
 
-        def apply_chat_template(self, _conv, **_kw):
+        def apply_chat_template(self, conversation, **_kw):
             return {"input_ids": [1, 2]}
 
     class _ParityTrainer:
