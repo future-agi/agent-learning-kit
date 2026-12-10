@@ -13,9 +13,11 @@
 (sandbox boot/``reset()``, multi-turn tool execution, and ``get_reward()`` grading) run concurrently across the
 generation batch within ``SessionGate`` (default 12 live sessions) with zero notebook boilerplate.
 
-If you use ``trl.GRPOTrainer`` directly, pass ``**Env.trainer_kwargs()`` for full 3-phase concurrency; passing only
-``environment_factory=Env`` to ``trl.GRPOTrainer`` still parallelises ``get_reward()`` automatically, while TRL 1.19's
-own ``reset()`` and ``_tool_call_loop()`` remain sequential.
+Use ``fi.alk.trainer_adapters.trl.GRPOTrainer(environment_factory=Env, ...)`` (rather than stock ``trl.GRPOTrainer``)
+for full 3-phase concurrency; passing only ``environment_factory=Env`` to stock ``trl.GRPOTrainer`` still
+parallelises ``get_reward()`` while ``reset()`` and ``_tool_call_loop()`` remain sequential, and
+``Env.trainer_kwargs()`` raises ``TrainerError`` because stock ``trl.GRPOTrainer`` does not populate
+``_alk_batch_inputs``.
 
 An ungraded or lost episode returns ``None``; TRL keeps such a row out of its group's mean and std and gives it no
 advantage (``grpo_trainer.py`` ``unscorable_mask``), as long as no other reward function scores that row. Do not add a
