@@ -3578,7 +3578,7 @@ def test_a_cell_holds_its_share_of_a_large_suite_before_a_like_case_is_refused()
     assert "already occupies this cell" in _already_in_the_suite(ask, kept[:1])
 
 
-def test_the_build_s_authoring_stage_deals_rounds_and_keeps_native_runtime_single_session(
+def test_the_build_s_authoring_stage_keeps_parallel_writers_for_readable_and_native_worlds(
     tmp_path: Path,
 ) -> None:
     from fi.alk.harness import scenarios as stage
@@ -3586,30 +3586,19 @@ def test_the_build_s_authoring_stage_deals_rounds_and_keeps_native_runtime_singl
 
     readable = tmp_path / "readable"
     readable.mkdir()
-    with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
-        stage, "load_skill", lambda *a, **k: "s"
-    ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
-        planner, _ = stage.open_stage(
-            AgentContract(agent="a"), out=readable, wanted=200
-        )
-    said = planner._spec.system_prompt
-    writer = planner._spec.workers[stage.WRITER]
-
-    assert "From ten scenarios up, deal each round with suite_progress and `deal`" in said
-    assert "deal from suite_progress" in writer.description
-    assert "Your brief carries a deal" in writer.instructions
-    assert planner._spec.workers
-
     native = tmp_path / "native"
     native.mkdir()
     (native / "manifest.json").write_text(
         json.dumps({"native_runtime": True}), encoding="utf-8"
     )
-    with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
-        stage, "load_skill", lambda *a, **k: "s"
-    ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
-        native_planner, _ = stage.open_stage(
-            AgentContract(agent="a"), out=native, wanted=200
-        )
-    assert "in-process; write the suite in this session" in native_planner._spec.system_prompt
-    assert not native_planner._spec.workers
+    for out in (readable, native):
+        with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
+            stage, "load_skill", lambda *a, **k: "s"
+        ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
+            planner, _ = stage.open_stage(
+                AgentContract(agent="a"), out=out, wanted=200
+            )
+        assert stage.WRITER in planner._spec.workers
+        assert stage.DELEGATE_TOOL in planner._spec.builtins
+        offered = {t.name for t in planner._spec.servers[stage.SCENARIO_SERVER].tools}
+        assert not (set(stage.WRITES_A_SCENARIO) & offered)

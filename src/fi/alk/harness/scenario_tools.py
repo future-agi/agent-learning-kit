@@ -1281,6 +1281,11 @@ def deal_cells(
     )
     if not explicit_per_writer and per_writer > 5 and 10 <= remaining <= 20:
         writers = max(1, min(writers_at_once, 3, remaining // 5))
+    elif not explicit_per_writer and per_writer > 5 and remaining > 20:
+        writers = max(
+            min(writers_at_once, 3),
+            min(writers_at_once, -(-remaining // max(1, per_writer))),
+        )
     else:
         writers = max(1, min(writers_at_once, -(-remaining // max(1, per_writer))))
     shares: list[Counter[tuple[str, ...]]] = [Counter() for _ in range(writers)]
@@ -1301,7 +1306,7 @@ def deal_brief(
         [
             "Readable record ids in the world (use only these for reference steps; do not invent ids):",
             *(
-                f"  - {table}.{col}: {', '.join(ids)}"
+                f"  * {table}.{col}: {', '.join(ids)}"
                 for table, cols in sorted((records or {}).items())
                 for col, ids in sorted(cols.items())
             ),
@@ -2166,17 +2171,22 @@ def _reviewed_order_item_problems(
     return []
 
 
-def _only_looked_up(scenario: Scenario, world_root: Path | None) -> set[str]:
+def _only_looked_up(
+    scenario: Scenario,
+    world_root: Path | None,
+    contract: dict[str, Any] | AgentContract | None = None,
+) -> set[str]:
     """Every argument value the reference names only in steps of read-only tools (`_read_tools`): a record it looks up
     and never acts on, which an adversarial case may expect to be missing."""
-    try:
-        contract = (
-            json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
-            if world_root
-            else {}
-        )
-    except (OSError, ValueError):
-        contract = {}
+    if contract is None:
+        try:
+            contract = (
+                json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+                if world_root
+                else {}
+            )
+        except (OSError, ValueError):
+            contract = {}
     reads = _read_tools(contract)
     looked: set[str] = set()
     acted: set[str] = set()
@@ -5354,13 +5364,13 @@ def scenario_tools(
         )
 
     def needs_a_round() -> bool:
-        """Whether what is left to write is more than one writer's share, with a grid to deal and no round out."""
+        """Whether what is left to write is more than one writer's share, with a grid and readable records to deal."""
         return (
-            not native_runtime(world_root)
-            and bool(target.get("axes"))
+            bool(target.get("axes"))
             and not target.get("no_rounds")
             and cap() - len(kept) > deal_above()
             and not _round_out()
+            and bool(world_record_ids(world_root))
         )
 
     def _name_clash(args: dict[str, Any], same: str) -> str:
@@ -5518,7 +5528,7 @@ def scenario_tools(
                     if moved and gate_on(SOMEONE_ELSES_WRITE_GATE)
                     else ""
                 )
-                or _invented_record_id(candidate, world_root)
+                or _invented_record_id(candidate, world_root, contract)
             )
             if unmet:
                 return _refuse(unmet)
@@ -6335,7 +6345,7 @@ def scenario_tools(
         "the one expensive part of this reply."
         + (
             ""
-            if native_runtime(world_root)
+            if not world_record_ids(world_root)
             else "\n\n"
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
             f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
@@ -6374,13 +6384,14 @@ def scenario_tools(
             lines.append(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
+        readable_ids = world_record_ids(world_root) if args.get("deal") is True else {}
         if args.get("deal") is True and (
-            native_runtime(world_root) or cap() - len(kept) <= deal_above()
+            not readable_ids or cap() - len(kept) <= deal_above()
         ):
-            # Parallel writers are dealt only above the threshold on readable worlds; native_runtime stays single-session.
+            # Parallel writers are dealt only above the threshold on worlds with readable records.
             reason = (
-                "Not dealt: this agent's data lives in-process; write the suite in this session."
-                if native_runtime(world_root)
+                "Not dealt: this world has no readable record ids; brief writers directly or write in this session."
+                if not readable_ids
                 else f"Not dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write the suite in this session."
             )
             return _err("\n".join(lines) + f"\n\n{reason}")
@@ -7713,8 +7724,49 @@ def world_summary_tables(world_root: Path) -> list[str]:
         return []
 
 
+_CAMEL_ID_COLUMN = re.compile(r"[a-z](Id|Number|Ref|Reference|Account)$")
+
+
+def _is_id_column(name: str) -> bool:
+    return bool(_AN_ID_ARGUMENT.search(name) or _CAMEL_ID_COLUMN.search(name))
+
+
+def _record_ids_from_state(
+    rows: Any,
+    *,
+    limit_per_column: int | None = 20,
+    limit_tables: int | None = 8,
+    limit_columns: int | None = 16,
+) -> dict[str, dict[str, list[str]]]:
+    """Bounded readable record ids per table and id-like column from a world state dict."""
+    out: dict[str, dict[str, list[str]]] = {}
+    col_count = 0
+    for table, raw in sorted((rows or {}).items()):
+        if limit_tables is not None and len(out) >= limit_tables:
+            break
+        listed = [r for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict)]
+        cols: dict[str, list[str]] = {}
+        for col in sorted({str(k) for r in listed for k in r if _is_id_column(str(k))}):
+            if limit_columns is not None and col_count >= limit_columns:
+                break
+            ids = list(dict.fromkeys(
+                str(r[col]).strip() for r in listed
+                if r.get(col) is not None and not isinstance(r[col], bool) and str(r[col]).strip()
+            ))
+            if ids:
+                cols[col] = ids[:limit_per_column] if limit_per_column is not None else ids
+                col_count += 1
+        if cols:
+            out[table] = cols
+    return out
+
+
 def world_record_ids(
-    world_root: Path, *, limit_per_column: int | None = 20
+    world_root: Path,
+    *,
+    limit_per_column: int | None = 20,
+    limit_tables: int | None = 8,
+    limit_columns: int | None = 16,
 ) -> dict[str, dict[str, list[str]]]:
     """Bounded readable record ids per table and id-like column; empty when native_runtime or unreadable."""
     if native_runtime(world_root):
@@ -7723,30 +7775,39 @@ def world_record_ids(
         rows = restore(world_root).state()
     except Exception:  # noqa: BLE001 - unreadable world returns empty
         return {}
-    out: dict[str, dict[str, list[str]]] = {}
-    for table, raw in sorted((rows or {}).items()):
-        listed = [r for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict)]
-        cols: dict[str, list[str]] = {}
-        for col in sorted({str(k) for r in listed for k in r if _AN_ID_ARGUMENT.search(str(k))}):
-            ids = list(dict.fromkeys(
-                str(r[col]).strip() for r in listed
-                if r.get(col) is not None and not isinstance(r[col], bool) and str(r[col]).strip()
-            ))
-            if ids:
-                cols[col] = ids[:limit_per_column] if limit_per_column is not None else ids
-        if cols:
-            out[table] = cols
-    return out
+    return _record_ids_from_state(
+        rows,
+        limit_per_column=limit_per_column,
+        limit_tables=limit_tables,
+        limit_columns=limit_columns,
+    )
 
 
-def _invented_record_id(candidate: Scenario, world_root: Path) -> str:
-    """Why a reference step names a record id the readable world does not hold, or ""."""
-    by_table = world_record_ids(world_root, limit_per_column=None)
+def _invented_record_id(
+    candidate: Scenario,
+    world_root: Path,
+    contract: dict[str, Any] | AgentContract | None = None,
+) -> str:
+    """Why a reference step names a record id the readable world does not hold after setup, or ""."""
+    by_table = world_record_ids(
+        world_root, limit_per_column=None, limit_tables=None, limit_columns=None
+    )
     if not by_table:
         return ""
-    setup_code = str(getattr(candidate, "setup_code", "") or "")
+    if candidate.setup_code:
+        try:
+            trial, _applied, _ready = prepared(candidate, world_root)
+            try:
+                by_table = _record_ids_from_state(
+                    trial.state(), limit_per_column=None, limit_tables=None, limit_columns=None
+                )
+            finally:
+                trial.close()
+        except Exception:  # noqa: BLE001 - broken setup is reported by accept_scenario
+            pass
+    exempt = _only_looked_up(candidate, world_root, contract)
     for argument, value in _record_args(candidate):
-        if setup_code and value in setup_code:
+        if value in exempt:
             continue
         matching = [
             oid

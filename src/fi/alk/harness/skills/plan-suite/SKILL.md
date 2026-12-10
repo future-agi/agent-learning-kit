@@ -993,7 +993,7 @@ evenly their slices end, so:
 A writer that misreads its brief is caught the next time you check progress, and the same loop writes
 fifty or a thousand without changing shape.
 
-**A writer has about a hundred turns of its own.** That is enough to read the world, write fifteen
+**A writer has 200 to 300 turns of its own.** That is enough to read the world, write fifteen
 to twenty scenarios and report. One that runs out says so and stops; whatever it did not reach is
 still empty, `suite_progress` will show it, and the next round hands it to a fresh writer. So a
 writer that misjudges its slice costs one round, never the suite.

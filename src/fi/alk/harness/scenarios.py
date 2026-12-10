@@ -352,10 +352,7 @@ def open_stage(
     affordable = max(budget // WRITER_TURNS, 1)
     at_once = max(min(affordable, MOST_WORKERS_AT_ONCE), 1)
     most_a_writer_can_write = max(WRITER_TURNS // TURNS_EACH, 1)
-    from .prove import native_runtime
-
-    is_native = native_runtime(destination)
-    hands_out = wanted > HANDS_OUT_ABOVE and not is_native
+    hands_out = wanted > HANDS_OUT_ABOVE
     loop_server = ToolServer(
         name=server.name,
         version=server.version,
@@ -406,14 +403,11 @@ def open_stage(
             f"{most_a_writer_can_write} scenarios: brief it more and it runs out mid-slice and "
             f"the rest of its cells come back empty. And at most {at_once} writers run at once; "
             f"a brief beyond that is refused and has written nothing.\n\n"
-            + (
-                "This agent's data lives in-process; write the suite in this session without dealing rounds. "
-                if is_native
-                else f"From ten scenarios up, deal each round with suite_progress and `deal`: it divides what "
-                f"is left into one deal per writer (2-3 writers for 10-20, scaling up to {MOST_WORKERS_AT_ONCE} "
-                f"above that, carrying the world's readable record ids), and a writer submits under its deal. "
-            )
-            + f"Brief a whole round in ONE message: sub-agents briefed in the same message run at "
+            f"From ten scenarios up on a readable world, deal each round with suite_progress and `deal`: it "
+            f"divides what is left into one deal per writer (2-3 writers for 10-20, scaling up to "
+            f"{MOST_WORKERS_AT_ONCE} above that, carrying the world's readable record ids), and a writer "
+            f"submits under its deal; otherwise brief your writers yourself with the cells and records they "
+            f"may use. Brief a whole round in ONE message: sub-agents briefed in the same message run at "
             f"the same time, and briefing one, waiting for it, then briefing the next runs them "
             f"one at a time for no reason. That single choice is the difference between a large "
             f"suite taking one writer's time and taking {at_once} times as long. Each brief names "
@@ -426,7 +420,7 @@ def open_stage(
                 "write in one context and writing it there is what makes a twenty take forty "
                 "minutes, so this stage is yours to plan, brief and check, and the scenarios are "
                 "your sub-agents' to write. Brief a whole round in ONE message.\n\n"
-                if hands_out
+                if wanted > HANDS_OUT_ABOVE
                 else ""
             )
             + (
@@ -459,13 +453,9 @@ def open_stage(
             SCENARIO_SERVER: loop_server,
             **(reviewed.tool_servers() if reviewed is not None else {}),
         },
-        builtins=("AskUserQuestion",) if is_native else ("AskUserQuestion", DELEGATE_TOOL),
-        workers=(
-            {}
-            if is_native
-            else writer_worker(
-                contract, destination, server, budget, authoring_guidance, reviewed=reviewed
-            )
+        builtins=("AskUserQuestion", DELEGATE_TOOL),
+        workers=writer_worker(
+            contract, destination, server, budget, authoring_guidance, reviewed=reviewed
         ),
         cwd=str(destination.parent if destination.parent.exists() else Path.cwd()),
         max_turns=budget,
