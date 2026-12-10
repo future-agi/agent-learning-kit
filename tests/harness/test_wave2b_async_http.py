@@ -992,6 +992,36 @@ def test_trips_202_location_only_empty_body():
         assert state["gets"] == ["/api/trips/t1/status"]
 
 
+def test_trips_202_location_only_returning_html_fails_cleanly():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": ({}, {"Location": "/trips/signin"}),
+        }
+        state["trip_gets"] = {
+            "/trips/signin": [
+                (200, "<html>Sign in</html>", {"Content-Type": "text/html"}),
+            ]
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        trace = response.metadata["external_agent"]
+        assert response.content == ""
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "http"
+        assert "non-JSON" in trace["error"]
+        assert state["gets"] == ["/trips/signin"]
+
+
+def test_trips_202_with_output_and_location_returns_launch_text_without_polling():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": ({"output": "hello"}, {"Location": "/api/trips/c1"}),
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "hello"
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == []
+
+
 def test_trips_202_replay_url_fallback_when_derived_404():
     with async_agent_server() as (base_url, state):
         state["trip_launches"] = {
