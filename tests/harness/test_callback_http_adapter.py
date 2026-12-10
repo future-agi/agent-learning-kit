@@ -444,3 +444,76 @@ def test_a_message_field_sent_beside_the_content_is_its_text(adapter_module):
     )
     assert body["content"] == ""
     assert body["message"] == "Done."
+
+
+# --- Reply shapes dev's generalized entrypoints return, read by the shared rule. ---
+
+TEXT_DONE = {"type": "text", "text": "Done."}
+
+
+def test_a_reply_under_an_answer_key_is_read_by_the_shared_rule(adapter_module):
+    body = adapter_module._json_body({"output": [BLOCK_THINKING, TEXT_DONE], "steps": 2})
+    assert body["content"] == "Done."
+    assert "plan the reply" not in json.dumps(body["content"])
+
+
+def test_a_flat_reply_with_no_answer_key_goes_out_whole(adapter_module):
+    body = adapter_module._json_body({"status": "ok", "count": 2})
+    assert body["content"] == json.dumps({"status": "ok", "count": 2})
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"data": {"thinking": "plan the reply"}},
+        BLOCK_THINKING,
+        {"role": "tool", "name": "lookup"},
+    ],
+    ids=["nested", "a-thinking-block", "a-tool-message"],
+)
+def test_a_reply_with_no_answer_key_that_is_nested_or_a_block_is_not_dumped(
+    adapter_module, reply
+):
+    assert adapter_module._json_body(reply)["content"] == ""
+
+
+def test_a_run_handles_final_result_is_read_by_the_shared_rule(adapter_module):
+    class Handle:
+        def final_result(self):
+            return [BLOCK_THINKING, TEXT_DONE]
+
+    assert adapter_module._json_body(Handle())["content"] == "Done."
+
+
+def test_an_object_with_an_output_field_gives_that_text(adapter_module):
+    class Result:
+        output = "Paris"
+
+    assert adapter_module._json_body(Result())["content"] == "Paris"
+
+
+def test_a_tool_message_object_gives_nothing_even_with_a_text_field(adapter_module):
+    class ToolMessage:
+        type = "tool"
+        content = "TOOL-OUTPUT"
+        text = "TOOL-OUTPUT"
+
+    assert adapter_module._json_body(ToolMessage())["content"] == ""
+
+
+def test_an_unexecuted_object_is_said_so(adapter_module):
+    class Agent:
+        pass
+
+    with pytest.raises(RuntimeError, match="unexecuted Python object instance"):
+        adapter_module._json_body(Agent())
+
+
+def test_an_object_with_its_own_printed_form_is_never_the_reply(adapter_module):
+    class Shown:
+        def __repr__(self):
+            return "Shown(secret=1)"
+
+        __str__ = __repr__
+
+    assert adapter_module._json_body(Shown())["content"] == ""
