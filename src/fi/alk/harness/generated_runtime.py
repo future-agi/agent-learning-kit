@@ -11,16 +11,19 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
 import shlex
 import shutil
 import stat
 import subprocess
+import urllib.parse
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
@@ -625,6 +628,112 @@ def python_workspace_root(source: Path, component: Path) -> Path:
         if component in python_workspace_members(ancestor):
             return ancestor
     return component
+
+
+_INLINE_REQ_COMMENT = re.compile(r"(?:^|\s)#.*$")
+_REMOTE_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
+_TRAILING_EXTRAS = re.compile(r"\[[^\]]*\]$")
+
+
+def _requirements_logical_lines(text: str) -> list[str]:
+    """Join backslash line continuations and strip comments as pip/uv do."""
+    joined: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        if raw.endswith("\\"):
+            pending += raw[:-1]
+            continue
+        line = pending + raw
+        pending = ""
+        cleaned = _INLINE_REQ_COMMENT.sub("", line).strip()
+        if cleaned:
+            joined.append(cleaned)
+    if pending:
+        cleaned = _INLINE_REQ_COMMENT.sub("", pending).strip()
+        if cleaned:
+            joined.append(cleaned)
+    return joined
+
+
+def _local_requirement_token(line: str) -> str | None:
+    """Extract a local path or URL token from one logical requirements.txt line, or None."""
+    try:
+        parts = shlex.split(line)
+    except ValueError:
+        parts = line.split()
+    if not parts:
+        return None
+    head = parts[0]
+    if head in {"-e", "--editable"}:
+        return parts[1] if len(parts) >= 2 else None
+    if head.startswith("--editable="):
+        return head.partition("=")[2] or None
+    if head.startswith("-"):
+        return None
+    if head.startswith((".", "/")) or head.lower().startswith("file:"):
+        return head
+    try:
+        req = Requirement(line)
+    except InvalidRequirement:
+        return None
+    return req.url
+
+
+def python_requirements_root(source: Path, component: Path) -> Path:
+    """Common ancestor inside ``source`` needed when ``component/requirements.txt`` references
+    parent or sibling packages via relative paths (e.g. ``-e ../../..`` or ``pkg @ file://../../../``).
+
+    Rejects absolute local paths, paths escaping ``source``, and symlinks on the target path.
+    Returns ``component`` unchanged when no requirement points outside ``component``.
+    """
+    source, component = source.resolve(), component.resolve()
+    if not component.is_relative_to(source):
+        raise GeneratedRuntimeError("generated_runtime_workspace_path_invalid")
+    req_file = component / "requirements.txt"
+    if not req_file.is_file():
+        return component
+    if not req_file.resolve().is_relative_to(source):
+        raise GeneratedRuntimeError("generated_runtime_requirements_path_invalid: requirements.txt")
+    if req_file.stat().st_size > _MAX_FILE_BYTES:
+        return component
+    text = req_file.read_text(encoding="utf-8", errors="replace")
+    root = component
+    for line in _requirements_logical_lines(text):
+        token = _local_requirement_token(line)
+        if not token:
+            continue
+        bare = token.split("#", 1)[0].strip()
+        if not bare:
+            continue
+        lower = bare.lower()
+        if lower.startswith("file:"):
+            rest = bare[5:]
+            if rest.startswith("///") or rest.lower().startswith("//localhost/"):
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_requirements_path_invalid: {token}"
+                )
+            if rest.startswith("//"):
+                # Match uv's handling of relative `file://../../../` URIs.
+                rest = rest[2:]
+            rel = urllib.parse.unquote(rest)
+        elif _REMOTE_URL_SCHEME.match(bare) or lower.startswith(_VCS_PREFIXES):
+            continue
+        else:
+            rel = urllib.parse.unquote(_TRAILING_EXTRAS.sub("", bare))
+        if not rel or "\x00" in rel or os.path.isabs(rel) or rel.startswith("/") or (
+            len(rel) >= 2 and rel[1] == ":"
+        ):
+            raise GeneratedRuntimeError(f"generated_runtime_requirements_path_invalid: {token}")
+        target = Path(os.path.normpath(os.path.join(str(component), rel)))
+        if not target.is_relative_to(source):
+            raise GeneratedRuntimeError(f"generated_runtime_requirements_path_invalid: {rel}")
+        if not target.resolve().is_relative_to(source):
+            raise GeneratedRuntimeError(f"generated_runtime_requirements_path_invalid: {rel}")
+        if target.is_relative_to(component):
+            continue
+        root = Path(os.path.commonpath([str(root), str(target)]))
+    return root
 
 
 def _dependency_groups(document: dict[str, Any]) -> list[str]:
