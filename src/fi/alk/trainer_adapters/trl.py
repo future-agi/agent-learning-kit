@@ -676,12 +676,9 @@ def _parse_completion_response(
     if callable(custom_parser):
         parsed = custom_parser(tokenizer, ids, prefix=prefix, tools=tools)
     else:
-        try:
-            from transformers.utils.chat_template_utils import parse_response
-        except ImportError:
-            parsed = None
-        else:
-            parsed = parse_response(tokenizer, ids, prefix=prefix, tools=tools)
+        from trl.chat_template_utils import parse_response
+
+        parsed = parse_response(tokenizer, ids, prefix=prefix, tools=tools)
     if isinstance(parsed, Mapping):
         raw_content = parsed.get("content")
         content = raw_content if isinstance(raw_content, str) else ""
@@ -1509,6 +1506,7 @@ def _get_grpo_trainer_class() -> type:
                     reward_funcs=reward_funcs,
                     **kwargs,
                 )
+                self._configure_tool_chat_template(environment_factory)
             else:
                 super().__init__(
                     *args,
@@ -1517,6 +1515,39 @@ def _get_grpo_trainer_class() -> type:
                     reward_funcs=reward_funcs,
                     **kwargs,
                 )
+
+        def _configure_tool_chat_template(self, env_factory: Any) -> None:
+            if isinstance(env_factory, Mapping):
+                has_tools = any(cls._tool_methods() for cls in env_factory.values())
+            else:
+                has_tools = bool(env_factory._tool_methods())
+            if not has_tools:
+                return
+            processing = getattr(self, "processing_class", None)
+            tok = getattr(self, "_tokenizer", None) or processing
+            if tok is None or getattr(tok, "chat_template", None) is None:
+                return
+            try:
+                from trl.chat_template_utils import (
+                    add_response_schema,
+                    get_training_chat_template,
+                    is_chat_template_prefix_preserving,
+                )
+            except ImportError:
+                return
+            has_template = getattr(tok, "response_template", None) is not None
+            has_schema = getattr(tok, "response_schema", None) is not None
+            if not has_template and not has_schema and processing is not None:
+                processing = add_response_schema(processing)
+                self.processing_class = processing
+                if getattr(self, "_tokenizer", None) is not None and hasattr(
+                    processing, "decode"
+                ):
+                    self._tokenizer = processing
+            if processing is not None and not is_chat_template_prefix_preserving(
+                processing
+            ):
+                self.chat_template = get_training_chat_template(processing)
 
         def _generate_and_score_completions(
             self, inputs: list[dict[str, Any]]
