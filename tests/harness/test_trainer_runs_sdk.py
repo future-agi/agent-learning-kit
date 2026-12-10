@@ -285,15 +285,32 @@ def test_episode_sends_label_headers_and_validates_inputs() -> None:
 
     for bad_kwargs in (
         {"training_run": ""},
+        {"training_run": "   "},
         {"training_run": "x" * 129},
         {"training_run": "тест"},
         {"training_run": "bad\nrun"},
         {"round": -1},
         {"round": True},
         {"checkpoint": ""},
+        {"checkpoint": "  \t "},
         {"checkpoint": "y" * 129},
         {"checkpoint": "ckpt-тест"},
     ):
         with pytest.raises(ValueError):
             with episode("Northwind", index=0, transport=Service(), keepalive_seconds=None, **bad_kwargs, **KEYS):
                 pass
+
+    svc_padded = _HeaderService()
+    with episode(
+        "Northwind",
+        index=0,
+        training_run="  qwen-run  ",
+        checkpoint=" step-3 ",
+        transport=svc_padded,
+        keepalive_seconds=None,
+        **KEYS,
+    ) as ep:
+        ep.finish()
+    padded_headers = [hdrs for url, hdrs in svc_padded.stream_headers if url.endswith("/create_session")][0]
+    assert padded_headers["X-FI-Training-Run"] == "qwen-run"
+    assert padded_headers["X-FI-Checkpoint"] == "step-3"

@@ -1134,17 +1134,21 @@ _MAX_LABEL_CHARS = 128
 
 
 def _validate_label_str(name: str, value: str) -> str:
-    """Validate a training_run or checkpoint label (1..128 printable ASCII chars, non-empty)."""
+    """Validate and strip a training_run or checkpoint label (1..128 printable ASCII chars, non-empty)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{name} must be a non-empty printable ASCII string of at most {_MAX_LABEL_CHARS} characters"
+        )
+    stripped = value.strip()
     if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value) > _MAX_LABEL_CHARS
-        or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value)
+        not stripped
+        or len(stripped) > _MAX_LABEL_CHARS
+        or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in stripped)
     ):
         raise ValueError(
             f"{name} must be a non-empty printable ASCII string of at most {_MAX_LABEL_CHARS} characters"
         )
-    return value
+    return stripped
 
 
 def _validate_round(value: int) -> int:
@@ -1412,9 +1416,9 @@ def finish_training_run(
     transport: Transport | None = None,
 ) -> dict[str, Any]:
     """Mark a labelled training run finished, optionally starting a held-out evaluation on ``checkpoint``."""
-    _validate_label_str("training_run", training_run)
+    training_run = _validate_label_str("training_run", training_run)
     if checkpoint is not None:
-        _validate_label_str("checkpoint", checkpoint)
+        checkpoint = _validate_label_str("checkpoint", checkpoint)
     policy_parts = (policy_base_url, policy_api_key, policy_model)
     if any(p is not None for p in policy_parts) and not all(
         isinstance(p, str) and p.strip() for p in policy_parts
