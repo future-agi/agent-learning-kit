@@ -1241,11 +1241,13 @@ def make_rollout_func(
                 active_idxs = next_active_idxs
 
                 # Phase 2: batched generation + concurrent tool execution across active rollouts.
+                stopped: set[int] = set()
                 for _ in range(int(max_iters)):
                     active_idxs = [
                         idx
                         for idx in active_idxs
-                        if not (
+                        if idx not in stopped
+                        and not (
                             envs[idx]._ended
                             or envs[idx].dropped is not None
                             or envs[idx]._fatal_error is not None
@@ -1272,6 +1274,7 @@ def make_rollout_func(
                                 stacklevel=2,
                             )
                             _drop_rollout(env, "parse_failed", str(exc))
+                            stopped.add(idx)
                             continue
                         if calls:
                             idxs_with_tool.append(idx)
@@ -1301,6 +1304,8 @@ def make_rollout_func(
                                         },
                                     }
                                 ]
+                                continue
+                        stopped.add(idx)
                     if not idxs_with_tool:
                         break
 
@@ -1360,6 +1365,7 @@ def make_rollout_func(
                             and total_len > max_completion_length
                         ):
                             clipped_by_max_completion = True
+                            stopped.add(idx)
                             continue
                         suffix_by_idx[idx] = suffix
                         surviving.append(idx)
@@ -1387,6 +1393,7 @@ def make_rollout_func(
                             _drop_rollout(
                                 envs[idx], "generation_failed", str(post_errors[pos])
                             )
+                            stopped.add(idx)
                             continue
                         suffix = suffix_by_idx[idx]
                         raw_post_seq = post_ids[pos]
@@ -1406,6 +1413,7 @@ def make_rollout_func(
                             )
                             if budget < len(post_seq):
                                 clipped_by_max_completion = True
+                                stopped.add(idx)
                                 post_seq = post_seq[: max(0, budget)]
                                 if post_lp is not None:
                                     post_lp = post_lp[: max(0, budget)]
