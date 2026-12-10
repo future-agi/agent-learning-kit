@@ -1161,7 +1161,7 @@ def declares_slack_mcp(root: Path, contract: Any | None = None) -> bool:
                     tool_names.append(str(name))
         for name in tool_names:
             lowered = name.lower()
-            if lowered.startswith(("slack_", "mcp__slack__")) or "slack" in lowered:
+            if lowered.startswith(("slack_", "mcp__slack__")):
                 return True
         for dep in getattr(contract, "dependencies", ()) or ():
             dep_name = str(getattr(dep, "name", "") or "").lower()

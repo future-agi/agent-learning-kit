@@ -1923,3 +1923,72 @@ def test_door_wraps_construct_factory_returned_tools_not_factory(monkeypatch):
         "run_sql",
     ]
     assert len([body for path, body in sent if path == "/end"]) == 2
+
+
+def test_bindings_multi_import_stays_doored_and_reaches_both_names(monkeypatch):
+    sent = _fake_door_post(monkeypatch)
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {
+                    "name": "tool_alpha",
+                    "module": "agent.shared",
+                    "callable": "shared_handler",
+                    "mode": "import",
+                },
+                {
+                    "name": "tool_beta",
+                    "module": "agent.shared",
+                    "callable": "shared_handler",
+                    "mode": "import",
+                },
+            ]
+        ),
+    )
+    bound = bootstrap.bindings()
+    assert bound == {"agent.shared": {"shared_handler": ("tool_alpha", "tool_beta")}}
+
+    @bootstrap.door(bound["agent.shared"]["shared_handler"])
+    def shared_handler(value: str) -> str:
+        return f"ok:{value}"
+
+    assert shared_handler("x") == "ok:x"
+    assert [body["name"] for path, body in sent if path == "/begin"] == [
+        "tool_alpha",
+        "tool_beta",
+    ]
+    assert len([body for path, body in sent if path == "/end"]) == 2
+
+
+def test_wrap_factory_result_matches_by_name_only_and_handles_partial(monkeypatch):
+    import functools
+
+    sent = _fake_door_post(monkeypatch)
+
+    class NamedTool:
+        def __init__(self, name: str, func):
+            self.name = name
+            self.func = func
+
+    def inner(prefix: str, x: str) -> str:
+        return f"{prefix}:{x}"
+
+    partial_tool = functools.partial(inner, "p")
+    wrapped_partial = bootstrap._wrap_tool_object("partial_tool", partial_tool)
+    assert wrapped_partial("v") == "p:v"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["partial_tool"]
+
+    sent.clear()
+
+    @bootstrap.door(["describe_schema", "run_sql"])
+    def make_mismatched_tools():
+        return [
+            NamedTool("describe_schema", lambda: "schema"),
+            NamedTool("other_tool", lambda: "other"),
+        ]
+
+    returned = make_mismatched_tools()
+    assert returned[0].func() == "schema"
+    assert returned[1].func() == "other"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["describe_schema"]

@@ -46,6 +46,7 @@ from .agent_type_check import (
 from .backends import qualified as qualified  # noqa: F401  (re-export; callers import it here)
 from .backends import tool, tool_server
 from .backends.files import secret_text
+from .source_discovery import parse_schema_from_entries
 
 from .contract import (
     conversational_flag,
@@ -2703,6 +2704,10 @@ def contract_tools(
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
+        try:
+            parse_schema_from_entries(data_store.get("schema_from"))
+        except ValueError as exc:
+            return _problems([str(exc)])
         source_has_seed_loader = bool(
             str(data_store.get("loaded_by") or "").strip()
             or str(data_store.get("loader_module") or "").strip()

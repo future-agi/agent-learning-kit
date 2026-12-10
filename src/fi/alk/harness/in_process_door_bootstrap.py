@@ -256,6 +256,8 @@ def _refused_stream(tool: str, function: Any) -> Any:
 
 def _wrap_tool_object(tool_name: str, obj: Any) -> Any:
     """Wrap a returned tool callable or LangChain-style BaseTool/StructuredTool (.func/.coroutine)."""
+    if isinstance(obj, functools.partial):
+        return door(tool_name)(obj)
     if hasattr(obj, "func") or hasattr(obj, "coroutine"):
         fn = getattr(obj, "func", None)
         if callable(fn) and not getattr(fn, "__alk_world_door__", False):
@@ -263,14 +265,20 @@ def _wrap_tool_object(tool_name: str, obj: Any) -> Any:
             try:
                 setattr(obj, "func", wrapped_fn)
             except (AttributeError, TypeError, ValueError):
-                object.__setattr__(obj, "func", wrapped_fn)
+                try:
+                    object.__setattr__(obj, "func", wrapped_fn)
+                except (AttributeError, TypeError, ValueError):
+                    pass
         coro = getattr(obj, "coroutine", None)
         if callable(coro) and not getattr(coro, "__alk_world_door__", False):
             wrapped_coro = door(tool_name)(coro)
             try:
                 setattr(obj, "coroutine", wrapped_coro)
             except (AttributeError, TypeError, ValueError):
-                object.__setattr__(obj, "coroutine", wrapped_coro)
+                try:
+                    object.__setattr__(obj, "coroutine", wrapped_coro)
+                except (AttributeError, TypeError, ValueError):
+                    pass
         return obj
     if callable(obj) and not inspect.isclass(obj):
         return door(tool_name)(obj)
@@ -278,30 +286,31 @@ def _wrap_tool_object(tool_name: str, obj: Any) -> Any:
 
 
 def _wrap_factory_result(result: Any, tool_names: Sequence[str]) -> Any:
-    """Wrap tools returned by a `construct` factory, matching by `.name`/`__name__` or position."""
+    """Wrap tools returned by a `construct` factory, matching by `.name`/`__name__` only."""
     if not tool_names:
         return result
     if isinstance(result, (list, tuple)):
         items = list(result)
         named_set = set(tool_names)
         out: list[Any] = []
-        for idx, item in enumerate(items):
+        for item in items:
             item_name = getattr(item, "name", None) or getattr(item, "__name__", None)
             if isinstance(item_name, str) and item_name in named_set:
                 out.append(_wrap_tool_object(item_name, item))
-            elif len(items) == len(tool_names):
-                out.append(_wrap_tool_object(tool_names[idx], item))
             else:
                 out.append(item)
         return type(result)(out)
     if len(tool_names) == 1:
+        item_name = getattr(result, "name", None) or getattr(result, "__name__", None)
+        if isinstance(item_name, str) and item_name != "<lambda>" and item_name != tool_names[0]:
+            return result
         return _wrap_tool_object(tool_names[0], result)
     return result
 
 
 def door(tool: str | Sequence[str]) -> Any:
     """The decorator that puts the world's door in front of one tool or a factory's returned tools."""
-    if not isinstance(tool, str):
+    if isinstance(tool, list):
         tool_names = tuple(str(t) for t in tool if t)
 
         def wrap_factory(function: Any) -> Any:
@@ -328,6 +337,94 @@ def door(tool: str | Sequence[str]) -> Any:
             return factory_sync
 
         return wrap_factory
+
+    if isinstance(tool, tuple):
+        multi_names = tuple(str(t) for t in tool if t)
+        if not multi_names:
+            return lambda function: function
+        if len(multi_names) == 1:
+            return door(multi_names[0])
+
+        def wrap_multi(function: Any) -> Any:
+            if (
+                getattr(function, "__alk_world_door__", False)
+                or not callable(function)
+                or inspect.isclass(function)
+            ):
+                return function
+            if ROUTE == "mcp":
+                if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+                    return _refused_stream(multi_names[0], function)
+                return _routed(multi_names[0], function)
+            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+                return function
+            if inspect.iscoroutinefunction(function):
+
+                @functools.wraps(function)
+                async def held_multi_async(*args: Any, **kwargs: Any) -> Any:
+                    arguments = _arguments(function, args, kwargs)
+                    call_ids: list[str] = []
+                    for name in multi_names:
+                        decision = await asyncio.to_thread(_begin, name, arguments)
+                        if decision is not None and decision.get("run") is False:
+                            if decision.get("mode") == "timeout_before_commit":
+                                await asyncio.sleep(_delay(decision))
+                            raise _held(decision)
+                        call_id = str((decision or {}).get("id") or "")
+                        if call_id:
+                            call_ids.append(call_id)
+                    try:
+                        result = await function(*args, **kwargs)
+                    except Exception as exc:
+                        for call_id in call_ids:
+                            await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": False, "error": repr(exc)})
+                        raise
+                    except BaseException as exc:
+                        for call_id in call_ids:
+                            _report_in_background(call_id, exc)
+                        raise
+                    for call_id in call_ids:
+                        answer = await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": True, "result": result})
+                        if answer is not None and answer.get("lost"):
+                            await asyncio.sleep(_delay(answer))
+                            raise ToolTimedOut("the request timed out")
+                    return result
+
+                held_multi_async.__annotations__ = _resolved_annotations(function)
+                held_multi_async.__alk_world_door__ = True  # type: ignore[attr-defined]
+                return held_multi_async
+
+            @functools.wraps(function)
+            def held_multi(*args: Any, **kwargs: Any) -> Any:
+                arguments = _arguments(function, args, kwargs)
+                call_ids: list[str] = []
+                for name in multi_names:
+                    decision = _begin(name, arguments)
+                    if decision is not None and decision.get("run") is False:
+                        if decision.get("mode") == "timeout_before_commit":
+                            time.sleep(_delay(decision))
+                        raise _held(decision)
+                    call_id = str((decision or {}).get("id") or "")
+                    if call_id:
+                        call_ids.append(call_id)
+                try:
+                    result = function(*args, **kwargs)
+                except BaseException as exc:
+                    for call_id in call_ids:
+                        _post("/end", {"id": call_id, "ok": False, "error": repr(exc)})
+                    raise
+                for call_id in call_ids:
+                    answer = _post("/end", {"id": call_id, "ok": True, "result": result})
+                    if answer is not None and answer.get("lost"):
+                        time.sleep(_delay(answer))
+                        raise ToolTimedOut("the request timed out")
+                return result
+
+            held_multi.__annotations__ = _resolved_annotations(function)
+            held_multi.__alk_world_door__ = True  # type: ignore[attr-defined]
+            return held_multi
+
+        return wrap_multi
 
     def wrap(function: Any) -> Any:
         if (
@@ -426,8 +523,13 @@ def _decorate(source: str, targets: dict[str, Any]) -> tuple[ast.Module | None, 
                 tool = targets.get(f"{prefix}{node.name}")
                 if tool is None:
                     continue
-                if isinstance(tool, (list, tuple)):
+                if isinstance(tool, list):
                     arg_node: ast.expr = ast.List(
+                        elts=[ast.Constant(value=str(one)) for one in tool],
+                        ctx=ast.Load(),
+                    )
+                elif isinstance(tool, tuple):
+                    arg_node = ast.Tuple(
                         elts=[ast.Constant(value=str(one)) for one in tool],
                         ctx=ast.Load(),
                     )
@@ -616,8 +718,8 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
-def bindings() -> dict[str, dict[str, str | list[str]]]:
-    """The bound tools by module: `{module: {callable path: tool name or [tool names]}}`."""
+def bindings() -> dict[str, dict[str, str | list[str] | tuple[str, ...]]]:
+    """The bound tools by module: `{module: {callable path: tool name, [construct names], or (import names,)}}`."""
     try:
         listed = json.loads(os.environ.get("ALK_WORLD_DOOR_BINDINGS", "[]"))
     except ValueError:
@@ -634,12 +736,14 @@ def bindings() -> dict[str, dict[str, str | list[str]]]:
                 bucket.append(name)
             if item.get("mode") == "construct":
                 is_factory[(module, path)] = True
-    modules: dict[str, dict[str, str | list[str]]] = {}
+    modules: dict[str, dict[str, str | list[str] | tuple[str, ...]]] = {}
     for module, paths in grouped.items():
-        mod_map: dict[str, str | list[str]] = {}
+        mod_map: dict[str, str | list[str] | tuple[str, ...]] = {}
         for path, names in paths.items():
-            if len(names) > 1 or is_factory.get((module, path), False):
-                mod_map[path] = names
+            if is_factory.get((module, path), False):
+                mod_map[path] = list(names)
+            elif len(names) > 1:
+                mod_map[path] = tuple(names)
             else:
                 mod_map[path] = names[0]
         modules[module] = mod_map

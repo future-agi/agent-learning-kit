@@ -1908,3 +1908,95 @@ def test_spawn_world_runtime_validation_stubs_only_control_service(
         (spawned_cmds["helper"]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
     )
     assert helper_cfg["mcpServers"]["slack"]["command"] == "npx"
+
+
+def test_world_tools_excludes_stdio_mcp_tools_only_and_handles_missing_plan(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import prove
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import world_tools
+
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    **_EXACT_SLACK,
+                    "remote-crm": {
+                        "type": "http",
+                        "url": "https://crm.example/mcp",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "slack-analyst",
+            "modality": "chat",
+            "data_store": {"kind": "sqlite"},
+            "dependencies": [
+                {
+                    "name": "remote-crm",
+                    "engine": "mcp",
+                    "used_by": ["crm_lookup"],
+                }
+            ],
+            "tools": [
+                {"name": "describe_schema", "description": "Inspect DB schema"},
+                {"name": "run_sql", "description": "Run read-only SQL"},
+                {"name": "crm_lookup", "description": "Remote HTTP MCP lookup"},
+                {"name": "mcp__slack__list_channels", "description": "List Slack channels"},
+                {"name": "mcp__slack__reply_to_thread", "description": "Reply to Slack thread"},
+            ],
+            "tool_entrypoints": [
+                {
+                    "mode": "construct",
+                    "tool": "describe_schema",
+                    "module": "agent.graph",
+                    "callable": "make_db_tools",
+                },
+                {
+                    "mode": "construct",
+                    "tool": "run_sql",
+                    "module": "agent.graph",
+                    "callable": "make_db_tools",
+                },
+            ],
+        }
+    )
+
+    _, native_world = world_tools(
+        contract, tmp_path / "native", source_root=str(source), native_runtime=True
+    )
+    assert native_world.runtime_tools == {"describe_schema", "run_sql", "crm_lookup"}
+
+    _, deferred_world = world_tools(
+        contract, tmp_path / "deferred", source_root=str(source), deferred_runtime=True
+    )
+    assert deferred_world.runtime_tools == {"describe_schema", "run_sql", "crm_lookup"}
+    steps = [
+        SimpleNamespace(tool="mcp__slack__list_channels", arguments={}),
+        SimpleNamespace(tool="run_sql", arguments={"query": "SELECT 1"}),
+    ]
+    assert prove.assumed_tools(deferred_world, steps) == ["run_sql"]
+
+    # No .mcp.json -> plan_stdio_servers returns None; must not crash and keeps all runtime tools.
+    no_mcp_source = tmp_path / "no_mcp_agent"
+    no_mcp_source.mkdir()
+    _, no_mcp_world = world_tools(
+        contract, tmp_path / "no_mcp", source_root=str(no_mcp_source), native_runtime=True
+    )
+    assert no_mcp_world.runtime_tools == {
+        "describe_schema",
+        "run_sql",
+        "crm_lookup",
+        "mcp__slack__list_channels",
+        "mcp__slack__reply_to_thread",
+    }

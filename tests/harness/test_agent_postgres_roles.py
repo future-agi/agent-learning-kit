@@ -65,3 +65,22 @@ def test_ensure_agent_postgres_roles_creates_nologin_and_grants_non_alk_tables(
     assert "GRANT USAGE ON SCHEMA %I TO %I" in statements
     assert "GRANT SELECT ON TABLE %I.%I TO %I" in statements
     assert "\\_alk\\_%" in statements
+    # Grants must sit inside the IF NOT EXISTS block so existing roles keep their own grants.
+    not_exists_pos = statements.index("IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'analyst_ro')")
+    grant_pos = statements.index("GRANT SELECT ON TABLE %I.%I TO %I")
+    end_if_pos = statements.index("END IF;", grant_pos)
+    assert not_exists_pos < grant_pos < end_if_pos
+
+
+def test_agent_postgres_roles_ignores_python_comments_and_prose(tmp_path: Path) -> None:
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "agent").mkdir(parents=True)
+    (bundle_dir / "agent" / "graph.py").write_text(
+        '"""Set role for the current session."""\n'
+        "# set role for the current session\n"
+        "# SET LOCAL ROLE reporting_ro\n"
+        "QUERY = 'SET LOCAL ROLE real_reader; SELECT 1'\n",
+        encoding="utf-8",
+    )
+    store = SimpleNamespace(migrations=(), seed_files=())
+    assert process_runtime._agent_postgres_roles(bundle_dir, store) == ["real_reader"]

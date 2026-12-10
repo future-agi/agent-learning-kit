@@ -3996,6 +3996,66 @@ def test_source_schema_paths_accepts_list_in_order_and_rejects_multipath_string(
         )
 
 
+def test_source_schema_paths_preserves_sorted_candidates_and_prose_fallback(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_paths
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "schema.sql").write_text("CREATE TABLE root_t (id INT);\n", encoding="utf-8")
+    (source / "db" / "schema.sql").write_text("CREATE TABLE db_t (id INT);\n", encoding="utf-8")
+    (source / "db" / "01_roles.sql").write_text("CREATE ROLE reader;\n", encoding="utf-8")
+    (source / "db" / "00_extra.sql").write_text("CREATE TABLE extra (id INT);\n", encoding="utf-8")
+
+    # Non-declared candidates stay sorted (`db/schema.sql` before `schema.sql`),
+    # and declared list entries are appended in declared order.
+    paths = _source_schema_paths(
+        source,
+        contract={"data_store": {"schema_from": ["db/01_roles.sql", "db/00_extra.sql"]}},
+    )
+    assert [p.relative_to(source).as_posix() for p in paths] == [
+        "db/schema.sql",
+        "schema.sql",
+        "db/01_roles.sql",
+        "db/00_extra.sql",
+    ]
+
+    # Single prose string falls back to dev's tolerant path when candidates exist.
+    fallback = _source_schema_paths(
+        source,
+        contract={"data_store": {"schema_from": "db/schema.sql and db/seed.sql"}},
+    )
+    assert [p.relative_to(source).as_posix() for p in fallback] == [
+        "db/schema.sql",
+        "schema.sql",
+    ]
+
+
+def test_contract_tool_refuses_joined_multi_path_schema_from(tmp_path: Path) -> None:
+    import asyncio
+    from fi.alk.harness.tools import contract_tools
+
+    tools = {
+        tool.name: tool
+        for tool in contract_tools(tmp_path / "contract.json", source_root=tmp_path).tools
+    }
+    result = asyncio.run(
+        tools["submit_contract"].handler(
+            {
+                "agent": "demo",
+                "modality": "chat",
+                "data_store": {
+                    "kind": "postgres",
+                    "schema_from": "db/00_schema.sql and db/01_roles.sql",
+                },
+                "tools": [],
+            }
+        )
+    )
+    assert "one path per entry; give a list" in str(result)
+
+
 # --- C1 (world-port-model v1.3): authoring the parallelism seams (Track A′) ------------------
 
 

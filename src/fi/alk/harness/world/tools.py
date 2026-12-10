@@ -900,16 +900,7 @@ def _unnamed_in_material(
 ) -> str | None:
     """Why a new actor is refused during the build: none of its `named_in` citations holds
     (`_citation_problem`). None when one holds."""
-    from ..mcp_stdio_plan import MCP_CONFIG_FILE
-
     cited = [one for one in cited or [] if isinstance(one, dict)]
-    if declares_slack_mcp(destination, contract) and any(
-        one.get("kind") == "file"
-        and Path(str(one.get("ref") or "").removeprefix("file:")).name == MCP_CONFIG_FILE
-        and _material_problem(one, contract, destination) is None
-        for one in cited
-    ):
-        return None
     problems = [
         (one, _citation_problem(one, contract, destination, who)) for one in cited
     ]
@@ -1557,14 +1548,13 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
             entry.model_dump() if hasattr(entry, "model_dump") else entry
             for entry in (getattr(contract, "tool_entrypoints", None) or ())
         ]
-        names |= plan_stdio_servers(
+        plan = plan_stdio_servers(
             root,
             contract.tool_names(),
             in_process_door_bindings(entrypoints),
-        ).tools
-    for dep in getattr(contract, "dependencies", ()) or ():
-        if str(getattr(dep, "engine", "") or "") == "mcp":
-            names.update(str(n) for n in (getattr(dep, "used_by", ()) or ()) if n)
+        )
+        if plan is not None:
+            names |= plan.tools
     return names
 
 

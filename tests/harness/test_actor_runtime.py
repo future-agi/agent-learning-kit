@@ -1391,7 +1391,7 @@ def test_a_policy_point_the_builder_could_not_model_is_kept_for_the_person_throu
     assert load_actors(tmp_path).unresolved == []
 
 
-def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path):
+def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, monkeypatch):
     import json
 
     from fi.alk.harness.actors import declares_slack_mcp, load_actors
@@ -1399,6 +1399,15 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path):
     from fi.alk.harness.design.tools import DesignTools
     from fi.alk.harness.design.workspace import Design, Proposal, save_design
     from fi.alk.harness.world.tools import world_actor_tools
+
+    non_slack_contract = AgentContract.model_validate(
+        {
+            "agent": "apparel-agent",
+            "modality": "chat",
+            "tools": [{"name": "check_slacks_inventory", "description": "Check trousers"}],
+        }
+    )
+    assert declares_slack_mcp(tmp_path / "empty", non_slack_contract) is False
 
     workspace = tmp_path / "ws"
     source = workspace / "agent_source"
@@ -1427,8 +1436,48 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path):
     )
     assert declares_slack_mcp(workspace, contract) is True
 
+    judged_quotes: list[str] = []
+
+    def fake_judge(conversation, tools, forced, temperature=0):
+        prompt = conversation[0]["content"]
+        judged_quotes.append(prompt)
+        places = "@modelcontextprotocol/server-slack" in prompt
+        return {
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "decide",
+                        "arguments": json.dumps({"places": places, "why": "test"}),
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr("fi.alk.harness.judge.chat_completion", fake_judge)
+
     add, _drop, _note = world_actor_tools(workspace, contract, sourced=True)
     assert "Slack MCP is declared" in add.description
+
+    rejected = asyncio.run(
+        add.handler(
+            {
+                "id": "maya",
+                "name": "Maya Lin",
+                "role": "Teammate",
+                "channel": "chat_message",
+                "named_in": [
+                    {
+                        "kind": "file",
+                        "ref": "file:.mcp.json",
+                        "quote": '"command": "npx"',
+                    }
+                ],
+            }
+        )
+    )
+    assert rejected.get("is_error") is True
+    assert len(judged_quotes) == 1
+
     res = asyncio.run(
         add.handler(
             {
@@ -1447,6 +1496,7 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path):
         )
     )
     assert not res.get("is_error"), res
+    assert len(judged_quotes) == 2
     assert [a.id for a in load_actors(workspace).actors] == ["maya"]
 
     save_design(

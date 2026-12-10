@@ -1046,7 +1046,10 @@ def _source_schema_paths(
     try:
         declared_entries = parse_schema_from_entries(raw_declared)
     except ValueError as exc:
-        raise BundleAuthorError(str(exc)) from exc
+        if isinstance(raw_declared, str) and candidates:
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
     declared_paths: list[Path] = []
     for declared in declared_entries:
         path = _contained_source_path(source, declared)
@@ -1062,11 +1065,26 @@ def _source_schema_paths(
         elif declared.lower().endswith((".sql", ".py")) and not candidates:
             raise BundleAuthorError(f"source_schema_missing: {declared}")
 
-    unique: dict[str, Path] = {}
-    for path in candidates + declared_paths:
+    candidate_map: dict[str, Path] = {}
+    for path in candidates:
         relative = path.relative_to(source.resolve()).as_posix()
-        unique.setdefault(relative, path)
-    return list(unique.values())
+        candidate_map.setdefault(relative, path)
+    if isinstance(raw_declared, (list, tuple)):
+        declared_map: dict[str, Path] = {}
+        for path in declared_paths:
+            relative = path.relative_to(source.resolve()).as_posix()
+            declared_map.setdefault(relative, path)
+        ordered = [
+            candidate_map[key]
+            for key in sorted(candidate_map)
+            if key not in declared_map
+        ]
+        ordered.extend(declared_map.values())
+        return ordered
+    for path in declared_paths:
+        relative = path.relative_to(source.resolve()).as_posix()
+        candidate_map.setdefault(relative, path)
+    return [candidate_map[key] for key in sorted(candidate_map)]
 
 
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
@@ -1081,7 +1099,10 @@ def _alembic_versions_candidates(
     try:
         declared_entries = parse_schema_from_entries(raw_declared)
     except ValueError as exc:
-        raise BundleAuthorError(str(exc)) from exc
+        if isinstance(raw_declared, str):
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
     for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:

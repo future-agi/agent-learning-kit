@@ -7958,7 +7958,8 @@ _SQL_ROLE_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _CODE_SET_ROLE_RE = re.compile(
-    r"\bSET\s+(?:LOCAL\s+)?ROLE\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?",
+    r"\bSET\s+(?:LOCAL\s+)?ROLE\s+"
+    r"(?:['\"]([a-zA-Z_][a-zA-Z0-9_]*)['\"]|([a-zA-Z_][a-zA-Z0-9_]*)(?=\s*(?:;|$|\n|--|\))))",
     re.IGNORECASE,
 )
 _IGNORED_PG_ROLES = frozenset(
@@ -7970,6 +7971,17 @@ _IGNORED_PG_ROLES = frozenset(
         "current_user",
         "session_user",
         "current_role",
+        "for",
+        "to",
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "of",
+        "with",
+        "from",
+        "as",
         MIGRATOR_ROLE,
         READER_ROLE,
         WORLD_ROLE_GROUP,
@@ -8026,8 +8038,20 @@ def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for match in _CODE_SET_ROLE_RE.finditer(text):
-            _add(match.group(1))
+        if path.suffix.lower() == ".py":
+            import io
+            import tokenize
+
+            try:
+                for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                    if tok.type == tokenize.STRING:
+                        for match in _CODE_SET_ROLE_RE.finditer(tok.string):
+                            _add(match.group(1) or match.group(2))
+            except (tokenize.TokenError, IndentationError):
+                pass
+        else:
+            for match in _CODE_SET_ROLE_RE.finditer(text):
+                _add(match.group(1) or match.group(2))
     return found
 
 
@@ -8057,15 +8081,9 @@ def _ensure_agent_postgres_roles(
             password=credentials.password,
             dbname=baseline_db,
             statement=(
-                f"DO $$ BEGIN "
+                f"DO $$ DECLARE s record; t record; BEGIN "
                 f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
                 f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
-                f"END IF; "
-                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
-                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
-                f"END IF; "
-                f"END $$; "
-                f"DO $$ DECLARE s record; t record; BEGIN "
                 f"FOR s IN SELECT nspname FROM pg_namespace "
                 f"WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP "
                 f"EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, {_literal(role)}); "
@@ -8074,6 +8092,10 @@ def _ensure_agent_postgres_roles(
                 f"EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', s.nspname, t.tablename, {_literal(role)}); "
                 f"END LOOP; "
                 f"END LOOP; "
+                f"END IF; "
+                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
+                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                f"END IF; "
                 f"END $$"
             ),
         )
