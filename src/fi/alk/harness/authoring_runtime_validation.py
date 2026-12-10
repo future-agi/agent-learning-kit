@@ -2197,7 +2197,8 @@ async def validate_once(
                         last_workflow_exc: Exception | None = None
                         for candidate in probe_order:
                             representative = candidate
-                            await check_setup(representative, [])
+                            # The agent is called next: use a full restart so its DB pool never holds terminated backends.
+                            await check_setup_once(representative, [], None, False)
                             try:
                                 await probe_chat_workflow(
                                     job=job,
@@ -2237,11 +2238,11 @@ async def validate_once(
                                     representative.scenario_key,
                                     ", ".join(sorted(diag_codes)) or type(exc).__name__,
                                 )
-                                await provider.reset(runtime, work_directory=work)
                         if last_workflow_exc is not None:
                             raise last_workflow_exc
                     else:
-                        await check_setup(representative, [])
+                        # The agent is called next: use a full restart so its DB pool never holds terminated backends.
+                        await check_setup_once(representative, [], None, False)
                         source_key = (
                             getattr(representative, "source_scenario_key", None)
                             or representative.scenario_key
