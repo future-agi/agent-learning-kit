@@ -163,7 +163,7 @@ def test_e_blocked_loop_times_out_the_turn_and_health_reports_it(start_adapter):
     base = start_adapter(
         "import time\n"
         "async def agent_callback(agent_input):\n"
-        "    time.sleep(5)\n"
+        "    time.sleep(10)\n"
         "    return {'content': 'late'}\n",
         extra_env={"ALK_CALLBACK_TURN_TIMEOUT_SECONDS": "1"},
     )
@@ -179,9 +179,18 @@ def test_e_blocked_loop_times_out_the_turn_and_health_reports_it(start_adapter):
     assert "did not finish within 1 seconds" in body["error"]
     assert elapsed < 4
 
-    # The callback is still blocking the loop (about 5 s from the turn start).
+    # The callback is still blocking the loop (about 10 s from the turn start).
     status, body = _status_and_body(
         urllib.request.Request(f"{base}/health"), timeout=4.5
     )
     assert status == 503
     assert body == {"status": "loop_unresponsive"}
+
+
+def test_f_unreadable_turn_timeout_keeps_the_default_and_says_so(monkeypatch, capsys):
+    from fi.alk.harness import callback_http_adapter as adapter
+
+    monkeypatch.setenv("ALK_CALLBACK_TURN_TIMEOUT_SECONDS", "15m")
+    assert adapter._read_turn_timeout() == adapter.DEFAULT_TURN_TIMEOUT_SECONDS
+    err = capsys.readouterr().err
+    assert "callback_turn_timeout_invalid value='15m' using=900" in err

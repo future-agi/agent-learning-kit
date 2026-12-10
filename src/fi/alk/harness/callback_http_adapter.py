@@ -382,14 +382,24 @@ async def _guarded(awaitable: Any) -> Any:
         raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
 
 
+DEFAULT_TURN_TIMEOUT_SECONDS = 900.0
+
+
 def _read_turn_timeout() -> float | None:
     raw = os.environ.get("ALK_CALLBACK_TURN_TIMEOUT_SECONDS")
     if raw is None:
-        return 900.0
+        return DEFAULT_TURN_TIMEOUT_SECONDS
     try:
         value = float(raw)
     except ValueError:
-        return None
+        # A typo must not remove the limit: keep the default and say so.
+        print(
+            "callback_turn_timeout_invalid "
+            f"value={raw!r} using={DEFAULT_TURN_TIMEOUT_SECONDS:g}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return DEFAULT_TURN_TIMEOUT_SECONDS
     if math.isnan(value) or math.isinf(value) or value <= 0:
         return None
     return value
