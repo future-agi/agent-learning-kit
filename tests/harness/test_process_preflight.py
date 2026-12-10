@@ -1368,6 +1368,9 @@ _INTERNAL_ONLY_RUNTIME_CODES = frozenset(
         # Per-user isolation: the image has no `nobody` account to run a bundle's SQL as. Every harness image
         # has one, so this marks a broken image, not a bundle defect.
         "internal_no_unprivileged_account",
+        # Split world database parts: WORLD_DATABASE_URL built by the runtime itself could not be
+        # parsed into host/port/name/user/password — an internal runtime invariant, never a bundle defect.
+        "internal_invalid_database_url",
     }
 )
 
@@ -1857,3 +1860,101 @@ def test_non_path_b_still_requires_target_provider_secret_for_provider_lifecycle
             secret_refs={},
             policy_endpoint=False,
         )
+
+
+def test_split_world_database_tokens_accepted_with_postgres_world_db(tmp_path: Path) -> None:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"]["database"]["configuration_name"] = "WORLD_DATABASE_URL"
+        body["processes"][1]["environment"]["DATABASE_URL"] = "{{WORLD_DATABASE_URL}}"
+        body["processes"][1]["environment"]["POSTGRES_HOST"] = "{{WORLD_DATABASE_HOST}}"
+        body["processes"][1]["environment"]["POSTGRES_PORT"] = "{{WORLD_DATABASE_PORT}}"
+        body["processes"][1]["environment"]["POSTGRES_DB"] = "{{WORLD_DATABASE_NAME}}"
+        body["processes"][1]["environment"]["POSTGRES_USER"] = "{{WORLD_DATABASE_USER}}"
+        body["processes"][1]["environment"]["POSTGRES_PASSWORD"] = "{{WORLD_DATABASE_PASSWORD}}"
+        body["processes"][1]["config_files"] = {
+            ".alk-world-database.env": {
+                "format": "dotenv",
+                "values": {
+                    "POSTGRES_HOST": "{{WORLD_DATABASE_HOST}}",
+                    "POSTGRES_PORT": "{{WORLD_DATABASE_PORT}}",
+                    "POSTGRES_DB": "{{WORLD_DATABASE_NAME}}",
+                    "POSTGRES_USER": "{{WORLD_DATABASE_USER}}",
+                    "POSTGRES_PASSWORD": "{{WORLD_DATABASE_PASSWORD}}",
+                },
+                "secret_aliases": {},
+            }
+        }
+        return body
+
+    manifest = _build_bundle(tmp_path, body_overrides=mutate)
+    assert preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS) is None
+
+
+@pytest.mark.parametrize("protocol", ["none", "redis", "http"])
+def test_split_world_database_tokens_rejected_without_postgres_world_db(
+    tmp_path: Path, protocol: str
+) -> None:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        if protocol == "none":
+            body["capabilities"]["database"]["configuration_name"] = "DATABASE_URL"
+        else:
+            body["capabilities"]["database"]["configuration_name"] = "WORLD_DATABASE_URL"
+            body["capabilities"]["database"]["protocol"] = protocol
+            if protocol == "redis":
+                body["processes"][0]["engine"] = "redis"
+                body["processes"][0]["version"] = "7"
+                body["capabilities"]["database"]["container_port"] = 6379
+            else:
+                body["capabilities"]["database"]["service"] = "agent"
+                body["capabilities"]["database"]["container_port"] = 8080
+        body["processes"][1]["environment"]["POSTGRES_HOST"] = "{{WORLD_DATABASE_HOST}}"
+        return body
+
+    manifest = _build_bundle(
+        tmp_path, include_seed=(protocol == "none"), body_overrides=mutate
+    )
+    with pytest.raises(PreflightError) as exc_info:
+        preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS)
+    assert exc_info.value.code == "unknown_placeholder"
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "{{WORLD_DATABASE_SOCKET}}",
+        "x{{WORLD_DATABASE_HOST}}",
+        "{{WORLD_DOOR_DATABASE_URL}}",
+        "{{WORLD_READER_DATABASE_URL}}",
+        "prefix{{WORLD_DATABASE_URL}}?sslmode=disable",
+    ],
+)
+def test_config_files_reject_disallowed_or_embedded_world_tokens(
+    tmp_path: Path, bad_value: str
+) -> None:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"]["database"]["configuration_name"] = "WORLD_DATABASE_URL"
+        body["processes"][1]["config_files"] = {
+            ".alk-world-database.env": {
+                "format": "dotenv",
+                "values": {"PG_SETTING": bad_value},
+                "secret_aliases": {},
+            }
+        }
+        return body
+
+    manifest = _build_bundle(tmp_path, body_overrides=mutate)
+    with pytest.raises(PreflightError) as exc_info:
+        preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS)
+    assert exc_info.value.code == "unknown_placeholder"
+
+
+def test_build_environment_rejects_split_world_database_token(tmp_path: Path) -> None:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"]["database"]["configuration_name"] = "WORLD_DATABASE_URL"
+        body["processes"][1]["build_environment"] = {"POSTGRES_HOST": "{{WORLD_DATABASE_HOST}}"}
+        return body
+
+    manifest = _build_bundle(tmp_path, body_overrides=mutate)
+    with pytest.raises(PreflightError) as exc_info:
+        preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS)
+    assert exc_info.value.code == "unknown_placeholder"

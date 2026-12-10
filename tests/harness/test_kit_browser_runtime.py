@@ -671,9 +671,17 @@ def test_provisioned_simulated_site_bundle_starts_browser_without_live_sites_and
         assert all(first_key not in b["env"].values() for b in launched_browsers)
         assert all(first_key not in " ".join(b["argv"]) for b in launched_browsers)
 
-        # Reset rotates SITE_KEY and updates the existing KitBrowser's proxy routes to the new key.
+        # Fast in-place reset (keep_processes=True) keeps SITE_KEY stable per world lifetime.
         asyncio.run(
             provider.reset(runtime, work_directory=tmp_path, keep_processes=True)
+        )
+        assert context.site_keys[0] == first_key
+        assert context.browsers[0] is browser
+        assert browser.proxy._routes == {"app.taskly.test": (site_port, first_key)}
+
+        # Full respawn reset (keep_processes=False) rotates SITE_KEY and updates the existing KitBrowser's proxy routes.
+        asyncio.run(
+            provider.reset(runtime, work_directory=tmp_path, keep_processes=False)
         )
         second_key = context.site_keys[0]
         assert second_key and second_key != first_key
@@ -743,7 +751,10 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
                     "working_directory": ".",
                     "source_origin": "bundle",
                     "run_command": ["python3", "-m", "fi.alk.harness.site_server"],
-                    "environment": {"PORT": "{{PORT_site-server}}", "SITE_KEY": "{{SITE_KEY}}"},
+                    "environment": {
+                        "PORT": "{{PORT_site-server}}",
+                        "SITE_KEY": "{{SITE_KEY}}",
+                    },
                     "user": "svc-tools",
                     "depends_on": ["postgres"],
                 },
@@ -760,7 +771,12 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
             "readiness": [],
             "metadata": {
                 "simulated_sites": [
-                    {"host": "app.taskly.test", "name": "taskly", "capability": "site", "version": "1.0"}
+                    {
+                        "host": "app.taskly.test",
+                        "name": "taskly",
+                        "capability": "site",
+                        "version": "1.0",
+                    }
                 ]
             },
         }
@@ -787,8 +803,14 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
         )
     )
     provider = _sql_spy_provider(runner=runner)
-    provider._secret_values = {"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": TRAINER_KEY}
-    provider._secret_purposes = {"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"}
+    provider._secret_values = {
+        "OPENAI_API_KEY": "customer-key",
+        "FI_POLICY_API_KEY": TRAINER_KEY,
+    }
+    provider._secret_purposes = {
+        "OPENAI_API_KEY": "target_provider",
+        "FI_POLICY_API_KEY": "policy_endpoint",
+    }
     provider._secrets_loaded = True
     try:
         [runtime] = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
@@ -801,7 +823,11 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
         assert BROWSER_CDP_URL_ENV in agent
         assert agent["HTTP_PROXY"] == context.egress_proxies[0].url
         assert agent["OPENAI_BASE_URL"] == agent["OPENAI_API_BASE"] == relay.url
-        assert agent["OPENAI_API_KEY"] == relay.environment()["OPENAI_API_KEY"] != "customer-key"
+        assert (
+            agent["OPENAI_API_KEY"]
+            == relay.environment()["OPENAI_API_KEY"]
+            != "customer-key"
+        )
         site_key = context.site_keys[0]
         for _, env in spawned:
             assert TRAINER_KEY not in json.dumps(env)
@@ -810,12 +836,16 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
         # The relay is on loopback, which the run's NO_PROXY always names.
         relay_host = relay.url.split("//", 1)[1].split(":", 1)[0]
         assert relay_host == "127.0.0.1"
-        assert urllib.request.proxy_bypass_environment(relay_host, proxies={"no": agent["NO_PROXY"]})
+        assert urllib.request.proxy_bypass_environment(
+            relay_host, proxies={"no": agent["NO_PROXY"]}
+        )
 
         call_file = pr.simulation_call_file(tmp_path, 0)
         call_file.parent.mkdir(parents=True, exist_ok=True)
         call_file.write_text("call-execution-7")
-        body = json.dumps({"model": "policy", "messages": [{"role": "user", "content": "add a task"}]}).encode()
+        body = json.dumps(
+            {"model": "policy", "messages": [{"role": "user", "content": "add a task"}]}
+        ).encode()
 
         def call(opener: urllib.request.OpenerDirector) -> dict:
             request = urllib.request.Request(
@@ -834,16 +864,30 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
         direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         assert call(direct)["choices"][0]["message"]["content"] == "hi"
         # ...and one that sends everything through the run's proxy is let through to it as well.
-        proxied = urllib.request.build_opener(urllib.request.ProxyHandler({"http": agent["HTTP_PROXY"]}))
+        proxied = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": agent["HTTP_PROXY"]})
+        )
         assert call(proxied)["choices"][0]["message"]["content"] == "hi"
 
-        assert [seen["headers"].get(EPISODE_HEADER) for seen in trainer.seen] == ["call-execution-7"] * 2
-        assert all(seen["headers"]["Authorization"] == f"Bearer {TRAINER_KEY}" for seen in trainer.seen)
+        assert [seen["headers"].get(EPISODE_HEADER) for seen in trainer.seen] == [
+            "call-execution-7"
+        ] * 2
+        assert all(
+            seen["headers"]["Authorization"] == f"Bearer {TRAINER_KEY}"
+            for seen in trainer.seen
+        )
         assert provider.policy_calls("call-execution-7") == 2
         assert provider.policy_calls("another-episode") == 0
 
-        # A reset that rotates the site key keeps the world's relay, so the next episode's calls are still counted.
-        asyncio.run(provider.reset(runtime, work_directory=tmp_path, keep_processes=True))
+        # In-place reset keeps SITE_KEY and the world's relay; full respawn rotates SITE_KEY while keeping the relay.
+        asyncio.run(
+            provider.reset(runtime, work_directory=tmp_path, keep_processes=True)
+        )
+        assert context.site_keys[0] == site_key
+        assert context.policy_relays[0] is relay
+        asyncio.run(
+            provider.reset(runtime, work_directory=tmp_path, keep_processes=False)
+        )
         assert context.site_keys[0] != site_key
         assert context.policy_relays[0] is relay
     finally:

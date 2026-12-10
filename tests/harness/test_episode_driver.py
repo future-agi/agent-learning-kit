@@ -194,7 +194,7 @@ def test_the_step_limit_ends_the_episode_rather_than_failing_a_tool() -> None:
     door = _Door()
     episode = _episode(door, step_limit=1)
     episode.step(action_id="a1", tool="look_up_order", arguments={"order_id": "o1"})
-    with pytest.raises(EpisodeClosed, match="step limit"):
+    with pytest.raises(EpisodeClosed, match="step_limit"):
         episode.step(action_id="a2", tool="refund", arguments={"order_id": "o1"})
     assert episode.observe().end_reason is EndReason.STEP_LIMIT
     assert len(door.calls) == 1, "the over-limit action must not reach the world"
@@ -449,3 +449,39 @@ def test_closing_during_a_write_lets_it_settle_then_freezes_once() -> None:
     assert episode.observe().closed
     with pytest.raises(EpisodeClosed):
         episode.step(action_id="w2", tool="refund", arguments={"order_id": "o1"})
+
+
+def test_step_limit_stops_after_final_allowed_step() -> None:
+    door = _Door()
+    episode = _episode(door, step_limit=3)
+    for idx in range(1, 4):
+        receipt = episode.step(action_id=f"a{idx}", tool="look_up_order", arguments={"order_id": "o1"})
+        assert receipt.public.ok is True
+    obs = episode.observe()
+    assert obs.closed is True
+    assert obs.end_reason is EndReason.STEP_LIMIT
+    assert obs.sequence == 3
+    with pytest.raises(EpisodeClosed, match="step_limit"):
+        episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
+    assert len(door.calls) == 3
+
+
+def test_step_limit_holds_after_a_raising_step() -> None:
+    class _FailingStepDoor(_Door):
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 3:
+                raise RuntimeError("door exploded on step 3")
+            return self.outcome
+
+    door = _FailingStepDoor()
+    episode = _episode(door, step_limit=3)
+    episode.step(action_id="a1", tool="look_up_order", arguments={"order_id": "o1"})
+    episode.step(action_id="a2", tool="look_up_order", arguments={"order_id": "o1"})
+    with pytest.raises(RuntimeError, match="door exploded"):
+        episode.step(action_id="a3", tool="look_up_order", arguments={"order_id": "o1"})
+    assert episode.observe().closed is False
+    with pytest.raises(EpisodeClosed, match="step limit"):
+        episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
+    assert episode.observe().end_reason is EndReason.STEP_LIMIT
+    assert len(door.calls) == 3

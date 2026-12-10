@@ -397,3 +397,83 @@ def test_comment_mention_is_not_module_evidence(repair_case):
     (source / "app.py").write_text("# client.config provides connectivity")
     with pytest.raises(ValueError, match="dependency_module_not_evidenced"):
         apply(repair_case, patch.model_copy(update={"evidence_paths": ("app.py",)}))
+
+
+def test_inference_runtime_dependency_does_not_require_loader_module_in_repair(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("print('agent')\n")
+    (source / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    contract = AgentContract(
+        agent="fixture",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+        runtime_dependencies=[
+            Dependency(name="google_vertex_ai", kind="inference", engine="google-genai")
+        ],
+    )
+    observed = {}
+
+    class SubmittingStage:
+        def __init__(self, spec, **kwargs):
+            self.spec = spec
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, briefing, *, on_event=None):
+            tool = self.spec.servers["runtime_repair"].tools[0]
+            observed["schema_properties"] = set(tool.input_schema["properties"])
+            submission = {
+                "runtime": contract.runtime.model_dump(mode="json"),
+                "evidence_paths": ["app.py"],
+                "summary": "Keep native runtime without dependency loader.",
+            }
+            observed["result"] = await tool.handler(submission)
+
+    monkeypatch.setattr(runtime_repair, "Stage", SubmittingStage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="runtime",
+        code="generated_runtime_plan_invalid",
+        message="unrelated runtime plan error",
+    )
+    returned = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(source, contract, (diagnostic,))
+    )
+    assert "runtime_dependencies" not in observed["schema_properties"]
+    assert observed["result"].get("is_error") is not True
+    assert returned.runtime_dependencies is None
+
+
+@pytest.mark.parametrize("kind", ["inference", "transport"])
+def test_runtime_connection_dependency_cannot_be_patched_with_loader(repair_case, kind):
+    _, path, contract, patch = repair_case
+    contract.runtime_dependencies[0].kind = kind
+    path.write_text(contract.model_dump_json())
+    dependencies = contract.model_copy(deep=True).runtime_dependencies
+    dependencies[0].reached.loader_module = "client.config"
+    patch = patch.model_copy(
+        update={
+            "base_contract_hash": _contract_hash(contract),
+            "runtime_dependencies": dependencies,
+        }
+    )
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="dependency_seam_already_configured"):
+        apply(repair_case, patch)
+    assert path.read_bytes() == before

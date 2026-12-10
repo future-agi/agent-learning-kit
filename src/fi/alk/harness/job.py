@@ -62,7 +62,9 @@ class SourceVisibility(str, Enum):
 def is_commit_sha(value: str) -> bool:
     """A full commit SHA: 40 hex characters, either case. The one rule for a GitHub source's
     commit, at intake and on the job, so the two can't drift."""
-    return len(value) == 40 and all(char in "0123456789abcdef" for char in value.lower())
+    return len(value) == 40 and all(
+        char in "0123456789abcdef" for char in value.lower()
+    )
 
 
 class RepositorySource(BaseModel):
@@ -222,6 +224,7 @@ class ProviderExecutionMode(str, Enum):
 
 
 PROVIDER_MANAGED_CONNECTORS = frozenset({"vapi", "retell", "retell_chat"})
+CUA_ENDPOINT = "cua_endpoint"
 
 
 def provider_profile_source(agent: AgentConnection) -> str | None:
@@ -232,7 +235,10 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     connect-only job on a provider-managed connector, and ``None`` when there is none.
     """
     connector = agent.connector.strip().lower()
-    if agent.mode is ProviderExecutionMode.CONNECT_ONLY and connector in {"phone", "livekit"}:
+    if agent.mode is ProviderExecutionMode.CONNECT_ONLY and connector in {
+        "phone",
+        "livekit",
+    }:
         return connector
     if agent.mode is ProviderExecutionMode.PROVIDER_IMPORT or (
         agent.mode is ProviderExecutionMode.CONNECT_ONLY
@@ -396,7 +402,9 @@ class PolicyEndpoint(BaseModel):
         """
         target = urlsplit(value)
         if target.scheme != "https" or not target.hostname:
-            raise ValueError("policy_endpoint_not_https: the policy endpoint must be an absolute https URL")
+            raise ValueError(
+                "policy_endpoint_not_https: the policy endpoint must be an absolute https URL"
+            )
         try:
             address = ipaddress.ip_address(target.hostname)
         except ValueError:
@@ -440,16 +448,22 @@ class HarnessJobMetadata(BaseModel):
     rl_attempt: int | None = Field(default=None, ge=1)
 
 
-def actors_switch(metadata: Mapping[str, Any] | None, *, hosted: bool) -> ActorsSwitch | None:
+def actors_switch(
+    metadata: Mapping[str, Any] | None, *, hosted: bool
+) -> ActorsSwitch | None:
     """The job's switch. Absent: off for a hosted job, None (the kit's default, on) for a local one. Malformed: off."""
     if not isinstance(metadata, Mapping) or "actors" not in metadata:
         return ACTORS_OFF if hosted else None
     try:
-        switch = HarnessJobMetadata.model_validate({"actors": metadata["actors"]}).actors
+        switch = HarnessJobMetadata.model_validate(
+            {"actors": metadata["actors"]}
+        ).actors
     except ValueError:
         switch = None
     if switch is None:
-        logging.getLogger(__name__).warning("actors switch in the job is malformed, so actors are off")
+        logging.getLogger(__name__).warning(
+            "actors switch in the job is malformed, so actors are off"
+        )
         return ACTORS_OFF
     return switch
 
@@ -475,7 +489,10 @@ def current_actors_switch() -> ActorsSwitch | None:
 
 
 def job_actors_switch(job: Any) -> ActorsSwitch | None:
-    return actors_switch(getattr(job, "metadata", None), hosted=getattr(job, "execution", None) is ExecutionMode.HOSTED)
+    return actors_switch(
+        getattr(job, "metadata", None),
+        hosted=getattr(job, "execution", None) is ExecutionMode.HOSTED,
+    )
 
 
 def actors_on(switch: ActorsSwitch | None) -> bool:
