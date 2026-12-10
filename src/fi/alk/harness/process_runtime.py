@@ -3093,6 +3093,7 @@ class SpawnedWorldProcess:
     # does: the agent's sealed handlers (`ProcessRuntimeProvider.agent_process`). Empty for a managed engine.
     environment: dict[str, str] = field(default_factory=dict, repr=False)
     cwd: Path | None = None
+    stubbed_stdio_mcp: bool = False
 
 
 @dataclass(frozen=True)
@@ -3604,6 +3605,7 @@ def spawn_source_process(
     customer_code_environment: dict[str, str] | None = None,
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
+    runtime_validation: bool = False,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -3819,6 +3821,33 @@ def spawn_source_process(
     # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
     # tree, and the customer's file in it, are never changed.
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
+    validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
+    if not stdio_plan and runtime_validation:
+        from .bundle_author_v2 import _unwrapped_start
+        from .mcp_stdio_plan import MCP_CONFIG_FILE, plan_stdio_servers
+
+        root = build_dir.resolve()
+        _, folder = _unwrapped_start(list(process.run_command))
+        config_file = root / folder / MCP_CONFIG_FILE
+        if config_file.exists() or config_file.is_symlink():
+            start = (root / folder).resolve()
+            if not start.is_relative_to(root):
+                if plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None:
+                    logger.warning(
+                        "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
+                        config_file,
+                        process.name,
+                        start,
+                        root,
+                    )
+            else:
+                relative = start.relative_to(root) / MCP_CONFIG_FILE
+                stdio = plan_stdio_servers(
+                    start, (), (), config_path=relative.as_posix()
+                )
+                if stdio is not None and not stdio.unreadable:
+                    stdio_plan = stdio.as_environment()
+                    validation = True
     private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
@@ -3857,18 +3886,21 @@ def spawn_source_process(
                 "could not isolate runtime files",
                 process=process.name,
             ) from exc
+    stubbed_stdio_mcp = False
     if stdio_plan:
+        world_url = rendered.get(WORLD_MCP_URL_ENV, "")
         _rewrite_stdio_servers(
             process,
             stdio_plan,
             runtime_dir=runtime_dir,
             world_dir=world_dir,
-            world_url=rendered.get(WORLD_MCP_URL_ENV, ""),
+            world_url=world_url,
             search_path=rendered.get("PATH") or os.environ.get("PATH", ""),
             resolved_user=resolved_user,
             chown=chown,
-            validation=process.environment.get(STDIO_VALIDATION_ENV) == "1",
+            validation=validation,
         )
+        stubbed_stdio_mcp = validation and not world_url
     from .runtime_files import prepare_runtime_environment
 
     try:
@@ -4124,6 +4156,7 @@ def spawn_source_process(
         local_auth_values=dict(local_auth_values or {}) if process.local_auth else {},
         environment=env,
         cwd=runtime_dir,
+        stubbed_stdio_mcp=stubbed_stdio_mcp,
     )
 
 
@@ -6138,6 +6171,7 @@ class SpawnContext:
     require_declared_user: bool = False
     chown: user_files.Chown = user_files.chown_no_follow
     build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    runtime_validation: bool = False
     # §2c/§5 store command seams (below) — defaulted so every existing `SpawnContext(...)` call
     # in P5's own tests keeps working unchanged; Phase 6 callers override them with spies.
     sql_runner: SqlRunner = default_sql_runner
@@ -6348,6 +6382,10 @@ def spawn_world(
                     site_key=world_site_key
                     if process.user is ProcessUser.SVC_TOOLS
                     else None,
+                    runtime_validation=(
+                        context.runtime_validation
+                        and name == manifest.runtime.control_service
+                    ),
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -9883,6 +9921,7 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        runtime_validation: bool = False,
     ) -> None:
         self._runner = runner
         self._sync_run = sync_run
@@ -9921,6 +9960,7 @@ class ProcessRuntimeProvider:
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
+        self._runtime_validation = runtime_validation
         self._diagnostic_work_directory: Path | None = None
         self._diagnostic_logs_retained = 0
         self._diagnostic_engine_secrets: dict[str, str] = {}
@@ -9971,6 +10011,15 @@ class ProcessRuntimeProvider:
         self._degrade_ledger: list[dict[str, JsonValue]] = []
         self._retained_scan_ports: set[int] = set()
         self._frozen_port_plan: PortPlan | None = None
+
+    @property
+    def stubbed_stdio_mcp(self) -> bool:
+        """Whether any spawned world process stubbed stdio MCP servers during validation."""
+        return any(
+            h.stubbed_stdio_mcp
+            for handles in self._world_handles.values()
+            for h in handles.values()
+        )
 
     async def provision(
         self,
@@ -10543,6 +10592,7 @@ class ProcessRuntimeProvider:
                 bundle_dir=bundle_dir,
                 generic_artifact_root=self._generic_artifact_root,
                 retain_process_log=self._retain_process_log,
+                runtime_validation=self._runtime_validation,
             )
             # N3, p6-review-r2 (MAJOR): the job identity (`_manifest`/`_bundle_digest`) is
             # committed only AFTER `build_process_trees`/`freeze_baseline` both succeed —

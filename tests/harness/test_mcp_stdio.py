@@ -1160,12 +1160,12 @@ def test_stdio_mcp_standin_and_runtime_validation(
             authoring=authoring,
             output=tmp_path / "work/runtime-validation-1/bundle",
             include_scenarios=(case_id == "runtime_validation_full_lane_slack_npx"),
-            runtime_validation=True,
         )
         proc = next(
             p for p in bundle.processes if p.name == bundle.runtime.control_service
         )
-        assert proc.environment.get(STDIO_VALIDATION_ENV) == "1"
+        assert STDIO_PLAN_ENV not in proc.environment
+        assert STDIO_VALIDATION_ENV not in proc.environment
     else:
         plan = plan_stdio_servers(build_dir, agent_tools, [])
         assert plan is not None
@@ -1192,7 +1192,7 @@ def test_stdio_mcp_standin_and_runtime_validation(
         effective_instances=1,
         degraded_reason=None,
     )
-    pr.spawn_source_process(
+    spawned = pr.spawn_source_process(
         proc,
         build_dir=build_dir,
         world_dir=tmp_path / "worlds/w0/agent",
@@ -1205,7 +1205,9 @@ def test_stdio_mcp_standin_and_runtime_validation(
             captured.update(cwd=Path(cwd), env=dict(env))
             or type("_H", (), {"pid": 1})()
         ),
+        runtime_validation=validation,
     )
+    assert spawned.stubbed_stdio_mcp is validation
 
     rewritten = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
     entry = rewritten["mcpServers"][target]
@@ -1450,23 +1452,20 @@ def test_validation_stdio_plan_leaves_outside_root_untouched_and_records_limitat
     from types import SimpleNamespace
     from fi.alk.harness import authoring_runtime_validation as arv
     from fi.alk.harness import certification
-    from fi.alk.harness.bundle_author_v2 import (
-        _SOURCE_PROCESS_WRAPPER,
-        _with_validation_stdio_plan,
-    )
+    from fi.alk.harness.bundle_author_v2 import _SOURCE_PROCESS_WRAPPER
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
     from fi.alk.harness.certification import CheckStatus
 
-    source = tmp_path / "source"
-    source.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
     sibling = tmp_path / "sibling"
     sibling.mkdir()
-    (source / "linked").symlink_to(sibling)
 
-    def _proc(folder: str) -> SourceProcess:
-        return SourceProcess(
+    def _build_and_spawn(folder: str, tag: str) -> dict[str, Any]:
+        build_dir = tmp_path / f"build-{tag}"
+        build_dir.mkdir()
+        (build_dir / "linked").symlink_to(sibling)
+        proc = SourceProcess(
             name="agent",
             kind="source",
             working_directory=".",
@@ -1477,24 +1476,44 @@ def test_validation_stdio_plan_leaves_outside_root_untouched_and_records_limitat
             user=ProcessUser.SVC_TOOLS,
             depends_on=[],
         )
+        captured: dict[str, Any] = {}
+        ports = pr.PortPlan(
+            ordinals={"agent": 0},
+            job_shared=frozenset(),
+            fixed_ports={},
+            effective_instances=1,
+            degraded_reason=None,
+        )
+        spawned = pr.spawn_source_process(
+            proc,
+            build_dir=build_dir,
+            world_dir=tmp_path / f"worlds-{tag}/w0/agent",
+            world_index=0,
+            port_plan=ports,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+                captured.update(cwd=Path(cwd), env=dict(env))
+                or type("_H", (), {"pid": 1})()
+            ),
+            runtime_validation=True,
+        )
+        assert spawned.stubbed_stdio_mcp is False
+        assert captured["cwd"] == build_dir
+        return captured
 
     # No .mcp.json: outside-root or symlinked-sibling start folders are left untouched.
-    for folder in ("../outside", "linked"):
-        proc = _proc(folder)
-        result = _with_validation_stdio_plan([proc], control_service="agent", source=source)
-        assert result == (proc,)
-        assert STDIO_PLAN_ENV not in result[0].environment
+    _build_and_spawn("../outside", "none-cd")
+    _build_and_spawn("linked", "none-sym")
 
     # Case 4b: http/sse-only .mcp.json outside root -> untouched, no error, no stdio warning.
     http_only = {"mcpServers": {"docs": {"type": "http", "url": "http://docs.local/mcp"}}}
     (outside / ".mcp.json").write_text(json.dumps(http_only), encoding="utf-8")
     (sibling / ".mcp.json").write_text(json.dumps(http_only), encoding="utf-8")
     with caplog.at_level("WARNING"):
-        for folder in ("../outside", "linked"):
-            proc = _proc(folder)
-            result = _with_validation_stdio_plan([proc], control_service="agent", source=source)
-            assert result == (proc,)
-            assert STDIO_PLAN_ENV not in result[0].environment
+        _build_and_spawn("../outside", "http-cd")
+        _build_and_spawn("linked", "http-sym")
     assert "could not be stubbed" not in caplog.text
 
     # Case 4: stdio .mcp.json outside root (cd .. or symlink) -> untouched, warning logged, limitation recorded.
@@ -1502,13 +1521,15 @@ def test_validation_stdio_plan_leaves_outside_root_untouched_and_records_limitat
     (sibling / ".mcp.json").write_text(json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8")
     caplog.clear()
     with caplog.at_level("WARNING"):
-        for folder in ("../outside", "linked"):
-            proc = _proc(folder)
-            result = _with_validation_stdio_plan([proc], control_service="agent", source=source)
-            assert result == (proc,)
-            assert STDIO_PLAN_ENV not in result[0].environment
+        _build_and_spawn("../outside", "stdio-cd")
+        _build_and_spawn("linked", "stdio-sym")
     assert "could not be stubbed" in caplog.text
+    assert json.loads((outside / ".mcp.json").read_text(encoding="utf-8")) == {"mcpServers": _EXACT_SLACK}
+    assert json.loads((sibling / ".mcp.json").read_text(encoding="utf-8")) == {"mcpServers": _EXACT_SLACK}
 
+    source = tmp_path / "source-lim"
+    source.mkdir()
+    (source / "linked").symlink_to(sibling)
     captured: dict[str, Any] = {}
 
     class _Store:
@@ -1534,11 +1555,22 @@ def test_validation_stdio_plan_leaves_outside_root_untouched_and_records_limitat
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     (authoring / "contract.json").write_text("{}", encoding="utf-8")
+    proc_lim = SourceProcess(
+        name="agent",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=[*_SOURCE_PROCESS_WRAPPER, "linked", "python3", "agent.py"],
+        environment={},
+        secret_purposes=[],
+        user=ProcessUser.SVC_TOOLS,
+        depends_on=[],
+    )
     manifest = SimpleNamespace(
         provenance=SimpleNamespace(source_digest="a" * 64),
         digest="sha256:" + "d" * 64,
         runtime=SimpleNamespace(control_service="agent"),
-        processes=(_proc("linked"),),
+        processes=(proc_lim,),
     )
     arv._write_runtime_evidence(
         job=SimpleNamespace(),
@@ -1558,7 +1590,7 @@ def test_validation_stdio_plan_leaves_outside_root_untouched_and_records_limitat
     )
 
 
-def test_validate_once_passes_runtime_validation_flag_for_full_lane(
+def test_validate_once_passes_runtime_validation_to_provider_and_leaves_bundle_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from fi.alk.harness import authoring_runtime_validation as arv
@@ -1603,19 +1635,21 @@ def test_validate_once_passes_runtime_validation_flag_for_full_lane(
         scenario_count=1,
     )
     captured: dict[str, Any] = {}
+    orig_provider_cls = pr.ProcessRuntimeProvider
 
-    class _StopProbe(RuntimeError):
-        pass
+    class _Provider(orig_provider_cls):
+        def __init__(self, *args, **kwargs):
+            captured["runtime_validation"] = kwargs.get("runtime_validation")
+            super().__init__(*args, **kwargs)
 
-    class _Provider:
         async def provision(self, manifest, **_kwargs):
             captured["manifest"] = manifest
-            raise _StopProbe("probe_done")
+            raise RuntimeError("probe_done")
 
         async def close(self, **_kwargs) -> None:
             pass
 
-    monkeypatch.setattr(arv, "_runtime_provider", lambda *_a, **_kw: _Provider())
+    monkeypatch.setattr(pr, "ProcessRuntimeProvider", _Provider)
     with pytest.raises(arv.RuntimeValidationError, match="probe_done"):
         asyncio.run(
             arv.validate_once(
@@ -1627,18 +1661,27 @@ def test_validate_once_passes_runtime_validation_flag_for_full_lane(
                 readiness_only=False,
             )
         )
+    assert captured["runtime_validation"] is True
     manifest = captured["manifest"]
     proc = next(p for p in manifest.processes if p.name == manifest.runtime.control_service)
-    assert STDIO_PLAN_ENV in proc.environment
-    assert proc.environment.get(STDIO_VALIDATION_ENV) == "1"
+    assert STDIO_PLAN_ENV not in proc.environment
+    assert STDIO_VALIDATION_ENV not in proc.environment
 
 
-def test_author_bundle_without_runtime_validation_does_not_stamp_validation_plan(
-    tmp_path: Path,
+def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_real_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Authored/certified bundle bytes on disk must never contain ALK_MCP_STDIO_*,
+    and a real (non-validation) run from that bundle must start the real server."""
     from fi.alk.harness.bundle_author_v2 import author_bundle_v2
     from fi.alk.harness.job import HarnessJob
     from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+
+    sentinel = tmp_path / "real-npx.log"
+    _poison_binaries(tmp_path / "bin", ("npx",), sentinel)
+    monkeypatch.setenv(
+        "PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
 
     source = tmp_path / "source"
     source.mkdir()
@@ -1675,13 +1718,55 @@ def test_author_bundle_without_runtime_validation_does_not_stamp_validation_plan
         agent={"connector": "auto", "config": {"name": "a"}},
         scenario_count=1,
     )
+    bundle_dir = tmp_path / "bundle"
     bundle = author_bundle_v2(
         source=source,
         job=job,
         authoring=authoring,
-        output=tmp_path / "bundle",
+        output=bundle_dir,
         include_scenarios=True,
     )
+    # (a) Bundle on disk has NO ALK_MCP_STDIO_* anywhere in its manifest or files.
+    for path in bundle_dir.rglob("*"):
+        if path.is_file() and path.suffix in {".json", ".yaml", ".yml", ".toml", ".env"}:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            assert STDIO_PLAN_ENV not in text, f"{STDIO_PLAN_ENV} leaked into {path}"
+            assert STDIO_VALIDATION_ENV not in text, f"{STDIO_VALIDATION_ENV} leaked into {path}"
+
     proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
-    assert STDIO_PLAN_ENV not in proc.environment
-    assert STDIO_VALIDATION_ENV not in proc.environment
+    build_dir = tmp_path / "build/agent"
+    build_dir.mkdir(parents=True)
+    (build_dir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+    )
+    (build_dir / "agent.py").write_text("", encoding="utf-8")
+
+    # (b) A real run (runtime_validation=False) from that bundle keeps the real .mcp.json
+    #     and starts the real server (not world_mcp_stdio.py).
+    captured: dict[str, Any] = {}
+    ports = pr.PortPlan(
+        ordinals={proc.name: 0},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+    spawned = pr.spawn_source_process(
+        proc,
+        build_dir=build_dir,
+        world_dir=tmp_path / "worlds/w0/agent",
+        world_index=0,
+        port_plan=ports,
+        configuration_addresses={},
+        secret_values={},
+        secret_purposes={},
+        runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+            captured.update(cwd=Path(cwd), env=dict(env))
+            or type("_H", (), {"pid": 1})()
+        ),
+        runtime_validation=False,
+    )
+    assert spawned.stubbed_stdio_mcp is False
+    cfg = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
+    assert cfg["mcpServers"]["slack"]["command"] == "npx"
+    assert cfg["mcpServers"]["slack"]["args"] == ["-y", "@modelcontextprotocol/server-slack"]

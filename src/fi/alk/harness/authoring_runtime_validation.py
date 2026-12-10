@@ -177,6 +177,7 @@ def _write_runtime_evidence(
     authoring: Path,
     manifest,
     source: Path | None = None,
+    stubbed_stdio_mcp: bool = False,
     count: int,
     external_provider: bool,
     tool_report,
@@ -309,7 +310,7 @@ def _write_runtime_evidence(
         plan_stdio_servers,
     )
 
-    if any(
+    if stubbed_stdio_mcp or any(
         getattr(process, "environment", {}).get(STDIO_VALIDATION_ENV) == "1"
         for process in (getattr(manifest, "processes", ()) or ())
     ):
@@ -1633,6 +1634,7 @@ def _runtime_provider(
             capabilities.expires_at if capabilities is not None else None
         ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
+        runtime_validation=True,
     )
 
 
@@ -1817,7 +1819,6 @@ async def validate_once(
                 authoring=authoring,
                 output=bundle,
                 include_scenarios=not readiness_only,
-                runtime_validation=True,
             )
             if local_runtime:
                 _make_local_seed_files_readable(bundle)
@@ -2531,6 +2532,7 @@ async def validate_once(
                     authoring=authoring,
                     manifest=manifest,
                     source=source,
+                    stubbed_stdio_mcp=getattr(provider, "stubbed_stdio_mcp", False),
                     count=len(scenarios),
                     external_provider=False,
                     tool_report=tool_report,
