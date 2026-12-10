@@ -249,6 +249,9 @@ export default defineConfig({
     postcss: {},
   },
   plugins: [alkSandboxFsGuard(), react()],
+  worker: {
+    plugins: () => [alkSandboxFsGuard()],
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

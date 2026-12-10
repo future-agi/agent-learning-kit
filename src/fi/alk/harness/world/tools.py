@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import ctypes
 import hashlib
 import json
 import keyword
@@ -28,6 +29,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import uuid
@@ -2188,12 +2190,320 @@ def _ensure_locked_node_modules(src_root: Path, template_dir: Path) -> Path | No
     return resolved_tpl_nm
 
 
-def _find_vite_command(template_dir: Path, src_root: Path) -> list[str]:
-    """Return the argv to invoke Vite from the locked template without npm egress."""
-    config_path = src_root / "vite.config.js"
-    vite_bin = template_dir / "node_modules" / ".bin" / "vite"
-    if vite_bin.exists():
-        return [str(vite_bin), "build", "--config", str(config_path)]
+# Linux Landlock LSM constants (universal syscall numbers on Linux >= 5.13).
+_PR_SET_NO_NEW_PRIVS = 38
+_SYS_LANDLOCK_CREATE_RULESET = 444
+_SYS_LANDLOCK_ADD_RULE = 445
+_SYS_LANDLOCK_RESTRICT_SELF = 446
+_LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+_LANDLOCK_RULE_PATH_BENEATH = 1
+
+_LL_FS_EXECUTE = 1 << 0
+_LL_FS_WRITE_FILE = 1 << 1
+_LL_FS_READ_FILE = 1 << 2
+_LL_FS_READ_DIR = 1 << 3
+_LL_FS_REMOVE_DIR = 1 << 4
+_LL_FS_REMOVE_FILE = 1 << 5
+_LL_FS_MAKE_DIR = 1 << 7
+_LL_FS_MAKE_REG = 1 << 8
+_LL_FS_MAKE_SYM = 1 << 12
+_LL_FS_TRUNCATE = 1 << 14
+
+_LL_NET_BIND_TCP = 1 << 0
+_LL_NET_CONNECT_TCP = 1 << 1
+
+_LL_RO_DIR_MASK = _LL_FS_EXECUTE | _LL_FS_READ_FILE | _LL_FS_READ_DIR
+_LL_RW_DIR_MASK = (
+    _LL_RO_DIR_MASK
+    | _LL_FS_WRITE_FILE
+    | _LL_FS_REMOVE_DIR
+    | _LL_FS_REMOVE_FILE
+    | _LL_FS_MAKE_DIR
+    | _LL_FS_MAKE_REG
+    | _LL_FS_MAKE_SYM
+    | _LL_FS_TRUNCATE
+)
+_LL_FILE_ONLY_BITS = _LL_FS_EXECUTE | _LL_FS_READ_FILE | _LL_FS_WRITE_FILE | _LL_FS_TRUNCATE
+
+
+class _LandlockRulesetAttrV1(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+
+class _LandlockRulesetAttrV4(ctypes.Structure):
+    _fields_ = [
+        ("handled_access_fs", ctypes.c_uint64),
+        ("handled_access_net", ctypes.c_uint64),
+    ]
+
+
+class _LandlockPathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+
+def _probe_linux_landlock_abi() -> int:
+    """Return the active Linux Landlock ABI version, or ``-1`` if unsupported."""
+    if not sys.platform.startswith("linux"):
+        return -1
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        abi = int(
+            libc.syscall(
+                _SYS_LANDLOCK_CREATE_RULESET,
+                None,
+                0,
+                _LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        )
+        return abi if abi >= 1 else -1
+    except OSError:
+        return -1
+
+
+def _apply_linux_landlock_sandbox(
+    ro_paths: tuple[str, ...],
+    rw_paths: tuple[str, ...],
+) -> None:
+    """Irrevocably confine the current child process (and all descendants) via Linux Landlock LSM.
+
+    Blocks all filesystem reads/writes outside the explicit ``ro_paths`` / ``rw_paths`` allowlist
+    at the kernel level (returning ``EACCES`` for ``/etc/hosts``, ``/proc/1/environ``,
+    ``/run/futureagi/secrets.json``, host workspace siblings, etc.), and on Landlock ABI >= 4
+    also blocks all TCP bind/connect calls.
+    """
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    abi = int(
+        libc.syscall(
+            _SYS_LANDLOCK_CREATE_RULESET,
+            None,
+            0,
+            _LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    )
+    if abi < 1:
+        raise OSError(ctypes.get_errno() or 38, "Linux Landlock LSM unavailable")
+
+    handled_fs = _LL_RW_DIR_MASK if abi >= 3 else (_LL_RW_DIR_MASK & ~_LL_FS_TRUNCATE)
+    if abi >= 4:
+        attr: ctypes.Structure = _LandlockRulesetAttrV4(
+            handled_access_fs=handled_fs,
+            handled_access_net=_LL_NET_BIND_TCP | _LL_NET_CONNECT_TCP,
+        )
+    else:
+        attr = _LandlockRulesetAttrV1(handled_access_fs=handled_fs)
+
+    rs_fd = int(
+        libc.syscall(
+            _SYS_LANDLOCK_CREATE_RULESET,
+            ctypes.byref(attr),
+            ctypes.sizeof(attr),
+            0,
+        )
+    )
+    if rs_fd < 0:
+        raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
+
+    o_path = getattr(os, "O_PATH", 0o10000000)
+    try:
+        for paths, dir_mask in ((ro_paths, _LL_RO_DIR_MASK), (rw_paths, handled_fs)):
+            for raw_path in paths:
+                if not raw_path or not os.path.exists(raw_path):
+                    continue
+                is_dir = os.path.isdir(raw_path)
+                eff_mask = (
+                    dir_mask
+                    if is_dir
+                    else (dir_mask & _LL_FILE_ONLY_BITS & handled_fs)
+                )
+                if not eff_mask:
+                    continue
+                fd = os.open(raw_path, o_path | os.O_CLOEXEC)
+                try:
+                    pb = _LandlockPathBeneathAttr(
+                        allowed_access=eff_mask,
+                        parent_fd=fd,
+                    )
+                    rc = int(
+                        libc.syscall(
+                            _SYS_LANDLOCK_ADD_RULE,
+                            rs_fd,
+                            _LANDLOCK_RULE_PATH_BENEATH,
+                            ctypes.byref(pb),
+                            0,
+                        )
+                    )
+                    if rc != 0:
+                        raise OSError(
+                            ctypes.get_errno(),
+                            f"landlock_add_rule failed for {raw_path}",
+                        )
+                finally:
+                    os.close(fd)
+
+        if int(libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS) failed")
+        if int(libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, rs_fd, 0)) != 0:
+            raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+    finally:
+        os.close(rs_fd)
+
+
+def _seatbelt_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _build_macos_seatbelt_profile(
+    ro_paths: tuple[str, ...],
+    rw_paths: tuple[str, ...],
+) -> str:
+    """Build a macOS Seatbelt (``sandbox-exec``) profile denying network and arbitrary host FS I/O."""
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        "(deny file-read-data)",
+        "(deny file-write*)",
+    ]
+    read_rules: list[str] = []
+    seen_ro: set[str] = set()
+    for raw in (*ro_paths, *rw_paths):
+        if not raw or raw in seen_ro or not os.path.exists(raw):
+            continue
+        seen_ro.add(raw)
+        esc = _seatbelt_escape(raw)
+        kind = "subpath" if os.path.isdir(raw) else "literal"
+        read_rules.append(f'  ({kind} "{esc}")')
+    if read_rules:
+        lines.append("(allow file-read-data")
+        lines.extend(read_rules)
+        lines.append(")")
+
+    write_rules: list[str] = []
+    seen_rw: set[str] = set()
+    for raw in rw_paths:
+        if not raw or raw in seen_rw or not os.path.exists(raw):
+            continue
+        seen_rw.add(raw)
+        esc = _seatbelt_escape(raw)
+        kind = "subpath" if os.path.isdir(raw) else "literal"
+        write_rules.append(f'  ({kind} "{esc}")')
+    if write_rules:
+        lines.append("(allow file-write*")
+        lines.extend(write_rules)
+        lines.append(")")
+    return "\n".join(lines) + "\n"
+
+
+def _runtime_install_prefixes_for_command(cmd: list[str], *, is_real_vite: bool) -> list[str]:
+    """Return read-only runtime install roots needed to execute ``cmd`` (never workspace or home)."""
+    prefixes: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            return
+        if rp in ("/", "/tmp", "/private/tmp", "/home", "/Users", "/etc", "/var", "/private/var"):
+            return
+        if rp not in seen and os.path.exists(rp):
+            seen.add(rp)
+            prefixes.append(rp)
+
+    exe = Path(cmd[0])
+    if exe.exists():
+        resolved_exe = exe.resolve()
+        # For `/opt/node22/bin/node` or `/opt/homebrew/Cellar/node/22.x/bin/node`, add prefix dir.
+        if resolved_exe.parent.name == "bin" and resolved_exe.parent.parent != Path("/"):
+            _add(resolved_exe.parent.parent)
+        else:
+            _add(resolved_exe.parent)
+
+    # For unit-test shell wrappers (non-real-Vite stubs that exec sys.executable), allow the
+    # Python runtime prefix RO so the stub executes inside the exact same kernel sandbox.
+    if not is_real_vite and exe.is_file():
+        try:
+            head = exe.read_bytes()[:512].decode("utf-8", errors="ignore")
+        except OSError:
+            head = ""
+        if sys.executable and sys.executable in head:
+            _add(Path(sys.prefix))
+            _add(Path(sys.base_prefix))
+            _add(Path(sys.executable).resolve().parent.parent)
+            # Also include the directory holding the Python stdlib/libs if distinct.
+            for extra_root in (Path(os.__file__).resolve().parent.parent,):
+                _add(extra_root)
+    return prefixes
+
+
+def _copy_validated_source_to_staging(src_root: Path, staging_work: Path) -> None:
+    """Copy ONLY regular files from ``src_root`` into an isolated staging dir (no symlinks)."""
+    skip_top = {"node_modules", "dist", ".vite-cache"}
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        base = Path(dirpath)
+        rel_dir = base.relative_to(src_root)
+        if rel_dir == Path("."):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_top)
+        else:
+            dirnames.sort()
+        for dname in list(dirnames):
+            dpath = base / dname
+            if dpath.is_symlink():
+                raise ValueError(
+                    f"site_bundle_symlink_forbidden: symlink directory "
+                    f"{dpath.relative_to(src_root).as_posix()} is forbidden"
+                )
+            (staging_work / dpath.relative_to(src_root)).mkdir(parents=True, exist_ok=True)
+        for fname in sorted(filenames):
+            fpath = base / fname
+            if fpath.is_symlink():
+                raise ValueError(
+                    f"site_bundle_symlink_forbidden: symlink file "
+                    f"{fpath.relative_to(src_root).as_posix()} is forbidden"
+                )
+            if not fpath.is_file():
+                continue
+            dst = staging_work / fpath.relative_to(src_root)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fpath, dst)
+
+
+def _copy_dist_from_staging(staging_dist: Path, dest_dist: Path) -> None:
+    """Copy validated regular files from ``staging_dist`` to ``dest_dist`` (refusing symlinks)."""
+    if dest_dist.is_symlink():
+        raise ValueError("site_bundle_symlink_forbidden: dist/ must not be a symlink")
+    if dest_dist.exists():
+        shutil.rmtree(dest_dist)
+    if not staging_dist.is_dir() or staging_dist.is_symlink():
+        return
+    dest_dist.mkdir(parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(staging_dist, followlinks=False):
+        base = Path(dirpath)
+        dirnames.sort()
+        for dname in dirnames:
+            dpath = base / dname
+            if dpath.is_symlink():
+                raise ValueError("site_bundle_symlink_forbidden: symlink in dist/")
+            (dest_dist / dpath.relative_to(staging_dist)).mkdir(parents=True, exist_ok=True)
+        for fname in sorted(filenames):
+            fpath = base / fname
+            if fpath.is_symlink():
+                raise ValueError("site_bundle_symlink_forbidden: symlink in dist/")
+            if not fpath.is_file():
+                continue
+            dst = dest_dist / fpath.relative_to(staging_dist)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fpath, dst)
+
+
+def _find_vite_command(template_dir: Path, build_root: Path) -> tuple[list[str], bool]:
+    """Return ``(argv, is_real_vite)`` to invoke Vite offline with ``--configLoader native``."""
+    config_path = build_root / "vite.config.js"
+    # Prefer direct `node <vite.js> --configLoader native` so locked `node_modules` stays 100% RO.
     vite_js = template_dir / "node_modules" / "vite" / "bin" / "vite.js"
     if vite_js.is_file():
         node_bin = shutil.which("node22") or shutil.which("node")
@@ -2201,7 +2511,31 @@ def _find_vite_command(template_dir: Path, src_root: Path) -> list[str]:
             raise FileNotFoundError(
                 "site_bundle_node_missing: node runtime not found on PATH"
             )
-        return [node_bin, str(vite_js), "build", "--config", str(config_path)]
+        return (
+            [
+                node_bin,
+                str(vite_js.resolve()),
+                "build",
+                "--configLoader",
+                "native",
+                "--config",
+                str(config_path),
+            ],
+            True,
+        )
+    vite_bin = template_dir / "node_modules" / ".bin" / "vite"
+    if vite_bin.exists():
+        return (
+            [
+                str(vite_bin.resolve()),
+                "build",
+                "--configLoader",
+                "native",
+                "--config",
+                str(config_path),
+            ],
+            False,
+        )
     raise FileNotFoundError(
         f"site_bundle_vite_missing: pre-installed vite binary not found under {template_dir / 'node_modules'}"
     )
@@ -2213,37 +2547,143 @@ def _run_vite_build(
     *,
     timeout: int = BUILD_SITE_BUNDLE_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``vite build`` offline against ``src_root`` with a strict minimal allowlisted env."""
-    _ensure_locked_node_modules(src_root, template_dir)
+    """Run ``vite build`` offline inside an OS kernel filesystem & network sandbox.
+
+    Copies validated source files into an isolated staging directory (never exposing the
+    workspace parent directory), links locked read-only ``node_modules``, and confines the
+    Vite process tree with:
+    - Linux: kernel Landlock LSM (FS allowlist + TCP net deny on ABI >= 4);
+    - macOS: kernel Seatbelt (``/usr/bin/sandbox-exec`` FS allowlist + net deny).
+    Fails closed if no kernel sandbox is available.
+    """
+    resolved_tpl_nm = _ensure_locked_node_modules(src_root, template_dir)
+    if resolved_tpl_nm is None:
+        raise FileNotFoundError(
+            f"site_bundle_vite_missing: pre-installed node_modules not found under {template_dir}"
+        )
     empty_env_dir = src_root / _SITE_SOURCE_EMPTY_ENV_DIR
     if empty_env_dir.is_symlink():
         raise ValueError(
             f"site_bundle_symlink_forbidden: {_SITE_SOURCE_EMPTY_ENV_DIR} must not be a symlink"
         )
     empty_env_dir.mkdir(exist_ok=True)
-    cmd = _find_vite_command(template_dir, src_root)
-    with tempfile.TemporaryDirectory(prefix="alk-vite-env-") as isolated_tmp:
+
+    with tempfile.TemporaryDirectory(prefix="alk-vite-sandbox-") as sandbox_root:
+        sandbox_root_path = Path(sandbox_root)
+        sandbox_home = sandbox_root_path / "home"
+        sandbox_home.mkdir()
+        staging_work = sandbox_root_path / "work"
+        staging_work.mkdir()
+
+        _copy_validated_source_to_staging(src_root, staging_work)
+        (staging_work / _SITE_SOURCE_EMPTY_ENV_DIR).mkdir(exist_ok=True)
+        (staging_work / "node_modules").symlink_to(
+            resolved_tpl_nm, target_is_directory=True
+        )
+
+        cmd, is_real_vite = _find_vite_command(template_dir, staging_work)
+        staging_work_real = str(staging_work.resolve())
+        sandbox_home_real = str(sandbox_home.resolve())
+        tpl_nm_real = str(resolved_tpl_nm.resolve())
+
         env: dict[str, str] = {
             "PATH": _minimal_vite_path(),
-            "HOME": isolated_tmp,
-            "TMPDIR": isolated_tmp,
+            "HOME": sandbox_home_real,
+            "TMPDIR": sandbox_home_real,
             "CI": "true",
             "NODE_ENV": "production",
+            "OPENSSL_CONF": "/dev/null",
             "npm_config_offline": "true",
             "NPM_CONFIG_OFFLINE": "true",
             "npm_config_audit": "false",
             "npm_config_fund": "false",
-            "VITE_CACHE_DIR": str(src_root / ".vite-cache"),
+            "VITE_CACHE_DIR": str(Path(staging_work_real) / ".vite-cache"),
         }
-        return subprocess.run(
-            cmd,
-            cwd=src_root,
+
+        runtime_prefixes = _runtime_install_prefixes_for_command(
+            cmd, is_real_vite=is_real_vite
+        )
+        rw_paths = (staging_work_real, sandbox_home_real, "/dev/null")
+
+        preexec_fn: Callable[[], None] | None = None
+        run_cmd = list(cmd)
+        if sys.platform.startswith("linux"):
+            if _probe_linux_landlock_abi() < 1:
+                raise RuntimeError(
+                    "site_bundle_sandbox_unavailable: Linux Landlock LSM is required to run build_site_bundle safely"
+                )
+            ro_paths = tuple(
+                dict.fromkeys(
+                    (
+                        tpl_nm_real,
+                        *runtime_prefixes,
+                        "/usr",
+                        "/lib",
+                        "/lib64",
+                        "/bin",
+                        "/etc/ld.so.cache",
+                        "/proc/self",
+                        "/dev/null",
+                        "/dev/urandom",
+                        "/dev/zero",
+                    )
+                )
+            )
+            def _enter_landlock() -> None:
+                _apply_linux_landlock_sandbox(ro_paths, rw_paths)
+
+            preexec_fn = _enter_landlock
+        elif sys.platform == "darwin":
+            sandbox_exec = "/usr/bin/sandbox-exec"
+            if not os.path.exists(sandbox_exec):
+                raise RuntimeError(
+                    "site_bundle_sandbox_unavailable: /usr/bin/sandbox-exec is required on macOS"
+                )
+            ro_paths = tuple(
+                dict.fromkeys(
+                    (
+                        tpl_nm_real,
+                        *runtime_prefixes,
+                        "/bin",
+                        "/usr/bin",
+                        "/usr/lib",
+                        "/usr/share",
+                        "/System/Library",
+                        "/Library/Apple",
+                        "/private/var/db/dyld",
+                        "/dev",
+                    )
+                )
+            )
+            sb_profile = sandbox_root_path / "vite.sb"
+            sb_profile.write_text(
+                _build_macos_seatbelt_profile(ro_paths, rw_paths),
+                encoding="utf-8",
+            )
+            run_cmd = [sandbox_exec, "-f", str(sb_profile), *cmd]
+        else:
+            raise RuntimeError(
+                f"site_bundle_sandbox_unavailable: unsupported platform {sys.platform!r} for build_site_bundle"
+            )
+
+        proc = subprocess.run(
+            run_cmd,
+            cwd=staging_work_real,
             env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
+            preexec_fn=preexec_fn,
         )
+
+        # Sync ONLY validated dist/ back to src_root/dist when the build succeeded.
+        dest_dist = src_root / "dist"
+        if proc.returncode == 0 and (staging_work / "dist").is_dir():
+            _copy_dist_from_staging(staging_work / "dist", dest_dist)
+        elif dest_dist.exists() and not dest_dist.is_symlink():
+            shutil.rmtree(dest_dist)
+        return proc
 
 
 def _trim_build_output(stdout: str, stderr: str, *, limit: int = 2000) -> str:

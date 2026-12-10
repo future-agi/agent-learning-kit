@@ -8241,8 +8241,11 @@ def _format_url_gym_blueprint_summary(
     )
     fence_open = "<untrusted_website_data>"
     fence_close = "</untrusted_website_data>"
-    body_text = "\n\n".join(body_blocks).replace(
-        "</untrusted_website_data>", "&lt;/untrusted_website_data&gt;"
+    body_text = re.sub(
+        r"</\s*untrusted_website_data\s*>",
+        "&lt;/untrusted_website_data&gt;",
+        "\n\n".join(body_blocks),
+        flags=re.IGNORECASE,
     )
     fenced_body = f"{fence_note}\n{fence_open}\n{body_text}\n{fence_close}"
     full = f"{heading}\n\n{fenced_body}\n\n{rules_block}"

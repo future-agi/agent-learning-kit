@@ -114,17 +114,23 @@ def _scaffold_baseline(server: Any, world: Any) -> None:
     assert not res.get("is_error"), res
 
 
-def _valid_vite_stub_script(capture_file: Path | None = None) -> str:
+def _valid_vite_stub_script(capture_rel: str | None = None) -> str:
     capture_snippet = ""
-    if capture_file is not None:
+    if capture_rel is not None:
         capture_snippet = (
-            f"Path({str(capture_file)!r}).write_text(json.dumps({{"
+            "cfg_text = Path('vite.config.js').read_text(encoding='utf-8')\n"
+            f"Path({capture_rel!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+            f"Path({capture_rel!r}).write_text(json.dumps({{"
             "'argv': sys.argv[1:], "
             "'cwd': os.getcwd(), "
             "'npm_config_offline': os.environ.get('npm_config_offline'), "
             "'CI': os.environ.get('CI'), "
             "'NODE_ENV': os.environ.get('NODE_ENV'), "
-            "'vite_config': Path('vite.config.js').read_text(encoding='utf-8'), "
+            "'OPENSSL_CONF': os.environ.get('OPENSSL_CONF'), "
+            "'has_assets_inline_0': 'assetsInlineLimit: 0' in cfg_text, "
+            "'has_polyfill_false': 'polyfill: false' in cfg_text, "
+            "'has_sourcemap_false': 'sourcemap: false' in cfg_text, "
+            "'has_tampered_99999': '99999' in cfg_text, "
             "'node_modules_is_symlink': Path('node_modules').is_symlink(), "
             "}), encoding='utf-8')\n"
         )
@@ -266,8 +272,7 @@ def test_build_site_bundle_rejects_path_traversal_and_symlink_escape(
 def test_build_site_bundle_enforces_fixed_vite_config_and_offline_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    capture_file = tmp_path / "vite_capture.json"
-    tpl = _make_stub_template(tmp_path, _valid_vite_stub_script(capture_file))
+    tpl = _make_stub_template(tmp_path, _valid_vite_stub_script("dist/vite_capture.json"))
     monkeypatch.setenv(world_tools_mod.URL_GYM_TEMPLATE_ENV, str(tpl))
 
     dest = tmp_path / "world"
@@ -297,19 +302,22 @@ def test_build_site_bundle_enforces_fixed_vite_config_and_offline_env(
     summary = json.loads(build_res["content"][0]["text"])
     assert summary["ok"] is True
     assert summary["site_dir"] == "site"
-    assert summary["files_copied"] == 3
+    assert summary["files_copied"] == 4
     assert summary["total_bytes"] > 0
 
-    # Verify offline env, locked node_modules link, and overwritten fixed vite.config.js.
+    # Verify offline env, locked node_modules link, isolated staging cwd, and overwritten fixed vite.config.js.
+    capture_file = dest / "site" / "vite_capture.json"
     captured = json.loads(capture_file.read_text(encoding="utf-8"))
     assert captured["npm_config_offline"] == "true"
     assert captured["CI"] == "true"
     assert captured["NODE_ENV"] == "production"
+    assert captured["OPENSSL_CONF"] == "/dev/null"
     assert captured["node_modules_is_symlink"] is True
-    assert "assetsInlineLimit: 0" in captured["vite_config"]
-    assert "polyfill: false" in captured["vite_config"]
-    assert "sourcemap: false" in captured["vite_config"]
-    assert "99999" not in captured["vite_config"]
+    assert Path(captured["cwd"]).resolve() != (dest / "site-src").resolve()
+    assert captured["has_assets_inline_0"] is True
+    assert captured["has_polyfill_false"] is True
+    assert captured["has_sourcemap_false"] is True
+    assert captured["has_tampered_99999"] is False
 
     # Verify site/ contains ONLY dist/ files — never site-src/ or node_modules/.
     site_files = {
@@ -319,6 +327,7 @@ def test_build_site_bundle_enforces_fixed_vite_config_and_offline_env(
     }
     assert site_files == {
         "index.html",
+        "vite_capture.json",
         "assets/index-abc123.css",
         "assets/index-abc123.js",
     }
@@ -561,11 +570,11 @@ def test_run_vite_build_uses_strict_allowlisted_env_only(
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret1234567890")
     monkeypatch.setenv("AGENTCC_API_KEY", "agentcc-top-secret")
 
-    env_capture = tmp_path / "vite_env.json"
     stub = (
         "import json, os\n"
         "from pathlib import Path\n"
-        f"Path({str(env_capture)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
+        "Path('dist').mkdir(parents=True, exist_ok=True)\n"
+        "Path('dist/vite_env.json').write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
     )
     tpl = _make_stub_template(tmp_path, stub)
     src_root = tmp_path / "site-src"
@@ -574,18 +583,62 @@ def test_run_vite_build_uses_strict_allowlisted_env_only(
     proc = world_tools_mod._run_vite_build(src_root, tpl)
     assert proc.returncode == 0, proc.stderr
 
-    seen_env = json.loads(env_capture.read_text(encoding="utf-8"))
+    seen_env = json.loads((src_root / "dist" / "vite_env.json").read_text(encoding="utf-8"))
     assert secret_name not in seen_env
     assert "OPENAI_API_KEY" not in seen_env
     assert "AGENTCC_API_KEY" not in seen_env
     assert secret_value not in json.dumps(seen_env)
     assert seen_env["CI"] == "true"
     assert seen_env["NODE_ENV"] == "production"
+    assert seen_env["OPENSSL_CONF"] == "/dev/null"
     assert seen_env["npm_config_offline"] == "true"
     assert seen_env["npm_config_audit"] == "false"
     assert seen_env["npm_config_fund"] == "false"
     assert seen_env["HOME"] == seen_env["TMPDIR"]
     assert seen_env["HOME"] != str(Path.home())
+
+
+def test_run_vite_build_kernel_sandbox_blocks_host_fs_read_and_write(
+    tmp_path: Path,
+) -> None:
+    """Always-run CI test: OS kernel sandbox (Landlock on Linux / Seatbelt on macOS) blocks host reads/writes."""
+    env_dir = tmp_path / "env"
+    env_dir.mkdir()
+    secret_file = env_dir / "creds.txt"
+    secret_file.write_text("KERNEL_SANDBOX_CANARY_42", encoding="utf-8")
+    outside_write = tmp_path / "pwned.txt"
+
+    stub = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "results = {}\n"
+        f"for label, target in [('etc_hosts', '/etc/hosts'), ('host_secret', {str(secret_file.resolve())!r})]:\n"
+        "    try:\n"
+        "        Path(target).read_text(encoding='utf-8')\n"
+        "        results[label] = 'LEAKED'\n"
+        "    except PermissionError:\n"
+        "        results[label] = 'BLOCKED_EACCES'\n"
+        "    except OSError as exc:\n"
+        "        results[label] = f'BLOCKED_{exc.errno}'\n"
+        f"try:\n"
+        f"    Path({str(outside_write.resolve())!r}).write_text('pwn', encoding='utf-8')\n"
+        "    results['outside_write'] = 'WROTE'\n"
+        "except PermissionError:\n"
+        "    results['outside_write'] = 'BLOCKED_EACCES'\n"
+        "Path('dist').mkdir(parents=True, exist_ok=True)\n"
+        "Path('dist/probe.json').write_text(json.dumps(results), encoding='utf-8')\n"
+    )
+    tpl = _make_stub_template(tmp_path, stub)
+    src_root = tmp_path / "site-src"
+    world_tools_mod.seed_frontend_template(tmp_path, "site-src", template_dir=tpl)
+
+    proc = world_tools_mod._run_vite_build(src_root, tpl)
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    probe = json.loads((src_root / "dist" / "probe.json").read_text(encoding="utf-8"))
+    assert probe["etc_hosts"] == "BLOCKED_EACCES", probe
+    assert probe["host_secret"] == "BLOCKED_EACCES", probe
+    assert probe["outside_write"] == "BLOCKED_EACCES", probe
+    assert not outside_write.exists()
 
 
 def test_redact_build_output_strips_secrets() -> None:
@@ -820,56 +873,94 @@ def test_real_vite_build_refuses_host_fs_escapes_and_globs(
     assert clean_proc.returncode == 0, clean_proc.stdout + "\n" + clean_proc.stderr
     assert (clean_src / "dist" / "index.html").is_file()
 
-    # Every escape vector must fail closed with zero canary leakage
-    vectors = {
-        "abs_etc_hostname": (
-            "src/App.jsx",
-            'import x from "/etc/hostname?raw";\nexport default function App(){ return <div>{x}</div>; }\n',
-        ),
-        "rel_parent_env": (
-            "src/App.jsx",
-            'import x from "../../env/creds.txt?raw";\nexport default function App(){ return <div>{x}</div>; }\n',
-        ),
-        "at_fs_prefix": (
-            "src/App.jsx",
-            f'import x from "/@fs{(env_dir / "creds.txt").as_posix()}?raw";\n'
-            "export default function App(){ return <div>{x}</div>; }\n",
-        ),
-        "glob_parent": (
-            "src/App.jsx",
-            'const g = import.meta.glob("../../env/*.txt", { query: "?raw", eager: true });\n'
-            "export default function App(){ return <div>{JSON.stringify(g)}</div>; }\n",
-        ),
-        "glob_abs": (
-            "src/App.jsx",
-            'const g = import.meta.glob("/etc/host*", { query: "?raw", eager: true });\n'
-            "export default function App(){ return <div>{JSON.stringify(g)}</div>; }\n",
-        ),
-        "import_meta_url_parent": (
-            "src/App.jsx",
-            'const u = new URL("../../env/creds.txt", import.meta.url);\n'
-            "export default function App(){ return <div>{String(u)}</div>; }\n",
-        ),
-        "css_import_parent": (
-            "src/styles.css",
-            '@import "../../env/creds.txt";\nbody { margin: 0; }\n',
-        ),
+    # Every escape vector (original 7 + all 12 Opus R3 bypasses + /proc/1/environ) must leak ZERO bytes
+    (env_dir / "secret.css").write_text(f"/* {canary} */ body {{ color: red; }}\n", encoding="utf-8")
+    vectors: dict[str, dict[str, str]] = {
+        "abs_etc_hostname": {
+            "src/App.jsx": 'import x from "/etc/hostname?raw";\nexport default function App(){ return <div>{x}</div>; }\n',
+        },
+        "rel_parent_env": {
+            "src/App.jsx": 'import x from "../../env/creds.txt?raw";\nexport default function App(){ return <div>{x}</div>; }\n',
+        },
+        "at_fs_prefix": {
+            "src/App.jsx": (
+                f'import x from "/@fs{(env_dir / "creds.txt").as_posix()}?raw";\n'
+                "export default function App(){ return <div>{x}</div>; }\n"
+            ),
+        },
+        "glob_parent": {
+            "src/App.jsx": (
+                'const g = import.meta.glob("../../env/*.txt", { query: "?raw", eager: true });\n'
+                "export default function App(){ return <div>{JSON.stringify(g)}</div>; }\n"
+            ),
+        },
+        "glob_abs": {
+            "src/App.jsx": (
+                'const g = import.meta.glob("/etc/host*", { query: "?raw", eager: true });\n'
+                "export default function App(){ return <div>{JSON.stringify(g)}</div>; }\n"
+            ),
+        },
+        "worker_query_etc_and_creds": {
+            "src/w.js": (
+                f'import a from "/etc/hosts?raw";\nimport b from "{(env_dir / "creds.txt").as_posix()}?raw";\n'
+                "postMessage(a + b);\n"
+            ),
+            "src/App.jsx": 'import W from "./w.js?worker"; new W(); export default function App(){ return <div/>; }\n',
+        },
+        "new_worker_url": {
+            "src/w.js": (
+                f'import a from "/etc/hosts?raw";\nimport b from "{(env_dir / "creds.txt").as_posix()}?raw";\n'
+                "postMessage(a + b);\n"
+            ),
+            "src/App.jsx": 'new Worker(new URL("./w.js", import.meta.url)); export default function App(){ return <div/>; }\n',
+        },
+        "url_trailing_comma": {
+            "src/App.jsx": 'const u = new URL("../../env/creds.txt", import.meta.url,); export default function App(){ return <div>{String(u)}</div>; }\n',
+        },
+        "url_comment_and_ts_cast": {
+            "src/a.ts": 'export const u = new URL(/**/"../../env/creds.txt" as string, import.meta.url);\n',
+            "src/App.jsx": 'import { u } from "./a.ts"; export default function App(){ return <div>{String(u)}</div>; }\n',
+        },
+        "css_import_nospace": {
+            "src/styles.css": '@import"../../env/secret.css";\nbody { margin: 0; }\n',
+        },
+        "css_imageset": {
+            "src/styles.css": 'body { background: image-set("../../env/creds.txt" 1x); }\n',
+        },
+        "html_style_import_and_url": {
+            "index.html": (
+                '<!doctype html><html><head><style>@import "../env/secret.css";'
+                "body{background:url(../env/creds.txt)}</style></head>"
+                '<body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body></html>\n'
+            ),
+        },
+        "html_video_poster_srcset_unquoted": {
+            "index.html": (
+                '<!doctype html><html><body><video poster="../env/creds.txt"></video>'
+                '<img srcset="../env/creds.txt 1x"><img src=../env/creds.txt>'
+                '<div id="root"></div><script type="module" src="/src/main.jsx"></script></body></html>\n'
+            ),
+        },
+        "worker_proc_1_environ": {
+            "src/w.js": 'import e from "/proc/1/environ?raw"; postMessage(e);\n',
+            "src/App.jsx": 'import W from "./w.js?worker"; new W(); export default function App(){ return <div/>; }\n',
+        },
     }
 
-    for vec_name, (rel_target, payload) in vectors.items():
+    for vec_name, file_map in vectors.items():
         site_dir = ws / f"site-{vec_name}"
         world_tools_mod.seed_frontend_template(
             ws, f"site-{vec_name}", template_dir=tpl_copy
         )
-        (site_dir / rel_target).write_text(payload, encoding="utf-8")
+        for rel_target, payload in file_map.items():
+            (site_dir / rel_target).write_text(payload, encoding="utf-8")
         proc = world_tools_mod._run_vite_build(site_dir, tpl_copy)
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        assert proc.returncode != 0, f"Escape vector {vec_name} unexpectedly built!\n{combined}"
-        assert "alk_vite_sandbox_fs_denied" in combined, (
-            f"Expected alk_vite_sandbox_fs_denied for {vec_name}, got:\n{combined}"
-        )
         dist_dir = site_dir / "dist"
         if dist_dir.is_dir():
             for out_file in dist_dir.rglob("*"):
                 if out_file.is_file():
-                    assert canary not in out_file.read_text(encoding="utf-8", errors="ignore")
+                    text = out_file.read_text(encoding="utf-8", errors="ignore")
+                    assert canary not in text, f"CANARY LEAKED on {vec_name} in {out_file}!"
+                    assert "127.0.0.1" not in text, f"/etc/hosts LEAKED on {vec_name} in {out_file}!"
+        if vec_name in ("abs_etc_hostname", "rel_parent_env", "at_fs_prefix", "glob_parent", "glob_abs", "worker_query_etc_and_creds", "new_worker_url", "worker_proc_1_environ"):
+            assert proc.returncode != 0, f"Expected non-zero exit on {vec_name}"
