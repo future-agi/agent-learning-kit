@@ -7575,6 +7575,10 @@ def _with_validation_stdio_plan(
         ):
             root = (source / process.working_directory).resolve()
             _, folder = _unwrapped_start(list(process.run_command))
+            config_file = root / folder / MCP_CONFIG_FILE
+            if not (config_file.exists() or config_file.is_symlink()):
+                updated.append(process)
+                continue
             start = (root / folder).resolve()
             if not start.is_relative_to(root):
                 raise BundleAuthorError(

@@ -1454,19 +1454,113 @@ def test_validation_stdio_plan_refuses_start_outside_root(tmp_path: Path) -> Non
 
     source = tmp_path / "source"
     source.mkdir()
-    proc = SourceProcess(
-        name="agent",
-        kind="source",
-        working_directory=".",
-        build_commands=[],
-        run_command=[*_SOURCE_PROCESS_WRAPPER, "../outside", "python3", "agent.py"],
-        environment={},
-        secret_purposes=[],
-        user=ProcessUser.SVC_TOOLS,
-        depends_on=[],
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    (source / "linked").symlink_to(sibling)
+
+    def _proc(folder: str) -> SourceProcess:
+        return SourceProcess(
+            name="agent",
+            kind="source",
+            working_directory=".",
+            build_commands=[],
+            run_command=[*_SOURCE_PROCESS_WRAPPER, folder, "python3", "agent.py"],
+            environment={},
+            secret_purposes=[],
+            user=ProcessUser.SVC_TOOLS,
+            depends_on=[],
+        )
+
+    # No .mcp.json: outside-root or symlinked-sibling start folders are left untouched.
+    for folder in ("../outside", "linked"):
+        proc = _proc(folder)
+        result = _with_validation_stdio_plan([proc], control_service="agent", source=source)
+        assert result == (proc,)
+        assert STDIO_PLAN_ENV not in result[0].environment
+
+    # With .mcp.json outside root (via `cd ..` or symlink): refuse loudly.
+    (outside / ".mcp.json").write_text(json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8")
+    (sibling / ".mcp.json").write_text(json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8")
+    for folder in ("../outside", "linked"):
+        with pytest.raises(BundleAuthorError, match="stdio_validation_start_outside_root"):
+            _with_validation_stdio_plan([_proc(folder)], control_service="agent", source=source)
+
+
+def test_validate_once_passes_runtime_validation_flag_for_full_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import authoring_runtime_validation as arv
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
     )
-    with pytest.raises(BundleAuthorError, match="stdio_validation_start_outside_root"):
-        _with_validation_stdio_plan([proc], control_service="agent", source=source)
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text("{}", encoding="utf-8")
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "auto", "config": {"name": "a"}},
+        scenario_count=1,
+    )
+    captured: dict[str, Any] = {}
+
+    class _StopProbe(RuntimeError):
+        pass
+
+    class _Provider:
+        async def provision(self, manifest, **_kwargs):
+            captured["manifest"] = manifest
+            raise _StopProbe("probe_done")
+
+        async def close(self, **_kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(arv, "_runtime_provider", lambda *_a, **_kw: _Provider())
+    with pytest.raises(arv.RuntimeValidationError, match="probe_done"):
+        asyncio.run(
+            arv.validate_once(
+                job=job,
+                source=source,
+                authoring=authoring,
+                secrets_path=secrets_path,
+                local_runtime=True,
+                readiness_only=False,
+            )
+        )
+    manifest = captured["manifest"]
+    proc = next(p for p in manifest.processes if p.name == manifest.runtime.control_service)
+    assert STDIO_PLAN_ENV in proc.environment
+    assert proc.environment.get(STDIO_VALIDATION_ENV) == "1"
 
 
 def test_author_bundle_without_runtime_validation_does_not_stamp_validation_plan(
