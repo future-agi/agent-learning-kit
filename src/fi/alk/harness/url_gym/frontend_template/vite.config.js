@@ -4,6 +4,10 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   base: "/",
   cacheDir: ".vite-cache",
+  envDir: ".alk-empty-env",
+  css: {
+    postcss: {},
+  },
   plugins: [react()],
   build: {
     outDir: "dist",

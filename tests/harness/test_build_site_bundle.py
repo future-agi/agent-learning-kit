@@ -174,6 +174,8 @@ def test_frontend_template_files_are_csp_safe_and_offline() -> None:
 
     vite_cfg = (TEMPLATE_DIR / "vite.config.js").read_text(encoding="utf-8")
     assert re.search(r'base\s*:\s*["\']/["\']', vite_cfg)
+    assert re.search(r'envDir\s*:\s*["\']\.alk-empty-env["\']', vite_cfg)
+    assert re.search(r"css\s*:\s*\{[^}]*postcss\s*:\s*\{\s*\}", vite_cfg, re.S)
     assert re.search(r'outDir\s*:\s*["\']dist["\']', vite_cfg)
     assert re.search(r"emptyOutDir\s*:\s*true", vite_cfg)
     assert re.search(r"sourcemap\s*:\s*false", vite_cfg)
@@ -479,5 +481,278 @@ def test_dockerfile_hosted_bakes_offline_frontend_template() -> None:
     assert "/opt/url-gym-frontend-template" in dockerfile
     assert "ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template" in dockerfile
     assert "src/fi/alk/harness/url_gym/frontend_template/" in dockerfile
-    assert "npm22" in dockerfile
+    assert "npm22 ci --ignore-scripts --no-audit --no-fund" in dockerfile
+    assert "npm22 install" not in dockerfile
     assert "chmod -R a+rX,a-w /opt/url-gym-frontend-template" in dockerfile
+
+
+@pytest.mark.parametrize(
+    "planted_rel",
+    [
+        "postcss.config.js",
+        ".postcssrc.json",
+        "babel.config.js",
+        ".babelrc",
+        "tailwind.config.js",
+        "eslint.config.js",
+        ".env",
+        ".env.production",
+        "src/postcss.config.cjs",
+        "src/package.json",
+    ],
+)
+def test_build_site_bundle_rejects_planted_config_files_before_vite_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planted_rel: str
+) -> None:
+    vite_invoked = tmp_path / "vite_was_invoked.flag"
+    stub = (
+        "from pathlib import Path\n"
+        f"Path({str(vite_invoked)!r}).write_text('ran', encoding='utf-8')\n"
+    )
+    tpl = _make_stub_template(tmp_path, stub)
+    monkeypatch.setenv(world_tools_mod.URL_GYM_TEMPLATE_ENV, str(tpl))
+
+    dest = tmp_path / "world"
+    dest.mkdir()
+    server, world = world_tools_mod.world_tools(_browser_contract(), dest)
+    _scaffold_baseline(server, world)
+    build_tool = _tool_by_name(server, "build_site_bundle")
+
+    init_res = asyncio.run(
+        build_tool.handler({"source_dir": "site-src", "init_template": True})
+    )
+    assert not init_res.get("is_error"), init_res
+
+    planted = dest / "site-src" / planted_rel
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_text("module.exports = {};\n", encoding="utf-8")
+
+    res = asyncio.run(build_tool.handler({"source_dir": "site-src"}))
+    assert res.get("is_error"), f"expected refusal for planted {planted_rel!r}"
+    assert "site_bundle_forbidden_file" in res["content"][0]["text"]
+    assert not vite_invoked.exists(), "Vite must never be invoked when config/hook files exist"
+
+
+def test_build_site_bundle_rejects_env_reserved_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "env" in world_tools_mod._BUILD_SITE_RESERVED_ROOTS
+    tpl = _make_stub_template(tmp_path, _valid_vite_stub_script())
+    monkeypatch.setenv(world_tools_mod.URL_GYM_TEMPLATE_ENV, str(tpl))
+
+    dest = tmp_path / "world"
+    dest.mkdir()
+    server, world = world_tools_mod.world_tools(_browser_contract(), dest)
+    _scaffold_baseline(server, world)
+    build_tool = _tool_by_name(server, "build_site_bundle")
+
+    for bad_source in ("env", "env/site-src"):
+        res = asyncio.run(build_tool.handler({"source_dir": bad_source}))
+        assert res.get("is_error"), f"expected refusal for {bad_source!r}"
+        assert "site_bundle_invalid_source_dir" in res["content"][0]["text"]
+
+
+def test_run_vite_build_uses_strict_allowlisted_env_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_name = "ALK_TEST_SECRET_TOKEN"
+    secret_value = "super-secret-value"
+    monkeypatch.setenv(secret_name, secret_value)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret1234567890")
+    monkeypatch.setenv("AGENTCC_API_KEY", "agentcc-top-secret")
+
+    env_capture = tmp_path / "vite_env.json"
+    stub = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"Path({str(env_capture)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
+    )
+    tpl = _make_stub_template(tmp_path, stub)
+    src_root = tmp_path / "site-src"
+    world_tools_mod.seed_frontend_template(tmp_path, "site-src", template_dir=tpl)
+
+    proc = world_tools_mod._run_vite_build(src_root, tpl)
+    assert proc.returncode == 0, proc.stderr
+
+    seen_env = json.loads(env_capture.read_text(encoding="utf-8"))
+    assert secret_name not in seen_env
+    assert "OPENAI_API_KEY" not in seen_env
+    assert "AGENTCC_API_KEY" not in seen_env
+    assert secret_value not in json.dumps(seen_env)
+    assert seen_env["CI"] == "true"
+    assert seen_env["NODE_ENV"] == "production"
+    assert seen_env["npm_config_offline"] == "true"
+    assert seen_env["npm_config_audit"] == "false"
+    assert seen_env["npm_config_fund"] == "false"
+    assert seen_env["HOME"] == seen_env["TMPDIR"]
+    assert seen_env["HOME"] != str(Path.home())
+
+
+def test_redact_build_output_strips_secrets() -> None:
+    raw = (
+        "Error: sk-proj-abc123456789xyz leaked\n"
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n"
+        "OPENAI_API_KEY=secret_key_val TOKEN=tok_999 DB_PASSWORD='hunter2' CLIENT_SECRET=\"s3cr3t\"\n"
+    )
+    redacted = world_tools_mod._redact_build_output(raw)
+    assert "sk-proj-abc123456789xyz" not in redacted
+    assert "eyJhbGciOiJIUzI1NiJ9" not in redacted
+    assert "secret_key_val" not in redacted
+    assert "tok_999" not in redacted
+    assert "hunter2" not in redacted
+    assert "s3cr3t" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_write_site_source_file_writes_allowed_and_rejects_unsafe_paths(
+    tmp_path: Path,
+) -> None:
+    assert "write_site_source_file" in world_tools_mod.SITE_TOOL_NAMES
+
+    dest = tmp_path / "world"
+    dest.mkdir()
+    browser_server, _ = world_tools_mod.world_tools(_browser_contract(), dest)
+    assert "write_site_source_file" in _published_names(browser_server)
+
+    voice_server, _ = world_tools_mod.world_tools(_voice_contract(), tmp_path / "voice")
+    assert "write_site_source_file" not in _published_names(voice_server)
+
+    writer = _tool_by_name(browser_server, "write_site_source_file")
+
+    # Writes src/App.jsx cleanly.
+    ok_res = asyncio.run(
+        writer.handler(
+            {
+                "path": "src/App.jsx",
+                "content": "export default function App() { return <main>Portal</main>; }\n",
+            }
+        )
+    )
+    assert not ok_res.get("is_error"), ok_res
+    payload = json.loads(ok_res["content"][0]["text"])
+    assert payload["ok"] is True
+    assert payload["path"] == "src/App.jsx"
+    assert (dest / "site-src" / "src" / "App.jsx").read_text(encoding="utf-8").startswith(
+        "export default function App()"
+    )
+
+    # Rejects config files, package.json, env files, traversal, and disallowed locations/extensions.
+    for bad_path in (
+        "postcss.config.js",
+        "src/postcss.config.js",
+        "babel.config.js",
+        ".postcssrc.json",
+        ".env",
+        "src/.env.local",
+        "package.json",
+        "src/package.json",
+        "vite.config.js",
+        "../escape.js",
+        "src/../../escape.js",
+        "/etc/passwd",
+        "other/App.jsx",
+        "src/script.sh",
+    ):
+        bad_res = asyncio.run(writer.handler({"path": bad_path, "content": "x"}))
+        assert bad_res.get("is_error"), f"expected refusal for {bad_path!r}"
+
+    # Rejects symlink targets and symlink parent directories.
+    outside_file = tmp_path / "outside.jsx"
+    outside_file.write_text("original", encoding="utf-8")
+    sym_target = dest / "site-src" / "src" / "linked.jsx"
+    sym_target.symlink_to(outside_file)
+    sym_file_res = asyncio.run(
+        writer.handler({"path": "src/linked.jsx", "content": "overwritten"})
+    )
+    assert sym_file_res.get("is_error")
+    assert "site_source_symlink_forbidden" in sym_file_res["content"][0]["text"]
+    assert outside_file.read_text(encoding="utf-8") == "original"
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    sym_dir = dest / "site-src" / "src" / "linked_dir"
+    sym_dir.symlink_to(outside_dir, target_is_directory=True)
+    sym_dir_res = asyncio.run(
+        writer.handler({"path": "src/linked_dir/App.jsx", "content": "nope"})
+    )
+    assert sym_dir_res.get("is_error")
+    assert "site_source_symlink_forbidden" in sym_dir_res["content"][0]["text"]
+    assert not (outside_dir / "App.jsx").exists()
+
+
+def test_api_client_rejects_control_chars_and_backslashes() -> None:
+    src = (TEMPLATE_DIR / "src" / "apiClient.js").read_text(encoding="utf-8")
+    match = re.search(r"const\s+CONTROL_CHAR_RE\s*=\s*/([^/]+)/", src)
+    assert match is not None, "apiClient.js must define CONTROL_CHAR_RE"
+    assert r'trimmed.includes("\\")' in src
+    ctrl_re = re.compile(match.group(1))
+    for bad in ("/\t/host", "/\r\n/host", "/\x00/api", "/api\x7f"):
+        assert ctrl_re.search(bad) is not None, f"expected control-char rejection for {bad!r}"
+    assert ctrl_re.search("/api/orders?limit=10") is None
+
+
+def test_build_site_bundle_restores_backup_if_staging_rename_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tpl = _make_stub_template(tmp_path, _valid_vite_stub_script())
+    monkeypatch.setenv(world_tools_mod.URL_GYM_TEMPLATE_ENV, str(tpl))
+
+    dest = tmp_path / "world"
+    dest.mkdir()
+    server, world = world_tools_mod.world_tools(_browser_contract(), dest)
+    _scaffold_baseline(server, world)
+    baseline_html = (dest / "site" / "index.html").read_text(encoding="utf-8")
+
+    real_rename = Path.rename
+
+    def flaky_rename(self: Path, target: Path) -> Path:
+        if self.name.startswith(".site-staging-") and target == dest / "site":
+            raise OSError("simulated rename failure")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+    build_tool = _tool_by_name(server, "build_site_bundle")
+    res = asyncio.run(build_tool.handler({}))
+    assert res.get("is_error")
+    assert "site_bundle_copy_failed" in res["content"][0]["text"]
+    assert (dest / "site" / "index.html").read_text(encoding="utf-8") == baseline_html
+
+
+def test_kit_browser_wires_fetch_guard_active_to_proxy(tmp_path: Path) -> None:
+    from fi.alk.harness.kit_browser import KitBrowser
+
+    browser_default = KitBrowser(
+        binary="/bin/true",
+        sites=["example.com"],
+        log=None,
+        directory=tmp_path / "b1",
+        state_path=tmp_path / "b1_state.json",
+        read_only_writes=True,
+    )
+    try:
+        assert browser_default.fetch_guard_active is False
+        assert browser_default.proxy.fetch_guard_active is False
+        assert browser_default.proxy.allows_read_only_connect("example.com") is False
+
+        browser_default.set_fetch_guard_active(True)
+        assert browser_default.fetch_guard_active is True
+        assert browser_default.proxy.fetch_guard_active is True
+        assert browser_default.proxy.allows_read_only_connect("example.com") is True
+    finally:
+        browser_default.close()
+
+    browser_guarded = KitBrowser(
+        binary="/bin/true",
+        sites=["example.com"],
+        log=None,
+        directory=tmp_path / "b2",
+        state_path=tmp_path / "b2_state.json",
+        read_only_writes=True,
+        fetch_guard_active=True,
+    )
+    try:
+        assert browser_guarded.fetch_guard_active is True
+        assert browser_guarded.proxy.fetch_guard_active is True
+        assert browser_guarded.proxy.allows_read_only_connect("example.com") is True
+    finally:
+        browser_guarded.close()

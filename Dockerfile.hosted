@@ -156,11 +156,7 @@ RUN cd /opt/mcp-servers/filesystem \
 # dependencies so authoring builds run completely offline with zero runtime npm egress.
 COPY src/fi/alk/harness/url_gym/frontend_template/ /opt/url-gym-frontend-template/
 RUN cd /opt/url-gym-frontend-template \
-    && if [ -f package-lock.json ]; then \
-         npm22 ci --ignore-scripts --no-audit --no-fund; \
-       else \
-         npm22 install --ignore-scripts --no-audit --no-fund; \
-       fi \
+    && npm22 ci --ignore-scripts --no-audit --no-fund \
     && chmod -R a+rX,a-w /opt/url-gym-frontend-template
 ENV ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template
 

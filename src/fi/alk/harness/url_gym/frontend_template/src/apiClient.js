@@ -37,9 +37,14 @@ function readPortalSessionToken() {
   }
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 function normalizeSameOriginPath(path) {
   if (typeof path !== "string" || !path.trim()) {
     throw new Error("API path must be a non-empty same-origin path starting with '/'");
+  }
+  if (CONTROL_CHAR_RE.test(path)) {
+    throw new Error("Control characters are forbidden in API path");
   }
   const trimmed = path.trim();
   if (trimmed.charCodeAt(0) !== 47 || trimmed.charCodeAt(1) === 47 || trimmed.includes("\\")) {

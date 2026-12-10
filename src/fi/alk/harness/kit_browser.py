@@ -1331,6 +1331,8 @@ class KitBrowser:
         self._uid = uid
         self._gid = gid
         self._determinism: DeterminismConfig | None = determinism
+        self._live_web_policy: Any = None
+        self._fetch_guard_active: bool = bool(fetch_guard_active)
         self._site_tls: SiteTls = site_tls if site_tls is not None else SiteTls.create()
         self._tracker = _BrowserStateTracker(state_path)
         self.cdp_proxy = CdpProxy(
@@ -1348,6 +1350,7 @@ class KitBrowser:
                 host_overrides=self._host_overrides,
                 host_aliases=host_aliases,
                 read_only_writes=read_only_writes,
+                fetch_guard_active=self._fetch_guard_active,
                 allow_local_world_ports=allow_local_world_ports,
                 agent_uid=uid,
                 listener_uid=listener_uid,
@@ -1393,6 +1396,37 @@ class KitBrowser:
     @property
     def determinism(self) -> DeterminismConfig | None:
         return self._determinism
+
+    @property
+    def fetch_guard_active(self) -> bool:
+        return bool(self.proxy.fetch_guard_active)
+
+    @fetch_guard_active.setter
+    def fetch_guard_active(self, value: bool) -> None:
+        self.set_fetch_guard_active(value)
+
+    def set_fetch_guard_active(self, active: bool) -> None:
+        """Update whether the browser-side CDP Fetch guard is actively enforcing read-only writes."""
+        flag = bool(active)
+        self._fetch_guard_active = flag
+        self.proxy.fetch_guard_active = flag
+
+    def arm_live_web_guard(self, policy: Any) -> None:
+        """Arm the live-web CDP Fetch guard on the running browser session and mark the proxy."""
+        self._live_web_policy = policy
+        if self._session is not None:
+            self._session.arm_live_web_guard(policy)
+        self.set_fetch_guard_active(True)
+
+    def _sync_fetch_guard_state(self, session: Any | None) -> None:
+        session_guarded = (
+            session is not None
+            and getattr(session, "_live_web_policy", None) is not None
+        )
+        if session_guarded:
+            self.set_fetch_guard_active(True)
+        else:
+            self.proxy.fetch_guard_active = self._fetch_guard_active
 
     @property
     def adopted_shim(self) -> AdoptedBrowserShim | None:
@@ -1590,8 +1624,11 @@ class KitBrowser:
         session = BrowserSession(self.directory, **session_kwargs)
         try:
             session.start()
+            if self._live_web_policy is not None:
+                session.arm_live_web_guard(self._live_web_policy)
             if self._determinism is not None:
                 session.arm_determinism(self._determinism)
+            self._sync_fetch_guard_state(session)
         except BaseException as exc:
             session.close()
             self.stop()
@@ -1618,8 +1655,11 @@ class KitBrowser:
         """Reset live browser surface and clear browser proxy logs between scenarios."""
         if self._session is not None:
             self._session.reset()
+            if self._live_web_policy is not None:
+                self._session.arm_live_web_guard(self._live_web_policy)
             if self._determinism is not None:
                 self._session.arm_determinism(self._determinism)
+            self._sync_fetch_guard_state(self._session)
         if self._adopted_shim is not None:
             self._adopted_shim.clear_status()
         self.proxy.clear_requests_log()
