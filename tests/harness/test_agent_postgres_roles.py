@@ -261,6 +261,15 @@ _ADVERSARIAL_SQL_ROLE_CASES: list[tuple[str, int]] = [
     ("CREATE USER analyst_ro;", 0),
     ("CREATE GROUP analyst_ro;", 0),
     ("CREATE USER analyst_ro NOLOGIN;", 0),
+    # 8. Safe ALTER ROLE SET / RESET vs privileged / reserved ALTER ROLE
+    ("ALTER ROLE analyst_ro SET statement_timeout = '5s';", 1),
+    ('ALTER ROLE "analyst_ro" RESET statement_timeout;', 1),
+    ("ALTER ROLE analyst_ro SET search_path TO analytics, public;", 1),
+    ("ALTER ROLE analyst_ro RESET ALL;", 1),
+    ("ALTER ROLE pg_read_all_data SET statement_timeout = '5s';", 0),
+    ("ALTER ROLE _alk_door_1 SET statement_timeout = '5s';", 0),
+    ("ALTER ROLE postgres SET statement_timeout = '5s';", 0),
+    ("ALTER ROLE analyst_ro SET x = '1'; ALTER ROLE analyst_ro SUPERUSER;", 0),
 ]
 
 
@@ -268,7 +277,7 @@ _ADVERSARIAL_SQL_ROLE_CASES: list[tuple[str, int]] = [
 def test_without_safe_create_roles_adversarial_matrix(
     tmp_path: Path, sql_text: str, expected_skipped: int
 ) -> None:
-    assert len(_ADVERSARIAL_SQL_ROLE_CASES) == 57
+    assert len(_ADVERSARIAL_SQL_ROLE_CASES) == 65
     sql_path = tmp_path / "case.sql"
     sql_path.write_text(sql_text + "\n", encoding="utf-8")
     _out_path, skipped = process_runtime._without_safe_create_roles(sql_path)

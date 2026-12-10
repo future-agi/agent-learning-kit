@@ -5804,19 +5804,26 @@ _SAFE_CREATE_ROLE_RE = re.compile(
     r"(?:\s+(?:WITH\s+)?(?:(?:NOLOGIN|NOSUPERUSER|NOCREATEDB|NOCREATEROLE|NOBYPASSRLS|NOREPLICATION)\b\s*)*)?;\s*(?:--.*)?$",
     re.IGNORECASE,
 )
+_SAFE_ALTER_ROLE_RE = re.compile(
+    r"^\s*ALTER\s+ROLE\s+(?!U&)(?:\"([a-zA-Z_][a-zA-Z0-9_]*)\"|([a-zA-Z_][a-zA-Z0-9_]*))"
+    r"\s+(?:SET\s+[a-zA-Z_][a-zA-Z0-9_.]*\s*(?:=\s*(?:'[^']*'|\"[^\"]*\"|[a-zA-Z0-9_.-]+(?:\s*,\s*[a-zA-Z0-9_.-]+)*)|TO\s+(?:DEFAULT|'[^']*'|\"[^\"]*\"|[a-zA-Z0-9_.-]+(?:\s*,\s*[a-zA-Z0-9_.-]+)*)|FROM\s+CURRENT)"
+    r"|RESET\s+(?:ALL|[a-zA-Z_][a-zA-Z0-9_.]*))"
+    r"\s*;\s*(?:--.*)?$",
+    re.IGNORECASE,
+)
 
 
 def _without_safe_create_roles(file: Path) -> tuple[Path, int]:
-    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE lines before running as the restricted login.
+    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE and ALTER ROLE SET/RESET lines before running as the restricted login.
 
-    Privileged, LOGIN, membership, or harness/ignored/reserved-role CREATE ROLE statements stay untouched so
+    Privileged, LOGIN, membership, or harness/ignored/reserved-role statements stay untouched so
     Postgres refuses them as intended. The actual NOLOGIN role is provisioned by `_ensure_agent_postgres_roles`.
     """
 
     def _transform(line: str, state: str | None) -> str | None:
         if state is not None:
             return None
-        match = _SAFE_CREATE_ROLE_RE.match(line)
+        match = _SAFE_CREATE_ROLE_RE.match(line) or _SAFE_ALTER_ROLE_RE.match(line)
         if not match:
             return None
         role_name = (match.group(1) or match.group(2) or "").strip().lower()
