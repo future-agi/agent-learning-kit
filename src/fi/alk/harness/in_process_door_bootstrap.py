@@ -382,12 +382,21 @@ def _patch_attributes(module: Any, targets: dict[str, str]) -> set[str]:
         if getattr(function, "__alk_world_door__", False):
             reached.add(path)
             continue
-        wrapped = door(tool)(function)
-        if wrapped is function:  # a class, a non-callable, or a generator left as it is
-            continue
         try:
-            setattr(owner, name, kind(wrapped) if kind else wrapped)
-        except (AttributeError, TypeError):
+            wrapped = door(tool)(function)
+            if wrapped is function:  # a class, a non-callable, or a generator left as it is
+                continue
+            value = kind(wrapped) if kind else wrapped
+            try:
+                setattr(owner, name, value)
+            except (AttributeError, ValueError):
+                # Pydantic v1 builds dict()/json()/repr/== from __dict__; skip rather than leak the wrapper into fields.
+                if not hasattr(type(owner), "model_fields") and hasattr(type(owner), "__fields__"):
+                    continue
+                # Pydantic v2 models refuse non-field names and frozen models/dataclasses refuse all assignment;
+                # on an instance, store the wrapper in __dict__ like a plain object.
+                object.__setattr__(owner, name, value)
+        except (AttributeError, TypeError, ValueError):
             continue
         reached.add(path)
     return reached
