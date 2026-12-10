@@ -1940,9 +1940,16 @@ async def validate_once(
             async def check_setup(scenario, invariants, against=None):
                 try:
                     await check_setup_once(scenario, invariants, against, in_place)
-                except Exception:
+                except Exception as exc:
                     if not in_place:
                         raise
+                    why = outbound.redact_outbound_text(
+                        f"{type(exc).__name__}: {exc}"
+                    ).splitlines()[0][:300]
+                    print(
+                        f"runtime validation: in-place check failed, retrying with a full restart: {why}",
+                        flush=True,
+                    )
                     await check_setup_once(scenario, invariants, against, False)
 
             from .local_certified_runtime import LocalCertifiedSink

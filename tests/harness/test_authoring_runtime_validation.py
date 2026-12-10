@@ -1767,7 +1767,9 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     assert calls == ["provision", "reset", "close"]
 
 
-def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None):
+def _validate_with_stubs(
+    tmp_path, monkeypatch, *, runtime=None, certified=None, allow_db_clones=True, on_reset=None
+):
     """validate_once over a generic voice contract with every collaborator stubbed; the clones made."""
     from fi.alk.harness import (
         action_certification,
@@ -1801,11 +1803,14 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             return [SimpleNamespace(endpoints={}, world_index=0)]
 
         async def clone_world_database(self, runtime, name):
+            if not allow_db_clones:
+                return None
             clones.append(name)
             return runtime
 
         async def reset(self, *args, **kwargs):
-            pass
+            if on_reset is not None:
+                on_reset(*args, **kwargs)
 
         async def close(self, **kwargs):
             pass
@@ -1984,6 +1989,32 @@ def test_drivable_tools_error_warns_and_does_not_fail_validation(tmp_path, monke
     stale.write_text('{"stale": true}\n', encoding="utf-8")
     authoring_entrypoint._write_rl_serve_data(tmp_path / "authoring", recorded[0].drivable)
     assert not stale.exists()
+
+
+def test_in_place_setup_check_failure_logs_and_retries_with_full_restart(
+    tmp_path, monkeypatch, capsys
+):
+    reset_calls: list[bool] = []
+    failed_once = {"done": False}
+
+    def on_reset(*args, keep_processes=False, **kwargs):
+        reset_calls.append(bool(keep_processes))
+        if keep_processes and not failed_once["done"]:
+            failed_once["done"] = True
+            raise RuntimeError("database is being accessed by other users")
+
+    _validate_with_stubs(
+        tmp_path, monkeypatch, allow_db_clones=False, on_reset=on_reset
+    )
+
+    out = capsys.readouterr().out
+    assert (
+        "runtime validation: in-place check failed, retrying with a full restart: "
+        "RuntimeError: database is being accessed by other users"
+    ) in out
+    # First in-place setup reset raised, immediately retried with keep_processes=False.
+    first_true = reset_calls.index(True)
+    assert reset_calls[first_true + 1] is False
 
 
 @pytest.mark.parametrize(
