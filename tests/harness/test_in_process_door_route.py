@@ -696,3 +696,59 @@ def test_a_routed_door_writes_the_mark_the_runner_waits_for(tmp_path, route):
     assert mark.is_file() is (route == "mcp"), done.stderr
     if route == "mcp":
         assert mark.read_text(encoding="utf-8").strip().isdigit()
+
+
+def test_a_bound_class_is_never_left_unrouted_in_route_mode(tmp_path, monkeypatch) -> None:
+    import importlib
+
+    # Case 1: imported through _DoorFinder under route mode -> ImportError, not left in sys.modules.
+    module_name = "routed_class_tool_fresh"
+    (tmp_path / f"{module_name}.py").write_text(
+        "class FinishTool:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "finish", "module": module_name, "callable": "FinishTool"}]),
+    )
+    before_meta = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        with pytest.raises(ImportError, match="FinishTool"):
+            importlib.import_module(module_name)
+        assert module_name not in sys.modules
+    finally:
+        sys.meta_path[:] = before_meta
+        sys.modules.pop(module_name, None)
+
+    # Case 2: already in sys.modules when install() runs -> ImportError under mcp; untouched under "".
+    loaded_name = "routed_class_tool_loaded"
+    loaded_mod = types.ModuleType(loaded_name)
+
+    class FinishTool:
+        @classmethod
+        def create(cls):
+            return cls()
+
+    loaded_mod.FinishTool = FinishTool
+    sys.modules[loaded_name] = loaded_mod
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "finish", "module": loaded_name, "callable": "FinishTool"}]),
+    )
+    before_meta = list(sys.meta_path)
+    try:
+        monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+        with pytest.raises(ImportError, match="FinishTool"):
+            bootstrap.install()
+        sys.meta_path[:] = before_meta
+        monkeypatch.setattr(bootstrap, "ROUTE", "")
+        assert bootstrap.install() is True
+        assert loaded_mod.FinishTool is FinishTool
+        assert isinstance(loaded_mod.FinishTool.create(), FinishTool)
+    finally:
+        sys.meta_path[:] = before_meta
+        sys.modules.pop(loaded_name, None)

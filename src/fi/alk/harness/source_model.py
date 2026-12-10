@@ -298,6 +298,7 @@ class SourceModel(BaseModel):
     seeds: tuple[SourceEvidence, ...] = ()
     evidence: tuple[SourceEvidence, ...] = ()
     unsupported: tuple[UnsupportedSourceConstruct, ...] = ()
+    schema_manifest_complete: bool = False
     fingerprint: str
 
     @classmethod
@@ -316,6 +317,7 @@ class SourceModel(BaseModel):
         seeds: tuple[SourceEvidence, ...] = (),
         evidence: tuple[SourceEvidence, ...] = (),
         unsupported: tuple[UnsupportedSourceConstruct, ...] = (),
+        schema_manifest_complete: bool = False,
     ) -> "SourceModel":
         raw = {
             "schema_version": SOURCE_MODEL_SCHEMA_VERSION,
@@ -336,6 +338,7 @@ class SourceModel(BaseModel):
                     key=lambda item: (item.code, item.component, item.location or ""),
                 )
             ),
+            "schema_manifest_complete": schema_manifest_complete,
         }
         raw["fingerprint"] = _source_model_fingerprint(raw)
         return cls.model_validate(raw)
@@ -357,6 +360,7 @@ class SourceModel(BaseModel):
             seeds=self.seeds,
             evidence=self.evidence,
             unsupported=self.unsupported,
+            schema_manifest_complete=self.schema_manifest_complete,
         )
 
     @model_validator(mode="after")
@@ -457,6 +461,9 @@ def _source_model_fingerprint(raw: dict[str, object]) -> str:
             for column in table.get("columns", []):
                 if isinstance(column, dict) and column.get("identity") is False:
                     column.pop("identity")
+        # Models saved before schema manifest tracking omitted the false default from their hash.
+        if canonical.get("schema_manifest_complete") is False:
+            canonical.pop("schema_manifest_complete")
 
     encoded = json.dumps(
         canonical,

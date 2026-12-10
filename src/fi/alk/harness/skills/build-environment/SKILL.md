@@ -797,10 +797,15 @@ Never work around a contract you believe is wrong. Everything after you inherits
    before adding a check, run it with `try_check` against three agents you write yourself, one that
    does it right the way the reference does, one that does it right another way its instructions
    allow, and one that gets a fixed value wrong. The first two must hold and the third must fail;
-   if any verdict is wrong, the check is wrong. When the contract lists workers, add, for each declared
-   worker whose actions the world records, one sub-goal with `subject: worker:<id>` that checks that
-   worker's own work: what it called and tried, never an outcome the world enforces for it (a refused
-   tool, a deadline), which holds for every agent.
+   if any verdict is wrong, the check is wrong. When the contract lists workers, add a sub-goal with
+   `subject: worker:<id>` **only** for declared workers with `binding: separate` (those with their
+   own channel to the world), checking that worker's own work: what it called and tried, never an
+   outcome the world enforces for it (a refused tool, a deadline), which holds for every agent. For
+   in-process (`binding: shared`) workers, grade the outcome with a `task` sub-goal instead.
+   - **Edited or added contract rules (`amendments` / `hard_constraints`)**: every edited or added
+     rule MUST be covered by at least one sub-goal via `add_sub_goal(..., covers_rules=["rule-..."])`
+     (passing its rule id (`rule-...`) or exact text). If a rule genuinely cannot be tested on this agent's
+     channel or tools, record why with `mark_rule_untestable(rule="rule-...", reason="...")`.
 9. `write_env_file` and `run_env_command`, where this agent's code needs a store or a service
    stood up. Nothing to do when it keeps its state in its own process.
 10. `add_world_check` for what has to be true of the environment itself.
@@ -812,7 +817,8 @@ Whatever you are changing is not what is failing.
 
 `save_world` refuses an environment that fails its checks, has no declared sequence, has no
 sub-goals, has only judged sub-goals, is missing a simulator prompt for a conversational agent,
-or still holds rows left over from your own testing.
+leaves any edited or added contract rule without a covering sub-goal or `mark_rule_untestable`
+entry, or still holds rows left over from your own testing.
 
 ## Finishing
 
@@ -825,13 +831,4 @@ had to decide.
 
 ## Browser and Desktop (Computer-Use) Worlds
 
-When the contract carries `environment_needs: ["browser"]` or `["desktop"]`, the harness runs a
-managed Chromium instance over a private debugging pipe behind an authenticated CDP proxy
-(`ALK_BROWSER_CDP_URL`) and, for desktop agents, a per-world Xvfb + Openbox screen (`DISPLAY`,
-`ALK_DESKTOP_URL`, `ALK_DESKTOP_WORKSPACE`) with a headed Chromium inside it.
-
-- **Local world mode:** stand up the agent's local web app/DB (or seed desktop workspace files in
-  `ALK_DESKTOP_WORKSPACE`) and map any expected domain via `metadata.browser_host_overrides`.
-- **Allowlisted staging/live mode:** verify `metadata.browser_allowed_sites` matches the target
-  hosts; enable `metadata.browser_read_only_writes` if mutations on staging must be blocked.
-- All browser/desktop actions and blocked egress calls are logged through `WorldDoor`.
+For a browser agent with a simulated site: create realistic domain tables (`create_schema`) and seed varied baseline data (`seed`). For pure-browser or QA/automation agents where `tools` is empty (or whenever the simulated site needs interactive UI endpoints beyond adopted agent tools), author one backend `/api/<name>` handler per `key_flows` entry using `write_site_handler` before calling `scaffold_site` — each handler defines `def handle(args, db):` backed by the world database, returns a dict, and raises `ToolError` on invalid input or missing records. Verify each handler with `run_tool`, then call `scaffold_site`. Finally, upgrade the scaffold with `write_site_file` so the site is a genuinely realistic, visually polished, multi-page or multi-section interactive web app (real domain content, forms, buttons, inputs, search/filters, clear visual states, and CSP-safe external `styles.css` + `app.js` with zero inline scripts/styles or `No actions declared.` stubs — never leave an empty scaffold or internal bookkeeping table as the page), and call `save_site` before calling `save_world`. Live-only browser contracts need no site. Desktop-only contracts need no site unless they declare a simulated site. Collaterals are per-scenario: scenario writers create them with `world.write_file` in `setup_code`.

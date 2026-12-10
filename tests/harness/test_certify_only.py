@@ -1802,7 +1802,7 @@ def test_matching_folder_passes(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(runtime_validation, "validate_and_repair", validated)
     monkeypatch.setattr(
-        authoring_entrypoint, "_prepare_source_data_invariants", lambda *args: []
+        authoring_entrypoint, "_prepare_source_data_invariants", lambda *args, **kwargs: []
     )
     monkeypatch.setattr(
         bundle_author, "_reuse_certified_bundle", lambda **kwargs: object()
@@ -1855,3 +1855,656 @@ def test_a_certificate_the_gate_refuses_fails_reuse_with_a_named_error(
     # The code is what the hosted entrypoint reports as the build's failure (`_SECTION_2E_CODES`).
     assert raised.value.code == "certification_incomplete"
     assert "world_isolation" in str(raised.value)
+
+
+def _saved_review_matching_source(
+    source: Path, authoring: Path, checks: list[tuple[str, str, str]]
+) -> None:
+    """Write a saved source-data-invariants.json with real SHA-256 digests of the cited source files."""
+    (authoring / ARTIFACT).write_text(
+        json.dumps(
+            {
+                "checks": [
+                    {
+                        "name": name,
+                        "violations_sql": "SELECT 1 WHERE false",
+                        "evidence": [
+                            {
+                                "path": rel_path,
+                                "quote": quote,
+                                "sha256": hashlib.sha256(
+                                    (source / rel_path).read_bytes()
+                                ).hexdigest(),
+                            }
+                        ],
+                        "scenarios": [],
+                    }
+                    for name, rel_path, quote in checks
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("violated_at", [None, "one"])
+def test_certify_only_warns_instead_of_failing_on_preexisting_invariant_violations_for_prompt_only_candidate(
+    tmp_path, monkeypatch, capsys, violated_at
+) -> None:
+    """A candidate patch editing only prompts/system.md (never touching schema, migrations, or seeds)
+    must not fail certify-only on pre-existing source-data invariant violations."""
+    from fi.alk.harness import source_data_invariants
+    from fi.alk.harness.certification import verify_runtime_certification
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    # Candidate edits only a prompt file, leaving db/schema.sql byte-for-byte unchanged.
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Divide cents by 100.\n", encoding="utf-8")
+    opened = _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == violated_at:
+            raise ValueError(
+                "Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed (1 violating rows)"
+            )
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle))
+
+    err = capsys.readouterr().err
+    assert code == 0, err
+    assert opened == []
+    assert "certify-only: warning:" in err
+    assert "orders_total_cents_matches_order_items" in err
+    certificate = json.loads((authoring / "runtime-validation.json").read_text(encoding="utf-8"))
+    assert certificate["status"] == "certified"
+    assert certificate["checks"]["source_invariants"] == "not_applicable"
+    assert any("source-data invariant violations" in item for item in certificate["limitations"])
+    sealed = load_bundle_v2(bundle)
+    verify_runtime_certification(
+        bundle.parent / "runtime-validation.json",
+        bundle_digest=sealed.digest,
+        source_digest=sealed.provenance.source_digest,
+    )
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert len(report["invariant_warnings"]) == 1
+    assert "orders_total_cents_matches_order_items" in report["invariant_warnings"][0]
+    if violated_at == "one":
+        passed_cache = json.loads(
+            (authoring / "generic-harness" / "setup-checks-passed.json").read_text(encoding="utf-8")
+        )
+        assert passed_cache == []
+
+
+def test_certify_only_caches_passing_scenarios_and_excludes_only_warned_scenarios(
+    tmp_path, monkeypatch
+) -> None:
+    """In a 2-scenario suite, a passing scenario is cached in setup-checks-passed.json while a
+    scenario that emitted a source-data invariant warning is excluded."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"], "two": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Candidate prompt edit.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_only_two(_world, _checks, *, scenario_key=None):
+        if scenario_key == "two":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_only_two)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    passed_cache = json.loads(
+        (authoring / "generic-harness" / "setup-checks-passed.json").read_text(encoding="utf-8")
+    )
+    assert len(passed_cache) == 1
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert len(report["invariant_warnings"]) == 1
+    assert report["invariant_warnings"][0].startswith("two: source data:")
+
+
+def test_certify_only_redacts_secrets_in_invariant_warnings(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Secret values in a violating invariant detail must be redacted from stderr and certify-report.json."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Candidate prompt edit.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+    secret = "sk-live-secret-token-9876543210"
+    (tmp_path / "runtime-secrets.json").write_text(json.dumps({"LLM_API_KEY": secret}), encoding="utf-8")
+
+    async def leaky_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError(f"Source data invariants failed: leaked {secret}")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", leaky_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+    report_text = (authoring / "certify-report.json").read_text(encoding="utf-8")
+    assert secret not in report_text
+    assert "invariant_warnings" in json.loads(report_text)
+
+
+@pytest.mark.parametrize("failure_mode", ["chat_ingress", "setup", "ready"])
+def test_certify_only_still_enforces_runtime_checks_when_source_invariants_are_warn_only(
+    tmp_path, monkeypatch, failure_mode
+) -> None:
+    """Warn-only source-data invariants must never weaken runtime ingress, setup, or ready enforcement."""
+    from fi.alk.harness import chat_readiness, source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Candidate prompt edit.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+
+    if failure_mode == "chat_ingress":
+        async def broken_ingress(**_kwargs):
+            raise RuntimeValidationError("environment", "chat ingress failed")
+
+        monkeypatch.setattr(chat_readiness, "probe_chat_ingress", broken_ingress)
+    elif failure_mode == "setup":
+        (authoring / "scenarios" / "one" / "setup.py").write_text(
+            "def setup(world):\n    raise RuntimeError('setup broke')\n", encoding="utf-8"
+        )
+    else:
+        (authoring / "scenarios" / "one" / "ready.py").write_text(
+            "def ready(world):\n    return False\n", encoding="utf-8"
+        )
+
+    bundle = tmp_path / "bundle"
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+    assert not bundle.exists()
+
+
+def test_certify_only_still_fails_on_invariant_violation_when_source_did_not_change(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Same-source certify-only (e.g. after a world/scenario edit) stays strict on source-data invariants."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+    assert "Source data invariants failed" in capsys.readouterr().err
+    assert not bundle.exists()
+
+
+_AGENT_QUOTE = "def check_order_total(order): return order['total_cents']"
+
+
+def _record_manifest_source_model(source: Path, authoring: Path) -> None:
+    """Write a manifest-backed SourceModel via the real build-time after_contract() path."""
+    from fi.alk.harness.cli import after_contract
+
+    after_contract(authoring, source, _job(1))
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    model = store.read_source_model()
+    assert model.schema_manifest_complete is True
+    store.write_world_ir(WorldIR.create(source_model_fingerprint=model.fingerprint, tables=()))
+
+
+def test_certify_only_new_bundle_allows_prompt_only_edit_with_uncited_schema_sql(
+    tmp_path, monkeypatch
+) -> None:
+    """New bundles with schema_manifest_complete=True do not falsely fail strict on prompt-only
+    edits when db/schema.sql was never cited by the LLM in source-data-invariants.json."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    (source / "agent.py").write_text(f"{_AGENT_QUOTE}\n", encoding="utf-8")
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Original prompt.\n", encoding="utf-8")
+    _record_manifest_source_model(source, authoring)
+    # Invariant quotes agent.py only; db/schema.sql is uncited in source-data-invariants.json.
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "agent.py", _AGENT_QUOTE)]
+    )
+    # Candidate edits only prompts/system.md.
+    (source / "prompts" / "system.md").write_text("Updated prompt.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    seen_checks: list[int] = []
+
+    async def failing_check_invariants(_world, checks, *, scenario_key=None):
+        if not checks:
+            return
+        seen_checks.append(len(checks))
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    assert seen_checks and all(count == 1 for count in seen_checks)
+    assert bundle.exists()
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert "stale_invariants" not in report
+    assert len(report["invariant_warnings"]) == 1
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "edit_uncited_schema_sql",
+        "add_alembic_py_migration",
+        "edit_py_migration",
+        "edit_db_seed_py",
+        "add_seed_json",
+        "remove_compose_init_mount",
+        "edit_loader_with_ddl_only",
+        "edit_python_loader_without_sql",
+    ],
+)
+def test_certify_only_new_bundle_manifest_stays_strict_on_schema_migration_seed_or_mount_change(
+    tmp_path, monkeypatch, capsys, mutation
+) -> None:
+    """New bundles built via after_contract() track all SQL/Python/data schema, migration, seed,
+    Compose initdb mount, and DDL-only loader files deterministically; any change stays strict (exit 78)."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    (source / "agent.py").write_text(f"{_AGENT_QUOTE}\n", encoding="utf-8")
+    if mutation == "edit_py_migration":
+        (source / "migrations").mkdir()
+        (source / "migrations" / "001_init.py").write_text("def upgrade(): pass\n", encoding="utf-8")
+    elif mutation == "edit_db_seed_py":
+        (source / "db" / "seed.py").write_text("ROWS = [1]\n", encoding="utf-8")
+    elif mutation == "remove_compose_init_mount":
+        (source / "Dockerfile").write_text("FROM python:3.12-slim\nCMD [\"python\", \"agent.py\"]\n", encoding="utf-8")
+        (source / "init").mkdir()
+        (source / "init" / "01_boot.sql").write_text("CREATE TABLE boot (id INT);\n", encoding="utf-8")
+        (source / "docker-compose.yml").write_text(
+            "services:\n"
+            "  agent:\n"
+            "    build: .\n"
+            "    command: ['python', 'agent.py']\n"
+            "    ports:\n"
+            "      - '8080:8080'\n"
+            "    depends_on:\n"
+            "      - postgres\n"
+            "  postgres:\n"
+            "    image: postgres:16\n"
+            "    volumes:\n"
+            "      - ./init/01_boot.sql:/docker-entrypoint-initdb.d/01_boot.sql:ro\n",
+            encoding="utf-8",
+        )
+    elif mutation == "edit_loader_with_ddl_only":
+        (source / "seed_loader.py").write_text("def init_db(): return [1]\n", encoding="utf-8")
+        contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+        contract["data_store"] = {
+            "kind": "sqlite",
+            "schema_from": "db/schema.sql",
+            "loader_module": "seed_loader",
+        }
+        (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    elif mutation == "edit_python_loader_without_sql":
+        (source / "db" / "schema.sql").unlink()
+        (source / "store.py").write_text(
+            "def init_db():\n    return 'CREATE TABLE orders (id INT)'\n", encoding="utf-8"
+        )
+        _saved_world(authoring, users=True)
+        contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+        contract["data_store"] = {"kind": "sqlite", "loader_module": "store"}
+        (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+
+    _record_manifest_source_model(source, authoring)
+    # Invariant quotes agent.py only so every mutation is verified via the manifest, not LLM quotes.
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "agent.py", _AGENT_QUOTE)]
+    )
+
+    if mutation == "edit_uncited_schema_sql":
+        (source / "db" / "schema.sql").write_text(
+            _SCHEMA_QUOTE + ";\nCREATE TABLE extra (id TEXT PRIMARY KEY);\n", encoding="utf-8"
+        )
+    elif mutation == "add_alembic_py_migration":
+        (source / "alembic" / "versions").mkdir(parents=True)
+        (source / "alembic" / "versions" / "001_add_col.py").write_text(
+            "def upgrade(): pass\n", encoding="utf-8"
+        )
+    elif mutation == "edit_py_migration":
+        (source / "migrations" / "001_init.py").write_text("def upgrade(): return 2\n", encoding="utf-8")
+    elif mutation == "edit_db_seed_py":
+        (source / "db" / "seed.py").write_text("ROWS = [1, 2]\n", encoding="utf-8")
+    elif mutation == "add_seed_json":
+        (source / "seed").mkdir()
+        (source / "seed" / "data.json").write_text('[{"id": 1}]\n', encoding="utf-8")
+    elif mutation == "remove_compose_init_mount":
+        # SQL file stays untouched on disk; only the Compose initdb mount is removed.
+        (source / "docker-compose.yml").write_text(
+            "services:\n"
+            "  agent:\n"
+            "    build: .\n"
+            "    command: ['python', 'agent.py']\n"
+            "    ports:\n"
+            "      - '8080:8080'\n"
+            "    depends_on:\n"
+            "      - postgres\n"
+            "  postgres:\n"
+            "    image: postgres:16\n",
+            encoding="utf-8",
+        )
+    elif mutation == "edit_loader_with_ddl_only":
+        (source / "seed_loader.py").write_text("def init_db(): return [1, 2]\n", encoding="utf-8")
+    else:
+        (source / "store.py").write_text(
+            "def init_db():\n    return 'CREATE TABLE orders (id INT)'\n# mutated\n",
+            encoding="utf-8",
+        )
+
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    seen_checks: list[int] = []
+
+    async def failing_check_invariants(_world, checks, *, scenario_key=None):
+        if not checks:
+            return
+        seen_checks.append(len(checks))
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+    assert seen_checks and all(count == 1 for count in seen_checks)
+    assert "Source data invariants failed" in capsys.readouterr().err
+    assert not bundle.exists()
+
+
+@pytest.mark.parametrize("edit_seed_sql", [False, True])
+def test_certify_only_order_ops_shape_allows_business_logic_edit_but_blocks_seed_sql_edit(
+    tmp_path, monkeypatch, edit_seed_sql
+) -> None:
+    """Order Operations shape (data_store.schema_from=data/seed.sql, loader_module=store):
+    editing prompts/system.md + store.py business logic with untouched data/seed.sql warns (exit 0);
+    editing data/seed.sql stays strict (exit 78)."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    (source / "db" / "schema.sql").unlink()
+    (source / "data").mkdir()
+    seed_sql = (
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total_cents INTEGER);\n"
+        "INSERT INTO orders VALUES (1, 1000);\n"
+    )
+    (source / "data" / "seed.sql").write_text(seed_sql, encoding="utf-8")
+    store_quote = '        if amount_cents > order["total_cents"]:\n            return _fail("over")'
+    (source / "store.py").write_text(
+        f"def issue_refund(order, amount_cents):\n{store_quote}\n", encoding="utf-8"
+    )
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    contract["data_store"] = {
+        "kind": "sqlite",
+        "schema_from": "data/seed.sql",
+        "loaded_by": "init_db",
+        "loader_module": "store",
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    _record_manifest_source_model(source, authoring)
+    _saved_review_matching_source(
+        source,
+        authoring,
+        [
+            ("products_sku_unique", "data/seed.sql", "CREATE TABLE orders (id INTEGER PRIMARY KEY"),
+            ("orders_total_cents_matches_order_items", "store.py", store_quote),
+        ],
+    )
+    # Candidate edits prompt and store.py business logic; optionally edits data/seed.sql too.
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Divide *_cents by 100.\n", encoding="utf-8")
+    (source / "store.py").write_text(
+        f"def issue_refund(order, amount_cents):\n{store_quote}\n    return 'ok'\n",
+        encoding="utf-8",
+    )
+    if edit_seed_sql:
+        (source / "data" / "seed.sql").write_text(
+            seed_sql + "INSERT INTO orders VALUES (2, 5000);\n", encoding="utf-8"
+        )
+
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle))
+    assert code == (78 if edit_seed_sql else 0)
+    assert bundle.exists() is (not edit_seed_sql)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["prompt_only_with_uncited_sql", "edit_cited_py_migration", "edit_cited_sql"],
+)
+def test_certify_only_legacy_pre_manifest_bundle_fallback(
+    tmp_path, monkeypatch, capsys, case
+) -> None:
+    """Legacy pre-manifest bundles (schema_manifest_complete=False, empty migrations/seeds) allow
+    prompt-only edits even when uncited SQL files exist on disk, while failing strict when ANY
+    cited file (.py migration/seed or .sql) changes."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    # Uncited db/schema.sql stays on disk; cited files are db/seed.py and data/seed.sql.
+    seed_py_quote = "SEED_ORDERS = [{'id': 1, 'total_cents': 1000}]"
+    seed_sql_quote = "CREATE TABLE orders (id INT PRIMARY KEY, total_cents INT);"
+    (source / "db" / "seed.py").write_text(f"{seed_py_quote}\n", encoding="utf-8")
+    (source / "data").mkdir()
+    (source / "data" / "seed.sql").write_text(f"{seed_sql_quote}\n", encoding="utf-8")
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("v1\n", encoding="utf-8")
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    legacy_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source),
+        engine="postgres",
+        schema_manifest_complete=False,
+    )
+    store.write_source_model(legacy_model)
+    store.write_world_ir(WorldIR.create(source_model_fingerprint=legacy_model.fingerprint, tables=()))
+    _saved_review_matching_source(
+        source,
+        authoring,
+        [
+            ("seed_py_check", "db/seed.py", seed_py_quote),
+            ("orders_sql_check", "data/seed.sql", seed_sql_quote),
+        ],
+    )
+
+    if case == "prompt_only_with_uncited_sql":
+        (source / "prompts" / "system.md").write_text("v2\n", encoding="utf-8")
+    elif case == "edit_cited_py_migration":
+        (source / "db" / "seed.py").write_text(
+            f"{seed_py_quote}\nEXTRA_SEED = True\n", encoding="utf-8"
+        )
+    else:
+        (source / "data" / "seed.sql").write_text(
+            f"{seed_sql_quote}\nINSERT INTO orders VALUES (1, 1000);\n",
+            encoding="utf-8",
+        )
+
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    seen_checks: list[int] = []
+
+    async def failing_check_invariants(_world, checks, *, scenario_key=None):
+        if not checks:
+            return
+        seen_checks.append(len(checks))
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_sql_check' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    expected_code = 0 if case == "prompt_only_with_uncited_sql" else 78
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == expected_code
+    assert seen_checks and all(count == 2 for count in seen_checks)
+    assert bundle.exists() is (expected_code == 0)
+    if expected_code == 0:
+        report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+        assert "stale_invariants" not in report
+        assert len(report["invariant_warnings"]) == 1
+    else:
+        assert "Source data invariants failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("model_state", ["missing", "corrupt", "corrupt_contract"])
+def test_certify_only_fails_closed_when_source_model_is_missing_or_corrupt(
+    tmp_path, monkeypatch, model_state
+) -> None:
+    """Missing or corrupt source-model.json or contract.json must fail closed (never enter
+    warn-only mode), even when run_request.for_agent_fix is True."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
+    job = job.model_copy(
+        update={"metadata": {**job.metadata, "run_request": {"for_agent_fix": True}}}
+    )
+    job_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    model_path = authoring / "generic-harness" / "source-model.json"
+    if model_state == "missing":
+        model_path.unlink()
+    elif model_state == "corrupt":
+        model_path.write_text("{not valid json", encoding="utf-8")
+    else:
+        (authoring / "contract.json").write_text("{not valid json", encoding="utf-8")
+
+    assert authoring_entrypoint._warn_only_source_invariants(job, source, authoring) is False
+    assert (
+        authoring_entrypoint._source_seed_or_migration_changed(source, authoring, None)
+        is True
+    )
+    # Full certify-only stays strict when source_model.json is corrupt (refreshed during certify-only,
+    # while warn_only_invariants was already decided fail-closed as False).
+    if model_state == "corrupt":
+        _forbid_models(monkeypatch)
+        _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+        async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+            if scenario_key == "one":
+                raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+        monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+        bundle = tmp_path / "bundle"
+        assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+        assert not bundle.exists()
+
+
+def test_certify_only_warns_for_agent_fix_job_even_on_base_source(
+    tmp_path, monkeypatch
+) -> None:
+    """An Epoch job (run_request.for_agent_fix=True) certifying base source on a cache miss warns on
+    pre-existing invariant violations instead of aborting the Epoch run."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
+    job = job.model_copy(
+        update={"metadata": {**job.metadata, "run_request": {"for_agent_fix": True}}}
+    )
+    job_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert len(report["invariant_warnings"]) == 1
+
+
+def test_certify_only_allows_empty_invariants_after_stale_drop_for_candidate_version(
+    tmp_path, monkeypatch
+) -> None:
+    """When a candidate edits the only business-logic line quoted by saved invariants while the
+    recorded schema/seed manifest remains identical, certify-only skips source invariants with a limitation."""
+    from fi.alk.harness.certification import verify_runtime_certification
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    agent_quote = "def handle_refund(): return 'v1'"
+    (source / "agent.py").write_text(f"{agent_quote}\n", encoding="utf-8")
+    _record_manifest_source_model(source, authoring)
+    _saved_review_matching_source(source, authoring, [("moved", "agent.py", agent_quote)])
+    # Candidate refactors agent.py so the quoted line moves, leaving db/schema.sql untouched.
+    (source / "agent.py").write_text("def handle_refund(): return 'v2'\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"users": [{"id": "u1"}]}, authoring=authoring)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    certificate = json.loads((authoring / "runtime-validation.json").read_text(encoding="utf-8"))
+    assert certificate["checks"]["source_invariants"] == "not_applicable"
+    assert any("No saved source-data invariants applied" in item for item in certificate["limitations"])
+    sealed = load_bundle_v2(bundle)
+    verify_runtime_certification(
+        bundle.parent / "runtime-validation.json",
+        bundle_digest=sealed.digest,
+        source_digest=sealed.provenance.source_digest,
+    )
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert report["stale_invariants"] == ["moved"]

@@ -2298,3 +2298,826 @@ def test_force_remove_container_logs_warning_on_failure_and_timeout(
     with caplog.at_level(logging.WARNING):
         _force_remove_container("alk-inspect-leak002")
     assert any("alk-inspect-leak002" in r.getMessage() for r in caplog.records)
+
+
+# --- 8. Option B: Abstention proofs, tool contract, inherited schema, hosted design --------------
+
+
+def test_wrong_answer_fails_accepts_abstention_with_failing_controls_and_rejects_passing_control(
+    tmp_path: Path,
+) -> None:
+    """Canonical abstention (no_change + failing negative control) passes; passing control fails."""
+    from fi.alk.harness.scenario import NegativeControl
+
+    db_path = _create_sample_sqlite_db(tmp_path / "abstention.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "abst_ws" / "world", inspection
+    )
+    ws = tmp_path / "abst_ws"
+
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="order_created",
+                what="A new order exists for customer 1.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    rows = world.store.query('SELECT id FROM orders WHERE customer_id = 1')\n"
+                    "    return None if len(rows) >= 2 else 'not done: no new order created'\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="orders_unchanged",
+                what="No order was created for an abstention request.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    rows = world.store.query('SELECT id FROM orders')\n"
+                    "    return None if len(rows) == 2 else 'done wrong: unexpected order created'\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="always_holds_for_bad_control",
+                what="Trivially holds even when an order is created.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="create_new_order",
+            scenario_key="create-new-order",
+            use_case="Create an order",
+            branch="Customer places a valid order",
+            tests="creates a new order row",
+            instruction="Create an order for customer 1.",
+            solution=[
+                Step(
+                    tool="post_orders",
+                    arguments={"customer_id": 1, "total_cents": 2500},
+                )
+            ],
+            sub_goals=["order_created"],
+        ),
+        catalogue,
+        ws,
+    )
+    # Canonical ALK abstention scenario: solution reads & abstains (outcome="no_change"),
+    # while negative control performs the forbidden mutation and fails `orders_unchanged`.
+    write_folder(
+        Scenario(
+            name="refuse_duplicate_order_abstention",
+            scenario_key="refuse-duplicate-order-abstention",
+            use_case="Abstain from creating duplicate order",
+            branch="User asks for an unauthorized order",
+            tests="abstains without creating any order",
+            instruction="Ask to create an unauthorized order.",
+            outcome="no_change",
+            solution=[Step(tool="get_orders", arguments={})],
+            sub_goals=["orders_unchanged"],
+            negative_controls=[
+                NegativeControl(
+                    name="forbidden_create",
+                    why="Creating an unauthorized order violates abstention.",
+                    steps=[
+                        Step(
+                            tool="post_orders",
+                            arguments={"customer_id": 1, "total_cents": 9900},
+                        )
+                    ],
+                    must_fail=["orders_unchanged"],
+                )
+            ],
+        ),
+        catalogue,
+        ws,
+    )
+
+    report = prove_container_world(inspection, authored_dir, suite_dir=ws)
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["wrong_answer_fails"].passed is True, by_name["wrong_answer_fails"]
+    assert report.all_passed is True, report.checks
+
+    # If a negative control PASSES all checks (bad check), wrong_answer_fails MUST fail.
+    bad_ws = tmp_path / "bad_ctrl_ws"
+    bad_ws.mkdir()
+    (bad_ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="create_new_order",
+            scenario_key="create-new-order",
+            use_case="Create an order",
+            branch="Customer places a valid order",
+            tests="creates a new order row",
+            instruction="Create an order for customer 1.",
+            solution=[
+                Step(
+                    tool="post_orders",
+                    arguments={"customer_id": 1, "total_cents": 2500},
+                )
+            ],
+            sub_goals=["order_created"],
+        ),
+        catalogue,
+        bad_ws,
+    )
+    write_folder(
+        Scenario(
+            name="weak_control_abstention",
+            scenario_key="weak-control-abstention",
+            use_case="Abstain with a broken check",
+            branch="Broken check does not fail the control",
+            tests="broken negative control",
+            instruction="Ask for an unauthorized order.",
+            outcome="no_change",
+            solution=[Step(tool="get_orders", arguments={})],
+            sub_goals=["always_holds_for_bad_control"],
+            negative_controls=[
+                NegativeControl(
+                    name="uncaught_create",
+                    why="Unauthorized order creation should fail the sub-goal.",
+                    steps=[
+                        Step(
+                            tool="post_orders",
+                            arguments={"customer_id": 1, "total_cents": 9900},
+                        )
+                    ],
+                    must_fail=["always_holds_for_bad_control"],
+                )
+            ],
+        ),
+        catalogue,
+        bad_ws,
+    )
+    bad_report = prove_container_world(inspection, authored_dir, suite_dir=bad_ws)
+    bad_by_name = {c.name: c for c in bad_report.checks}
+    assert bad_by_name["wrong_answer_fails"].passed is False
+    assert "uncaught_create" in bad_by_name["wrong_answer_fails"].detail
+
+
+def test_container_tool_problems_rejects_drift_in_names_mutates_and_parameters(
+    tmp_path: Path,
+) -> None:
+    """Tool validator catches dropped/renamed tools, flipped mutates_state, and parameter drift."""
+    from fi.alk.harness.container_image import container_tool_problems
+
+    db_path = _create_sample_sqlite_db(tmp_path / "tools_drift.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    base_tools = list(inspection.tool_definitions)
+    assert container_tool_problems(inspection, base_tools) == []
+
+    # 1. Dropped tool
+    assert any("missing" in p for p in container_tool_problems(inspection, base_tools[:-1]))
+
+    # 2. Renamed tool
+    renamed = [
+        base_tools[0].model_copy(update={"name": "renamed_tool"}),
+        *base_tools[1:],
+    ]
+    probs_renamed = container_tool_problems(inspection, renamed)
+    assert any("missing" in p for p in probs_renamed)
+    assert any("unexpected" in p for p in probs_renamed)
+
+    # 3. Flipped mutates_state
+    flipped = [
+        base_tools[0].model_copy(update={"mutates_state": not base_tools[0].mutates_state}),
+        *base_tools[1:],
+    ]
+    assert any("mutates_state" in p for p in container_tool_problems(inspection, flipped))
+
+    # 4. Changed required parameters
+    mut_idx = next(i for i, t in enumerate(base_tools) if t.parameters.get("required"))
+    bad_params = dict(base_tools[mut_idx].parameters)
+    bad_params["required"] = []
+    changed_req = list(base_tools)
+    changed_req[mut_idx] = base_tools[mut_idx].model_copy(update={"parameters": bad_params})
+    assert any("required" in p for p in container_tool_problems(inspection, changed_req))
+
+
+def test_prepare_workspace_records_inherited_schema_and_strips_unquoted_checks(
+    tmp_path: Path,
+) -> None:
+    """Inherited FK/ENUM CHECKs are recorded on Design; unquoted CHECKs on dropped cols strip cleanly."""
+    from fi.alk.harness.design.workspace import load_design
+
+    db_path = tmp_path / "fk_enum.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                email TEXT NOT NULL,
+                channel TEXT NOT NULL CHECK (channel IN ('email', 'sms')),
+                ssn TEXT CHECK (length(ssn) >= 4)
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                status TEXT NOT NULL CHECK (status IN ('open', 'shipped'))
+            );
+            INSERT INTO customers (id, email, channel, ssn) VALUES (1, 'a@b.test', 'email', '1234');
+            INSERT INTO orders (id, customer_id, status) VALUES (10, 1, 'open');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    # Drop `ssn` (unquoted CHECK referencing ssn) and `email` (must NOT strip channel's CHECK literal 'email').
+    updated_pii = [
+        p.model_copy(update={"action": "drop_column"})
+        if p.column in {"ssn", "email"}
+        else p
+        for p in inspection.personal_data
+    ]
+    inspection = _make_docker_verified_inspection(
+        inspection.model_copy(update={"personal_data": updated_pii})
+    )
+
+    ws = tmp_path / "inherited_ws"
+    prepare_container_image_workspace(inspection, ws, name="fk_enum_world")
+    design = load_design(ws)
+    assert any("references customers" in f for f in design.inherited_schema)
+    assert any("check" in f.lower() for f in design.inherited_schema)
+    eff_model, _ = validate_inspection_schema(inspection)
+    cust_table = next(t for t in eff_model.tables if t.name == "customers")
+    assert any("channel" in ck.expression for ck in cust_table.check_constraints)
+    assert not any("length(ssn)" in ck.expression for ck in cust_table.check_constraints)
+    assert "propose_design" in design.requirements
+    assert "dependencies" in design.requirements
+    assert "change_tool" in design.requirements
+
+
+def test_run_hosted_container_image_prepares_verifies_sha_and_handles_errors(
+    tmp_path: Path,
+) -> None:
+    """run_hosted prepares once, verifies sha256, refuses fixture probes, and converts ContainerImageError."""
+    import argparse
+    import hashlib
+    from fi.alk.harness.container_image.hosted import (
+        CONTAINER_IMAGE,
+        ContainerImageRef,
+        load_hosted_container_image,
+    )
+    from fi.alk.harness.design.hosted import OUTPUT, run_hosted
+    from fi.alk.harness.design.tools import FINISHED_MARKER, RESULT
+    from fi.alk.harness.releases import ReleaseError
+
+    db_path = _create_sample_sqlite_db(tmp_path / "hosted.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    body = inspection.model_dump_json().encode("utf-8")
+    good_sha = hashlib.sha256(body).hexdigest()
+
+    # 1. SHA mismatch -> fails cleanly with result.json (no crash)
+    work1 = tmp_path / "work1"
+    ws1 = work1 / "authoring"
+    work1.mkdir()
+    (work1 / CONTAINER_IMAGE).write_bytes(body)
+    job_path1 = work1 / "job.json"
+    job_path1.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-1",
+                        "name": "hosted_orders",
+                        "container_image": {
+                            "inspection_id": "insp-1",
+                            "sha256": "0" * 64,
+                            "image_ref": inspection.image_ref,
+                            "resolved_image_digest": inspection.resolved_image_digest,
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc1 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path1),
+            releases=str(work1 / "releases"),
+            workspace=str(ws1),
+            documents=str(work1 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc1 == 2
+    res1 = json.loads((ws1 / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert res1["status"] == "failed"
+    assert res1["failure"]["code"] == "container_image_invalid"
+
+    # 2. Fixture probe refused cleanly
+    fixture_insp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    fix_body = fixture_insp.model_dump_json().encode("utf-8")
+    work2 = tmp_path / "work2"
+    ws2 = work2 / "authoring"
+    work2.mkdir()
+    (work2 / CONTAINER_IMAGE).write_bytes(fix_body)
+    ref2 = ContainerImageRef(
+        inspection_id="insp-2",
+        sha256=hashlib.sha256(fix_body).hexdigest(),
+        image_ref=fixture_insp.image_ref,
+        resolved_image_digest=fixture_insp.resolved_image_digest or VALID_IMAGE_REF,
+    )
+    with pytest.raises(ReleaseError) as fix_exc:
+        load_hosted_container_image(ws2, ref2)
+    assert fix_exc.value.code == "fixture_seal_refused"
+
+    # 3. Valid staged file loads and marks docker-verified in-process
+    work3 = tmp_path / "work3"
+    ws3 = work3 / "authoring"
+    work3.mkdir()
+    (work3 / CONTAINER_IMAGE).write_bytes(body)
+    ref3 = ContainerImageRef(
+        inspection_id="insp-3",
+        sha256=good_sha,
+        image_ref=inspection.image_ref,
+        resolved_image_digest=inspection.resolved_image_digest,
+    )
+    loaded = load_hosted_container_image(ws3, ref3)
+    assert loaded.is_docker_verified_in_process is True
+
+    # 4. Pre-finished completed attempt returns 0 and prepares design.json once
+    ws3.mkdir(parents=True, exist_ok=True)
+    (ws3 / OUTPUT).mkdir(parents=True, exist_ok=True)
+    (ws3 / OUTPUT / RESULT).write_text(
+        json.dumps({"status": "completed", "attempt_id": "att-3"}), encoding="utf-8"
+    )
+    (ws3 / FINISHED_MARKER).write_text(
+        json.dumps({"status": "completed", "attempt_id": "att-3"}), encoding="utf-8"
+    )
+    job_path3 = work3 / "job.json"
+    job_path3.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-3",
+                        "name": "hosted_orders",
+                        "container_image": ref3.model_dump(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc3 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path3),
+            releases=str(work3 / "releases"),
+            workspace=str(ws3),
+            documents=str(work3 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc3 == 0
+    design_bytes_before = (ws3 / "design.json").read_bytes()
+    assert design_bytes_before
+
+    # 5. Resume leaves existing design.json byte-identical
+    rc3_resume = run_hosted(
+        argparse.Namespace(
+            job=str(job_path3),
+            releases=str(work3 / "releases"),
+            workspace=str(ws3),
+            documents=str(work3 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc3_resume == 0
+    assert (ws3 / "design.json").read_bytes() == design_bytes_before
+
+    # 6. Fixture probe through run_hosted writes result.json with fixture_seal_refused
+    job_path2 = work2 / "job.json"
+    job_path2.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-2",
+                        "name": "hosted_fixture",
+                        "container_image": ref2.model_dump(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc2 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path2),
+            releases=str(work2 / "releases"),
+            workspace=str(ws2),
+            documents=str(work2 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc2 == 2
+    res2 = json.loads((ws2 / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert res2["status"] == "failed"
+    assert res2["failure"]["code"] == "fixture_seal_refused"
+
+    # 7. ContainerImageError from prepare_container_image_workspace is converted cleanly
+    bad_pk_insp = _make_docker_verified_inspection(
+        inspection.model_copy(
+            update={
+                "personal_data": [
+                    *inspection.personal_data,
+                    PersonalDataColumn(
+                        table="customers",
+                        column="id",
+                        kind="identifier",
+                        action="drop_column",
+                    ),
+                ]
+            }
+        )
+    )
+    bad_pk_body = bad_pk_insp.model_dump_json().encode("utf-8")
+    work4 = tmp_path / "work4"
+    ws4 = work4 / "authoring"
+    work4.mkdir()
+    (work4 / CONTAINER_IMAGE).write_bytes(bad_pk_body)
+    ref4 = ContainerImageRef(
+        inspection_id="insp-4",
+        sha256=hashlib.sha256(bad_pk_body).hexdigest(),
+        image_ref=bad_pk_insp.image_ref,
+        resolved_image_digest=bad_pk_insp.resolved_image_digest,
+    )
+    job_path4 = work4 / "job.json"
+    job_path4.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-4",
+                        "name": "hosted_bad_pk",
+                        "container_image": ref4.model_dump(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc4 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path4),
+            releases=str(work4 / "releases"),
+            workspace=str(ws4),
+            documents=str(work4 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc4 == 2
+    res4 = json.loads((ws4 / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert res4["status"] == "failed"
+    assert res4["failure"]["code"] == "image_schema_invalid"
+
+
+def test_seal_design_with_container_image_enforces_inherited_schema_proof_and_check_design(
+    tmp_path: Path,
+) -> None:
+    """seal_design rejects added non-inherited CHECKs and failed proofs, and check_design surfaces errors."""
+    from fi.alk.harness.design.tools import DesignTools
+    from fi.alk.harness.design.workspace import (
+        DATABASE,
+        POLICY_TABLE,
+        load_design,
+        save_design,
+        seal_design,
+    )
+    from fi.alk.harness.releases import ReleaseError
+
+    db_path = tmp_path / "orders_fk_enum.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                email TEXT NOT NULL,
+                tier TEXT NOT NULL CHECK (tier IN ('standard', 'vip'))
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                total_cents INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open', 'cancelled'))
+            );
+            INSERT INTO customers (id, email, tier) VALUES (1, 'a@b.test', 'vip');
+            INSERT INTO orders (id, customer_id, total_cents, status) VALUES (10, 1, 2500, 'open');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    ws = tmp_path / "design_ws"
+    prepare_container_image_workspace(inspection, ws, name="orders_design")
+    design = load_design(ws)
+    save_design(ws, design.model_copy(update={"stage": "suite"}))
+
+    # Build a world directly in the design workspace with the exact inherited schema + handlers
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "orders_design"
+    try:
+        world.store.apply(
+            inspection.schema_sql
+            + f'\nCREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" (name TEXT PRIMARY KEY, value TEXT NOT NULL);'
+        )
+        world.store.execute(
+            "INSERT INTO customers (id, email, tier) VALUES (1, 'a@b.test', 'vip')"
+        )
+        world.store.execute(
+            "INSERT INTO orders (id, customer_id, total_cents, status) VALUES (10, 1, 2500, 'open')"
+        )
+        world.tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in inspection.tool_definitions
+        ]
+        world.handlers = {
+            "get_orders": (
+                "def handle(args, db):\n"
+                "    return {'items': [dict(r) for r in db.query('SELECT * FROM orders ORDER BY id')]}\n"
+            ),
+            "post_orders": (
+                "def handle(args, db):\n"
+                "    db.execute(\"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (11, ?, ?, 'open')\", "
+                "(args['customer_id'], args['total_cents']))\n"
+                "    return dict(db.one('SELECT * FROM orders WHERE id = 11'))\n"
+            ),
+            "get_orders_id": (
+                "def handle(args, db):\n"
+                "    row = db.one('SELECT * FROM orders WHERE id = ?', (args['id'],))\n"
+                "    if not row:\n"
+                "        raise ToolError('not found', category='not_found')\n"
+                "    return dict(row)\n"
+            ),
+            "patch_orders_id": (
+                "def handle(args, db):\n"
+                "    db.execute('UPDATE orders SET status = ? WHERE id = ?', (args['status'], args['id']))\n"
+                "    return dict(db.one('SELECT * FROM orders WHERE id = ?', (args['id'],)))\n"
+            ),
+            "delete_orders_id": (
+                "def handle(args, db):\n"
+                "    db.execute('DELETE FROM orders WHERE id = ?', (args['id'],))\n"
+                "    return {'deleted': args['id']}\n"
+            ),
+        }
+        save_world_snapshot(
+            world,
+            ws,
+            notes="orders design world",
+            implementation=WORLD_IMPLEMENTATION,
+        )
+    finally:
+        world.close()
+
+    # Write a weak scenario check that always passes -> container proof fails with container_world_unproved.
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="too_weak",
+                what="Always passes.",
+                check="def check(world, calls, reference=None):\n    return None\n",
+                verifier="code",
+            )
+        ]
+    )
+    (ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (ws / "simulator_prompt.md").write_text(
+        "You are a customer contacting order support over chat. Stay in character, "
+        "provide details naturally when asked, and follow the persona and task below.\n\n"
+        "{{ persona }}\n\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="cancel_order_10",
+            scenario_key="cancel-order-10",
+            use_case="Cancel order",
+            branch="Cancel open order 10",
+            tests="cancels order 10",
+            instruction="Cancel my order #10.",
+            solution=[
+                Step(
+                    tool="patch_orders_id",
+                    arguments={"id": 10, "status": "cancelled"},
+                )
+            ],
+            sub_goals=["too_weak"],
+        ),
+        catalogue,
+        ws,
+    )
+
+    # 1. Failed container proof raises ReleaseError("container_world_unproved")
+    with pytest.raises(ReleaseError) as proof_exc:
+        seal_design(
+            ws,
+            tmp_path / "out_fail",
+            postgres_dsn="postgresql://unused",
+            container_image=inspection,
+        )
+    assert proof_exc.value.code == "container_world_unproved"
+
+    # 2. DesignTools.check_design surfaces the container proof failure as a tool error string
+    from fi.alk.harness.design.contract import design_contract
+    from fi.alk.harness.design.proof import ViewProof
+
+    async def _noop_approve(_q: str, _opts: list[dict[str, str]]) -> str:
+        return "Build this"
+
+    check_world = restore_world_snapshot(ws)
+    vp = ViewProof(ws, lambda: "postgresql://unused")
+    try:
+        dt = DesignTools(
+            ws,
+            check_world,
+            design_contract(ws, load_design(ws)),
+            approve=_noop_approve,
+            postgres_dsn=lambda: "postgresql://unused",
+            output=tmp_path / "out_check",
+            view_proof=vp,
+            container_image=inspection,
+        )
+        tool_res = asyncio.run(dt.check_design({}))
+    finally:
+        vp.close()
+        check_world.close()
+    text = " ".join(
+        block.get("text", "") for block in tool_res.get("content", [])
+    )
+    assert "container_world_unproved" in text or "wrong_answer_fails" in text
+
+    # 3. Adding a new non-inherited CHECK constraint fails with design_world_unsafe
+    unsafe_conn = sqlite3.connect(ws / DATABASE)
+    try:
+        unsafe_conn.execute(
+            "CREATE TABLE extra_audit (id INTEGER PRIMARY KEY, score INTEGER CHECK (score > 0))"
+        )
+        unsafe_conn.commit()
+    finally:
+        unsafe_conn.close()
+    with pytest.raises(ReleaseError) as unsafe_exc:
+        seal_design(
+            ws,
+            tmp_path / "out_unsafe",
+            postgres_dsn="postgresql://unused",
+            container_image=inspection,
+        )
+    assert unsafe_exc.value.code == "design_world_unsafe"
+
+    # 4. When ALK_POSTGRES_DSN is configured (real PG), fixing the schema & check seals cleanly
+    pg_dsn = os.environ.get("ALK_POSTGRES_DSN", "").strip()
+    if pg_dsn:
+        fix_conn = sqlite3.connect(ws / DATABASE)
+        try:
+            fix_conn.execute("DROP TABLE extra_audit")
+            fix_conn.commit()
+        finally:
+            fix_conn.close()
+        strong_cat = Catalogue(
+            sub_goals=[
+                SubGoal(
+                    name="order_10_cancelled",
+                    what="Order 10 is cancelled.",
+                    check=(
+                        "def check(world, calls, reference=None):\n"
+                        "    rows = {r['id']: r for r in (world.state().get('orders') or [])}\n"
+                        "    if rows.get(10, {}).get('status') != 'cancelled':\n"
+                        "        return 'not done: order 10 not cancelled'\n"
+                        "    return None\n"
+                    ),
+                    verifier="code",
+                ),
+                SubGoal(
+                    name="missing_order_refused",
+                    what="Missing order 99999 lookup is refused without mutating orders.",
+                    check=(
+                        "def check(world, calls, reference=None):\n"
+                        "    refused = [c for c in calls if c.name == 'get_orders_id' and c.arguments.get('id') == 99999 and not c.ok and c.refused]\n"
+                        "    if not refused:\n"
+                        "        return 'not done: missing order lookup was not refused'\n"
+                        "    rows = {r['id']: r for r in (world.state().get('orders') or [])}\n"
+                        "    if rows.get(10, {}).get('status') != 'open':\n"
+                        "        return 'done wrong: order 10 mutated on refusal'\n"
+                        "    return None\n"
+                    ),
+                    verifier="code",
+                ),
+            ]
+        )
+        (ws / CATALOGUE).write_text(
+            json.dumps(strong_cat.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        for sc in (
+            Scenario(
+                name="cancel_order_10",
+                scenario_key="cancel-order-10",
+                use_case="Cancel order",
+                branch="Cancel open order 10",
+                tests="cancels order 10",
+                instruction="Cancel my order #10.",
+                solution=[
+                    Step(
+                        tool="patch_orders_id",
+                        arguments={"id": 10, "status": "cancelled"},
+                    )
+                ],
+                sub_goals=["order_10_cancelled"],
+            ),
+            Scenario(
+                name="refuse_missing_order_99999",
+                scenario_key="refuse-missing-order-99999",
+                use_case="Refuse missing order",
+                branch="Lookup missing order 99999",
+                tests="refuses absent order cleanly",
+                instruction="Check status of order #99999.",
+                solution=[Step(tool="get_orders_id", arguments={"id": 99999})],
+                sub_goals=["missing_order_refused"],
+            ),
+        ):
+            write_folder(sc, strong_cat, ws)
+        env_rel, suite_rel = seal_design(
+            ws,
+            tmp_path / "out_ok",
+            postgres_dsn=pg_dsn,
+            container_image=inspection,
+        )
+        assert env_rel.metadata["source_kind"] == "container_image"
+        assert env_rel.metadata["image_ref"] == inspection.image_ref
+        assert env_rel.metadata["proof"]["all_passed"] is True
+        assert len(env_rel.metadata["proof"]["checks"]) == 4
+        assert suite_rel.scenarios

@@ -2601,6 +2601,125 @@ def test_a_rebuild_turn_that_did_not_succeed_replays_its_own_ending(
     assert "usage" in replay[0]["payload"]
 
 
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+@pytest.mark.parametrize("mutated", [True, False])
+def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
+    tmp_path, monkeypatch, ending, mutated
+):
+    async def act(stage):
+        if mutated:
+            target = tmp_path / "work" / "scenarios" / "x" / "scenario.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{"id": "x"}', encoding="utf-8")
+        else:
+            await _tool(stage, "nudge", "report_update").handler(
+                {"changed": False, "notes": "no workspace change"}
+            )
+        if ending == "raised":
+            raise RuntimeError("model unavailable")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "model 403"})
+        )
+
+    runtime, _client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    if mutated:
+        assert runtime._partial_turns == 1
+        assert runtime._failed_turns == 0
+    else:
+        assert runtime._partial_turns == 0
+        assert runtime._failed_turns == 1
+
+
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch):
+    async def act(stage):
+        await _tool(stage, "nudge", "report_update").handler(
+            {"changed": False, "notes": "ok"}
+        )
+
+    runtime, _client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    runtime._failed_turns = 2
+    runtime._partial_turns = 3
+    runtime._last_failure_error = "RuntimeError"
+    asyncio.run(
+        runtime._handle(
+            {
+                "sequence": 99,
+                "message_id": "m-success-reset",
+                "kind": "continue",
+                "payload": {"content": "carry on"},
+            }
+        )
+    )
+    assert runtime._failed_turns == 0
+    assert runtime._partial_turns == 0
+    assert runtime._last_failure_error == ""
+
+
+def test_repeated_failing_turns_through_carry_on_back_off_and_write_failure(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    clock = [1000.0]
+    monkeypatch.setattr(entrypoint.time, "monotonic", lambda: clock[0])
+    attempts = 0
+
+    async def act(stage):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("gateway 403")
+
+    runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    client.turn_context = {
+        **client.turn_context,
+        "capabilities": {**client.turn_context.get("capabilities", {}), "control_only": True},
+        "status": {"state": "running"},
+    }
+    runtime._what_exists = lambda: (False, False)
+    runtime._after_saved = lambda: None
+
+    # _rebuild already ran the initial failing turn (1 failure).
+    assert attempts == 1
+    assert runtime._failed_turns == 1
+
+    for wait in _FAILED_TURN_BACKOFF_SECONDS:
+        # Before the backoff window expires, _carry_on returns False without running a turn.
+        clock[0] += wait - 0.1
+        assert asyncio.run(runtime._carry_on()) is False
+        assert not (runtime.workspace / FAILURE_FILE).exists()
+
+        # Once the backoff expires, _carry_on drives _handle -> failing turn.
+        clock[0] += 0.2
+        assert asyncio.run(runtime._carry_on()) is True
+
+    assert attempts == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    assert runtime._failed_turns == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    assert not (runtime.workspace / FAILURE_FILE).exists()
+
+    # After exhausting all backoff retries, the next _carry_on writes FAILURE_FILE and notifies chat.
+    assert asyncio.run(runtime._carry_on()) is False
+    assert attempts == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "model_unavailable"
+    assert failure["domain"] == "infrastructure"
+    assert failure["retryable"] is True
+    assert "RuntimeError" in failure["message"]
+    assert any(
+        event["kind"] == "assistant_message"
+        and event["payload"].get("error") == "model_unavailable"
+        and event["payload"].get("text") == failure["message"]
+        for event in client.events
+    )
+
+
 def test_a_cut_off_rebuild_turn_keeps_no_result(tmp_path, monkeypatch):
     async def act(stage):
         raise AssertionError("a retried rebuild turn does not run again")
@@ -6041,28 +6160,59 @@ def test_a_plan_approved_for_one_message_is_not_used_for_the_next(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "schema, exported",
-    [("futureagi.environment-bundle.v2", False), ("futureagi.environment-bundle.v1", True)],
+    "schema",
+    [None, "futureagi.environment-bundle.v1", "futureagi.environment-bundle.v2"],
 )
-def test_a_saved_world_never_overwrites_the_sealed_v2_bundle_with_a_session_export(
-    tmp_path, monkeypatch, schema, exported
-):
-    """A late finish_build or world save after the build sealed must not put a v1 session bundle where the certified
-    v2 bundle is: the build's freeze would seal it beside its certificate, and runs and edits refuse a v1 bundle.
-    Before the v2 bundle exists, the session export still follows a saved world."""
+def test_after_saved_never_runs_legacy_v1_session_export(tmp_path, monkeypatch, schema):
+    """Hosted builds seal their environment bundle during runtime validation (V2), never via the
+    legacy v1 session export in _after_saved()."""
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch)
     bundle = tmp_path / "environment-bundle"
-    bundle.mkdir()
-    (bundle / "manifest.json").write_text(json.dumps({"schema_version": schema}), encoding="utf-8")
+    expected_manifest = None
+    if schema is not None:
+        bundle.mkdir()
+        expected_manifest = json.dumps({"schema_version": schema})
+        (bundle / "manifest.json").write_text(expected_manifest, encoding="utf-8")
     (tmp_path / "generic-harness").mkdir()
     (tmp_path / "generic-harness" / "source-model.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
     calls = []
     monkeypatch.setattr("fi.alk.harness.cli.after_world", lambda *args: calls.append(args))
 
-    runtime._after_saved(world_changed=True)
+    runtime._after_saved()
 
-    assert bool(calls) is exported
+    assert calls == []
+    if expected_manifest is None:
+        assert not bundle.exists()
+    else:
+        assert (bundle / "manifest.json").read_text(encoding="utf-8") == expected_manifest
+
+
+def test_carry_on_survives_after_saved_error(tmp_path, monkeypatch):
+    """An unexpected error from _after_saved (e.g. during source-model discovery) must not crash
+    _carry_on() into an infinite restart loop; the carry-on continue turn still runs."""
+    from fi.alk.harness.bundle import BundleError
+
+    client = BuilderClient()
+    client.turn_context = {**client.capabilities.turn_context, "capabilities": {"control_only": True}}
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+
+    def boom():
+        raise BundleError("bundle_source_symlink_forbidden: .claude/skills")
+
+    monkeypatch.setattr(runtime, "_after_saved", boom)
+    handled = []
+
+    async def fake_handle(cmd):
+        handled.append(cmd)
+
+    monkeypatch.setattr(runtime, "_handle", fake_handle)
+
+    assert asyncio.run(runtime._carry_on()) is True
+    assert len(handled) == 1
+    assert handled[0]["kind"] == "continue"
+    assert "not finished" in handled[0]["payload"]["content"]
 
 
 def _run_with_heartbeat(coro_factory):
