@@ -1104,3 +1104,232 @@ def test_auto_website_capture_failures_emit_stage_failed_and_stop(
     assert failure_doc["code"] == code.value
     assert failure_doc["retryable"] is False
     assert failure_doc["message"] == detail
+
+
+# --- sandbox_server website intake, preflight, and target_site_login secret_refs (NEW-3 / P0-3) ---
+
+
+def _sandbox_client_for_website(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi.testclient import TestClient
+    from pydantic import Field
+
+    from fi.alk.harness import sandbox_server
+    from fi.alk.harness.sandbox_server import LocalSandbox, create_app
+
+    class _DedicatedVmJob(sandbox_server.HarnessJob):
+        runtime: RuntimeRequirements = Field(
+            default_factory=lambda: RuntimeRequirements(
+                isolation=RuntimeIsolation.DEDICATED_VM
+            )
+        )
+
+    async def _idle_execute(*_args):
+        return None
+
+    monkeypatch.setenv("ALK_SANDBOX_ALLOW_UNAUTHENTICATED", "1")
+    monkeypatch.delenv("ALK_SANDBOX_TOKEN", raising=False)
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    monkeypatch.setattr(sandbox_server, "HarnessJob", _DedicatedVmJob)
+    monkeypatch.setattr(LocalSandbox, "_execute", _idle_execute)
+
+    app = create_app(tmp_path / "sandbox-state")
+    return TestClient(app, raise_server_exceptions=False), app.state.sandbox
+
+
+def test_sandbox_server_website_job_create_succeeds_and_builds_website_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    client, _sandbox = _sandbox_client_for_website(tmp_path, monkeypatch)
+    with client:
+        response = client.post(
+            "/v1/jobs",
+            json={
+                "website": _valid_website(),
+                "scenario_count": 3,
+                "metadata": {"generic_harness_v1": True},
+            },
+        )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    job_doc = payload["job"]
+    assert job_doc["execution"] == "hosted"
+    assert job_doc["source"]["kind"] == SourceKind.WEBSITE.value
+    assert job_doc["source"]["website"]["url"] == "https://docs.example.com/start"
+    assert job_doc["metadata"]["source_kind"] == SourceKind.WEBSITE.value
+    assert job_doc["metadata"]["agent_name"] == "docs.example.com"
+    validated = HarnessJob.model_validate(job_doc)
+    assert validated.source.kind is SourceKind.WEBSITE
+    assert validated.source.website is not None
+    assert validated.source.website.url == "https://docs.example.com/start"
+
+
+@pytest.mark.parametrize(
+    "extra_source",
+    [
+        {"source_id": "src-123"},
+        {"github_repository": "acme/agent", "github_commit_sha": "a" * 40},
+        {"source_path": "/tmp/agent"},
+        {
+            "provider_only": True,
+            "connector": "retell",
+            "connector_mode": "connect_only",
+        },
+    ],
+)
+def test_sandbox_server_website_mutual_exclusion_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_source: dict,
+):
+    client, _sandbox = _sandbox_client_for_website(tmp_path, monkeypatch)
+    with client:
+        resp = client.post(
+            "/v1/jobs",
+            json={"website": _valid_website(), **extra_source},
+        )
+    assert resp.status_code == 422
+    assert "exactly_one_source_required" in resp.text
+
+    # Preflight enforces the same mutual exclusion for source_id / github_repository / source_path.
+    if "provider_only" not in extra_source:
+        preflight_extra = {
+            k: v
+            for k, v in extra_source.items()
+            if k in ("source_id", "github_repository", "source_path")
+        }
+        with client:
+            pre_resp = client.post(
+                "/v1/preflight",
+                json={"website": _valid_website(), **preflight_extra},
+            )
+        assert pre_resp.status_code == 422
+        assert "exactly_one_source_required" in pre_resp.text
+
+
+def test_sandbox_server_invalid_website_raises_job_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fi.alk.harness.refusals import JobRefused
+    from fi.alk.harness.sandbox_server import LocalSandboxRequest
+
+    client, sandbox = _sandbox_client_for_website(tmp_path, monkeypatch)
+
+    # Unattested website payload raises JobRefused inside LocalSandbox.submit().
+    bad_req = LocalSandboxRequest(website=_valid_website(authorization_attested=False))
+    with pytest.raises(JobRefused, match="website_authorization_not_attested"):
+        sandbox.submit(bad_req)
+
+    # Non-HTTPS URL also raises JobRefused inside LocalSandbox.submit().
+    http_req = LocalSandboxRequest(website=_valid_website(url="http://docs.example.com/start"))
+    with pytest.raises(JobRefused, match="website_url_must_be_https"):
+        sandbox.submit(http_req)
+
+    # Through the HTTP route, JobRefused is converted to a JSON error response naming the reason.
+    with client:
+        resp = client.post(
+            "/v1/jobs",
+            json={"website": _valid_website(authorization_attested=False)},
+        )
+    assert resp.status_code >= 400
+    assert "website_authorization_not_attested" in resp.text
+
+
+def test_sandbox_server_preflight_accepts_website_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    client, _sandbox = _sandbox_client_for_website(tmp_path, monkeypatch)
+    with client:
+        # 1. Public website without auth_secret_alias is immediately ready without checkout.
+        public_resp = client.post("/v1/preflight", json={"website": _valid_website()})
+        assert public_resp.status_code == 200, public_resp.text
+        public_data = public_resp.json()
+        assert public_data["source_kind"] == SourceKind.WEBSITE.value
+        assert public_data["source_label"] == "https://docs.example.com/start"
+        assert public_data["ready_to_submit"] is True
+        assert public_data["can_submit_for_authoring"] is True
+        assert public_data["checkout_required"] is False
+        assert public_data["credentials"]["requirements"] == []
+
+        # 2. Website with auth_secret_alias reports missing website_auth requirement until supplied.
+        authed_website = _valid_website(
+            auth_secret_alias="SITE_LOGIN",
+            capture_write_policy="sandbox_tenant",
+            target_is_test_tenant=True,
+        )
+        missing_resp = client.post("/v1/preflight", json={"website": authed_website})
+        assert missing_resp.status_code == 200, missing_resp.text
+        missing_data = missing_resp.json()
+        assert missing_data["source_kind"] == SourceKind.WEBSITE.value
+        assert missing_data["ready_to_submit"] is False
+        assert missing_data["can_submit_for_authoring"] is False
+        req_entry = missing_data["credentials"]["requirements"][0]
+        assert req_entry["id"] == "website_auth"
+        assert req_entry["environment_name"] == "SITE_LOGIN"
+        assert req_entry["status"] == "missing"
+
+        # 3. Supplying auth_secret_alias via environment_values marks website_auth configured.
+        configured_resp = client.post(
+            "/v1/preflight",
+            json={
+                "website": authed_website,
+                "environment_values": {
+                    "SITE_LOGIN": json.dumps({"username": "qa", "password": "pw"})
+                },
+            },
+        )
+        assert configured_resp.status_code == 200, configured_resp.text
+        configured_data = configured_resp.json()
+        assert configured_data["ready_to_submit"] is True
+        assert configured_data["can_submit_for_authoring"] is True
+        assert configured_data["credentials"]["requirements"][0]["status"] == "configured"
+
+        # 4. Invalid website payload on preflight returns 422.
+        invalid_resp = client.post(
+            "/v1/preflight",
+            json={"website": _valid_website(authorization_attested=False)},
+        )
+        assert invalid_resp.status_code == 422
+
+
+def test_sandbox_server_website_auth_secret_alias_mints_target_site_login_purpose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fi.simulate.runtime.spec import SecretPurpose
+
+    client, _sandbox = _sandbox_client_for_website(tmp_path, monkeypatch)
+    authed_website = _valid_website(
+        auth_secret_alias="SITE_LOGIN",
+        capture_write_policy="sandbox_tenant",
+        target_is_test_tenant=True,
+    )
+    with client:
+        response = client.post(
+            "/v1/jobs",
+            json={
+                "website": authed_website,
+                "scenario_count": 2,
+                "environment_values": {
+                    "SITE_LOGIN": json.dumps(
+                        {"username": "qa-user", "password": "SuperSecretLoginPw99!"}
+                    ),
+                    "OTHER_API_KEY": "provider-key-val",
+                },
+                "metadata": {"generic_harness_v1": True},
+            },
+        )
+    assert response.status_code == 200, response.text
+    job = HarnessJob.model_validate(response.json()["job"])
+    assert job.source.kind is SourceKind.WEBSITE
+    assert "SITE_LOGIN" in job.agent.secret_refs
+    assert (
+        job.agent.secret_refs["SITE_LOGIN"].purpose
+        == SecretPurpose.TARGET_SITE_LOGIN.value
+    )
+    assert job.agent.secret_refs["SITE_LOGIN"].purpose == "target_site_login"
+    assert job.agent.secret_refs["SITE_LOGIN"].manager == "platform-vault"
+    assert job.agent.secret_refs["OTHER_API_KEY"].purpose == "target_provider"
+    # Secret values must never leak into the serialized job response.
+    assert "SuperSecretLoginPw99!" not in response.text
+    assert "provider-key-val" not in response.text

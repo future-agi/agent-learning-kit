@@ -1251,11 +1251,24 @@ def _check_structural_fidelity(
         if actual_ax_raw is None:
             actual_ax_raw = render.get("actual_landmarks")
 
+        ref_landmarks_count = 0
+        actual_landmarks_count = (
+            len(_extract_ax_landmarks(actual_ax_raw))
+            if actual_ax_raw is not None
+            else 0
+        )
         if ref_ax_raw is not None:
             ref_landmarks = _extract_ax_landmarks(ref_ax_raw)
             actual_landmarks = _extract_ax_landmarks(actual_ax_raw)
+            ref_landmarks_count = len(ref_landmarks)
+            actual_landmarks_count = len(actual_landmarks)
             if ref_landmarks:
                 ax_recall = len(ref_landmarks & actual_landmarks) / len(ref_landmarks)
+            elif actual_landmarks:
+                # Fail closed: reference AX tree was explicitly loaded/supplied with 0
+                # landmarks (e.g. a failed getFullAXTree saved {"nodes": []}) while the
+                # actual rendered page has real landmarks.
+                ax_recall = 0.0
             else:
                 ax_recall = 1.0
         elif render.get("ax_landmark_recall") is not None:
@@ -1299,7 +1312,12 @@ def _check_structural_fidelity(
         if route_ok:
             routes_passed += 1
 
-        entry: dict[str, Any] = {"route": route_label, "passed": route_ok}
+        entry: dict[str, Any] = {
+            "route": route_label,
+            "passed": route_ok,
+            "reference_landmarks_count": ref_landmarks_count,
+            "actual_landmarks_count": actual_landmarks_count,
+        }
         if ax_recall is not None:
             entry["ax_landmark_recall"] = round(ax_recall, 4)
         if dhash_dist is not None:

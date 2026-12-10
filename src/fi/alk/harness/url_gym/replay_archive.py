@@ -251,17 +251,101 @@ class _InlineCspHashExtractor(HTMLParser):
             self._buffer = []
 
 
-def _lookup_valid_charset(raw: str | None) -> str | None:
+_WHATWG_WINDOWS_1252 = "whatwg-windows-1252"
+_WHATWG_WINDOWS_1252_UNDEFINED = frozenset({0x81, 0x8D, 0x8F, 0x90, 0x9D})
+_WHATWG_WINDOWS_1252_TABLE: tuple[str, ...] = tuple(
+    chr(b) if b in _WHATWG_WINDOWS_1252_UNDEFINED else bytes([b]).decode("cp1252")
+    for b in range(256)
+)
+_WHATWG_WINDOWS_1252_TRANS = str.maketrans(
+    {chr(b): _WHATWG_WINDOWS_1252_TABLE[b] for b in range(256)}
+)
+_WHATWG_WINDOWS_1252_LABELS = frozenset(
+    {
+        "ansi_x3.4-1968",
+        "ascii",
+        "cp1252",
+        "cp819",
+        "csisolatin1",
+        "ibm819",
+        "iso-8859-1",
+        "iso-ir-100",
+        "iso8859-1",
+        "iso88591",
+        "iso_8859-1",
+        "iso_8859-1:1987",
+        "l1",
+        "latin-1",
+        "latin1",
+        "us-ascii",
+        "windows-1252",
+        "x-cp1252",
+    }
+)
+_WHATWG_UTF8_LABELS = frozenset(
+    {
+        "unicode-1-1-utf-8",
+        "unicode11utf8",
+        "unicode20utf8",
+        "utf-8",
+        "utf8",
+        "x-unicode20utf8",
+    }
+)
+_WHATWG_UTF16LE_LABELS = frozenset(
+    {
+        "csunicode",
+        "iso-10646-ucs-2",
+        "ucs-2",
+        "unicode",
+        "unicodefeff",
+        "utf-16",
+        "utf-16le",
+        "utf-16-le",
+        "utf16",
+        "utf16le",
+    }
+)
+_WHATWG_UTF16BE_LABELS = frozenset(
+    {"unicodefffe", "utf-16be", "utf-16-be", "utf16be"}
+)
+
+
+def _decode_whatwg_windows_1252(raw: bytes) -> str:
+    """Decode bytes per WHATWG Encoding Standard windows-1252 (all 256 byte values defined)."""
+    return raw.decode("latin-1").translate(_WHATWG_WINDOWS_1252_TRANS)
+
+
+def _normalize_whatwg_charset(
+    raw: str | None, *, from_meta: bool = False
+) -> str | None:
     if not raw:
         return None
-    candidate = raw.strip().strip("\"'").lower()
+    candidate = raw.strip().strip("\"'").strip().lower()
     if not candidate:
         return None
+    if candidate in _WHATWG_WINDOWS_1252_LABELS:
+        return _WHATWG_WINDOWS_1252
+    if candidate in _WHATWG_UTF8_LABELS:
+        return "utf-8"
+    if candidate in _WHATWG_UTF16LE_LABELS:
+        return "utf-8" if from_meta else "utf-16-le"
+    if candidate in _WHATWG_UTF16BE_LABELS:
+        return "utf-8" if from_meta else "utf-16-be"
     try:
-        codecs.lookup(candidate)
+        info = codecs.lookup(candidate)
     except LookupError:
         return None
-    return candidate
+    norm_name = info.name.lower()
+    if norm_name in ("utf-16", "utf-16-le", "utf-16-be"):
+        if from_meta:
+            return "utf-8"
+        return "utf-16-le" if norm_name == "utf-16" else norm_name
+    if norm_name in ("utf-8", "utf-8-sig"):
+        return "utf-8"
+    if norm_name in ("iso8859-1", "ascii", "cp1252"):
+        return _WHATWG_WINDOWS_1252
+    return norm_name
 
 
 def _extract_header_charset(content_type: str | None) -> str | None:
@@ -271,7 +355,7 @@ def _extract_header_charset(content_type: str | None) -> str | None:
     if match is None:
         return None
     raw = match.group(1) or match.group(2) or match.group(3)
-    return _lookup_valid_charset(raw)
+    return _normalize_whatwg_charset(raw, from_meta=False)
 
 
 def _extract_meta_charset(html_body: bytes) -> str | None:
@@ -280,22 +364,24 @@ def _extract_meta_charset(html_body: bytes) -> str | None:
     if match is None:
         return None
     raw = match.group(1) or match.group(2) or match.group(3)
-    return _lookup_valid_charset(raw)
+    return _normalize_whatwg_charset(raw, from_meta=True)
 
 
 def _detect_html_charset(
     html_body: bytes,
     content_type: str | None = None,
 ) -> str:
-    header_cs = _extract_header_charset(content_type)
-    if header_cs:
-        return header_cs
+    # Per WHATWG Encoding/HTML standards: BOM sniffing ALWAYS takes precedence
+    # over HTTP Content-Type charset and <meta charset>.
     if html_body.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
     if html_body.startswith(b"\xff\xfe"):
         return "utf-16-le"
     if html_body.startswith(b"\xfe\xff"):
         return "utf-16-be"
+    header_cs = _extract_header_charset(content_type)
+    if header_cs:
+        return header_cs
     meta_cs = _extract_meta_charset(html_body)
     if meta_cs:
         return meta_cs
@@ -306,18 +392,30 @@ def _decode_html_for_csp(
     html_body: bytes,
     content_type: str | None = None,
 ) -> str:
-    """Decode HTML bytes using declared charset, BOM, or meta tag before CSP3 UTF-8 hashing."""
-    preferred = _detect_html_charset(html_body, content_type)
-    tried: list[str] = []
-    for charset in (preferred, "utf-8", "cp1252", "latin-1"):
-        if charset in tried:
-            continue
-        tried.append(charset)
-        try:
-            return html_body.decode(charset, errors="strict")
-        except UnicodeDecodeError:
-            continue
-    return html_body.decode("latin-1")
+    """Decode HTML bytes per WHATWG Encoding/HTML standards before CSP3 UTF-8 hashing."""
+    # 1. BOM sniffing FIRST (overrides HTTP Content-Type and <meta charset>).
+    if html_body.startswith(b"\xef\xbb\xbf"):
+        return html_body[3:].decode("utf-8", errors="replace")
+    if html_body.startswith(b"\xff\xfe"):
+        return html_body[2:].decode("utf-16-le", errors="replace")
+    if html_body.startswith(b"\xfe\xff"):
+        return html_body[2:].decode("utf-16-be", errors="replace")
+
+    # 2. HTTP Content-Type charset, else <meta> charset prescan, else default UTF-8.
+    charset = _extract_header_charset(content_type)
+    if not charset:
+        charset = _extract_meta_charset(html_body)
+    if not charset:
+        charset = "utf-8"
+
+    if charset == _WHATWG_WINDOWS_1252:
+        return _decode_whatwg_windows_1252(html_body)
+    if charset == "utf-8":
+        return html_body.decode("utf-8", errors="replace")
+    try:
+        return html_body.decode(charset, errors="replace")
+    except LookupError:
+        return html_body.decode("utf-8", errors="replace")
 
 
 def extract_inline_csp_hashes(

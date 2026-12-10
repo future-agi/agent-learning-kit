@@ -41,79 +41,12 @@ from .compile_replay import (
     build_url_gym_provenance,
     compile_replay_world,
 )
-from . import scrub
 from .contract import canonical_host_for_slug, synthesize_contract
 from .determinism import DEFAULT_LOCALE, DEFAULT_TIMEZONE
 from .explorer import Explorer
-from .scrub import assert_sealed_artifact_clean
+from .scrub import assert_sealed_artifact_clean, extract_credential_secret_values
 
 DEFAULT_HOSTED_SECRETS_PATH = Path("/run/futureagi/secrets.json")
-_GENERIC_CREDENTIAL_USERNAMES = frozenset(
-    {
-        "admin",
-        "administrator",
-        "root",
-        "user",
-        "test",
-        "demo",
-        "guest",
-        "info",
-        "support",
-        "system",
-        "owner",
-        "staff",
-        "member",
-        "operator",
-        "default",
-        "anonymous",
-    }
-)
-
-
-def _extract_credential_secret_values(
-    auth_credential: Mapping[str, Any] | None,
-) -> list[str]:
-    """Delegate to ``scrub.extract_credential_secret_values`` (SSOT) with a matching fallback."""
-    if not isinstance(auth_credential, Mapping):
-        return []
-    extractor = getattr(scrub, "extract_credential_secret_values", None)
-    if callable(extractor):
-        return [str(v) for v in extractor(auth_credential) if isinstance(v, str) and v]
-
-    out: list[str] = []
-
-    def _add(val: Any) -> None:
-        if isinstance(val, str) and val and val not in out:
-            out.append(val)
-
-    username = auth_credential.get("username")
-    if (
-        isinstance(username, str)
-        and len(username.strip()) >= 4
-        and username.strip().lower() not in _GENERIC_CREDENTIAL_USERNAMES
-    ):
-        _add(username)
-    for key in (
-        "password",
-        "token",
-        "api_key",
-        "secret",
-        "access_token",
-        "session_token",
-        "bearer",
-    ):
-        _add(auth_credential.get(key))
-    cookies = auth_credential.get("cookies")
-    if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
-        for item in cookies:
-            if isinstance(item, Mapping):
-                _add(item.get("value"))
-    for nested_key in ("local_storage", "headers"):
-        nested = auth_credential.get(nested_key)
-        if isinstance(nested, Mapping):
-            for val in nested.values():
-                _add(val)
-    return out
 
 
 @dataclass(frozen=True)
@@ -329,7 +262,7 @@ def _resolve_website_secrets(
                 f"auth secret {auth_alias!r} must be a non-empty JSON object",
             )
         auth_credential = dict(parsed_auth)
-        for item in _extract_credential_secret_values(auth_credential):
+        for item in extract_credential_secret_values(auth_credential):
             _record_secret(item)
 
     return ResolvedWebsiteSecrets(

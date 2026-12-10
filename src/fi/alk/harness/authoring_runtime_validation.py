@@ -1177,74 +1177,10 @@ def _resolve_url_gym_blueprint_root(
     return first_with_bp or first_with_ref or first_dir
 
 
-_GENERIC_CREDENTIAL_USERNAMES = frozenset(
-    {
-        "admin",
-        "administrator",
-        "root",
-        "user",
-        "test",
-        "demo",
-        "guest",
-        "info",
-        "support",
-        "system",
-        "owner",
-        "staff",
-        "member",
-        "operator",
-        "default",
-        "anonymous",
-    }
-)
-
-
-def _extract_credential_secret_values(doc: Mapping[str, Any]) -> list[str]:
-    """Delegate to ``url_gym.scrub.extract_credential_secret_values`` (SSOT) with a matching fallback."""
-    from .url_gym import scrub as _scrub_mod
-
-    extractor = getattr(_scrub_mod, "extract_credential_secret_values", None)
-    if callable(extractor):
-        return [str(v) for v in extractor(doc) if isinstance(v, str) and v]
-
-    out: list[str] = []
-
-    def _add(val: Any) -> None:
-        if isinstance(val, str) and val and val not in out:
-            out.append(val)
-
-    username = doc.get("username")
-    if (
-        isinstance(username, str)
-        and len(username.strip()) >= 4
-        and username.strip().lower() not in _GENERIC_CREDENTIAL_USERNAMES
-    ):
-        _add(username)
-    for key in (
-        "password",
-        "token",
-        "api_key",
-        "secret",
-        "access_token",
-        "session_token",
-        "bearer",
-    ):
-        _add(doc.get(key))
-    cookies = doc.get("cookies")
-    if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
-        for item in cookies:
-            if isinstance(item, Mapping):
-                _add(item.get("value"))
-    for nested_key in ("local_storage", "headers"):
-        nested = doc.get(nested_key)
-        if isinstance(nested, Mapping):
-            for val in nested.values():
-                _add(val)
-    return out
-
-
 def _extract_secret_strings(raw_value: Any) -> list[str]:
     """Extract raw and structured credential secret strings via the SSOT extractor."""
+    from .url_gym.scrub import extract_credential_secret_values
+
     out: list[str] = []
 
     def _add(val: Any) -> None:
@@ -1252,7 +1188,7 @@ def _extract_secret_strings(raw_value: Any) -> list[str]:
             out.append(val)
 
     if isinstance(raw_value, Mapping):
-        for item in _extract_credential_secret_values(raw_value):
+        for item in extract_credential_secret_values(raw_value):
             _add(item)
     elif isinstance(raw_value, str) and raw_value:
         stripped = raw_value.strip()
@@ -1262,11 +1198,18 @@ def _extract_secret_strings(raw_value: Any) -> list[str]:
             except ValueError:
                 parsed = None
             if isinstance(parsed, Mapping):
-                for item in _extract_credential_secret_values(parsed):
+                for item in extract_credential_secret_values(parsed):
                     _add(item)
                 return out
         _add(raw_value)
     return out
+
+
+def _secret_ref_key(ref: Any) -> str:
+    if ref is None:
+        return ""
+    raw = ref.get("key") if isinstance(ref, Mapping) else getattr(ref, "key", None)
+    return str(raw or "").strip()
 
 
 def _resolve_url_gym_secret_values(
@@ -1275,10 +1218,21 @@ def _resolve_url_gym_secret_values(
     resolved_secrets: Mapping[str, Any] | None = None,
     secrets_path: Path | None = None,
     url_gym_meta: Mapping[str, Any] | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
-    """Resolve declared ``TARGET_SITE_LOGIN`` / ``BROWSER_PROVIDER`` secret values for leak scanning."""
+    """Resolve declared ``TARGET_SITE_LOGIN`` / ``BROWSER_PROVIDER`` secret values for leak scanning.
+
+    Aligns lookup priority with ``url_gym.pipeline._resolve_website_secrets``:
+    checks ``resolved_secrets``, mounted secrets files (``DEFAULT_HOSTED_SECRETS_PATH``
+    overlaid by ``secrets_path``), ``job.secret_resolver``, and ``runtime_configuration_value``
+    by both ``alias`` and ``ref.key`` — while never reading raw host ``os.environ`` in hosted mode.
+    """
     from .bundle_v2 import SecretPurpose
-    from .secrets import SecretResolutionError, resolve_worker_secrets
+    from .secrets import (
+        RUNTIME_CONFIGURATION_NAMES_ENV,
+        runtime_configuration_value,
+    )
+    from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH
 
     target_purposes = frozenset(
         {
@@ -1304,27 +1258,56 @@ def _resolve_url_gym_secret_values(
     website = getattr(getattr(job, "source", None), "website", None)
     auth_alias = getattr(website, "auth_secret_alias", None)
     if isinstance(auth_alias, str) and auth_alias.strip():
-        declared_refs.setdefault(auth_alias.strip(), None)
+        cleaned_auth = auth_alias.strip()
+        if cleaned_auth not in declared_refs:
+            declared_refs[cleaned_auth] = (
+                raw_refs.get(cleaned_auth) if isinstance(raw_refs, Mapping) else None
+            )
 
     file_secrets: dict[str, Any] = {}
-    if secrets_path is not None and secrets_path.is_file():
-        try:
-            loaded = json.loads(secrets_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, Mapping):
-                file_secrets = dict(loaded)
-        except (OSError, ValueError):
-            file_secrets = {}
+    candidate_paths: list[Path] = [DEFAULT_HOSTED_SECRETS_PATH]
+    if secrets_path is not None:
+        candidate_paths.append(Path(secrets_path))
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    file_secrets.update(loaded)
+            except (OSError, ValueError):
+                continue
+
+    env_source: Mapping[str, str] = (
+        environment if environment is not None else os.environ
+    )
+    exec_mode = getattr(job, "execution", None)
+    exec_val = str(getattr(exec_mode, "value", exec_mode) or "").strip().lower()
+    is_hosted = exec_val == "hosted" or RUNTIME_CONFIGURATION_NAMES_ENV in env_source
+    if is_hosted and RUNTIME_CONFIGURATION_NAMES_ENV not in env_source:
+        runtime_env: Mapping[str, str] = {
+            **env_source,
+            RUNTIME_CONFIGURATION_NAMES_ENV: "",
+        }
+    else:
+        runtime_env = env_source
 
     resolver = getattr(job, "secret_resolver", None)
     collected: list[str] = []
 
     for alias, ref in declared_refs.items():
+        ref_key = _secret_ref_key(ref)
         val: Any = None
-        if isinstance(resolved_secrets, Mapping) and alias in resolved_secrets:
-            val = resolved_secrets.get(alias)
-        elif alias in file_secrets:
-            val = file_secrets.get(alias)
-        elif callable(resolver):
+        if isinstance(resolved_secrets, Mapping):
+            if alias in resolved_secrets and resolved_secrets.get(alias):
+                val = resolved_secrets.get(alias)
+            elif ref_key and ref_key in resolved_secrets and resolved_secrets.get(ref_key):
+                val = resolved_secrets.get(ref_key)
+        if not val:
+            if alias in file_secrets and file_secrets.get(alias):
+                val = file_secrets.get(alias)
+            elif ref_key and ref_key in file_secrets and file_secrets.get(ref_key):
+                val = file_secrets.get(ref_key)
+        if not val and callable(resolver):
             try:
                 val = resolver(alias)
             except TypeError:
@@ -1334,22 +1317,21 @@ def _resolve_url_gym_secret_values(
                     val = None
             except Exception:  # noqa: BLE001
                 val = None
-        elif ref is not None and getattr(ref, "manager", None) in {
-            "env",
-            "environment",
-            "futureagi",
-            "mounted",
-        }:
-            if getattr(ref, "manager", None) == "env":
-                key_name = getattr(ref, "key", None)
-                if isinstance(key_name, str) and key_name:
-                    val = os.environ.get(key_name)
-            else:
+            if not val and ref_key and ref_key != alias:
                 try:
-                    resolved_map = resolve_worker_secrets({alias: ref})
-                    val = resolved_map.get(alias)
-                except SecretResolutionError:
+                    val = resolver(ref_key)
+                except Exception:  # noqa: BLE001
                     val = None
+        if not val:
+            from_runtime = runtime_configuration_value(alias, environment=runtime_env)
+            if from_runtime:
+                val = from_runtime
+            elif ref_key:
+                from_ref_runtime = runtime_configuration_value(
+                    ref_key, environment=runtime_env
+                )
+                if from_ref_runtime:
+                    val = from_ref_runtime
         if val is not None:
             collected.extend(_extract_secret_strings(val))
 

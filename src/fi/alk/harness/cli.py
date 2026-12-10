@@ -1557,7 +1557,10 @@ async def _auto(args: argparse.Namespace) -> int:
                     secrets_path=secrets_path,
                 )
             except (CaptureFailureError, ReleaseError) as exc:
-                print(f"\nautomatic run stopped: {exc}", file=sys.stderr)
+                from .outbound import redact_outbound_text
+
+                safe_msg = redact_outbound_text(str(exc))
+                print(f"\nautomatic run stopped: {safe_msg}", file=sys.stderr)
                 return EXIT_REFUSED
             except (ValueError, RuntimeError) as exc:
                 msg = str(exc)
@@ -1566,9 +1569,14 @@ async def _auto(args: argparse.Namespace) -> int:
                         "url_gym_mode_infeasible:",
                         "website_capture_requires_remote_browser:",
                         "website_auth_secret_",
+                        "website_provider_secret_",
+                        "undeclared_secret_alias:",
                     )
                 ):
-                    print(f"\nautomatic run stopped: {msg}", file=sys.stderr)
+                    from .outbound import redact_outbound_text
+
+                    safe_msg = redact_outbound_text(msg)
+                    print(f"\nautomatic run stopped: {safe_msg}", file=sys.stderr)
                     return EXIT_REFUSED
                 raise
             from .browser_environment import refuse_saved_contract

@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import stat
@@ -40,6 +41,29 @@ MIN_INLINE_SECRET_LEN = 8
 _GENERIC_SHORT_ROUTE_WORDS = frozenset(
     {"admin", "user", "test", "demo", "guest", "root", "staff", "login"}
 )
+_GENERIC_BOOL_FLAG_WORDS = frozenset({"true", "false", "null", "none"})
+_GENERIC_COOKIE_WORDS = frozenset(
+    {
+        "true",
+        "false",
+        "dark",
+        "light",
+        "null",
+        "none",
+        "auto",
+        "enabled",
+        "disabled",
+        "accepted",
+        "declined",
+        "essential",
+        "necessary",
+        "functional",
+        "analytics",
+        "standard",
+        "default",
+        "english",
+    }
+)
 _PAGINATION_KEY_NAMES = frozenset(
     {
         "page_token",
@@ -52,27 +76,52 @@ _PAGINATION_KEY_NAMES = frozenset(
 )
 _SENSITIVE_NUMERIC_KEYS = frozenset(
     {
-        "cvv",
-        "cvc",
-        "cvv2",
-        "cvc2",
-        "cid",
-        "pin",
-        "otp",
-        "totp",
-        "hotp",
-        "mfa",
-        "mfa_code",
-        "otp_code",
-        "verification_code",
-        "security_code",
-        "card_code",
+        # Card / CVV / PCI fields
         "card_number",
         "cardnumber",
         "card_num",
+        "cc_num",
+        "ccnum",
         "cc_number",
         "credit_card",
         "pan",
+        "primary_account_number",
+        "cvv",
+        "cvv2",
+        "cvc",
+        "cvc2",
+        "cid",
+        "security_code",
+        "card_code",
+        "card_security_code",
+        "verification_value",
+        # OTP / PIN / 2FA / MFA fields
+        "otp",
+        "otp_code",
+        "one_time_code",
+        "onetimecode",
+        "one_time_password",
+        "onetimepassword",
+        "pin",
+        "pin_code",
+        "pincode",
+        "passcode",
+        "sms_code",
+        "smscode",
+        "two_factor_code",
+        "twofactorcode",
+        "2fa_code",
+        "2_fa_code",
+        "mfa",
+        "mfa_code",
+        "totp",
+        "totp_code",
+        "hotp",
+        "verification_code",
+        "auth_code",
+        "login_code",
+        "security_pin",
+        # Tax ID / general credential fields
         "ssn",
         "social_security",
         "social_security_number",
@@ -81,23 +130,31 @@ _SENSITIVE_NUMERIC_KEYS = frozenset(
         "password",
         "passwd",
         "pwd",
-        "passcode",
         "api_key",
         "apikey",
         "access_token",
         "refresh_token",
         "session_token",
         "auth_token",
-        "auth_code",
     }
 )
 _SENSITIVE_NUMERIC_SUFFIXES = (
     "_cvv",
     "_cvc",
     "_cvv2",
+    "_cvc2",
     "_pin",
+    "_pin_code",
     "_otp",
+    "_otp_code",
+    "_one_time_code",
+    "_one_time_password",
+    "_sms_code",
+    "_two_factor_code",
+    "_2fa_code",
+    "_mfa_code",
     "_totp",
+    "_totp_code",
     "_ssn",
     "_secret",
     "_token",
@@ -105,11 +162,21 @@ _SENSITIVE_NUMERIC_SUFFIXES = (
     "_passwd",
     "_passcode",
     "_security_code",
+    "_card_code",
+    "_card_security_code",
     "_verification_code",
+    "_verification_value",
+    "_auth_code",
+    "_login_code",
     "_card_number",
+    "_cc_number",
+    "_cc_num",
+    "_primary_account_number",
     "_api_key",
 )
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_KEY_SEP_RE = re.compile(r"[-\s]+")
 _DEFAULT_SCAN_CHUNK_BYTES = 256 * 1024
 _MAX_GZIP_SCAN_BYTES = 64 * 1024 * 1024
 _GZIP_MAGIC = b"\x1f\x8b"
@@ -251,18 +318,35 @@ _B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 
 
 def _is_generic_short_word(value: str) -> bool:
-    """Return True for short (< 8 char) generic route/UI words that would corrupt paths like ``/admin/panel``."""
-    return (
-        len(value) < MIN_INLINE_SECRET_LEN
-        and value.strip().lower() in _GENERIC_SHORT_ROUTE_WORDS
+    """Return True for short (< 8 char) generic route/boolean words that would corrupt paths or JS."""
+    lowered = value.strip().lower()
+    return len(value) < MIN_INLINE_SECRET_LEN and (
+        lowered in _GENERIC_SHORT_ROUTE_WORDS or lowered in _GENERIC_BOOL_FLAG_WORDS
     )
+
+
+def _is_generic_bool_flag(value: str) -> bool:
+    """Return True for generic boolean/null sentinel values (e.g. ``true``, ``false``, ``null``)."""
+    return value.strip().lower() in _GENERIC_BOOL_FLAG_WORDS
+
+
+def _is_generic_cookie_word(value: str) -> bool:
+    """Return True for common preference/consent cookie flag values (e.g. ``true``, ``dark``)."""
+    return value.strip().lower() in _GENERIC_COOKIE_WORDS
+
+
+def _normalize_sensitive_key(key: str) -> str:
+    """Normalize camelCase/PascalCase/kebab-case/snake_case keys to lower snake_case."""
+    step1 = _CAMEL_ACRONYM_RE.sub(r"\1_\2", key.strip())
+    step2 = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", step1)
+    return _KEY_SEP_RE.sub("_", step2).lower()
 
 
 def _is_sensitive_numeric_key(key: str) -> bool:
     """Return True when a JSON key names PCI/OTP/credential material (excluding pagination tokens)."""
     if not key:
         return False
-    norm = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key.strip()).replace("-", "_").lower()
+    norm = _normalize_sensitive_key(key)
     if norm in _PAGINATION_KEY_NAMES:
         return False
     if norm in _SENSITIVE_NUMERIC_KEYS:
@@ -275,19 +359,52 @@ def extract_credential_secret_values(
 ) -> tuple[str, ...]:
     """SSOT extraction of credential secret values shared by capture, compile, and runtime scanning.
 
-    Includes ``password``, ``cookies[].value``, ``local_storage`` (and ``headers``) values, and
-    other secret fields of length >= ``MIN_SCAN_SECRET_LEN`` (4). Includes ``username`` when length
-    >= 4 EXCEPT short (< 8 char) generic route words (e.g. ``admin``, ``user``, ``test``) so raw
-    substring scrubbing never corrupts paths like ``/admin/panel`` and compile/runtime scanners
-    always agree on the exact same secret list.
+    - Explicit secret fields (``password``, ``token``, ``api_key``, ``secret``, ``access_token``,
+      ``refresh_token``, ``session_token``, ``bearer``, ``authorization``, and non-cookie
+      ``headers``) are registered when length >= ``MIN_SCAN_SECRET_LEN`` (4) and not a generic
+      boolean/null flag (``true``/``false``/``null``/``none``).
+    - ``username`` is registered when length >= 4 EXCEPT short (< 8 char) generic route/flag words
+      (e.g. ``admin``, ``user``, ``test``) so raw substring scrubbing never corrupts paths like
+      ``/admin/panel``.
+    - Cookie values (``cookies[].value``, ``cookie_header``, and ``headers["Cookie"]``) and
+      ``local_storage`` values are ONLY registered for global inline body scrubbing when length
+      >= ``MIN_INLINE_SECRET_LEN`` (8) AND not a generic preference/consent flag word (e.g.
+      ``true``, ``dark``, ``accepted``, ``essential``), preventing preference cookies from
+      corrupting HTML/JS bodies while ``Cookie:``/``Set-Cookie:`` HTTP headers remain
+      unconditionally scrubbed by header scrubbing.
     """
     if not isinstance(auth_credential, Mapping):
         return ()
     out: list[str] = []
 
-    def _add(val: Any) -> None:
-        if isinstance(val, str) and len(val) >= MIN_SCAN_SECRET_LEN:
+    def _add_secret(val: Any) -> None:
+        if (
+            isinstance(val, str)
+            and len(val) >= MIN_SCAN_SECRET_LEN
+            and not _is_generic_bool_flag(val)
+        ):
             out.append(val)
+
+    def _add_cookie_value(val: Any) -> None:
+        if (
+            isinstance(val, str)
+            and len(val) >= MIN_INLINE_SECRET_LEN
+            and not _is_generic_cookie_word(val)
+        ):
+            out.append(val)
+
+    def _add_cookie_header(raw_header: Any) -> None:
+        if not isinstance(raw_header, str):
+            return
+        for chunk in raw_header.split(";"):
+            part = chunk.strip()
+            if not part:
+                continue
+            if "=" in part:
+                _cname, cval = part.split("=", 1)
+                _add_cookie_value(cval.strip())
+            else:
+                _add_cookie_value(part)
 
     username = auth_credential.get("username")
     if (
@@ -303,22 +420,33 @@ def extract_credential_secret_values(
         "api_key",
         "secret",
         "access_token",
+        "refresh_token",
         "session_token",
         "bearer",
+        "authorization",
     ):
-        _add(auth_credential.get(key))
+        _add_secret(auth_credential.get(key))
 
     cookies = auth_credential.get("cookies")
     if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
         for item in cookies:
             if isinstance(item, Mapping):
-                _add(item.get("value"))
+                _add_cookie_value(item.get("value"))
 
-    for nested_key in ("local_storage", "headers"):
-        nested = auth_credential.get(nested_key)
-        if isinstance(nested, Mapping):
-            for val in nested.values():
-                _add(val)
+    _add_cookie_header(auth_credential.get("cookie_header"))
+
+    local_storage = auth_credential.get("local_storage")
+    if isinstance(local_storage, Mapping):
+        for val in local_storage.values():
+            _add_cookie_value(val)
+
+    headers = auth_credential.get("headers")
+    if isinstance(headers, Mapping):
+        for hk, val in headers.items():
+            if str(hk).strip().lower() == "cookie":
+                _add_cookie_header(val)
+            else:
+                _add_secret(val)
 
     return tuple(dict.fromkeys(out))
 
@@ -832,13 +960,18 @@ class ScrubContext:
             }
         if isinstance(node, list):
             return [self.scrub_json_value(item, key=key) for item in node]
-        if isinstance(node, int) and not isinstance(node, bool):
-            digits = str(abs(node))
-            if 13 <= len(digits) <= 19 and _passes_luhn(digits):
-                with self._lock:
-                    return self._card_placeholder_unlocked(digits)
+        if isinstance(node, (int, float)) and not isinstance(node, bool):
+            is_int_value = isinstance(node, int) or (
+                math.isfinite(node) and node.is_integer()
+            )
+            if is_int_value:
+                digits = str(abs(int(node)))
+                if 13 <= len(digits) <= 19 and _passes_luhn(digits):
+                    with self._lock:
+                        return self._card_placeholder_unlocked(digits)
             if key and (_is_sensitive_numeric_key(key) or named_secret(key, node)):
-                return self.secret_placeholder(str(node))
+                canon = str(int(node)) if is_int_value else str(node)
+                return self.secret_placeholder(canon)
             return node
         # Keep benign JSON numbers (int/float), booleans, and None untouched so IDs,
         # timestamps, and numeric metrics are never converted into strings.

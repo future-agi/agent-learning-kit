@@ -590,3 +590,155 @@ def test_assert_sealed_artifact_clean_adversarial_encodings_and_fail_closed(
     with pytest.raises(ReleaseError) as io_exc:
         assert_sealed_artifact_clean(io_dir, ("Hunter2Secret",))
     assert io_exc.value.code == "url_gym_secret_leak"
+
+
+def test_short_or_generic_cookie_values_do_not_corrupt_html_js_bodies() -> None:
+    """NEW-1: Short/generic preference cookies must not corrupt HTML/JS while headers & long tokens stay scrubbed."""
+    cred_cookies = {
+        "cookies": [
+            {"name": "consent", "value": "true"},
+            {"name": "theme", "value": "dark"},
+            {"name": "prefs", "value": "essential"},
+            {"name": "banner", "value": "accepted"},
+            {"name": "short_tok", "value": "abc1234"},  # < 8 chars
+            {"name": "session", "value": "sess_secret_token_abc12345"},
+        ],
+        "local_storage": {
+            "theme": "dark",
+            "consent": "true",
+            "auth_blob": "ls_session_token_xyz98765",
+        },
+        "refresh_token": "r!9z",
+        "authorization": "a!8y",
+        "token": "true",  # generic boolean flag excluded
+    }
+    secrets = extract_credential_secret_values(cred_cookies)
+    assert "true" not in secrets
+    assert "dark" not in secrets
+    assert "essential" not in secrets
+    assert "accepted" not in secrets
+    assert "abc1234" not in secrets
+    assert "sess_secret_token_abc12345" in secrets
+    assert "ls_session_token_xyz98765" in secrets
+    assert "r!9z" in secrets
+    assert "a!8y" in secrets
+
+    # cookie_header and headers["Cookie"] apply the exact same cookie filter.
+    header_secrets = extract_credential_secret_values(
+        {
+            "cookie_header": "consent=true; theme=dark; mode=disabled; session=sess_secret_token_abc12345",
+            "headers": {
+                "Cookie": "lang=english; banner=declined; sid=header_sess_secret_98765",
+            },
+        }
+    )
+    assert header_secrets == ("sess_secret_token_abc12345", "header_sess_secret_98765")
+
+    ctx = ScrubContext(secret_values=secrets)
+    html_doc = (
+        '<script>var ok=true; var tok="sess_secret_token_abc12345";</script>'
+        '<div class="dark">essential accepted</div>'
+    )
+    scrubbed_html = scrub_body_bytes(
+        html_doc.encode("utf-8"), "text/html; charset=utf-8", ctx
+    ).decode("utf-8")
+    assert "<script>var ok=true;" in scrubbed_html
+    assert '<div class="dark">essential accepted</div>' in scrubbed_html
+    assert "sess_secret_token_abc12345" not in scrubbed_html
+    assert "alk_sim_secret_" in scrubbed_html
+
+    # Cookie: and Set-Cookie: HTTP headers remain unconditionally scrubbed.
+    scrubbed_req_headers = scrub_exchange_headers(
+        {"Cookie": "consent=true; theme=dark; session=sess_secret_token_abc12345"},
+        ctx,
+        is_response=False,
+    )
+    assert "consent=true" not in scrubbed_req_headers["Cookie"]
+    assert "theme=dark" not in scrubbed_req_headers["Cookie"]
+    assert "sess_secret_token_abc12345" not in scrubbed_req_headers["Cookie"]
+    assert "consent=alk_sim_session_" in scrubbed_req_headers["Cookie"]
+    assert "theme=alk_sim_session_" in scrubbed_req_headers["Cookie"]
+    assert "session=alk_sim_session_" in scrubbed_req_headers["Cookie"]
+
+
+def test_scrub_json_otp_pin_2fa_camel_case_and_float_values() -> None:
+    """N-P1-8: OTP/PIN/2FA camelCase/snake_case/kebab-case keys and float values must be scrubbed."""
+    ctx = ScrubContext()
+    payload = {
+        "one_time_code": 654321,
+        "pin_code": 1111,
+        "oneTimeCode": 987654,
+        "smsCode": 445566,
+        "twoFactorCode": 112233,
+        "cvv": 123.0,
+        "nested": {
+            "one_time_code": 654321.0,
+            "two-factor-code": "778899",
+            "2fa_code": 334455,
+            "securityPin": 2468,
+            "cardSecurityCode": 321,
+            "verificationValue": 456.0,
+            "loginCode": 889900,
+            "totpCode": 112244,
+            "cc_num": "4111-1111-1111-1111",
+            "primaryAccountNumber": 4532015112830366,
+            "oneTimePassword": "otp-str-99",
+        },
+        # Booleans under sensitive keys are not coerced to strings.
+        "otp": True,
+        "mfa_code": False,
+        # Benign numbers remain strictly numeric.
+        "page": 1,
+        "id": 123456,
+        "count": 42,
+        "price": 19.99,
+        "status_code": 200,
+        "zip_code": 94107,
+    }
+    scrubbed = json.loads(
+        scrub_body_bytes(
+            json.dumps(payload).encode("utf-8"), "application/json", ctx
+        ).decode("utf-8")
+    )
+
+    for top_key, forbidden in (
+        ("one_time_code", "654321"),
+        ("pin_code", "1111"),
+        ("oneTimeCode", "987654"),
+        ("smsCode", "445566"),
+        ("twoFactorCode", "112233"),
+        ("cvv", "123"),
+    ):
+        assert isinstance(scrubbed[top_key], str), top_key
+        assert forbidden not in scrubbed[top_key], top_key
+        assert scrubbed[top_key].startswith("alk_sim_secret_"), top_key
+
+    nested = scrubbed["nested"]
+    # Integer 654321 and float 654321.0 share the same canonical deterministic placeholder.
+    assert nested["one_time_code"] == scrubbed["one_time_code"]
+    for nested_key, forbidden in (
+        ("two-factor-code", "778899"),
+        ("2fa_code", "334455"),
+        ("securityPin", "2468"),
+        ("cardSecurityCode", "321"),
+        ("verificationValue", "456"),
+        ("loginCode", "889900"),
+        ("totpCode", "112244"),
+        ("oneTimePassword", "otp-str-99"),
+    ):
+        assert isinstance(nested[nested_key], str), nested_key
+        assert forbidden not in nested[nested_key], nested_key
+        assert nested[nested_key].startswith("alk_sim_secret_"), nested_key
+
+    assert nested["cc_num"].startswith("XXXX-XXXX-XXXX-")
+    assert nested["primaryAccountNumber"].startswith("XXXX-XXXX-XXXX-")
+
+    # Booleans and benign numbers preserved cleanly.
+    assert scrubbed["otp"] is True
+    assert scrubbed["mfa_code"] is False
+    assert scrubbed["page"] == 1 and type(scrubbed["page"]) is int
+    assert scrubbed["id"] == 123456 and type(scrubbed["id"]) is int
+    assert scrubbed["count"] == 42 and type(scrubbed["count"]) is int
+    assert scrubbed["price"] == 19.99 and type(scrubbed["price"]) is float
+    assert scrubbed["status_code"] == 200 and type(scrubbed["status_code"]) is int
+    assert scrubbed["zip_code"] == 94107 and type(scrubbed["zip_code"]) is int

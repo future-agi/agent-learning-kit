@@ -386,6 +386,68 @@ def test_inline_csp_hash_extractor_normalizes_crlf_and_cr_to_lf() -> None:
     assert extract_inline_csp_hashes(cr_html) == lf_hashes
 
 
+def _csp_sha256(text: str) -> str:
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return f"'sha256-{base64.b64encode(digest).decode('ascii')}'"
+
+
+def test_inline_csp_hash_extractor_whatwg_charset_bom_and_windows_1252() -> None:
+    """NEW-2 / P1-16: HTML decoding for CSP hashes matches WHATWG Encoding + Chromium byte-for-byte."""
+    # 1. ISO-8859-1 maps to WHATWG windows-1252 (0x93 -> U+201C, 0x80 -> U+20AC, NOT Python latin-1).
+    iso_html = b'<html><head><script>var s = "\x93\x80";</script></head></html>'
+    iso_scripts, _ = extract_inline_csp_hashes(
+        iso_html, content_type="text/html; charset=ISO-8859-1"
+    )
+    assert iso_scripts == [_csp_sha256('var s = "\u201c\u20ac";')]
+    assert iso_scripts != [_csp_sha256('var s = "\x93\x80";')]
+
+    # 2. windows-1252 undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) decode as U+0081..U+009D without error.
+    undef_html = b'<html><head><script>var u = "\x81\x8d\x8f\x90\x9d";</script></head></html>'
+    undef_scripts, _ = extract_inline_csp_hashes(
+        undef_html, content_type="text/html; charset=windows-1252"
+    )
+    assert undef_scripts == [_csp_sha256('var u = "\u0081\u008d\u008f\u0090\u009d";')]
+
+    # 3. BOM sniffing takes precedence over HTTP Content-Type charset (UTF-8 BOM beats windows-1252).
+    bom_utf8_html = (
+        b'\xef\xbb\xbf<html><head><script>var cur = "\xe2\x82\xac";</script></head></html>'
+    )
+    bom_scripts, _ = extract_inline_csp_hashes(
+        bom_utf8_html, content_type="text/html; charset=windows-1252"
+    )
+    assert bom_scripts == [_csp_sha256('var cur = "\u20ac";')]
+
+    # UTF-16LE BOM beats Content-Type: text/html; charset=utf-8.
+    bom_utf16le_html = b"\xff\xfe" + '<html><head><script>var p = "€";</script></head></html>'.encode(
+        "utf-16-le"
+    )
+    bom16_scripts, _ = extract_inline_csp_hashes(
+        bom_utf16le_html, content_type="text/html; charset=utf-8"
+    )
+    assert bom16_scripts == [_csp_sha256('var p = "€";')]
+
+    # 4. <meta charset="utf-16"> on UTF-8 bytes without BOM or HTTP charset -> decoded as UTF-8 per WHATWG HTML.
+    meta_utf16_html = (
+        '<html><head><meta charset="utf-16"><script>var m = "€";</script></head></html>'.encode(
+            "utf-8"
+        )
+    )
+    meta16_scripts, _ = extract_inline_csp_hashes(meta_utf16_html)
+    assert meta16_scripts == [_csp_sha256('var m = "€";')]
+
+    # 5. UTF-8 page (default OR declared charset=utf-8) with invalid UTF-8 byte 0xff -> U+FFFD (NOT cp1252 ÿ).
+    bad_utf8_html = b'<html><head><script>var x = "\xff";</script></head></html>'
+    expected_fffd = [_csp_sha256('var x = "\ufffd";')]
+    wrong_cp1252 = [_csp_sha256('var x = "\u00ff";')]
+    default_scripts, _ = extract_inline_csp_hashes(bad_utf8_html)
+    declared_scripts, _ = extract_inline_csp_hashes(
+        bad_utf8_html, content_type="text/html; charset=utf-8"
+    )
+    assert default_scripts == expected_fffd
+    assert declared_scripts == expected_fffd
+    assert default_scripts != wrong_cp1252
+
+
 def test_archive_writer_produces_byte_identical_sqlite_and_pack_regardless_of_order(
     tmp_path: Path,
 ) -> None:
