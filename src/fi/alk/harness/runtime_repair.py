@@ -2013,8 +2013,8 @@ _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
 )
 _SOURCE_ORIGIN_HEADERS = frozenset({"origin", "referer"})
 _SOURCE_ORIGIN_HEADER_PATTERNS = {
-    "origin": re.compile(r"(?<![A-Za-z])origins?(?![A-Za-z])", re.I),
-    "referer": re.compile(r"(?<![A-Za-z])referr?er(?![A-Za-z])", re.I),
+    "origin": re.compile(r"(?<![A-Za-z])origins?(?![A-Za-z])", re.IGNORECASE),
+    "referer": re.compile(r"(?<![A-Za-z])referr?er(?![A-Za-z])", re.IGNORECASE),
 }
 
 
@@ -2080,6 +2080,7 @@ def _source_origin_header_patch(
     for header_name, value in added:
         if (
             not value
+            or not value.isascii()
             or "{{" in value
             or "}}" in value
             or "\\" in value
@@ -2107,16 +2108,13 @@ def _source_origin_header_patch(
             parsed.fragment
             or "#" in value
             or not value.startswith(origin_literal)
-            or (len(value) > len(origin_literal) and value[len(origin_literal)] not in {"/", "?"})
         ):
             raise ValueError("runtime_repair_origin_header_invalid")
         origin_pat = re.compile(
             r"(?<![A-Za-z])" + re.escape(origin_literal) + r"(?![0-9A-Za-z.:@-])"
         )
         header_pat = _SOURCE_ORIGIN_HEADER_PATTERNS[header_lower]
-        if not any(origin_pat.search(text) for text in texts) or not any(
-            header_pat.search(text) for text in texts
-        ):
+        if not any(origin_pat.search(text) and header_pat.search(text) for text in texts):
             raise ValueError("runtime_repair_origin_header_evidence_required")
     return True
 
@@ -4123,7 +4121,7 @@ When a native HTTP server rejects requests with 403 due to a missing or untruste
 (CORS/CSRF origin guard), you may instead submit, alone, a static `Origin` (or `Referer`) header
 whose value is a trusted origin literally listed in the cited source — on each rejected
 `setup_requests[*].headers_template` and on `interface.headers_template` if chat is guarded too.
-Use no placeholders, no `local_auth`, and no other changes; never invent an origin or weaken the guard.
+Use no placeholders, do not add `local_auth`, and make no other changes; never invent an origin or weaken the guard.
 Keep existing local_auth, top-level headers (except this addition), setup_secrets and all other runtime fields unchanged.
 On chat_ingress_failed for an existing HTTP json_template interface, you may also correct
 response_path when the source response shape proves the selector wrong. Cite the response code.

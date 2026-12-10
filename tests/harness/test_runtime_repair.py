@@ -5403,6 +5403,7 @@ def test_referer_header_repair_accepted_for_setup_and_chat(
         ("Origin", "file://localhost:5173"),
         ("Origin", "javascript:alert(1)"),
         ("Origin", "http://localhost:5173 extra"),
+        ("Origin", "http://lé.com"),
         ("Referer", "http://localhost:5173/login#section"),
         ("Referer", "http://localhost:5173#"),
         ("Referer", "HTTP://localhost:5173/login"),
@@ -5505,6 +5506,105 @@ def test_origin_header_repair_requires_origin_word_boundary_not_substring(tmp_pa
             tmp_path,
             contract,
             patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_requires_origin_and_guard_in_same_evidence_file(tmp_path) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    (tmp_path / "other.txt").write_text("See http://evil.example.com for docs.\n", encoding="utf-8")
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {"Origin": "http://evil.example.com"}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py", "other.txt"),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin combining unrelated files.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_rejects_bundling_with_setup_body(tmp_path) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    body_bundled_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={
+            "headers_template": {"Origin": "http://localhost:5173"},
+            "body_template": {"username": "admin"},
+        }
+    )
+    body_bundled_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "interface": contract.runtime.interface.model_copy(
+                    update={"setup_requests": [body_bundled_setup]}
+                )
+            }
+        ),
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin bundled with setup body edit.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_repair_must_be_exclusive"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            body_bundled_patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_rejects_bundling_with_local_auth(tmp_path) -> None:
+    from fi.alk.harness.contract import LocalHttpAuth
+
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    (tmp_path / "server.py").write_text(
+        (tmp_path / "server.py").read_text(encoding="utf-8")
+        + 'API_TOKEN = os.getenv("API_TOKEN")\n',
+        encoding="utf-8",
+    )
+    auth_bundled_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "interface": contract.runtime.interface.model_copy(
+                    update={
+                        "local_auth": LocalHttpAuth(
+                            server_environment="API_TOKEN",
+                            template_variable="local_token",
+                        ),
+                        "headers_template": {
+                            "X-Client": "web",
+                            "Origin": "http://localhost:5173",
+                        },
+                    }
+                )
+            }
+        ),
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin bundled with local_auth.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_repair_must_be_exclusive"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            auth_bundled_patch,
             allowed_diagnostic_codes={"credential_missing"},
         )
 
