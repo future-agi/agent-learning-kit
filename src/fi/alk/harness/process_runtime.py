@@ -10785,6 +10785,28 @@ class ProcessRuntimeProvider:
         }
         return secret_values, policy_env
 
+    def _lifecycle_target_secret_values(
+        self,
+        raw_secret_values: Mapping[str, str],
+        required_secrets: Iterable[str],
+    ) -> dict[str, str]:
+        """Exclude harness-only secrets while preserving keys for missing-secret checks."""
+        return {
+            name: (
+                raw_secret_values.get(name, "")
+                if (
+                    self._secret_purposes.get(name) == SecretPurpose.TARGET_PROVIDER.value
+                    or (
+                        self._context is not None
+                        and self._context.policy_endpoint is not None
+                        and is_known_model_env_var(name)
+                    )
+                )
+                else ""
+            )
+            for name in required_secrets
+        }
+
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
@@ -10863,16 +10885,9 @@ class ProcessRuntimeProvider:
         )
         # P0-2: provider_lifecycle commands run customer bundle code and must NEVER receive
         # harness-only secrets (browser_provider, target_site_login, simulator_provider, etc.).
-        secret_values = {
-            name: raw_secret_values.get(name, "")
-            for name in spec.required_secrets
-            if self._secret_purposes.get(name) == SecretPurpose.TARGET_PROVIDER.value
-            or (
-                self._context is not None
-                and self._context.policy_endpoint is not None
-                and is_known_model_env_var(name)
-            )
-        }
+        secret_values = self._lifecycle_target_secret_values(
+            raw_secret_values, spec.required_secrets
+        )
         try:
             # Inside the try: the lifecycle user owns its folder and what it holds from the
             # first provision on, and an entry it swapped for a link or a folder is the
@@ -11170,17 +11185,9 @@ class ProcessRuntimeProvider:
                 lifecycle_directory=lifecycle_directory,
                 context_path=lifecycle_directory / "context.json",
                 context=context,
-                required_secret_values={
-                    name: secret_values.get(name, "")
-                    for name in spec.required_secrets
-                    if self._secret_purposes.get(name)
-                    == SecretPurpose.TARGET_PROVIDER.value
-                    or (
-                        self._context is not None
-                        and self._context.policy_endpoint is not None
-                        and is_known_model_env_var(name)
-                    )
-                },
+                required_secret_values=self._lifecycle_target_secret_values(
+                    secret_values, spec.required_secrets
+                ),
                 output_relative_path=spec.output,
                 receipt_path=lifecycle_directory / spec.output,
                 extra_environment=policy_env or None,
