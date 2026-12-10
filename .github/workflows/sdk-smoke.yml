@@ -286,8 +286,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Install package
-        run: python -m pip install .
+      - name: Install the wheel in a clean environment
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/kit-wheel" .
+          python -m venv "$RUNNER_TEMP/kit-venv"
+          "$RUNNER_TEMP/kit-venv/bin/python" -m pip install "$RUNNER_TEMP"/kit-wheel/*.whl
+          echo "$RUNNER_TEMP/kit-venv/bin" >> "$GITHUB_PATH"
       - name: Run doctor
         run: agent-learn doctor --quiet
       - name: Run local text simulation
@@ -304,8 +308,15 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          python -m pip install . pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
+      - name: Build a default practice manifest outside the checkout
+        if: matrix.dependencies == 'newest'
+        working-directory: ${{ runner.temp }}
+        run: >-
+          python -I -m pytest -q --import-mode=importlib
+          "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_default_practice_manifest_uses_committed_routing_table"
+          "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_packaged_routing_table_matches_example_bytes"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2, so

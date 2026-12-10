@@ -783,7 +783,6 @@ class _FolderWalk:
         self.python_seen = 0
         self.bytes_read = 0
         self.has_counted_python = False
-        self.agents_in_counted_path = False
         self.over_limit = False
         self._work = _Work()
 
@@ -803,8 +802,6 @@ class _FolderWalk:
             return
         if counted:
             self.has_counted_python = True
-            if "agents" in relative or name == "agents.py":
-                self.agents_in_counted_path = True
         try:
             data = _read_file(
                 os.path.join(directory, name), _MAX_TOTAL_BYTES - self.bytes_read + 1
@@ -871,8 +868,25 @@ def _installed(sites: list[str], package: str) -> list[str]:
     return matches
 
 
+def _has_local_agents(project: Path) -> bool:
+    # The project and its src layout are import roots; pkg/agents.py is pkg.agents.
+    roots = [project]
+    src = project / "src"
+    if not src.is_symlink():
+        roots.append(src)
+    for root in roots:
+        package, module = root / "agents", root / "agents.py"
+        # A link at either name is ambiguous without inspecting its target.
+        if (
+            package.is_symlink() or module.is_symlink()
+            or package.is_dir() or module.is_file()
+        ):
+            return True
+    return False
+
+
 def _agents_rule(
-    walk: _FolderWalk, repo_root: Path | None, package_dir: Path | None
+    walk: _FolderWalk, folder: Path, repo_root: Path | None, package_dir: Path | None
 ) -> None:
     """`agents` is a common name for a customer's own package, so an import of it
     only counts with evidence that the real one is meant."""
@@ -882,12 +896,8 @@ def _agents_rule(
     if sites:
         keep = bool(_installed(sites, "openai-agents"))
     else:
-        keep = not walk.agents_in_counted_path and not (
-            repo_root is not None
-            and (
-                os.path.lexists(repo_root / "agents")
-                or os.path.lexists(repo_root / "agents.py")
-            )
+        keep = not _has_local_agents(folder) and not (
+            repo_root is not None and repo_root != folder and _has_local_agents(repo_root)
         )
         if not keep:
             walk.blockers.add(_AGENTS_AMBIGUOUS)
@@ -947,7 +957,7 @@ def folder_findings(
         blockers.add(_FILE_SKIPPED)
     if not walk.has_counted_python:
         blockers.add(_NO_PYTHON)
-    _agents_rule(walk, repo_root, package_dir)
+    _agents_rule(walk, folder, repo_root, package_dir)
     findings = sorted(
         (
             Finding(framework, strength, file, line)  # type: ignore[arg-type]
