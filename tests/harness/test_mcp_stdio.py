@@ -1053,6 +1053,15 @@ _EXACT_SLACK = {
         ),
         ("runtime_validation_slack_npx", _EXACT_SLACK, [], True, "slack", [], None),
         (
+            "runtime_validation_full_lane_slack_npx",
+            _EXACT_SLACK,
+            [],
+            True,
+            "slack",
+            [],
+            None,
+        ),
+        (
             "multi_server_prefixed_and_http",
             {
                 **_EXACT_SLACK,
@@ -1069,6 +1078,7 @@ _EXACT_SLACK = {
     ids=[
         "single_server_passthrough",
         "runtime_validation_slack_npx",
+        "runtime_validation_full_lane_slack_npx",
         "multi_server_prefixed_and_http",
     ],
 )
@@ -1118,6 +1128,7 @@ def test_stdio_mcp_standin_and_runtime_validation(
         (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
         authoring = tmp_path / "authoring"
         authoring.mkdir()
+        (authoring / "scenarios" / "s1").mkdir(parents=True)
         (authoring / "contract.json").write_text(
             json.dumps(
                 {
@@ -1141,13 +1152,15 @@ def test_stdio_mcp_standin_and_runtime_validation(
             runtime={"isolation": "dedicated_vm"},
             source={"kind": "archive", "archive_artifact_id": "s"},
             agent={"connector": "auto", "config": {"name": "a"}},
+            scenario_count=1,
         )
         bundle = author_bundle_v2(
             source=source,
             job=job,
             authoring=authoring,
             output=tmp_path / "work/runtime-validation-1/bundle",
-            include_scenarios=False,
+            include_scenarios=(case_id == "runtime_validation_full_lane_slack_npx"),
+            runtime_validation=True,
         )
         proc = next(
             p for p in bundle.processes if p.name == bundle.runtime.control_service
@@ -1202,6 +1215,7 @@ def test_stdio_mcp_standin_and_runtime_validation(
     ] == "http"
     if validation:
         assert entry["env"].get(STDIO_VALIDATION_ENV) == "1"
+        assert STDIO_VALIDATION_ENV not in captured["env"]
 
     async def exercise() -> tuple[str, list[str], Any]:
         async with stdio_client(
@@ -1404,3 +1418,106 @@ def test_release_gate_allows_zero_tool_passthrough_and_refuses_unbound_prefix_to
         )
     assert refused.value.code == "compose_agent_tools_unbound"
     assert "slack_post_message" in refused.value.detail
+
+    source_multi_zero = tmp_path / "multi_zero"
+    source_multi_zero.mkdir()
+    (source_multi_zero / "requirements.txt").write_text("mcp\n", encoding="utf-8")
+    (source_multi_zero / "agent.py").write_text("", encoding="utf-8")
+    (source_multi_zero / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    **_EXACT_SLACK,
+                    "crm": {"command": "uvx", "args": ["mcp-server-crm"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ReleaseError) as refused_multi:
+        _code_agent_process(
+            source_multi_zero,
+            job,
+            {"runtime": runtime, "tool_entrypoints": []},
+            [],
+        )
+    assert refused_multi.value.code == "compose_agent_tools_unbound"
+
+
+def test_validation_stdio_plan_refuses_start_outside_root(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _SOURCE_PROCESS_WRAPPER,
+        BundleAuthorError,
+        _with_validation_stdio_plan,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    source = tmp_path / "source"
+    source.mkdir()
+    proc = SourceProcess(
+        name="agent",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=[*_SOURCE_PROCESS_WRAPPER, "../outside", "python3", "agent.py"],
+        environment={},
+        secret_purposes=[],
+        user=ProcessUser.SVC_TOOLS,
+        depends_on=[],
+    )
+    with pytest.raises(BundleAuthorError, match="stdio_validation_start_outside_root"):
+        _with_validation_stdio_plan([proc], control_service="agent", source=source)
+
+
+def test_author_bundle_without_runtime_validation_does_not_stamp_validation_plan(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+    )
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "auto", "config": {"name": "a"}},
+        scenario_count=1,
+    )
+    bundle = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=tmp_path / "bundle",
+        include_scenarios=True,
+    )
+    proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert STDIO_PLAN_ENV not in proc.environment
+    assert STDIO_VALIDATION_ENV not in proc.environment

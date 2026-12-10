@@ -369,12 +369,7 @@ class PortPlan:
         ordinal = self.ordinals[process_name]
         if process_name in self.job_shared:
             return _JOB_SHARED_BASE + self.port_offset + ordinal
-        return (
-            _PER_WORLD_BASE
-            + self.port_offset
-            + _PER_WORLD_STRIDE * world_index
-            + ordinal
-        )
+        return _PER_WORLD_BASE + self.port_offset + _PER_WORLD_STRIDE * world_index + ordinal
 
 
 def _is_loopback_port_free(port: int) -> bool:
@@ -4034,8 +4029,9 @@ def spawn_source_process(
         env["HOME"] = _declared_home(resolved_user, process)
     command = list(process.run_command)
     env, command = expand_surface_placeholders(env, command)
-    # The plan and the world's address went into the rewritten file; the agent itself needs neither.
+    # The plan, validation flag, and the world's address went into the rewritten file; the agent itself needs none of them.
     env.pop(STDIO_PLAN_ENV, None)
+    env.pop(STDIO_VALIDATION_ENV, None)
     env.pop(WORLD_MCP_URL_ENV, None)
     if private_tree:
         for name, directory in (
@@ -8648,7 +8644,7 @@ def _reset_template_database(
         if role is not None:
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(role.username)}) THEN CREATE ROLE "{role.username}" LOGIN IN ROLE '
+                f"{_literal(role.username)}) THEN CREATE ROLE \"{role.username}\" LOGIN IN ROLE "
                 f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{role.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 f"PASSWORD {_literal(role.password)}",
@@ -8659,7 +8655,7 @@ def _reset_template_database(
             store = _store_role_of(credentials, role)
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(store.username)}) THEN CREATE ROLE "{store.username}" LOGIN IN ROLE '
+                f"{_literal(store.username)}) THEN CREATE ROLE \"{store.username}\" LOGIN IN ROLE "
                 f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{store.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS '
                 f"PASSWORD {_literal(store.password)}",
@@ -8675,7 +8671,7 @@ def _reset_template_database(
             log = _log_role_of(credentials, role)
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(log.username)}) THEN CREATE ROLE "{log.username}" LOGIN IN ROLE '
+                f"{_literal(log.username)}) THEN CREATE ROLE \"{log.username}\" LOGIN IN ROLE "
                 f'"{LOG_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{log.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS '
                 f"PASSWORD {_literal(log.password)}",
@@ -8685,7 +8681,7 @@ def _reset_template_database(
         if role is not None and door is not None:
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f'{_literal(door.username)}) THEN CREATE ROLE "{door.username}" LOGIN IN ROLE '
+                f"{_literal(door.username)}) THEN CREATE ROLE \"{door.username}\" LOGIN IN ROLE "
                 f'"{DOOR_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{door.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 f"PASSWORD {_literal(door.password)}",

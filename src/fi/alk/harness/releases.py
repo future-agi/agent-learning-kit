@@ -2099,12 +2099,7 @@ def seal_suite_release(
         )
     runtime = (
         _prove_on_postgres(
-            root,
-            environment_root,
-            profile,
-            loaded,
-            postgres_dsn,
-            on_progress=on_progress,
+            root, environment_root, profile, loaded, postgres_dsn, on_progress=on_progress
         )
         if postgres_dsn
         else None

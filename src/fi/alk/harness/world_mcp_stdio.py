@@ -35,10 +35,7 @@ def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
         url,
         data=json.dumps(message, default=str).encode(),
         method="POST",
-        headers={
-            "content-type": "application/json",
-            "accept": "application/json, text/event-stream",
-        },
+        headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
     )
     with request.urlopen(outgoing, timeout=timeout) as response:
         raw = response.read().decode("utf-8", "replace")
@@ -84,9 +81,7 @@ class StandIn:
         expects_reply = "id" in message and isinstance(method, str)
         if not isinstance(method, str):
             return None  # a response to a request of ours; we send none
-        params = (
-            message.get("params") if isinstance(message.get("params"), dict) else {}
-        )
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
         request_id = message.get("id")
         if method == "tools/call":
             name = str(params.get("name") or "")
@@ -111,28 +106,13 @@ class StandIn:
         if not expects_reply:
             return None
         if not isinstance(reply, dict):
-            return _error(
-                request_id,
-                -32603,
-                "the service answered with something that is not JSON-RPC",
-            )
+            return _error(request_id, -32603, "the service answered with something that is not JSON-RPC")
         reply = {**reply, "id": request_id}
-        if (
-            method == "initialize"
-            and isinstance(reply.get("result"), dict)
-            and self.server
-        ):
+        if method == "initialize" and isinstance(reply.get("result"), dict) and self.server:
             # The agent sees the server it started, under the name its file gives it.
             result = reply["result"]
-            info = (
-                result.get("serverInfo")
-                if isinstance(result.get("serverInfo"), dict)
-                else {}
-            )
-            reply = {
-                **reply,
-                "result": {**result, "serverInfo": {**info, "name": self.server}},
-            }
+            info = result.get("serverInfo") if isinstance(result.get("serverInfo"), dict) else {}
+            reply = {**reply, "result": {**result, "serverInfo": {**info, "name": self.server}}}
         if (
             method == "tools/list"
             and isinstance(reply.get("result"), dict)
@@ -190,13 +170,7 @@ class StandIn:
             return
         if not isinstance(message, dict):
             # A batch among them: MCP since 2025-06-18 has none, and the world's endpoint takes none either.
-            self.write(
-                _error(
-                    None,
-                    -32600,
-                    "not a single JSON-RPC message; batches are not supported",
-                )
-            )
+            self.write(_error(None, -32600, "not a single JSON-RPC message; batches are not supported"))
             return
         reply = self.answer(message)
         if reply is not None:
@@ -219,11 +193,7 @@ class StandIn:
 
 
 def _error(request_id: Any, code: int, text: str) -> dict[str, Any]:
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "error": {"code": code, "message": text},
-    }
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": text}}
 
 
 def main() -> int:
@@ -245,9 +215,7 @@ def main() -> int:
             return 2
         tools = {str(k): str(v) for k, v in parsed.items()}
     if not url and not validation:
-        sys.stderr.write(
-            "world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n"
-        )
+        sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL is required\n")
         return 2
     server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
     StandIn(url, server, tools, sys.stdout, validation=validation).serve(sys.stdin)

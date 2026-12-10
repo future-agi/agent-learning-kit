@@ -7557,7 +7557,7 @@ def _with_validation_stdio_plan(
     source: Path,
 ) -> tuple[Any, ...]:
     """Attach a validation-mode stdio MCP plan to the control process when authoring a
-    validation bundle (no scenarios), so `.mcp.json` stdio servers are stubbed without
+    runtime validation bundle, so `.mcp.json` stdio servers are stubbed without
     scanning the whole build tree at spawn time."""
     from .mcp_stdio_plan import (
         MCP_CONFIG_FILE,
@@ -7576,18 +7576,21 @@ def _with_validation_stdio_plan(
             root = (source / process.working_directory).resolve()
             _, folder = _unwrapped_start(list(process.run_command))
             start = (root / folder).resolve()
-            if start.is_relative_to(root):
-                relative = start.relative_to(root) / MCP_CONFIG_FILE
-                stdio = plan_stdio_servers(
-                    start, (), (), config_path=relative.as_posix()
+            if not start.is_relative_to(root):
+                raise BundleAuthorError(
+                    f"stdio_validation_start_outside_root: {process.name} start folder {start} is outside {root}"
                 )
-                if stdio is not None and not stdio.unreadable:
-                    env = {
-                        **process.environment,
-                        STDIO_PLAN_ENV: stdio.as_environment(),
-                        STDIO_VALIDATION_ENV: "1",
-                    }
-                    process = process.model_copy(update={"environment": env})
+            relative = start.relative_to(root) / MCP_CONFIG_FILE
+            stdio = plan_stdio_servers(
+                start, (), (), config_path=relative.as_posix()
+            )
+            if stdio is not None and not stdio.unreadable:
+                env = {
+                    **process.environment,
+                    STDIO_PLAN_ENV: stdio.as_environment(),
+                    STDIO_VALIDATION_ENV: "1",
+                }
+                process = process.model_copy(update={"environment": env})
         updated.append(process)
     return tuple(updated)
 
@@ -7600,6 +7603,7 @@ def author_bundle_v2(
     output: str | Path,
     include_scenarios: bool = True,
     reviewed_scenarios_only: bool = False,
+    runtime_validation: bool = False,
 ) -> EnvironmentBundleV2:
     source_root = Path(source).resolve()
     authoring_root = Path(authoring).resolve()
@@ -7821,7 +7825,7 @@ def author_bundle_v2(
         environment_needs=contract_body.get("environment_needs") or (),
     )
     plan = with_in_process_workers(plan, contract_body)
-    if not include_scenarios:
+    if runtime_validation:
         plan = replace(
             plan,
             processes=_with_validation_stdio_plan(

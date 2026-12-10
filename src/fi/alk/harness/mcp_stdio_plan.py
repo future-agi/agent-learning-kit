@@ -84,21 +84,14 @@ def is_stdio(entry: Any) -> bool:
     if not isinstance(entry, Mapping):
         return False
     kind = str(entry.get("type") or entry.get("transport") or "stdio").strip().lower()
-    return (
-        kind == "stdio"
-        and isinstance(entry.get("command"), str)
-        and bool(entry["command"].strip())
-    )
+    return kind == "stdio" and isinstance(entry.get("command"), str) and bool(entry["command"].strip())
 
 
 def server_modules(entry: Mapping[str, Any]) -> set[str]:
     """The Python modules a stdio server's command runs, named as the agent's folder imports them: `server` for
     `python server.py`, `tools.bank` for `python tools/bank.py` or `python -m tools.bank`. Paths outside the
     folder, absolute ones among them, name nothing."""
-    tokens = [
-        str(entry.get("command") or ""),
-        *[str(arg) for arg in entry.get("args") or [] if isinstance(arg, str)],
-    ]
+    tokens = [str(entry.get("command") or ""), *[str(arg) for arg in entry.get("args") or [] if isinstance(arg, str)]]
     modules: set[str] = set()
     for index, token in enumerate(tokens):
         if token == "-m" and index + 1 < len(tokens):
@@ -115,11 +108,7 @@ _SKIPPED_FOLDERS = {"__pycache__", "node_modules", "site-packages", "venv"}
 
 
 def _literal(node: ast.expr | None) -> str | None:
-    return (
-        node.value
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        else None
-    )
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
 def _absolute(name: str, level: int, package: str | None) -> str | None:
@@ -163,47 +152,22 @@ def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[st
     for node in running_nodes(tree):
         if isinstance(node, ast.Call):
             func = node.func
-            called = (
-                func.attr
-                if isinstance(func, ast.Attribute)
-                else func.id
-                if isinstance(func, ast.Name)
-                else ""
-            )
-            if called in _FILE_LOADERS or (
-                isinstance(func, ast.Name) and called in _CODE_RUNNERS
-            ):
+            called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if called in _FILE_LOADERS or (isinstance(func, ast.Name) and called in _CODE_RUNNERS):
                 computed = True
-            if (
-                called == "getattr"
-                and len(node.args) > 1
-                and _literal(node.args[1]) in _IMPORT_CALLS
-            ):
+            if called == "getattr" and len(node.args) > 1 and _literal(node.args[1]) in _IMPORT_CALLS:
                 computed = True  # `getattr(importlib, "import_module")(...)`: the name it loads is not read here
             if called not in _IMPORT_CALLS:
                 continue
             name = _literal(node.args[0]) if node.args else None
             keyword = _IMPORT_CALLS[called]
-            anchor: ast.expr | None = (
-                node.args[1]
-                if called == "import_module" and len(node.args) > 1
-                else None
-            )
-            anchor = next(
-                (
-                    item.value
-                    for item in node.keywords
-                    if keyword and item.arg == keyword
-                ),
-                anchor,
-            )
+            anchor: ast.expr | None = node.args[1] if called == "import_module" and len(node.args) > 1 else None
+            anchor = next((item.value for item in node.keywords if keyword and item.arg == keyword), anchor)
             if name is None or (anchor is not None and _literal(anchor) is None):
                 computed = True
                 continue
             level = len(name) - len(name.lstrip("."))
-            absolute = (
-                _absolute(name[level:], level, _literal(anchor)) if level else name
-            )
+            absolute = _absolute(name[level:], level, _literal(anchor)) if level else name
             if absolute is None:
                 computed = True
             else:
@@ -273,11 +237,7 @@ def _source_files(root: Path) -> Iterable[Path]:
     control, dependency and cache folders aside. Other hidden folders (`.agent/`, `.config/`) count: an agent's
     settings file may live there."""
     for path in root.rglob("*"):
-        if (
-            not path.is_file()
-            or path.name == MCP_CONFIG_FILE
-            or path.suffix.lower() in _DOCUMENT_SUFFIXES
-        ):
+        if not path.is_file() or path.name == MCP_CONFIG_FILE or path.suffix.lower() in _DOCUMENT_SUFFIXES:
             continue
         if any(part in _NOT_SOURCE_FOLDERS for part in path.relative_to(root).parts[:-1]):
             continue
@@ -312,11 +272,7 @@ def _server_module_files(folder: Path, module: str) -> set[Path]:
     base = folder / Path(*module.split("."))
     return {
         path.resolve()
-        for path in (
-            base.with_suffix(".py"),
-            base / "__init__.py",
-            base / "__main__.py",
-        )
+        for path in (base.with_suffix(".py"), base / "__init__.py", base / "__main__.py")
         if path.is_file()
     }
 
@@ -420,14 +376,7 @@ def plan_stdio_servers(
     for tool in agent_tools:
         prefixed = _PREFIXED.match(tool)
         if prefixed:
-            server = next(
-                (
-                    name
-                    for name in by_length
-                    if prefixed["rest"].startswith(f"{name}__")
-                ),
-                None,
-            )
+            server = next((name for name in by_length if prefixed["rest"].startswith(f"{name}__")), None)
             if server is not None:
                 shown = prefixed["rest"][len(server) + 2 :]
                 if shown:

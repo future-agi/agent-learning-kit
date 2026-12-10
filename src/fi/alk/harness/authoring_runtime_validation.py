@@ -1789,6 +1789,7 @@ async def validate_once(
                 authoring=authoring,
                 output=bundle,
                 include_scenarios=not readiness_only,
+                runtime_validation=True,
             )
             if local_runtime:
                 _make_local_seed_files_readable(bundle)
