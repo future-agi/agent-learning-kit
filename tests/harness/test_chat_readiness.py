@@ -9,6 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from fi.alk.harness.bundle_v2 import BundleRuntimeV2, EvidenceSeam, RuntimeKindV2
 from fi.simulate.runtime.spec import RuntimeRequirements
@@ -397,10 +398,19 @@ def test_readiness_prefers_broadest_generated_tool_workflow(tmp_path):
     assert selected.scenario_key == "edit"
 
 
-@pytest.mark.parametrize("readiness_only", [False, True])
-@pytest.mark.parametrize("required_workflow", [False, True])
-def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
-    tmp_path, monkeypatch, profile_app, readiness_only, required_workflow
+def _setup_validate_once_harness(
+    tmp_path,
+    monkeypatch,
+    *,
+    target_url: str,
+    scenario_entries: list[tuple[str, str]],
+    scenarios: list[Any],
+    app_source: str = 'ROUTE = "/chat"\n',
+    on_reset=None,
+    on_close=None,
+    on_invariants=None,
+    on_freeze=None,
+    expect_include_scenarios: bool | None = None,
 ):
     from fi.alk.harness import authoring_runtime_validation as validation
     from fi.alk.harness import (
@@ -412,19 +422,14 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
         scenario_source,
         source_data_invariants,
     )
-    from fi.alk.harness.certification import CheckStatus
 
-    url, state = profile_app
     source = tmp_path / "source"
     source.mkdir()
-    (source / "app.py").write_text('PROFILE_ROUTE = "/profiles"\n')
+    (source / "app.py").write_text(app_source)
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     secrets = tmp_path / "secrets.json"
     secrets.write_text('{"key": "secret123"}')
-    log_dir = authoring / "generic-harness/process-logs"
-    log_dir.mkdir(parents=True)
-    (log_dir / "old.log").write_text("unrelated old attempt")
     contract = AgentContract(
         runtime=Runtime(
             language="python", command=["python", "app.py"], interface=interface()
@@ -432,8 +437,9 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
     )
     contract_path = authoring / "contract.json"
     contract_path.write_text(contract.model_dump_json())
-    calls = []
-    evidence = {}
+
+    calls: list[str] = []
+    evidence: dict[str, Any] = {}
 
     class Store:
         RUNTIME_EVIDENCE = "runtime-evidence.json"
@@ -470,24 +476,24 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
             artifacts.mkdir()
             (artifacts / "build.json").write_text('{"conformance":true}')
             return [
-                SimpleNamespace(world_index=0, endpoints={"target_http": SimpleNamespace(address=url)})
+                SimpleNamespace(
+                    world_index=0,
+                    endpoints={"target_http": SimpleNamespace(address=target_url)},
+                )
             ]
 
         async def reset(self, *args, **kwargs):
             calls.append("reset")
-            state["profile"] = False
+            if on_reset is not None:
+                on_reset()
 
         async def clone_world_database(self, *_args, **_kwargs):
             return None
 
         async def close(self, **kwargs):
-            from fi.alk.harness.process_diagnostics import retain_process_log
-
             calls.append("close")
-            work = kwargs["work_directory"]
-            log = work / "process.log"
-            log.write_text("current attempt detail secret123")
-            retain_process_log(log, work=work, destination=authoring / "generic-harness", secrets={"key": "secret123"})
+            if on_close is not None:
+                on_close(kwargs["work_directory"], authoring)
 
     class World:
         def read_only(self):
@@ -506,31 +512,27 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
         async def create(self, *args, **kwargs):
             return World()
 
-    def bundle(**kwargs):
+    def make_bundle(**kwargs):
         target = kwargs["output"]
-        assert kwargs["include_scenarios"] is not readiness_only
+        if expect_include_scenarios is not None:
+            assert kwargs["include_scenarios"] is expect_include_scenarios
         target.mkdir(parents=True)
         (target / "contract.json").write_text(contract_path.read_text())
-        if not readiness_only:
-            keys = (
-                [("00-refusal", "refusal"), ("01-one", "one")]
-                if required_workflow
-                else [("one", "one")]
-            )
-            for folder, key in keys:
-                scenario = target / f"scenarios/{folder}"
-                scenario.mkdir(parents=True)
-                (scenario / "scenario.json").write_text(
-                    json.dumps({"scenario_key": key})
-                )
+        for folder, key in scenario_entries:
+            scenario_dir = target / f"scenarios/{folder}"
+            scenario_dir.mkdir(parents=True)
+            (scenario_dir / "scenario.json").write_text(json.dumps({"scenario_key": key}))
         return SimpleNamespace(
-            digest="bundle", provenance=SimpleNamespace(source_digest="source"),
-            runtime=BundleRuntimeV2(kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL),
+            digest="bundle",
+            provenance=SimpleNamespace(source_digest="source"),
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL
+            ),
         )
 
     async def invariants(*args, **kwargs):
-        calls.append("invariants")
-        assert state["profile"] is False
+        if on_invariants is not None:
+            on_invariants(calls)
         return []
 
     async def check(*args, **kwargs):
@@ -538,33 +540,115 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
 
     def freeze(*args):
         calls.append("freeze")
-        assert state["profile"] is False
-        assert evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+        if on_freeze is not None:
+            on_freeze(evidence)
 
     monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
     monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
-    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", bundle)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", make_bundle)
     monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(
-        scenario_source,
-        "load_scenarios",
-        lambda *a: ([SimpleNamespace(
-            scenario_key="refusal", scenario_id="refusal-id", requires_tool_evidence=False,
-            setup=lambda w: calls.append("refusal-setup"), ready=lambda w: True,
-        )] if required_workflow else []) + [
-            SimpleNamespace(
-                scenario_key="one",
-                scenario_id="scenario-id",
-                requires_tool_evidence=required_workflow,
-                setup=lambda w: calls.append("setup"),
-                ready=lambda w: True,
-            )
-        ],
-    )
+    monkeypatch.setattr(scenario_source, "load_scenarios", lambda *a: scenarios)
     monkeypatch.setattr(source_data_invariants, "author_invariants", invariants)
     monkeypatch.setattr(source_data_invariants, "check_invariants", check)
     monkeypatch.setattr(validation, "_freeze_certified_bundle", freeze)
+
+    return SimpleNamespace(
+        source=source,
+        authoring=authoring,
+        secrets=secrets,
+        contract=contract,
+        contract_path=contract_path,
+        calls=calls,
+        evidence=evidence,
+    )
+
+
+@pytest.mark.parametrize("readiness_only", [False, True])
+@pytest.mark.parametrize("required_workflow", [False, True])
+def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
+    tmp_path, monkeypatch, profile_app, readiness_only, required_workflow
+):
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.certification import CheckStatus
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    url, state = profile_app
+    scenario_entries = (
+        []
+        if readiness_only
+        else (
+            [("00-refusal", "refusal"), ("01-one", "one")]
+            if required_workflow
+            else [("one", "one")]
+        )
+    )
+
+    def on_close(work, authoring_dir):
+        log = work / "process.log"
+        log.write_text("current attempt detail secret123")
+        retain_process_log(
+            log,
+            work=work,
+            destination=authoring_dir / "generic-harness",
+            secrets={"key": "secret123"},
+        )
+
+    def on_invariants(recorded_calls):
+        recorded_calls.append("invariants")
+        assert state["profile"] is False
+
+    def on_freeze(recorded_evidence):
+        assert state["profile"] is False
+        assert recorded_evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+
+    scenarios: list[Any] = []
+    harness = _setup_validate_once_harness(
+        tmp_path,
+        monkeypatch,
+        target_url=url,
+        app_source='PROFILE_ROUTE = "/profiles"\n',
+        scenario_entries=scenario_entries,
+        scenarios=scenarios,
+        on_reset=lambda: state.__setitem__("profile", False),
+        on_close=on_close,
+        on_invariants=on_invariants,
+        on_freeze=on_freeze,
+        expect_include_scenarios=not readiness_only,
+    )
+    source = harness.source
+    authoring = harness.authoring
+    secrets = harness.secrets
+    contract = harness.contract
+    contract_path = harness.contract_path
+    calls = harness.calls
+    evidence = harness.evidence
+
+    if required_workflow:
+        scenarios.append(
+            SimpleNamespace(
+                scenario_key="refusal",
+                scenario_id="refusal-id",
+                requires_tool_evidence=False,
+                setup=lambda w: calls.append("refusal-setup"),
+                ready=lambda w: True,
+            )
+        )
+    scenarios.append(
+        SimpleNamespace(
+            scenario_key="one",
+            scenario_id="scenario-id",
+            requires_tool_evidence=required_workflow,
+            setup=lambda w: calls.append("setup"),
+            ready=lambda w: True,
+        )
+    )
+
+    log_dir = authoring / "generic-harness/process-logs"
+    log_dir.mkdir(parents=True)
+    (log_dir / "old.log").write_text("unrelated old attempt")
+
     workflow_selections = []
 
     async def workflow(**kwargs):
@@ -572,11 +656,12 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
         assert kwargs["scenario"].requires_tool_evidence
         current = AgentContract.model_validate_json(contract_path.read_text())
         await probe(
-            authoring, url, interface=current.runtime.interface,
+            authoring,
+            url,
+            interface=current.runtime.interface,
             scenario_key=kwargs["scenario"].scenario_key,
         )
 
-    from fi.alk.harness import chat_readiness
     monkeypatch.setattr(chat_readiness, "probe_chat_workflow", workflow)
     job = SimpleNamespace(
         source=SimpleNamespace(kind=None),
@@ -1225,6 +1310,7 @@ def test_private_workflow_checks_executed_tools_after_clarification(
         with pytest.raises(RuntimeValidationError) as failure:
             asyncio.run(workflow_probe(tmp_path, url))
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+        assert failure.value.retryable_probe_candidate is True
         assert "Which account?" in str(failure.value)
         assert "secret123" not in str(failure.value)
     assert [request[1]["new_message"]["content"] for request in state["calls"]] == [
@@ -1321,6 +1407,7 @@ def test_private_workflow_requires_evidence_for_executable_contract_tools(
             job=SimpleNamespace(metadata={}, require_tool_workflow=False),
         ))
     assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert failure.value.retryable_probe_candidate is True
 
 
 def test_private_workflow_allows_unobserved_construct_only_tools(
@@ -1623,6 +1710,7 @@ def test_private_workflow_fails_when_no_tool_call_reached_the_world(
         with pytest.raises(RuntimeValidationError) as failure:
             asyncio.run(probe)
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+        assert failure.value.retryable_probe_candidate is False
         assert "stopped before the world ran it" in str(failure.value)
     _, receipt = workflow_receipt(tmp_path)
     assert receipt["status"] == ("passed" if passed else "failed")
@@ -1794,36 +1882,83 @@ def test_a_traced_unreachable_tool_that_is_called_is_graded_and_observed(tmp_pat
     assert "tool_evidence_status" not in receipt
 
 
+def test_private_workflow_tool_events_abort_is_not_retryable_probe_candidate(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.hosted_scheduler import CallAborted
+    from fi.alk.harness.outbound import ArtifactKind
+
+    url, _state = profile_app
+
+    async def fake_run(self, _scenario, _runtime):
+        await self._adapter.upload_artifact(
+            json.dumps({"failure_stage": "tool_events", "status_code": 400}).encode("utf-8"),
+            kind=ArtifactKind.TRACE,
+        )
+        raise CallAborted("tool events endpoint rejected request")
+
+    monkeypatch.setattr(chat_call_runner.HostedChatCallRunner, "run", fake_run)
+    with pytest.raises(RuntimeValidationError) as failure:
+        asyncio.run(workflow_probe(tmp_path, url))
+    assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert failure.value.retryable_probe_candidate is False
+
+
 @pytest.mark.parametrize(
-    ("script", "expected_probes", "expected_error_code", "expect_freeze", "expect_reset"),
+    ("script", "expected_probes", "expected_error_code", "expected_error_key", "expect_freeze"),
     [
         (
-            {"a": "chat_tool_evidence_unverified", "b": None},
+            {"a": ("chat_tool_evidence_unverified", True), "b": None},
             ["a", "b"],
             None,
-            True,
+            None,
             True,
         ),
         (
             {
-                "a": "chat_tool_evidence_unverified",
-                "b": "chat_tool_evidence_unverified",
-                "d": "chat_tool_evidence_unverified",
+                "a": ("chat_tool_evidence_unverified", True),
+                "b": ("chat_tool_evidence_unverified", True),
+                "d": ("chat_tool_evidence_unverified", True),
             },
             ["a", "b", "d"],
             "chat_tool_evidence_unverified",
+            "d",
             False,
-            True,
         ),
         (
-            {"a": "chat_ingress_configuration_invalid", "b": None},
+            {"a": ("chat_tool_evidence_unverified", False), "b": None},
+            ["a"],
+            "chat_tool_evidence_unverified",
+            "a",
+            False,
+        ),
+        (
+            {
+                "a": ("chat_tool_evidence_unverified", True),
+                "b": ("chat_tool_evidence_unverified", False),
+                "d": ("chat_tool_evidence_unverified", True),
+            },
+            ["a", "b"],
+            "chat_tool_evidence_unverified",
+            "b",
+            False,
+        ),
+        (
+            {"a": ("chat_ingress_configuration_invalid", False), "b": None},
             ["a"],
             "chat_ingress_configuration_invalid",
-            False,
+            "a",
             False,
         ),
     ],
-    ids=["skip_then_pass", "all_skip", "non_retry_stops"],
+    ids=[
+        "skip_then_pass",
+        "all_skip",
+        "binding_failure_stops",
+        "skip_then_binding_failure_stops",
+        "non_retry_stops",
+    ],
 )
 def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
     tmp_path,
@@ -1831,134 +1966,34 @@ def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
     script,
     expected_probes,
     expected_error_code,
+    expected_error_key,
     expect_freeze,
-    expect_reset,
 ):
     from fi.alk.harness import authoring_runtime_validation as validation
-    from fi.alk.harness import (
-        bundle_author_v2,
-        certification,
-        chat_readiness,
-        hosted_entrypoint,
-        process_preflight,
-        process_runtime,
-        scenario_source,
-        source_data_invariants,
-        tool_routing,
-    )
+    from fi.alk.harness import chat_readiness, tool_routing
     from fi.alk.harness.certification import CheckStatus
     from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
 
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "app.py").write_text('ROUTE = "/chat"\n')
-    authoring = tmp_path / "authoring"
-    authoring.mkdir()
-    secrets = tmp_path / "secrets.json"
-    secrets.write_text('{"key": "secret123"}')
-    contract = AgentContract(
-        runtime=Runtime(
-            language="python", command=["python", "app.py"], interface=interface()
-        )
-    )
-    contract_path = authoring / "contract.json"
-    contract_path.write_text(contract.model_dump_json())
-
-    calls: list[str] = []
     probes: list[str] = []
-    evidence: dict = {}
-
-    class Store:
-        RUNTIME_EVIDENCE = "runtime-evidence.json"
-        CERTIFICATION = "certification.json"
-
-        def __init__(self, root):
-            pass
-
-        def read_source_model(self):
-            return SimpleNamespace(actions=(), fingerprint="schema", engine="none")
-
-        def read_world_ir(self):
-            return SimpleNamespace(fingerprint="world")
-
-        def write_runtime_evidence(self, value):
-            evidence["value"] = value
-
-        def write_tool_certification(self, value):
-            pass
-
-        def write_action_certification(self, value):
-            pass
-
-        def write_repair_history(self, value):
-            pass
-
-    class Provider:
-        def __init__(self, **kwargs):
-            pass
-
-        async def provision(self, manifest, **kwargs):
-            calls.append("provision")
-            artifacts = kwargs["work_directory"] / "artifacts"
-            artifacts.mkdir()
-            (artifacts / "build.json").write_text('{"conformance":true}')
-            return [
-                SimpleNamespace(
-                    world_index=0,
-                    endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:9999")},
-                )
-            ]
-
-        async def reset(self, *args, **kwargs):
-            calls.append("reset")
-
-        async def clone_world_database(self, *_args, **_kwargs):
-            return None
-
-        async def close(self, **kwargs):
-            calls.append("close")
-
-    class World:
-        def read_only(self):
-            return self
-
-        def state(self):
-            return {}
-
-        def checkpoint(self):
-            return "baseline"
-
-    class Factory:
-        def __init__(self, work, bundle):
-            pass
-
-        async def create(self, *args, **kwargs):
-            return World()
-
-    def make_bundle(**kwargs):
-        target = kwargs["output"]
-        target.mkdir(parents=True)
-        (target / "contract.json").write_text(contract_path.read_text())
-        for key in ("a", "b", "c", "d"):
-            scenario_dir = target / f"scenarios/{key}"
-            scenario_dir.mkdir(parents=True)
-            (scenario_dir / "scenario.json").write_text(json.dumps({"scenario_key": key}))
-        return SimpleNamespace(
-            digest="bundle",
-            provenance=SimpleNamespace(source_digest="source"),
-            runtime=BundleRuntimeV2(
-                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL
-            ),
+    scenarios: list[Any] = []
+    harness = _setup_validate_once_harness(
+        tmp_path,
+        monkeypatch,
+        target_url="http://127.0.0.1:9999",
+        scenario_entries=[(key, key) for key in ("a", "b", "c", "d")],
+        scenarios=scenarios,
+    )
+    calls = harness.calls
+    scenarios.extend(
+        SimpleNamespace(
+            scenario_key=key,
+            scenario_id=f"{key}-id",
+            requires_tool_evidence=True,
+            setup=lambda w, _k=key: calls.append(f"setup:{_k}"),
+            ready=lambda w: True,
         )
-
-    async def invariants(*args, **kwargs):
-        return []
-
-    async def check(*args, **kwargs):
-        pass
-
-    def freeze(*args):
-        calls.append("freeze")
+        for key in ("a", "b", "c", "d")
+    )
 
     async def noop_uncovered(*args, **kwargs):
         return None
@@ -1967,11 +2002,12 @@ def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
         key = kwargs["scenario"].scenario_key
         probes.append(key)
         calls.append(f"probe:{key}")
-        code = script.get(key)
-        if code is not None:
+        outcome = script.get(key)
+        if outcome is not None:
+            code, retryable_probe_candidate = outcome
             raise validation.RuntimeValidationError(
                 "environment",
-                f"probe failed: {code}",
+                f"probe failed on {key}: {code}",
                 diagnostics=(
                     HarnessDiagnostic.create(
                         stage=HarnessStage.CONNECTING_AGENT,
@@ -1980,30 +2016,9 @@ def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
                         message=f"failed on {key}",
                     ),
                 ),
+                retryable_probe_candidate=retryable_probe_candidate,
             )
 
-    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
-    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
-    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
-    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", make_bundle)
-    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(
-        scenario_source,
-        "load_scenarios",
-        lambda *a: [
-            SimpleNamespace(
-                scenario_key=key,
-                scenario_id=f"{key}-id",
-                requires_tool_evidence=True,
-                setup=lambda w, _k=key: calls.append(f"setup:{_k}"),
-                ready=lambda w: True,
-            )
-            for key in ("a", "b", "c", "d")
-        ],
-    )
-    monkeypatch.setattr(source_data_invariants, "author_invariants", invariants)
-    monkeypatch.setattr(source_data_invariants, "check_invariants", check)
-    monkeypatch.setattr(validation, "_freeze_certified_bundle", freeze)
     monkeypatch.setattr(chat_readiness, "probe_chat_workflow", fake_workflow)
     monkeypatch.setattr(tool_routing, "request_uncovered_tools", noop_uncovered)
 
@@ -2019,24 +2034,32 @@ def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
     if expected_error_code is None:
         asyncio.run(
             validation.validate_once(
-                job, source, authoring, secrets_path=secrets, local_runtime=True
+                job,
+                harness.source,
+                harness.authoring,
+                secrets_path=harness.secrets,
+                local_runtime=True,
             )
         )
-        assert evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+        assert harness.evidence["value"].checks.chat_ingress is CheckStatus.PASSED
     else:
         with pytest.raises(validation.RuntimeValidationError) as exc_info:
             asyncio.run(
                 validation.validate_once(
-                    job, source, authoring, secrets_path=secrets, local_runtime=True
+                    job,
+                    harness.source,
+                    harness.authoring,
+                    secrets_path=harness.secrets,
+                    local_runtime=True,
                 )
             )
         assert exc_info.value.diagnostics[0].code == expected_error_code
+        assert f"failed on {expected_error_key}" in str(exc_info.value)
 
     assert probes == expected_probes
     assert ("freeze" in calls) is expect_freeze
-    if expect_reset:
-        first_probe_idx = calls.index(f"probe:{expected_probes[0]}")
-        second_probe_idx = calls.index(f"probe:{expected_probes[1]}")
-        assert "reset" in calls[first_probe_idx:second_probe_idx]
-    else:
-        assert "reset" not in calls[calls.index(f"probe:{expected_probes[0]}") :]
+    probe_indices = [calls.index(f"probe:{key}") for key in expected_probes]
+    for first, second in zip(probe_indices, probe_indices[1:]):
+        assert "reset" in calls[first:second]
+    if expected_error_code is not None:
+        assert "reset" not in calls[probe_indices[-1] :]
