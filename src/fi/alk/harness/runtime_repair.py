@@ -3049,6 +3049,9 @@ _VOICE_TRANSPORT_SCAN_SKIP = frozenset(
         ".git",
         ".venv",
         "venv",
+        "env",
+        "tests",
+        "test",
         "node_modules",
         "__pycache__",
         ".pytest_cache",
@@ -3076,15 +3079,19 @@ def _scan_voice_transport_signals(
     max_files = 256
     max_bytes = 256 * 1024
 
-    def _add_evidence(path: Path) -> None:
+    def _safe_rel(path: Path) -> str | None:
         try:
             rel = path.resolve().relative_to(root).as_posix()
         except ValueError:
-            return
-        if not rel or secret_text(rel) or rel in seen_evidence or len(evidence) >= 16:
-            return
-        seen_evidence.add(rel)
-        evidence.append(rel)
+            return None
+        if not rel or secret_text(rel):
+            return None
+        return rel
+
+    def _add_evidence(rel: str) -> None:
+        if rel not in seen_evidence and len(evidence) < 16:
+            seen_evidence.add(rel)
+            evidence.append(rel)
 
     for dirpath, dirnames, filenames in os.walk(agent_root, followlinks=False):
         current = Path(dirpath)
@@ -3100,6 +3107,9 @@ def _scan_voice_transport_signals(
                 break
             fpath = current / fname
             if fpath.is_symlink():
+                continue
+            rel = _safe_rel(fpath)
+            if rel is None:
                 continue
             if fname.endswith(".py"):
                 files_read += 1
@@ -3118,20 +3128,20 @@ def _scan_voice_transport_signals(
                     if isinstance(node, ast.Import):
                         for alias in node.names:
                             imports.add(alias.name)
-                            if alias.name.startswith(
-                                ("pipecat", "daily", "vocode", "bolna", "livekit")
+                            if alias.name == "daily" or alias.name.startswith(
+                                ("pipecat", "daily.", "vocode", "bolna", "livekit")
                             ):
                                 file_matched = True
                     elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                         imports.add(node.module)
                         for alias in node.names:
                             imports.add(f"{node.module}.{alias.name}")
-                        if node.module.startswith(
-                            ("pipecat", "daily", "vocode", "bolna", "livekit", "agents.realtime")
+                        if node.module == "daily" or node.module.startswith(
+                            ("pipecat", "daily.", "vocode", "bolna", "livekit", "agents.realtime")
                         ):
                             file_matched = True
                 if file_matched:
-                    _add_evidence(fpath)
+                    _add_evidence(rel)
             elif fname == "package.json":
                 files_read += 1
                 try:
@@ -3146,7 +3156,7 @@ def _scan_voice_transport_signals(
                             deps.update(str(k) for k in sec)
                     if "@openai/agents-realtime" in deps or "@pipecat-ai/client-js" in deps:
                         imports.update(deps)
-                        _add_evidence(fpath)
+                        _add_evidence(rel)
     return imports, evidence
 
 
@@ -3222,60 +3232,54 @@ def detect_unsupported_voice_transport(
     ):
         return None
 
-    def _has_prefix(prefixes: tuple[str, ...]) -> bool:
+    def _has_module(prefixes: tuple[str, ...]) -> bool:
         return any(
-            imp == p or imp.startswith(p + ".") or imp.endswith("." + p)
-            for imp in imports
-            for p in prefixes
+            imp == p or imp.startswith(p + ".") for imp in imports for p in prefixes
+        )
+
+    def _has_symbol(symbols: tuple[str, ...]) -> bool:
+        return any(
+            imp == s or imp.endswith("." + s) for imp in imports for s in symbols
         )
 
     label: str | None = None
-    if "pipecat" in detected_frameworks or _has_prefix(("pipecat",)):
-        if _has_prefix(
-            (
-                "pipecat.transports.smallwebrtc",
-                "SmallWebRTCTransport",
-                "SmallWebRTCRequestHandler",
-            )
+    if (
+        "pipecat" in detected_frameworks
+        or _has_module(("pipecat",))
+        or "@pipecat-ai/client-js" in imports
+    ):
+        if _has_module(("pipecat.transports.smallwebrtc",)) or _has_symbol(
+            ("SmallWebRTCTransport", "SmallWebRTCRequestHandler")
         ):
             label = "Pipecat SmallWebRTC voice transport"
-        elif _has_prefix(
-            (
-                "pipecat.transports.services.livekit",
-                "pipecat.transports.livekit",
-                "LiveKitTransport",
-            )
-        ):
+        elif _has_module(
+            ("pipecat.transports.services.livekit", "pipecat.transports.livekit")
+        ) or _has_symbol(("LiveKitTransport",)):
             label = (
                 "Pipecat LiveKitTransport (joins rooms directly by token rather than "
                 "registering as a LiveKit Agents worker)"
             )
-        elif _has_prefix(
-            (
-                "pipecat.transports.services.daily",
-                "pipecat.transports.daily",
-                "DailyTransport",
-            )
-        ):
+        elif _has_module(
+            ("pipecat.transports.services.daily", "pipecat.transports.daily")
+        ) or _has_symbol(("DailyTransport",)):
             label = "Pipecat Daily voice transport"
-        elif _has_prefix(
-            (
-                "pipecat.transports.network.fastapi_websocket",
-                "pipecat.transports.websocket",
-                "FastAPIWebsocketTransport",
-                "WebsocketServerTransport",
-            )
-        ):
+        elif _has_module(
+            ("pipecat.transports.network.fastapi_websocket", "pipecat.transports.websocket")
+        ) or _has_symbol(("FastAPIWebsocketTransport", "WebsocketServerTransport")):
             label = "Pipecat WebSocket voice transport"
         else:
             label = "Pipecat voice pipeline without a LiveKit Agents worker entrypoint"
-    elif _has_prefix(("daily", "DailyTransport")):
+    elif _has_module(("daily",)) or _has_symbol(("DailyTransport",)):
         label = "Daily voice transport"
-    elif _has_prefix(("vocode",)):
+    elif _has_module(("vocode",)):
         label = "Vocode voice transport"
-    elif _has_prefix(("bolna",)):
+    elif _has_module(("bolna",)):
         label = "Bolna voice transport"
-    elif _has_prefix(("agents.realtime", "RealtimeAgent", "@openai/agents-realtime")):
+    elif (
+        _has_module(("agents.realtime",))
+        or _has_symbol(("RealtimeAgent",))
+        or "@openai/agents-realtime" in imports
+    ):
         label = "OpenAI Realtime WebRTC/WebSocket voice transport"
 
     if label is None:
@@ -3288,6 +3292,9 @@ def detect_unsupported_voice_transport(
                 rel = candidate.relative_to(root).as_posix()
                 if not secret_text(rel) and rel not in evidence and len(evidence) < 16:
                     evidence.append(rel)
+
+    if not evidence:
+        return None
 
     return UnsupportedVoiceTransportRefusal(
         evidence_paths=tuple(evidence),

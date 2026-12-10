@@ -549,6 +549,13 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
 
     detail = str(error)
     normalized = detail.casefold()
+    if "unsupported_voice_transport:" in normalized:
+        return HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="voice_transport",
+            code="unsupported_voice_transport",
+            message=detail,
+        )
     lifecycle_failure = "provider_lifecycle/" in normalized
     import_failure = "provider_import/" in normalized
     status: int | None = None

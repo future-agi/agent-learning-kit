@@ -198,3 +198,38 @@ def test_chat_modality_is_never_refused_by_voice_transport_check(tmp_path: Path)
     assert diag.code == UNSUPPORTED_VOICE_TRANSPORT_CODE
     assert json.loads(diag.model_dump_json())["code"] == UNSUPPORTED_VOICE_TRANSPORT_CODE
     _ = (RepositorySource, SourceKind, SourceVisibility)
+
+
+def test_false_positive_and_fallback_diagnostic_and_js_pipecat(tmp_path: Path) -> None:
+    from fi.alk.harness.authoring_runtime_validation import (
+        RuntimeValidationError,
+        _fallback_diagnostic,
+    )
+
+    # 1. `from schedule import daily` must NOT false-positive as Daily voice transport
+    sched = tmp_path / "sched"
+    sched.mkdir()
+    (sched / "agent.py").write_text("from schedule import daily\n", encoding="utf-8")
+    assert detect_unsupported_voice_transport(sched, _voice_contract(), connector="auto") is None
+
+    # 2. JS-only @pipecat-ai/client-js repo IS refused with package.json evidence
+    js_pc = tmp_path / "js_pc"
+    js_pc.mkdir()
+    (js_pc / "package.json").write_text(
+        json.dumps({"name": "pc-web", "dependencies": {"@pipecat-ai/client-js": "^0.3.0"}}),
+        encoding="utf-8",
+    )
+    js_refusal = detect_unsupported_voice_transport(js_pc, _voice_contract(), connector="auto")
+    assert js_refusal is not None
+    assert "Pipecat" in js_refusal.reason
+    assert "package.json" in js_refusal.evidence_paths
+
+    # 3. _fallback_diagnostic preserves unsupported_voice_transport (owner=UNSUPPORTED, retryable=False)
+    err = RuntimeValidationError(
+        "runtime",
+        "BundleAuthorError: unsupported_voice_transport: Pipecat SmallWebRTC voice transport is not supported",
+    )
+    fallback = _fallback_diagnostic(err)
+    assert fallback.code == UNSUPPORTED_VOICE_TRANSPORT_CODE
+    assert fallback.owner is RepairOwner.UNSUPPORTED
+    assert fallback.retryable is False
