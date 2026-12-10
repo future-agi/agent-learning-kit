@@ -328,3 +328,98 @@ def test_postgres_inspection_against_real_catalogues() -> None:
     assert rides.foreign_keys[0].on_delete == "RESTRICT"
     assert len(rides.check_constraints) == 1
     assert "rider_id" in rides.check_constraints[0].expression
+
+
+def test_postgres_inspection_ignores_partial_and_expression_unique_indexes_without_unsupported() -> None:
+    class PartialIndexCatalogue(CatalogueConnection):
+        def execute(self, statement: str, params: tuple[Any, ...]) -> Cursor:
+            if "pg_catalog.pg_index index" in statement:
+                parent = super().execute(statement, params)
+                cols = [col[0] for col in parent.description]
+                base = [dict(zip(cols, row, strict=True)) for row in parent.fetchall()]
+                base.extend(
+                    [
+                        {
+                            "table_name": "rides",
+                            "index_name": "ix_rides_one_active",
+                            "is_primary": False,
+                            "is_unique": True,
+                            "has_expressions": False,
+                            "is_partial": True,
+                            "key_position": 1,
+                            "column_name": "status",
+                        },
+                        {
+                            "table_name": "rides",
+                            "index_name": "ix_rides_lower_status",
+                            "is_primary": False,
+                            "is_unique": True,
+                            "has_expressions": True,
+                            "is_partial": False,
+                            "key_position": 1,
+                            "column_name": None,
+                        },
+                    ]
+                )
+                return Cursor(base)
+            return super().execute(statement, params)
+
+    model = inspect_postgres(PartialIndexCatalogue(), source_digest=SOURCE_DIGEST)
+    rides = next(table for table in model.tables if table.name == "rides")
+    assert rides.unique_keys == (("status", "created_at"),)
+    assert model.unsupported == ()
+
+
+def test_postgres_partial_and_expression_unique_indexes_real_database_enforcement() -> None:
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real-catalogue test")
+    psycopg = pytest.importorskip("psycopg")
+    from fi.alk.harness.diagnostic_adapters.postgres import diagnose_postgres_error
+    from fi.alk.harness.job import HarnessStage
+
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute("DROP TABLE IF EXISTS trips_a34 CASCADE")
+        connection.execute(
+            """
+            CREATE TABLE trips_a34 (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX ix_trips_a34_one_active
+                ON trips_a34 (user_id) WHERE status IN ('queued', 'running');
+            CREATE UNIQUE INDEX ix_trips_a34_lower_email
+                ON trips_a34 (lower(email));
+            """
+        )
+        try:
+            model = inspect_postgres(connection, source_digest=SOURCE_DIGEST)
+            trips = next(table for table in model.tables if table.name == "trips_a34")
+            assert trips.primary_key == ("id",)
+            assert trips.unique_keys == ()
+            assert model.unsupported == ()
+
+            # One running + one completed for same user_id succeeds (partial predicate allows it).
+            connection.execute(
+                "INSERT INTO trips_a34 (id, user_id, email, status) VALUES ('t1', 'u1', 'a@example.com', 'running')"
+            )
+            connection.execute(
+                "INSERT INTO trips_a34 (id, user_id, email, status) VALUES ('t2', 'u1', 'b@example.com', 'completed')"
+            )
+
+            # Second running trip for same user_id raises real 23505 diagnosed as unique_key_duplicate.
+            with pytest.raises(psycopg.errors.UniqueViolation) as exc_info:
+                connection.execute(
+                    "INSERT INTO trips_a34 (id, user_id, email, status) VALUES ('t3', 'u1', 'c@example.com', 'running')"
+                )
+            diag = diagnose_postgres_error(
+                exc_info.value, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            assert diag.code == "unique_key_duplicate"
+            assert diag.location is not None
+            assert diag.location.constraint == "ix_trips_a34_one_active"
+            assert diag.location.table == "trips_a34"
+        finally:
+            connection.execute("DROP TABLE IF EXISTS trips_a34 CASCADE")
