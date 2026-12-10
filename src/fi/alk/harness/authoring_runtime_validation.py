@@ -1281,7 +1281,7 @@ def _unsupported_chat_ingress_error(
     )
 
 
-def _unsupported_voice_transport_error(
+def unsupported_voice_transport_error(
     refusal: UnsupportedTargetRefusal,
 ) -> RuntimeValidationError:
     from .diagnostics import HarnessDiagnostic
@@ -1301,6 +1301,27 @@ def _unsupported_voice_transport_error(
         diagnostics=(diagnostic,),
         cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
     )
+
+
+def check_unsupported_voice_transport(
+    source: Path,
+    contract: AgentContract,
+    job: Any,
+) -> RuntimeValidationError | None:
+    """Return a non-retryable refusal error when an auto-voice repo uses a non-LiveKit transport."""
+    from .voice_transport import detect_unsupported_voice_transport
+
+    agent_conn = getattr(job, "agent", None)
+    job_source = getattr(job, "source", None)
+    refusal = detect_unsupported_voice_transport(
+        source,
+        contract,
+        connector=str(getattr(agent_conn, "connector", None) or "auto"),
+        subfolder=getattr(job_source, "subfolder", None),
+    )
+    if refusal is None:
+        return None
+    return unsupported_voice_transport_error(refusal)
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
@@ -1684,7 +1705,6 @@ async def validate_once(
         (authoring / "runtime-validation.json").unlink(missing_ok=True)
         if not external_provider and (authoring / "contract.json").is_file():
             from .runtime_repair import detect_unsupported_chat_ingress
-            from .voice_transport import detect_unsupported_voice_transport
 
             try:
                 saved_contract = AgentContract.model_validate_json(
@@ -1705,16 +1725,11 @@ async def validate_once(
                 # Primary hosted refusal site: runs before author_bundle_v2, compose compilation,
                 # resolve_environment_plan, and any container provisioning (covering --await-harness,
                 # --certify-only, and full validate_and_repair builds).
-                agent_conn = getattr(job, "agent", None)
-                job_source = getattr(job, "source", None)
-                voice_refusal = detect_unsupported_voice_transport(
-                    source,
-                    saved_contract,
-                    connector=str(getattr(agent_conn, "connector", None) or "auto"),
-                    subfolder=getattr(job_source, "subfolder", None),
+                voice_error = check_unsupported_voice_transport(
+                    source, saved_contract, job
                 )
-                if voice_refusal is not None:
-                    raise _unsupported_voice_transport_error(voice_refusal)
+                if voice_error is not None:
+                    raise voice_error
 
     # The real execution consumes its credential file. Validation gets a private copy,
     # with the same purpose map, so it cannot destroy the execution handoff.

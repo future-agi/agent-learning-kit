@@ -16,7 +16,7 @@ from fi.alk.harness.agent_type_check import EXIT_REFUSED
 from fi.alk.harness.authoring_runtime_validation import (
     RuntimeValidationError,
     _fallback_diagnostic,
-    _unsupported_voice_transport_error,
+    unsupported_voice_transport_error,
     validate_and_repair,
 )
 from fi.alk.harness.bundle_author_v2 import BundleAuthorError, resolve_environment_plan
@@ -196,7 +196,7 @@ def test_detect_unsupported_voice_transport_refuses_non_livekit_voice_repos(
     assert refusal.evidence_paths == ("bot.py",)
 
     # RepairController must stop immediately (REJECT, zero repair attempts) and preserve cause
-    err = _unsupported_voice_transport_error(refusal)
+    err = unsupported_voice_transport_error(refusal)
     assert err.cause is FailureCause.VOICE_TRANSPORT_UNSUPPORTED
     assert err.diagnostics[0].code == UNSUPPORTED_VOICE_TRANSPORT_CODE
     controller = RepairController()
@@ -311,6 +311,45 @@ def test_module_qualified_matching_and_per_label_evidence_isolation(tmp_path: Pa
     )
     assert (
         detect_unsupported_voice_transport(nested_build, _voice_contract(), connector="auto")
+        is None
+    )
+
+    # 5. LiveKit referenced only through `import livekit; livekit.agents...` alias is allowed
+    alias_lk = tmp_path / "alias_lk"
+    alias_lk.mkdir()
+    (alias_lk / "worker.py").write_text(
+        "import livekit\nlivekit.agents.cli.run_app(None)\n", encoding="utf-8"
+    )
+    (alias_lk / "helper.py").write_text(
+        "from pipecat.pipeline.pipeline import Pipeline\n", encoding="utf-8"
+    )
+    assert (
+        detect_unsupported_voice_transport(alias_lk, _voice_contract(), connector="auto")
+        is None
+    )
+
+    # 6. Skipped long-line or tokenize-failing Python file fails open instead of falsely refusing
+    long_line = tmp_path / "long_line"
+    long_line.mkdir()
+    (long_line / "bot.py").write_text(
+        "from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport\n",
+        encoding="utf-8",
+    )
+    (long_line / "huge.py").write_text("# " + ("x" * 70_000) + "\n", encoding="utf-8")
+    assert (
+        detect_unsupported_voice_transport(long_line, _voice_contract(), connector="auto")
+        is None
+    )
+
+    broken_tok = tmp_path / "broken_tok"
+    broken_tok.mkdir()
+    (broken_tok / "bot.py").write_text(
+        "from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport\n",
+        encoding="utf-8",
+    )
+    (broken_tok / "broken.py").write_text('x = "unterminated\n', encoding="utf-8")
+    assert (
+        detect_unsupported_voice_transport(broken_tok, _voice_contract(), connector="auto")
         is None
     )
 
@@ -609,7 +648,7 @@ def test_hosted_authoring_entrypoint_records_voice_transport_cause_and_exits_78(
             tmp_path, _voice_contract(), connector="auto"
         )
         assert refusal is not None
-        raise _unsupported_voice_transport_error(refusal)
+        raise unsupported_voice_transport_error(refusal)
 
     (tmp_path / "bot.py").write_text(
         "from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport\n",

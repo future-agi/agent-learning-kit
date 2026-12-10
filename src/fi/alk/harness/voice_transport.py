@@ -26,17 +26,17 @@ from .framework_detection import (
     _MAX_FILES,
     _MAX_FOLDER_BYTES,
     _MAX_TOTAL_BYTES,
-    _FileScan,
-    _OverBudget,
-    _Work,
     _directories_to_enter,
+    _FileScan,
     _folder_bytes,
     _has_long_line,
     _is_side_file,
     _is_side_part,
+    _OverBudget,
     _own_modules,
     _read_file,
     _scan_file,
+    _Work,
 )
 from .source_folder import SubfolderNotFound, agent_folder, is_within
 
@@ -57,8 +57,10 @@ _CATEGORY_LABELS: tuple[tuple[str, str], ...] = (
     ("pipecat_smallwebrtc", "Pipecat SmallWebRTC voice transport"),
     (
         "pipecat_livekit",
-        "Pipecat LiveKitTransport (joins rooms directly by token rather than "
-        "registering as a LiveKit Agents worker)",
+        (
+            "Pipecat LiveKitTransport (joins rooms directly by token rather than "
+            "registering as a LiveKit Agents worker)"
+        ),
     ),
     ("pipecat_daily", "Pipecat Daily voice transport"),
     ("pipecat_websocket", "Pipecat WebSocket voice transport"),
@@ -195,9 +197,7 @@ def _resolve_agent_root(
 
     workdir = (runtime_workdir or "").strip()
     if workdir and workdir != ".":
-        if workdir.startswith("./"):
-            workdir = workdir[2:]
-        workdir = workdir.rstrip("/")
+        workdir = workdir.removeprefix("./").rstrip("/")
         if workdir and workdir != ".":
             try:
                 return agent_folder(root, workdir)
@@ -286,9 +286,14 @@ def detect_unsupported_voice_transport(
     python_seen = 0
     bytes_read = 0
     over_limit = False
+    incomplete = False
     has_livekit = False
     agents_in_counted_path = False
     evidence_by_category: dict[str, list[str]] = {}
+
+    def _on_walk_error(_: OSError) -> None:
+        nonlocal incomplete
+        incomplete = True
 
     def _record(category: str, file_path: str) -> None:
         bucket = evidence_by_category.setdefault(category, [])
@@ -299,7 +304,9 @@ def detect_unsupported_voice_transport(
             bucket.append(rel)
 
     try:
-        for directory, directories, files in os.walk(top, followlinks=False):
+        for directory, directories, files in os.walk(
+            top, followlinks=False, onerror=_on_walk_error
+        ):
             directories.sort()
             files.sort()
             relative = tuple(directory[len(top) :].split(os.sep)[1:])
@@ -326,6 +333,7 @@ def detect_unsupported_voice_transport(
                     full_path = os.path.join(directory, name)
                     deps = _read_package_json_deps(full_path)
                     if deps is None:
+                        incomplete = True
                         continue
                     if "@livekit/agents" in deps:
                         has_livekit = True
@@ -334,6 +342,8 @@ def detect_unsupported_voice_transport(
                         _record("openai_realtime", full_path)
                     continue
                 if not name.endswith(".py") or _is_side_file(name):
+                    continue
+                if secret_text(name):
                     continue
                 python_seen += 1
                 if python_seen > _MAX_FILES:
@@ -344,20 +354,24 @@ def detect_unsupported_voice_transport(
                 full_path = os.path.join(directory, name)
                 try:
                     data = _read_file(full_path, _MAX_TOTAL_BYTES - bytes_read + 1)
-                except OSError:
+                except Exception:
+                    incomplete = True
                     continue
                 bytes_read += len(data)
                 if bytes_read > _MAX_TOTAL_BYTES:
                     over_limit = True
                     break
                 if _has_long_line(data):
+                    incomplete = True
                     continue
                 scan = _VoiceTransportFileScan(shadowed, work)
                 try:
-                    _scan_file(data, scan, read_uses=True)
+                    failed = _scan_file(data, scan, read_uses=True)
                 except _OverBudget:
                     over_limit = True
                     break
+                if failed:
+                    incomplete = True
                 if any(fw == "livekit" for fw, _ in scan.found) or any(
                     imp[:2] == ("livekit", "agents") for imp in scan.imported_tuples
                 ):
@@ -373,7 +387,7 @@ def detect_unsupported_voice_transport(
     except (OSError, RecursionError):
         return None
 
-    if has_livekit or over_limit:
+    if has_livekit or over_limit or incomplete:
         return None
 
     agents_shadowed = (

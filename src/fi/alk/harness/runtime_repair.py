@@ -163,9 +163,6 @@ def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path
     return agent_root, callable_folder
 
 
-_normalize_portable_evidence = normalize_portable_evidence
-
-
 def _resolve_evidence_files(
     root: Path,
     evidence_paths: tuple[str, ...],
@@ -212,7 +209,7 @@ class RuntimePlanPatch(BaseModel):
     @field_validator("evidence_paths")
     @classmethod
     def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return _normalize_portable_evidence(values)
+        return normalize_portable_evidence(values)
 
 
 class UnsupportedChatIngressRefusal(UnsupportedTargetRefusal):

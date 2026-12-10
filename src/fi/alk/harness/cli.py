@@ -1370,20 +1370,17 @@ async def _auto(args: argparse.Namespace) -> int:
         except RuntimeValidationError as exc:
             from .job import FailureCause
             from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
-            from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
-            refused_code = (
-                UNSUPPORTED_CHAT_INGRESS_CODE
-                if exc.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
-                else UNSUPPORTED_VOICE_TRANSPORT_CODE
-                if exc.cause is FailureCause.VOICE_TRANSPORT_UNSUPPORTED
-                else None
-            )
+            is_unsupported_ingress = exc.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
             emit(
                 "harness.stage.failed",
                 "runtime_readiness",
-                status=EXIT_REFUSED if refused_code is not None else 1,
-                code=refused_code or f"generic_{exc.phase}_validation_failed",
+                status=EXIT_REFUSED if is_unsupported_ingress else 1,
+                code=(
+                    UNSUPPORTED_CHAT_INGRESS_CODE
+                    if is_unsupported_ingress
+                    else f"generic_{exc.phase}_validation_failed"
+                ),
                 detail=str(exc),
             )
             raise
@@ -1618,13 +1615,10 @@ async def _auto(args: argparse.Namespace) -> int:
                     and (destination / "contract.json").is_file()
                 ):
                     from .authoring_runtime_validation import (
-                        _unsupported_voice_transport_error,
+                        check_unsupported_voice_transport,
                     )
                     from .contract import AgentContract
-                    from .voice_transport import (
-                        UNSUPPORTED_VOICE_TRANSPORT_CODE,
-                        detect_unsupported_voice_transport,
-                    )
+                    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
                     try:
                         saved_contract = AgentContract.model_validate_json(
@@ -1633,22 +1627,18 @@ async def _auto(args: argparse.Namespace) -> int:
                     except (OSError, ValueError):
                         saved_contract = None
                     if saved_contract is not None:
-                        voice_refusal = detect_unsupported_voice_transport(
-                            source,
-                            saved_contract,
-                            connector=str(job.agent.connector or "auto"),
-                            subfolder=job.source.subfolder,
+                        voice_error = check_unsupported_voice_transport(
+                            source, saved_contract, job
                         )
-                        if voice_refusal is not None:
-                            err = _unsupported_voice_transport_error(voice_refusal)
+                        if voice_error is not None:
                             emit(
                                 "harness.stage.failed",
                                 label,
                                 status=EXIT_REFUSED,
                                 code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
-                                detail=str(err),
+                                detail=str(voice_error),
                             )
-                            raise err
+                            raise voice_error
             if label == "scenarios" and not status and job.require_tool_workflow:
                 from .contract import AgentContract, validate_tool_workflow
 
