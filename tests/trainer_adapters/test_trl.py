@@ -1613,7 +1613,9 @@ def test_trl_real_parse_response_qwen25_tool_call_without_custom_parser() -> Non
     out = make_rollout_func(Env)([[{"role": "user", "content": ""}]], t)
     assert out["rewards"] == [1.0]
     assert any(
-        body.get("name") == "refund" and body.get("input") == {"order_id": "ORD-42"}
+        isinstance(body, dict)
+        and body.get("name") == "refund"
+        and body.get("input") == {"order_id": "ORD-42"}
         for _, body in svc.calls
     )
     assert Env.gate.active == 0
