@@ -34,6 +34,7 @@ from __future__ import annotations
 import inspect
 import json
 import keyword
+import logging
 import re
 import threading
 import warnings
@@ -76,10 +77,9 @@ DEFAULT_EVAL_SYSTEM_PROMPT = (
     "You are an agent helping a customer. Use the tools to act. {speech_line}"
     "When the conversation is over, call {terminal}."
 )
-DEFAULT_VLLM_GPU_MEMORY_UTILIZATION = 0.8
-DEFAULT_WEIGHT_SYNC_PROMPT = (
-    "Customer: Hi, I need to check my recent savings transfer.\nAgent:"
-)
+DEFAULT_WEIGHT_SYNC_PROMPT = "Hello, how can you help me today?"
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .policy_capture import PolicyCaptureProxy
@@ -851,8 +851,10 @@ def _generate_single_turn_resilient(
             ([list(lp) for lp in gen_logprobs] if gen_logprobs is not None else None),
             {},
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "batched generation failed, falling back to per-prompt retry: %s", exc
+        )
 
     out_ids: list[list[int] | None] = [None] * len(prompt_ids_list)
     out_lps: list[list[float] | None] = [None] * len(prompt_ids_list)
@@ -882,6 +884,12 @@ def _generate_single_turn_resilient(
     if prompt_ids_list and len(errors) == len(prompt_ids_list) and not allow_all_fail:
         raise errors[0]
     return out_ids, (out_lps if saw_lps else None), errors
+
+
+def _drop_rollout(env: FutureAgiEnvironment, reason: str, detail: str) -> None:
+    env.dropped = Dropped(f"{reason}: {detail}")
+    env._close()
+    env.gate.record_drop(reason, detail=detail)
 
 
 def make_rollout_func(
@@ -1001,13 +1009,12 @@ def make_rollout_func(
                 next_active_idxs: list[int] = []
                 for pos, idx in enumerate(active_idxs):
                     if pos in gen_errors:
-                        envs[idx].dropped = Dropped(
-                            f"generation failed: {gen_errors[pos]}"
-                        )
-                        envs[idx]._close()
                         warnings.warn(
                             f"rollout {idx} dropped on generation error: {gen_errors[pos]}",
                             stacklevel=2,
+                        )
+                        _drop_rollout(
+                            envs[idx], "generation_failed", str(gen_errors[pos])
                         )
                         continue
                     raw_seq = gen_ids[pos]
@@ -1025,13 +1032,22 @@ def make_rollout_func(
 
                 # Phase 2: batched generation + concurrent tool execution across active rollouts.
                 for _ in range(int(max_iters)):
+                    active_idxs = [
+                        idx
+                        for idx in active_idxs
+                        if not (
+                            envs[idx]._ended
+                            or envs[idx].dropped is not None
+                            or envs[idx]._fatal_error is not None
+                        )
+                    ]
+                    if not active_idxs:
+                        break
                     idxs_with_tool: list[int] = []
                     tool_calls_by_idx: dict[int, list[dict[str, Any]]] = {}
                     relayed_speech_idxs: set[int] = set()
                     for idx in active_idxs:
                         env = envs[idx]
-                        if env._ended or env.dropped is not None or env._fatal_error is not None:
-                            continue
                         try:
                             content, calls = _parse_completion_response(
                                 trainer,
@@ -1041,12 +1057,11 @@ def make_rollout_func(
                                 tools=env_classes[idx]._tool_methods(),
                             )
                         except Exception as exc:
-                            env.dropped = Dropped(f"parse failed: {exc}")
-                            env._close()
                             warnings.warn(
                                 f"rollout {idx} dropped on response parse error: {exc}",
                                 stacklevel=2,
                             )
+                            _drop_rollout(env, "parse_failed", str(exc))
                             continue
                         if calls:
                             idxs_with_tool.append(idx)
@@ -1152,13 +1167,12 @@ def make_rollout_func(
                     )
                     for pos, idx in enumerate(surviving):
                         if pos in post_errors:
-                            envs[idx].dropped = Dropped(
-                                f"generation failed: {post_errors[pos]}"
-                            )
-                            envs[idx]._close()
                             warnings.warn(
                                 f"rollout {idx} dropped on generation error: {post_errors[pos]}",
                                 stacklevel=2,
+                            )
+                            _drop_rollout(
+                                envs[idx], "generation_failed", str(post_errors[pos])
                             )
                             continue
                         suffix = suffix_by_idx[idx]
@@ -1236,7 +1250,10 @@ def check_completion_length_headroom(
 
 
 class WeightSyncCallback(_TrainerCallback):
-    """Verify vLLM weights update after non-zero gradient steps using greedy text and logprobs."""
+    """Verify vLLM weights update after non-zero gradient steps using greedy text and logprobs.
+
+    Not attached by default; pass an instance in ``callbacks=[WeightSyncCallback(...)]`` to enable.
+    """
 
     def __init__(
         self,
@@ -1540,7 +1557,7 @@ def _get_grpo_trainer_class() -> type:
             ):
                 warnings.warn(
                     f"vllm_gpu_memory_utilization={train_args.vllm_gpu_memory_utilization} "
-                    f"leaves little GPU headroom for weight updates; use <= {DEFAULT_VLLM_GPU_MEMORY_UTILIZATION}",
+                    "leaves little GPU headroom for weight updates; use <= 0.8",
                     stacklevel=2,
                 )
             if zero_std_stop_rounds and _accepts_kwarg(BaseGRPOTrainer.__init__, "callbacks"):
