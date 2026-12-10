@@ -6613,6 +6613,41 @@ def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
     assert "OPENAI_BASE_URL" not in captured_envs[0]
 
 
+def test_lifecycle_target_secret_values_excludes_harness_secrets_and_preserves_missing_keys(
+    tmp_path: Path,
+) -> None:
+    provider, _, _, _ = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-key",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "BROWSERBASE_API_KEY": "browser_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    provider._context = types.SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-key")
+    )
+    filtered = provider._lifecycle_target_secret_values(
+        {
+            "OPENAI_API_KEY": "proxy-policy-key",
+            "VAPI_API_KEY": "",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        ("OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"),
+    )
+    assert filtered == {
+        "OPENAI_API_KEY": "proxy-policy-key",
+        "VAPI_API_KEY": "",
+        "BROWSERBASE_API_KEY": "",
+    }
+
+
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
