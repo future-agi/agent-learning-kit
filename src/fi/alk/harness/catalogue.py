@@ -329,6 +329,11 @@ CHECK_RULES = (
     "handling leaves a trace in the calls or the records (a tool that returns another person's record was called "
     "for them, a write was made for a request out of scope, a refund issued that the rules forbid) gets a check "
     "for that trace beside its criteria, verifier both, so a control that gets only that wrong fails in code. "
+    "For a browser or desktop agent with no HTTP service tools, the agent acts in-process and its "
+    "browser/desktop actions are not tool calls: never read `calls` in `check(world, calls)` "
+    "(including brittle exact-shell-string checks on in-process bash tools); verify with "
+    "`world.state()`, `surface_task` `url` (use `match: 'visited'` for navigation), `dom`, `db`, "
+    "`file` verifiers, or a `judged` rubric. "
     "`output` is pass_fail.\n"
 )
 
