@@ -6160,28 +6160,59 @@ def test_a_plan_approved_for_one_message_is_not_used_for_the_next(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "schema, exported",
-    [("futureagi.environment-bundle.v2", False), ("futureagi.environment-bundle.v1", True)],
+    "schema",
+    [None, "futureagi.environment-bundle.v1", "futureagi.environment-bundle.v2"],
 )
-def test_a_saved_world_never_overwrites_the_sealed_v2_bundle_with_a_session_export(
-    tmp_path, monkeypatch, schema, exported
-):
-    """A late finish_build or world save after the build sealed must not put a v1 session bundle where the certified
-    v2 bundle is: the build's freeze would seal it beside its certificate, and runs and edits refuse a v1 bundle.
-    Before the v2 bundle exists, the session export still follows a saved world."""
+def test_after_saved_never_runs_legacy_v1_session_export(tmp_path, monkeypatch, schema):
+    """Hosted builds seal their environment bundle during runtime validation (V2), never via the
+    legacy v1 session export in _after_saved()."""
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch)
     bundle = tmp_path / "environment-bundle"
-    bundle.mkdir()
-    (bundle / "manifest.json").write_text(json.dumps({"schema_version": schema}), encoding="utf-8")
+    expected_manifest = None
+    if schema is not None:
+        bundle.mkdir()
+        expected_manifest = json.dumps({"schema_version": schema})
+        (bundle / "manifest.json").write_text(expected_manifest, encoding="utf-8")
     (tmp_path / "generic-harness").mkdir()
     (tmp_path / "generic-harness" / "source-model.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
     calls = []
     monkeypatch.setattr("fi.alk.harness.cli.after_world", lambda *args: calls.append(args))
 
-    runtime._after_saved(world_changed=True)
+    runtime._after_saved()
 
-    assert bool(calls) is exported
+    assert calls == []
+    if expected_manifest is None:
+        assert not bundle.exists()
+    else:
+        assert (bundle / "manifest.json").read_text(encoding="utf-8") == expected_manifest
+
+
+def test_carry_on_survives_after_saved_error(tmp_path, monkeypatch):
+    """An unexpected error from _after_saved (e.g. during source-model discovery) must not crash
+    _carry_on() into an infinite restart loop; the carry-on continue turn still runs."""
+    from fi.alk.harness.bundle import BundleError
+
+    client = BuilderClient()
+    client.turn_context = {**client.capabilities.turn_context, "capabilities": {"control_only": True}}
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+
+    def boom():
+        raise BundleError("bundle_source_symlink_forbidden: .claude/skills")
+
+    monkeypatch.setattr(runtime, "_after_saved", boom)
+    handled = []
+
+    async def fake_handle(cmd):
+        handled.append(cmd)
+
+    monkeypatch.setattr(runtime, "_handle", fake_handle)
+
+    assert asyncio.run(runtime._carry_on()) is True
+    assert len(handled) == 1
+    assert handled[0]["kind"] == "continue"
+    assert "not finished" in handled[0]["payload"]["content"]
 
 
 def _run_with_heartbeat(coro_factory):
