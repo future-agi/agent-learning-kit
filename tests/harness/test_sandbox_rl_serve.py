@@ -499,6 +499,9 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, mo
             (Path(root_dir) / name).chmod(0o755)
         for name in files:
             (Path(root_dir) / name).chmod(0o644)
+    # Start bundle/source at 0o700/0o600 to prove /rl/serve explicitly opens it to a+rx / a+r.
+    bundle_source.chmod(0o700)
+    (bundle_source / "agent.py").chmod(0o600)
     sibling_dirs = [sandbox / name for name in ("jobs", "artifacts", "uploads")]
     for sibling in sibling_dirs:
         sibling.mkdir()
@@ -549,8 +552,10 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, mo
         assert (mode & 0o001) != 0 and (mode & 0o004) == 0 and (mode & 0o002) == 0
 
     assert stat.S_IMODE(bundle_dir.stat().st_mode) == 0o711
-    assert (stat.S_IMODE(bundle_source.stat().st_mode) & 0o005) == 0o005
-    assert (stat.S_IMODE((bundle_source / "agent.py").stat().st_mode) & 0o004) == 0o004
+    source_dir_mode = stat.S_IMODE(bundle_source.stat().st_mode)
+    assert (source_dir_mode & 0o555) == 0o555 and (source_dir_mode & 0o022) == 0
+    source_file_mode = stat.S_IMODE((bundle_source / "agent.py").stat().st_mode)
+    assert (source_file_mode & 0o444) == 0o444 and (source_file_mode & 0o022) == 0
     for protected in (scenarios_dir, scenarios_dir / "held_out.json", contract_file, credentials_file):
         assert (stat.S_IMODE(protected.stat().st_mode) & 0o077) == 0
     for root_dir, dirs, files in os.walk(bundle_dir):
