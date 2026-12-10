@@ -569,3 +569,54 @@ def test_lines_that_never_held_the_quote_do_not_replace_it_with_their_text(
     assert not results[-1].get("is_error"), results
     assert len(results) > 1, "the first call is sent back for the mismatch"
     assert _saved_prompt(destination) == quote
+
+
+# A prompt in named parts: each part keeps its own copy, as text once the quote is confirmed
+
+_PERSONA = "Answer every customer briefly and politely."
+_RULES = "Never guess an order's status; look it up first."
+
+
+def _save_in_parts(tmp_path: Path, quote: str) -> dict:
+    (tmp_path / "persona.py").write_text(f"PERSONA = {_PERSONA!r}\n", encoding="utf-8")
+    (tmp_path / "rules.py").write_text(f"RULES = {_RULES!r}\n", encoding="utf-8")
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a return"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [
+            {"path": "persona.py", "start_line": 1, "end_line": 1, "label": "persona"},
+            {"path": "rules.py", "start_line": 1, "end_line": 1, "label": "rules"},
+        ],
+    }
+    for _ in range(4):
+        result = asyncio.run(submit.handler(dict(call)))
+        if not result.get("is_error"):
+            break
+    assert not result.get("is_error"), result
+    return json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+
+
+def test_a_confirmed_prompt_in_parts_keeps_each_parts_text(tmp_path) -> None:
+    saved = _save_in_parts(tmp_path, _PERSONA)
+
+    assert saved["system_prompt_excerpt"] == f"{_PERSONA}\n\n{_RULES}"
+    assert [part["text"] for part in saved["system_prompt_from"]] == [_PERSONA, _RULES]
+
+
+def test_parts_that_never_held_the_quote_keep_their_lines_as_written(tmp_path) -> None:
+    saved = _save_in_parts(tmp_path, "You are a travel planner who books flights.")
+
+    unconfirmed = saved.get("unconfirmed_prompt_from") or []
+    assert [part["path"] for part in unconfirmed] == ["persona.py", "rules.py"]
+    # Never their text: nobody confirmed these lines are the prompt.
+    assert [part.get("text", "") for part in unconfirmed] == [
+        f"PERSONA = {_PERSONA!r}",
+        f"RULES = {_RULES!r}",
+    ]

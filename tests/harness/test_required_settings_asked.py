@@ -260,3 +260,52 @@ def test_a_native_runtime_beside_a_compose_file_still_runs_as_agent(tmp_path, so
     )
 
     assert 'under "agent"' in text_of(asked)
+
+
+def test_a_malformed_answer_with_a_first_call_nudge_does_not_spend_the_question(
+    tmp_path, source
+):
+    # Not a mapping: the schema says so. It is no "no answer", so the one question is kept.
+    destination = tmp_path / "out"
+    submit = submitter(destination, source)
+    thin = payload(required_environment=["OPENAI_API_KEY"])
+    del thin["hard_constraints"]
+
+    first = submit(thin)
+
+    assert first.get("is_error"), first
+    assert "no hard_constraints" in text_of(first)
+    assert ASKED not in text_of(first)
+
+    # Still unanswered on the next call: it is asked now.
+    second = submit(payload())
+
+    assert second.get("is_error"), second
+    assert ASKED in text_of(second)
+
+
+@pytest.mark.parametrize(
+    "runtime, under",
+    [
+        pytest.param(
+            {"execution": "compose", "service": "  "},
+            "under the selected service's name",
+            id="blank-service",
+        ),
+        pytest.param(
+            {"execution": "compose"},
+            "under the selected service's name",
+            id="compose-with-no-file-named",
+        ),
+        pytest.param({"execution": "native"}, 'under "agent"', id="native"),
+    ],
+)
+def test_the_process_asked_for_is_the_one_the_runtime_selects(tmp_path, runtime, under):
+    from fi.alk.harness.tools import _settings_unanswered
+
+    asked = _settings_unanswered(
+        {**runtime, "required_environment": {}}, tmp_path, None
+    )
+
+    assert asked is not None and under in asked
+    assert 'under "  "' not in asked
