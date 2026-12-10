@@ -46,6 +46,7 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+from .voice_transport import detect_unsupported_voice_transport
 
 if TYPE_CHECKING:
     from .diagnostics import UnsupportedTargetRefusal
@@ -1295,8 +1296,6 @@ def check_unsupported_voice_transport(
     job: Any,
 ) -> RuntimeValidationError | None:
     """Return a non-retryable refusal error when an auto-voice repo uses a non-LiveKit transport."""
-    from .voice_transport import detect_unsupported_voice_transport
-
     agent_conn = getattr(job, "agent", None)
     job_source = getattr(job, "source", None)
     refusal = detect_unsupported_voice_transport(

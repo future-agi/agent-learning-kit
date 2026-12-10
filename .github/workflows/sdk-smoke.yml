@@ -559,7 +559,7 @@ jobs:
         # --deselect.)
         run: >-
           python -m pytest -q --durations=25
-          -n auto --dist=worksteal
+          -n 3 --dist=worksteal
           --splits=3 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
           tests/runtime/test_livekit_engine.py
           tests/runtime/test_manifest_engine_dispatch.py
@@ -576,7 +576,6 @@ jobs:
           tests/harness/test_provider_binding_cleaning_rule.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
-          tests/test_harness_sandbox_server.py
           tests/test_harness_refusals.py
           tests/test_harness_generated_runtime.py
           tests/test_harness_service_environments.py
@@ -609,12 +608,14 @@ jobs:
           tests/test_harness.py
           --deselect tests/test_harness.py::test_the_system_prompt_stays_within_budget
           tests/harness/test_contract_model.py
+          --deselect tests/harness/test_contract_model.py::test_a_crafted_line_of_lookups_does_not_hold_up_the_check
           tests/harness/test_contract_writer.py
           tests/harness/test_runtime_repair.py
           tests/harness/test_runtime_selection_admission.py
           tests/harness/test_nudge_turn.py
           tests/harness/test_seed_rows.py
           tests/harness/test_builder_chat.py
+          --deselect tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
           tests/harness/test_hosted_conversation.py
           tests/harness/test_source_tool_evidence.py
           tests/harness/test_source_directory_names.py
@@ -655,6 +656,7 @@ jobs:
           tests/harness/test_hosted_entrypoint_provision_retry.py
           tests/harness/test_pydantic_ai_reference.py
           tests/harness/test_instrumentation_evidence.py
+          --deselect tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
           tests/harness/test_agent_type_refusal.py
           tests/harness/test_google_adk_reference.py
           tests/harness/test_http_streamed_tool_calls.py
@@ -755,6 +757,10 @@ jobs:
           python -m pytest -q
           tests/harness/test_spend.py
           tests/harness/test_claude_cost.py
+          tests/test_harness_sandbox_server.py
+          tests/harness/test_contract_model.py::test_a_crafted_line_of_lookups_does_not_hold_up_the_check
+          tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
+          tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
