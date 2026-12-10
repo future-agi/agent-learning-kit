@@ -463,7 +463,7 @@ def _prepare_source_data_invariants(
 ) -> list[str]:
     """Reuse the environment's invariant review without asking a model for a new one."""
     from .authoring_runtime_validation import RuntimeValidationError
-    from .contract import AgentContract, is_data_free_conversation
+    from .contract import AgentContract, holds_no_business_state
     from .source_data_invariants import ARTIFACT, prune_invariant_scopes
 
     artifact = output / ARTIFACT
@@ -502,7 +502,7 @@ def _prepare_source_data_invariants(
     in_process = bool(
         contract.data_store and contract.data_store.kind.strip().lower() == "in_process"
     )
-    if not (is_data_free_conversation(contract) or in_process):
+    if not (holds_no_business_state(contract) or in_process):
         raise RuntimeValidationError(
             "environment",
             "Certify-only: environment has no saved source-data invariant review",
@@ -1000,7 +1000,7 @@ def _review_while_writing(
 
     Best effort: whatever it does not finish, validation reviews exactly as before."""
     from .authoring_runtime_validation import validate_once
-    from .contract import is_data_free_conversation
+    from .contract import holds_no_business_state
     from .source_data_invariants import review_while_writing, world_digest
     from .understand import load as load_contract
     from .world.snapshot import saved as world_saved
@@ -1013,7 +1013,7 @@ def _review_while_writing(
         contract = load_contract(output)
         if (
             contract is None
-            or is_data_free_conversation(contract)
+            or holds_no_business_state(contract)
             or (
                 contract.data_store
                 and contract.data_store.kind.strip().lower() == "in_process"

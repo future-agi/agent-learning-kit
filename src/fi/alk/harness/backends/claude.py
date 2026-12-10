@@ -54,7 +54,7 @@ from .base import (
     WorkerSpec,
     tool_input_schema,
 )
-from .files import secret_read_rules
+from .files import internal_read_rules, secret_read_rules
 
 logger = logging.getLogger(__name__)
 
@@ -771,6 +771,7 @@ class ClaudeBackend:
         options.disallowed_tools = [
             # A worker's granted built-ins are the session's too, so none of them is disallowed.
             *([name for name in UNWANTED if name not in builtins] if spec.gated else []),
+            *internal_read_rules(),
             *secret_read_rules(),
         ]
         if spec.thinking:
