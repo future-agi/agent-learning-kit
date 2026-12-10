@@ -369,3 +369,44 @@ def test_the_conversation_runs_out_of_turns_as_the_hosted_one_does() -> None:
     seen = episode.observe()
     assert (seen.closed, seen.end_reason) == (True, EndReason.STEP_LIMIT)
     assert episode.transcript.ended == conversation.RAN_OUT
+
+
+def test_simulator_failed_on_opening_and_reply_maps_to_unmeasured_ending() -> None:
+    """P1-4: ActorModelFailed maps to SIMULATOR_FAILED + simulator_failed notice without crashing."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+
+    class _FailOpen(_Customer):
+        def opening(self) -> str:
+            raise ActorModelFailed("simulator model did not answer: 403")
+
+    c_open = _FailOpen("")
+    ep_open = _episode(c_open)
+    seen_open = ep_open.observe()
+    assert seen_open.closed is True
+    assert seen_open.end_reason is EndReason.SIMULATOR_FAILED
+    assert seen_open.messages == ()
+    assert c_open.closed == 1
+    assert ep_open.transcript is not None
+    assert ep_open.transcript.ended == conversation.SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in ep_open.transcript.notices)
+
+    class _FailReply(_Customer):
+        def reply(self, agent_text: str) -> str:
+            raise ActorModelFailed("simulator model returned provider error text: API Error (500)")
+
+    c_reply = _FailReply("Hi, I need help.")
+    ep_reply = _episode(c_reply)
+    res = _say(ep_reply, "a1", "Sure, what is your order?")
+    assert res.ok is True
+    assert res.output == {
+        "result": {"delivered": True},
+        "customer": "",
+        "conversation_ended": True,
+    }
+    seen_reply = ep_reply.observe()
+    assert seen_reply.closed is True
+    assert seen_reply.end_reason is EndReason.SIMULATOR_FAILED
+    assert c_reply.closed == 1
+    assert ep_reply.transcript is not None
+    assert ep_reply.transcript.ended == conversation.SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in ep_reply.transcript.notices)

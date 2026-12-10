@@ -12,8 +12,10 @@ Repositories can opt into the richer callback or HTTP contracts without using th
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,15 @@ from typing import Any
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ARGV_MESSAGE_PLACEHOLDER = re.compile(
+    r"\{\{user_message\}\}|\{\{new_message_content\}\}|\{user_message\}|\$\{ALK_USER_MESSAGE\}|\$ALK_USER_MESSAGE(?![A-Za-z0-9_])"
+)
+_ARGV_ENV_PLACEHOLDER = re.compile(
+    r"\$\{([A-Z][A-Z0-9_]*)\}|\$([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"
+)
+DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 110.0
+SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 540.0
+TURN_TIMEOUT_HEADER = "X-ALK-Turn-Timeout"
 _FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -38,10 +49,38 @@ class InputMode(str, Enum):
 _VALID_MODES = frozenset(member.value for member in InputMode)
 
 
+def _subprocess_timeout_seconds() -> float:
+    raw = os.environ.get("ALK_SUBPROCESS_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+    return value if math.isfinite(value) and value > 0 else DEFAULT_SUBPROCESS_TIMEOUT_SECONDS
+
+
+def _resolve_turn_timeout(header_value: str | None) -> float:
+    configured = _subprocess_timeout_seconds()
+    if not header_value:
+        return configured
+    try:
+        requested = float(header_value.strip())
+    except ValueError:
+        return configured
+    if not math.isfinite(requested) or requested <= 0:
+        return configured
+    return min(configured, requested)
+
+
 def _command() -> list[str]:
     value = json.loads(os.environ["ALK_SUBPROCESS_COMMAND"])
-    if not isinstance(value, list) or not value or not all(
-        isinstance(item, str) and item and "\x00" not in item for item in value
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(
+            isinstance(item, str) and item and "\x00" not in item for item in value
+        )
     ):
         raise RuntimeError("ALK_SUBPROCESS_COMMAND must be a non-empty JSON argv array")
     return value
@@ -116,7 +155,63 @@ def _failure_output(output: str, *, limit: int) -> str:
     return "".join(reversed(tail))
 
 
-def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+def _decode_stream(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _format_streams(stdout: bytes | str | None, stderr: bytes | str | None) -> str:
+    streams = [
+        (name, output)
+        for name, output in (
+            ("stdout", _decode_stream(stdout)),
+            ("stderr", _decode_stream(stderr)),
+        )
+        if output
+    ]
+    if not streams:
+        return "no stdout or stderr"
+    return "\n".join(
+        f"{name}: {_failure_output(output, limit=2000 // len(streams))}"
+        for name, output in streams
+    )
+
+
+def _expand_command(
+    command: list[str],
+    utterance: str,
+    environment: dict[str, str] | None = None,
+) -> tuple[list[str], bool]:
+    substituted = False
+    expanded: list[str] = []
+    env_map = environment if environment is not None else os.environ
+    for token in command:
+        value = token
+        if _ARGV_MESSAGE_PLACEHOLDER.search(value):
+            substituted = True
+            value = _ARGV_MESSAGE_PLACEHOLDER.sub(lambda _match: utterance, value)
+        if "$" in value:
+            value = _ARGV_ENV_PLACEHOLDER.sub(
+                lambda m: env_map.get(m.group(1) or m.group(2), m.group(0)),
+                value,
+            )
+        expanded.append(value)
+    return expanded, substituted
+
+
+def _kill_process_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _invoke(
+    payload: dict[str, Any], *, timeout: float | None = None
+) -> dict[str, Any]:
     messages = payload.get("messages")
     messages = messages if isinstance(messages, list) else []
     new_message = payload.get("new_message")
@@ -127,9 +222,21 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
         **os.environ,
         "ALK_AGENT_INPUT_JSON": encoded,
         "ALK_USER_MESSAGE": utterance,
-        "ALK_MESSAGES_JSON": json.dumps(messages, separators=(",", ":"), ensure_ascii=False),
+        "ALK_MESSAGES_JSON": json.dumps(
+            messages, separators=(",", ":"), ensure_ascii=False
+        ),
     }
-    timeout = float(os.environ.get("ALK_SUBPROCESS_TIMEOUT_SECONDS", "110"))
+    bin_dir = os.path.dirname(sys.executable)
+    if bin_dir:
+        existing_path = environment.get("PATH", "")
+        environment["PATH"] = (
+            f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+        )
+    effective_timeout = (
+        timeout
+        if timeout is not None and math.isfinite(timeout) and timeout > 0
+        else _subprocess_timeout_seconds()
+    )
     mode = INPUT_SPEC["mode"]
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
@@ -140,54 +247,86 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
             input_path.write_text(utterance, encoding="utf-8")
             os.chmod(input_path, 0o600)
             insert_index = INPUT_SPEC["arg_index"] - 1
-            command_args = [
-                *COMMAND_ARGS[:insert_index],
-                str(input_path),
-                *COMMAND_ARGS[insert_index:],
+            static_args = [
+                _ARGV_ENV_PLACEHOLDER.sub(
+                    lambda m: environment.get(m.group(1) or m.group(2), m.group(0)),
+                    token,
+                )
+                if "$" in token
+                else token
+                for token in COMMAND_ARGS
             ]
-            stdin_payload = ""
+            command_args = [
+                *static_args[:insert_index],
+                str(input_path),
+                *static_args[insert_index:],
+            ]
+            argv = [EXECUTABLE, *command_args]
+            stdin_data = ""
         elif mode is InputMode.ARGV:
             insert_index = INPUT_SPEC["arg_index"] - 1
-            command_args = [
-                *COMMAND_ARGS[:insert_index],
-                utterance,
-                *COMMAND_ARGS[insert_index:],
+            static_args = [
+                _ARGV_ENV_PLACEHOLDER.sub(
+                    lambda m: environment.get(m.group(1) or m.group(2), m.group(0)),
+                    token,
+                )
+                if "$" in token
+                else token
+                for token in COMMAND_ARGS
             ]
-            stdin_payload = ""
+            command_args = [
+                *static_args[:insert_index],
+                utterance,
+                *static_args[insert_index:],
+            ]
+            argv = [EXECUTABLE, *command_args]
+            stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
-            command_args = COMMAND_ARGS
-            stdin_payload = utterance
+            argv, _ = _expand_command(COMMAND, utterance, environment)
+            stdin_data = utterance
         else:
-            command_args = COMMAND_ARGS
-            stdin_payload = encoded
+            argv, _ = _expand_command(COMMAND, utterance, environment)
+            stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
+            stdin_data = (utterance + "\n") if stdin_mode == "plain" else (encoded + "\n")
 
-        completed = subprocess.run(  # noqa: S603 - executable is sealed in ALK_SUBPROCESS_COMMAND
-            [EXECUTABLE, *command_args],
-            input=stdin_payload,
+        proc = subprocess.Popen(  # noqa: S603 - argv is sealed in the bundle manifest
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            capture_output=True,
             env=environment,
-            timeout=timeout,
-            check=False,
-            shell=False,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(input=stdin_data, timeout=effective_timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc.pid, signal.SIGTERM)
+            try:
+                rem_out, rem_err = proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc.pid, signal.SIGKILL)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    rem_out, rem_err = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    rem_out, rem_err = "", ""
+            out_text = _decode_stream(exc.stdout) + _decode_stream(rem_out)
+            err_text = _decode_stream(exc.stderr) + _decode_stream(rem_err)
+            detail = _format_streams(out_text, err_text)
+            raise RuntimeError(
+                f"submitted command timed out after {effective_timeout:.0f}s: {detail}"
+            ) from exc
     finally:
         if temp_dir is not None:
             temp_dir.cleanup()
-    if completed.returncode:
-        streams = [
-            (name, output)
-            for name, output in (("stdout", completed.stdout), ("stderr", completed.stderr))
-            if output
-        ]
-        detail = "\n".join(
-            f"{name}: {_failure_output(output, limit=2000 // len(streams))}"
-            for name, output in streams
-        ) or "no stdout or stderr"
-        raise RuntimeError(
-            f"submitted command exited {completed.returncode}: {detail}"
-        )
-    return {"content": _response_text(completed.stdout, completed.stderr)}
+    if proc.returncode:
+        detail = _format_streams(stdout, stderr)
+        raise RuntimeError(f"submitted command exited {proc.returncode}: {detail}")
+    return {"content": _response_text(stdout, stderr)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -217,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
-            self._respond(200, _invoke(payload))
+            turn_timeout = _resolve_turn_timeout(self.headers.get(TURN_TIMEOUT_HEADER))
+            self._respond(200, _invoke(payload, timeout=turn_timeout))
             status = 200
         except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
             error_type = type(exc).__name__
