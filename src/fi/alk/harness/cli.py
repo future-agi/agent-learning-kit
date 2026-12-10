@@ -1904,9 +1904,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect_image.add_argument(
         "--runtime",
-        required=True,
-        choices=[r.value for r in ContainerRuntime],
-        help="supported container world runtime",
+        default="auto",
+        choices=["auto", *(r.value for r in ContainerRuntime)],
+        help="supported container world runtime (or 'auto' to detect automatically)",
     )
     inspect_image.add_argument(
         "--prepare-workspace",

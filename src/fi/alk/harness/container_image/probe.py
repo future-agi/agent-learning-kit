@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, IO, Protocol
+from typing import Any, IO, Literal, Protocol
 
 from ..releases import ToolDefinition
 from ..source_model import (
@@ -35,6 +35,7 @@ from ..source_model import (
 from ..source_schema.sqlite import _logical_type as sqlite_logical_type
 from . import ddl_introspect, sqlite_introspect
 from .models import (
+    AUTO_RUNTIME,
     SUPPORTED_RUNTIMES_TEXT,
     ContainerImageError,
     ContainerImageInspection,
@@ -47,6 +48,7 @@ from .models import (
     build_completed_stages,
     build_failed_stages,
     default_not_read_items,
+    validate_inspect_runtime,
     validate_pinned_image_ref,
     validate_runtime,
 )
@@ -1056,7 +1058,9 @@ def _raise_structured_probe_errors(payload: Mapping[str, Any]) -> None:
 
 
 class ImageProbeRunner(Protocol):
-    def probe(self, image_ref: str, runtime: ContainerRuntime) -> ImageProbeOutput: ...
+    def probe(
+        self, image_ref: str, runtime: str | ContainerRuntime
+    ) -> ImageProbeOutput: ...
 
 
 class DockerImageProbeRunner:
@@ -1446,9 +1450,14 @@ class DockerImageProbeRunner:
                 stages=build_failed_stages("inspect_schema", detail),
             )
 
-    def probe(self, image_ref: str, runtime: ContainerRuntime) -> ImageProbeOutput:
+    def probe(
+        self, image_ref: str, runtime: str | ContainerRuntime
+    ) -> ImageProbeOutput:
         validated_ref = validate_pinned_image_ref(image_ref)
-        validated_runtime = validate_runtime(runtime)
+        requested_runtime = validate_inspect_runtime(runtime)
+        runtime_token = (
+            requested_runtime.value if requested_runtime is not None else AUTO_RUNTIME
+        )
 
         resolved_digest, resolved_platform = self._pull_and_verify_digest(validated_ref)
         working_dir, label_runtime = self._inspect_image_config(validated_ref)
@@ -1510,7 +1519,7 @@ class DockerImageProbeRunner:
                 _force_remove_container(container_name)
 
             rebased_config: dict[str, Any] = {
-                "runtime": validated_runtime.value,
+                "runtime": runtime_token,
                 "search_roots": [
                     _rebase_image_path(export_dir, root) for root in search_roots
                 ],
@@ -1612,6 +1621,15 @@ class DockerImageProbeRunner:
                     parsed_payload.get("tables") or (),
                     parsed_payload.get("relationships") or (),
                 )
+                raw_engine = parsed_payload.get("detected_engine")
+                detected_engine: Literal["sqlite", "postgres", "mysql", "sql"] | None = (
+                    raw_engine
+                    if raw_engine in ("sqlite", "postgres", "mysql", "sql")
+                    else None
+                )
+                raw_schema_src = parsed_payload.get("detected_schema_source")
+                raw_openapi_src = parsed_payload.get("detected_openapi_source")
+                raw_mcp_src = parsed_payload.get("detected_mcp_source")
                 return ImageProbeOutput(
                     tables=tables,
                     table_row_counts=row_counts,
@@ -1619,6 +1637,22 @@ class DockerImageProbeRunner:
                     openapi_spec=parsed_payload.get("openapi_spec"),
                     mcp_tools=parsed_payload.get("mcp_tools"),
                     declared_runtime=parsed_payload.get("declared_runtime"),
+                    detected_engine=detected_engine,
+                    detected_schema_source=(
+                        _rewrite_export_paths(str(raw_schema_src), export_dir)
+                        if raw_schema_src
+                        else None
+                    ),
+                    detected_openapi_source=(
+                        _rewrite_export_paths(str(raw_openapi_src), export_dir)
+                        if raw_openapi_src
+                        else None
+                    ),
+                    detected_mcp_source=(
+                        _rewrite_export_paths(str(raw_mcp_src), export_dir)
+                        if raw_mcp_src
+                        else None
+                    ),
                     probe_source="docker",
                     resolved_image_digest=resolved_digest,
                 )
@@ -1666,19 +1700,46 @@ class LocalFixtureProbeRunner:
         self.schema_sql = schema_sql
         self.declared_runtime = declared_runtime
 
-    def probe(self, image_ref: str, runtime: ContainerRuntime) -> ImageProbeOutput:
+    def probe(
+        self, image_ref: str, runtime: str | ContainerRuntime
+    ) -> ImageProbeOutput:
         validate_pinned_image_ref(image_ref)
-        validate_runtime(runtime)
+        validate_inspect_runtime(runtime)
         tables: list[SourceTable] = []
         row_counts: dict[str, int] = {}
         schema_sql = self.schema_sql
+        detected_engine: Literal["sqlite", "postgres", "mysql", "sql"] | None = None
+        detected_schema_source: str | None = None
         if self.sqlite_path is not None:
             tables, row_counts, schema_sql = extract_sqlite_schema(self.sqlite_path)
+            detected_engine = "sqlite"
+            detected_schema_source = str(self.sqlite_path)
         elif self.ddl_path is not None or self.ddl_sql is not None:
             tables, row_counts, schema_sql = extract_ddl_schema(
                 ddl_path=self.ddl_path,
                 ddl_sql=self.ddl_sql,
                 explicit_row_counts=self.row_counts,
+            )
+            raw_sql = self.ddl_sql or ""
+            if self.ddl_path is not None:
+                paths = (
+                    [self.ddl_path]
+                    if isinstance(self.ddl_path, Path)
+                    else list(self.ddl_path)
+                )
+                chunks: list[str] = []
+                for p in paths:
+                    if p.is_dir():
+                        for sub in ddl_introspect.discover_ddl_files([p]):
+                            chunks.append(sub.read_text(encoding="utf-8"))
+                    elif p.is_file():
+                        chunks.append(p.read_text(encoding="utf-8"))
+                raw_sql = "\n".join(chunks)
+                if paths:
+                    detected_schema_source = str(paths[0])
+            inferred = sqlite_introspect._detect_ddl_engine(raw_sql)
+            detected_engine = (
+                inferred if inferred in ("mysql", "postgres", "sql") else "sql"
             )
         return ImageProbeOutput(
             tables=tables,
@@ -1687,35 +1748,44 @@ class LocalFixtureProbeRunner:
             openapi_spec=self.openapi_spec,
             mcp_tools=self.mcp_tools,
             declared_runtime=self.declared_runtime,
+            detected_engine=detected_engine,
+            detected_schema_source=detected_schema_source,
+            detected_openapi_source=(
+                "openapi" if self.openapi_spec is not None else None
+            ),
+            detected_mcp_source="mcp_tools" if self.mcp_tools is not None else None,
             probe_source="fixture",
             resolved_image_digest=None,
         )
 
 
-def _verify_detected_runtime(
+def _check_surface_artifacts(
     runtime: ContainerRuntime, output: ImageProbeOutput
 ) -> None:
-    """Ensure the image's declared runtime & discovered artifacts match ``runtime``."""
-    if output.declared_runtime is not None and (
-        output.declared_runtime.strip() != runtime.value
-    ):
-        detail = (
-            f"image declares runtime {output.declared_runtime!r} "
-            f"(requested {runtime.value!r}); supported: {SUPPORTED_RUNTIMES_TEXT}"
-        )
-        raise ContainerImageError(
-            "runtime_unsupported",
-            detail,
-            failed_stage="detect_runtime",
-            stages=build_failed_stages("detect_runtime", detail),
-        )
-
-    if runtime in (ContainerRuntime.POSTGRES_REST, ContainerRuntime.MYSQL_REST):
+    """Verify the selected runtime's API surface artifact is present."""
+    if runtime.surface == "rest":
         if output.openapi_spec is None and not output.tools:
             hint = (
                 "found MCP tools without a REST OpenAPI spec"
                 if output.mcp_tools
-                else "no REST OpenAPI/Swagger specification (openapi.json/swagger.json) found"
+                else "no REST OpenAPI/Swagger specification (openapi.json/yaml or swagger.json/yaml) found"
+            )
+            detail = (
+                f"runtime {runtime.value!r} mismatch ({hint}); "
+                f"supported: {SUPPORTED_RUNTIMES_TEXT}"
+            )
+            raise ContainerImageError(
+                "runtime_unsupported",
+                detail,
+                failed_stage="detect_runtime",
+                stages=build_failed_stages("detect_runtime", detail),
+            )
+    elif runtime.surface == "mcp":
+        if output.mcp_tools is None and not output.tools:
+            hint = (
+                "found REST OpenAPI spec without MCP tools (use a *_rest runtime or 'auto')"
+                if output.openapi_spec is not None
+                else "no MCP tool specification (mcp_tools.json) found"
             )
             detail = (
                 f"runtime {runtime.value!r} mismatch ({hint}); "
@@ -1729,9 +1799,134 @@ def _verify_detected_runtime(
             )
 
 
+def _check_engine_artifacts(
+    runtime: ContainerRuntime, output: ImageProbeOutput
+) -> None:
+    """Verify discovered database engine does not contradict ``runtime.source_engine``."""
+    detected = output.detected_engine
+    if detected is None:
+        return
+    expected = runtime.source_engine
+    if expected == "sqlite" and detected != "sqlite":
+        detail = (
+            f"runtime {runtime.value!r} expects SQLite schema, but discovered {detected} DDL"
+        )
+        raise ContainerImageError(
+            "runtime_unsupported",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
+        )
+    if expected in ("postgres", "mysql") and detected == "sqlite":
+        detail = (
+            f"runtime {runtime.value!r} expects {expected} DDL, but discovered a SQLite database"
+        )
+        raise ContainerImageError(
+            "runtime_unsupported",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
+        )
+    if expected == "postgres" and detected == "mysql":
+        detail = (
+            f"runtime {runtime.value!r} expects postgres DDL, but discovered MySQL-dialect DDL"
+        )
+        raise ContainerImageError(
+            "runtime_unsupported",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
+        )
+    if expected == "mysql" and detected == "postgres":
+        detail = (
+            f"runtime {runtime.value!r} expects mysql DDL, but discovered Postgres-specific DDL"
+        )
+        raise ContainerImageError(
+            "runtime_unsupported",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
+        )
+
+
+def _resolve_and_verify_runtime(
+    requested_runtime: ContainerRuntime | None,
+    output: ImageProbeOutput,
+) -> tuple[ContainerRuntime, str]:
+    """Resolve ``auto`` or verify an explicit runtime against discovered artifacts."""
+    if requested_runtime is not None:
+        if output.declared_runtime is not None and (
+            output.declared_runtime.strip() != requested_runtime.value
+        ):
+            detail = (
+                f"image declares runtime {output.declared_runtime!r} "
+                f"(requested {requested_runtime.value!r}); supported: {SUPPORTED_RUNTIMES_TEXT}"
+            )
+            raise ContainerImageError(
+                "runtime_unsupported",
+                detail,
+                failed_stage="detect_runtime",
+                stages=build_failed_stages("detect_runtime", detail),
+            )
+        _check_engine_artifacts(requested_runtime, output)
+        _check_surface_artifacts(requested_runtime, output)
+        return requested_runtime, f"detected {requested_runtime.value}"
+
+    # Auto-detection: declared runtime marker/label wins when present.
+    if output.declared_runtime is not None and output.declared_runtime.strip():
+        declared = validate_runtime(output.declared_runtime.strip())
+        _check_engine_artifacts(declared, output)
+        _check_surface_artifacts(declared, output)
+        return declared, f"auto-detected {declared.value} from declared runtime marker"
+
+    engine: Literal["sqlite", "postgres", "mysql"] | None = (
+        "postgres" if output.detected_engine == "sql" else output.detected_engine
+    )
+
+    surface: Literal["rest", "mcp"] | None = None
+    surface_src: str | None = None
+    if output.openapi_spec is not None:
+        surface = "rest"
+        surface_src = output.detected_openapi_source or "openapi spec"
+    elif output.mcp_tools is not None:
+        surface = "mcp"
+        surface_src = output.detected_mcp_source or "mcp_tools.json"
+    elif output.tools:
+        if output.actions and all(
+            a.implementation_kind == "mcp" for a in output.actions
+        ):
+            surface = "mcp"
+            surface_src = "mcp tools"
+        else:
+            surface = "rest"
+            surface_src = "rest tools"
+
+    if engine is None or surface is None:
+        found_parts: list[str] = []
+        if engine is not None:
+            found_parts.append(f"{engine} schema")
+        if surface is not None:
+            found_parts.append(f"{surface} tool spec")
+        found_desc = ", ".join(found_parts) if found_parts else "no schema or tool spec"
+        detail = (
+            f"could not auto-detect runtime ({found_desc} found); "
+            f"supported: {SUPPORTED_RUNTIMES_TEXT}"
+        )
+        raise ContainerImageError(
+            "runtime_unsupported",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
+        )
+
+    resolved = ContainerRuntime(f"{engine}_{surface}")
+    schema_src = output.detected_schema_source or f"{engine} schema"
+    return resolved, f"auto-detected {resolved.value} from {schema_src} + {surface_src}"
+
+
 def inspect_container_image(
     image_ref: str,
-    runtime: str | ContainerRuntime,
+    runtime: str | ContainerRuntime = AUTO_RUNTIME,
     *,
     runner: ImageProbeRunner | None = None,
     db_path: str | None = None,
@@ -1746,7 +1941,10 @@ def inspect_container_image(
 ) -> ContainerImageInspection:
     """Validate and inspect a pinned container image into a canonical ``SourceModel``."""
     validated_ref = validate_pinned_image_ref(image_ref)
-    validated_runtime = validate_runtime(runtime)
+    requested_runtime = validate_inspect_runtime(runtime)
+    runtime_arg: str | ContainerRuntime = (
+        requested_runtime if requested_runtime is not None else AUTO_RUNTIME
+    )
     resolved_auth: RegistryAuth | None
     if registry_auth is None or isinstance(registry_auth, RegistryAuth):
         resolved_auth = registry_auth
@@ -1763,8 +1961,10 @@ def inspect_container_image(
         cpus=cpus,
         pids_limit=pids_limit,
     )
-    output = probe_runner.probe(validated_ref, validated_runtime)
-    _verify_detected_runtime(validated_runtime, output)
+    output = probe_runner.probe(validated_ref, runtime_arg)
+    resolved_runtime, detect_detail = _resolve_and_verify_runtime(
+        requested_runtime, output
+    )
 
     openapi_pair: tuple[list[ToolDefinition], list[SourceAction]] = (
         parse_openapi_tools(output.openapi_spec)
@@ -1774,7 +1974,6 @@ def inspect_container_image(
     mcp_pair: tuple[list[ToolDefinition], list[SourceAction]] = (
         parse_mcp_tools(output.mcp_tools)
         if output.mcp_tools is not None
-        and validated_runtime is ContainerRuntime.SQLITE_MCP
         else ([], [])
     )
     tools, actions = merge_discovered_tools(
@@ -1800,7 +1999,7 @@ def inspect_container_image(
     pinned_digest = validated_ref.split("@", 1)[1]
     source_model = SourceModel.create(
         source_digest=pinned_digest,
-        engine=validated_runtime.source_engine,
+        engine=resolved_runtime.source_engine,
         tables=tuple(output.tables),
         actions=tuple(actions),
     )
@@ -1813,7 +2012,7 @@ def inspect_container_image(
                 if registry_auth is not None
                 else f"{output.probe_source} access verified"
             ),
-            "detect_runtime": f"detected {validated_runtime.value}",
+            "detect_runtime": detect_detail,
             "inspect_schema": (
                 f"{len(source_model.tables)} tables, {len(tools)} tools, "
                 f"{len(personal_data)} personal data columns"
@@ -1822,7 +2021,7 @@ def inspect_container_image(
     )
     inspection = ContainerImageInspection(
         image_ref=validated_ref,
-        runtime=validated_runtime,
+        runtime=resolved_runtime,
         probe_source=output.probe_source,
         resolved_image_digest=output.resolved_image_digest,
         source_model=source_model,
