@@ -5678,7 +5678,13 @@ def resolve_environment_plan(
                     )
                 }
             )
-        if is_http_runtime and not is_asgi_adapter and serves_port_option(runtime_command):
+        if (
+            is_http_runtime
+            and not is_asgi_adapter
+            and serves_port_option(
+                root, {**contract_runtime, "command": runtime_command}
+            )
+        ):
             # A framework server's ``--port`` seam is wired to the world's allocated port so a multi-world chat run
             # does not collapse to serial execution or collide on 8080.
             process = _consumable_source_process(
