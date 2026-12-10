@@ -33,6 +33,10 @@ def bench(tmp_path, monkeypatch):
     w.done = False
     w.finished_marker = None
     w.releases = []
+    w.environment_tools = []
+    w.profile = SimpleNamespace(agent_tools=[])
+    w.base_suite = SimpleNamespace(scenarios=[])
+    w.suite_root = tmp_path
     w.pairing = {"lock_card": "lock_and_dispute", "create_dispute": "lock_and_dispute"}
     monkeypatch.setattr(
         w, "_suite_for_target", lambda: (tmp_path, SimpleNamespace(digest=SHA), False)
@@ -198,3 +202,190 @@ def test_proof_execution_errors_also_stop_for_input(bench, monkeypatch):
         == "Proof could not finish: proof_unavailable: database unavailable"
     )
     assert not bench._proved(SHA)
+
+
+def _missing_approval(bench, monkeypatch, *, renamed=False):
+    from fi.alk.harness.bindings import MappedToolBinding
+
+    schema = {
+        "type": "object",
+        "properties": {"channel": {}, "text": {}, "approval_id": {}},
+    }
+    bench.environment_tools = [
+        SimpleNamespace(name="slack_send_message", parameters=schema)
+    ]
+    fields = {"channel": {}, "text": {}}
+    if renamed:
+        fields["approval_token"] = {}
+    bench.profile = SimpleNamespace(
+        agent_tools=[
+            {
+                "name": "post_reply",
+                "parameters": {"type": "object", "properties": fields},
+            }
+        ]
+    )
+    bench.pairing = {"slack_send_message": "post_reply"}
+    args = {"channel": {"arg": "channel"}, "text": {"arg": "text"}}
+    if renamed:
+        args["approval_id"] = {"arg": "approval_token"}
+    bench.binding.tools = [
+        MappedToolBinding.model_validate(
+            {
+                "agent_tool": "post_reply",
+                "steps": [
+                    {"id": "send", "tool": "slack_send_message", "arguments": args}
+                ],
+            }
+        )
+    ]
+    bench.base_suite = SimpleNamespace(
+        scenarios=[SimpleNamespace(key="approval", path="scenarios/approval")]
+    )
+    bench.suite_root = bench.output
+    monkeypatch.setattr(
+        module,
+        "read_folder",
+        lambda *args: SimpleNamespace(
+            solution=[
+                SimpleNamespace(
+                    tool="slack_send_message",
+                    arguments={
+                        "channel": "support",
+                        "text": "Approved",
+                        "approval_id": "A123",
+                    },
+                )
+            ],
+            alternatives=[],
+        ),
+    )
+
+
+def test_missing_field_offers_change_or_cancel_without_repeating_proof(
+    bench, monkeypatch
+):
+    from unittest.mock import Mock
+
+    _missing_approval(bench, monkeypatch)
+    failed = proof().model_copy(
+        update={"scenarios": {"approval": proof().scenarios["z-lock-only"]}}
+    )
+    prove = Mock(return_value=failed)
+    monkeypatch.setattr(module, "prove_binding_on", prove)
+    assert not bench.run_proof()[0]
+    ask = AsyncMock(return_value="Try repairing this mapping")
+    asyncio.run(bench.resolve_blocker(ask))
+    assert ask.call_args.args[1] == ["Change mapping or agent", "Cancel adaptation"]
+    assert "approval_id" in ask.call_args.args[0]
+    assert bench.recovery  # A stale client cannot authorize an impossible repair.
+    assert not bench.run_proof()[0]
+    prove.assert_called_once()
+    bench.recovery = None
+    bench._restore()
+    assert bench.recovery["repairable"] is False
+    ask.return_value = "Cancel adaptation"
+    asyncio.run(bench.resolve_blocker(ask))
+    assert bench.stop_code() == "adaptation_declined"
+    bench.declined = ""
+    bench._restore()
+    assert bench.stop_code() == "adaptation_declined"
+
+
+def test_a_declared_argument_rename_is_repairable(bench, monkeypatch):
+    _missing_approval(bench, monkeypatch, renamed=True)
+    bench.pause_for_help("Repair the mapping's output format.")
+    ask = AsyncMock(return_value="Try repairing this mapping")
+    asyncio.run(bench.resolve_blocker(ask))
+    assert "Try repairing this mapping" in ask.call_args.args[1]
+    assert bench.recovery is None
+
+
+def test_no_tools_for_any_route_does_not_offer_repair(bench, monkeypatch):
+    _missing_approval(bench, monkeypatch)
+    bench.pairing = {"slack_send_message": None}
+    bench.pause_for_help("No tool can send the reply.")
+    ask = AsyncMock(return_value="Change mapping or agent")
+    asyncio.run(bench.resolve_blocker(ask))
+    assert ask.call_args.args[1] == ["Change mapping or agent", "Cancel adaptation"]
+    assert bench.done
+
+
+def test_unpaired_cases_do_not_prevent_repairing_a_supported_route(bench, monkeypatch):
+    _missing_approval(bench, monkeypatch, renamed=True)
+    bench.base_suite.scenarios.append(
+        SimpleNamespace(key="unsupported", path="scenarios/unsupported")
+    )
+    supported = module.read_folder(bench.suite_root, "approval")
+    monkeypatch.setattr(
+        module,
+        "read_folder",
+        lambda root, name: (
+            supported
+            if name == "approval"
+            else SimpleNamespace(
+                solution=[SimpleNamespace(tool="missing_tool", arguments={})],
+                alternatives=[],
+            )
+        ),
+    )
+    bench.pause_for_help("Repair response formatting.")
+    assert bench.recovery["repairable"] is True
+
+
+@pytest.mark.parametrize("failed_at", [0, 3])
+def test_cli_adaptation_does_not_nudge_a_failed_model_turn(
+    bench, monkeypatch, failed_at
+):
+    from fi.alk.harness import builder
+    from fi.alk.harness.adaptation.__main__ import _with_session
+
+    class Session:
+        calls = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def say(self, message):
+            failed = self.calls == failed_at
+            self.calls += 1
+            return SimpleNamespace(
+                outcome="failed" if failed else "success",
+                error="quota exceeded" if failed else "",
+            )
+
+    session = Session()
+    monkeypatch.setattr(builder, "open_for_adapting", lambda *args, **kwargs: session)
+    monkeypatch.setattr(bench, "unfinished", lambda: ["needs proof"])
+    asyncio.run(_with_session(bench, AsyncMock()))
+    assert session.calls == failed_at + 1
+    result = json.loads((bench.output / module.RESULT).read_text())
+    assert result["failure"]["code"] == "model_call_failed"
+    assert "quota exceeded" in result["failure"]["message"]
+
+
+def test_hardcoded_reference_value_does_not_add_a_missing_capability(
+    bench, monkeypatch
+):
+    from fi.alk.harness.bindings import Value
+
+    _missing_approval(bench, monkeypatch)
+    bench.binding.tools[0].steps[0].arguments["approval_id"] = Value(const="A123")
+    bench.pause_for_help("Approval cannot be supplied.")
+    assert bench.recovery["repairable"] is False
+    assert "approval_id" in str(bench.recovery["capability_gaps"])
+
+
+def test_declared_schema_default_does_not_require_an_agent_argument(bench, monkeypatch):
+    from fi.alk.harness.bindings import Value
+
+    _missing_approval(bench, monkeypatch)
+    bench.environment_tools[0].parameters["properties"]["approval_id"]["default"] = (
+        "A123"
+    )
+    bench.binding.tools[0].steps[0].arguments["approval_id"] = Value(const="A123")
+    bench.pause_for_help("Repair response formatting.")
+    assert bench.recovery["repairable"] is True

@@ -70,14 +70,17 @@ async def _with_session(workbench: Workbench, approve: Approve) -> None:
 
     stage = open_for_adapting(workbench, approve=approve)
     async with stage:
-        await stage.say(
+        turn = await stage.say(
             "Bind this agent to the environment: write the binding, prove it, report where "
             "the agent's instructions conflict with the policy, then finish."
         )
         for _ in range(_NUDGES):
             if workbench.done:
                 return
-            await stage.say(
+            if turn.error or turn.outcome != "success":
+                workbench.fail("model_call_failed", turn.error or turn.outcome)
+                return
+            turn = await stage.say(
                 "[The adaptation is not finished:\n- "
                 + "\n- ".join(
                     workbench.unfinished() or ["finish_adaptation was not called"]
@@ -85,7 +88,12 @@ async def _with_session(workbench: Workbench, approve: Approve) -> None:
                 + "\nCarry on, and call finish_adaptation, or stop_adaptation with the reason.]"
             )
     if not workbench.done:
-        workbench.fail("adaptation_unfinished", "the session ended without finishing")
+        if turn.error or turn.outcome != "success":
+            workbench.fail("model_call_failed", turn.error or turn.outcome)
+        else:
+            workbench.fail(
+                "adaptation_unfinished", "the session ended without finishing"
+            )
 
 
 def _run(args: argparse.Namespace) -> int:
