@@ -1659,7 +1659,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "_validate_and_repair",
         "_seal_soft_cua_outcome",
     ): (
-        5,
+        2,
         _READS
         + " (seals eval-only soft-failure certificates/manifest metadata; writes no contract.json)",
     ),
