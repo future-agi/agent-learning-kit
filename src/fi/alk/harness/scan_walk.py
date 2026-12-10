@@ -453,8 +453,10 @@ def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ..
 
 
 def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
-    import tomllib
+    from ._toml import tomllib
 
+    if tomllib is None:  # Python 3.10 without tomli: the caller skips the file
+        raise ImportError("tomllib")
     document = tomllib.loads(data.decode("utf-8-sig"))
     tool = document.get("tool")
     setuptools = tool.get("setuptools") if isinstance(tool, dict) else None

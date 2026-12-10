@@ -468,7 +468,7 @@ class Stage:
                 if not expired:
                     raise
                 # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
-                if task is not None and hasattr(task, "uncancel"):
+                if task is not None and hasattr(task, "uncancel") and hasattr(task, "cancelling"):
                     task.uncancel()
                     # Cancelled from outside as well: that cancel stands, never read as an idle stage.
                     if task.cancelling() > 0:
