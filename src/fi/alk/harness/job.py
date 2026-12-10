@@ -888,6 +888,20 @@ def _reject_secret_fields(value: object, path: tuple[str, ...] = ()) -> None:
             _reject_secret_fields(item, (*path, str(index)))
 
 
+def provider_owns_tool_execution(job: Any) -> bool:
+    """Return True when a managed provider connector owns tool execution for ``job``."""
+    from .authoring_entrypoint import PROVIDER_MANAGED_CONNECTORS
+
+    agent = getattr(job, "agent", None)
+    return str(
+        getattr(agent, "connector", "")
+    ).lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
+        ProviderExecutionMode.CONNECT_ONLY,
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }
+
+
 __all__ = [
     "HARNESS_JOB_SCHEMA_VERSION",
     "AgentConnection",
@@ -909,4 +923,5 @@ __all__ = [
     "SandboxSecurityPolicy",
     "SourceKind",
     "SourceVisibility",
+    "provider_owns_tool_execution",
 ]

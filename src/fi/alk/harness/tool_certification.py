@@ -705,13 +705,140 @@ def compare_declared_tables(
     return ToolCertificationReport.create(rows), skipped
 
 
+def certification_source(contract: AgentContract, source: Path) -> Path:
+    """The source tree ``certify_tool_inventory`` inspects for ``contract``.
+
+    When the contract records a source subfolder, scope to the installable component that
+    the agent's runtime imports from (its folder or enclosing project); otherwise use the
+    repository root as given. Shared between contract-save checks and runtime validation so
+    both inspect the exact same tree.
+    """
+    from .bundle_author_v2 import _runtime_component
+    from .source_folder import contract_folder
+
+    folder = contract_folder(contract)
+    if not folder:
+        return source
+    return _runtime_component(
+        source.resolve(),
+        folder,
+        python_project=not javascript_runtime(contract),
+    )
+
+
+def _unseamed_tool_message(
+    row: ToolCertification,
+    entry_count: int,
+    *,
+    runtime_owned: bool,
+    scoped: Path,
+    source_root: Path,
+) -> str:
+    name = row.tool
+    if row.entrypoint_mode == "ambiguous":
+        return (
+            f"tool[{name}]:several-entrypoints — {entry_count} tool_entrypoints entries name "
+            f"{name}; certification accepts exactly one per tool. Keep the one the running agent "
+            "calls and delete the others."
+        )
+    if runtime_owned:
+        try:
+            rel = scoped.resolve().relative_to(source_root.resolve()).as_posix()
+        except ValueError:
+            rel = "."
+        scope_label = rel if rel and rel != "." else "the repository root"
+        return (
+            f"tool[{name}]:not-in-source — this agent's own process runs its tools, and nothing "
+            f'in {scope_label} defines {name} as a function or name="{name}". Use the name the '
+            "source gives the tool, or remove it from tools."
+        )
+    return (
+        f"tool[{name}]:no-entrypoint — every tool in tools needs exactly one tool_entrypoints "
+        f"entry, and {name} has none; the build would fail at certification after its worlds and "
+        f'scenarios are written. If the model calls {name} as a tool, add {{"tool": "{name}", '
+        '"mode": "import", "module": "<dotted module the agent\'s process imports>", "callable": '
+        f'"{name}"}} (or mode "unreachable" with the same module and callable when a framework '
+        f"wraps it in its own tool object, or mode \"service\" for an HTTP endpoint). If {name} "
+        "is not a tool the model calls — a workflow or graph node, a router, a callback, or an "
+        "internal helper — remove it from tools."
+    )
+
+
+def unseamed_tool_problems(contract: AgentContract, source: Path) -> list[str]:
+    """Return refusal messages for declared tools that ``certify_tool_inventory`` would reject
+    as missing or ambiguous.
+
+    Delegates directly to ``certify_tool_inventory`` on only the tools whose entrypoint count
+    is not 1, over ``certification_source(contract, source)``, so the contract save gate and
+    runtime certification cannot diverge.
+    """
+    from collections import Counter
+
+    from .bundle_author_v2 import BundleAuthorError
+
+    counts = Counter(entry.tool for entry in contract.tool_entrypoints)
+    suspects = [tool for tool in contract.tools if counts[tool.name] != 1]
+    if not suspects:
+        return []
+    names = {tool.name for tool in suspects}
+    try:
+        scoped = certification_source(contract, source)
+    except BundleAuthorError:
+        return []
+    narrowed = contract.model_copy(
+        update={
+            "tools": suspects,
+            "tool_entrypoints": [
+                entry for entry in contract.tool_entrypoints if entry.tool in names
+            ],
+        }
+    )
+    # bundle_dir is unused for missing/ambiguous rows: only a tool with 1 entry probes handlers.
+    report = certify_tool_inventory(
+        narrowed,
+        scoped,
+        external_provider=False,
+        source=scoped,
+    )
+    runtime_owned = runtime_owns_tools(narrowed)
+    # A voice contract saved before a runtime command/dockerfile/install is authored may gain
+    # one during runtime-plan repair, at which point runtime_owns_tools() accepts source-defined
+    # tools without entrypoints. Only refuse ambiguous duplicate entries here; certification
+    # still enforces missing voice tools against the final bundle contract.
+    voice_pending_runtime = narrowed.modality == "voice" and not runtime_owned
+    rejected_rows = sorted(
+        (
+            row
+            for row in report.tools
+            if row.availability is ToolAvailability.REJECTED
+            and (
+                row.entrypoint_mode == "ambiguous"
+                or (row.entrypoint_mode == "missing" and not voice_pending_runtime)
+            )
+        ),
+        key=lambda row: row.tool,
+    )
+    return [
+        _unseamed_tool_message(
+            row,
+            counts[row.tool],
+            runtime_owned=runtime_owned,
+            scoped=scoped,
+            source_root=source,
+        )
+        for row in rejected_rows
+    ]
+
+
 __all__ = [
     "TOOL_CERTIFICATION_SCHEMA_VERSION",
     "ToolAvailability",
     "ToolCertification",
     "ToolCertificationReport",
     "ToolProbeMode",
+    "certification_source",
     "certify_tool_inventory",
     "compare_declared_tables",
     "drivable_tools",
+    "unseamed_tool_problems",
 ]

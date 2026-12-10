@@ -668,17 +668,9 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
 
 
 def _provider_owns_tool_execution(job) -> bool:
-    from .authoring_entrypoint import PROVIDER_MANAGED_CONNECTORS
-    from .job import ProviderExecutionMode
+    from .job import provider_owns_tool_execution
 
-    agent = getattr(job, "agent", None)
-    return str(
-        getattr(agent, "connector", "")
-    ).lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
-        ProviderExecutionMode.CONNECT_ONLY,
-        ProviderExecutionMode.ENVIRONMENT_BACKED,
-        ProviderExecutionMode.PROVIDER_IMPORT,
-    }
+    return provider_owns_tool_execution(job)
 
 
 def _repair_guidance(diagnostics) -> str:
@@ -1598,7 +1590,7 @@ async def validate_once(
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import ToolAvailability, certify_tool_inventory, javascript_runtime
+    from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
     if not local_runtime:
@@ -1799,28 +1791,16 @@ async def validate_once(
             world_isolation = None
             if generic:
                 from .action_certification import certify_actions
-                from .bundle_author_v2 import _runtime_component
-                from .source_folder import contract_folder
 
                 contract = AgentContract.model_validate_json(
                     (bundle / "contract.json").read_text(encoding="utf-8")
                 )
-                folder = contract_folder(contract)
+
                 tool_report = certify_tool_inventory(
                     contract,
                     bundle,
                     external_provider=provider_owned_tools,
-                    # What the agent's install can import: its folder, or the project above
-                    # it, shared code included. A tool outside that is not this agent's.
-                    source=(
-                        _runtime_component(
-                            source.resolve(),
-                            folder,
-                            python_project=not javascript_runtime(contract),
-                        )
-                        if folder
-                        else source
-                    ),
+                    source=certification_source(contract, source),
                 )
                 rejected = {
                     item.tool: item.reason
