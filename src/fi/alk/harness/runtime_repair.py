@@ -3123,7 +3123,10 @@ def apply_runtime_plan_patch(
 
 
 def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
-    import tomllib
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        from ._toml import tomllib
 
     workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
     if not workdir.is_relative_to(root) or not workdir.is_dir():
@@ -3138,6 +3141,9 @@ def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | N
     project: dict[str, object] = {}
     if pyproject.is_file() and pyproject.stat().st_size <= 1_000_000:
         try:
+            if tomllib is None:
+                # Python 3.10 without tomli: pyproject.toml is read as unreadable.
+                raise ValueError("Install tomli on Python 3.10 to read pyproject.toml")
             project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             project = {}
