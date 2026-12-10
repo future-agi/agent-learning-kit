@@ -30,8 +30,10 @@ from fi.alk.harness import agent_type_check, build as harness_build
 from fi.alk.harness.bundle_author_v2 import (
     BundleAuthorError,
     SURFACE_RUNTIME_ENV_PLACEHOLDERS,
+    _NODE_WORKSPACE_BIN,
     _NPM_INSTALL,
     _PNPM_INSTALL,
+    _YARN_BERRY_INSTALL,
     _plan_source_process,
     author_bundle_v2,
     resolve_environment_plan,
@@ -588,8 +590,8 @@ def test_g4_pnpm_standalone_and_tsx_commands(tmp_path: Path) -> None:
     )
 
     for cmd, expected in (
-        (["npx", "tsx", "src/index.ts"], ["npx", "--no-install", "tsx", "src/index.ts"]),
-        (["pnpm", "exec", "tsx", "src/index.ts"], ["pnpm", "exec", "tsx", "src/index.ts"]),
+        (["npx", "tsx", "src/index.ts"], ["./node_modules/.bin/tsx", "src/index.ts"]),
+        (["pnpm", "exec", "tsx", "src/index.ts"], ["./node_modules/.bin/tsx", "src/index.ts"]),
         (["node", "--import", "tsx", "src/index.ts"], ["node", "--import", "tsx", "src/index.ts"]),
     ):
         proc = _plan_source_process(tmp_path, **_node_kwargs(tmp_path, cmd))
@@ -622,21 +624,43 @@ def test_g4_pnpm_workspace_package_subdir_and_packaging(tmp_path: Path) -> None:
     assert proc.working_directory == "."
     assert proc.source_component == "packages/stagehand-agent"
     assert proc.build_commands[-1] == _PNPM_INSTALL
-    assert proc.run_command[-4:] == ["pnpm", "exec", "tsx", "src/server.ts"]
-    assert "packages/stagehand-agent" in proc.run_command
+    assert proc.run_command == [*_NODE_WORKSPACE_BIN, "../..", "tsx", "src/server.ts"]
 
-    # Yarn is still refused
+    # Listed Yarn workspace members are supported; unlisted folders remain refused.
     yarn_repo = tmp_path / "yarn_repo"
-    yarn_repo.mkdir()
+    yarn_pkg = yarn_repo / "packages" / "agent"
+    yarn_pkg.mkdir(parents=True)
     (yarn_repo / "package.json").write_text(
-        json.dumps({"name": "y", "packageManager": "yarn@4.5.0"}),
+        json.dumps(
+            {
+                "name": "y",
+                "private": True,
+                "packageManager": "yarn@4.5.0",
+                "workspaces": ["packages/*"],
+            }
+        ),
         encoding="utf-8",
     )
-    (yarn_repo / "yarn.lock").write_text("", encoding="utf-8")
-    (yarn_repo / "server.js").write_text("console.log(1)\n", encoding="utf-8")
+    (yarn_repo / "yarn.lock").write_text("__metadata:\n  version: 8\n", encoding="utf-8")
+    (yarn_pkg / "package.json").write_text(json.dumps({"name": "agent"}), encoding="utf-8")
+    (yarn_pkg / "server.js").write_text("console.log(1)\n", encoding="utf-8")
+    yarn_proc = _plan_source_process(
+        yarn_repo, **_node_kwargs(yarn_pkg, ["node", "server.js"])
+    )
+    assert yarn_proc.working_directory == "."
+    assert yarn_proc.source_component == "packages/agent"
+    assert yarn_proc.build_commands[-1] == _YARN_BERRY_INSTALL
+    assert yarn_proc.run_command == ["node", "server.js"]
+
+    unlisted_pkg = yarn_repo / "other" / "agent"
+    unlisted_pkg.mkdir(parents=True)
+    (unlisted_pkg / "package.json").write_text(
+        json.dumps({"name": "other-agent"}), encoding="utf-8"
+    )
+    (unlisted_pkg / "server.js").write_text("console.log(1)\n", encoding="utf-8")
     with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
         _plan_source_process(
-            yarn_repo, **_node_kwargs(yarn_repo, ["node", "server.js"])
+            yarn_repo, **_node_kwargs(unlisted_pkg, ["node", "server.js"])
         )
 
 

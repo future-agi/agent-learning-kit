@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from enum import Enum
 from types import MappingProxyType
 from typing import Iterable
@@ -19,6 +20,16 @@ from .job import FailureDomain, HarnessStage
 from .outbound import redact_outbound_text
 
 HARNESS_DIAGNOSTIC_SCHEMA_VERSION = "futureagi.harness-diagnostic.v1"
+
+# Closed patterns indicating local provider selection / missing local credentials (not an upstream outage).
+PROVIDER_UNCONFIGURED = re.compile(
+    r"no_provider_configured|provider.{0,40}\b(?:not|isn't)\b.{0,20}configured|not connected to any AI provider",
+    re.IGNORECASE,
+)
+PROVIDER_CREDENTIALS_MISSING = re.compile(
+    r"Unable to locate credentials|NoCredentialsError",
+    re.IGNORECASE,
+)
 
 
 class RepairOwner(str, Enum):
