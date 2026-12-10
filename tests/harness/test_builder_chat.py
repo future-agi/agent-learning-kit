@@ -7650,7 +7650,7 @@ def test_land_on_turn_complete_skips_save_publish_and_submit_checkpoints_until_t
     tmp_path, monkeypatch
 ):
     client = BuilderClient()
-    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
     assert runtime._land_on_turn_complete is False
     runtime._mint_published()
 
@@ -7700,7 +7700,9 @@ def test_land_on_turn_complete_skips_save_publish_and_submit_checkpoints_until_t
         },
     )
 
-    assert runtime._land_on_turn_complete is True
+    assert runtime._land_on_turn_complete is False
+    assert runtime._restart_after_turn is True
+    assert runtime.stopping.is_set()
     assert len(tool_replies) == 1
     assert tool_replies[0].get("is_error") is False
     assert json.loads(tool_replies[0]["content"][0]["text"]) == {
@@ -7710,10 +7712,8 @@ def test_land_on_turn_complete_skips_save_publish_and_submit_checkpoints_until_t
     }
     assert reseal_calls == []
     assert client.published == []
-    assert asyncio.run(runtime._publish_if_changed()) == ("", False)
-    assert reseal_calls == []
-    assert client.published == []
     assert _reply(client) == "Wrote 2 variations."
+    assert "not yet under Unsaved changes" not in _reply(client)
     # One pre-turn journal checkpoint and one final checkpoint before turn_completed;
     # both mid-turn submit_scenario checkpoints and publish checkpoints are skipped.
     assert client.checkpoints == 2
@@ -7785,6 +7785,7 @@ def test_land_on_turn_complete_false_or_omitted_preserves_save_publish_and_check
     )
 
     assert runtime._land_on_turn_complete is False
+    assert not runtime.stopping.is_set()
     assert len(reseal_calls) == 1
     assert len(client.published) == 1
     assert "Put under Unsaved changes: added #41 late_driver" in _reply(client)
@@ -7832,3 +7833,143 @@ def test_land_on_turn_complete_still_checkpoints_non_submit_writing_tools(
     assert client.checkpoints == 1
     committed = [e for e in client.events if e["kind"] == "checkpoint_committed"]
     assert len(committed) == 1
+
+
+def test_land_on_turn_complete_stops_runtime_and_never_leaks_variations_into_queued_turn(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+
+    reseal_calls: list[Path] = []
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios",
+        lambda root, **_kwargs: reseal_calls.append(root),
+    )
+
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "m-variations",
+            "kind": "user_message",
+            "payload": {
+                "content": "write 1 variation",
+                "from_platform": True,
+                "land_on_turn_complete": True,
+            },
+        },
+        {
+            "sequence": 2,
+            "message_id": "m-followup",
+            "kind": "user_message",
+            "payload": {"content": "list scenarios"},
+        },
+    ]
+
+    async def fake_commands():
+        return queued
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+
+    class QueuedFollowupConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            self.messages.append(message)
+            if len(self.messages) == 1:
+                folder = self.workspace / "scenarios" / "one-var1"
+                folder.mkdir(parents=True)
+                (folder / "scenario.json").write_text("{}", encoding="utf-8")
+                on_event(
+                    RuntimeEvent(
+                        kind="text",
+                        text="Wrote 1 variation.",
+                        detail={"stage": "builder"},
+                    )
+                )
+            else:
+                on_event(
+                    RuntimeEvent(
+                        kind="text",
+                        text="Listed scenarios.",
+                        detail={"stage": "builder"},
+                    )
+                )
+
+    runtime.conversation = QueuedFollowupConversation(tmp_path, writes=False)
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
+
+    assert runtime.stopping.is_set()
+    assert runtime._restart_after_turn is True
+    assert runtime._land_on_turn_complete is False
+    # Sandbox exits right after turn_completed so queued Turn 2 starts on a fresh workspace
+    # and never sees or publishes private Epoch variations left on disk.
+    assert len(runtime.conversation.messages) == 1
+    assert client.command_watermark == 1
+    assert reseal_calls == []
+    assert client.published == []
+    assert _reply(client) == "Wrote 1 variation."
+    assert "not yet under Unsaved changes" not in _reply(client)
+    assert "Put under Unsaved changes" not in _reply(client)
+    completed = [e for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["payload"]["command_message_id"] == "m-variations"
+    assert completed[0]["payload"]["outcome"] == "success"
+    kinds = [e["kind"] for e in client.events]
+    assert kinds[-2:] == ["checkpoint_committed", "turn_completed"]
+
+
+def test_land_on_turn_complete_failed_turn_still_stops_runtime_and_resets_flag(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "m-variations-fail",
+            "kind": "user_message",
+            "payload": {
+                "content": "write 1 variation",
+                "from_platform": True,
+                "land_on_turn_complete": True,
+            },
+        },
+        {
+            "sequence": 2,
+            "message_id": "m-followup",
+            "kind": "user_message",
+            "payload": {"content": "list scenarios"},
+        },
+    ]
+
+    async def fake_commands():
+        return queued
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+
+    class FailingVariationsConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            self.messages.append(message)
+            folder = self.workspace / "scenarios" / "one-var1"
+            folder.mkdir(parents=True)
+            (folder / "scenario.json").write_text("{}", encoding="utf-8")
+            raise RuntimeError("provider boom")
+
+    runtime.conversation = FailingVariationsConversation(tmp_path, writes=False)
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
+
+    assert runtime.stopping.is_set()
+    assert runtime._restart_after_turn is True
+    assert runtime._land_on_turn_complete is False
+    assert len(runtime.conversation.messages) == 1
+    assert client.command_watermark == 1
+    assert client.published == []
+    completed = [e for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["payload"]["command_message_id"] == "m-variations-fail"
+    assert completed[0]["payload"]["outcome"] == "failed"
+

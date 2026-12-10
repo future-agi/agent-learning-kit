@@ -2228,6 +2228,10 @@ class HostedChatRuntime:
     def _closing_status(self, overview: Mapping[str, Any] | None = None) -> str:
         """The code-written status line for the end of this reply, or "" before the environment has a suite. With the
         platform's `overview`, the counts and whether the page holds Unsaved changes are its own."""
+        if self._land_on_turn_complete:
+            # Variations written in this turn land privately with the platform at turn_completed,
+            # never under the environment's Unsaved changes; omit the environment status line.
+            return ""
         kept = self._suite_here()
         if kept is None:
             return ""
@@ -3302,7 +3306,23 @@ class HostedChatRuntime:
         # The build and its check are sent by the platform; nobody is there to answer during them.
         self._from_platform = bool(payload.get("from_platform"))
         self._land_on_turn_complete = bool(payload.get("land_on_turn_complete"))
+        if self._land_on_turn_complete:
+            # Variations live only in this turn's checkpoint until the platform lands them; exit
+            # once the turn ends so a follow-up turn starts from a fresh workspace instead of
+            # seeing unpublished files on disk.
+            self._restart_after_turn = True
+        try:
+            await self._run_command(
+                sequence=sequence, message_id=message_id, payload=payload
+            )
+        finally:
+            self._land_on_turn_complete = False
+            if self._restart_after_turn:
+                self.stopping.set()
 
+    async def _run_command(
+        self, *, sequence: int, message_id: str, payload: dict[str, Any]
+    ) -> None:
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
         if state == "completed":
@@ -3607,8 +3627,6 @@ class HostedChatRuntime:
             payload=ending,
             acknowledge_through=self._turn_acknowledged_through,
         )
-        if self._restart_after_turn:
-            self.stopping.set()
 
     def _progress_mark(self) -> tuple[str, str | None] | None:
         """Published workspace bytes (and workbench state when adapting), or None if a file moved mid-read."""
