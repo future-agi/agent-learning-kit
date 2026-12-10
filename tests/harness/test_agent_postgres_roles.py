@@ -61,7 +61,7 @@ def test_ensure_agent_postgres_roles_creates_nologin_and_grants_non_alk_tables(
 
     statements = "\n".join(executed)
     assert 'CREATE ROLE "analyst_ro" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION' in statements
-    assert f'GRANT "analyst_ro" TO "{process_runtime.WORLD_ROLE_GROUP}"' in statements
+    assert f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{process_runtime.WORLD_ROLE_GROUP}') THEN GRANT \"analyst_ro\" TO \"{process_runtime.WORLD_ROLE_GROUP}\"" in statements
     assert "GRANT USAGE ON SCHEMA %I TO %I" in statements
     assert "GRANT SELECT ON TABLE %I.%I TO %I" in statements
     assert "\\_alk\\_%" in statements

@@ -8061,8 +8061,10 @@ def _ensure_agent_postgres_roles(
                 f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
                 f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
                 f"END IF; "
-                f"END $$; "
+                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
                 f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                f"END IF; "
+                f"END $$; "
                 f"DO $$ DECLARE s record; t record; BEGIN "
                 f"FOR s IN SELECT nspname FROM pg_namespace "
                 f"WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP "
