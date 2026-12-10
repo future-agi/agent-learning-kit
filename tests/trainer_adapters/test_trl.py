@@ -1520,9 +1520,8 @@ def test_trl_real_parse_response_qwen25_tool_call_without_custom_parser() -> Non
     ctu = pytest.importorskip("trl.chat_template_utils")
     from transformers import AutoTokenizer
 
+    import fi.alk.trainer_adapters.trl as alk_trl
     from fi.alk.trainer_adapters.trl import (
-        GRPOTrainer,
-        environment_factory,
         make_rollout_func,
     )
 
@@ -1567,7 +1566,7 @@ def test_trl_real_parse_response_qwen25_tool_call_without_custom_parser() -> Non
         from fi.alk.trainer_adapters.trl import _GRPO_TRAINER_CACHE
 
         _GRPO_TRAINER_CACHE.pop(_StubBaseGRPO, None)
-        wrapped_cls = GRPOTrainer
+        wrapped_cls = alk_trl.GRPOTrainer
         assert wrapped_cls is not _StubBaseGRPO
         trainer_inst = wrapped_cls(
             model="unused", processing_class=tok, environment_factory=Env
