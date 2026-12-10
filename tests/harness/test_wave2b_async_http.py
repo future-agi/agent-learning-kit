@@ -751,7 +751,7 @@ def test_trips_202_explicit_status_url_has_no_fallback():
     "location",
     ["/api/trips/t1/status", "/api/trips?job_id=t1"],
 )
-def test_trips_202_same_origin_location_is_authoritative(location):
+def test_trips_202_same_origin_location_is_polled_first(location):
     with async_agent_server() as (base_url, state):
         state["trip_launches"] = {
             "go": (
@@ -859,6 +859,67 @@ def test_trips_202_location_html_page_falls_back_to_derived_ids():
         assert state["gets"] == ["/trips/t1", "/api/trips/r1", "/api/trips/t1"]
 
 
+@pytest.mark.parametrize(
+    "location_response",
+    [
+        (403, {"error": "FORBIDDEN"}),
+        (500, {"error": "SERVER_ERROR"}),
+        (200, {}),
+    ],
+)
+def test_trips_202_location_error_or_empty_body_falls_back_to_derived_ids(location_response):
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"id": "t1", "run_id": "r1", "status": "queued"},
+                {"Location": "/api/trips/t1/status"},
+            )
+        }
+        state["trip_gets"] = {
+            "/api/trips/t1/status": [location_response],
+            "/api/trips/t1": [
+                (200, {"id": "t1", "status": "completed", "summary": "Recovered via derived id."}),
+            ],
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "Recovered via derived id."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/api/trips/t1/status", "/api/trips/r1", "/api/trips/t1"]
+
+
+def test_trips_202_poll_returning_202_empty_body_continues_polling():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": ({}, {"Location": "/api/trips/t1/status"}),
+        }
+        state["trip_gets"] = {
+            "/api/trips/t1/status": [
+                (202, {}),
+                (200, {"status": "completed", "summary": "Finished after 202 poll."}),
+            ]
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "Finished after 202 poll."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/api/trips/t1/status", "/api/trips/t1/status"]
+
+
+def test_trips_202_non_async_launch_check_does_not_mutate_trace():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"output": "Immediate 202 answer."},
+                {"Location": "http://evil.example/not-polled"},
+            ),
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "Immediate 202 answer."
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is True
+        assert "async_location_rejected" not in trace
+        assert state["gets"] == []
+
+
 def test_trips_202_location_mid_poll_404_does_not_fall_back():
     with async_agent_server() as (base_url, state):
         state["trip_launches"] = {
@@ -940,14 +1001,18 @@ def test_trips_202_replay_url_fallback_when_derived_404():
 
 
 @pytest.mark.parametrize(
-    "url_key,bad_url",
+    "url_key,bad_url_factory",
     [
-        ("status_url", "http://evil.example/status"),
-        ("poll_url", "http://evil.example/status"),
-        ("status_url", "http://["),
+        ("status_url", lambda _base: "http://evil.example/status"),
+        ("poll_url", lambda _base: "http://evil.example/status"),
+        ("status_url", lambda _base: "http://["),
+        (
+            "status_url",
+            lambda base: base.replace("http://", "http://user:pass@", 1) + "/api/trips/t1",
+        ),
     ],
 )
-def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key, bad_url):
+def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key, bad_url_factory):
     with async_agent_server() as (base_url, state):
         state["trip_launches"] = {
             "go": (
@@ -955,7 +1020,7 @@ def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key, bad_url):
                     "id": "t1",
                     "run_id": "r1",
                     "status": "queued",
-                    url_key: bad_url,
+                    url_key: bad_url_factory(base_url),
                 },
                 {},
             )
@@ -1059,6 +1124,11 @@ def test_trips_202_all_derived_ids_404_exhausts_candidates_and_surfaces_last_err
         assert trace["failure_stage"] == "http"
         assert trace["status_code"] == 404
         assert "FINAL_ID_NOT_FOUND" in trace["error"]
+        assert trace["async_poll_attempted_paths"] == [
+            "/api/trips/r1",
+            "/api/trips/t1",
+            "/api/trips/i1",
+        ]
         assert state["gets"] == ["/api/trips/r1", "/api/trips/t1", "/api/trips/i1"]
 
 

@@ -957,7 +957,7 @@ class HTTPAgentWrapper(AgentWrapper):
         poll_url = _extract_async_url(payload, _ASYNC_POLL_URL_KEYS)
         run_id = _extract_async_run_id(payload)
         if status_code == 202:
-            location_url = self._async_location_url(
+            location_url, _ = self._parse_async_location_url(
                 endpoint or self.endpoint, status_code
             )
             return bool(
@@ -1020,12 +1020,20 @@ class HTTPAgentWrapper(AgentWrapper):
             if sys.exc_info()[0] is None:
                 raise ValueError("HTTP session cookies exceed safe limits")
 
-    def _async_location_url(self, endpoint: str, status_code: int) -> str | None:
+    def _parse_async_location_url(
+        self, endpoint: str, status_code: int
+    ) -> tuple[str | None, str | None]:
         if status_code != 202:
-            return None
+            return None, None
         location = self._response_headers.get("location", "").strip()
         if not location:
-            return None
+            return None, None
+        try:
+            candidate_parts = urlsplit(urljoin(endpoint, location))
+        except ValueError:
+            return None, "invalid_or_cross_origin"
+        if candidate_parts.username is not None or candidate_parts.password is not None:
+            return None, "userinfo"
         try:
             resolved = _resolve_same_origin_url(
                 location,
@@ -1035,20 +1043,15 @@ class HTTPAgentWrapper(AgentWrapper):
                 error_message="Async status URL must match target origin",
             )
         except _ResponseFailure:
-            self._stream_trace["async_location_rejected"] = "invalid_or_cross_origin"
-            return None
+            return None, "invalid_or_cross_origin"
         resolved_parts = urlsplit(resolved)
-        if resolved_parts.username is not None or resolved_parts.password is not None:
-            self._stream_trace["async_location_rejected"] = "userinfo"
-            return None
         endpoint_parts = urlsplit(endpoint)
         if (
             resolved_parts.path.rstrip("/") == endpoint_parts.path.rstrip("/")
             and resolved_parts.query == endpoint_parts.query
         ):
-            self._stream_trace["async_location_rejected"] = "self_referential"
-            return None
-        return resolved
+            return None, "self_referential"
+        return resolved, None
 
     async def _complete_async_job(
         self,
@@ -1061,7 +1064,11 @@ class HTTPAgentWrapper(AgentWrapper):
         if self._deadline is None:
             self._deadline = time.monotonic() + self.timeout
         # Capture Location before any follow-up GET overwrites self._response_headers.
-        location_url = self._async_location_url(endpoint, status_code)
+        location_url, location_rejected = self._parse_async_location_url(
+            endpoint, status_code
+        )
+        if location_rejected:
+            self._stream_trace["async_location_rejected"] = location_rejected
         stream_url = _extract_async_url(launch_payload, _ASYNC_STREAM_URL_KEYS)
         poll_url = _extract_async_url(launch_payload, _ASYNC_POLL_URL_KEYS)
         replay_url = _extract_async_url(launch_payload, _ASYNC_REPLAY_URL_KEYS)
@@ -1437,6 +1444,7 @@ class HTTPAgentWrapper(AgentWrapper):
                             if handle_frame(frame):
                                 break
                     self._stream_trace = {
+                        **self._stream_trace,
                         "stream_state": "complete",
                         "stream_reason": None,
                         "stream_bytes_received": decoder.bytes_received,
@@ -1453,6 +1461,7 @@ class HTTPAgentWrapper(AgentWrapper):
         except httpx.TimeoutException as exc:
             self._response_text = (final_text or latest_text)[:4096]
             self._stream_trace = {
+                **self._stream_trace,
                 "stream_state": "incomplete",
                 "stream_reason": "sse_deadline",
                 "stream_bytes_received": decoder.bytes_received,
@@ -1469,6 +1478,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 raise
             self._response_text = (final_text or latest_text)[:4096]
             self._stream_trace = {
+                **self._stream_trace,
                 "stream_state": "incomplete",
                 "stream_reason": "sse_disconnect",
                 "stream_bytes_received": decoder.bytes_received,
@@ -1483,6 +1493,7 @@ class HTTPAgentWrapper(AgentWrapper):
         except SSEProtocolError as exc:
             self._response_text = (exc.partial_text or final_text or latest_text)[:4096]
             self._stream_trace = {
+                **self._stream_trace,
                 "stream_state": "incomplete",
                 "stream_reason": exc.code,
                 "stream_bytes_received": exc.bytes_received or decoder.bytes_received,
@@ -1541,24 +1552,48 @@ class HTTPAgentWrapper(AgentWrapper):
         location_url: str | None = None,
     ) -> tuple[Any, str]:
         poll_url, *fallbacks = poll_urls
+        attempted_paths: list[str] = []
         delay = 0.5
         max_delay = 2.0
         while True:
             self._remaining_timeout()
+            path = urlsplit(poll_url).path
+            if not attempted_paths or attempted_paths[-1] != path:
+                attempted_paths.append(path)
             status, payload = await self._async_get_json(poll_url, headers=headers)
+            is_location_probe = poll_url == location_url and bool(fallbacks)
             if status == 404 and fallbacks:
                 poll_url = fallbacks.pop(0)
                 continue
             if not 200 <= status < 300:
+                if is_location_probe:
+                    poll_url = fallbacks.pop(0)
+                    continue
+                if len(attempted_paths) > 1:
+                    self._stream_trace["async_poll_attempted_paths"] = attempted_paths
                 raise _ResponseFailure(
                     "http",
                     status,
                     _http_error_message(status, payload, self._response_text),
                 )
-            if (
-                poll_url == location_url
-                and fallbacks
-                and not isinstance(payload, Mapping)
+            if status == 202 and (
+                not isinstance(payload, Mapping)
+                or _async_terminal_state(payload) is None
+            ):
+                fallbacks = []
+                remaining = self._remaining_timeout()
+                await asyncio.sleep(min(delay, remaining))
+                delay = min(delay * 2.0, max_delay)
+                continue
+            if is_location_probe and (
+                not isinstance(payload, Mapping)
+                or not (
+                    _async_terminal_state(payload) is not None
+                    or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
+                    or _extract_async_text(
+                        payload, response_path=self.response_path, run_id=run_id
+                    )
+                )
             ):
                 poll_url = fallbacks.pop(0)
                 continue
@@ -2773,12 +2808,15 @@ def _resolve_same_origin_url(
 ) -> str:
     try:
         resolved = urljoin(base_url, str(raw_url).strip())
+        resolved_parts = urlsplit(resolved)
         resolved_origin = _origin_tuple(resolved)
         target_origin = _origin_tuple(target_origin_url)
     except ValueError as exc:
         raise _ResponseFailure("transport", status_code, error_message) from exc
     if (
-        resolved_origin[0] not in {"http", "https"}
+        resolved_parts.username is not None
+        or resolved_parts.password is not None
+        or resolved_origin[0] not in {"http", "https"}
         or not resolved_origin[1]
         or resolved_origin != target_origin
     ):
@@ -2809,17 +2847,7 @@ def _async_containers(
 def _extract_async_url(
     payload: Mapping[str, Any], keys: Sequence[str]
 ) -> str | None:
-    sources: list[Mapping[str, Any]] = [payload]
-    detail = payload.get("detail")
-    if isinstance(detail, Mapping):
-        sources.append(detail)
-        detail_run = detail.get("run")
-        if isinstance(detail_run, Mapping):
-            sources.append(detail_run)
-    run = payload.get("run")
-    if isinstance(run, Mapping):
-        sources.append(run)
-    for source in sources:
+    for source in _async_id_sources(payload):
         for key in keys:
             value = source.get(key)
             if isinstance(value, str) and value.strip():
