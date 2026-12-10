@@ -1461,3 +1461,122 @@ def test_plan_without_desktop_need_still_gets_world_door() -> None:
     agent = next(p for p in out.processes if p.name == "agent")
     assert "ALK_WORLD_DOOR_BINDINGS" in agent.environment
     assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_a_class_bound_as_a_tool_is_left_as_it_is_so_its_classmethods_still_bind(
+    tmp_path, monkeypatch
+) -> None:
+    """Live OpenHands regression: binding a class (FinishTool) must never wrap the class in a function,
+    which copies raw classmethod descriptors onto the function and breaks FinishTool.create(state)."""
+    import importlib
+    import inspect
+
+    module_name = "openhands_like_finish_tool"
+    (tmp_path / f"{module_name}.py").write_text(
+        "class FinishTool:\n"
+        "    @classmethod\n"
+        "    def create(cls, state):\n"
+        "        return cls(state)\n"
+        "    def __init__(self, state):\n"
+        "        self.state = state\n"
+        "\n"
+        "def helper(value):\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {"name": "finish", "module": module_name, "callable": "FinishTool"},
+                {"name": "helper", "module": module_name, "callable": "helper"},
+            ]
+        ),
+    )
+    before_meta = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        mod = importlib.import_module(module_name)
+        assert inspect.isclass(mod.FinishTool)
+        instance = mod.FinishTool.create("ready")
+        assert isinstance(instance, mod.FinishTool)
+        assert instance.state == "ready"
+
+        class SubFinish(mod.FinishTool):
+            pass
+
+        assert isinstance(SubFinish.create("sub"), SubFinish)
+        assert bootstrap.door("finish")(mod.FinishTool) is mod.FinishTool
+        assert getattr(mod.helper, "__alk_world_door__", False) is True
+    finally:
+        sys.meta_path[:] = before_meta
+        sys.modules.pop(module_name, None)
+
+
+def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(monkeypatch) -> None:
+    import types
+
+    seen: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: seen.append((path, body)) or {"run": True, "id": "c1"},
+    )
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+
+    class Tools:
+        @staticmethod
+        def s(x):
+            return x + 1
+
+        @classmethod
+        def c(cls, x):
+            return (cls, x)
+
+        def i(self, x):
+            return (type(self), x)
+
+    class Sub(Tools):
+        pass
+
+    mod = types.ModuleType("attr_descriptor_tools")
+    mod.Tools = Tools
+    reached = bootstrap._patch_attributes(
+        mod,
+        {"Tools.s": "static_tool", "Tools.c": "class_tool", "Tools.i": "inst_tool"},
+    )
+    assert reached == {"Tools.s", "Tools.c", "Tools.i"}
+    assert isinstance(Tools.__dict__["s"], staticmethod)
+    assert isinstance(Tools.__dict__["c"], classmethod)
+    assert Tools.s(1) == 2
+    assert Tools().s(2) == 3
+    assert Tools().c(3) == (Tools, 3)
+    assert Sub.c(4) == (Sub, 4)
+    assert Tools().i(5) == (Tools, 5)
+    begins = [body for path, body in seen if path == "/begin"]
+    assert [b["name"] for b in begins] == [
+        "static_tool",
+        "static_tool",
+        "class_tool",
+        "class_tool",
+        "inst_tool",
+    ]
+    assert all("self" not in b["arguments"] and "cls" not in b["arguments"] for b in begins)
+
+
+def test_a_module_attribute_given_by_its_getattr_is_still_wrapped(monkeypatch) -> None:
+    import types
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    mod = types.ModuleType("lazy_attr_tools")
+
+    def real_tool(x):
+        return x * 2
+
+    mod.__getattr__ = lambda name: real_tool if name == "lazy_tool" else (_ for _ in ()).throw(AttributeError(name))
+    reached = bootstrap._patch_attributes(mod, {"lazy_tool": "lazy_tool"})
+    assert reached == {"lazy_tool"}
+    assert getattr(mod.lazy_tool, "__alk_world_door__", False) is True

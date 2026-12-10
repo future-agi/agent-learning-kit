@@ -257,7 +257,12 @@ def door(tool: str) -> Any:
     """The decorator that puts the world's door in front of one tool."""
 
     def wrap(function: Any) -> Any:
-        if getattr(function, "__alk_world_door__", False) or not callable(function):
+        if (
+            getattr(function, "__alk_world_door__", False)
+            or not callable(function)
+            or inspect.isclass(function)
+        ):
+            # A class keeps its identity: wrapping it breaks isinstance, subclassing and its classmethods.
             return function
         if ROUTE == "mcp":
             if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
@@ -358,23 +363,34 @@ def _decorate(source: str, targets: dict[str, str]) -> tuple[ast.Module | None, 
     return ast.fix_missing_locations(tree), decorated
 
 
-def _patch_attributes(module: Any, targets: dict[str, str]) -> None:
-    """After the module ran: wrap each target found by attribute (a framework holding the original escapes)."""
+def _patch_attributes(module: Any, targets: dict[str, str]) -> set[str]:
+    """After the module ran: wrap each target found by attribute (a framework holding the original escapes).
+    Returns the target paths that were reached (already wrapped or wrapped here)."""
+    reached: set[str] = set()
     for path, tool in targets.items():
+        *parents, name = path.split(".")
         owner: Any = module
-        parts = path.split(".")
         try:
-            for part in parts[:-1]:
+            for part in parents:
                 owner = getattr(owner, part)
-            current = getattr(owner, parts[-1])
+            # On a class, read the attribute as stored so classmethod/staticmethod keep their kind once wrapped.
+            raw = inspect.getattr_static(owner, name) if inspect.isclass(owner) else getattr(owner, name)
         except AttributeError:
             continue
-        if getattr(current, "__alk_world_door__", False):
+        kind = type(raw) if isinstance(raw, (classmethod, staticmethod)) else None
+        function = raw.__func__ if kind else raw
+        if getattr(function, "__alk_world_door__", False):
+            reached.add(path)
+            continue
+        wrapped = door(tool)(function)
+        if wrapped is function:  # a class, a non-callable, or a generator left as it is
             continue
         try:
-            setattr(owner, parts[-1], door(tool)(current))
+            setattr(owner, name, kind(wrapped) if kind else wrapped)
         except (AttributeError, TypeError):
             continue
+        reached.add(path)
+    return reached
 
 
 class _DoorLoader(importlib.abc.Loader):
@@ -794,7 +810,12 @@ def install() -> bool:
     for name, targets in modules.items():
         loaded = sys.modules.get(name)
         if loaded is not None:
-            _patch_attributes(loaded, targets)
+            missed = set(targets) - _patch_attributes(loaded, targets)
+            if ROUTE == "mcp" and missed:
+                raise ImportError(
+                    f"the world's door cannot reach {', '.join(sorted(missed))}",
+                    name=name,
+                )
     sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
     stop_workers(workers())
     if ROUTE == "mcp":
