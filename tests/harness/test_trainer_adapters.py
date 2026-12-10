@@ -2089,6 +2089,309 @@ def test_trl_rollout_func_routes_plain_text_to_speech_tool_and_continues() -> No
     assert Env2.gate.active == 0
 
 
+def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip() -> None:
+    from fi.alk.trainer_adapters.trl import (
+        DEFAULT_MAX_TOOL_CALLING_ITERATIONS,
+        environment_factory,
+        make_rollout_func,
+    )
+
+    assert DEFAULT_MAX_TOOL_CALLING_ITERATIONS == 40
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _LongLoopService(Service):
+        def __init__(self) -> None:
+            super().__init__(reward=1.0)
+            self.tool_calls = 0
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if json_body and json_body.get("name") == "refund":
+                self.tool_calls += 1
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    class _LoopTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 200
+        _alk_batch_inputs = [{"prompt": [{"role": "user", "content": ""}], "task": "h0"}]
+
+        def __init__(self, target_turns: int) -> None:
+            self.turns = 0
+            self.target_turns = target_turns
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.turns += 1
+            return [[10] for _ in prompt_ids], [[-0.1] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            if self.turns <= self.target_turns:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {"name": "refund", "arguments": {"order_id": "1"}},
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+        def _get_tool_suffix_ids(self, _msgs):
+            return [20]
+
+    svc = _LongLoopService()
+    Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+    trainer = _LoopTrainer(target_turns=22)
+    out = make_rollout_func(Env)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer)
+    assert svc.tool_calls == 22
+    assert out["rewards"] == [1.0]
+
+    # When max_completion_length clips an episode, a warning is emitted.
+    svc_clip = _LongLoopService()
+    Env_clip = environment_factory(ENV, transport=svc_clip, keepalive_seconds=None, **KEYS)
+    trainer_clip = _LoopTrainer(target_turns=10)
+    trainer_clip.max_completion_length = 4
+    with pytest.warns(UserWarning, match="max_completion_length"):
+        make_rollout_func(Env_clip)(
+            [_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_clip
+        )
+
+
+def test_trl_weight_sync_callback_proves_update_and_catches_stale_vllm(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer_adapters.trl import (
+        DEFAULT_VLLM_GPU_MEMORY_UTILIZATION,
+        WeightSyncCallback,
+    )
+
+    assert DEFAULT_VLLM_GPU_MEMORY_UTILIZATION == 0.8
+
+    responses: list[dict[str, Any]] = [
+        # on_train_begin: greedy + lp1 + lp2
+        {"choices": [{"text": "base reply"}]},
+        {"choices": [{"logprobs": {"token_logprobs": [-1.0, -2.0]}}]},
+        {"choices": [{"logprobs": {"token_logprobs": [-1.0, -2.0001]}}]},
+        # step 2 after grad_norm > 0: weights changed
+        {"choices": [{"text": "updated reply"}]},
+        {"choices": [{"logprobs": {"token_logprobs": [-0.8, -1.5]}}]},
+        # step 3 after grad_norm > 0: unchanged 1
+        {"choices": [{"text": "updated reply"}]},
+        {"choices": [{"logprobs": {"token_logprobs": [-0.8, -1.5]}}]},
+        # step 4 after grad_norm > 0: unchanged 2 -> raises
+        {"choices": [{"text": "updated reply"}]},
+        {"choices": [{"logprobs": {"token_logprobs": [-0.8, -1.5]}}]},
+    ]
+
+    class _FakeResp:
+        def __init__(self, data: dict[str, Any]) -> None:
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    def fake_post(_url: str, **_kw: Any) -> _FakeResp:
+        return _FakeResp(responses.pop(0))
+
+    cb = WeightSyncCallback(
+        "http://127.0.0.1:8009",
+        "Qwen/Qwen2.5-3B-Instruct",
+        max_unchanged_steps=2,
+        http_post=fake_post,
+    )
+    control = SimpleNamespace(should_training_stop=False)
+    cb.on_train_begin(None, SimpleNamespace(global_step=0), control)
+    cb.on_log(None, SimpleNamespace(global_step=1), control, logs={"grad_norm": 0.4})
+    cb.on_log(None, SimpleNamespace(global_step=2), control, logs={"reward": 0.5, "grad_norm": 0.3})
+    assert cb.verified_updates == 1
+    assert cb.unchanged_streak == 0
+
+    cb.on_log(None, SimpleNamespace(global_step=3), control, logs={"reward": 0.5, "grad_norm": 0.2})
+    assert cb.unchanged_streak == 1
+    with pytest.raises(RuntimeError, match="weight sync failed"):
+        cb.on_log(None, SimpleNamespace(global_step=4), control, logs={"reward": 0.5})
+
+    # GRPOTrainer warns when vllm_gpu_memory_utilization > 0.85.
+    class _FakeBase:
+        def __init__(self, **kw: Any) -> None:
+            self.kwargs = kw
+
+    _install(monkeypatch, "trl", GRPOTrainer=_FakeBase)
+    from fi.alk.trainer_adapters.trl import GRPOTrainer
+
+    with pytest.warns(UserWarning, match="vllm_gpu_memory_utilization"):
+        GRPOTrainer(
+            model="m",
+            args=SimpleNamespace(use_vllm=True, vllm_gpu_memory_utilization=0.9),
+        )
+
+
+def test_trl_zero_std_stop_callback_stops_after_consecutive_rounds(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer_adapters.trl import ZeroStdStopCallback
+
+    events: list[dict[str, Any]] = []
+    cb = ZeroStdStopCallback(consecutive_rounds=3, threshold=0.9, on_stop=events.append)
+    control = SimpleNamespace(should_training_stop=False)
+
+    cb.on_log(None, SimpleNamespace(global_step=1), control, logs={"frac_reward_zero_std": 1.0})
+    cb.on_log(None, SimpleNamespace(global_step=2), control, logs={"frac_reward_zero_std": 0.95})
+    assert cb.streak == 2
+    assert control.should_training_stop is False
+
+    # Dropping below threshold resets streak.
+    cb.on_log(None, SimpleNamespace(global_step=3), control, logs={"frac_reward_zero_std": 0.5})
+    assert cb.streak == 0
+
+    cb.on_log(None, SimpleNamespace(global_step=4), control, logs={"frac_reward_zero_std": 0.9})
+    cb.on_log(None, SimpleNamespace(global_step=5), control, logs={"frac_reward_zero_std": 1.0})
+    assert control.should_training_stop is False
+    cb.on_log(None, SimpleNamespace(global_step=6), control, logs={"frac_reward_zero_std": 1.0})
+    assert control.should_training_stop is True
+    assert cb.stopped_at_step == 6
+    assert len(events) == 1
+
+    # GRPOTrainer attaches ZeroStdStopCallback by default when BaseGRPOTrainer accepts callbacks.
+    class _FakeBaseWithCallbacks:
+        def __init__(self, *, callbacks=None, **_kw: Any) -> None:
+            self.callbacks = list(callbacks or [])
+
+    _install(monkeypatch, "trl", GRPOTrainer=_FakeBaseWithCallbacks)
+    from fi.alk.trainer_adapters.trl import GRPOTrainer
+
+    trainer = GRPOTrainer(model="m")
+    assert any(isinstance(c, ZeroStdStopCallback) for c in trainer.callbacks)
+
+
+def test_trl_eval_server_session_keeps_server_alive_until_eval_done() -> None:
+    from fi.alk.trainer_adapters.trl import EvalServerSession, wait_for_evaluation
+
+    events: list[str] = []
+    polls = iter(
+        [
+            {"evaluation_id": "ev-1", "state": "pending"},
+            {"evaluation_id": "ev-1", "state": "running"},
+            {"evaluation_id": "ev-1", "state": "completed", "pass_rate": 0.08, "ungraded_by": {}},
+        ]
+    )
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    def fake_get(_url: str, **_kw: Any) -> _FakeResp:
+        payload = next(polls)
+        events.append(f"poll:{payload['state']}")
+        return _FakeResp(payload)
+
+    def stop_server() -> None:
+        events.append("stop_server")
+
+    with EvalServerSession(stop_server) as session:
+        session.register(
+            lambda: wait_for_evaluation(
+                "https://api.example.com/rl",
+                "ev-1",
+                poll_interval=0.0,
+                http_get=fake_get,
+                sleep_fn=lambda _s: None,
+            )
+        )
+        assert "stop_server" not in events
+
+    assert events == ["poll:pending", "poll:running", "poll:completed", "stop_server"]
+    assert session.results[0]["pass_rate"] == 0.08
+
+
+def test_trl_run_nograd_parity_check_matches_baseline_and_checks_length() -> None:
+    import threading
+
+    from fi.alk.trainer_adapters.trl import (
+        environment_factory,
+        run_nograd_parity_check,
+    )
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _ParityTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], [[-0.1, -0.2] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    class _ParityService(Service):
+        def __init__(self) -> None:
+            super().__init__(reward=0.0)
+            self._finish_idx = 0
+            self._lock = threading.Lock()
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if json_body and json_body.get("name") == TERMINAL:
+                with self._lock:
+                    self._finish_idx += 1
+                    # 3 of 30 pass -> 10.0% (close to 7.9% baseline)
+                    self.reward = 1.0 if self._finish_idx in (1, 15, 29) else 0.0
+                    yield from super().stream(method, url, headers=headers, json_body=json_body)
+                return
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _ParityService()
+    Env = environment_factory(
+        ENV,
+        max_concurrent_sessions=6,
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    dataset = [{"prompt": [{"role": "user", "content": ""}], "task": f"t-{i}"} for i in range(35)]
+    report = run_nograd_parity_check(
+        Env,
+        _ParityTrainer(),
+        dataset,
+        num_tasks=30,
+        baseline_pass_rate=0.079,
+        max_rate_diff=0.05,
+    )
+    assert report["num_tasks"] == 30
+    assert report["graded"] == 30
+    assert report["passed"] == 3
+    assert report["pass_rate"] == pytest.approx(0.1)
+    assert report["parity_ok"] is True
+    assert report["completion_length_ok"] is True
+    assert Env.gate.active == 0
+
+
 def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
     from types import SimpleNamespace
 

@@ -270,7 +270,14 @@ def _decision_parts(
     trial = episode.door
     episode.freeze()  # no action may land while the checks read the world
     scenario, world = trial.scenario, trial.checked
-    if episode.observe().end_reason is EndReason.FAILED:
+    end_reason = episode.observe().end_reason
+    if end_reason is EndReason.SIMULATOR_FAILED:
+        return Decision(
+            Status.ERRORED,
+            "simulator_failed",
+            "the simulated customer's model failed, so this trial cannot be graded",
+        )
+    if end_reason is EndReason.FAILED:
         # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
         return Decision(Status.ERRORED, "customer_failed", "the simulated customer could not answer"), {}
     calls = list(trial.world.calls)

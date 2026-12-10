@@ -339,8 +339,9 @@ def test_chat_interface_schema_teaches_the_supported_bridge(tmp_path, required):
     schema = server.tools[0].input_schema
     fields = schema["properties"]["runtime"]["properties"]["interface"]["properties"]
     assert "command" in fields["kind"]["enum"]
+    assert "mcp" in fields["kind"]["enum"]
     assert "websocket" in fields["kind"]["enum"]
-    assert "Generated chat supports http, callable, or command" in fields["kind"]["description"]
+    assert "Generated chat supports http, callable, command, or mcp" in fields["kind"]["description"]
     assert "JSON stdin" in fields["kind"]["description"]
     assert "require fi.alk" in fields["protocol"]["description"]
     canonical = RuntimeInterface.model_json_schema()["properties"]

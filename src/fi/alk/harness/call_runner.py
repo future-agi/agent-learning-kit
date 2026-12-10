@@ -2520,7 +2520,12 @@ def _names_action(entry: Mapping[str, Any], action: str) -> bool:
 
 
 # Notices that make a trial unmeasured, never passed or failed on what it lacked.
-UNMEASURED_NOTICES = ("fault_not_applied", "fault_unknown_action", "fault_unreadable")
+UNMEASURED_NOTICES = (
+    "fault_not_applied",
+    "fault_unknown_action",
+    "fault_unreadable",
+    "simulator_failed",
+)
 
 
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
@@ -6248,10 +6253,14 @@ class CallRunnerImpl:
             else:
                 calls = tuple(one_call_per_lost_answer(calls, action_log))
                 # The agent's calls of each tool the door holds in its own process are counted against the log, so a
-                # door down for the rest of the trial is seen, as on a chat trial.
-                trial_notices += evidence_notices(
-                    action_log, calls, in_process_tools(_bundle_contract(self._context.bundle_dir), runtime.endpoints)
+                # door down for the rest of the trial is seen, as on a chat trial. Skip the door-held comparison when
+                # the bundle itself was sealed without a door (no world_door/tool_proxy/site and zero door rows).
+                held_tools = (
+                    {}
+                    if sealed_without_door(runtime.endpoints, calls, action_log)
+                    else in_process_tools(_bundle_contract(self._context.bundle_dir), runtime.endpoints)
                 )
+                trial_notices += evidence_notices(action_log, calls, held_tools)
         trial_notices += (
             repeated_untimed_notices(calls)
             + hand_off_notices(runtime)

@@ -56,16 +56,29 @@ def relocate_runtime_files(build: Path, runtime: Path) -> None:
                 path.write_bytes(data.replace(old.encode(), new.encode()))
 
 
-def materialize_config_resources(root, config_files, directories, secrets, addresses):
+def materialize_config_resources(
+    root,
+    config_files,
+    directories,
+    secrets,
+    addresses,
+    world_parts=None,
+    *,
+    protected_names=(),
+):
     """Write declared dotenv files only into a private runtime copy, never a build."""
     import json
 
     from .contract import validate_runtime_resource_paths
+    from .world_roles import WORLD_DATABASE_PARTS
 
     validate_runtime_resource_paths(config_files, directories)
+    part_tokens = {f"{{{{{name}}}}}": name for name in WORLD_DATABASE_PARTS}
+    parts = world_parts or {}
     root = root.resolve()
     rendered = {}
     environment = {}
+    protected = frozenset(addresses) | frozenset(protected_names)
     for relative in [*directories, *config_files]:
         path = root / relative
         if any(
@@ -77,15 +90,30 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
         if relative in config_files and path.exists():
             raise OSError("runtime config would overwrite a source file")
     for relative, resource in config_files.items():
-        values = {
-            name: addresses.get(name, value)
-            if value == "{{WORLD_DATABASE_URL}}"
-            else value
+        # A value the user saved under the key beats the builder's literal, as for
+        # process.environment; provisioner-owned endpoints and the world's database
+        # address beat both.
+        supplied = {
+            name: name
             for name, value in resource.values.items()
+            if "{{WORLD_" not in value
+            and name not in protected
+            and secrets.get(name)
         }
-        if "{{WORLD_DATABASE_URL}}" in values.values():
+        values = {
+            name: (
+                addresses.get(name, value)
+                if value == "{{WORLD_DATABASE_URL}}"
+                else parts.get(part_tokens[value], value)
+                if value in part_tokens
+                else value
+            )
+            for name, value in resource.values.items()
+            if name not in supplied
+        }
+        if any("{{WORLD_" in value for value in values.values()):
             raise OSError("runtime config database address missing")
-        for name, alias in resource.secret_aliases.items():
+        for name, alias in {**supplied, **resource.secret_aliases}.items():
             value = secrets.get(alias)
             if (
                 not value

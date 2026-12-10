@@ -21,6 +21,9 @@ client uses bare paths unless told an environment name, so those six are redirec
 
 from __future__ import annotations
 
+import asyncio
+import json
+import uuid
 from typing import Any, Callable, Iterator, Protocol, Sequence
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -120,6 +123,38 @@ class _ToolCall(BaseModel):
     task_id: str | None = None
 
 
+class _CheckpointBody(BaseModel):
+    label: str = ""
+
+
+class _ForkBody(BaseModel):
+    checkpoint_id: str
+
+
+class _BatchCreateItem(BaseModel):
+    session_id: str | None = None
+    env_name: str | None = None
+    task_spec: Any = None
+    split: str | None = None
+    index: int | None = None
+
+
+class _BatchCreateBody(BaseModel):
+    items: list[_BatchCreateItem]
+
+
+class _BatchCallItem(BaseModel):
+    session_id: str
+    env_name: str | None = None
+    name: str
+    input: dict[str, Any] = {}
+    task_id: str | None = None
+
+
+class _BatchCallBody(BaseModel):
+    calls: list[_BatchCallItem]
+
+
 def ors_router(
     releases: Releases,
     *,
@@ -154,6 +189,97 @@ def ors_router(
         if name not in known:
             raise HTTPException(status_code=404, detail=f"unknown environment {name!r}")
         return name
+
+    # --- vectorized batching (registered before /{environment}/* wildcard routes) ------
+
+    @router.post("/batch/create")
+    async def batch_create(body: _BatchCreateBody) -> dict[str, Any]:
+        """Vectorized concurrent creation of N trainer sessions/episodes across runtime lanes."""
+        sessions.reap()
+
+        def _create_one(item: _BatchCreateItem) -> dict[str, Any]:
+            created_sid = False
+            sid = item.session_id
+            try:
+                if not sid:
+                    sid = sessions.create().sid
+                    created_sid = True
+                session = sessions.require(sid)
+                env_name = _environment(item.env_name)
+                has_task = item.task_spec is not None
+                has_index = item.split is not None and item.index is not None
+                if has_task == has_index or (item.split is None) != (item.index is None):
+                    if created_sid and sid:
+                        sessions.forget(sid)
+                    return {"ok": False, "sid": sid, "error": "give exactly one of task_spec, or split with index"}
+                with session.lock:
+                    ors_adapter.check_unopened(session)
+                    episode = releases.open_episode(
+                        env_name,
+                        split=item.split,
+                        index=item.index,
+                        task=str(item.task_spec) if has_task else None,
+                    )
+                    ors_adapter.create_episode(session, episode)
+                return {
+                    "ok": True,
+                    "sid": sid,
+                    "environment": env_name,
+                    "prompt": ors_adapter.prompt_blocks(episode.observe()),
+                }
+            except Exception as exc:  # noqa: BLE001 - isolate per-item failure so sibling lanes are never leaked
+                if created_sid and sid:
+                    try:
+                        ors_adapter.delete_session(sessions, sid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                detail = getattr(exc, "detail", str(exc))
+                return {"ok": False, "sid": sid, "error": str(detail)}
+
+        results = await asyncio.gather(*(asyncio.to_thread(_create_one, item) for item in body.items))
+        return {"results": list(results)}
+
+    @router.post("/batch/call")
+    async def batch_call(body: _BatchCallBody) -> dict[str, Any]:
+        """Vectorized concurrent tool execution across N active trainer sessions.
+
+        Delegates through ``ors_adapter.call_events`` with unique per-call ``task_id`` defaults so
+        idempotency replay, request-conflict detection, and terminal reward replay match ``/{env}/call``.
+        """
+
+        def _call_one(item: _BatchCallItem) -> dict[str, Any]:
+            action_id = item.task_id or uuid.uuid4().hex
+            try:
+                session = sessions.require(item.session_id)
+                chunks: list[str] = []
+                err_msg: str | None = None
+                cur_event = ""
+                for raw_event in ors_adapter.call_events(
+                    session,
+                    name=item.name,
+                    arguments=item.input,
+                    task_id=action_id,
+                    grade=releases.grade,
+                ):
+                    for line in raw_event.splitlines():
+                        if line.startswith("event: "):
+                            cur_event = line[7:].strip()
+                        elif line.startswith("data: "):
+                            val = line[6:]
+                            if cur_event in ("chunk", "end"):
+                                chunks.append(val)
+                            elif cur_event == "error":
+                                err_msg = val
+                if err_msg is not None:
+                    return {"sid": item.session_id, "task_id": action_id, "ok": False, "error": err_msg}
+                parsed = json.loads("".join(chunks)) if chunks else {"ok": False, "error": "empty_response"}
+                return {"sid": item.session_id, "task_id": action_id, **parsed}
+            except Exception as exc:  # noqa: BLE001 - isolate per-item failure so sibling calls still return
+                detail = getattr(exc, "detail", str(exc))
+                return {"sid": item.session_id, "task_id": action_id, "ok": False, "error": str(detail)}
+
+        results = await asyncio.gather(*(asyncio.to_thread(_call_one, item) for item in body.calls))
+        return {"results": list(results)}
 
     # --- discovery ---------------------------------------------------------------------
 
@@ -299,6 +425,54 @@ def ors_router(
 
         # The spec says a server returns SSE regardless of the Accept header.
         return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+    # --- checkpoint, fork, trajectory & vectorized batching ----------------------------
+
+    @router.post("/{environment}/checkpoint")
+    def checkpoint(
+        environment: str,
+        body: _CheckpointBody | None = None,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        _environment(environment)
+        session = _session(x_session_id)
+        episode = _episode(x_session_id)
+        if not hasattr(episode, "checkpoint"):
+            raise HTTPException(status_code=501, detail="this episode does not support checkpointing")
+        with session.lock:
+            return dict(episode.checkpoint(label=(body.label if body else "")))
+
+    @router.post("/{environment}/fork")
+    def fork(
+        environment: str,
+        body: _ForkBody,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        _environment(environment)
+        session = _session(x_session_id)
+        episode = _episode(x_session_id)
+        if not hasattr(episode, "fork"):
+            raise HTTPException(status_code=501, detail="this episode does not support forking")
+        with session.lock:
+            try:
+                result = dict(episode.fork(body.checkpoint_id))
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=f"unknown checkpoint: {exc}") from exc
+            session.finished = False
+            session.results.clear()
+            session.requests.clear()
+            return result
+
+    @router.get("/{environment}/trajectory")
+    def trajectory(
+        environment: str,
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        _environment(environment)
+        episode = _episode(x_session_id)
+        if not hasattr(episode, "trajectory"):
+            raise HTTPException(status_code=501, detail="this episode does not record CUA trajectories")
+        return dict(episode.trajectory())
 
     # --- finishing ---------------------------------------------------------------------
 

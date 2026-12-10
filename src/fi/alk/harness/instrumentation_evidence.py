@@ -128,7 +128,7 @@ def detect_node_instrumentation(source_root: Path, workdir: str) -> str:
     )
     if above is not None:
         workspace = _package_manifest(above / _PACKAGE_JSON)
-        if _names_member(workspace, package.relative_to(above).as_posix()):
+        if names_workspace_member(workspace, package.relative_to(above).as_posix()):
             dependencies |= _dependencies(workspace)
     return _node_answer(dependencies)
 
@@ -162,7 +162,7 @@ def _manifest_exists(folder: Path) -> bool:
     return True
 
 
-def _names_member(workspace: dict[str, Any], member: str) -> bool:
+def names_workspace_member(workspace: dict[str, Any], member: str) -> bool:
     """Whether a workspace root's ``workspaces`` (a list, or Yarn's ``{"packages": [...]}``)
     names the member folder, written relative to the root, as npm's ``@npmcli/map-workspaces``
     maps it. A positive pattern takes back, whole, a preceding negation that its text matches; a
