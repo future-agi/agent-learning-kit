@@ -354,7 +354,7 @@ def _find_first(roots: list[Path], patterns: tuple[str, ...]) -> Path | None:
 
 
 def _safe_load_yaml_no_aliases(raw_text: str) -> Any:
-    """Parse YAML using SafeLoader with YAML aliases/anchors disabled (prevents alias bombs)."""
+    """Parse YAML using CSafeLoader/SafeLoader with aliases disabled (prevents alias bombs)."""
     try:
         import yaml
     except ImportError as exc:
@@ -362,16 +362,14 @@ def _safe_load_yaml_no_aliases(raw_text: str) -> Any:
             f"PyYAML is unavailable to parse YAML OpenAPI spec: {exc}"
         ) from exc
 
-    class _NoAliasSafeLoader(yaml.SafeLoader):
-        def compose_node(self, parent: Any, index: Any) -> Any:
-            if self.check_event(yaml.AliasEvent):
-                raise yaml.composer.ComposerError(
-                    None, None, "YAML aliases are not allowed in OpenAPI specs", None
-                )
-            return super().compose_node(parent, index)
-
+    loader_cls = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     try:
-        return yaml.load(raw_text, Loader=_NoAliasSafeLoader)  # nosec B506 - SafeLoader subclass with aliases rejected
+        for event in yaml.parse(raw_text, Loader=loader_cls):
+            if isinstance(event, yaml.AliasEvent):
+                raise ValueError("YAML aliases are not allowed in OpenAPI specs")
+        return yaml.load(raw_text, Loader=loader_cls)  # nosec B506 - CSafeLoader/SafeLoader after alias scan
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"invalid YAML: {exc}") from exc
 
@@ -516,93 +514,102 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
             )
             return False
 
-    if is_auto:
-        if explicit_ddl:
-            _run_ddl_introspect()
-        elif explicit_db:
-            _run_sqlite_introspect()
-        elif declared_runtime in _DDL_RUNTIMES:
-            _run_ddl_introspect()
-        elif declared_runtime in _SQLITE_RUNTIMES:
-            _run_sqlite_introspect()
-        else:
-            if not _run_sqlite_introspect() and not errors:
-                _run_ddl_introspect()
-    elif is_ddl_runtime or explicit_ddl:
-        _run_ddl_introspect()
-    else:
-        _run_sqlite_introspect()
+    skip_schema = bool(config.get("skip_schema"))
+    skip_openapi = bool(config.get("skip_openapi"))
+    skip_mcp = bool(config.get("skip_mcp"))
 
-    explicit_openapi = config.get("openapi_path")
-    openapi_file = (
-        Path(explicit_openapi)
-        if explicit_openapi
-        else _find_first(roots, _OPENAPI_FILENAMES)
-    )
-    if explicit_openapi and (openapi_file is None or not openapi_file.is_file()):
-        _add_error(
-            errors,
-            error_items,
-            code="openapi_path_not_found",
-            detail=f"explicit openapi_path not found: {explicit_openapi}",
+    if not skip_schema:
+        if is_auto:
+            if explicit_ddl:
+                _run_ddl_introspect()
+            elif explicit_db:
+                _run_sqlite_introspect()
+            elif declared_runtime in _DDL_RUNTIMES:
+                _run_ddl_introspect()
+            elif declared_runtime in _SQLITE_RUNTIMES:
+                _run_sqlite_introspect()
+            else:
+                if not _run_sqlite_introspect() and not errors:
+                    _run_ddl_introspect()
+        elif is_ddl_runtime or explicit_ddl:
+            _run_ddl_introspect()
+        else:
+            _run_sqlite_introspect()
+
+    if not skip_openapi:
+        explicit_openapi = config.get("openapi_path")
+        openapi_file = (
+            Path(explicit_openapi)
+            if explicit_openapi
+            else _find_first(roots, _OPENAPI_FILENAMES)
         )
-    elif openapi_file is not None:
-        try:
-            parsed = _parse_openapi_file(openapi_file)
-            if not isinstance(parsed, dict):
+        if explicit_openapi and (openapi_file is None or not openapi_file.is_file()):
+            _add_error(
+                errors,
+                error_items,
+                code="openapi_path_not_found",
+                detail=f"explicit openapi_path not found: {explicit_openapi}",
+            )
+        elif openapi_file is not None:
+            try:
+                parsed = _parse_openapi_file(openapi_file)
+                if not isinstance(parsed, dict):
+                    _add_error(
+                        errors,
+                        error_items,
+                        code="openapi_parse_failed",
+                        detail=f"openapi spec must be a JSON/YAML object: {openapi_file}",
+                    )
+                else:
+                    openapi_spec = parsed
+                    detected_openapi_source = str(openapi_file)
+            except (OSError, ValueError) as exc:
                 _add_error(
                     errors,
                     error_items,
                     code="openapi_parse_failed",
-                    detail=f"openapi spec must be a JSON/YAML object: {openapi_file}",
+                    detail=f"failed to parse OpenAPI spec {openapi_file}: {exc}",
                 )
-            else:
-                openapi_spec = parsed
-                detected_openapi_source = str(openapi_file)
-        except (OSError, ValueError) as exc:
+
+    if not skip_mcp:
+        explicit_mcp = config.get("mcp_tools_path")
+        mcp_file = (
+            Path(explicit_mcp)
+            if explicit_mcp
+            else _find_first(roots, ("mcp_tools.json",))
+        )
+        if explicit_mcp and (mcp_file is None or not mcp_file.is_file()):
             _add_error(
                 errors,
                 error_items,
-                code="openapi_parse_failed",
-                detail=f"failed to parse OpenAPI spec {openapi_file}: {exc}",
+                code="mcp_tools_path_not_found",
+                detail=f"explicit mcp_tools_path not found: {explicit_mcp}",
             )
-
-    explicit_mcp = config.get("mcp_tools_path")
-    mcp_file = (
-        Path(explicit_mcp) if explicit_mcp else _find_first(roots, ("mcp_tools.json",))
-    )
-    if explicit_mcp and (mcp_file is None or not mcp_file.is_file()):
-        _add_error(
-            errors,
-            error_items,
-            code="mcp_tools_path_not_found",
-            detail=f"explicit mcp_tools_path not found: {explicit_mcp}",
-        )
-    elif mcp_file is not None:
-        try:
-            parsed_mcp = json.loads(mcp_file.read_text(encoding="utf-8"))
-            if isinstance(parsed_mcp, list):
-                mcp_tools = parsed_mcp
-                detected_mcp_source = str(mcp_file)
-            elif isinstance(parsed_mcp, dict) and isinstance(
-                parsed_mcp.get("tools"), list
-            ):
-                mcp_tools = parsed_mcp["tools"]
-                detected_mcp_source = str(mcp_file)
-            else:
+        elif mcp_file is not None:
+            try:
+                parsed_mcp = json.loads(mcp_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_mcp, list):
+                    mcp_tools = parsed_mcp
+                    detected_mcp_source = str(mcp_file)
+                elif isinstance(parsed_mcp, dict) and isinstance(
+                    parsed_mcp.get("tools"), list
+                ):
+                    mcp_tools = parsed_mcp["tools"]
+                    detected_mcp_source = str(mcp_file)
+                else:
+                    _add_error(
+                        errors,
+                        error_items,
+                        code="mcp_tools_parse_failed",
+                        detail=f"MCP tools file must be a JSON list or object with 'tools' list: {mcp_file}",
+                    )
+            except (OSError, ValueError) as exc:
                 _add_error(
                     errors,
                     error_items,
                     code="mcp_tools_parse_failed",
-                    detail=f"MCP tools file must be a JSON list or object with 'tools' list: {mcp_file}",
+                    detail=f"failed to parse MCP tools file {mcp_file}: {exc}",
                 )
-        except (OSError, ValueError) as exc:
-            _add_error(
-                errors,
-                error_items,
-                code="mcp_tools_parse_failed",
-                detail=f"failed to parse MCP tools file {mcp_file}: {exc}",
-            )
 
     return {
         "tables": tables,

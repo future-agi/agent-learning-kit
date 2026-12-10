@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -37,6 +38,8 @@ from . import ddl_introspect, sqlite_introspect
 from .models import (
     AUTO_RUNTIME,
     SUPPORTED_RUNTIMES_TEXT,
+    ArtifactOrigin,
+    ArtifactSourceKey,
     ContainerImageError,
     ContainerImageInspection,
     ContainerResourceLimits,
@@ -47,7 +50,9 @@ from .models import (
     RegistryAuth,
     build_completed_stages,
     build_failed_stages,
+    default_artifact_sources,
     default_not_read_items,
+    strip_example_values,
     validate_inspect_image_ref,
     validate_inspect_runtime,
     validate_pinned_image_ref,
@@ -1227,6 +1232,9 @@ class DockerImageProbeRunner:
         max_export_text_bytes: int = _MAX_EXPORT_TEXT_FILE_BYTES,
         max_export_total_bytes: int = _MAX_EXPORT_TOTAL_BYTES,
         max_export_files: int = _MAX_EXPORT_FILES,
+        skip_schema: bool = False,
+        skip_openapi: bool = False,
+        skip_mcp: bool = False,
     ) -> None:
         self.db_path = db_path
         self.ddl_path = ddl_path
@@ -1246,6 +1254,9 @@ class DockerImageProbeRunner:
         self.max_export_text_bytes = max_export_text_bytes
         self.max_export_total_bytes = max_export_total_bytes
         self.max_export_files = max_export_files
+        self.skip_schema = skip_schema
+        self.skip_openapi = skip_openapi
+        self.skip_mcp = skip_mcp
 
     def _run_docker_pull(
         self, validated_ref: str, *, env: Mapping[str, str] | None = None
@@ -1683,6 +1694,12 @@ class DockerImageProbeRunner:
                 rebased_config["mcp_tools_path"] = _rebase_image_path(
                     export_dir, self.mcp_tools_path
                 )
+            if self.skip_schema:
+                rebased_config["skip_schema"] = True
+            if self.skip_openapi:
+                rebased_config["skip_openapi"] = True
+            if self.skip_mcp:
+                rebased_config["skip_mcp"] = True
 
             parse_timeout = max(5.0, deadline - time.monotonic())
             returncode, stdout, stderr = _run_capped_subprocess(
@@ -2067,6 +2084,292 @@ def _resolve_and_verify_runtime(
     return resolved, f"auto-detected {resolved.value} from {schema_src} + {surface_src}"
 
 
+_SUPPLIED_SPEC_TIMEOUT_SECONDS = 20.0
+_SUPPLIED_SPEC_MEMORY_MB = 2048
+_SUPPLIED_SPEC_PARSER_SCRIPT = """
+import json, sys
+from pathlib import Path
+
+_EXAMPLE_KEYS = frozenset({"example", "examples"})
+_MAX_DEPTH = 64
+
+def _strip(value, depth=0):
+    if depth > _MAX_DEPTH:
+        raise ValueError(f"nested specification exceeds maximum depth of {_MAX_DEPTH}")
+    if isinstance(value, dict):
+        return {k: _strip(v, depth + 1) for k, v in value.items() if k not in _EXAMPLE_KEYS}
+    if isinstance(value, list):
+        return [_strip(v, depth + 1) for v in value]
+    return value
+
+def _load_yaml_no_aliases(raw_text):
+    import yaml
+
+    loader_cls = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    for event in yaml.parse(raw_text, Loader=loader_cls):
+        if isinstance(event, yaml.AliasEvent):
+            raise ValueError("YAML aliases are not allowed in OpenAPI specs")
+    return yaml.load(raw_text, Loader=loader_cls)
+
+mode = sys.argv[1]
+raw_text = Path(sys.argv[2]).read_text(encoding="utf-8")
+try:
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        if mode != "openapi":
+            raise
+        parsed = _load_yaml_no_aliases(raw_text)
+    if mode == "openapi":
+        if not isinstance(parsed, dict):
+            raise ValueError("supplied openapi_spec must parse to a JSON/YAML object")
+        sanitized = _strip(parsed)
+    else:
+        if isinstance(parsed, dict) and isinstance(parsed.get("tools"), list):
+            items = parsed["tools"]
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            raise ValueError("supplied mcp_tools must be a JSON list or an object with a 'tools' list")
+        if not all(isinstance(entry, dict) for entry in items):
+            raise ValueError("supplied mcp_tools entries must be JSON objects")
+        sanitized = [_strip(entry) for entry in items]
+    sys.stdout.write(json.dumps(sanitized, separators=(",", ":")))
+except Exception as exc:
+    sys.stderr.write(f"{type(exc).__name__}: {exc}\\n")
+    sys.exit(2)
+"""
+
+
+def _run_sandboxed_supplied_parser(
+    raw_text: str,
+    *,
+    mode: Literal["openapi", "mcp"],
+    error_code: str,
+    label: str,
+) -> Any:
+    """Parse untrusted customer-supplied OpenAPI/MCP text inside an isolated child process."""
+    if len(raw_text.encode("utf-8")) > _MAX_EXPORT_TEXT_FILE_BYTES:
+        detail = f"supplied {label} exceeds {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+        raise ContainerImageError(
+            "image_export_too_large",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    with tempfile.TemporaryDirectory(prefix="alk-supplied-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        spec_file = tmp_path / "spec.txt"
+        spec_file.write_text(raw_text, encoding="utf-8")
+        try:
+            rc, stdout, stderr = _run_capped_subprocess(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _SUPPLIED_SPEC_PARSER_SCRIPT,
+                    mode,
+                    str(spec_file),
+                ],
+                timeout_seconds=_SUPPLIED_SPEC_TIMEOUT_SECONDS,
+                max_stdout_bytes=_MAX_EXPORT_TEXT_FILE_BYTES * 2,
+                label=f"sandboxed supplied {label} parser",
+                env={},
+                cwd=tmp_path,
+                preexec_fn=_make_child_rlimit_preexec(
+                    _SUPPLIED_SPEC_MEMORY_MB, _SUPPLIED_SPEC_TIMEOUT_SECONDS
+                ),
+                stage="inspect_schema",
+            )
+        except ContainerImageError as exc:
+            if exc.code == "image_output_too_large":
+                detail = (
+                    f"supplied {label} expanded beyond {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+                )
+                raise ContainerImageError(
+                    "image_export_too_large",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                ) from exc
+            if exc.code == "inspection_timeout":
+                detail = (
+                    f"failed to parse supplied {label}: parser timed out after "
+                    f"{_SUPPLIED_SPEC_TIMEOUT_SECONDS}s"
+                )
+                raise ContainerImageError(
+                    error_code,
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                ) from exc
+            raise
+        if rc != 0:
+            err_msg = (stderr or "").strip() or f"parser exited with code {rc}"
+            detail = f"failed to parse supplied {label}: {err_msg}"
+            raise ContainerImageError(
+                error_code,
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+        try:
+            return json.loads(stdout)
+        except (ValueError, RecursionError) as exc:
+            detail = f"failed to parse supplied {label}: {exc}"
+            raise ContainerImageError(
+                error_code,
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            ) from exc
+
+
+def _parse_supplied_openapi(raw: Mapping[str, Any] | str) -> dict[str, Any]:
+    """Validate and sanitize a customer-supplied OpenAPI spec (dict, JSON, or YAML string)."""
+    if isinstance(raw, str):
+        parsed = _run_sandboxed_supplied_parser(
+            raw,
+            mode="openapi",
+            error_code="openapi_parse_failed",
+            label="openapi_spec",
+        )
+        if not isinstance(parsed, dict):
+            detail = "supplied openapi_spec must parse to a JSON/YAML object"
+            raise ContainerImageError(
+                "openapi_parse_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+        return parsed
+    if isinstance(raw, Mapping):
+        try:
+            sanitized = strip_example_values(dict(raw))
+            encoded = json.dumps(sanitized).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as exc:
+            detail = f"failed to parse supplied OpenAPI spec: {exc}"
+            raise ContainerImageError(
+                "openapi_parse_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            ) from exc
+        if len(encoded) > _MAX_EXPORT_TEXT_FILE_BYTES:
+            detail = f"supplied openapi_spec exceeds {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+            raise ContainerImageError(
+                "image_export_too_large",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+        return dict(sanitized)
+    detail = "supplied openapi_spec must be a JSON/YAML object"
+    raise ContainerImageError(
+        "openapi_parse_failed",
+        detail,
+        failed_stage="inspect_schema",
+        stages=build_failed_stages("inspect_schema", detail),
+    )
+
+
+def _parse_supplied_mcp_tools(
+    raw: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str,
+) -> list[dict[str, Any]]:
+    """Validate and sanitize customer-supplied MCP tool definitions."""
+    if isinstance(raw, str):
+        parsed = _run_sandboxed_supplied_parser(
+            raw,
+            mode="mcp",
+            error_code="mcp_tools_parse_failed",
+            label="mcp_tools",
+        )
+        if not isinstance(parsed, list) or not all(
+            isinstance(entry, dict) for entry in parsed
+        ):
+            detail = "supplied mcp_tools entries must be JSON objects"
+            raise ContainerImageError(
+                "mcp_tools_parse_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+        return parsed
+    if isinstance(raw, Mapping) and isinstance(raw.get("tools"), list):
+        items = raw["tools"]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = list(raw)
+    else:
+        detail = "supplied mcp_tools must be a JSON list or an object with a 'tools' list"
+        raise ContainerImageError(
+            "mcp_tools_parse_failed",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    if not all(isinstance(entry, Mapping) for entry in items):
+        detail = "supplied mcp_tools entries must be JSON objects"
+        raise ContainerImageError(
+            "mcp_tools_parse_failed",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    try:
+        sanitized = [dict(strip_example_values(dict(entry))) for entry in items]
+        encoded = json.dumps(sanitized).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        detail = f"failed to parse supplied MCP tools: {exc}"
+        raise ContainerImageError(
+            "mcp_tools_parse_failed",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        ) from exc
+    if len(encoded) > _MAX_EXPORT_TEXT_FILE_BYTES:
+        detail = f"supplied mcp_tools exceeds {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+        raise ContainerImageError(
+            "image_export_too_large",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    return sanitized
+
+
+def _parse_supplied_schema_sql(
+    raw: str,
+) -> tuple[
+    list[SourceTable],
+    dict[str, int],
+    str,
+    Literal["postgres", "mysql", "sql"],
+]:
+    """Parse a customer-supplied SQL DDL dump without keeping any row values."""
+    if not isinstance(raw, str) or not raw.strip():
+        detail = "supplied schema_sql must be a non-empty SQL DDL string"
+        raise ContainerImageError(
+            "image_schema_invalid",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    if len(raw.encode("utf-8")) > _MAX_EXPORT_TEXT_FILE_BYTES:
+        detail = f"supplied schema_sql exceeds {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+        raise ContainerImageError(
+            "image_export_too_large",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    tables, row_counts, schema_sql = extract_ddl_schema(ddl_sql=raw)
+    inferred = sqlite_introspect._detect_ddl_engine(raw)
+    engine: Literal["postgres", "mysql", "sql"] = (
+        inferred if inferred in ("mysql", "postgres", "sql") else "sql"
+    )
+    return tables, row_counts, schema_sql, engine
+
+
 def inspect_container_image(
     image_ref: str,
     runtime: str | ContainerRuntime = AUTO_RUNTIME,
@@ -2076,6 +2379,9 @@ def inspect_container_image(
     ddl_path: str | None = None,
     openapi_path: str | None = None,
     mcp_tools_path: str | None = None,
+    supplied_openapi_spec: Mapping[str, Any] | str | None = None,
+    supplied_mcp_tools: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str | None = None,
+    supplied_schema_sql: str | None = None,
     registry_auth: RegistryAuth | Mapping[str, str] | None = None,
     timeout_seconds: float | None = None,
     memory_mb: int | None = None,
@@ -2093,6 +2399,22 @@ def inspect_container_image(
         resolved_auth = registry_auth
     else:
         resolved_auth = RegistryAuth.model_validate(dict(registry_auth))
+
+    parsed_supplied_openapi = (
+        _parse_supplied_openapi(supplied_openapi_spec)
+        if supplied_openapi_spec is not None
+        else None
+    )
+    parsed_supplied_mcp = (
+        _parse_supplied_mcp_tools(supplied_mcp_tools)
+        if supplied_mcp_tools is not None
+        else None
+    )
+    parsed_supplied_schema = (
+        _parse_supplied_schema_sql(supplied_schema_sql)
+        if supplied_schema_sql is not None
+        else None
+    )
 
     original_tag_ref: str | None = None
     if "@" not in validated_input_ref:
@@ -2114,8 +2436,23 @@ def inspect_container_image(
     else:
         validated_ref = validate_pinned_image_ref(validated_input_ref)
 
+    skip_schema = parsed_supplied_schema is not None
+    skip_openapi = (
+        parsed_supplied_openapi is not None or parsed_supplied_mcp is not None
+    )
+    skip_mcp = parsed_supplied_mcp is not None or parsed_supplied_openapi is not None
+
     if runner is not None:
-        probe_runner: ImageProbeRunner = runner
+        if isinstance(runner, DockerImageProbeRunner) and (
+            skip_schema or skip_openapi or skip_mcp
+        ):
+            runner_copy = copy.copy(runner)
+            runner_copy.skip_schema = runner.skip_schema or skip_schema
+            runner_copy.skip_openapi = runner.skip_openapi or skip_openapi
+            runner_copy.skip_mcp = runner.skip_mcp or skip_mcp
+            probe_runner: ImageProbeRunner = runner_copy
+        else:
+            probe_runner = runner
     else:
         probe_runner = DockerImageProbeRunner(
             db_path=db_path,
@@ -2128,32 +2465,70 @@ def inspect_container_image(
             memory_mb=memory_mb,
             cpus=cpus,
             pids_limit=pids_limit,
+            skip_schema=skip_schema,
+            skip_openapi=skip_openapi,
+            skip_mcp=skip_mcp,
         )
     output = probe_runner.probe(validated_ref, runtime_arg)
+
+    artifact_sources: dict[ArtifactSourceKey, ArtifactOrigin] = (
+        default_artifact_sources()
+    )
+    overlay_updates: dict[str, Any] = {}
+    if parsed_supplied_schema is not None:
+        sup_tables, sup_counts, sup_sql, sup_engine = parsed_supplied_schema
+        overlay_updates["tables"] = sup_tables
+        overlay_updates["table_row_counts"] = sup_counts
+        overlay_updates["schema_sql"] = sup_sql
+        overlay_updates["detected_engine"] = sup_engine
+        overlay_updates["detected_schema_source"] = "supplied schema_sql"
+        artifact_sources["tables"] = "supplied"
+    if parsed_supplied_openapi is not None:
+        overlay_updates["openapi_spec"] = parsed_supplied_openapi
+        overlay_updates["detected_openapi_source"] = "supplied openapi_spec"
+        overlay_updates["tools"] = []
+        overlay_updates["actions"] = []
+        if parsed_supplied_mcp is None:
+            overlay_updates["mcp_tools"] = None
+            overlay_updates["detected_mcp_source"] = None
+        artifact_sources["tools"] = "supplied"
+    if parsed_supplied_mcp is not None:
+        overlay_updates["mcp_tools"] = parsed_supplied_mcp
+        overlay_updates["detected_mcp_source"] = "supplied mcp_tools"
+        overlay_updates["tools"] = []
+        overlay_updates["actions"] = []
+        if parsed_supplied_openapi is None:
+            overlay_updates["openapi_spec"] = None
+            overlay_updates["detected_openapi_source"] = None
+        artifact_sources["tools"] = "supplied"
+
+    effective_output = (
+        output.model_copy(update=overlay_updates) if overlay_updates else output
+    )
     resolved_runtime, detect_detail = _resolve_and_verify_runtime(
-        requested_runtime, output
+        requested_runtime, effective_output
     )
 
     openapi_pair: tuple[list[ToolDefinition], list[SourceAction]] = (
-        parse_openapi_tools(output.openapi_spec)
-        if output.openapi_spec is not None
+        parse_openapi_tools(effective_output.openapi_spec)
+        if effective_output.openapi_spec is not None
         else ([], [])
     )
     mcp_pair: tuple[list[ToolDefinition], list[SourceAction]] = (
-        parse_mcp_tools(output.mcp_tools)
-        if output.mcp_tools is not None
+        parse_mcp_tools(effective_output.mcp_tools)
+        if effective_output.mcp_tools is not None
         else ([], [])
     )
     tools, actions = merge_discovered_tools(
-        (output.tools, output.actions),
+        (effective_output.tools, effective_output.actions),
         openapi_pair,
         mcp_pair,
     )
 
-    if not output.tables or not tools:
+    if not effective_output.tables or not tools:
         missing = [
             label
-            for label, items in (("tables", output.tables), ("tools", tools))
+            for label, items in (("tables", effective_output.tables), ("tools", tools))
             if not items
         ]
         detail = f"container inspection discovered no {' or '.join(missing)}; cannot build an empty world"
@@ -2168,43 +2543,51 @@ def inspect_container_image(
     source_model = SourceModel.create(
         source_digest=pinned_digest,
         engine=resolved_runtime.source_engine,
-        tables=tuple(output.tables),
+        tables=tuple(effective_output.tables),
         actions=tuple(actions),
     )
     personal_data = detect_personal_data(source_model.tables)
     resolve_detail = (
         f"resolved {original_tag_ref} \u2192 {pinned_digest}"
         if original_tag_ref is not None
-        else (output.resolved_image_digest or pinned_digest)
+        else (effective_output.resolved_image_digest or pinned_digest)
     )
+    supplied_parts = [k for k, v in artifact_sources.items() if v == "supplied"]
+    schema_stage_detail = (
+        f"{len(source_model.tables)} tables, {len(tools)} tools, "
+        f"{len(personal_data)} personal data columns"
+    )
+    if supplied_parts:
+        schema_stage_detail += f" (supplied: {', '.join(supplied_parts)})"
     stages = build_completed_stages(
         {
             "resolve_digest": resolve_detail,
             "verify_access": (
                 "registry credentials verified"
                 if registry_auth is not None
-                else f"{output.probe_source} access verified"
+                else f"{effective_output.probe_source} access verified"
             ),
             "detect_runtime": detect_detail,
-            "inspect_schema": (
-                f"{len(source_model.tables)} tables, {len(tools)} tools, "
-                f"{len(personal_data)} personal data columns"
-            ),
+            "inspect_schema": schema_stage_detail,
         }
     )
     inspection = ContainerImageInspection(
         image_ref=validated_ref,
         runtime=resolved_runtime,
-        probe_source=output.probe_source,
-        resolved_image_digest=output.resolved_image_digest,
+        probe_source=effective_output.probe_source,
+        resolved_image_digest=effective_output.resolved_image_digest,
         source_model=source_model,
-        table_row_counts=dict(output.table_row_counts),
+        table_row_counts=dict(effective_output.table_row_counts),
         tool_definitions=tools,
         personal_data=personal_data,
-        schema_sql=output.schema_sql,
+        schema_sql=effective_output.schema_sql,
         stages=stages,
         not_read=default_not_read_items(),
+        artifact_sources=artifact_sources,
     )
-    if output.probe_source == "docker" and output.resolved_image_digest:
-        inspection.mark_docker_verified(output.resolved_image_digest)
+    if (
+        effective_output.probe_source == "docker"
+        and effective_output.resolved_image_digest
+    ):
+        inspection.mark_docker_verified(effective_output.resolved_image_digest)
     return inspection
