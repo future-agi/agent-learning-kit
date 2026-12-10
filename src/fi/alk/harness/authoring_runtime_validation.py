@@ -1425,7 +1425,6 @@ async def _probe_runtime_readiness(
     probe_timeout, probe_headers = _readiness_probe_timeout_and_headers(
         job, contract, interface
     )
-    probe_failed = False
     try:
         try:
             await probe_chat_ingress(
@@ -1442,36 +1441,38 @@ async def _probe_runtime_readiness(
                 timeout=probe_timeout,
                 **({"headers": probe_headers} if probe_headers else {}),
             )
-        except Exception:
-            probe_failed = True
-            raise
-        finally:
+        except BaseException:
             try:
                 await provider.reset(runtime, work_directory=work)
-                if compare_baseline and not probe_failed:
-                    restored = await factory.create(
-                        runtime, rng=random.Random(job.seed or 0)
-                    )
-                    restored_digest = _baseline_world_digest(restored)
-                    if restored_digest != baseline_digest:
-                        raise RuntimeValidationError(
-                            "environment",
-                            f"Readiness reset did not restore the baseline "
-                            f"(baseline={baseline_digest}, restored={restored_digest})",
-                        )
-            except RuntimeValidationError:
-                if not probe_failed:
-                    raise
-            except Exception as exc:
-                if not probe_failed:
+            except Exception as exc:  # noqa: BLE001 - the probe's failure is the one reported
+                print(
+                    f"runtime validation: readiness cleanup reset failed: {type(exc).__name__}",
+                    flush=True,
+                )
+            raise
+        try:
+            await provider.reset(runtime, work_directory=work)
+            if compare_baseline:
+                restored = await factory.create(
+                    runtime, rng=random.Random(job.seed or 0)
+                )
+                restored_digest = _baseline_world_digest(restored)
+                if restored_digest != baseline_digest:
                     raise RuntimeValidationError(
                         "environment",
-                        f"Readiness reset failed: {exc}",
-                        diagnostics=tuple(getattr(exc, "diagnostics", ())),
-                        cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                    ) from exc
-            if not probe_failed:
-                receipt["reset"] = "equivalent" if compare_baseline else "restarted"
+                        f"Readiness reset did not restore the baseline "
+                        f"(baseline={baseline_digest}, restored={restored_digest})",
+                    )
+        except RuntimeValidationError:
+            raise
+        except Exception as exc:
+            raise RuntimeValidationError(
+                "environment",
+                f"Readiness reset failed: {exc}",
+                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+            ) from exc
+        receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
     finally:
         path = authoring / "generic-harness" / "runtime-readiness.json"
