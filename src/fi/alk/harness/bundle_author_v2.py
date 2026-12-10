@@ -147,7 +147,7 @@ from .world_door import (
     world_action,
 )
 from .node_workspace_compile import (
-    _NODE_WORKSPACE_DIST_PROBE as _NODE_WORKSPACE_DIST_PROBE,
+    NodeWorkspaceCompileError,
     plan_node_workspace_compile,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
@@ -2587,29 +2587,6 @@ def _node_workspace_root(
     return member, member_manifest, None, False
 
 
-def _node_workspace_compile_plan(
-    source: Path,
-    ws_root: Path,
-    ws_manifest: dict[str, Any],
-    ws_spec: dict[str, Any],
-    member: Path,
-    member_manifest: dict[str, Any],
-) -> tuple[list[list[str]], list[str]]:
-    """Delegate TS workspace compile planning to :mod:`fi.alk.harness.node_workspace_compile`."""
-    return plan_node_workspace_compile(
-        source,
-        ws_root,
-        ws_manifest,
-        ws_spec,
-        member,
-        member_manifest,
-        load_manifest=_node_manifest,
-        source_process_wrapper=_SOURCE_PROCESS_WRAPPER,
-        node_workspace_bin=_NODE_WORKSPACE_BIN,
-        error_cls=BundleAuthorError,
-    )
-
-
 def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
     """Refuse symlinks, '..' segments, or absolute paths in a Node workdir before _runtime_component resolves it."""
     configured = configured_workdir.strip()
@@ -2773,14 +2750,20 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     workspace_build_steps: list[list[str]] = []
     workspace_required_files: list[str] = []
     if is_workspace:
-        workspace_build_steps, workspace_required_files = _node_workspace_compile_plan(
-            source,
-            ws_root,
-            ws_manifest,
-            ws_spec,
-            member,
-            member_manifest,
-        )
+        try:
+            workspace_build_steps, workspace_required_files = plan_node_workspace_compile(
+                source,
+                ws_root,
+                ws_manifest,
+                ws_spec,
+                member,
+                member_manifest,
+                load_manifest=_node_manifest,
+                source_process_wrapper=_SOURCE_PROCESS_WRAPPER,
+                node_workspace_bin=_NODE_WORKSPACE_BIN,
+            )
+        except NodeWorkspaceCompileError as exc:
+            raise BundleAuthorError(str(exc)) from exc
 
     process = _python_process(
         name=kwargs["name"],
