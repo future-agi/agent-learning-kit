@@ -607,18 +607,46 @@ def _strip_thinking(entry: dict[str, Any]) -> bool:
 
 def _copy_line(original: dict[str, Any]) -> dict[str, Any]:
     """A copy of a line that nothing downstream shares. A JSON round trip rather than
-    copy.deepcopy, which needs twice the stack and fails on a line the cleaner could still read;
-    a line too deep even for that keeps its top-level scalars, which carry the uuid pointers."""
+    copy.deepcopy, which needs twice the stack and fails on a line the cleaner could still read.
+    A line too deep even for that is copied field by field, its message key by key and its
+    content block by block, so only the part too deep to copy (a tool's input, a result) is
+    replaced and the line keeps its message, its other blocks and its uuid pointers."""
     try:
         return json.loads(json.dumps(original))
     except RecursionError:
         return {
-            name: value if value is None or isinstance(value, (str, int, float, bool)) else _GONE
+            name: _copy_message(value) if name == "message" else _copy_or_gone(value)
             for name, value in original.items()
         }
 
 
 _GONE = "[redacted]"
+
+
+def _copy_or_gone(value: Any) -> Any:
+    try:
+        return json.loads(json.dumps(value))
+    except RecursionError:
+        return _GONE
+
+
+def _copy_message(message: Any) -> Any:
+    copied = _copy_or_gone(message)
+    if copied != _GONE or not isinstance(message, dict):
+        return copied
+    return {
+        field: [_copy_block(block) for block in item]
+        if field == "content" and isinstance(item, list)
+        else _copy_or_gone(item)
+        for field, item in message.items()
+    }
+
+
+def _copy_block(block: Any) -> Any:
+    copied = _copy_or_gone(block)
+    if copied != _GONE or not isinstance(block, dict):
+        return copied
+    return {name: _copy_or_gone(value) for name, value in block.items()}
 
 
 def _clean_entry_or_payload(entry: dict[str, Any]) -> dict[str, Any]:

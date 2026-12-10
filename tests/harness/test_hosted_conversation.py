@@ -1588,7 +1588,17 @@ def _nested(depth: int) -> dict:
     return value
 
 
-@pytest.mark.parametrize("depth", [600, 5000])
+def _nested_depth(value: Any) -> int | None:
+    """How deep `_nested` built `value`, or None when it is not that shape any more."""
+    depth = 0
+    while isinstance(value, dict) and set(value) == {"d"}:
+        value, depth = value["d"], depth + 1
+    return depth if value == {"leaf": "x"} else None
+
+
+# 400 is read whole by every supported Python (3.11 reads about 494 levels, 3.12 more); 5000 is past
+# what any of them cleans, and 100,000 past what any of them can even copy.
+@pytest.mark.parametrize("depth", [400, 5000, 100_000])
 def test_a_deeply_nested_line_keeps_its_place_and_does_not_drop_the_batch(depth):
     raw = build_transcript("/work", (2, 1, 318))
     by_uuid = {one.get("uuid"): one for one in raw}
@@ -1607,7 +1617,29 @@ def test_a_deeply_nested_line_keeps_its_place_and_does_not_drop_the_batch(depth)
         assert kept[UUIDS["a4"]]["message"]["content"][0]["input"] == expected
         assert kept[UUIDS["u3"]]["toolUseResult"] == expected
         assert kept[UUIDS["a4"]]["message"]["content"][0]["id"] == "toolu_01T2"
-    assert by_uuid[UUIDS["a4"]]["message"]["content"][0]["input"] == _nested(depth)
+    # The caller's line is untouched (walked, not compared with ==, which is itself too deep).
+    assert _nested_depth(by_uuid[UUIDS["a4"]]["message"]["content"][0]["input"]) == depth
+
+
+def test_a_line_too_deep_to_copy_keeps_its_message_and_loses_only_the_deep_payload():
+    """Too deep even for the copy (on every Python): the line keeps its message, its other blocks
+    and its fields; only the payload that is too deep is replaced."""
+    from fi.alk.harness.hosted_conversation import _copy_line
+
+    raw = build_transcript("/work", (2, 1, 318))
+    by_uuid = {one.get("uuid"): one for one in raw}
+    use_line, result_line = by_uuid[UUIDS["a4"]], by_uuid[UUIDS["u3"]]
+    before_use, before_result = json.loads(json.dumps(use_line)), json.loads(json.dumps(result_line))
+    use_line["message"]["content"][0]["input"] = _nested(100_000)
+    result_line["toolUseResult"] = _nested(100_000)
+
+    use = _copy_line(use_line)
+    result = _copy_line(result_line)
+
+    before_use["message"]["content"][0]["input"] = "[redacted]"
+    assert use == before_use
+    before_result["toolUseResult"] = "[redacted]"
+    assert result == before_result
 
 
 def test_a_batch_with_nothing_left_to_mirror_is_not_posted():
