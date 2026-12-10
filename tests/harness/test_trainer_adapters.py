@@ -1604,3 +1604,144 @@ def test_tinker_succeeds_against_real_ors_adapter_tools_response(
     assert history
     assert env._speech_tool == speech_tool
     asyncio.run(env.close())
+
+
+def test_trl_parallel_round_prefetch_and_get_reward_proves_concurrency() -> None:
+    """12 episodes with 0.2s boot + 0.2s grade run concurrently in ~0.4-0.6s instead of >= 4.8s."""
+    import threading
+    import time
+
+    from fi.alk.trainer_adapters import trl
+
+    class _TimedService(Service):
+        def __init__(self, *, boot_delay: float, grade_delay: float) -> None:
+            super().__init__(reward=1.0)
+            self._boot_delay = boot_delay
+            self._grade_delay = grade_delay
+            self._lock = threading.Lock()
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create_session"):
+                time.sleep(self._boot_delay)
+                with self._lock:
+                    self.sessions += 1
+                    sid = f"sid-{self.sessions}"
+                yield "task_id", sid
+                return
+            if json_body and json_body.get("name") == TERMINAL:
+                time.sleep(self._grade_delay)
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _TimedService(boot_delay=0.2, grade_delay=0.2)
+    tools = [
+        {
+            "name": "refund",
+            "description": "Refund an order.",
+            "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    Env = trl.environment_factory(
+        ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS
+    )
+    tasks = ["h1", "h2", "h3"] * 4
+    envs = [Env() for _ in tasks]
+
+    started = time.monotonic()
+    Env.prefetch(tasks)
+    prompts = [env.reset(task=task) for env, task in zip(envs, tasks, strict=True)]
+    assert all(p is not None and "Refund order" in p for p in prompts)
+    assert Env.gate.peak == 12
+    for env in envs:
+        assert json.loads(env._call("refund", {"order_id": "ORD-1"})) == {"refunded": True}
+    rewards = [env.get_reward() for env in envs]
+    elapsed = time.monotonic() - started
+
+    assert rewards == [1.0] * 12
+    assert Env.gate.active == 0
+    assert elapsed < 1.5, f"expected concurrent ~0.4-0.6s, took {elapsed:.2f}s (sequential >= 4.8s)"
+
+
+def test_trl_parallel_get_reward_without_prefetch_proves_concurrency() -> None:
+    """Zero-notebook-change path: get_reward() alone grades all active episodes concurrently."""
+    import time
+
+    from fi.alk.trainer_adapters import trl
+
+    class _TimedGradeService(Service):
+        def __init__(self, *, grade_delay: float) -> None:
+            super().__init__(reward=1.0)
+            self._grade_delay = grade_delay
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if json_body and json_body.get("name") == TERMINAL:
+                time.sleep(self._grade_delay)
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _TimedGradeService(grade_delay=0.2)
+    Env = trl.environment_factory(
+        ENV, tools=[], transport=svc, keepalive_seconds=None, **KEYS
+    )
+    envs = [Env() for _ in range(8)]
+    for i, env in enumerate(envs):
+        assert env.reset(task=f"h{i}") is not None
+
+    started = time.monotonic()
+    rewards = [env.get_reward() for env in envs]
+    elapsed = time.monotonic() - started
+
+    assert rewards == [1.0] * 8
+    assert Env.gate.active == 0
+    assert elapsed < 0.8, f"expected concurrent get_reward ~0.2-0.3s, took {elapsed:.2f}s (sequential >= 1.6s)"
+
+
+def test_trl_prefetch_past_cap_enforces_limit_and_close_round_cleans_up() -> None:
+    from fi.alk.trainer import TrainerError
+    from fi.alk.trainer_adapters import trl
+
+    svc = Service(reward=1.0)
+    Env = trl.environment_factory(
+        ENV,
+        tools=[],
+        transport=svc,
+        keepalive_seconds=None,
+        max_concurrent_sessions=4,
+        **KEYS,
+    )
+    Env.prefetch(["h1"] * 5)
+    opened = [Env() for _ in range(4)]
+    for env in opened:
+        assert env.reset(task="h1") is not None
+    assert Env.gate.active == 4
+
+    with pytest.raises(TrainerError) as over_cap:
+        Env().reset(task="h1")
+    assert over_cap.value.code == "max_concurrent_sessions_exceeded"
+
+    Env.close_round()
+    assert Env.gate.active == 0
+
+
+def test_trl_prefetch_handles_drops_and_cancellation_cleanly() -> None:
+    from fi.alk.trainer_adapters import trl
+
+    svc = Service(reward=1.0)
+    svc.refuse["/prompt"] = (410, {"error": "session_expired", "message": "idle"})
+    Env = trl.environment_factory(
+        ENV, tools=[], transport=svc, keepalive_seconds=None, **KEYS
+    )
+    Env.prefetch(["h1", "h2"])
+    env1 = Env()
+    assert env1.reset(task="h1") is None
+    assert env1.dropped == Dropped("session_expired")
+    assert env1.get_reward() is None
+    Env.close_round()
+    assert Env.gate.active == 0
+
+    svc.refuse.clear()
+    svc.refuse["/prompt"] = (410, {"error": "session_cancelled"})
+    Env.prefetch(["h1", "h2"])
+    with pytest.raises(RunStopped):
+        Env().reset(task="h1")
+    Env.close_round()
+    assert Env.gate.active == 0

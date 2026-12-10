@@ -27,9 +27,13 @@ from __future__ import annotations
 import inspect
 import keyword
 import re
+import threading
 import warnings
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
-from typing import Any, Mapping
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Mapping
 
 from .. import trainer as sdk
 from ._core import (
@@ -68,6 +72,134 @@ def _too_many(limit: int) -> str:
     )
 
 
+def _task_key(
+    *, task_index: int | None = None, task: str | None = None
+) -> tuple[str, Any]:
+    if task is not None:
+        return ("task", str(task))
+    return ("index", int(task_index or 0))
+
+
+def _task_opening(
+    *, task_index: int | None = None, task: str | None = None
+) -> dict[str, Any]:
+    return {"task": task} if task is not None else {"index": int(task_index or 0)}
+
+
+@dataclass
+class _PrefetchedEpisode:
+    stack: ExitStack | None = None
+    episode: sdk.Episode | None = None
+    prompt: str | None = None
+    dropped: Dropped | None = None
+    fatal_error: BaseException | None = None
+
+
+@dataclass
+class _FinishOutcome:
+    result: sdk.EpisodeResult | None = None
+    dropped: Dropped | None = None
+    fatal_error: BaseException | None = None
+
+
+class _RoundCoordinator:
+    """Per-class coordinator for concurrent TRL round prefetching and reward grading."""
+
+    def __init__(self, gate: SessionGate) -> None:
+        self._gate = gate
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._prefetched: dict[tuple[str, Any], deque[Future[_PrefetchedEpisode]]] = {}
+        self._active: dict[int, FutureAgiEnvironment] = {}
+        self._finish_futures: dict[int, Future[_FinishOutcome]] = {}
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=max(1, self._gate.limit),
+                thread_name_prefix="alk-trl-round",
+            )
+        return self._executor
+
+    def prefetch(
+        self,
+        tasks: Iterable[Any],
+        open_fn: Callable[[dict[str, Any]], _PrefetchedEpisode],
+    ) -> None:
+        items = list(tasks)
+        if not items:
+            return
+        with self._lock:
+            executor = self._get_executor()
+            for item in items:
+                if isinstance(item, Mapping):
+                    task = item.get("task")
+                    task_index = item.get("task_index", item.get("index"))
+                elif isinstance(item, int) and not isinstance(item, bool):
+                    task = None
+                    task_index = item
+                else:
+                    task = str(item)
+                    task_index = None
+                key = _task_key(task_index=task_index, task=task)
+                opening = _task_opening(task_index=task_index, task=task)
+                future = executor.submit(open_fn, opening)
+                self._prefetched.setdefault(key, deque()).append(future)
+
+    def take_prefetched(
+        self, key: tuple[str, Any]
+    ) -> Future[_PrefetchedEpisode] | None:
+        with self._lock:
+            queue = self._prefetched.get(key)
+            if not queue:
+                return None
+            future = queue.popleft()
+            if not queue:
+                del self._prefetched[key]
+            return future
+
+    def register_active(self, env: FutureAgiEnvironment) -> None:
+        with self._lock:
+            self._active[id(env)] = env
+
+    def unregister_active(self, env: FutureAgiEnvironment) -> None:
+        with self._lock:
+            self._active.pop(id(env), None)
+            self._finish_futures.pop(id(env), None)
+
+    def finish_all_and_wait(self, env: FutureAgiEnvironment) -> _FinishOutcome:
+        with self._lock:
+            executor = self._get_executor()
+            for active_env in list(self._active.values()):
+                env_id = id(active_env)
+                if env_id not in self._finish_futures:
+                    self._finish_futures[env_id] = executor.submit(
+                        active_env._finish_episode
+                    )
+            future = self._finish_futures.get(id(env))
+        if future is None:
+            return env._finish_episode()
+        return future.result()
+
+    def close_all(self) -> None:
+        with self._lock:
+            pending_prefetches: list[Future[_PrefetchedEpisode]] = []
+            for queue in self._prefetched.values():
+                pending_prefetches.extend(queue)
+            self._prefetched.clear()
+            self._finish_futures.clear()
+            active_envs = list(self._active.values())
+        for future in pending_prefetches:
+            try:
+                entry = future.result()
+            except BaseException:
+                continue
+            if entry.stack is not None:
+                entry.stack.close()
+        for active_env in active_envs:
+            active_env._close()
+
+
 class FutureAgiEnvironment:
     """One rollout's episode. Subclassed per environment by ``environment_factory``, which adds the tool methods."""
 
@@ -76,6 +208,7 @@ class FutureAgiEnvironment:
     sdk_options: Mapping[str, Any] = {}
     reward_fn: RewardFn | None = None
     gate: SessionGate
+    _coordinator: _RoundCoordinator | None = None
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -85,7 +218,50 @@ class FutureAgiEnvironment:
         self.result: sdk.EpisodeResult | None = None
         self._fatal_error: BaseException | None = None
 
+    @classmethod
+    def prefetch(cls, tasks: Iterable[Any]) -> None:
+        """Open a round's episodes concurrently ahead of TRL's sequential ``reset()`` loop."""
+        coordinator = cls._coordinator
+        if coordinator is not None:
+            coordinator.prefetch(tasks, cls._open_prefetched_episode)
+
+    @classmethod
+    def close_round(cls) -> None:
+        """Close any unclaimed prefetched or active episodes for this environment class."""
+        coordinator = cls._coordinator
+        if coordinator is not None:
+            coordinator.close_all()
+
+    @classmethod
+    def _open_prefetched_episode(cls, opening: Mapping[str, Any]) -> _PrefetchedEpisode:
+        stack = ExitStack()
+        try:
+            stack.enter_context(cls.gate.claim(_too_many(cls.gate.limit)))
+            episode = stack.enter_context(
+                sdk.episode(
+                    cls.environment,
+                    split=cls.split,
+                    **opening,
+                    **dict(cls.sdk_options),
+                )
+            )
+            prompt = episode.prompt()
+            return _PrefetchedEpisode(stack=stack, episode=episode, prompt=prompt)
+        except Exception as error:
+            stack.close()
+            try:
+                dropped = classify(error, gate=cls.gate)
+            except BaseException as fatal:
+                return _PrefetchedEpisode(fatal_error=fatal)
+            return _PrefetchedEpisode(dropped=dropped)
+        except BaseException as fatal:
+            stack.close()
+            return _PrefetchedEpisode(fatal_error=fatal)
+
     def _close(self) -> None:
+        coordinator = getattr(type(self), "_coordinator", None)
+        if coordinator is not None:
+            coordinator.unregister_active(self)
         stack, self._stack, self._episode = self._stack, None, None
         if stack is not None:
             stack.close()
@@ -111,13 +287,28 @@ class FutureAgiEnvironment:
             None,
             None,
         )
+        coordinator = getattr(type(self), "_coordinator", None)
+        if coordinator is not None:
+            key = _task_key(task_index=task_index, task=task)
+            prefetched = coordinator.take_prefetched(key)
+            if prefetched is not None:
+                entry = prefetched.result()
+                if entry.fatal_error is not None:
+                    self._fatal_error = entry.fatal_error
+                    raise entry.fatal_error
+                if entry.dropped is not None:
+                    self.dropped = entry.dropped
+                    return None
+                self._stack = entry.stack
+                self._episode = entry.episode
+                coordinator.register_active(self)
+                return entry.prompt
+
         stack = ExitStack()
         # Never wait here: TRL resets the whole batch on one thread before any get_reward frees a slot.
         stack.enter_context(self.gate.claim(_too_many(self.gate.limit)))
         try:
-            opening: dict[str, Any] = (
-                {"task": task} if task is not None else {"index": int(task_index or 0)}
-            )
+            opening = _task_opening(task_index=task_index, task=task)
             self._episode = stack.enter_context(
                 sdk.episode(
                     self.environment,
@@ -127,6 +318,8 @@ class FutureAgiEnvironment:
                 )
             )
             self._stack = stack
+            if coordinator is not None:
+                coordinator.register_active(self)
             return self._episode.prompt()
         except Exception as error:
             stack.close()
@@ -150,6 +343,20 @@ class FutureAgiEnvironment:
         self._ended = result.finished
         return observation(result)
 
+    def _finish_episode(self) -> _FinishOutcome:
+        if self._episode is None or self.dropped is not None:
+            return _FinishOutcome()
+        try:
+            return _FinishOutcome(result=self._episode.finish())
+        except Exception as error:
+            try:
+                dropped = classify(error, gate=self.gate)
+            except BaseException as fatal:
+                return _FinishOutcome(fatal_error=fatal)
+            return _FinishOutcome(dropped=dropped)
+        except BaseException as fatal:
+            return _FinishOutcome(fatal_error=fatal)
+
     def get_reward(self) -> float | None:
         """The rollout's label, or ``None`` when it has none. Releases the episode either way."""
         if self._fatal_error is not None:
@@ -157,9 +364,18 @@ class FutureAgiEnvironment:
             raise self._fatal_error
         try:
             if self._episode is not None and self.dropped is None:
-                self.result = self._episode.finish()
-        except Exception as error:
-            self._lost(error)
+                coordinator = getattr(type(self), "_coordinator", None)
+                if coordinator is not None:
+                    outcome = coordinator.finish_all_and_wait(self)
+                else:
+                    outcome = self._finish_episode()
+                if outcome.fatal_error is not None:
+                    self._fatal_error = outcome.fatal_error
+                    raise outcome.fatal_error
+                if outcome.dropped is not None:
+                    self.dropped = outcome.dropped
+                else:
+                    self.result = outcome.result
         finally:
             self._close()
         if self.dropped is not None:
@@ -244,12 +460,14 @@ def environment_factory(
             terminal = probe.terminal_tool
     else:
         terminal = None
+    gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {
         "environment": environment,
         "split": split,
         "sdk_options": dict(sdk_options),
         "reward_fn": staticmethod(reward_fn) if reward_fn else None,
-        "gate": SessionGate.for_process(max_concurrent_sessions),
+        "gate": gate,
+        "_coordinator": _RoundCoordinator(gate),
     }
     for spec in tools:
         name = str(spec.get("name") or "")
