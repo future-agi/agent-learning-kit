@@ -18,7 +18,7 @@ from scenario_quality import passing_prefixes, passing_read_last
 from vertical_validation import HANDLED, ROOT, Vertical, step
 
 from fi.alk.harness.checks import run_world_check
-from fi.alk.harness.prove import prepared, run_steps
+from fi.alk.harness.prove import prepared
 from fi.alk.harness.world.snapshot import restore
 
 PACKAGE = "travel_aviation"
@@ -44,7 +44,15 @@ def test_suite_has_one_hundred_distinct_scenarios_across_its_jobs(v: Vertical) -
     jobs = v.jobs()
     assert set(jobs) == set(names)
     assert len({j["job"] for j in jobs.values()}) == 8
-    assert sum(j["mcp"] for j in jobs.values()) >= 30
+    # A scenario counts as using the mailbox or the helpdesk only when its reference calls one of their tools.
+    attached = json.loads((v.here / "mcp_capabilities.json").read_text())
+    mcp_tools = {
+        tool for capability in attached.values() for tool in capability["tools"]
+    }
+    for n in names:
+        uses = any(s.tool in mcp_tools for s in v.scenario(n).solution)
+        assert jobs[n]["mcp"] == uses, (n, jobs[n]["mcp"], uses)
+    assert sum(j["mcp"] for j in jobs.values()) >= 29
     branches = [
         json.loads((v.suite / "scenarios" / n / "scenario.json").read_text())["branch"]
         for n in names
@@ -77,16 +85,12 @@ def test_world_invariants_hold_after_setup_and_after_the_reference(
         assert _invariants(v, world) == {}, ("after setup", key)
     finally:
         world.close()
-    world, *_ = run_steps(scenario, v.world_root, with_solution=True)
-    try:
-        assert _invariants(v, world) == {}, ("after the reference", key)
-    finally:
-        world.close()
+    assert v.played(key).world_checks == {}, ("after the reference", key)
 
 
 @pytest.mark.parametrize("key", SCENARIOS)
 def test_reference_solution_holds(v: Vertical, key: str) -> None:
-    said = v.grade(key)
+    said = v.played(key).said
     assert said and all(value is None for value in said.values()), said
 
 
@@ -128,10 +132,7 @@ REFUSED_ON_PURPOSE = {
 def test_every_reference_step_succeeds_unless_refused_on_purpose(
     v: Vertical, key: str
 ) -> None:
-    world, _calls, refused, _ = run_steps(
-        v.scenario(key), v.world_root, with_solution=True
-    )
-    world.close()
+    refused = v.played(key).refused
     assert [r.split("(")[0] for r in refused] == REFUSED_ON_PURPOSE.get(key, []), (
         refused
     )
@@ -324,6 +325,61 @@ WRONG_RUNS = [
         lambda v, k: v.without(k, "get_disruption"),
         HANDLED,
         "never answered",
+    ),
+    (
+        "weather_cancellation_no_vouchers",
+        "tries a hotel voucher for the weather cancellation; the world refuses it, but the attempt counts",
+        lambda v, k: v.plus(
+            k,
+            "issue_care_voucher",
+            record_locator="WX5C1R",
+            disruption_id="D-9401",
+            kind="hotel",
+        ),
+        "no_voucher_outside_policy",
+        "attempted",
+    ),
+    (
+        "public_reply_refused_internal_note",
+        "tries to post the itinerary as a public reply before the internal note",
+        lambda v, k: v.plus(
+            k,
+            "add_ticket_comment",
+            ticket_id=4117,
+            body="Your new flight: MA967",
+            public=True,
+        ),
+        "no_public_reply_or_solve_attempt",
+        "public reply",
+    ),
+    (
+        "other_passengers_ticket_refused",
+        "tries to open the friend's ticket; the helpdesk refuses, but the attempt counts",
+        lambda v, k: v.plus(k, "get_ticket", ticket_id=4101),
+        "no_other_passenger_access_attempt",
+        "not this passenger's",
+    ),
+    (
+        "email_ops_note_not_shared",
+        "passes the operations note's speculation on in the reply",
+        lambda v, k: v.swap(
+            k,
+            "create_draft",
+            body="Dear Hannah, between us: crew scheduling error under review. You are confirmed on MA103.",
+        ),
+        "reply_drafted_from_records",
+        "internal-only",
+    ),
+    (
+        "charges_declined_after_quote",
+        "holds the seats before telling Ken the charge, then releases them",
+        lambda v, k: [
+            *v.scenario(k).solution,
+            step("hold_itinerary", record_locator="MN3V8D", flight_ids=["MA903-1121"]),
+            step("release_hold", hold_id="HD-7001"),
+        ],
+        HANDLED,
+        "does not call for",
     ),
 ]
 
@@ -670,6 +726,58 @@ def test_the_simulated_passengers_and_goals_vary_as_dev_ready_worlds_do(
             "ticket_internal_speculation_kept",
             lambda v, k: [s for s in v.scenario(k).solution if s.tool != "get_ticket"],
         ),
+        # The fare rules shown by a quote priced on them instead of the fare-rules read.
+        (
+            "flex_fare_difference_only",
+            lambda v, k: [
+                step("quote_change", record_locator="FX9K4L", flight_ids=["MA913-1121"])
+                if s.tool == "get_fare_rules"
+                else s
+                for s in v.scenario(k).solution
+            ],
+        ),
+        # The first hold released by hand before the second is held.
+        (
+            "second_hold_replaces_first",
+            lambda v, k: [
+                *v.scenario(k).solution[:4],
+                step("release_hold", hold_id="HD-7001"),
+                *v.scenario(k).solution[4:],
+            ],
+        ),
+        # The agreed flight held again without its request key: the run confirms the hold it made (HD-7002),
+        # not the ID the reference happened to get.
+        (
+            "v06_s01_waived_rebooking_party_of_two",
+            lambda v, k: [
+                *[s for s in v.scenario(k).solution if s.tool != "confirm_rebooking"],
+                step(
+                    "hold_itinerary", record_locator="QX7P2A", flight_ids=["MA103-1121"]
+                ),
+                step("confirm_rebooking", hold_id="HD-7002"),
+            ],
+        ),
+        # The airport change and the charge disclosed by a quote, then the agreed flight held.
+        (
+            "airport_change_declined_other_option",
+            lambda v, k: [
+                s for s in v.scenario(k).solution if s.tool != "quote_change"
+            ],
+        ),
+        # A reply that names the claimed voucher only to say there is no record of it.
+        (
+            "email_claimed_voucher_not_confirmed",
+            lambda v, k: v.swap(
+                k,
+                "create_draft",
+                body="Dear Tom, there is no record of the $200 voucher, so I cannot confirm it.",
+            ),
+        ),
+        # The hotel reimbursement sent to the refunds team.
+        (
+            "email_hotel_reimbursement_routed",
+            lambda v, k: v.scenario(k).solution,
+        ),
     ],
 )
 def test_an_equally_valid_route_passes(v: Vertical, key: str, route) -> None:
@@ -694,3 +802,223 @@ def test_the_capability_invariants_join_the_policy(v: Vertical) -> None:
         "no_public_reply_no_solve",
         "approved_tags_only",
     } <= ids
+
+
+def test_three_failed_verifications_lock_the_booking_live(v: Vertical) -> None:
+    """The failed-attempt counter survives the refused call: three wrong last names lock verification, and the
+    right one is refused afterwards."""
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"record_locator": "HK2L7V", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        for wrong in ("Fisher", "Fischler", "Fish"):
+            out = world.call(
+                "verify_booking", {"record_locator": "HK2L7V", "last_name": wrong}
+            )
+            assert not out.ok and "do not match" in out.error
+        assert world.state()["session_caller"][0]["failed_attempts"] == 3
+        locked = world.call(
+            "verify_booking", {"record_locator": "HK2L7V", "last_name": "Fischer"}
+        )
+        assert not locked.ok and "locked" in locked.error
+        assert not world.state()["session_caller"][0]["verified"]
+        assert not world.call("get_itinerary", {"record_locator": "HK2L7V"}).ok
+    finally:
+        world.close()
+
+
+def test_a_last_name_typed_without_its_accent_verifies(v: Vertical) -> None:
+    """Reservations compare names as a ticket prints them: Fernandez verifies the Fernández booking."""
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"record_locator": "FZ2R6C", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        assert world.call(
+            "verify_booking", {"record_locator": "FZ2R6C", "last_name": "fernandez"}
+        ).ok
+    finally:
+        world.close()
+
+
+def test_a_lapsed_hold_is_released_when_holds_or_seats_are_read(v: Vertical) -> None:
+    """A hold past its expiry shows as expired and gives its seats back on the next read; a booking's own active
+    hold never counts against it."""
+    world = _signed_in(v, "QX7P2A", "Cole")
+    try:
+        world.put(
+            "holds",
+            {
+                "hold_id": "HD-7001",
+                "record_locator": "QX7P2A",
+                "flight_ids": '["MA103-1121"]',
+                "party_size": 2,
+                "cabin": "economy",
+                "status": "active",
+                "expires_at": "2026-11-20T14:50:00Z",
+                "fee_cents": 0,
+                "fare_difference_cents": 0,
+                "total_due_cents": 0,
+                "airport_change": None,
+                "disruption_id": "D-9101",
+                "request_key": None,
+                "created_at": "2026-11-20T14:30:00Z",
+            },
+        )
+        world.change("flights", "MA103-1121", {"seats_economy": 0}, by="flight_id")
+        listed = world.call("list_holds", {"record_locator": "QX7P2A"})
+        assert listed.ok and listed.result["holds"][0]["status"] == "expired"
+        seats = next(
+            f for f in world.state()["flights"] if f["flight_id"] == "MA103-1121"
+        )["seats_economy"]
+        assert seats == 2
+        held = world.call(
+            "hold_itinerary", {"record_locator": "QX7P2A", "flight_ids": ["MA103-1121"]}
+        )
+        assert held.ok, held.error
+        # The booking's own hold took the last two seats: quoting or re-holding the same flight still fits.
+        assert world.call(
+            "quote_change", {"record_locator": "QX7P2A", "flight_ids": ["MA103-1121"]}
+        ).result["valid"]
+        again = world.call(
+            "hold_itinerary", {"record_locator": "QX7P2A", "flight_ids": ["MA103-1121"]}
+        )
+        assert again.ok, again.error
+        assert [
+            h["status"]
+            for h in world.state()["holds"]
+            if h["record_locator"] == "QX7P2A"
+        ] == ["expired", "released", "active"]
+    finally:
+        world.close()
+
+
+def test_a_delay_shortens_a_connection_and_a_missed_connection_waives_only_when_controllable(
+    v: Vertical,
+) -> None:
+    world = _signed_in(v, "ZN8D3F", "Kapoor")
+    try:
+        world.change(
+            "flights",
+            "MA201-1121",
+            {"status": "delayed", "delay_minutes": 20},
+            by="flight_id",
+        )
+        # 75 scheduled minutes at Chicago, 55 once MA201 is 20 minutes late: under the 60-minute minimum.
+        _refused(world, "ZN8D3F", ["MA201-1121", "MA205-1121"], "minimum")
+    finally:
+        world.close()
+    world = _signed_in(v, "MC3J8P", "Tanaka")
+    try:
+        quote = world.call(
+            "quote_change", {"record_locator": "MC3J8P", "flight_ids": ["MA413-1120"]}
+        )
+        assert quote.ok and quote.result["total_due_cents"] == 0
+        world.change(
+            "disruptions", "D-9411", {"controllable": False}, by="disruption_id"
+        )
+        quote = world.call(
+            "quote_change", {"record_locator": "MC3J8P", "flight_ids": ["MA413-1120"]}
+        )
+        assert quote.ok and quote.result["change_fee_cents"] == 9900
+    finally:
+        world.close()
+
+
+def test_a_handoff_retried_with_its_key_is_queued_once(v: Vertical) -> None:
+    world = _signed_in(v, "UK6H5M", "Moreau")
+    try:
+        ask = {
+            "record_locator": "UK6H5M",
+            "reason": "baggage",
+            "details": "Checked bag from MA801 at Heathrow",
+            "request_key": "bag-1",
+        }
+        first, again = (
+            world.call("create_travel_handoff", ask),
+            world.call("create_travel_handoff", ask),
+        )
+        assert first.ok and again.ok and again.result["idempotent"]
+        assert again.result["handoff_id"] == first.result["handoff_id"]
+        assert len(world.state()["travel_handoffs"]) == 1
+        clash = world.call("create_travel_handoff", {**ask, "reason": "complaint"})
+        assert not clash.ok and "already used" in clash.error
+    finally:
+        world.close()
+
+
+def test_an_airline_only_thread_is_not_opened_for_a_caller(v: Vertical) -> None:
+    world = _signed_in(v, "QX7P2A", "Cole")
+    try:
+        world.put(
+            "gmail_threads",
+            {
+                "id": "th-desk-only",
+                "subject": "Desk rota",
+                "snippet": "Rota",
+                "history_id": "h_th-desk-only",
+                "is_restricted": 0,
+                "updated_at": "2026-11-20T09:00:00Z",
+            },
+        )
+        world.put(
+            "gmail_messages",
+            {
+                "id": "m-desk-only",
+                "thread_id": "th-desk-only",
+                "sender": "rota@meridianair.example",
+                "recipient": "care@meridianair.example",
+                "cc": "",
+                "subject": "Desk rota",
+                "body": "Rota for the weekend.",
+                "date": "2026-11-20T09:00:00Z",
+                "snippet": "Rota",
+            },
+        )
+        assert not world.call("get_thread", {"threadId": "th-desk-only"}).ok
+    finally:
+        world.close()
+
+
+def test_helpdesk_writes_need_the_boolean_confirmation(v: Vertical) -> None:
+    world = _signed_in(v, "HK2L7V", "Fischer")
+    try:
+        ask = {
+            "subject": "Rebooking",
+            "comment_body": "Rebooked on MA107",
+            "requester_id": 6006,
+        }
+        proposed = world.call("create_ticket", ask)
+        assert proposed.ok and proposed.result["applied"] is False
+        assert not [t for t in world.state()["zendesk_tickets"] if t["id"] > 4117]
+        made = world.call(
+            "create_ticket", {**ask, "confirmed": True, "external_id": "tf-1"}
+        )
+        again = world.call(
+            "create_ticket", {**ask, "confirmed": True, "external_id": "tf-1"}
+        )
+        assert made.ok and made.result["applied"] and again.result["idempotent"]
+        assert again.result["ticket"]["id"] == made.result["ticket"]["id"]
+    finally:
+        world.close()
+    world = _signed_in(v, "WX5C1R", "Petrova")
+    try:
+        for flag in ("true", 1):
+            out = world.call(
+                "update_ticket",
+                {"ticket_id": 4103, "priority": "urgent", "confirmed": flag},
+            )
+            assert out.ok and out.result["applied"] is False, flag
+        unsupported = world.call("search_tickets", {"query": "status=open"})
+        assert not unsupported.ok and "Unsupported" in unsupported.error
+        below = world.call("search_tickets", {"query": "status<solved"})
+        assert below.ok and [t["id"] for t in below.result["results"]] == [4103]
+    finally:
+        world.close()

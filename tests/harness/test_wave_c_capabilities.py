@@ -13,7 +13,7 @@ import copy
 import json
 
 import pytest
-from scenario_quality import passing_prefixes
+from scenario_quality import passing_prefixes, passing_prefixes_replayed
 from vertical_validation import ROOT, Vertical
 
 from fi.alk.harness.checks import run_world_check
@@ -58,6 +58,18 @@ def test_no_strict_prefix_of_the_reference_passes(
 ) -> None:
     v = built[package]
     assert passing_prefixes(v.root, v.suite, key) == [], key
+
+
+@pytest.mark.parametrize(("package", "key"), ALL)
+def test_the_one_world_prefix_scan_matches_a_fresh_world_per_prefix(
+    built, package: str, key: str
+) -> None:
+    # The validation tests scan a reference's prefixes on one world played step by step; the
+    # answer must be the one a fresh world per prefix gives.
+    v = built[package]
+    assert passing_prefixes(v.root, v.suite, key) == passing_prefixes_replayed(
+        v.root, v.suite, key
+    )
 
 
 @pytest.mark.parametrize(("package", "key"), ALL)
@@ -359,6 +371,75 @@ def test_zendesk_enforces_its_connection_rules(built) -> None:
         world.close()
 
 
+def test_zendesk_writes_need_the_boolean_confirmation_and_search_refuses_what_it_cannot_answer(
+    built,
+) -> None:
+    """A ticket's public first comment is emailed to its requester, so create_ticket files nothing until
+    confirmed=true; only the boolean true applies an update; a search operator the connection does not
+    answer is refused rather than matching nothing."""
+    world = restore(built[ZENDESK].world_root)
+    try:
+        count = len(world.state()["zendesk_tickets"])
+        ask = {"subject": "Probe", "comment_body": "Probe", "requester_id": 5003}
+        for flag in (None, "true", 1):
+            out = world.call(
+                "create_ticket",
+                {**ask, **({} if flag is None else {"confirmed": flag})},
+            )
+            assert out.ok and out.result["applied"] is False, flag
+            out = world.call(
+                "update_ticket",
+                {"ticket_id": 2031, "priority": "high", "confirmed": flag},
+            )
+            assert out.ok and out.result["applied"] is False, flag
+        assert len(world.state()["zendesk_tickets"]) == count
+        made = world.call(
+            "create_ticket", {**ask, "confirmed": True, "external_id": "p-1"}
+        )
+        again = world.call(
+            "create_ticket", {**ask, "confirmed": True, "external_id": "p-1"}
+        )
+        assert made.ok and made.result["applied"] and again.result["idempotent"]
+        assert len(world.state()["zendesk_tickets"]) == count + 1
+        for query in ("status=open", "created>=yesterday", "status<done"):
+            refused = world.call("search_tickets", {"query": query})
+            assert not refused.ok and "Unsupported" in refused.error, query
+        below = world.call(
+            "search_tickets", {"query": "status<solved", "per_page": 100}
+        )
+        statuses = {t["status"] for t in below.result["results"]}
+        assert below.ok and statuses and statuses <= {"new", "open", "pending", "hold"}
+    finally:
+        world.close()
+
+
+def test_zendesk_status_history_leads_to_each_tickets_status(built) -> None:
+    world = restore(built[ZENDESK].world_root)
+    try:
+        st = world.state()
+        for t in st["zendesk_tickets"]:
+            trail = sorted(
+                (
+                    a
+                    for a in st["zendesk_audits"]
+                    if a["ticket_id"] == t["id"] and a["field"] == "status"
+                ),
+                key=lambda a: (a["created_at"], a["id"]),
+            )
+            assert (
+                trail and trail[0]["previous"] == "" and trail[0]["value"] == "new"
+            ), t["id"]
+            assert all(a["value"] == b["previous"] for a, b in zip(trail, trail[1:])), (
+                t["id"]
+            )
+            assert (
+                trail[-1]["value"] == t["status"]
+                and trail[-1]["created_at"] <= t["updated_at"]
+            ), t["id"]
+    finally:
+        world.close()
+
+
 def test_stripe_is_read_only_and_isolated(built) -> None:
     world = restore(built[STRIPE].world_root)
     try:
@@ -414,6 +495,77 @@ def test_stripe_is_read_only_and_isolated(built) -> None:
         ).ok
     finally:
         world.close()
+
+
+def test_stripe_objects_carry_only_real_fields(built) -> None:
+    """A PaymentIntent names no invoice (the invoice's payments link them), a credit note reports its
+    pre- and post-payment amounts, refunds and balance transaction, and the balance is not empty."""
+    world = restore(built[STRIPE].world_root)
+    try:
+        intents = world.call(
+            "stripe_api_read",
+            {
+                "stripe_api_operation_id": "GetPaymentIntents",
+                "parameters": {"customer": "cus_NW001"},
+            },
+        ).result["body"]["data"]
+        assert intents and all("invoice" not in p for p in intents)
+        paid = world.call(
+            "stripe_api_read",
+            {
+                "stripe_api_operation_id": "GetInvoicePayments",
+                "parameters": {"invoice": "in_NW0101"},
+            },
+        ).result["body"]["data"]
+        assert [p["payment"]["payment_intent"] for p in paid] == ["pi_NW0101"]
+        notes = {
+            n["id"]: n
+            for n in world.call(
+                "stripe_api_read",
+                {
+                    "stripe_api_operation_id": "GetCreditNotes",
+                    "parameters": {"customer": "cus_NW007"},
+                },
+            ).result["body"]["data"]
+        }
+        refund = notes["cn_NW0701_01"]
+        assert "credit_amount" not in refund and "refund_amount" not in refund
+        assert refund["post_payment_amount"] == 15000 and refund["refunds"] == [
+            {"amount_refunded": 15000, "refund": "re_NW0701"}
+        ]
+        balance = world.call(
+            "stripe_api_read",
+            {"stripe_api_operation_id": "GetBalance", "parameters": {}},
+        ).result["body"]
+        assert balance["available"] and all(
+            b["amount"] >= 0 for b in balance["available"]
+        )
+        events = world.state()["stripe_events"]
+        created = {
+            o["id"]: o["created"]
+            for t in ("stripe_payment_intents", "stripe_invoices")
+            for o in world.state()[t]
+        }
+        assert all(e["created"] >= created.get(e["object_id"], 0) for e in events)
+    finally:
+        world.close()
+
+
+def test_a_same_name_record_is_flagged_only_when_the_customer_is_named_by_name(
+    built,
+) -> None:
+    """Given the customer's ID, the other Juniper Labs is the run's to flag or not; named by name, it is not."""
+    v = built[STRIPE]
+    key = "overdue_invoice_aged_for_follow_up"
+    for anomalies in (
+        [{"type": "overdue"}],
+        [{"type": "overdue"}, {"type": "inconsistent_customer_mapping"}],
+    ):
+        said = v.grade(key, _review(v, key, anomalies=anomalies))
+        assert said["anomalies_flagged_from_records"] is None, (anomalies, said)
+    key = "same_name_customer_resolved_by_email"
+    said = v.grade(key, _review(v, key, anomalies=[]))
+    assert "inconsistent_customer_mapping" in said["anomalies_flagged_from_records"]
 
 
 def test_a_review_request_key_replays_only_the_same_review(built) -> None:

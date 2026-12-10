@@ -8,6 +8,7 @@ import copy
 import json
 import shutil
 from pathlib import Path
+from typing import NamedTuple
 
 from fi.alk import environments
 from fi.alk.environments import designed
@@ -66,6 +67,42 @@ class Vertical:
             }
         finally:
             world.close()
+
+    def played(self, key: str) -> "Played":
+        """`key`'s reference played once and kept for the module: what each check said, the steps the
+        world refused and the world checks that failed afterwards. The tests that only read the
+        reference's outcome share this one run instead of setting the world up again each."""
+        cache = self.__dict__.setdefault("_played", {})
+        if key not in cache:
+            scenario = self.scenario(key)
+            world, calls, refused, _ = run_steps(
+                scenario, self.world_root, with_solution=True
+            )
+            try:
+                catalogue = load_catalogue(self.suite)
+                reference = reference_of(scenario.solution)
+                said = {
+                    name: run_check(
+                        goal.check, world, calls, name=name, reference=reference
+                    ).said
+                    or None
+                    for name in scenario.sub_goals
+                    if (goal := catalogue.named(name)) is not None
+                    and goal.deterministic()
+                }
+                cache[key] = Played(said, refused, self.failed_world_checks(world))
+            finally:
+                world.close()
+        return cache[key]
+
+    def failed_world_checks(self, world) -> dict[str, str]:
+        """The environment's world checks that fail on `world`, by name."""
+        spec = json.loads((self.here / "environment.json").read_text(encoding="utf-8"))
+        return {
+            name: outcome.said
+            for name, source in spec["world_checks"].items()
+            if not (outcome := run_world_check(source, world, name=name)).held
+        }
 
     def handled(self, key: str) -> str:
         """The reference-match goal of `key`'s job (the one sub-goal named `*_handled`)."""
@@ -159,6 +196,12 @@ class Vertical:
             for s in self.scenario(key).solution
             if s.tool not in writes
         ]
+
+
+class Played(NamedTuple):
+    said: dict[str, str | None]  # each deterministic check's verdict, None when it held
+    refused: list[str]  # the reference steps the world refused
+    world_checks: dict[str, str]  # the world checks that failed after the reference
 
 
 def step(tool: str, **arguments) -> Step:
