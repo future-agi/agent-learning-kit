@@ -945,7 +945,7 @@ one.
 the suite yourself: briefing a writer, having it read the world and having it report back costs real turns,
 and below ten that overhead is the whole bill. For 10 to 20 scenarios, `suite_progress` deals 2-3 writers
 (about 5+ scenarios each), scaling up to the concurrency cap above 20. Agents whose data is in-process
-(`native_runtime`) always stay in one session.
+(`native_runtime`) keep self-briefed writers.
 
 When you delegate, delegate the writing entirely. Splitting a suite and then writing half of it
 yourself gives you the overhead of both.
@@ -957,9 +957,9 @@ as run at once, and a summary of the suite (counts per level, the latest caller 
 same size at fifty cases or a thousand. Brief one writer per deal, each with its deal word for word, that
 summary, and what its cells mean; never the cases already written. A writer submits under its deal, is
 refused outside its cells or on an invented record id, and is stopped when its count is written, so no one
-writer carries the suite. Dealing again closes the round before it. Whenever more is left to write than the
-threshold, `suite_progress` deals the next round by itself, and a new case submitted without a deal is refused
-until one is dealt. Then brief one writer per deal in one message, or write a deal yourself by passing its
+writer carries the suite. Dealing again closes the round before it. When more is left to write than the
+threshold, call `suite_progress` with `deal: true` to deal the next round for speed; suites of any size may also
+be written in one session without dealing. When dealing, brief one writer per deal in one message, or write a deal yourself by passing its
 name as `deal` on each `submit_scenario`; `suite_progress` with `deal: false` writes the suite in this session
 without rounds. Before writing, a writer checks the names it means to give with `names_taken`.
 

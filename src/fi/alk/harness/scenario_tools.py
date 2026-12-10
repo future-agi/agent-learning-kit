@@ -1663,11 +1663,15 @@ FAULT_LEVEL_GATE = "ALK_FAULT_LEVEL_GATE"
 CHECKED_LEVEL_GATE = "ALK_CHECKED_LEVEL_GATE"
 RECORD_SHARE_GATE = "ALK_RECORD_SHARE_GATE"
 SOMEONE_ELSES_WRITE_GATE = "ALK_SOMEONE_ELSES_WRITE_GATE"
+INVENTED_RECORD_ID_GATE = "ALK_INVENTED_RECORD_ID_GATE"
 
 
-def gate_on(switch: str) -> bool:
-    """Whether the submit gate behind this switch refuses: off unless the variable is 1."""
-    return str(os.environ.get(switch) or "").strip() == "1"
+def gate_on(switch: str, *, default: bool = False) -> bool:
+    """Whether the submit gate behind this switch refuses: off unless the variable is 1 (or default=True unless 0)."""
+    raw = os.environ.get(switch)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip() == "1"
 
 
 def _record_over_its_share(
@@ -5363,6 +5367,14 @@ def scenario_tools(
             if one["open"] and len(one["owned"]) < sum(one["cells"].values())
         )
 
+    full_world_records = world_record_ids(
+        world_root, limit_per_column=None, limit_tables=None, limit_columns=None
+    )
+    world_records = {
+        table: {col: ids[:20] for col, ids in list(cols.items())[:16]}
+        for table, cols in list(full_world_records.items())[:8]
+    }
+
     def needs_a_round() -> bool:
         """Whether what is left to write is more than one writer's share, with a grid and readable records to deal."""
         return (
@@ -5370,7 +5382,7 @@ def scenario_tools(
             and not target.get("no_rounds")
             and cap() - len(kept) > deal_above()
             and not _round_out()
-            and bool(world_record_ids(world_root))
+            and bool(world_records)
         )
 
     def _name_clash(args: dict[str, Any], same: str) -> str:
@@ -5518,8 +5530,13 @@ def scenario_tools(
                     else ""
                 )
                 or (
-                    _invented_record_id(candidate, world_root, contract)
-                    if deal
+                    _invented_record_id(
+                        candidate,
+                        world_root,
+                        contract,
+                        base_records=full_world_records,
+                    )
+                    if deal and gate_on(INVENTED_RECORD_ID_GATE, default=True)
                     else ""
                 )
             )
@@ -6338,7 +6355,7 @@ def scenario_tools(
         "the one expensive part of this reply."
         + (
             ""
-            if not world_record_ids(world_root)
+            if not world_records
             else "\n\n"
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
             f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
@@ -6347,8 +6364,8 @@ def scenario_tools(
             "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
             "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
-            f"({deal_above()}) and no round is out, this deals the next round; "
-            "below it one session may write the suite, or deal a round with `deal`. "
+            f"({deal_above()}), pass `deal: true` to deal the next round for speed; "
+            "below it one session may write the suite, or deal a round with `deal: true`. "
             "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
             "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on, "
             "and suites of any size may also be written in one session without dealing, until `deal: true` deals again."
@@ -6377,7 +6394,7 @@ def scenario_tools(
             lines.append(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
-        readable_ids = world_record_ids(world_root) if args.get("deal") is True else {}
+        readable_ids = world_records if args.get("deal") is True else {}
         if args.get("deal") is True and (
             not readable_ids or cap() - len(kept) <= deal_above()
         ):
@@ -6391,11 +6408,7 @@ def scenario_tools(
         if args.get("deal") is not None:
             # An explicit choice for the build: false writes it without rounds, true deals again.
             target["no_rounds"] = not bool(args["deal"])
-        dealing = (
-            bool(args["deal"])
-            if args.get("deal") is not None
-            else not args.get("end_round") and needs_a_round()
-        )
+        dealing = args.get("deal") is True
         if bool(args.get("end_round")) or dealing:
             for one in deals.values():
                 one["open"] = False
@@ -6419,7 +6432,7 @@ def scenario_tools(
                         [*lines, "Nothing is left to deal: the suite is at its count."]
                     )
                 )
-            records = world_record_ids(world_root)
+            records = world_records
             briefs = []
             for share in shares:
                 name = f"d{len(deals) + 1}"
@@ -6433,7 +6446,7 @@ def scenario_tools(
                 + "\n\n"
                 + "\n\n".join(briefs)
             )
-        if not dealing and cap() - len(kept) > deal_above() and world_record_ids(world_root):
+        if not dealing and cap() - len(kept) > deal_above() and world_records:
             lines.append(
                 f"Tip: deal from {deal_above() + 1} scenarios with suite_progress(deal=true) for speed."
             )
@@ -7780,16 +7793,61 @@ def world_record_ids(
     )
 
 
+_READ_TOOL_PREFIXES = (
+    "get_",
+    "list_",
+    "search_",
+    "lookup_",
+    "find_",
+    "fetch_",
+    "read_",
+    "check_",
+    "query_",
+    "view_",
+)
+
+
 def _invented_record_id(
     candidate: Scenario,
     world_root: Path,
     contract: dict[str, Any] | AgentContract | None = None,
+    *,
+    base_records: dict[str, dict[str, list[str]]] | None = None,
 ) -> str:
-    """Why a reference step names a record id the readable world does not hold after setup, or ""."""
-    by_table = world_record_ids(
-        world_root, limit_per_column=None, limit_tables=None, limit_columns=None
+    """Why a dealt reference write step names a fixed record id the readable world does not hold after setup, or ""."""
+    by_table = (
+        base_records
+        if base_records is not None
+        else world_record_ids(
+            world_root, limit_per_column=None, limit_tables=None, limit_columns=None
+        )
     )
     if not by_table:
+        return ""
+    reads = _read_tools(contract)
+    exempt = _only_looked_up(candidate, world_root, contract)
+    to_check: list[tuple[str, str]] = []
+    for step in candidate.solution:
+        tool_name = str(step.tool or "").strip()
+        lower = tool_name.lower()
+        if (
+            tool_name in reads
+            or lower.startswith(_READ_TOOL_PREFIXES)
+            or lower.startswith("create_")
+        ):
+            continue
+        fixed = step.fixed or {}
+        for key, value in (step.arguments or {}).items():
+            if (
+                key in fixed
+                and _AN_ID_ARGUMENT.search(str(key))
+                and isinstance(value, (str, int))
+                and not isinstance(value, bool)
+            ):
+                cleaned = str(value).strip()
+                if cleaned and not cleaned.startswith("$call") and cleaned not in exempt:
+                    to_check.append((str(key), cleaned))
+    if not to_check:
         return ""
     if candidate.setup_code:
         try:
@@ -7802,19 +7860,17 @@ def _invented_record_id(
                 trial.close()
         except Exception:  # noqa: BLE001 - broken setup is reported by accept_scenario
             pass
-    exempt = _only_looked_up(candidate, world_root, contract)
-    for argument, value in _record_args(candidate):
-        if value in exempt:
-            continue
-        matching = [
-            oid
-            for cols in by_table.values()
-            for col, ids in cols.items()
-            if same_id(col, argument)
-            for oid in ids
-        ]
-        if matching and not any(same_id(one, value) for one in matching):
-            shown = ", ".join(list(dict.fromkeys(matching))[:20])
+    all_ids = [
+        oid
+        for cols in by_table.values()
+        for ids in cols.values()
+        for oid in ids
+    ]
+    if not all_ids:
+        return ""
+    for argument, value in to_check:
+        if not any(same_id(one, value) for one in all_ids):
+            shown = ", ".join(list(dict.fromkeys(all_ids))[:20])
             return (
                 f"Reference step uses {argument}={value!r}, which is not in the world's readable records. "
                 f"Use one of the readable ids: {shown}"
