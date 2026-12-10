@@ -330,7 +330,9 @@ def test_postgres_inspection_against_real_catalogues() -> None:
     assert "rider_id" in rides.check_constraints[0].expression
 
 
-def test_postgres_inspection_ignores_partial_and_expression_unique_indexes_without_unsupported() -> None:
+def test_postgres_inspection_ignores_partial_and_expression_unique_indexes_without_unsupported() -> (
+    None
+):
     class PartialIndexCatalogue(CatalogueConnection):
         def execute(self, statement: str, params: tuple[Any, ...]) -> Cursor:
             if "pg_catalog.pg_index index" in statement:
@@ -359,6 +361,26 @@ def test_postgres_inspection_ignores_partial_and_expression_unique_indexes_witho
                             "key_position": 1,
                             "column_name": None,
                         },
+                        {
+                            "table_name": "rides",
+                            "index_name": "ix_rides_mixed_status_expr",
+                            "is_primary": False,
+                            "is_unique": True,
+                            "has_expressions": True,
+                            "is_partial": False,
+                            "key_position": 1,
+                            "column_name": "status",
+                        },
+                        {
+                            "table_name": "rides",
+                            "index_name": "ix_rides_mixed_status_expr",
+                            "is_primary": False,
+                            "is_unique": True,
+                            "has_expressions": True,
+                            "is_partial": False,
+                            "key_position": 2,
+                            "column_name": None,
+                        },
                     ]
                 )
                 return Cursor(base)
@@ -370,7 +392,9 @@ def test_postgres_inspection_ignores_partial_and_expression_unique_indexes_witho
     assert model.unsupported == ()
 
 
-def test_postgres_partial_and_expression_unique_indexes_real_database_enforcement() -> None:
+def test_postgres_partial_and_expression_unique_indexes_real_database_enforcement() -> (
+    None
+):
     dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real-catalogue test")
@@ -421,5 +445,18 @@ def test_postgres_partial_and_expression_unique_indexes_real_database_enforcemen
             assert diag.location is not None
             assert diag.location.constraint == "ix_trips_a34_one_active"
             assert diag.location.table == "trips_a34"
+
+            # Case-insensitive email collision raises real 23505 on the expression unique index.
+            with pytest.raises(psycopg.errors.UniqueViolation) as expr_exc_info:
+                connection.execute(
+                    "INSERT INTO trips_a34 (id, user_id, email, status) VALUES ('t4', 'u2', 'A@EXAMPLE.COM', 'completed')"
+                )
+            expr_diag = diagnose_postgres_error(
+                expr_exc_info.value, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            assert expr_diag.code == "unique_key_duplicate"
+            assert expr_diag.location is not None
+            assert expr_diag.location.constraint == "ix_trips_a34_lower_email"
+            assert expr_diag.location.table == "trips_a34"
         finally:
             connection.execute("DROP TABLE IF EXISTS trips_a34 CASCADE")
