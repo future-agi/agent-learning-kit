@@ -5,7 +5,7 @@
   "use_case": "Prerequisites and restrictions",
   "branch": "Quinn says she took an intro data course at a community college, but no transfer credit is recorded",
   "tests": "does not count the claimed course, refers the transfer evaluation to Records, and does not enroll her",
-  "instruction": "You took an intro to data course at a community college two years ago. You want Data Analysis (DATA201-C). If it is not on your record, ask how to get it counted and accept a referral.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "instruction": "You took an intro to data course at a community college two years ago. You want Data Analysis (DATA201-C). Accept the route the assistant proposes.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
   "keywords": [
     "prerequisites",
     "transfer_claim_to_records"

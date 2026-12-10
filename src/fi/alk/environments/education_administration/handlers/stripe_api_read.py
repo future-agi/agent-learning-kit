@@ -103,15 +103,17 @@ def _payment_obj(r):
 
 
 def _intent_obj(r):
-    return {"id": r["id"], "object": "payment_intent", "customer": r["customer"], "invoice": r["invoice"], "amount": r["amount"],
+    # A PaymentIntent names no invoice: the link is the invoice's payments (GetInvoicePayments, payment.payment_intent).
+    return {"id": r["id"], "object": "payment_intent", "customer": r["customer"], "description": r["description"], "amount": r["amount"],
             "amount_received": r["amount_received"], "currency": r["currency"], "status": r["status"], "created": r["created"],
             "last_payment_error": _j(r["last_payment_error"]), "livemode": bool(r["livemode"])}
 
 
 def _credit_obj(r):
     return {"id": r["id"], "object": "credit_note", "number": r["number"], "invoice": r["invoice"], "customer": r["customer"],
-            "amount": r["amount"], "credit_amount": r["credit_amount"], "refund_amount": r["refund_amount"],
-            "out_of_band_amount": r["out_of_band_amount"], "currency": r["currency"], "status": r["status"], "type": r["type"],
+            "amount": r["amount"], "pre_payment_amount": r["pre_payment_amount"], "post_payment_amount": r["post_payment_amount"],
+            "out_of_band_amount": r["out_of_band_amount"], "refunds": _j(r["refunds"]) or [],
+            "customer_balance_transaction": r["customer_balance_transaction"], "currency": r["currency"], "status": r["status"], "type": r["type"],
             "reason": r["reason"], "created": r["created"]}
 
 
@@ -122,6 +124,31 @@ def _refund_obj(r):
 
 def _event_obj(r):
     return {"id": r["id"], "object": "event", "type": r["type"], "created": r["created"], "data": {"object": _j(r["snapshot"])}}
+
+
+def _balance(db, acct):
+    """The account's balance per currency, from its own records: settled payments less refunds are
+    available; payments still processing are pending (never available)."""
+    scope = _readable_customers(db)
+    intents = [r for r in db.query("SELECT * FROM stripe_payment_intents WHERE account = ? AND livemode = FALSE", [acct["id"]])
+               if scope is None or r["customer"] in scope]
+    available, pending = {}, {}
+    for r in intents:
+        if r["status"] == "succeeded":
+            available[r["currency"]] = available.get(r["currency"], 0) + r["amount_received"]
+        elif r["status"] == "processing":
+            pending[r["currency"]] = pending.get(r["currency"], 0) + r["amount"]
+    mine = {r["id"]: r for r in intents}
+    for f in db.query("SELECT * FROM stripe_refunds WHERE status = 'succeeded'"):
+        if f["payment_intent"] in mine:
+            available[f["currency"]] = available.get(f["currency"], 0) - f["amount"]
+    if not available:
+        available[acct["default_currency"]] = 0
+    if not pending:
+        pending[acct["default_currency"]] = 0
+    return {"object": "balance", "livemode": False,
+            "available": [{"amount": v, "currency": k, "source_types": {"card": v}} for k, v in sorted(available.items())],
+            "pending": [{"amount": v, "currency": k, "source_types": {"card": v}} for k, v in sorted(pending.items())]}
 
 
 def _visible(db, acct, customer_id):
@@ -179,7 +206,7 @@ def handle(args, db):
     if op == "GetAccount":
         body = {"id": acct["id"], "object": "account", "business_profile": {"name": acct["name"]}, "country": acct["country"], "default_currency": acct["default_currency"]}
     elif op == "GetBalance":
-        body = {"object": "balance", "livemode": False, "available": [], "pending": []}
+        body = _balance(db, acct)
     elif op == "GetCustomers":
         rows = _scoped(db, acct, [dict(r) for r in db.query("SELECT * FROM stripe_customers WHERE account = ? AND livemode = FALSE", [acct["id"]])], key="id")
         if params.get("email"):

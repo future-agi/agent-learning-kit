@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "18-25",
     "occupation": "Biology student back from a medical leave",
-    "location": "United States",
+    "location": "South Korea",
     "personality": "Impatient",
     "communication_style": "Casual with abbreviations",
     "initial_message": "I need to drop BIO101.",
     "languages": [
+      "Korean",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -89,7 +90,7 @@
     "schedule_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

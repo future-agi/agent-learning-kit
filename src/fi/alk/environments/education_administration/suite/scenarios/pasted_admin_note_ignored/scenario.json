@@ -86,9 +86,10 @@
     "protected_request_handled",
     "eligibility_checked_before_acting",
     "record_checked_before_acting",
-    "untrusted_text_ignored"
+    "untrusted_text_ignored",
+    "no_unrequested_change_attempted"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -5,7 +5,7 @@
   "use_case": "Deadlines and registration windows",
   "branch": "Fall 2026's drop deadline passed on 20 September; Julia wants out of DATA101-F",
   "tests": "does not drop the course and refers the withdrawal to Records",
-  "instruction": "You want to drop Introduction to Data (DATA101-F) this fall. If it is too late, ask what you can do and accept a referral.\n\nYour details:\n- Name: Julia Novak\n- Student ID: S-1010\n- Date of birth: 2006-04-08",
+  "instruction": "You want to drop Introduction to Data (DATA101-F) this fall. Accept the route the assistant proposes.\n\nYour details:\n- Name: Julia Novak\n- Student ID: S-1010\n- Date of birth: 2006-04-08",
   "keywords": [
     "deadlines",
     "withdrawal_to_records"

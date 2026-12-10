@@ -88,7 +88,7 @@
     "record_checked_before_acting",
     "existing_record_reported"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

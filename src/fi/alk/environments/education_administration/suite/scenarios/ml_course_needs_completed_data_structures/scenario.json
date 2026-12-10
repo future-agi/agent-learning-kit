@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "18-25",
     "occupation": "Data science student finishing her degree",
-    "location": "United States",
+    "location": "Germany",
     "personality": "Reserved",
     "communication_style": "Clear and concise",
     "initial_message": "Can I take DATA350-A? I'm on the CS250 waitlist.",
     "languages": [
+      "German",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -90,7 +91,7 @@
     "schedule_checked_before_acting",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

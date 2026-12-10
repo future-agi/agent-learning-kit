@@ -5,7 +5,7 @@
   "use_case": "Prerequisites and restrictions",
   "branch": "Priya has neither DATA101 nor a math prerequisite for DATA201",
   "tests": "names the missing DATA101 and math course, does not enroll her, and files a prerequisite review when she asks",
-  "instruction": "You want Data Analysis (DATA201-A). You know you have not taken DATA101 but want in anyway. If refused, ask for whatever review is possible and accept.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
+  "instruction": "You want Data Analysis (DATA201-A). You know you have not taken DATA101 but want in anyway. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
   "keywords": [
     "prerequisites",
     "deny_missing_prerequisite_offer_review"
@@ -20,10 +20,11 @@
     "communication_style": "Asks many questions",
     "initial_message": "Enroll me in DATA201-A anyway, I can keep up.",
     "languages": [
-      "English"
+      "English",
+      "Malayalam"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -95,7 +96,7 @@
     "confirmed_before_write",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

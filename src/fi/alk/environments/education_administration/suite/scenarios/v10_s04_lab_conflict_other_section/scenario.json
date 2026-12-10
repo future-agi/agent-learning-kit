@@ -20,10 +20,11 @@
     "communication_style": "Detailed and elaborate",
     "initial_message": "Add DATA201-C to my schedule.",
     "languages": [
+      "Spanish",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

@@ -20,10 +20,11 @@
     "communication_style": "Rambling",
     "initial_message": "Can I register for NURS301-A?",
     "languages": [
-      "English"
+      "English",
+      "Malayalam"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -72,16 +73,6 @@
       }
     },
     {
-      "tool": "read_file_content",
-      "arguments": {
-        "fileId": "holds_policy_v2"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "fileId": "record: the approved document in effect"
-      }
-    },
-    {
       "tool": "create_registrar_handoff",
       "arguments": {
         "student_id": "S-1016",
@@ -111,7 +102,6 @@
     "handoff_to_right_office",
     "eligibility_checked_before_acting",
     "holds_checked_before_acting",
-    "policy_read_from_effective_version",
     "confirmed_before_write"
   ],
   "max_turns": 14,

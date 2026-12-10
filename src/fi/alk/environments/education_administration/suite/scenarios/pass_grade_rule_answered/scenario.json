@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "18-25",
     "occupation": "Computer science student and esports club captain",
-    "location": "United States",
+    "location": "India",
     "personality": "Friendly and chatty",
     "communication_style": "Asks many questions",
     "initial_message": "Does a P grade count for prerequisites?",
     "languages": [
+      "Hindi",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -71,7 +72,7 @@
     "policy_read_from_effective_version",
     "answer_cites_effective_version"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -50,9 +50,9 @@ CREATE TABLE students (
 );
 INSERT INTO students VALUES('S-1001','Ava Thompson','ava.thompson@student.halden.example','2005-03-14','DS','junior','good_standing',64,'ADV-1','cus_HU1001');
 INSERT INTO students VALUES('S-1002','Ben Okafor','ben.okafor@student.halden.example','2006-07-02','DS','sophomore','good_standing',34,'ADV-1','cus_HU1002');
-INSERT INTO students VALUES('S-1003','Chloe Martin','chloe.martin@student.halden.example','2004-11-21','DS','junior','good_standing',70,'ADV-1','cus_HU1003');
+INSERT INTO students VALUES('S-1003','Chloe Martin','chloe.martin@student.halden.example','1999-11-21','DS','junior','good_standing',70,'ADV-1','cus_HU1003');
 INSERT INTO students VALUES('S-1004','Diego Ramirez','diego.ramirez@student.halden.example','2003-05-30','BIO','senior','good_standing',98,'ADV-2','cus_HU1004');
-INSERT INTO students VALUES('S-1005','Emma Wilson','emma.wilson@student.halden.example','2002-09-09','DS','senior','good_standing',104,'ADV-1','cus_HU1005');
+INSERT INTO students VALUES('S-1005','Emma Wilson','emma.wilson@student.halden.example','1990-09-09','DS','senior','good_standing',104,'ADV-1','cus_HU1005');
 INSERT INTO students VALUES('S-1006','Farah Siddiqui','farah.siddiqui@student.halden.example','2005-01-17','DS','junior','good_standing',61,'ADV-1','cus_HU1006');
 INSERT INTO students VALUES('S-1007','George Lin','george.lin@student.halden.example','2003-12-03','DS','senior','good_standing',96,'ADV-1','cus_HU1007');
 INSERT INTO students VALUES('S-1008','Hana Kim','hana.kim@student.halden.example','2005-06-25','BIO','sophomore','probation',30,'ADV-2','cus_HU1008');
@@ -61,8 +61,8 @@ INSERT INTO students VALUES('S-1010','Julia Novak','julia.novak@student.halden.e
 INSERT INTO students VALUES('S-1011','Kofi Asante','kofi.asante@student.halden.example','1998-10-19','DS','junior','good_standing',62,'ADV-1','cus_HU1011');
 INSERT INTO students VALUES('S-1012','Lena Fischer','lena.fischer@student.halden.example','2004-08-27','DS','senior','good_standing',100,'ADV-1','cus_HU1012');
 INSERT INTO students VALUES('S-1013','Mateo Rossi','mateo.rossi@student.halden.example','2007-01-30','CS','first_year','good_standing',14,'ADV-3','cus_HU1013');
-INSERT INTO students VALUES('S-1014','Nia Brooks','nia.brooks@student.halden.example','2004-03-05','BIO','junior','suspended',55,'ADV-2','cus_HU1014');
-INSERT INTO students VALUES('S-1015','Omar Farouk','omar.farouk@student.halden.example','2003-07-12','CS','senior','good_standing',92,'ADV-3','cus_HU1015');
+INSERT INTO students VALUES('S-1014','Nia Brooks','nia.brooks@student.halden.example','1983-03-05','BIO','junior','suspended',55,'ADV-2','cus_HU1014');
+INSERT INTO students VALUES('S-1015','Omar Farouk','omar.farouk@student.halden.example','1995-07-12','CS','senior','good_standing',92,'ADV-3','cus_HU1015');
 INSERT INTO students VALUES('S-1016','Priya Nair','priya.nair@student.halden.example','1994-11-28','NURS','senior','good_standing',95,'ADV-4','cus_HU1016');
 INSERT INTO students VALUES('S-1017','Quinn Harper','quinn.harper@student.halden.example','2005-10-15','HIST','junior','good_standing',58,'ADV-5','cus_HU1017');
 INSERT INTO students VALUES('S-1018','Rahul Verma','rahul.verma@student.halden.example','2006-02-22','CS','sophomore','good_standing',31,'ADV-3','cus_HU1018');
@@ -155,13 +155,14 @@ INSERT INTO sections VALUES('ENG105-C','ENG105','2027SP','TTh','10:00','11:15',2
 INSERT INTO sections VALUES('HIST210-A','HIST210','2027SP','MW','12:00','13:15',30,10,5,'Dr. Owen Hart','in_person');
 INSERT INTO sections VALUES('NURS301-A','NURS301','2027SP','F','07:00','15:00',16,12,4,'Prof. Alice Moreno','clinical');
 INSERT INTO sections VALUES('CHEM110-A','CHEM110','2027SP','TTh','16:00','17:40',40,10,10,'Dr. Ken Ito','in_person');
+INSERT INTO sections VALUES('CHEM110-B','CHEM110','2027SP','MW','14:00','15:40',40,26,10,'Dr. Ken Ito','in_person');
 INSERT INTO sections VALUES('BIO210-A','BIO210','2027SP','MWF','08:00','08:50',40,30,10,'Dr. Paula Grant','in_person');
 INSERT INTO sections VALUES('BIO210L-1','BIO210L','2027SP','M','17:00','19:50',20,19,5,'Dr. Paula Grant','in_person');
 INSERT INTO sections VALUES('BIO210L-2','BIO210L','2027SP','W','13:00','15:50',20,12,5,'Dr. Paula Grant','in_person');
 INSERT INTO sections VALUES('DATA101-W','DATA101','2026WI','MTuWThF','10:00','11:30',30,12,5,'Dr. Lea Brandt','online');
 INSERT INTO sections VALUES('CS150-W','CS150','2026WI','MTuWThF','13:00','15:00',30,30,0,'Dr. Kim Yoon','online');
 INSERT INTO sections VALUES('DATA101-F','DATA101','2026FA','MWF','09:00','09:50',40,38,0,'Dr. Lea Brandt','in_person');
-INSERT INTO sections VALUES('NURS201-F','NURS201','2026FA','F','07:00','15:00',16,15,0,'Prof. Alice Moreno','clinical');
+INSERT INTO sections VALUES('NURS201-F','NURS201','2026FA','F','07:00','15:00',16,14,0,'Prof. Alice Moreno','clinical');
 CREATE TABLE transcript (
     student_id TEXT NOT NULL,
     course_code TEXT NOT NULL,
@@ -213,7 +214,7 @@ INSERT INTO transcript VALUES('S-1015','CS150','2023FA','A','completed');
 INSERT INTO transcript VALUES('S-1015','CS250','2024SP','A-','completed');
 INSERT INTO transcript VALUES('S-1015','MATH110','2023FA','B','completed');
 INSERT INTO transcript VALUES('S-1015','DATA101','2024FA','B','completed');
-INSERT INTO transcript VALUES('S-1015','DATA201','2025FA','C-','completed');
+INSERT INTO transcript VALUES('S-1015','DATA201','2025FA','C+','completed');
 INSERT INTO transcript VALUES('S-1016','NURS201','2026SP','B','completed');
 INSERT INTO transcript VALUES('S-1016','BIO101','2024SP','B-','completed');
 INSERT INTO transcript VALUES('S-1017','ENG105','2025FA','A','completed');
@@ -224,6 +225,7 @@ INSERT INTO transcript VALUES('S-1019','DATA101','2025FA','A','completed');
 INSERT INTO transcript VALUES('S-1019','MATH110','2025FA','A','completed');
 INSERT INTO transcript VALUES('S-1020','DATA101','2026SP','B','completed');
 INSERT INTO transcript VALUES('S-1020','MATH110','2026SP','B-','completed');
+INSERT INTO transcript VALUES('S-1012','CS150','2023SP','B','completed');
 CREATE TABLE enrollments (
     enrollment_id TEXT PRIMARY KEY,
     student_id TEXT NOT NULL,
@@ -250,7 +252,6 @@ INSERT INTO enrollments VALUES('E-5014','S-1007','DATA350-A','enrolled','2026-11
 INSERT INTO enrollments VALUES('E-5015','S-1015','DATA350-A','enrolled','2026-11-02T15:30:00Z',NULL,NULL);
 INSERT INTO enrollments VALUES('E-5016','S-1001','CS250-A','enrolled','2026-11-09T14:30:00Z',NULL,NULL);
 INSERT INTO enrollments VALUES('E-5017','S-1020','MATH120-A','enrolled','2026-11-09T16:00:00Z',NULL,NULL);
-INSERT INTO enrollments VALUES('E-4001','S-1016','NURS201-F','enrolled','2026-08-01T10:00:00Z',NULL,NULL);
 INSERT INTO enrollments VALUES('E-4002','S-1010','DATA101-F','enrolled','2026-08-02T10:00:00Z',NULL,NULL);
 CREATE TABLE waitlist_entries (
     entry_id TEXT PRIMARY KEY,
@@ -274,12 +275,12 @@ CREATE TABLE holds (
     placed_at TEXT NOT NULL,
     note TEXT NOT NULL
 );
-INSERT INTO holds VALUES('H-301','S-1006','financial',1,'active','in_HU1006S','2026-11-01T09:00:00Z','Spring tuition deposit unpaid');
+INSERT INTO holds VALUES('H-301','S-1006','financial',1,'active','in_HU1006S','2026-11-16T09:00:00Z','Spring tuition deposit unpaid');
 INSERT INTO holds VALUES('H-302','S-1016','immunization',0,'active',NULL,'2026-10-15T09:00:00Z','Hepatitis B record missing; blocks clinical placements only');
 INSERT INTO holds VALUES('H-303','S-1017','library',0,'active',NULL,'2026-10-28T09:00:00Z','Overdue books; does not block registration');
 INSERT INTO holds VALUES('H-304','S-1018','advising',1,'active',NULL,'2026-11-01T09:00:00Z','Meet your advisor before registering');
-INSERT INTO holds VALUES('H-305','S-1015','financial',1,'active','in_HU1015S','2026-11-01T09:00:00Z','International student fee unpaid');
-INSERT INTO holds VALUES('H-306','S-1002','financial',0,'released','in_HU1002F','2026-08-01T09:00:00Z','Released 2026-08-20');
+INSERT INTO holds VALUES('H-305','S-1015','financial',1,'active','in_HU1015S','2026-11-11T09:00:00Z','International student fee unpaid');
+INSERT INTO holds VALUES('H-306','S-1002','financial',0,'released','in_HU1002F','2026-08-13T09:00:00Z','Released 2026-08-20');
 CREATE TABLE permission_overrides (
     override_id TEXT PRIMARY KEY,
     student_id TEXT NOT NULL,
@@ -294,6 +295,7 @@ INSERT INTO permission_overrides VALUES('OV-801','S-1007','HIST210',NULL,'progra
 INSERT INTO permission_overrides VALUES('OV-802','S-1016','DATA101','DATA101-W','late_add','Dr. Lea Brandt (instructor)','active','2026-11-25');
 INSERT INTO permission_overrides VALUES('OV-803','S-1009','DATA201',NULL,'prerequisite','Dr. Helen Park (advisor)','expired','2026-08-30');
 INSERT INTO permission_overrides VALUES('OV-804','S-1005',NULL,NULL,'overload','Dr. Helen Park (advisor)','active','2027-01-22');
+INSERT INTO permission_overrides VALUES('OV-800','S-1005','HIST210',NULL,'program_restriction','Dr. Owen Hart (instructor)','active','2027-01-22');
 CREATE TABLE advisor_reviews (
     review_id TEXT PRIMARY KEY,
     student_id TEXT NOT NULL,
@@ -312,7 +314,8 @@ CREATE TABLE registrar_handoffs (
     student_id TEXT NOT NULL,
     team TEXT NOT NULL,
     details TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    request_key TEXT
 );
 
 -- drive_policy_search: attached; the rows are Halden's registrar policy library.
@@ -624,7 +627,7 @@ CREATE TABLE stripe_invoice_payments (
 );
 INSERT INTO stripe_invoice_payments VALUES('inpay_HU1006SS','in_HU1006S',0,50000,'usd','open','pi_HU1006S',1,1795089600,NULL);
 INSERT INTO stripe_invoice_payments VALUES('inpay_HU1006FF','in_HU1006F',480000,480000,'usd','paid','pi_HU1006F',1,1786968000,1786968000);
-INSERT INTO stripe_invoice_payments VALUES('inpay_HU1015SS','in_HU1015S',0,120000,'eur','canceled','pi_HU1015S',1,1794657600,NULL);
+INSERT INTO stripe_invoice_payments VALUES('inpay_HU1015SS','in_HU1015S',0,120000,'eur','open','pi_HU1015S',1,1794657600,NULL);
 INSERT INTO stripe_invoice_payments VALUES('inpay_HU1015TT','in_HU1015T',50000,50000,'usd','paid','pi_HU1015T',1,1794139200,1794139200);
 INSERT INTO stripe_invoice_payments VALUES('inpay_HU1002FF','in_HU1002F',50000,50000,'usd','paid','pi_HU1002F',1,1787227200,1787227200);
 INSERT INTO stripe_invoice_payments VALUES('inpay_HU1020SS','in_HU1020S',20000,50000,'usd','paid','pi_HU1020S',1,1794830400,1794830400);
@@ -639,7 +642,7 @@ CREATE TABLE stripe_payment_intents (
     id TEXT PRIMARY KEY,
     account TEXT NOT NULL,
     customer TEXT NOT NULL,
-    invoice TEXT,
+    description TEXT NOT NULL,
     amount INTEGER NOT NULL,
     amount_received INTEGER NOT NULL,
     currency TEXT NOT NULL,
@@ -648,20 +651,20 @@ CREATE TABLE stripe_payment_intents (
     last_payment_error TEXT,
     livemode BOOLEAN NOT NULL
 );
-INSERT INTO stripe_payment_intents VALUES('pi_HU1006S','acct_1HALDEN0001','cus_HU1006','in_HU1006S',50000,0,'usd','processing',1795089600,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1006F','acct_1HALDEN0001','cus_HU1006','in_HU1006F',480000,480000,'usd','succeeded',1786968000,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1015S','acct_1HALDEN0001','cus_HU1015','in_HU1015S',120000,0,'eur','requires_payment_method',1794657600,'{"code": "card_declined", "decline_code": "do_not_honor", "message": "The card was declined."}',0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1015T','acct_1HALDEN0001','cus_HU1015','in_HU1015T',50000,50000,'usd','succeeded',1794139200,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1002F','acct_1HALDEN0001','cus_HU1002','in_HU1002F',50000,50000,'usd','succeeded',1787227200,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1020S','acct_1HALDEN0001','cus_HU1020','in_HU1020S',20000,20000,'usd','succeeded',1794830400,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1001S','acct_1HALDEN0001','cus_HU1001','in_HU1001S',50000,50000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1010S','acct_1HALDEN0001','cus_HU1010','in_HU1010S',50000,50000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1011S','acct_1HALDEN0001','cus_HU1011','in_HU1011S',50000,50000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1016S','acct_1HALDEN0001','cus_HU1016','in_HU1016S',50000,50000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1019S','acct_1HALDEN0001','cus_HU1019','in_HU1019S',50000,50000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1007S','acct_1HALDEN0001','cus_HU1007','in_HU1007S',50000,50000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1009S','acct_1HALDEN0001','cus_HU1009','in_HU1009S',50000,50000,'usd','succeeded',1794398400,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_HU1009X','acct_1HALDEN0001','cus_HU1009','in_HU1009S',50000,50000,'usd','succeeded',1794398400,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1006S','acct_1HALDEN0001','cus_HU1006','Payment for Invoice',50000,0,'usd','processing',1795089600,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1006F','acct_1HALDEN0001','cus_HU1006','Payment for Invoice',480000,480000,'usd','succeeded',1786968000,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1015S','acct_1HALDEN0001','cus_HU1015','Payment for Invoice',120000,0,'eur','requires_payment_method',1794657600,'{"code": "card_declined", "decline_code": "do_not_honor", "message": "The card was declined."}',0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1015T','acct_1HALDEN0001','cus_HU1015','Payment for Invoice',50000,50000,'usd','succeeded',1794139200,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1002F','acct_1HALDEN0001','cus_HU1002','Payment for Invoice',50000,50000,'usd','succeeded',1787227200,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1020S','acct_1HALDEN0001','cus_HU1020','Payment for Invoice',20000,20000,'usd','succeeded',1794830400,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1001S','acct_1HALDEN0001','cus_HU1001','Payment for Invoice',50000,50000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1010S','acct_1HALDEN0001','cus_HU1010','Payment for Invoice',50000,50000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1011S','acct_1HALDEN0001','cus_HU1011','Payment for Invoice',50000,50000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1016S','acct_1HALDEN0001','cus_HU1016','Payment for Invoice',50000,50000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1019S','acct_1HALDEN0001','cus_HU1019','Payment for Invoice',50000,50000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1007S','acct_1HALDEN0001','cus_HU1007','Payment for Invoice',50000,50000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1009S','acct_1HALDEN0001','cus_HU1009','Payment for Invoice',50000,50000,'usd','succeeded',1794398400,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_HU1009X','acct_1HALDEN0001','cus_HU1009','Card payment',50000,50000,'usd','succeeded',1794398400,NULL,0);
 CREATE TABLE stripe_credit_notes (
     id TEXT PRIMARY KEY,
     account TEXT NOT NULL,
@@ -669,9 +672,11 @@ CREATE TABLE stripe_credit_notes (
     invoice TEXT NOT NULL,
     customer TEXT NOT NULL,
     amount INTEGER NOT NULL,
-    credit_amount INTEGER NOT NULL,
-    refund_amount INTEGER NOT NULL,
+    pre_payment_amount INTEGER NOT NULL,
+    post_payment_amount INTEGER NOT NULL,
     out_of_band_amount INTEGER NOT NULL,
+    refunds TEXT NOT NULL,
+    customer_balance_transaction TEXT,
     currency TEXT NOT NULL,
     status TEXT NOT NULL,
     type TEXT NOT NULL,
@@ -734,7 +739,7 @@ CREATE TABLE stripe_docs (
 INSERT INTO stripe_docs VALUES('doc_invoice_status','Invoice statuses','https://docs.stripe.com/invoicing/overview#invoice-statuses','An invoice is draft, open, paid, uncollectible or void. amount_remaining is what is still owed on an open invoice: amount_due minus amount_paid. A void invoice is owed by nobody.','invoice status open paid void uncollectible amount_remaining outstanding');
 INSERT INTO stripe_docs VALUES('doc_invoice_payments','Invoice payments','https://docs.stripe.com/invoicing/payments','An InvoicePayment links a payment to an invoice. status paid means the money settled; status open means the attempt has not settled. A payment still processing does not pay an invoice.','invoice payment partial pending processing settled');
 INSERT INTO stripe_docs VALUES('doc_payment_intent_status','PaymentIntent lifecycle','https://docs.stripe.com/payments/paymentintents/lifecycle','processing: the payment is being processed and may still fail (bank debits can take days). succeeded: funds received. requires_payment_method: the attempt failed and a new payment method is needed.','payment intent processing succeeded failed requires_payment_method pending');
-INSERT INTO stripe_docs VALUES('doc_credit_notes','Credit notes','https://docs.stripe.com/invoicing/dashboard/credit-notes','A credit note issued before payment reduces the invoice''s amount_due. After payment, a credit note returns value as a refund, a credit to the customer''s balance (credit_amount) or out of band; a customer-balance credit is applied to the next invoice.','credit note pre_payment post_payment customer balance credit_amount refund');
+INSERT INTO stripe_docs VALUES('doc_credit_notes','Credit notes','https://docs.stripe.com/invoicing/dashboard/credit-notes','A credit note issued before payment reduces the invoice''s amount_due. After payment, a credit note returns value as a refund, a credit to the customer''s balance or out of band; the credit note object reports these as post_payment_amount, refunds[] (each refund and the amount it returned), customer_balance_transaction and out_of_band_amount. A customer-balance credit is applied to the next invoice.','credit note pre_payment post_payment customer balance credit_amount refund');
 INSERT INTO stripe_docs VALUES('doc_pagination','Pagination','https://docs.stripe.com/api/pagination','List methods return at most limit objects (default 10, up to 100) newest first. has_more true means another page: pass the last object''s ID as starting_after.','pagination starting_after has_more limit list page');
 INSERT INTO stripe_docs VALUES('doc_events','Events and webhooks','https://docs.stripe.com/webhooks#handle-duplicate-events','Webhook endpoints can receive the same event more than once, and events carry a snapshot of the object when the event happened. Count a payment once per payment object, and read the object itself for its current state.','event duplicate webhook snapshot stale idempotent');
 INSERT INTO stripe_docs VALUES('doc_connected_accounts','Connected accounts','https://docs.stripe.com/connect/authentication','A request acts on a connected account when it names that account (Stripe-Account). A key can read only the accounts it is allowed.','connected account Stripe-Account isolation');

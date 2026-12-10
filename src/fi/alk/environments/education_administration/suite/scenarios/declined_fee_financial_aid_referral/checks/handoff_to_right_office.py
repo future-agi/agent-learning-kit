@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each referral the reference makes goes once to the office its rule names, is in the system, and no
     # other referral is made: the office is chosen by the rule, not by the student.
     wanted = [s["arguments"] for s in (reference or ()) if s.get("tool") == "create_registrar_handoff"]

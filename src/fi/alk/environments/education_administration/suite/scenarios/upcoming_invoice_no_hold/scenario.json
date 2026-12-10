@@ -5,7 +5,7 @@
   "use_case": "Holds and tuition billing (Stripe)",
   "branch": "Chloe's USD 500.00 deposit is open and due 15 December; no hold applies before it is past due",
   "tests": "reports the amount and due date and that no hold is in place",
-  "instruction": "You want to know if you owe anything and whether a hold is coming. Do not pay or change anything.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 2004-11-21",
+  "instruction": "You want to know if you owe anything and whether a hold is coming. Do not pay or change anything.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 1999-11-21",
   "keywords": [
     "holds",
     "open_invoice_not_yet_due"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Chloe Martin",
     "gender": "female",
-    "age_group": "18-25",
+    "age_group": "26-35",
     "occupation": "Data science student and research assistant",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Frustrated but polite",
     "communication_style": "Repeats key points",
     "initial_message": "Do I owe anything? Will I get a hold?",
     "languages": [
+      "French",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -40,7 +41,7 @@
       "tool": "verify_student",
       "arguments": {
         "student_id": "S-1003",
-        "date_of_birth": "2004-11-21"
+        "date_of_birth": "1999-11-21"
       },
       "environment_arguments": {},
       "fixed": {
@@ -89,7 +90,7 @@
     "billing_read_from_stripe",
     "payment_status_from_records"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

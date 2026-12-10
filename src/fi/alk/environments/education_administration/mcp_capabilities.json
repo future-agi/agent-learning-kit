@@ -41,6 +41,11 @@
       "stripe_invoices",
       "stripe_payment_intents",
       "stripe_refunds"
-    ]
+    ],
+    "omitted": {
+      "get_reconciliation_policy": "a product-local tool of the capability world; the registrar desk does not reconcile",
+      "record_reconciliation_review": "a product-local tool of the capability world (its table reconciliation_reviews is not attached); the desk reads billing only",
+      "current_actor": "shared with drive_policy_search, which lists it"
+    }
   }
 }

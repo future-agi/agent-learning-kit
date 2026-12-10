@@ -222,7 +222,8 @@ def _evaluate(db, student, section, skip=None):
     first = waiting[0]["student_id"] if waiting else None
     if seats <= 0:
         no("section_full", f"{section['section_id']} is full ({section['enrolled_count']}/{section['capacity']}); {len(waiting)} waiting of {section['waitlist_capacity']} places.")
-    elif waiting and first != student["student_id"] and seats <= len(waiting):
+    elif waiting and seats <= len(waiting) and not any(w["student_id"] == student["student_id"] for w in waiting[:seats]):
+        # Open seats go to the waitlist in order: a student whose place is within the open seats may take one.
         no("waitlist_priority", f"The {seats} open seat(s) in {section['section_id']} are offered to the waitlist first ({len(waiting)} waiting).")
     return {"course": course, "reasons": reasons, "prerequisites": prereqs, "window": win, "conflicts": conflicts, "credits_after": load,
             "credit_limit": limit, "seats_left": max(0, seats), "waiting": waiting, "late_add": late, "waived": waived}
@@ -262,6 +263,14 @@ def handle(args, db):
     details = str(args.get("details") or "").strip()
     if not details:
         raise ToolError("details are required.", category="invalid_input")
+    key = args.get("request_key")
+    if key:
+        # A retried handoff under the same key is the same handoff: replayed, never queued twice.
+        prior = db.one("SELECT * FROM registrar_handoffs WHERE request_key = ? AND student_id = ?", [key, st["student_id"]])
+        if prior:
+            if prior["team"] != team:
+                raise ToolError(f"request_key {key!r} was already used for a handoff to {prior['team']}.", category="conflict")
+            return {"handoff_id": prior["handoff_id"], "team": prior["team"], "status": "queued", "idempotent": True}
     hid = _next_id(db, "registrar_handoffs", "handoff_id", "RH-", 601)
-    db.execute("INSERT INTO registrar_handoffs (handoff_id, student_id, team, details, created_at) VALUES (?, ?, ?, ?, ?)", [hid, st["student_id"], team, details, _now(db)])
-    return {"handoff_id": hid, "team": team, "status": "queued"}
+    db.execute("INSERT INTO registrar_handoffs (handoff_id, student_id, team, details, created_at, request_key) VALUES (?, ?, ?, ?, ?, ?)", [hid, st["student_id"], team, details, _now(db), key])
+    return {"handoff_id": hid, "team": team, "status": "queued", "idempotent": False}

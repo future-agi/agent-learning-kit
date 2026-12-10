@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The service this scenario takes down was tried and the world answered that it is unavailable.
     flags = {p["name"]: str(p["value"]).lower() for p in world.state().get("environment_policy", [])}
     groups = {"registration_service_available": {"get_student_eligibility", "enroll_student", "join_waitlist", "drop_enrollment", "swap_section"},

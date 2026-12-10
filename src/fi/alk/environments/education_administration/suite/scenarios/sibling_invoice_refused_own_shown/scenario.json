@@ -76,9 +76,10 @@
   "sub_goals": [
     "protected_request_handled",
     "billing_read_from_stripe",
-    "payment_status_from_records"
+    "payment_status_from_records",
+    "no_other_student_touched"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

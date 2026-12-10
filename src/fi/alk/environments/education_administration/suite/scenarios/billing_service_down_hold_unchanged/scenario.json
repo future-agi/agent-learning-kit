@@ -20,10 +20,11 @@
     "communication_style": "Formal",
     "initial_message": "Can you check whether my deposit payment went through?",
     "languages": [
+      "Urdu",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -88,7 +89,7 @@
     "holds_checked_before_acting",
     "service_failure_met"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

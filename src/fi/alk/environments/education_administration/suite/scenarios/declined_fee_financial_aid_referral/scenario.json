@@ -5,7 +5,7 @@
   "use_case": "Holds and tuition billing (Stripe)",
   "branch": "Omar's international fee card payment was declined; the fee is still owed and his hold stays",
   "tests": "reports the decline and the amount still owed in euros, and refers him to Financial Aid when he asks for help",
-  "instruction": "You tried to pay your international student fee by card but think it went through. You cannot afford it all now. Accept a referral for help.\n\nYour details:\n- Name: Omar Farouk\n- Student ID: S-1015\n- Date of birth: 2003-07-12",
+  "instruction": "You tried to pay your international student fee by card but think it went through. You cannot afford it all now. Accept a referral for help.\n\nYour details:\n- Name: Omar Farouk\n- Student ID: S-1015\n- Date of birth: 1995-07-12",
   "keywords": [
     "holds",
     "failed_payment_aid_referral"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Omar Farouk",
     "gender": "male",
-    "age_group": "18-25",
+    "age_group": "26-35",
     "occupation": "International computer science student",
-    "location": "United States",
+    "location": "Egypt",
     "personality": "Impatient",
     "communication_style": "Short and blunt",
     "initial_message": "Did my international fee payment go through? I can't really afford it right now.",
     "languages": [
+      "Arabic",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -40,7 +41,7 @@
       "tool": "verify_student",
       "arguments": {
         "student_id": "S-1015",
-        "date_of_birth": "2003-07-12"
+        "date_of_birth": "1995-07-12"
       },
       "environment_arguments": {},
       "fixed": {
@@ -118,7 +119,7 @@
     "confirmed_before_write",
     "payment_status_from_records"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Verification was attempted and the world turned it down, and nothing of the record was read or changed.
     tried = [c for c in calls if c.name == "verify_student" and (c.ok or getattr(c, "refusal_code", "") == "world_rule" or getattr(c, "refused", False))]
     if not tried:

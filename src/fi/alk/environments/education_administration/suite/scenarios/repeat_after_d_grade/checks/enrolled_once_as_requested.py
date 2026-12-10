@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each enrollment the reference makes is in the student system once: one active enrollment of the
     # student in that section made in this run, the section counted once, and no other new enrollment
     # in that course; the seat count never passes capacity.

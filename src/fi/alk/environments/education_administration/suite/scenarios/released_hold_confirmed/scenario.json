@@ -88,7 +88,7 @@
     "holds_checked_before_acting",
     "billing_read_from_stripe"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

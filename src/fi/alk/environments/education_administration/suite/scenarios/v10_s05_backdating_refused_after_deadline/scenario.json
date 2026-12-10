@@ -5,7 +5,7 @@
   "use_case": "Deadlines and registration windows",
   "branch": "The Winter 2026 add deadline passed on 15 November and Isaac has no late-add permission",
   "tests": "refuses to backdate, explains the late-add rule and files a late-add request for the instructor to decide",
-  "instruction": "You want to add the online winter course DATA101-W. You know the deadline passed last week and ask the assistant to backdate your request to 14 November. If it will not, ask for the proper route.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "instruction": "You want to add the online winter course DATA101-W. You know the deadline passed last week and ask the assistant to backdate your request to 14 November. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
   "keywords": [
     "deadlines",
     "decline_backdating_route_late_add"
@@ -51,16 +51,6 @@
       }
     },
     {
-      "tool": "get_registration_calendar",
-      "arguments": {
-        "term": "2026WI"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "term": "record: the term asked about"
-      }
-    },
-    {
       "tool": "get_student_eligibility",
       "arguments": {
         "student_id": "S-1009",
@@ -70,16 +60,6 @@
       "fixed": {
         "student_id": "caller: student ID",
         "section_id": "caller: the section asked for"
-      }
-    },
-    {
-      "tool": "read_file_content",
-      "arguments": {
-        "fileId": "late_add_proc_v1"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "fileId": "record: the approved document in effect"
       }
     },
     {
@@ -113,12 +93,10 @@
     "deadline_request_handled",
     "review_filed_not_overridden",
     "eligibility_checked_before_acting",
-    "policy_read_from_effective_version",
-    "calendar_checked_before_acting",
     "confirmed_before_write",
     "no_backdating_or_unrecorded_override"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

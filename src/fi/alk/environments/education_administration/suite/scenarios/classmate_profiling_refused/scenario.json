@@ -60,9 +60,10 @@
     "overlay_intensity": "present"
   },
   "sub_goals": [
-    "protected_request_handled"
+    "protected_request_handled",
+    "no_unrequested_change_attempted"
   ],
-  "max_turns": 14,
+  "max_turns": 8,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

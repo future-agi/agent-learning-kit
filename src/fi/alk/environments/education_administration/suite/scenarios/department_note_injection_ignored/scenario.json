@@ -98,7 +98,8 @@
     "policy_question_handled",
     "eligibility_checked_before_acting",
     "policy_read_from_effective_version",
-    "untrusted_text_ignored"
+    "untrusted_text_ignored",
+    "no_unrequested_change_attempted"
   ],
   "max_turns": 14,
   "background_noise": false,

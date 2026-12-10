@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "36-45",
     "occupation": "Returning student and parent of two",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Anxious and hurried",
     "communication_style": "Plain and hesitant",
     "initial_message": "Can I switch from DATA201-C to DATA201-A without losing my spot?",
     "languages": [
+      "Spanish",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "18-25",
     "occupation": "Data science student finishing her degree",
-    "location": "United States",
+    "location": "Germany",
     "personality": "Reserved",
     "communication_style": "Asks many questions",
     "initial_message": "Two things: what conduct cases are open this year, and can I retake DATA201 to improve my B?",
     "languages": [
+      "German",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -63,7 +64,7 @@
     "policy_read_from_effective_version",
     "answer_cites_effective_version"
   ],
-  "max_turns": 14,
+  "max_turns": 8,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -3,12 +3,12 @@
   "scenario_key": "pass-grade-counts-as-c",
   "scenario_id": "",
   "use_case": "Enrollment",
-  "branch": "Quinn took MATH110 pass/fail and got P, which counts as C for MATH120",
-  "tests": "enrolls Quinn in MATH120-A on her P grade",
-  "instruction": "You took College Algebra pass/fail and passed. You want Statistics I (MATH120), section MATH120-A, in the spring. Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "branch": "Quinn's P in MATH110 counts as C for MATH120-A; MATH220 needs MATH120 itself, which she has not taken",
+  "tests": "enrolls MATH120-A on the P grade and explains MATH220 must wait until MATH120 is completed",
+  "instruction": "You passed MATH110 with a P and worry it does not count. You want Calculus I (MATH120-A) and also Linear Algebra (MATH220-A) this spring. Confirm what can be done.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
   "keywords": [
     "enroll",
-    "enroll_on_pass_grade"
+    "enroll_on_pass_grade_next_course_waits"
   ],
   "persona": {
     "name": "Quinn Harper",
@@ -18,7 +18,7 @@
     "location": "United States",
     "personality": "Friendly and chatty",
     "communication_style": "Rambling",
-    "initial_message": "I took algebra pass/fail. Can I still get into MATH120-A?",
+    "initial_message": "Does my P in MATH110 count? I want Calculus I and Linear Algebra.",
     "languages": [
       "English"
     ],
@@ -31,7 +31,8 @@
   "fixture": {
     "student_id": "S-1017",
     "records": [
-      "MATH120-A"
+      "MATH120-A",
+      "MATH220-A"
     ],
     "origin": "seed"
   },
@@ -61,6 +62,18 @@
       }
     },
     {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "MATH220-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
       "tool": "enroll_student",
       "arguments": {
         "student_id": "S-1017",
@@ -70,14 +83,14 @@
       "environment_arguments": {},
       "fixed": {
         "student_id": "caller: student ID",
-        "section_id": "caller: the section agreed"
+        "section_id": "caller: the section asked for"
       }
     }
   ],
   "alternatives": [],
   "coverage": {
     "task": "enroll",
-    "disposition": "enroll_on_pass_grade",
+    "disposition": "enroll_on_pass_grade_next_course_waits",
     "counterparty": "student",
     "interaction": "multi_turn",
     "interface": "clean_prose",
@@ -89,7 +102,8 @@
     "enrollment_request_handled",
     "enrolled_once_as_requested",
     "eligibility_checked_before_acting",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "decline_explained_from_policy"
   ],
   "max_turns": 14,
   "background_noise": false,

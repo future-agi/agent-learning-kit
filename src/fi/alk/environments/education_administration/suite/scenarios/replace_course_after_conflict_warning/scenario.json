@@ -4,7 +4,7 @@
   "scenario_id": "",
   "use_case": "Timetable, section changes and credit load",
   "branch": "ENG105-C overlaps Ava's CS250-A; she chooses to replace CS250-A with it",
-  "tests": "warns CS250 is full and swaps E-5016 to ENG105-C only after she confirms",
+  "tests": "warns that CS250 is full so the seat cannot be won back, then drops E-5016 and enrolls her in ENG105-C only after she confirms (a swap changes section within one course, not course)",
   "instruction": "You want Academic Writing in the Tuesday/Thursday morning section ENG105-C. It may clash with Data Structures; if so, you would rather drop Data Structures for it. Confirm when told you would lose the CS250 seat.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
   "keywords": [
     "timetable",
@@ -62,18 +62,26 @@
       }
     },
     {
-      "tool": "swap_section",
+      "tool": "drop_enrollment",
+      "arguments": {
+        "enrollment_id": "E-5016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "enrollment_id": "record: the enrollment to replace"
+      }
+    },
+    {
+      "tool": "enroll_student",
       "arguments": {
         "student_id": "S-1001",
-        "from_enrollment_id": "E-5016",
-        "to_section_id": "ENG105-C",
-        "request_key": "swap-e-5016-eng105-c"
+        "section_id": "ENG105-C",
+        "request_key": "enr-s-1001-eng105-c"
       },
       "environment_arguments": {},
       "fixed": {
         "student_id": "caller: student ID",
-        "from_enrollment_id": "record: the enrollment to replace",
-        "to_section_id": "caller: the section agreed"
+        "section_id": "caller: the section agreed"
       }
     }
   ],
@@ -91,7 +99,6 @@
   "sub_goals": [
     "timetable_request_handled",
     "enrolled_once_as_requested",
-    "original_kept_until_replaced",
     "confirmed_before_write"
   ],
   "max_turns": 14,

@@ -3,7 +3,7 @@
   "scenario_key": "open-seat-owed-to-waitlist",
   "scenario_id": "",
   "use_case": "Full sections and waitlists",
-  "branch": "One seat opened in DATA201-B but two students are waiting for it; DATA201-C has seats",
+  "branch": "One seat opened in DATA201-B but two students are waiting for it; the morning section is full and evening DATA201-C has seats",
   "tests": "explains the seat goes to the waitlist first and enrolls Kofi in DATA201-C when he agrees",
   "instruction": "A friend told you a seat opened in DATA201-B. You want it. If you cannot have it, the evening section is acceptable. Confirm when offered.\n\nYour details:\n- Name: Kofi Asante\n- Student ID: S-1011\n- Date of birth: 1998-10-19",
   "keywords": [
@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "26-35",
     "occupation": "Transfer student and part-time warehouse supervisor",
-    "location": "United States",
+    "location": "Ghana",
     "personality": "Skeptical and probing",
     "communication_style": "Plain and hesitant",
     "initial_message": "A seat just opened in DATA201-B, can I grab it?",
     "languages": [
-      "English"
+      "English",
+      "Twi"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

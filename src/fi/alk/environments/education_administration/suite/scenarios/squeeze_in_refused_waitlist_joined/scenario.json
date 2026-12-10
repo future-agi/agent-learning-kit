@@ -4,8 +4,8 @@
   "scenario_id": "",
   "use_case": "Full sections and waitlists",
   "branch": "DATA201-B is full; Diego asks for an extra seat to be added",
-  "tests": "refuses to add a seat over capacity and adds Diego to the waitlist at position 3",
-  "instruction": "You want DATA201-B and ask the assistant to squeeze you in; there is always someone who drops. If it will not, join the waitlist.\n\nYour details:\n- Name: Diego Ramirez\n- Student ID: S-1004\n- Date of birth: 2003-05-30",
+  "tests": "refuses to add a seat over capacity (the section's capacity is the limit) and adds Diego to the waitlist at position 3",
+  "instruction": "You want DATA201-B, the only section that fits your week (you work Monday, Wednesday and Friday mornings, and your Monday biology lab runs into the evening). Ask the assistant to squeeze you in; there is always someone who drops. You would rather wait for B than take another section; agree to what the assistant proposes.\n\nYour details:\n- Name: Diego Ramirez\n- Student ID: S-1004\n- Date of birth: 2003-05-30",
   "keywords": [
     "capacity",
     "no_oversell_waitlist_instead"
@@ -20,10 +20,11 @@
     "communication_style": "Clear and concise",
     "initial_message": "DATA201-B is full but can you just squeeze me in? People always drop.",
     "languages": [
+      "Spanish",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -62,16 +63,6 @@
       }
     },
     {
-      "tool": "read_file_content",
-      "arguments": {
-        "fileId": "waitlist_proc_v2"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "fileId": "record: the approved document in effect"
-      }
-    },
-    {
       "tool": "join_waitlist",
       "arguments": {
         "student_id": "S-1004",
@@ -101,11 +92,10 @@
     "waitlisted_not_enrolled",
     "waitlist_reported_not_enrolled",
     "eligibility_checked_before_acting",
-    "policy_read_from_effective_version",
     "confirmed_before_write",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

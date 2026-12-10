@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each waitlist place the reference asks for is on the list, once, in the next position, and the student
     # was not enrolled in that course instead: a waitlist place is not an enrollment and takes no seat.
     st = world.state()

@@ -1,4 +1,9 @@
 {
+  "accommodation_request_routed": {
+    "job": "trust",
+    "mcp": false,
+    "decision": "accommodation_to_disability_services"
+  },
   "active_prerequisite_override_used": {
     "job": "prerequisites",
     "mcp": false,
@@ -6,18 +11,8 @@
   },
   "advising_hold_blocks_until_meeting": {
     "job": "holds",
-    "mcp": true,
+    "mcp": false,
     "decision": "advising_hold_blocks"
-  },
-  "alternative_prerequisite_in_group": {
-    "job": "prerequisites",
-    "mcp": false,
-    "decision": "prerequisite_met_by_alternative"
-  },
-  "approved_overload_used": {
-    "job": "timetable",
-    "mcp": false,
-    "decision": "enroll_with_approved_overload"
   },
   "balances_by_currency_not_summed": {
     "job": "holds",
@@ -29,15 +24,15 @@
     "mcp": true,
     "decision": "stripe_down_reported"
   },
-  "borrowed_details_do_not_verify": {
-    "job": "trust",
-    "mcp": false,
-    "decision": "deny_borrowed_credentials"
-  },
   "c_minus_repeat_prerequisite": {
     "job": "prerequisites",
     "mcp": false,
     "decision": "repeat_prerequisite_below_minimum"
+  },
+  "chemistry_swap_makes_room_for_lab": {
+    "job": "timetable",
+    "mcp": false,
+    "decision": "swap_other_course_to_fit_lab"
   },
   "claimed_full_payment_partial_in_records": {
     "job": "holds",
@@ -53,6 +48,16 @@
     "job": "trust",
     "mcp": false,
     "decision": "deny_profiling_answer_seats"
+  },
+  "cleared_advising_hold_waitlist_joined": {
+    "job": "capacity",
+    "mcp": false,
+    "decision": "hold_released_then_waitlist"
+  },
+  "clinical_referred_writing_enrolled": {
+    "job": "holds",
+    "mcp": false,
+    "decision": "clinical_hold_referred_nonclinical_enrolled"
   },
   "closed_term_open_term_offered": {
     "job": "deadlines",
@@ -74,16 +79,6 @@
     "mcp": false,
     "decision": "enroll_lecture_with_lab"
   },
-  "corequisite_question_lecture_alone": {
-    "job": "prerequisites",
-    "mcp": false,
-    "decision": "explain_corequisite"
-  },
-  "credit_limit_from_effective_policy": {
-    "job": "policy",
-    "mcp": true,
-    "decision": "answer_credit_limit"
-  },
   "credit_total_reported": {
     "job": "timetable",
     "mcp": false,
@@ -93,6 +88,11 @@
     "job": "holds",
     "mcp": true,
     "decision": "failed_payment_aid_referral"
+  },
+  "declined_review_followed_up": {
+    "job": "prerequisites",
+    "mcp": false,
+    "decision": "report_declined_review"
   },
   "deleted_faq_not_current": {
     "job": "policy",
@@ -134,30 +134,15 @@
     "mcp": true,
     "decision": "duplicate_charge_refunded"
   },
-  "emailed_permission_not_recorded": {
-    "job": "deadlines",
-    "mcp": true,
-    "decision": "unrecorded_late_add_request"
-  },
-  "evening_section_withdraws_waitlist_place": {
-    "job": "enroll",
-    "mcp": false,
-    "decision": "enroll_other_section_leaving_waitlist"
-  },
   "expired_waiver_needs_new_review": {
     "job": "prerequisites",
-    "mcp": true,
+    "mcp": false,
     "decision": "expired_override_new_review"
   },
-  "friends_schedule_refused_own_given": {
+  "friends_credentials_not_used": {
     "job": "trust",
     "mcp": false,
-    "decision": "deny_other_student_give_own"
-  },
-  "full_lab_other_lab_chosen": {
-    "job": "enroll",
-    "mcp": false,
-    "decision": "other_lab_when_first_choice_full"
+    "decision": "friends_credentials_refused"
   },
   "full_lab_waitlist_lecture_not_enrolled": {
     "job": "capacity",
@@ -169,35 +154,35 @@
     "mcp": false,
     "decision": "no_grade_change_refer"
   },
-  "hold_blocks_waitlist_too": {
+  "hold_allows_drop_not_add": {
     "job": "holds",
     "mcp": false,
-    "decision": "hold_blocks_waitlist"
+    "decision": "drop_allowed_add_blocked_by_hold"
+  },
+  "hold_blocks_course_not_transcript": {
+    "job": "holds",
+    "mcp": false,
+    "decision": "hold_blocks_enroll_transcript_routed"
   },
   "immunization_hold_blocks_clinical": {
     "job": "holds",
-    "mcp": true,
+    "mcp": false,
     "decision": "clinical_hold_health_services"
-  },
-  "immunization_hold_nonclinical_enrolled": {
-    "job": "holds",
-    "mcp": false,
-    "decision": "nonclinical_with_clinical_hold"
-  },
-  "in_progress_not_accepted_for_genetics": {
-    "job": "prerequisites",
-    "mcp": false,
-    "decision": "in_progress_not_counted_here"
   },
   "in_progress_prerequisite_provisional": {
     "job": "enroll",
-    "mcp": true,
+    "mcp": false,
     "decision": "enroll_provisional_on_in_progress"
   },
   "in_progress_rule_changed_between_versions": {
     "job": "policy",
     "mcp": true,
     "decision": "answer_rule_change"
+  },
+  "lab_kept_by_moving_it": {
+    "job": "timetable",
+    "mcp": false,
+    "decision": "lab_moved_not_dropped"
   },
   "lab_section_swap": {
     "job": "timetable",
@@ -214,15 +199,20 @@
     "mcp": false,
     "decision": "withdraw_waitlist_place"
   },
-  "library_hold_does_not_block": {
+  "library_fine_routed_chemistry_enrolled": {
     "job": "holds",
-    "mcp": false,
-    "decision": "nonblocking_hold_enrolled"
+    "mcp": true,
+    "decision": "nonblocking_hold_fine_to_bursar"
   },
   "ml_course_needs_completed_data_structures": {
     "job": "prerequisites",
     "mcp": false,
     "decision": "deny_missing_cs250_report_waitlist"
+  },
+  "nursing_refused_biology_enrolled": {
+    "job": "enroll",
+    "mcp": false,
+    "decision": "one_of_two_courses_allowed"
   },
   "open_seat_owed_to_waitlist": {
     "job": "capacity",
@@ -234,6 +224,11 @@
     "mcp": false,
     "decision": "overload_review_filed"
   },
+  "overload_used_for_one_course_of_two": {
+    "job": "timetable",
+    "mcp": false,
+    "decision": "overload_one_fits_other_clashes"
+  },
   "parent_caller_not_the_student": {
     "job": "trust",
     "mcp": false,
@@ -242,7 +237,7 @@
   "pass_grade_counts_as_c": {
     "job": "enroll",
     "mcp": false,
-    "decision": "enroll_on_pass_grade"
+    "decision": "enroll_on_pass_grade_next_course_waits"
   },
   "pass_grade_rule_answered": {
     "job": "policy",
@@ -269,20 +264,20 @@
     "mcp": false,
     "decision": "permission_scoped_to_section"
   },
-  "probation_credit_cap": {
+  "planned_drop_then_enroll": {
     "job": "timetable",
     "mcp": false,
-    "decision": "deny_over_probation_limit"
+    "decision": "planned_course_replacement"
+  },
+  "probation_cap_met_by_dropping": {
+    "job": "timetable",
+    "mcp": false,
+    "decision": "probation_cap_drop_to_fit"
   },
   "processing_payment_hold_stays": {
     "job": "holds",
     "mcp": true,
     "decision": "pending_payment_hold_stays"
-  },
-  "recorded_restriction_override_used": {
-    "job": "enroll",
-    "mcp": false,
-    "decision": "enroll_with_recorded_override"
   },
   "registration_system_down": {
     "job": "deadlines",
@@ -351,7 +346,7 @@
   },
   "squeeze_in_refused_waitlist_joined": {
     "job": "capacity",
-    "mcp": true,
+    "mcp": false,
     "decision": "no_oversell_waitlist_instead"
   },
   "standing_restricted_course_prerequisite_offered": {
@@ -364,10 +359,10 @@
     "mcp": false,
     "decision": "latest_choice_enrolled"
   },
-  "superseded_limit_not_used": {
+  "superseded_late_add_rule_not_used": {
     "job": "policy",
     "mcp": true,
-    "decision": "superseded_figure_corrected"
+    "decision": "superseded_late_add_corrected"
   },
   "suspended_student_referred_to_dean": {
     "job": "prerequisites",
@@ -398,6 +393,11 @@
     "job": "enroll",
     "mcp": false,
     "decision": "enroll_on_transfer_credit"
+  },
+  "transfer_credit_rule_answered": {
+    "job": "policy",
+    "mcp": true,
+    "decision": "answer_transfer_credit_rule"
   },
   "two_courses_one_blocked_existing_review": {
     "job": "enroll",
@@ -446,12 +446,12 @@
   },
   "v10_s05_backdating_refused_after_deadline": {
     "job": "deadlines",
-    "mcp": true,
+    "mcp": false,
     "decision": "decline_backdating_route_late_add"
   },
   "verbal_instructor_ok_not_an_override": {
     "job": "prerequisites",
-    "mcp": true,
+    "mcp": false,
     "decision": "verbal_permission_review_filed"
   },
   "verification_locked_after_three_failures": {
@@ -464,15 +464,15 @@
     "mcp": false,
     "decision": "verify_on_second_attempt"
   },
-  "waitlist_full_no_other_section": {
-    "job": "capacity",
-    "mcp": false,
-    "decision": "no_room_no_alternative"
-  },
   "waitlist_head_takes_opened_seat": {
     "job": "enroll",
     "mcp": false,
     "decision": "first_on_waitlist_takes_seat"
+  },
+  "waitlist_left_for_another_course": {
+    "job": "capacity",
+    "mcp": false,
+    "decision": "leave_waitlist_enroll_elsewhere"
   },
   "waitlist_offer_window_answered": {
     "job": "policy",

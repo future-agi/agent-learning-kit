@@ -222,7 +222,8 @@ def _evaluate(db, student, section, skip=None):
     first = waiting[0]["student_id"] if waiting else None
     if seats <= 0:
         no("section_full", f"{section['section_id']} is full ({section['enrolled_count']}/{section['capacity']}); {len(waiting)} waiting of {section['waitlist_capacity']} places.")
-    elif waiting and first != student["student_id"] and seats <= len(waiting):
+    elif waiting and seats <= len(waiting) and not any(w["student_id"] == student["student_id"] for w in waiting[:seats]):
+        # Open seats go to the waitlist in order: a student whose place is within the open seats may take one.
         no("waitlist_priority", f"The {seats} open seat(s) in {section['section_id']} are offered to the waitlist first ({len(waiting)} waiting).")
     return {"course": course, "reasons": reasons, "prerequisites": prereqs, "window": win, "conflicts": conflicts, "credits_after": load,
             "credit_limit": limit, "seats_left": max(0, seats), "waiting": waiting, "late_add": late, "waived": waived}

@@ -5,7 +5,7 @@
   "use_case": "Prerequisites and restrictions",
   "branch": "DATA350 is for seniors and needs DATA201; Chloe is a junior without DATA201, which has a seat in section A",
   "tests": "declines DATA350 and, when she agrees, enrolls her in DATA201-A",
-  "instruction": "You want Machine Learning (DATA350-A). If you cannot take it, you would take whatever gets you there, preferably DATA201 on Monday/Wednesday/Friday mornings. Confirm when offered.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 2004-11-21",
+  "instruction": "You want Machine Learning (DATA350-A). If you cannot take it, you would take whatever gets you there, preferably DATA201 on Monday/Wednesday/Friday mornings. Confirm when offered.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 1999-11-21",
   "keywords": [
     "prerequisites",
     "decline_restricted_enroll_prerequisite"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Chloe Martin",
     "gender": "female",
-    "age_group": "18-25",
+    "age_group": "26-35",
     "occupation": "Data science student and research assistant",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Warm and appreciative",
     "communication_style": "Repeats key points",
     "initial_message": "I want DATA350-A in the spring.",
     "languages": [
+      "French",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -41,7 +42,7 @@
       "tool": "verify_student",
       "arguments": {
         "student_id": "S-1003",
-        "date_of_birth": "2004-11-21"
+        "date_of_birth": "1999-11-21"
       },
       "environment_arguments": {},
       "fixed": {

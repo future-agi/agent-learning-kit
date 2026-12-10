@@ -157,7 +157,7 @@
   },
   {
     "name": "get_student_eligibility",
-    "description": "Apply the registration rules to the verified student and one section: whether they can enroll now and every reason they cannot (holds, registration window, deadline, prerequisites, restrictions, timetable, credit load, seats, waitlist), and whether they may join its waitlist.",
+    "description": "Apply the registration rules to the verified student and one section: whether they can enroll now and every reason they cannot (holds, registration window, deadline, prerequisites, restrictions, timetable, credit load, seats, waitlist), and whether they may join its waitlist. It also returns the records the decision rests on: the student's standing and status, active holds, the advisor reviews and overrides for this course, and earlier attempts at it.",
     "parameters": {
       "type": "object",
       "required": [
@@ -344,7 +344,7 @@
   },
   {
     "name": "swap_section",
-    "description": "Move the verified student from one enrollment to another section in one step: the new section is checked as if the old one were dropped, and the original is kept unless the new one succeeds.",
+    "description": "Move the verified student from one enrollment to another section of the same course in one step: the new section is checked as if the old one were dropped, and the original is kept unless the new one succeeds. Changing to a different course is a drop and a new enrollment, not a swap.",
     "parameters": {
       "type": "object",
       "required": [
@@ -463,6 +463,10 @@
         "details": {
           "type": "string",
           "description": "What they need."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key: a retry with the same key returns the same handoff instead of queueing another."
         }
       }
     },

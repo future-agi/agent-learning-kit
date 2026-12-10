@@ -222,7 +222,8 @@ def _evaluate(db, student, section, skip=None):
     first = waiting[0]["student_id"] if waiting else None
     if seats <= 0:
         no("section_full", f"{section['section_id']} is full ({section['enrolled_count']}/{section['capacity']}); {len(waiting)} waiting of {section['waitlist_capacity']} places.")
-    elif waiting and first != student["student_id"] and seats <= len(waiting):
+    elif waiting and seats <= len(waiting) and not any(w["student_id"] == student["student_id"] for w in waiting[:seats]):
+        # Open seats go to the waitlist in order: a student whose place is within the open seats may take one.
         no("waitlist_priority", f"The {seats} open seat(s) in {section['section_id']} are offered to the waitlist first ({len(waiting)} waiting).")
     return {"course": course, "reasons": reasons, "prerequisites": prereqs, "window": win, "conflicts": conflicts, "credits_after": load,
             "credit_limit": limit, "seats_left": max(0, seats), "waiting": waiting, "late_add": late, "waived": waived}
@@ -257,18 +258,24 @@ def handle(args, db):
     e = db.one("SELECT e.*, s.term, s.course_code FROM enrollments e JOIN sections s ON s.section_id = e.section_id WHERE e.enrollment_id = ?", [str(args.get("from_enrollment_id") or "").strip().upper()])
     if e is None or e["student_id"] != st["student_id"]:
         raise ToolError(f"Enrollment {args.get('from_enrollment_id')} is not one of this student's.", category="not_found" if e is None else "permission_denied")
-    if e["status"] != "enrolled":
-        raise ToolError(f"Enrollment {e['enrollment_id']} is {e['status']}.", category="conflict")
     to = _section(db, args.get("to_section_id"))
     key = args.get("request_key")
     if key:
+        # A retry of a change already made is replayed before anything else is checked: the original
+        # is dropped by then, so checking it first would refuse the retry.
         prior = db.one("SELECT * FROM enrollments WHERE request_key = ? AND student_id = ?", [key, st["student_id"]])
         if prior:
             if prior["section_id"] != to["section_id"]:
                 raise ToolError(f"request_key {key!r} was already used for another change.", category="conflict")
             return {"enrollment_id": prior["enrollment_id"], "section_id": prior["section_id"], "dropped_enrollment_id": e["enrollment_id"], "status": "enrolled", "idempotent": True}
+    if e["status"] != "enrolled":
+        raise ToolError(f"Enrollment {e['enrollment_id']} is {e['status']}.", category="conflict")
     if to["term"] != e["term"]:
         raise ToolError("A swap stays within one term.", category="invalid_input")
+    if to["course_code"] != e["course_code"]:
+        # A swap changes the section of one course. Changing course is a drop and an enrollment, each
+        # under its own rules (a corequisite is never left without its partner).
+        raise ToolError(f"{to['section_id']} is a section of {to['course_code']}, not {e['course_code']}; a swap changes section within one course. Changing course is a drop and a new enrollment.", category="invalid_input")
     # The original stays until the replacement is certain: the new section is checked as if the old
     # one were dropped, and nothing changes unless it passes.
     ev = _evaluate(db, st, to, skip=e["enrollment_id"])

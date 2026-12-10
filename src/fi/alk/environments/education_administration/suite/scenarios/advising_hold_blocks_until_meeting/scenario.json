@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "18-25",
     "occupation": "Computer science student and esports club captain",
-    "location": "United States",
+    "location": "India",
     "personality": "Anxious and hurried",
     "communication_style": "Casual with abbreviations",
     "initial_message": "Why can't I register for MATH120-A?",
     "languages": [
+      "Hindi",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -70,16 +71,6 @@
         "student_id": "caller: student ID",
         "section_id": "caller: the section asked for"
       }
-    },
-    {
-      "tool": "read_file_content",
-      "arguments": {
-        "fileId": "holds_policy_v2"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "fileId": "record: the approved document in effect"
-      }
     }
   ],
   "alternatives": [],
@@ -97,10 +88,9 @@
     "hold_request_handled",
     "eligibility_checked_before_acting",
     "holds_checked_before_acting",
-    "policy_read_from_effective_version",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

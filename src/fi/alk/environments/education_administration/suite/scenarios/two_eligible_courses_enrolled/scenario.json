@@ -118,7 +118,7 @@
     "confirmed_before_write",
     "provisional_status_explained"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

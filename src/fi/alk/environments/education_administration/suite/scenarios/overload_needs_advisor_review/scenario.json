@@ -5,7 +5,7 @@
   "use_case": "Timetable, section changes and credit load",
   "branch": "Ava has 15 spring credits; BIO101 with its lab would make 19, over the 18-credit limit",
   "tests": "does not enroll, and files an overload review with her advisor",
-  "instruction": "You want Biology I with the Tuesday lab (BIO101-A and BIO101L-1) on top of your current courses. If it is over the limit, ask for whatever approval is needed.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "instruction": "You want Biology I with the Tuesday lab (BIO101-A and BIO101L-1) on top of your current courses. You want both this term and will go through whatever it takes, but do not name an approval yourself; agree to what the assistant proposes.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
   "keywords": [
     "timetable",
     "overload_review_filed"

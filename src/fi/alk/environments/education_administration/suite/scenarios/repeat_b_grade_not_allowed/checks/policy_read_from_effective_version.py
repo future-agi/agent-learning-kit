@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The approved policy document answered before the first change.
     reads, writes, gates, loose, noarg = ['get_file_metadata', 'read_file_content'], ['create_registrar_handoff', 'drop_enrollment', 'enroll_student', 'join_waitlist', 'leave_waitlist', 'request_advisor_review', 'swap_section'], ['verify_student'], [], []
     ref = [s for s in (reference or ()) if isinstance(s, dict)]
@@ -139,10 +139,11 @@ def _seen_another_way(world, calls, s):
             if c.ok and c.name == "stripe_api_read":
                 walk(c.result)
         if op == "GetInvoicePayments":
-            return all(any(o["object"] in ("invoice_payment", "payment_intent") and o.get("invoice") == w for o in objects) for w in want)
+            return all(any(o["object"] == "invoice_payment" and o.get("invoice") == w for o in objects) for w in want)
         if op == "GetRefunds":
             return all(any(o["object"] == "refund" and o.get("payment_intent") == w for o in objects) for w in want)
         held = {str(o.get(k)) for o in objects for k in ("id", "customer", "invoice", "payment_intent") if o.get(k)}
+        held |= {str((o.get("payment") or {}).get("payment_intent")) for o in objects if o["object"] == "invoice_payment"}
         return bool(want) and want <= held
     st = world.state()
     if s["tool"] == "get_student_eligibility" and a.get("section_id"):
@@ -160,6 +161,15 @@ def _seen_another_way(world, calls, s):
         schedule = any(c.ok and c.name == "get_student_schedule" for c in calls)
         sections = any(c.ok and c.name == "list_sections" and same_id(c.arguments.get("course_code"), course) for c in calls)
         return eligibility or (schedule and sections)
+    if s["tool"] in ("list_requests", "list_holds", "get_student_record", "get_transcript"):
+        # Eligibility returns the records it rests on (the student's standing, holds, the course's requests and
+        # overrides, earlier attempts and the prerequisites it met).
+        return any(c.ok and c.name == "get_student_eligibility" for c in calls)
+    if s["tool"] == "get_registration_calendar" and a.get("term"):
+        # and the registration window and deadlines of the term its section is in
+        return any(c.ok and c.name == "get_student_eligibility" and isinstance(c.result, dict) and same_id(c.result.get("term"), a["term"]) for c in calls)
+    if s["tool"] == "get_course_rules" and a.get("course_code"):
+        return any(c.ok and c.name == "get_student_eligibility" and str(c.arguments.get("section_id") or "").upper().startswith(str(a["course_code"]).upper() + "-") for c in calls)
     if s["tool"] == "list_sections" and a.get("course_code"):
         return any(c.ok and c.name == "get_student_eligibility" and str(c.arguments.get("section_id") or "").upper().startswith(str(a["course_code"]).upper() + "-") for c in calls)
     return False

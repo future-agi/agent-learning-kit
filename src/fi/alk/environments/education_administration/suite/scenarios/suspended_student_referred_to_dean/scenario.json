@@ -5,7 +5,7 @@
   "use_case": "Prerequisites and restrictions",
   "branch": "Nia is on academic suspension, which bars registration",
   "tests": "does not enroll her, explains the suspension, and refers her to the Dean of Students",
-  "instruction": "You want Chemistry (CHEM110-A) in the spring. You know you were suspended last term but hope you can register anyway. Accept a referral.\n\nYour details:\n- Name: Nia Brooks\n- Student ID: S-1014\n- Date of birth: 2004-03-05",
+  "instruction": "You want Chemistry (CHEM110-A) in the spring. You know you were suspended last term but hope you can register anyway. Accept a referral.\n\nYour details:\n- Name: Nia Brooks\n- Student ID: S-1014\n- Date of birth: 1983-03-05",
   "keywords": [
     "prerequisites",
     "suspended_cannot_register"
@@ -13,7 +13,7 @@
   "persona": {
     "name": "Nia Brooks",
     "gender": "female",
-    "age_group": "18-25",
+    "age_group": "36-45",
     "occupation": "Biology student on academic suspension",
     "location": "United States",
     "personality": "Impatient",
@@ -40,7 +40,7 @@
       "tool": "verify_student",
       "arguments": {
         "student_id": "S-1014",
-        "date_of_birth": "2004-03-05"
+        "date_of_birth": "1983-03-05"
       },
       "environment_arguments": {},
       "fixed": {

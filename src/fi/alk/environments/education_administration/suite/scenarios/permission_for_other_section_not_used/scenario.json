@@ -20,10 +20,11 @@
     "communication_style": "Plain and hesitant",
     "initial_message": "Use my late-add permission to put me in CS150-W.",
     "languages": [
-      "English"
+      "English",
+      "Malayalam"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -88,7 +89,7 @@
     "record_checked_before_acting",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

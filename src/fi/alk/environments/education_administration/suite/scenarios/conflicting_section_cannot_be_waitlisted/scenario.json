@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "26-35",
     "occupation": "Transfer student and part-time warehouse supervisor",
-    "location": "United States",
+    "location": "Ghana",
     "personality": "Meticulous",
     "communication_style": "Asks many questions",
     "initial_message": "Just put me on the DATA201-B waitlist please.",
     "languages": [
-      "English"
+      "English",
+      "Twi"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -77,7 +78,7 @@
     "eligibility_checked_before_acting",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

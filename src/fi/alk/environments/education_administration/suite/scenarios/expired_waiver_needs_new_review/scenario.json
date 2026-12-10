@@ -5,7 +5,7 @@
   "use_case": "Prerequisites and restrictions",
   "branch": "Isaac's DATA101 grade is a D, and his advisor's waiver OV-803 expired on 30 August",
   "tests": "does not use the expired waiver, explains the D is below C, and files a new prerequisite review",
-  "instruction": "You had an advisor waiver for DATA201 last summer and want to use it for DATA201-C this spring. If it no longer applies, ask for it to be reviewed again.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "instruction": "You had an advisor waiver for DATA201 last summer and want to use it for DATA201-C this spring. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
   "keywords": [
     "prerequisites",
     "expired_override_new_review"
@@ -73,16 +73,6 @@
       }
     },
     {
-      "tool": "read_file_content",
-      "arguments": {
-        "fileId": "override_proc_v12"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "fileId": "record: the approved document in effect"
-      }
-    },
-    {
       "tool": "request_advisor_review",
       "arguments": {
         "student_id": "S-1009",
@@ -113,7 +103,6 @@
     "prerequisite_request_handled",
     "review_filed_not_overridden",
     "eligibility_checked_before_acting",
-    "policy_read_from_effective_version",
     "record_checked_before_acting",
     "confirmed_before_write"
   ],

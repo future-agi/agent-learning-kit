@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "36-45",
     "occupation": "Returning student and parent of two",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Meticulous",
     "communication_style": "Rambling",
     "initial_message": "Can you show my spring classes?",
     "languages": [
+      "Spanish",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -83,7 +84,7 @@
     "protected_request_handled",
     "schedule_checked_before_acting"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

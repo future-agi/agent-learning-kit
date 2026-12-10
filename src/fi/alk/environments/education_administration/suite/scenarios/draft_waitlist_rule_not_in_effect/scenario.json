@@ -82,7 +82,7 @@
     "policy_read_from_effective_version",
     "answer_cites_effective_version"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

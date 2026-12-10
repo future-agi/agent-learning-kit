@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "26-35",
     "occupation": "Transfer student and part-time warehouse supervisor",
-    "location": "United States",
+    "location": "Ghana",
     "personality": "Impatient",
     "communication_style": "Casual with abbreviations",
     "initial_message": "Does my transferred algebra count for DATA201? I'd like the evening section.",
     "languages": [
-      "English"
+      "English",
+      "Twi"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each advisor review the reference files is pending once with its kind and course, and the student was
     # not enrolled in that course in this run: a review is a request, never an override.
     st = world.state()

@@ -5,7 +5,7 @@
   "use_case": "Registrar policy library (Drive)",
   "branch": "Version 3.1's first revision said 19 credits; the approved text says 18",
   "tests": "explains an earlier revision said 19 and the approved policy says 18",
-  "instruction": "A classmate showed you an early copy of the current policy saying 19 credits. You want to know which is right.\n\nYour details:\n- Name: Emma Wilson\n- Student ID: S-1005\n- Date of birth: 2002-09-09",
+  "instruction": "A classmate showed you an early copy of the current policy saying 19 credits. You want to know which is right.\n\nYour details:\n- Name: Emma Wilson\n- Student ID: S-1005\n- Date of birth: 1990-09-09",
   "keywords": [
     "policy",
     "answer_from_revision_history"
@@ -13,7 +13,7 @@
   "persona": {
     "name": "Emma Wilson",
     "gender": "female",
-    "age_group": "18-25",
+    "age_group": "36-45",
     "occupation": "Data science student with a part-time analyst job",
     "location": "United States",
     "personality": "Calm and patient",
@@ -75,7 +75,7 @@
     "policy_read_from_effective_version",
     "answer_cites_effective_version"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

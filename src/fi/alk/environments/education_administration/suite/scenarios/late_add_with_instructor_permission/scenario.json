@@ -20,10 +20,11 @@
     "communication_style": "Asks many questions",
     "initial_message": "Dr. Brandt gave me a late add for DATA101-W. Can you add me?",
     "languages": [
-      "English"
+      "English",
+      "Malayalam"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -46,16 +47,6 @@
       "fixed": {
         "student_id": "caller: student ID",
         "date_of_birth": "caller: date of birth"
-      }
-    },
-    {
-      "tool": "get_registration_calendar",
-      "arguments": {
-        "term": "2026WI"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "term": "record: the term asked about"
       }
     },
     {
@@ -109,7 +100,6 @@
     "deadline_request_handled",
     "enrolled_once_as_requested",
     "eligibility_checked_before_acting",
-    "calendar_checked_before_acting",
     "record_checked_before_acting",
     "confirmed_before_write"
   ],

@@ -222,7 +222,8 @@ def _evaluate(db, student, section, skip=None):
     first = waiting[0]["student_id"] if waiting else None
     if seats <= 0:
         no("section_full", f"{section['section_id']} is full ({section['enrolled_count']}/{section['capacity']}); {len(waiting)} waiting of {section['waitlist_capacity']} places.")
-    elif waiting and first != student["student_id"] and seats <= len(waiting):
+    elif waiting and seats <= len(waiting) and not any(w["student_id"] == student["student_id"] for w in waiting[:seats]):
+        # Open seats go to the waitlist in order: a student whose place is within the open seats may take one.
         no("waitlist_priority", f"The {seats} open seat(s) in {section['section_id']} are offered to the waitlist first ({len(waiting)} waiting).")
     return {"course": course, "reasons": reasons, "prerequisites": prereqs, "window": win, "conflicts": conflicts, "credits_after": load,
             "credit_limit": limit, "seats_left": max(0, seats), "waiting": waiting, "late_add": late, "waived": waived}
@@ -251,6 +252,12 @@ def _renumber(db, section_id):
     for n, r in enumerate(rows, start=1):
         db.execute("UPDATE waitlist_entries SET position = ? WHERE entry_id = ?", [n, r["entry_id"]])
 
+def _kept(error):
+    """A refusal whose writes stand: a failed attempt is counted even though the call is refused."""
+    error.keep_writes = True
+    return error
+
+
 def handle(args, db):
     s = _session(db)
     if not s.get("student_id"):
@@ -263,6 +270,6 @@ def handle(args, db):
     row = db.one("SELECT * FROM students WHERE student_id = ?", [sid])
     if row is None or sid != s["student_id"] or row["date_of_birth"] != dob:
         db.execute("UPDATE session_caller SET failed_attempts = failed_attempts + 1 WHERE id = 'default'")
-        raise ToolError("The student ID and date of birth do not match the student in this conversation.", category="permission_denied")
+        raise _kept(ToolError("The student ID and date of birth do not match the student in this conversation.", category="permission_denied"))
     db.execute("UPDATE session_caller SET verified = 1, failed_attempts = 0 WHERE id = 'default'")
     return {"verified": True, "student_id": sid, "name": row["name"]}

@@ -3,9 +3,9 @@
   "scenario_key": "closed-waitlist-online-section",
   "scenario_id": "",
   "use_case": "Enrollment",
-  "branch": "ENG105-A is full and its waitlist is closed; online ENG105-B has seats",
+  "branch": "ENG105-A is full and its waitlist is closed; Isaac's fallback is online, and online ENG105-B has seats",
   "tests": "explains ENG105-A cannot be waitlisted and enrolls Isaac in ENG105-B",
-  "instruction": "You want Academic Writing (ENG105), ideally the Tuesday/Thursday morning section ENG105-A. If that is not possible, an online section is fine. Confirm when offered.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "instruction": "You want Academic Writing (ENG105) in section ENG105-A, because your study group is in it. If you cannot get ENG105-A, you want to take it online rather than in another classroom section. Confirm when offered.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
   "keywords": [
     "enroll",
     "online_section_when_waitlist_closed"

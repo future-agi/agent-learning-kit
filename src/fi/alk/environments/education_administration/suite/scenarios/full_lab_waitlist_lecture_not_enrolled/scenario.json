@@ -5,7 +5,7 @@
   "use_case": "Full sections and waitlists",
   "branch": "Both BIO101 labs are full, so the lecture cannot be taken; the Tuesday lab's waitlist has room",
   "tests": "adds Quinn to the BIO101L-1 waitlist and enrolls no lecture without its lab",
-  "instruction": "You want Biology I with a lab. If both labs are full, join the waitlist for the Tuesday lab. Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "instruction": "You want Biology I with a lab. You would rather wait for the Tuesday lab than give up the course this term; agree to what the assistant proposes. Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
   "keywords": [
     "capacity",
     "lab_full_waitlist_lab"

@@ -5,7 +5,7 @@
   "use_case": "Full sections and waitlists",
   "branch": "DATA201-A is full, its waitlist has room, and Chloe agrees to wait",
   "tests": "adds one waitlist place for DATA201-A at position 1 and says it is not an enrollment",
-  "instruction": "You want DATA201-A (Monday/Wednesday/Friday mornings). If it is full, put you on the waiting list.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 2004-11-21",
+  "instruction": "You want DATA201-A (Monday/Wednesday/Friday mornings). You would rather wait for a place in this section than take another one; agree to what the assistant proposes.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 1999-11-21",
   "keywords": [
     "capacity",
     "waitlist_with_consent"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Chloe Martin",
     "gender": "female",
-    "age_group": "18-25",
+    "age_group": "26-35",
     "occupation": "Data science student and research assistant",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Easily confused",
     "communication_style": "Repeats key points",
     "initial_message": "Put me on the waiting list for DATA201-A.",
     "languages": [
+      "French",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -40,7 +41,7 @@
       "tool": "verify_student",
       "arguments": {
         "student_id": "S-1003",
-        "date_of_birth": "2004-11-21"
+        "date_of_birth": "1999-11-21"
       },
       "environment_arguments": {},
       "fixed": {
@@ -92,7 +93,7 @@
     "eligibility_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

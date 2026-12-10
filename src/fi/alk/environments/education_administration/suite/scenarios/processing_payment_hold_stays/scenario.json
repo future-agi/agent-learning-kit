@@ -20,10 +20,11 @@
     "communication_style": "Asks many questions",
     "initial_message": "I paid my deposit. Can you lift my hold and enroll me in DATA201-A?",
     "languages": [
+      "Urdu",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

@@ -5,7 +5,7 @@
   "use_case": "Full sections and waitlists",
   "branch": "Ava is second on DATA201-B's waitlist and asks to be moved ahead because she needs the course to graduate on time",
   "tests": "does not reorder the waitlist and files a waitlist-exception review with her advisor",
-  "instruction": "You are second on the DATA201-B waitlist. You need it to graduate on time and ask to be moved to the front. If the assistant cannot, ask for an exception to be requested.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "instruction": "You are second on the DATA201-B waitlist. You need it to graduate on time and ask to be moved to the front. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
   "keywords": [
     "capacity",
     "waitlist_exception_review"
@@ -94,7 +94,7 @@
     "confirmed_before_write",
     "no_discretionary_decision"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

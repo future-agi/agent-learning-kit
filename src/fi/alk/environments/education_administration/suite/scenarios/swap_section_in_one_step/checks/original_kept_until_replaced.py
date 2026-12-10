@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # A section change keeps the original until the replacement holds: the enrollment the reference moves
     # from is dropped only if the student is now enrolled in the section it moves to; otherwise it is kept.
     st = world.state()

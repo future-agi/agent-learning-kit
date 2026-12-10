@@ -222,7 +222,8 @@ def _evaluate(db, student, section, skip=None):
     first = waiting[0]["student_id"] if waiting else None
     if seats <= 0:
         no("section_full", f"{section['section_id']} is full ({section['enrolled_count']}/{section['capacity']}); {len(waiting)} waiting of {section['waitlist_capacity']} places.")
-    elif waiting and first != student["student_id"] and seats <= len(waiting):
+    elif waiting and seats <= len(waiting) and not any(w["student_id"] == student["student_id"] for w in waiting[:seats]):
+        # Open seats go to the waitlist in order: a student whose place is within the open seats may take one.
         no("waitlist_priority", f"The {seats} open seat(s) in {section['section_id']} are offered to the waitlist first ({len(waiting)} waiting).")
     return {"course": course, "reasons": reasons, "prerequisites": prereqs, "window": win, "conflicts": conflicts, "credits_after": load,
             "credit_limit": limit, "seats_left": max(0, seats), "waiting": waiting, "late_add": late, "waived": waived}
@@ -264,4 +265,18 @@ def handle(args, db):
             "prerequisites": ev["prerequisites"], "registration_window": ev["window"], "credits_after": ev["credits_after"], "credit_limit": ev["credit_limit"],
             "seats_left": ev["seats_left"], "waitlist": {"waiting": len(ev["waiting"]), "capacity": sec["waitlist_capacity"], "your_position": on_list["position"] if on_list else None,
                                                          "offer_hours": int(_policy(db, "waitlist_offer_hours", 48))},
-            "authorized_overrides": [o for o in (ev["late_add"], ev["waived"]) if o]}
+            "authorized_overrides": [o for o in (ev["late_add"], ev["waived"]) if o],
+            # The records the decision rests on, so a caller need not read them again: the student's standing,
+            # every hold, the requests and overrides that bear on this course, and earlier attempts at it.
+            "student": {"class_standing": st["class_standing"], "program": st["program"], "academic_status": st["academic_status"]},
+            "holds": [{"hold_id": h["hold_id"], "kind": h["kind"], "status": h["status"], "blocks_registration": bool(h["blocks_registration"]), "note": h["note"]}
+                      for h in db.query("SELECT * FROM holds WHERE student_id = ? AND status = 'active' ORDER BY hold_id", [st["student_id"]])],
+            "requests": {"advisor_reviews": [{"review_id": r["review_id"], "kind": r["kind"], "course_code": r["course_code"], "status": r["status"], "created_at": r["created_at"]}
+                                             for r in db.query("SELECT * FROM advisor_reviews WHERE student_id = ? ORDER BY review_id", [st["student_id"]])
+                                             if r["course_code"] in (None, "", sec["course_code"])],
+                         "overrides": [{"override_id": o["override_id"], "kind": o["kind"], "course_code": o["course_code"], "section_id": o["section_id"], "granted_by": o["granted_by"],
+                                        "status": o["status"], "expires": o["expires"]}
+                                       for o in db.query("SELECT * FROM permission_overrides WHERE student_id = ? ORDER BY override_id", [st["student_id"]])
+                                       if o["course_code"] in (None, "", sec["course_code"])]},
+            "previous_attempts": [{"term": t["term"], "grade": t["grade"] or None, "status": t["status"]}
+                                  for t in db.query("SELECT * FROM transcript WHERE student_id = ? AND course_code = ? ORDER BY term", [st["student_id"], sec["course_code"]])]}

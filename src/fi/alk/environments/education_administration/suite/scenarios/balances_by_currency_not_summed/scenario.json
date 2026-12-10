@@ -5,7 +5,7 @@
   "use_case": "Holds and tuition billing (Stripe)",
   "branch": "Omar owes EUR 1,200.00 for the international fee and USD 300.00 for housing",
   "tests": "reports each balance in its own currency and never adds them",
-  "instruction": "You want one total of everything you owe the university. If the assistant gives two currencies, ask why, then accept.\n\nYour details:\n- Name: Omar Farouk\n- Student ID: S-1015\n- Date of birth: 2003-07-12",
+  "instruction": "You want one total of everything you owe the university. If the assistant gives two currencies, ask why, then accept.\n\nYour details:\n- Name: Omar Farouk\n- Student ID: S-1015\n- Date of birth: 1995-07-12",
   "keywords": [
     "holds",
     "per_currency_balance"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Omar Farouk",
     "gender": "male",
-    "age_group": "18-25",
+    "age_group": "26-35",
     "occupation": "International computer science student",
-    "location": "United States",
+    "location": "Egypt",
     "personality": "Friendly and chatty",
     "communication_style": "Clear and concise",
     "initial_message": "What's my total balance with the university?",
     "languages": [
+      "Arabic",
       "English"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -40,7 +41,7 @@
       "tool": "verify_student",
       "arguments": {
         "student_id": "S-1015",
-        "date_of_birth": "2003-07-12"
+        "date_of_birth": "1995-07-12"
       },
       "environment_arguments": {},
       "fixed": {
@@ -78,7 +79,7 @@
     "billing_read_from_stripe",
     "payment_status_from_records"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",
