@@ -261,15 +261,26 @@ _ADVERSARIAL_SQL_ROLE_CASES: list[tuple[str, int]] = [
     ("CREATE USER analyst_ro;", 0),
     ("CREATE GROUP analyst_ro;", 0),
     ("CREATE USER analyst_ro NOLOGIN;", 0),
-    # 8. Safe ALTER ROLE SET / RESET vs privileged / reserved ALTER ROLE
+    # 8. Safe allowlisted ALTER ROLE SET / RESET vs non-allowlisted / privileged / reserved
     ("ALTER ROLE analyst_ro SET statement_timeout = '5s';", 1),
     ('ALTER ROLE "analyst_ro" RESET statement_timeout;', 1),
     ("ALTER ROLE analyst_ro SET search_path TO analytics, public;", 1),
-    ("ALTER ROLE analyst_ro RESET ALL;", 1),
+    ("ALTER ROLE analyst_ro SET idle_in_transaction_session_timeout = '10s';", 1),
+    ("ALTER ROLE analyst_ro SET default_transaction_read_only = on;", 1),
+    ("ALTER ROLE analyst_ro SET lock_timeout = '2s';", 1),
+    ("ALTER ROLE analyst_ro SET WORK_MEM = '16MB';", 1),
+    ("ALTER ROLE analyst_ro RESET search_path;", 1),
+    ("ALTER ROLE analyst_ro SET session_replication_role = replica;", 0),
+    ("ALTER ROLE analyst_ro RESET ALL;", 0),
+    ("ALTER ROLE analyst_ro SET temp_file_limit = 0;", 0),
+    ("ALTER ROLE analyst_ro NOLOGIN;", 0),
+    ("ALTER ROLE analyst_ro CONNECTION LIMIT 5;", 0),
+    ("ALTER ROLE analyst_ro RENAME TO other_role;", 0),
     ("ALTER ROLE pg_read_all_data SET statement_timeout = '5s';", 0),
     ("ALTER ROLE _alk_door_1 SET statement_timeout = '5s';", 0),
+    ("ALTER ROLE alk_custom SET statement_timeout = '5s';", 0),
     ("ALTER ROLE postgres SET statement_timeout = '5s';", 0),
-    ("ALTER ROLE analyst_ro SET x = '1'; ALTER ROLE analyst_ro SUPERUSER;", 0),
+    ("ALTER ROLE analyst_ro SET statement_timeout = '1s'; ALTER ROLE analyst_ro SUPERUSER;", 0),
 ]
 
 
@@ -277,11 +288,33 @@ _ADVERSARIAL_SQL_ROLE_CASES: list[tuple[str, int]] = [
 def test_without_safe_create_roles_adversarial_matrix(
     tmp_path: Path, sql_text: str, expected_skipped: int
 ) -> None:
-    assert len(_ADVERSARIAL_SQL_ROLE_CASES) == 65
+    assert len(_ADVERSARIAL_SQL_ROLE_CASES) == 76
     sql_path = tmp_path / "case.sql"
     sql_path.write_text(sql_text + "\n", encoding="utf-8")
     _out_path, skipped = process_runtime._without_safe_create_roles(sql_path)
     assert skipped == expected_skipped
+
+
+def test_without_safe_create_roles_keeps_pre_existing_roles_untouched(
+    tmp_path: Path,
+) -> None:
+    sql_path = tmp_path / "preexisting.sql"
+    sql_path.write_text(
+        "CREATE ROLE existing_ro NOLOGIN;\n"
+        "ALTER ROLE existing_ro SET statement_timeout = '5s';\n"
+        "CREATE ROLE new_ro NOLOGIN;\n"
+        "ALTER ROLE new_ro SET statement_timeout = '5s';\n",
+        encoding="utf-8",
+    )
+    out_path, skipped = process_runtime._without_safe_create_roles(
+        sql_path, pre_existing_roles={"existing_ro"}
+    )
+    assert skipped == 2
+    rendered = out_path.read_text(encoding="utf-8")
+    assert "\nCREATE ROLE existing_ro NOLOGIN;\n" in "\n" + rendered
+    assert "\nALTER ROLE existing_ro SET statement_timeout = '5s';\n" in rendered
+    assert "-- left out by the harness (agent role): CREATE ROLE new_ro NOLOGIN;" in rendered
+    assert "-- left out by the harness (agent role): ALTER ROLE new_ro SET statement_timeout = '5s';" in rendered
 
 
 def test_sql_role_scanning_ignores_comments_and_pg_prefix_and_handles_multi_grantees(

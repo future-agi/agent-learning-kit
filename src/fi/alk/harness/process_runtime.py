@@ -5804,30 +5804,61 @@ _SAFE_CREATE_ROLE_RE = re.compile(
     r"(?:\s+(?:WITH\s+)?(?:(?:NOLOGIN|NOSUPERUSER|NOCREATEDB|NOCREATEROLE|NOBYPASSRLS|NOREPLICATION)\b\s*)*)?;\s*(?:--.*)?$",
     re.IGNORECASE,
 )
+_SAFE_ALTER_ROLE_SETTINGS = frozenset(
+    {
+        "search_path",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+        "default_transaction_read_only",
+        "lock_timeout",
+        "work_mem",
+    }
+)
 _SAFE_ALTER_ROLE_RE = re.compile(
     r"^\s*ALTER\s+ROLE\s+(?!U&)(?:\"([a-zA-Z_][a-zA-Z0-9_]*)\"|([a-zA-Z_][a-zA-Z0-9_]*))"
-    r"\s+(?:SET\s+[a-zA-Z_][a-zA-Z0-9_.]*\s*(?:=\s*(?:'[^']*'|\"[^\"]*\"|[a-zA-Z0-9_.-]+(?:\s*,\s*[a-zA-Z0-9_.-]+)*)|TO\s+(?:DEFAULT|'[^']*'|\"[^\"]*\"|[a-zA-Z0-9_.-]+(?:\s*,\s*[a-zA-Z0-9_.-]+)*)|FROM\s+CURRENT)"
-    r"|RESET\s+(?:ALL|[a-zA-Z_][a-zA-Z0-9_.]*))"
+    r"\s+(?:SET\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=\s*(?:'[^']*'|\"[^\"]*\"|[a-zA-Z0-9_.-]+(?:\s*,\s*[a-zA-Z0-9_.-]+)*)|TO\s+(?:DEFAULT|'[^']*'|\"[^\"]*\"|[a-zA-Z0-9_.-]+(?:\s*,\s*[a-zA-Z0-9_.-]+)*)|FROM\s+CURRENT)"
+    r"|RESET\s+([a-zA-Z_][a-zA-Z0-9_]*))"
     r"\s*;\s*(?:--.*)?$",
     re.IGNORECASE,
 )
 
 
-def _without_safe_create_roles(file: Path) -> tuple[Path, int]:
-    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE and ALTER ROLE SET/RESET lines before running as the restricted login.
+def _without_safe_create_roles(
+    file: Path, *, pre_existing_roles: Iterable[str] = ()
+) -> tuple[Path, int]:
+    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE and allowlisted ALTER ROLE SET/RESET lines
+    before running as the restricted login.
 
-    Privileged, LOGIN, membership, or harness/ignored/reserved-role statements stay untouched so
-    Postgres refuses them as intended. The actual NOLOGIN role is provisioned by `_ensure_agent_postgres_roles`.
+    Privileged, LOGIN, membership, attribute-changing, rename, non-allowlisted settings (e.g.
+    `session_replication_role`, `RESET ALL`), pre-existing roles, and harness/ignored/reserved-role
+    statements stay untouched so Postgres refuses them as intended.
     """
+    pre_existing = {str(role).strip().lower() for role in pre_existing_roles if role}
 
     def _transform(line: str, state: str | None) -> str | None:
         if state is not None:
             return None
-        match = _SAFE_CREATE_ROLE_RE.match(line) or _SAFE_ALTER_ROLE_RE.match(line)
-        if not match:
+        create_match = _SAFE_CREATE_ROLE_RE.match(line)
+        if create_match:
+            role_name = (create_match.group(1) or create_match.group(2) or "").strip().lower()
+            if (
+                not role_name
+                or role_name in pre_existing
+                or _is_reserved_or_harness_pg_role(role_name)
+            ):
+                return None
+            return "-- left out by the harness (agent role): " + line.strip() + "\n"
+        alter_match = _SAFE_ALTER_ROLE_RE.match(line)
+        if not alter_match:
             return None
-        role_name = (match.group(1) or match.group(2) or "").strip().lower()
-        if not role_name or _is_reserved_or_harness_pg_role(role_name):
+        role_name = (alter_match.group(1) or alter_match.group(2) or "").strip().lower()
+        setting = (alter_match.group(3) or alter_match.group(4) or "").strip().lower()
+        if (
+            not role_name
+            or role_name in pre_existing
+            or _is_reserved_or_harness_pg_role(role_name)
+            or setting not in _SAFE_ALTER_ROLE_SETTINGS
+        ):
             return None
         return "-- left out by the harness (agent role): " + line.strip() + "\n"
 
@@ -5960,6 +5991,7 @@ def apply_store_seed(
     generic_artifact_root: Path | None = None,
     after_migrations: Callable[[], None] | None = None,
     migration_credentials: EngineCredentials | None = None,
+    pre_existing_roles: Iterable[str] = (),
 ) -> None:
     """§2c: "migrations then seed_files... applied in listed order" — migrations always precede
     seed_files, regardless of how many files either list holds, and each list keeps its own
@@ -5989,7 +6021,9 @@ def apply_store_seed(
                         toggled,
                     )
             if as_login:
-                path, skipped_roles = _without_safe_create_roles(path)
+                path, skipped_roles = _without_safe_create_roles(
+                    path, pre_existing_roles=pre_existing_roles
+                )
                 if skipped_roles:
                     logger.info(
                         "migration_safe_create_role_statements_left_out process=%s file=%s count=%d",
@@ -8235,6 +8269,7 @@ def _ensure_agent_postgres_roles(
     process_name: str,
     create_only: bool = False,
     grant_roles: Iterable[str] = (),
+    pre_existing_out: set[str] | None = None,
 ) -> set[str]:
     """Create NOLOGIN agent roles (e.g. analyst_ro) with read access to non-harness schemas."""
     roles = _agent_postgres_roles(bundle_dir, store)
@@ -8261,6 +8296,8 @@ def _ensure_agent_postgres_roles(
             for line in (existing_raw or "").splitlines()
             if line.strip()
         }
+        if pre_existing_out is not None:
+            pre_existing_out.update(existing)
         created: set[str] = set()
         for role in roles:
             if role in existing:
@@ -8399,6 +8436,7 @@ def seed_store_safely(
     )
     before_seed: set[SeedEscalation] = set()
     pre_created_roles: set[str] = set()
+    pre_existing_roles: set[str] = set()
     if postgres:
         pre_created_roles = _ensure_agent_postgres_roles(
             port=port,
@@ -8409,6 +8447,7 @@ def seed_store_safely(
             sql_runner=sql_runner,
             process_name=process_name,
             create_only=True,
+            pre_existing_out=pre_existing_roles,
         )
     try:
 
@@ -8465,6 +8504,7 @@ def seed_store_safely(
             generic_artifact_root=generic_artifact_root,
             after_migrations=after_migrations,
             migration_credentials=login,
+            pre_existing_roles=pre_existing_roles,
         )
         if login is not None:
             _call_sql(
