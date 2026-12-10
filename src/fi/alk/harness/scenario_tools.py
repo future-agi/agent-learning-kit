@@ -7973,22 +7973,8 @@ def world_record_ids(
     )
 
 
-_READ_TOOL_PREFIXES = (
-    "get_",
-    "list_",
-    "search_",
-    "lookup_",
-    "find_",
-    "fetch_",
-    "read_",
-    "check_",
-    "query_",
-    "view_",
-)
-
-
-def _classified_tools(contract: Any) -> set[str]:
-    """The agent's tools whose read/write effect is explicitly declared by `contract.tool_entrypoints`."""
+def _explicit_write_tools(contract: Any) -> set[str]:
+    """The agent's tools whose `contract.tool_entrypoints` entry explicitly declares `effect == 'write'`."""
     if not contract:
         return set()
     listed = (
@@ -7999,9 +7985,10 @@ def _classified_tools(contract: Any) -> set[str]:
     entries = [
         one if isinstance(one, dict) else one.model_dump()
         for one in (listed or [])
-        if str(
-            (one.get("effect") if isinstance(one, dict) else one.effect) or ""
-        ).strip()
+        if str((one.get("effect") if isinstance(one, dict) else one.effect) or "")
+        .strip()
+        .lower()
+        == "write"
     ]
     return (
         {str(entry.get("tool") or "") for entry in entries}
@@ -8086,17 +8073,16 @@ def _invented_record_id(
     )
     if not known_values:
         return ""
-    reads = _read_tools(contract)
-    classified = _classified_tools(contract)
+    writes = _explicit_write_tools(contract)
+    if not writes:
+        return ""
     exempt = _only_looked_up(candidate, world_root, contract)
     to_check: list[tuple[int, str, str]] = []
     for step_index, step in enumerate(candidate.solution):
         tool_name = str(step.tool or "").strip()
-        lower = tool_name.lower()
-        if tool_name in reads or (
-            tool_name not in classified and lower.startswith(_READ_TOOL_PREFIXES)
-        ):
+        if tool_name not in writes:
             continue
+        lower = tool_name.lower()
         fixed = step.fixed or {}
         for key, value in (step.arguments or {}).items():
             if (

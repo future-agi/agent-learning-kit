@@ -569,7 +569,15 @@ def _seeded_environment(
         agent="orders",
         real_use_cases=["look up an order"],
         tools=[ToolSpec(name="get_order", read_only=True), ToolSpec(name="start_return")],
-        tool_entrypoints=[{"tool": "get_order", "method": "GET", "effect": "read", "endpoint": "/orders"}],
+        tool_entrypoints=[
+            {"tool": "get_order", "method": "GET", "effect": "read", "endpoint": "/orders"},
+            {"tool": "start_return", "method": "POST", "effect": "write", "endpoint": "/returns"},
+            {"tool": "create_return", "method": "POST", "effect": "write", "endpoint": "/returns/create"},
+            {"tool": "cancel_order", "method": "POST", "effect": "write", "endpoint": "/orders/cancel"},
+            {"tool": "check_out_order", "method": "POST", "effect": "write", "endpoint": "/orders/checkout"},
+            {"tool": "update_customer", "method": "POST", "effect": "write", "endpoint": "/customers"},
+            {"tool": "create_order", "method": "POST", "effect": "write", "endpoint": "/orders/create"},
+        ],
     )
 
 
@@ -805,7 +813,7 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
     )
     assert not b1.get("is_error"), _text(b1)
 
-    # C1: POST lookup with empty declared effect falls back to _READ_TOOL_PREFIXES -> allowed
+    # C1: POST lookup with empty declared effect is not an explicit write -> allowed
     c1 = asyncio.run(
         handlers["submit_scenario"](
             {
@@ -1012,6 +1020,8 @@ def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(
         (False, True, "create_order", "order_id", "O-NEW", "", 0, False, False),
         (False, True, "create_return", "order_id", "ORD-999", "", 0, False, True),
         (False, True, "cancel_order", "order_id", "ORD-999", "", 0, False, True),
+        (False, True, "cancel_order", "order_id", "ORD-999", "", 0, True, False),
+        (False, True, "order_status", "order_id", "ORD-404", "", 0, False, False),
         (False, True, "check_out_order", "order_id", "ORD-999", "", 0, False, True),
         (False, True, "update_customer", "customer_id", "r-0", "", 1, False, False),
         (
