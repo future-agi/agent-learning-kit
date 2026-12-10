@@ -545,3 +545,50 @@ def test_every_glob_is_ascii():
     from fi.alk.harness.backends import files
 
     assert all(glob.isascii() for glob in files.ALL_SECRET_GLOBS)
+
+
+def test_claude_code_skips_the_harness_own_code_in_a_search_from_site_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real Grep, Glob and Read through the bundled CLI, rooted at a site-packages folder: the deny rules
+    alone (no gate) keep fi/alk out, and leave the agent's dependencies in (TH-13978)."""
+    import claude_agent_sdk
+
+    from fi.alk.harness.backends.claude import ClaudeBackend
+
+    bundled = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+    assert bundled.exists(), f"the bundled Claude Code CLI is missing ({_versions()})"
+    packages = tmp_path / "venv" / "lib" / "python3.12" / "site-packages"
+    inside = packages / "fi" / "alk" / "harness" / "world" / "tools.py"
+    for path, mark in ((inside, "MARK-P1"), (packages / "fi" / "alk" / "x.py", "MARK-P2"),
+                       (packages / "crewai" / "crew.py", "MARK-N1"), (packages / "fi" / "other.py", "MARK-N2")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{mark} save_world\n")
+    calls = [
+        {"id": "toolu_grep", "name": "Grep", "input": {"pattern": "save_world", "path": str(packages), "output_mode": "content"}},
+        {"id": "toolu_glob", "name": "Glob", "input": {"pattern": "**/*.py", "path": str(packages)}},
+        {"id": "toolu_read", "name": "Read", "input": {"file_path": str(inside)}},
+    ]
+    for name, value in {
+        "HOME": str(tmp_path / "home"),
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "cfg"),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "ALK_CLAUDE_GATEWAY_API_KEY": "local-fake-not-a-key",
+    }.items():
+        monkeypatch.setenv(name, value)
+    (tmp_path / "home").mkdir()
+    (tmp_path / "cfg").mkdir()
+
+    with _FakeMessages(parent=[], worker=calls, split=False) as fake:
+        monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", fake.url)
+        spec = SessionSpec(system_prompt="test", builtins=("Read", "Glob", "Grep"), cwd=str(tmp_path), model="gemini-test", max_turns=10)
+        _run(ClaudeBackend()._options(spec))
+        assert fake.served["worker"] == len(calls), (fake.served, _versions())
+    results = fake.results()
+
+    grep, _ = results["toolu_grep"]
+    assert set(_MARK.findall(grep)) == {"MARK-N1", "MARK-N2"}, (grep[:500], _versions())
+    glob, _ = results["toolu_glob"]
+    assert "crewai" in glob and "/fi/alk/" not in glob, (glob[:500], _versions())
+    read, _ = results["toolu_read"]
+    assert read.startswith("ERROR:") and "MARK-P1" not in read, (read[:300], _versions())

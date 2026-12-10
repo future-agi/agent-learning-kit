@@ -458,6 +458,7 @@ jobs:
           tests/harness/test_process_runtime.py
           tests/harness/test_provider_import.py
           tests/harness/test_provider_drift.py
+          tests/harness/test_provider_binding_cleaning_rule.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
@@ -590,6 +591,7 @@ jobs:
           tests/test_environment_inputs.py
           tests/test_environment_source_transport.py
           tests/episode
+          tests/test_pydantic_floor.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
@@ -643,3 +645,19 @@ jobs:
           python -m pytest -q
           tests/harness/test_hosted_conversation.py
           -k "mirrored or real_cli or empty_store or nothing_left_to_mirror"
+
+  before-push-scripts:
+    # The tests of scripts/check_new_tests_in_ci.py and scripts/before_push.py. They build
+    # throwaway git repositories and install nothing. Named here so that CI runs them: the
+    # first of the two scripts fails a change whose new test files no job runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the tests of the before-push scripts
+        run: |
+          python -I scripts/test_check_new_tests_in_ci.py
+          python -I scripts/test_before_push.py

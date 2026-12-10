@@ -47,12 +47,27 @@ and the disagreement is worth mentioning.
 Every rule a tool enforces counts, wherever it lives: a guard in a helper it calls, a check in
 whatever it calls on, a constraint or default in the data, the files or the environment it acts on.
 Scenario writers know the agent only from this contract, so a rule it leaves out fails a correct
-agent later. Find the tools and the prompt yourself. When the source is small enough to trace
-every tool to the bottom yourself, do that. When it is not, brief `agent_reader` sub-agents in one
-message, at most eight, each given several closely related tools and where they are defined; they
-trace every call to the bottom and report with file and line, and you write each tool's entry from
-what they report. Either way, before `submit_contract`, brief one reader with your draft's tools and
-rules to check against the source, and correct everything it finds.
+agent later.
+
+Read efficiently:
+
+- Use the pre-indexed file list instead of broad `Glob` sweeps, and never `Read` lockfiles
+  (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`), generated
+  bundles, or unrelated UI styling files.
+- Batch independent `Read` calls in parallel in a single turn (for example: entry point, agent
+  definition, tools, prompts, and dependency manifest together) instead of reading one file per
+  turn.
+- **Small repositories (roughly 30 or fewer source files):** Read the relevant files directly
+  yourself in 1-3 parallel batches, trace every tool to the bottom yourself, double-check your
+  draft against the code you read, and call `submit_contract`. Do **not** spawn `agent_reader`
+  sub-agents for small repositories — each sub-agent starts a cold context and spends shared call
+  budget on files you already have.
+- **Large repositories (more than ~30 source files or deeply layered tool chains):** Brief
+  `agent_reader` sub-agents in one parallel message, at most four at once, each given several
+  closely related tools and where they are defined; they trace every call to the bottom and report
+  with file and line, and you write each tool's entry from what they report. Before
+  `submit_contract`, brief at most one `agent_reader` with your draft's tools and rules to check
+  against the source if call budget allows, and correct everything it finds.
 
 Find, in roughly this order:
 
@@ -69,7 +84,13 @@ Find, in roughly this order:
    tell its calls apart. Every worker tool is also in `tools`. When the app runs a worker as a
    service of its own (its own process, which the coordinator reaches over the network), set
    `process` to the name of that process in the environment; leave it empty for a worker that runs
-   inside the app's one process.
+   inside the app's one process. Also record each worker's own prompt lines in `prompt_from` (or
+   `instructions` if built dynamically), its `parent` worker `id` when nested under another worker,
+   and `transitions` naming downstream workers it hands off to. Keep the root coordinator in
+   `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
+   handoff or crew members with no separate coordinator prompt, put each member in `workers` with
+   its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
+   repeated slice with its `worker_id`).
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
@@ -140,7 +161,8 @@ Find, in roughly this order:
    told them and graded against them, and its prompt is where most of them live. Prompts are
    often kept away from the main agent file, so search the whole source for a long instructions
    string before concluding there are none. Name where the whole prompt is written in
-   `system_prompt_from`, every part it is assembled from: it is copied into the contract as written,
+   `system_prompt_from`, every part it is assembled from (giving each part a short `label` when
+   the prompt is a multi-step chain): it is copied into the contract as written,
    and every later stage decides what the agent should do from it. If the prompt is built or
    fetched at run time and has no lines to name, quote it in `system_prompt_excerpt`; the save
    asks once whether lines can be named. A quote is word for word from the prompt, a sentence or
@@ -171,6 +193,19 @@ Find, in roughly this order:
      Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
      (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
      record how it is reached (its endpoint, its runtime) exactly as for chat.
+
+   **When the agent uses a browser or desktop, fill `surface`.** List every site the agent operates
+   on (simulated by default under `.test`, or `mode: "live"` only for an explicit public allowlisted
+   host), any desktop apps it uses, and any `collateral_kinds` (download, upload, workspace_file,
+   auth). Leave `surface` out for voice and chat agents. Example:
+   ```json
+   "surface": {
+     "sites": [{"name": "portal", "purpose": "Order admin portal", "host": "portal.acme.test",
+                "mode": "simulated", "key_flows": ["approve_order", "refund_order"]}],
+     "desktop_apps": [],
+     "collateral_kinds": ["upload", "download"]
+   }
+   ```
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 
@@ -320,8 +355,11 @@ Find, in roughly this order:
 12. **What it takes to run.** Its install command from its own lockfile or requirements, the
    language and version, where imports resolve from, and whether it has a Dockerfile of its own.
    Record a Node.js project as `language: node` with its Node version, the Node command its
-   source starts and, as `workdir`, the folder holding its package.json and package-lock.json;
-   record Bun only when its source pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
+   source starts (node, a package.json script via npm/pnpm/yarn, or a local package
+   binary) and, as `workdir`, the package folder holding its package.json (with its
+   lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
+   the workspace root); record Bun only when its source
+   pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published
    image for a Compose service, `runtime.compose_image_services` can select that service's
@@ -335,6 +373,25 @@ Find, in roughly this order:
    startable but the simulator cannot honestly claim to have exercised it. When the ingress is
    HTTP, the runtime command must start the long-running web or API server the source documents
    for it, never a terminal REPL that reads a console.
+
+   **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
+   one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
+   `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set
+   `conversational: false` if it processes a single input task per run:
+   - **File-argument CLI** (e.g. argparse or click taking a file path like `python -m m2a.cli run <file>`):
+     put `"{{input_file}}"` as the exact argv element where the file path goes and set
+     `command_input: {"mode": "temp_file", "filename": "transcript.txt"}` (using the extension the
+     CLI expects). ALK writes each turn's input to a private per-turn temp file, passes its path,
+     and cleans it up afterward.
+   - **Argv-prompt CLI** (e.g. `python agent.py --prompt <text>`): put `"{{new_message_content}}"`
+     as the exact argv element and set `command_input: {"mode": "argv"}`. When the CLI accepts
+     `--`, put `"--"` before `"{{new_message_content}}"` so messages starting with `-` (e.g.
+     `--help`, `-x`) are not parsed as CLI flags.
+   - **Plain-stdin CLI** (reads raw text from `sys.stdin`): set `command_input: {"mode": "stdin_text"}`
+     with a literal `command`.
+   - **ALK JSON stdin / `ALK_USER_MESSAGE` CLI**: omit `command_input` (defaults to `{"mode": "stdin_json"}`).
+   Never use `kind: "command"` for an interactive `input()` REPL, and never embed placeholders
+   inside a flag string (`--file={{input_file}}`) or in `command[0]`.
 
    **A LangGraph app comes first.** Before choosing a command or an HTTP interface, look for a
    `langgraph.json` that names a graph. When the requirements the app installs have no
@@ -506,10 +563,12 @@ ten judgements per call and buys little over four.
 Call `submit_contract` with the whole contract as one flat object. It is validated when you call
 it; if anything is wrong you get the full list back and you fix it and call again.
 
-Before you submit, have your draft checked. With a repository, brief one `agent_reader` with every
-tool, rule and caller fact in your draft and ask it to list each place the source disagrees, then
-correct them; otherwise open the source again for every tool you listed and confirm the name, the
-arguments and the types are exactly as written there. A contract that is structurally valid and
+Before you submit, verify your draft against the source. For a small repository you read directly,
+confirm every tool name, argument name, type, constraint, and line range against the files you
+already read, and call `submit_contract` directly without spawning an `agent_reader`. For a large
+repository where `agent_reader` sub-agents traced parts of the codebase, brief one `agent_reader`
+with every tool, rule and caller fact in your draft and ask it to list each place the source
+disagrees (if call budget remains), then correct them. A contract that is structurally valid and
 factually wrong passes every automatic check and fails everything after.
 
 Then say briefly what this agent is, what it can do, and anything you were unsure about.

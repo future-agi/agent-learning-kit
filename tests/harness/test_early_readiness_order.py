@@ -183,3 +183,182 @@ def test_executor_reports_early_failure_without_running_suite(tmp_path, monkeypa
     assert result.stage is HarnessStage.FAILED
     assert result.completed_scenarios == 0
     assert result.failure.code == "generic_runtime_validation_failed"
+
+
+def _setup_await_harness_build(
+    tmp_path,
+    monkeypatch,
+    *,
+    contract_body: str | None,
+    source_kind: str = "local_repository",
+    validate,
+    prove=None,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    if contract_body is not None:
+        (output / "contract.json").write_text(contract_body)
+    (output / "_FINISHED").write_text("ok\n")
+    source_spec = (
+        {"kind": "provider"}
+        if source_kind == "provider"
+        else {"kind": "local_repository", "local_path": str(source)}
+    )
+    job = HarnessJob(
+        job_id="await-readiness",
+        run_id="await-readiness",
+        execution="local",
+        source=source_spec,
+        agent={"connector": "auto"},
+        scenario_count=2,
+        metadata={"generic_harness_v1": True},
+    )
+    job_path = tmp_path / "job.json"
+    job_path.write_text(job.model_dump_json())
+
+    monkeypatch.setattr(authoring_entrypoint, "_await_harness", lambda _: 0)
+    monkeypatch.setattr(authoring_entrypoint, "_review_while_writing", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        authoring_entrypoint,
+        "_prove_scenarios",
+        prove if prove is not None else (lambda *a, **kw: None),
+    )
+    monkeypatch.setattr(
+        authoring_entrypoint, "load_written", lambda _: [object(), object()]
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.authoring_runtime_validation.validate_and_repair", validate
+    )
+    return [
+        str(job_path),
+        "--source",
+        str(source),
+        "--output",
+        str(output),
+        "--await-harness",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("contract_body", "source_kind", "expected"),
+    [
+        (json.dumps({"agent": "example", "modality": "chat"}), "local_repository", ["readiness", "final"]),
+        (json.dumps({"agent": "example", "modality": "voice"}), "local_repository", ["final"]),
+        (json.dumps({"agent": "example", "modality": "chat"}), "provider", ["final"]),
+        (None, "local_repository", ["final"]),
+        ("{", "local_repository", ["final"]),
+    ],
+)
+def test_await_harness_runs_readiness_before_final_validation(
+    tmp_path, monkeypatch, contract_body, source_kind, expected
+):
+    observed = []
+
+    async def validate(candidate, candidate_source, candidate_authoring, **kwargs):
+        observed.append("readiness" if kwargs.get("readiness_only") else "final")
+
+    argv = _setup_await_harness_build(
+        tmp_path,
+        monkeypatch,
+        contract_body=contract_body,
+        source_kind=source_kind,
+        validate=validate,
+    )
+    assert authoring_entrypoint.main(argv, validate_runtime=True) == 0
+    assert observed == expected
+
+
+def test_await_harness_readiness_failure_stops_before_final_validation(
+    tmp_path, monkeypatch
+):
+    observed = []
+
+    async def validate(candidate, candidate_source, candidate_authoring, **kwargs):
+        if kwargs.get("readiness_only"):
+            observed.append("readiness")
+            raise RuntimeValidationError("environment", "bad chat template")
+        observed.append("final")
+
+    def unexpected_prove(*args, **kwargs):
+        observed.append("prove")
+
+    argv = _setup_await_harness_build(
+        tmp_path,
+        monkeypatch,
+        contract_body=json.dumps({"agent": "example", "modality": "chat"}),
+        validate=validate,
+        prove=unexpected_prove,
+    )
+    with pytest.raises(RuntimeValidationError, match="bad chat template"):
+        authoring_entrypoint.main(argv, validate_runtime=True)
+    assert observed == ["readiness"]
+
+
+def test_early_readiness_unsupported_chat_ingress_emits_exit_78_and_propagates_cause(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.job import FailureCause
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "output"
+    job = job_for(source)
+    observed = []
+
+    async def understand(args):
+        observed.append("understand")
+        (output / "contract.json").write_text(
+            json.dumps({"agent": "example", "modality": "chat"}), encoding="utf-8"
+        )
+        return 0
+
+    async def build(args):
+        observed.append("build")
+        return 0
+
+    async def readiness(candidate, candidate_source, candidate_authoring):
+        observed.append("internal-chat")
+        raise RuntimeValidationError(
+            "environment",
+            "unsupported_chat_ingress: Interactive console REPL detected in repl.py",
+            cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+        )
+
+    async def scenarios(args):
+        observed.append("public-scenarios")
+        return 0
+
+    monkeypatch.setattr(cli, "_understand", understand)
+    monkeypatch.setattr(cli, "_build", build)
+    monkeypatch.setattr(cli, "_scenarios", scenarios)
+    monkeypatch.setattr(cli, "load_written", lambda _: [object(), object()])
+    monkeypatch.setattr("fi.alk.harness.provision.stop", lambda _: None)
+    args = SimpleNamespace(
+        path=str(source),
+        out=str(output),
+        name="example",
+        kind="repo",
+        count=2,
+        model=None,
+        authoring_only=True,
+        job=job,
+        runtime_readiness=readiness,
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(cli._auto(args))
+
+    assert exc_info.value.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
+    assert observed == ["understand", "build", "internal-chat"]
+    events = [
+        json.loads(line)
+        for line in (output / "harness-events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    failed_events = [
+        event for event in events if event.get("type") == "harness.stage.failed"
+    ]
+    assert len(failed_events) == 1
+    assert failed_events[0]["payload"]["status"] == 78
+    assert failed_events[0]["payload"]["code"] == "unsupported_chat_ingress"
