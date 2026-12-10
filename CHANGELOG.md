@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Native and Compose Node runtimes (`fi.alk.harness.bundle_author_v2`) now support `pnpm` and Yarn (v1 and pinned
+  Berry) alongside `npm`, accept `npm` projects without a `packageManager` pin, support `npm`/`pnpm`/`yarn`
+  workspace members installed from the workspace root lockfile, accept package script and local-binary launchers
+  (`npm`/`pnpm`/`yarn` run, `npx`, and `node_modules/.bin` executables), detect Node runtimes from
+  `npm`/`pnpm`/`yarn`/`npx` commands, and refuse unsafe configurations (symlinked, `..`, or absolute Node workdirs,
+  `.yarnrc.yml` plugins or env-file injection, `.env.yarn`, pnpm `configDependencies`, and pnpm Node-version
+  switching via `.npmrc`, `pnpm-workspace.yaml`, or `executionEnv.nodeVersion`).
 - Path A RL episodes now enforce `step_limit` (`max(25, scenario.max_turns * 6)`) in both `BundleReleases` and
   `LaneReleases`, and `LaneReleases` now enforces `turn_limit` (`max(1, scenario.max_turns)`) when serving a customer
   so built-environment conversations end at `max_turns` like sealed releases. Calling a tool on the `step_limit`-th
@@ -16,6 +23,40 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`ModuleNotFoundError` / `No module named '<mod>'`) from non-network, non-`tool_events` 5xx chat responses as
   `chat_ingress_failed` and match them (as well as dependency-extra `install pkg[extra]` hints) against source
   `[project.optional-dependencies]` extras with exact-over-inferred ranking and fail-closed validation.
+- Runtime validation (`fi.alk.harness.authoring_runtime_validation.validate_once`) now logs a single redacted
+  diagnostic line before falling back from a failed in-place setup check (`keep_processes=True`) to a full
+  restart (`keep_processes=False`), instead of silently swallowing the first-try failure.
+- `RuntimeToolService` (`fi.alk.harness.contract`) now accepts an optional `url_path` suffix (omitted when empty
+  so existing serialized contracts stay byte-identical), and `fi.alk.harness.bundle_author_v2` appends it to
+  `{{TOOLS_API_URL}}` (including matching separate worker channel addresses) while keeping `tool-proxy`'s
+  `UPSTREAM_URL` as a bare origin.
+- The harness now supports PostgreSQL-backed agent repositories configured via split connection environment
+  variables (`POSTGRES_HOST/PORT/DB/USER/PASSWORD`, `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD`, and
+  `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD`) via `WORLD_DATABASE_HOST/PORT/NAME/USER/PASSWORD` derived
+  strictly from `WORLD_DATABASE_URL` (with `WORLD_DATABASE_PASSWORD` redacted from logs):
+  - `fi.alk.harness.bundle_author_v2` auto-wires referenced split families when the reading or Compose
+    topology uses Postgres, and ignores saved `POSTGRES_*`/`PG*`/`DB_*` values (with a warning) once wired
+    to the world database.
+  - `fi.alk.harness.process_preflight` and `fi.alk.harness.runtime_files` accept whole-value
+    `{{WORLD_DATABASE_*}}` part tokens only when a Postgres `WORLD_DATABASE_URL` capability exists, and fail
+    closed on unknown, door/reader, embedded, or unresolved `{{WORLD_*}}` tokens in `config_files`.
+  - `fi.alk.harness.runtime_repair` adds a kit-made split-PostgreSQL candidate for `localhost:5432`/user
+    `postgres` authentication and connection failures.
+- Chat readiness (`fi.alk.harness.chat_readiness._failure_code`) now classifies 502/503/504 responses whose body
+  reports missing local provider credentials (`Unable to locate credentials`, `NoCredentialsError`) or an
+  unconfigured provider (`PROVIDER_UNCONFIGURED`, `PROVIDER_CREDENTIALS_MISSING` in `fi.alk.harness.diagnostics`)
+  as `chat_ingress_failed` instead of `external_service_unavailable` (preserving `external_service_unavailable` for
+  network errors and `tool_events`). Runtime repair (`fi.alk.harness.runtime_repair._provider_selector_candidate`)
+  now discovers Pydantic `BaseSettings` provider fields (failing closed on dynamic or case-sensitive settings and
+  field aliases) via source-scope scanning when tracebacks omit them, selects an unambiguous user-credential-backed
+  provider when the default provider lacks credentials (refusing if credentials were supplied for the default or
+  failing provider), and updates planner-written selector values in place without clobbering user secret aliases.
+- Provider-selector runtime repair (`fi.alk.harness.runtime_repair._workdir_config_paths`) now scopes generated
+  dotenv `config_files` (`.env`, `.alk-runtime.env`) under `runtime.workdir` (failing closed on unsafe, symlinked,
+  or escaping workdirs) so subfolder repositories pass environment-plan validation.
+- `resolve_environment_plan` (`fi.alk.harness.bundle_author_v2`) now includes the offending path and expected
+  `process.working_directory` in `runtime_config_outside_process_source` and
+  `runtime_directory_outside_process_source` errors while preserving the exact error-code prefix.
 - `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
   leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
   under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and

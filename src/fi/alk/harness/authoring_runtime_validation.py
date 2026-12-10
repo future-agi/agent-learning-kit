@@ -1425,7 +1425,6 @@ async def _probe_runtime_readiness(
     probe_timeout, probe_headers = _readiness_probe_timeout_and_headers(
         job, contract, interface
     )
-    probe_failed = False
     try:
         try:
             await probe_chat_ingress(
@@ -1442,36 +1441,38 @@ async def _probe_runtime_readiness(
                 timeout=probe_timeout,
                 **({"headers": probe_headers} if probe_headers else {}),
             )
-        except Exception:
-            probe_failed = True
-            raise
-        finally:
+        except BaseException:
             try:
                 await provider.reset(runtime, work_directory=work)
-                if compare_baseline and not probe_failed:
-                    restored = await factory.create(
-                        runtime, rng=random.Random(job.seed or 0)
-                    )
-                    restored_digest = _baseline_world_digest(restored)
-                    if restored_digest != baseline_digest:
-                        raise RuntimeValidationError(
-                            "environment",
-                            f"Readiness reset did not restore the baseline "
-                            f"(baseline={baseline_digest}, restored={restored_digest})",
-                        )
-            except RuntimeValidationError:
-                if not probe_failed:
-                    raise
-            except Exception as exc:
-                if not probe_failed:
+            except Exception as exc:  # noqa: BLE001 - the probe's failure is the one reported
+                print(
+                    f"runtime validation: readiness cleanup reset failed: {type(exc).__name__}",
+                    flush=True,
+                )
+            raise
+        try:
+            await provider.reset(runtime, work_directory=work)
+            if compare_baseline:
+                restored = await factory.create(
+                    runtime, rng=random.Random(job.seed or 0)
+                )
+                restored_digest = _baseline_world_digest(restored)
+                if restored_digest != baseline_digest:
                     raise RuntimeValidationError(
                         "environment",
-                        f"Readiness reset failed: {exc}",
-                        diagnostics=tuple(getattr(exc, "diagnostics", ())),
-                        cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                    ) from exc
-            if not probe_failed:
-                receipt["reset"] = "equivalent" if compare_baseline else "restarted"
+                        f"Readiness reset did not restore the baseline "
+                        f"(baseline={baseline_digest}, restored={restored_digest})",
+                    )
+        except RuntimeValidationError:
+            raise
+        except Exception as exc:
+            raise RuntimeValidationError(
+                "environment",
+                f"Readiness reset failed: {exc}",
+                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+            ) from exc
+        receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
     finally:
         path = authoring / "generic-harness" / "runtime-readiness.json"
@@ -1581,7 +1582,7 @@ async def validate_once(
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import ToolAvailability, certify_tool_inventory
+    from .tool_certification import ToolAvailability, certify_tool_inventory, javascript_runtime
 
     broker_socket = None
     if not local_runtime:
@@ -1795,9 +1796,15 @@ async def validate_once(
                     external_provider=provider_owned_tools,
                     # What the agent's install can import: its folder, or the project above
                     # it, shared code included. A tool outside that is not this agent's.
-                    source=_runtime_component(source.resolve(), folder)
-                    if folder
-                    else source,
+                    source=(
+                        _runtime_component(
+                            source.resolve(),
+                            folder,
+                            python_project=not javascript_runtime(contract),
+                        )
+                        if folder
+                        else source
+                    ),
                 )
                 rejected = {
                     item.tool: item.reason
@@ -1939,9 +1946,16 @@ async def validate_once(
             async def check_setup(scenario, invariants, against=None):
                 try:
                     await check_setup_once(scenario, invariants, against, in_place)
-                except Exception:
+                except Exception as exc:
                     if not in_place:
                         raise
+                    why = outbound.redact_outbound_text(
+                        f"{type(exc).__name__}: {exc}"
+                    ).splitlines()[0][:300]
+                    print(
+                        f"runtime validation: in-place check failed, retrying with a full restart: {why}",
+                        flush=True,
+                    )
                     await check_setup_once(scenario, invariants, against, False)
 
             from .local_certified_runtime import LocalCertifiedSink

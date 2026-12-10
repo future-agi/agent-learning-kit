@@ -62,6 +62,7 @@ def materialize_config_resources(
     directories,
     secrets,
     addresses,
+    world_parts=None,
     *,
     protected_names=(),
 ):
@@ -69,8 +70,11 @@ def materialize_config_resources(
     import json
 
     from .contract import validate_runtime_resource_paths
+    from .world_roles import WORLD_DATABASE_PARTS
 
     validate_runtime_resource_paths(config_files, directories)
+    part_tokens = {f"{{{{{name}}}}}": name for name in WORLD_DATABASE_PARTS}
+    parts = world_parts or {}
     root = root.resolve()
     rendered = {}
     environment = {}
@@ -92,18 +96,22 @@ def materialize_config_resources(
         supplied = {
             name: name
             for name, value in resource.values.items()
-            if value != "{{WORLD_DATABASE_URL}}"
+            if "{{WORLD_" not in value
             and name not in protected
             and secrets.get(name)
         }
         values = {
-            name: addresses.get(name, value)
-            if value == "{{WORLD_DATABASE_URL}}"
-            else value
+            name: (
+                addresses.get(name, value)
+                if value == "{{WORLD_DATABASE_URL}}"
+                else parts.get(part_tokens[value], value)
+                if value in part_tokens
+                else value
+            )
             for name, value in resource.values.items()
             if name not in supplied
         }
-        if "{{WORLD_DATABASE_URL}}" in values.values():
+        if any("{{WORLD_" in value for value in values.values()):
             raise OSError("runtime config database address missing")
         for name, alias in {**supplied, **resource.secret_aliases}.items():
             value = secrets.get(alias)

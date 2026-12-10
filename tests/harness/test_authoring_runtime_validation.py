@@ -1767,7 +1767,9 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     assert calls == ["provision", "reset", "close"]
 
 
-def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None):
+def _validate_with_stubs(
+    tmp_path, monkeypatch, *, runtime=None, certified=None, allow_db_clones=True, on_reset=None
+):
     """validate_once over a generic voice contract with every collaborator stubbed; the clones made."""
     from fi.alk.harness import (
         action_certification,
@@ -1801,11 +1803,14 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             return [SimpleNamespace(endpoints={}, world_index=0)]
 
         async def clone_world_database(self, runtime, name):
+            if not allow_db_clones:
+                return None
             clones.append(name)
             return runtime
 
         async def reset(self, *args, **kwargs):
-            pass
+            if on_reset is not None:
+                on_reset(*args, **kwargs)
 
         async def close(self, **kwargs):
             pass
@@ -1849,7 +1854,11 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
     for module, name, value in (
         (authoring_runtime_validation, "_database_lanes", lambda: 3),
         (authoring_runtime_validation, "_world_isolation_status", lambda output: None),
-        (authoring_runtime_validation, "world_state_digest", lambda world: "baseline"),
+        (
+            authoring_runtime_validation,
+            "world_state_digest",
+            lambda world, *, source_only: "baseline",
+        ),
         (
             authoring_runtime_validation,
             "_GeneratedWorldActionAdapter",
@@ -1982,6 +1991,32 @@ def test_drivable_tools_error_warns_and_does_not_fail_validation(tmp_path, monke
     assert not stale.exists()
 
 
+def test_in_place_setup_check_failure_logs_and_retries_with_full_restart(
+    tmp_path, monkeypatch, capsys
+):
+    reset_calls: list[bool] = []
+    failed_once = {"done": False}
+
+    def on_reset(*args, keep_processes=False, **kwargs):
+        reset_calls.append(bool(keep_processes))
+        if keep_processes and not failed_once["done"]:
+            failed_once["done"] = True
+            raise RuntimeError("database is being accessed by other users")
+
+    _validate_with_stubs(
+        tmp_path, monkeypatch, allow_db_clones=False, on_reset=on_reset
+    )
+
+    out = capsys.readouterr().out
+    assert (
+        "runtime validation: in-place check failed, retrying with a full restart: "
+        "RuntimeError: database is being accessed by other users"
+    ) in out
+    # First in-place setup reset raised, immediately retried with keep_processes=False.
+    first_true = reset_calls.index(True)
+    assert reset_calls[first_true + 1] is False
+
+
 @pytest.mark.parametrize(
     ("project", "reads"),
     [
@@ -2013,6 +2048,19 @@ def test_voice_certification_reads_the_whole_source_without_a_folder(tmp_path, m
     _validate_with_stubs(tmp_path, monkeypatch, certified=certified)
 
     assert [call["source"] for call in certified] == [tmp_path]
+
+
+def test_javascript_certification_keeps_subfolder_even_with_root_pyproject(tmp_path, monkeypatch):
+    (tmp_path / "apps" / "server").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='polyglot'\nversion='0'\n")
+    from fi.alk.harness.contract import Runtime
+
+    folder = Runtime(language="node", source_subfolder="apps/server", workdir="apps/server")
+    certified: list = []
+
+    _validate_with_stubs(tmp_path, monkeypatch, runtime=folder, certified=certified)
+
+    assert [call["source"] for call in certified] == [(tmp_path / "apps" / "server").resolve()]
 
 
 def _stub_local_validation(tmp_path, monkeypatch, check_invariants, fixed_user=False):
