@@ -1444,13 +1444,18 @@ def test_release_gate_allows_zero_tool_passthrough_and_refuses_unbound_prefix_to
     assert refused_multi.value.code == "compose_agent_tools_unbound"
 
 
-def test_validation_stdio_plan_refuses_start_outside_root(tmp_path: Path) -> None:
+def test_validation_stdio_plan_leaves_outside_root_untouched_and_records_limitation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from fi.alk.harness import authoring_runtime_validation as arv
+    from fi.alk.harness import certification
     from fi.alk.harness.bundle_author_v2 import (
         _SOURCE_PROCESS_WRAPPER,
-        BundleAuthorError,
         _with_validation_stdio_plan,
     )
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.certification import CheckStatus
 
     source = tmp_path / "source"
     source.mkdir()
@@ -1480,12 +1485,77 @@ def test_validation_stdio_plan_refuses_start_outside_root(tmp_path: Path) -> Non
         assert result == (proc,)
         assert STDIO_PLAN_ENV not in result[0].environment
 
-    # With .mcp.json outside root (via `cd ..` or symlink): refuse loudly.
+    # Case 4b: http/sse-only .mcp.json outside root -> untouched, no error, no stdio warning.
+    http_only = {"mcpServers": {"docs": {"type": "http", "url": "http://docs.local/mcp"}}}
+    (outside / ".mcp.json").write_text(json.dumps(http_only), encoding="utf-8")
+    (sibling / ".mcp.json").write_text(json.dumps(http_only), encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        for folder in ("../outside", "linked"):
+            proc = _proc(folder)
+            result = _with_validation_stdio_plan([proc], control_service="agent", source=source)
+            assert result == (proc,)
+            assert STDIO_PLAN_ENV not in result[0].environment
+    assert "could not be stubbed" not in caplog.text
+
+    # Case 4: stdio .mcp.json outside root (cd .. or symlink) -> untouched, warning logged, limitation recorded.
     (outside / ".mcp.json").write_text(json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8")
     (sibling / ".mcp.json").write_text(json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8")
-    for folder in ("../outside", "linked"):
-        with pytest.raises(BundleAuthorError, match="stdio_validation_start_outside_root"):
-            _with_validation_stdio_plan([_proc(folder)], control_service="agent", source=source)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        for folder in ("../outside", "linked"):
+            proc = _proc(folder)
+            result = _with_validation_stdio_plan([proc], control_service="agent", source=source)
+            assert result == (proc,)
+            assert STDIO_PLAN_ENV not in result[0].environment
+    assert "could not be stubbed" in caplog.text
+
+    captured: dict[str, Any] = {}
+
+    class _Store:
+        def __init__(self, _job):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(fingerprint="sha256:" + "b" * 64, engine="none")
+
+        def read_world_ir(self):
+            return SimpleNamespace(fingerprint="sha256:" + "c" * 64)
+
+        def write_runtime_evidence(self, evidence):
+            captured["evidence"] = evidence
+
+        def write_tool_certification(self, _report):
+            pass
+
+        def write_action_certification(self, _report):
+            pass
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", _Store)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text("{}", encoding="utf-8")
+    manifest = SimpleNamespace(
+        provenance=SimpleNamespace(source_digest="a" * 64),
+        digest="sha256:" + "d" * 64,
+        runtime=SimpleNamespace(control_service="agent"),
+        processes=(_proc("linked"),),
+    )
+    arv._write_runtime_evidence(
+        job=SimpleNamespace(),
+        authoring=authoring,
+        manifest=manifest,
+        source=source,
+        count=1,
+        external_provider=False,
+        tool_report=SimpleNamespace(certified_or_runtime_only=1, total=1),
+        action_report=SimpleNamespace(passed=1, certified=1, executable=1, total=1),
+        reset_equivalence=CheckStatus.PASSED,
+        world_isolation=CheckStatus.NOT_APPLICABLE,
+        chat_ingress=CheckStatus.PASSED,
+    )
+    assert any(
+        "outside the source root" in item for item in captured["evidence"].limitations
+    )
 
 
 def test_validate_once_passes_runtime_validation_flag_for_full_lane(

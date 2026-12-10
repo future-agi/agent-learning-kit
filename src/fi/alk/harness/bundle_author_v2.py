@@ -7581,9 +7581,16 @@ def _with_validation_stdio_plan(
                 continue
             start = (root / folder).resolve()
             if not start.is_relative_to(root):
-                raise BundleAuthorError(
-                    f"stdio_validation_start_outside_root: {process.name} start folder {start} is outside {root}"
-                )
+                if plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None:
+                    logger.warning(
+                        "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
+                        config_file,
+                        process.name,
+                        start,
+                        root,
+                    )
+                updated.append(process)
+                continue
             relative = start.relative_to(root) / MCP_CONFIG_FILE
             stdio = plan_stdio_servers(
                 start, (), (), config_path=relative.as_posix()

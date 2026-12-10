@@ -176,6 +176,7 @@ def _write_runtime_evidence(
     job,
     authoring: Path,
     manifest,
+    source: Path | None = None,
     count: int,
     external_provider: bool,
     tool_report,
@@ -301,7 +302,12 @@ def _write_runtime_evidence(
                 "declared tables were not compared for proof runs no one tool wrote in: "
                 + "; ".join(skipped)
             )
-    from .mcp_stdio_plan import STDIO_VALIDATION_ENV
+    from .mcp_stdio_plan import (
+        MCP_CONFIG_FILE,
+        STDIO_PLAN_ENV,
+        STDIO_VALIDATION_ENV,
+        plan_stdio_servers,
+    )
 
     if any(
         getattr(process, "environment", {}).get(STDIO_VALIDATION_ENV) == "1"
@@ -310,6 +316,28 @@ def _write_runtime_evidence(
         limitations.append(
             "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
         )
+    elif source is not None:
+        from .bundle_author_v2 import _unwrapped_start
+
+        control_service = getattr(getattr(manifest, "runtime", None), "control_service", None)
+        for process in getattr(manifest, "processes", ()) or ():
+            if (
+                getattr(process, "name", None) == control_service
+                and STDIO_PLAN_ENV not in getattr(process, "environment", {})
+            ):
+                root = (source / process.working_directory).resolve()
+                _, folder = _unwrapped_start(list(process.run_command))
+                config_file = root / folder / MCP_CONFIG_FILE
+                if config_file.exists() or config_file.is_symlink():
+                    start = (root / folder).resolve()
+                    if (
+                        not start.is_relative_to(root)
+                        and plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
+                        is not None
+                    ):
+                        limitations.append(
+                            "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
+                        )
     scenarios = authoring / "scenarios"
     if not scenarios.exists():
         scenarios = authoring / "scenario"
@@ -2156,6 +2184,7 @@ async def validate_once(
                         job=job,
                         authoring=authoring,
                         manifest=manifest,
+                        source=source,
                         count=len(scenarios),
                         external_provider=True,
                         tool_report=tool_report,
@@ -2501,6 +2530,7 @@ async def validate_once(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
+                    source=source,
                     count=len(scenarios),
                     external_provider=False,
                     tool_report=tool_report,
