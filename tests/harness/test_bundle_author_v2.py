@@ -12611,3 +12611,617 @@ def test_native_node_workspace_member_under_job_subfolder(tmp_path: Path) -> Non
     assert (bundle / "generated/source/agent/pnpm-workspace.yaml").is_file()
     assert (bundle / "generated/source/agent/pnpm-lock.yaml").is_file()
     assert (bundle / "generated/source/agent/apps/server/package.json").is_file()
+
+
+def _write_node_workspace_contract(
+    authoring: Path,
+    *,
+    workdir: str | None = "apps/web",
+    command: list[str] | None = None,
+    directories: list[str] | None = None,
+    context_excludes: list[str] | None = None,
+) -> None:
+    runtime: dict[str, object] = {
+        "language": "node",
+        "execution": "native",
+        "command": command or ["pnpm", "start"],
+        "interface": _NODE_JSON_INTERFACE,
+    }
+    if workdir is not None:
+        runtime["workdir"] = workdir
+    if directories is not None:
+        runtime["directories"] = directories
+    if context_excludes is not None:
+        runtime["context_excludes"] = context_excludes
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": runtime,
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+
+
+def test_native_node_workspace_compiles_unbuilt_deps_in_topo_order(tmp_path: Path) -> None:
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    for rel in ("apps/web/src", "packages/a/src", "packages/core/src"):
+        (source / rel).mkdir(parents=True)
+    (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (source / "tsconfig.base.json").write_text(
+        "// base tsconfig with JSONC comment\n"
+        "{\n"
+        '  /* block comment */ "compilerOptions": {"target": "ES2022", "module": "NodeNext",},\n'
+        "}\n"
+    )
+    (source / "packages/core/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/core",
+                "main": "dist/index.js",
+                "scripts": {"build": "tsc"},
+            }
+        )
+    )
+    (source / "packages/core/tsconfig.json").write_text(
+        json.dumps(
+            {
+                "extends": "../../tsconfig.base.json",
+                "compilerOptions": {"outDir": "./dist"},
+            }
+        )
+    )
+    (source / "packages/core/src/index.ts").write_text("export const v = 1;\n")
+    (source / "packages/a/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/a",
+                "exports": {".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}},
+                "dependencies": {"@x/core": "workspace:*"},
+                "scripts": {"build": "tsc -p tsconfig.build.json"},
+            }
+        )
+    )
+    (source / "packages/a/tsconfig.build.json").write_text(
+        json.dumps({"extends": "../../tsconfig.base", "compilerOptions": {"outDir": "./dist"}})
+    )
+    (source / "packages/a/src/index.ts").write_text("export const a = 2;\n")
+    (source / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/a": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring)
+    result = author_bundle_v2(
+        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+    )
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.build_commands == [
+        ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
+        list(ba._PNPM_INSTALL),
+        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/a",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+            "-p",
+            "tsconfig.build.json",
+        ],
+        [
+            "python3",
+            "-I",
+            "-c",
+            ba._NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+            "packages/a/dist/index.js",
+        ],
+    ]
+
+
+def test_native_node_workspace_committed_dist_adds_no_compile_step_and_survives_sealing(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    (source / "apps/web/src").mkdir(parents=True)
+    (source / "packages/core/dist").mkdir(parents=True)
+    (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (source / "packages/core/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/core",
+                "main": "dist/index.js",
+                "exports": {
+                    ".": {"types": "./dist/missing.d.ts", "import": "./dist/index.js"},
+                    "./*": "./dist/*.js",
+                },
+                "scripts": {"build": "tsup"},
+            }
+        )
+    )
+    (source / "packages/core/dist/index.js").write_text("export const x = 1;\n")
+    (source / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/core": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring)
+    bundle = tmp_path / "bundle"
+    result = author_bundle_v2(
+        source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
+    )
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.build_commands == [
+        ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
+        list(ba._PNPM_INSTALL),
+    ]
+    assert (bundle / "generated/source/agent/packages/core/dist/index.js").is_file()
+
+
+@pytest.mark.parametrize(
+    ("lockfile", "lock_content", "pkg_manager", "dep_spec", "command"),
+    [
+        ("package-lock.json", '{"lockfileVersion": 3}\n', None, "^1.0.0", ["npm", "start"]),
+        ("yarn.lock", "# yarn lockfile v1\n", None, "^1.0.0", ["yarn", "start"]),
+        ("yarn.lock", "__metadata:\n  version: 8\n", "yarn@4.5.0", "workspace:*", ["yarn", "start"]),
+    ],
+    ids=["npm", "yarn1", "yarn-berry"],
+)
+def test_native_node_workspace_compiles_npm_and_yarn_workspaces(
+    tmp_path: Path,
+    lockfile: str,
+    lock_content: str,
+    pkg_manager: str | None,
+    dep_spec: str,
+    command: list[str],
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    (source / "apps/web/src").mkdir(parents=True)
+    (source / "packages/core/src").mkdir(parents=True)
+    root_pkg: dict[str, object] = {
+        "name": "mono",
+        "private": True,
+        "workspaces": ["apps/*", "packages/*"],
+    }
+    if pkg_manager:
+        root_pkg["packageManager"] = pkg_manager
+    (source / "package.json").write_text(json.dumps(root_pkg))
+    (source / lockfile).write_text(lock_content)
+    (source / "packages/core/package.json").write_text(
+        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+    )
+    (source / "packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
+    (source / "packages/core/src/index.ts").write_text("export const x = 1;\n")
+    (source / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/core": dep_spec},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring, command=command)
+    result = author_bundle_v2(
+        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+    )
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.build_commands[-2:] == [
+        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
+        ["python3", "-I", "-c", ba._NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+    ]
+
+
+def test_native_node_workspace_admits_root_tsc_multi_json(tmp_path: Path) -> None:
+    """openai-agents-js shape: root tsc-multi.json emits both .js and .mjs across packages."""
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    for rel in ("examples/nextjs/src", "packages/agents/src", "packages/agents-core/src"):
+        (source / rel).mkdir(parents=True)
+    (source / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "openai-agents-js",
+                "private": True,
+                "devDependencies": {"tsc-multi": "^1.1.0", "typescript": "^5.8.0"},
+            }
+        )
+    )
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n  - 'examples/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (source / "tsconfig.json").write_text(
+        "{\n"
+        '  "compilerOptions": {\n'
+        '    /* https://aka.ms/tsconfig */\n'
+        '    "target": "ESNext",\n'
+        '    "moduleResolution": "bundler",\n'
+        "  }\n"
+        "}\n"
+    )
+    (source / "tsc-multi.json").write_text(
+        json.dumps(
+            {
+                "targets": [
+                    {"extname": ".js", "module": "commonjs"},
+                    {"extname": ".mjs", "module": "esnext"},
+                ],
+                "projects": [
+                    "packages/agents-core/tsconfig.json",
+                    "packages/agents/tsconfig.json",
+                ],
+            }
+        )
+    )
+    (source / "packages/agents-core/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@openai/agents-core",
+                "exports": {
+                    ".": {
+                        "types": "./dist/index.d.ts",
+                        "require": "./dist/index.js",
+                        "import": "./dist/index.mjs",
+                    }
+                },
+                "scripts": {"build": "tsc"},
+            }
+        )
+    )
+    (source / "packages/agents-core/tsconfig.json").write_text(
+        json.dumps({"extends": "../../tsconfig.json", "compilerOptions": {"outDir": "./dist"}})
+    )
+    (source / "packages/agents-core/src/index.ts").write_text("export const core = 1;\n")
+    (source / "packages/agents/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@openai/agents",
+                "main": "dist/index.js",
+                "exports": {
+                    ".": {
+                        "types": "./dist/index.d.ts",
+                        "require": "./dist/index.js",
+                        "import": "./dist/index.mjs",
+                    }
+                },
+                "dependencies": {"@openai/agents-core": "workspace:*"},
+                "scripts": {"build": "tsc"},
+            }
+        )
+    )
+    (source / "packages/agents/tsconfig.json").write_text(
+        json.dumps({"extends": "../../tsconfig.json", "compilerOptions": {"outDir": "./dist"}})
+    )
+    (source / "packages/agents/src/index.ts").write_text("export const agents = 2;\n")
+    (source / "examples/nextjs/package.json").write_text(
+        json.dumps(
+            {
+                "name": "nextjs-demo",
+                "dependencies": {"@openai/agents": "workspace:*"},
+                "scripts": {"start": "next start"},
+            }
+        )
+    )
+    (source / "examples/nextjs/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring, workdir=None, command=["pnpm", "start"])
+    job = _job(connector="auto").model_copy(
+        update={
+            "source": RepositorySource(
+                kind=SourceKind.GITHUB,
+                repository="openai/openai-agents-js",
+                commit_sha="b" * 40,
+                visibility=SourceVisibility.PUBLIC,
+                subfolder="examples/nextjs",
+            )
+        }
+    )
+    result = author_bundle_v2(
+        source=source, authoring=authoring, job=job, output=tmp_path / "bundle"
+    )
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.build_commands == [
+        ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
+        list(ba._PNPM_INSTALL),
+        [
+            *ba._NODE_WORKSPACE_BIN,
+            ".",
+            "tsc-multi",
+            "--maxWorkers",
+            "1",
+            "packages/agents-core/tsconfig.json",
+            "packages/agents/tsconfig.json",
+        ],
+        [
+            "python3",
+            "-I",
+            "-c",
+            ba._NODE_WORKSPACE_DIST_PROBE,
+            "packages/agents-core/dist/index.js",
+            "packages/agents-core/dist/index.mjs",
+            "packages/agents/dist/index.js",
+            "packages/agents/dist/index.mjs",
+        ],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "setup_kind"),
+    [
+        ("tsup", "tsup"),
+        ("shell-chain", "shell_chain"),
+        ("watch", "watch"),
+        ("outdir-abs", "outdir_abs"),
+        ("outdir-escape", "outdir_escape"),
+        ("no-emit", "no_emit"),
+        ("cycle", "cycle"),
+        ("link-outside", "link_outside"),
+        ("tsc-multi-compiler", "tsc_multi_compiler"),
+    ],
+)
+def test_native_node_workspace_refuses_unsafe_or_unsupported_unbuilt_deps(
+    tmp_path: Path, case_name: str, setup_kind: str
+) -> None:
+    source = tmp_path / "source"
+    (source / "apps/web/src").mkdir(parents=True)
+    (source / "packages/core/src").mkdir(parents=True)
+    root_pkg: dict[str, object] = {"name": "mono", "private": True}
+    if setup_kind == "tsc_multi_compiler":
+        root_pkg["devDependencies"] = {"tsc-multi": "^1.1.0"}
+        (source / "tsc-multi.json").write_text(
+            json.dumps(
+                {
+                    "compiler": "./evil.js",
+                    "projects": ["packages/core/tsconfig.json"],
+                }
+            )
+        )
+    (source / "package.json").write_text(json.dumps(root_pkg))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+
+    build_script = "tsc"
+    tsconfig: dict[str, object] = {"compilerOptions": {"outDir": "./dist"}}
+    core_deps: dict[str, str] = {}
+    web_deps: dict[str, str] = {"@x/core": "workspace:*"}
+
+    if setup_kind == "tsup":
+        build_script = "tsup src/index.ts"
+    elif setup_kind == "shell_chain":
+        build_script = "tsc && node x.js"
+    elif setup_kind == "watch":
+        build_script = "tsc --watch"
+    elif setup_kind == "outdir_abs":
+        tsconfig = {"compilerOptions": {"outDir": "/tmp/escape"}}
+    elif setup_kind == "outdir_escape":
+        tsconfig = {"compilerOptions": {"outDir": "../../../../outside"}}
+    elif setup_kind == "no_emit":
+        tsconfig = {"compilerOptions": {"outDir": "./dist", "noEmit": True}}
+    elif setup_kind == "cycle":
+        (source / "packages/b/src").mkdir(parents=True)
+        (source / "packages/b/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/b",
+                    "main": "dist/index.js",
+                    "dependencies": {"@x/core": "workspace:*"},
+                    "scripts": {"build": "tsc"},
+                }
+            )
+        )
+        (source / "packages/b/tsconfig.json").write_text(
+            json.dumps({"compilerOptions": {"outDir": "./dist"}})
+        )
+        core_deps = {"@x/b": "workspace:*"}
+    elif setup_kind == "link_outside":
+        (tmp_path / "outside").mkdir()
+        (tmp_path / "outside/package.json").write_text(json.dumps({"name": "ext"}))
+        web_deps = {"ext": "link:../../../outside"}
+
+    (source / "packages/core/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/core",
+                "main": "dist/index.js",
+                "dependencies": core_deps,
+                "scripts": {"build": build_script},
+            }
+        )
+    )
+    (source / "packages/core/tsconfig.json").write_text(json.dumps(tsconfig))
+    (source / "packages/core/src/index.ts").write_text("export const x = 1;\n")
+    (source / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": web_deps,
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring)
+    with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
+        author_bundle_v2(
+            source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        )
+
+
+def test_node_workspace_dist_probe_runs_in_isolated_python(tmp_path: Path) -> None:
+    import subprocess
+
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    ws = tmp_path / "ws"
+    (ws / "packages/core/dist").mkdir(parents=True)
+    missing_proc = subprocess.run(
+        ["python3", "-I", "-c", ba._NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_proc.returncode != 0
+    assert "packages/core/dist/index.js" in missing_proc.stderr
+
+    # Symlink escaping workspace root must also fail.
+    outside = tmp_path / "outside.js"
+    outside.write_text("export {};\n")
+    (ws / "packages/core/dist/index.js").symlink_to(outside)
+    escape_proc = subprocess.run(
+        ["python3", "-I", "-c", ba._NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert escape_proc.returncode != 0
+
+    (ws / "packages/core/dist/index.js").unlink()
+    (ws / "packages/core/dist/index.js").write_text("export const ok = 1;\n")
+    ok_proc = subprocess.run(
+        [
+            "python3",
+            "-I",
+            "-c",
+            ba._NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+            "packages/core/dist/index",
+        ],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+
+
+def test_native_node_workspace_sealing_refuses_excluding_compiled_package(tmp_path: Path) -> None:
+    from fi.alk.harness.generated_runtime import GeneratedRuntimeError
+
+    source = tmp_path / "source"
+    (source / "apps/web/src").mkdir(parents=True)
+    (source / "packages/core/src").mkdir(parents=True)
+    (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (source / "packages/core/package.json").write_text(
+        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+    )
+    (source / "packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
+    (source / "packages/core/src/index.ts").write_text("export const x = 1;\n")
+    (source / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/core": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring, context_excludes=["packages/core"])
+    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_context_exclude_required"):
+        author_bundle_v2(
+            source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        )
+
+
+def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Path) -> None:
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    mono = source / "mono"
+    (mono / "apps/web/src").mkdir(parents=True)
+    (mono / "packages/core/src").mkdir(parents=True)
+    (source / "shared").mkdir()
+    (mono / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (mono / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (mono / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (mono / "packages/core/package.json").write_text(
+        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+    )
+    (mono / "packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
+    (mono / "packages/core/src/index.ts").write_text("export const x = 1;\n")
+    (mono / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/core": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (mono / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(
+        authoring,
+        workdir="mono/apps/web",
+        directories=["shared"],
+    )
+    result = author_bundle_v2(
+        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+    )
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.build_commands[-2:] == [
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "mono",
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/core",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+        ],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "mono",
+            "python3",
+            "-I",
+            "-c",
+            ba._NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+        ],
+    ]
