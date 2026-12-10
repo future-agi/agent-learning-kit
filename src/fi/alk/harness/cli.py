@@ -1339,6 +1339,7 @@ async def _auto_stages(
     from fi.simulate.runtime.events import CanonicalEvent
 
     from .events import BufferedEventSink, EventOutbox
+    from .job import SourceKind
 
     (destination / "job.json").write_text(
         job.model_dump_json(indent=2) + "\n", encoding="utf-8"
