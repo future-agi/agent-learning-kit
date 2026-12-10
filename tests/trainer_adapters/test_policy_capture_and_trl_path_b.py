@@ -768,3 +768,77 @@ def test_path_b_rollout_func_uses_trainer_num_generations_and_repeated_prompts(
         assert started[-1] == {"tasks": ["t1", "t2"], "trials": 2}
         assert batch_inferred["rewards"] == [0.1, 0.3, 0.2, 0.4]
         assert batch_inferred["completion_ids"] == [[10], [11], [20], [21]]
+
+
+def test_make_path_b_rollout_func_forwards_sdk_options_without_typeerror(
+    mock_vllm: _MockVLLMServer,
+) -> None:
+    from fi.alk.trainer_adapters.policy_capture import make_path_b_rollout_func
+
+    class _Transport:
+        def __init__(self, proxy: PolicyCaptureProxy) -> None:
+            self.proxy = proxy
+            self.requests: list[tuple[str, str, dict[str, str], Any]] = []
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            json_body: Any = None,
+        ) -> tuple[int, Any]:
+            self.requests.append((method, url, dict(headers), json_body))
+            if method == "POST" and url.endswith("/runs"):
+                _post_json(
+                    self.proxy.base_url,
+                    "/fi/ep-sdk-opts-1/1/v1/chat/completions",
+                    {"model": "qwen-7b", "messages": []},
+                    headers={"Authorization": f"Bearer {self.proxy.inbound_api_key}"},
+                )
+                return 201, {"run_id": "run-sdk-opts-1", "state": "queued"}
+            if (
+                method == "GET"
+                and url.endswith("/runs/run-sdk-opts-1/episodes?limit=500&offset=0")
+            ):
+                return 200, {
+                    "run_id": "run-sdk-opts-1",
+                    "state": "completed",
+                    "episodes": [
+                        {
+                            "episode_id": "ep-sdk-opts-1",
+                            "attempt_number": 1,
+                            "reward": 1.0,
+                            "grading": {"status": "graded"},
+                        }
+                    ],
+                }
+            raise AssertionError(f"unexpected request {method} {url}")
+
+        def stream(self, *args: Any, **kwargs: Any) -> Iterator[tuple[str, str]]:
+            raise AssertionError("unused")
+
+    with PolicyCaptureProxy(
+        mock_vllm.url, public_url="https://tunnel.example"
+    ) as proxy:
+        transport = _Transport(proxy)
+        rollout_fn = make_path_b_rollout_func(
+            "retail@retail_base",
+            proxy=proxy,
+            poll_interval=0.0,
+            sdk_options={
+                "idempotency_key": "idem-path-b-1",
+                "base_url": "https://rl.example/simulate/api/rl/v1",
+            },
+            api_key="k",
+            secret_key="s",
+            transport=transport,
+        )
+        batch = rollout_fn(["task-a"])
+
+    assert transport.requests[0][0] == "POST"
+    assert transport.requests[0][2]["Idempotency-Key"] == "idem-path-b-1"
+    assert transport.requests[1][0] == "GET"
+    assert batch["rewards"] == [1.0]
+    assert batch["completion_ids"] == [[101, 102]]
+    assert batch["env_mask"] == [[1, 1]]

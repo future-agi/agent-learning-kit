@@ -907,6 +907,19 @@ def make_path_b_rollout_func(
             "policy_api_key must be provided when proxy is None"
         )
     options = dict(sdk_options or {})
+    effective_base_url = base_url if base_url is not None else options.get("base_url")
+    effective_api_key = api_key if api_key is not None else options.get("api_key")
+    effective_secret_key = (
+        secret_key if secret_key is not None else options.get("secret_key")
+    )
+    effective_transport = (
+        transport if transport is not None else options.get("transport")
+    )
+    start_run_options = {
+        k: v
+        for k, v in options.items()
+        if k not in {"base_url", "api_key", "secret_key", "transport"}
+    }
 
     def rollout_func(
         prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
@@ -951,11 +964,11 @@ def make_path_b_rollout_func(
                 policy_url_mode=url_mode,
                 tasks=unique_tasks,
                 trials=effective_trials,
-                base_url=base_url,
-                api_key=api_key,
-                secret_key=secret_key,
-                transport=transport,
-                **options,
+                base_url=effective_base_url,
+                api_key=effective_api_key,
+                secret_key=effective_secret_key,
+                transport=effective_transport,
+                **start_run_options,
             )
         run_id = str(run["run_id"])
         deadline = time.monotonic() + timeout
@@ -965,11 +978,10 @@ def make_path_b_rollout_func(
             else:
                 resp = sdk.run_episodes(
                     run_id,
-                    base_url=base_url,
-                    api_key=api_key,
-                    secret_key=secret_key,
-                    transport=transport,
-                    **options,
+                    base_url=effective_base_url,
+                    api_key=effective_api_key,
+                    secret_key=effective_secret_key,
+                    transport=effective_transport,
                 )
             state = str(resp.get("state") or resp.get("status") or "").lower()
             if state in _TERMINAL_RUN_STATES or resp.get("done") is True:
