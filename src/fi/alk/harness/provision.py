@@ -40,7 +40,9 @@ from .compose_security import (
     _FILE_REFUSALS_KEY,
     _HARNESS_KEYS,
     _MODEL_FILES_KEY,
+    _covers,
     _env_file_paths,
+    _folders_shown_on_docker_host,
     _inside_source,
     _validate_compose_security,
 )
@@ -3043,27 +3045,11 @@ def start_runtime(
     trace_volume = ""
     trace_destination = ""
     if trace_path is not None:
-        trace = Path(trace_path).expanduser().resolve()
-        trace.parent.mkdir(parents=True, exist_ok=True)
-        # The submitted runtime commonly runs as a non-root UID that is unrelated to the
-        # sandbox runner's UID. Mounting a root-owned result directory and asking that worker to
-        # create the trace file makes otherwise-successful tools fail with PermissionError in
-        # agents that trace synchronously. Pre-create only the job-owned file and make that file
-        # writable across the container boundary; the surrounding artifact tree stays private.
-        trace.touch(exist_ok=True)
-        trace.chmod(0o666)
-        # Mount only this scenario's result folder. Agents that support the generic harness trace
-        # seam write semantic/model-facing tool events here; agents that do not simply ignore the
-        # variable and the backend proxy remains the fallback evidence source.
-        trace_arguments, trace_volume = _runtime_trace_mount(trace)
+        trace_arguments, trace_volume, trace_settings, trace_destination = (
+            _runtime_trace_settings(Path(trace_path))
+        )
         arguments.extend(trace_arguments)
-        trace_destination = str(trace)
-        container_trace = f"/run/harness-trace/{trace.name}"
-        # HARNESS_AGENT_TOOL_TRACE is the runtime-level contract. Keep the shorter historical
-        # name as a compatibility alias for submitted agents that already adopted it; both point
-        # at the same mounted file, so evidence is still collected exactly once.
-        injected["HARNESS_AGENT_TOOL_TRACE"] = container_trace
-        injected["HARNESS_TOOL_TRACE"] = container_trace
+        injected.update(trace_settings)
     # Credential paths in a repository env file name host files. Mount them into a stable,
     # read-only container location and replace only the path value; never copy or persist the
     # credential contents in harness artifacts.
@@ -3071,7 +3057,7 @@ def start_runtime(
     for name, source, target in _runtime_credential_mounts(
         service_environment, service_config
     ):
-        arguments.extend(("--volume", f"{source}:{target}:ro"))
+        arguments.extend(_credential_volume(source, target))
         injected[name] = target
         mounted_credentials.add(name)
     # Dockerfile/generated runtimes may not declare credential variables in their image or
@@ -3093,7 +3079,7 @@ def start_runtime(
         if not valid or source is None:
             raise ProvisionError(f"job-scoped credential file unavailable: {name}")
         target = f"/run/harness-secrets/{name.lower()}"
-        arguments.extend(("--volume", f"{source.resolve()}:{target}:ro"))
+        arguments.extend(_credential_volume(source.resolve(), target))
         injected[name] = target
         mounted_credentials.add(name)
     google_path = injected.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
@@ -3116,7 +3102,7 @@ def start_runtime(
                 "readable JSON credential file"
             )
         google_target = f"/run/harness-secrets/{google_source.name}"
-        arguments.extend(("--volume", f"{google_source.resolve()}:{google_target}:ro"))
+        arguments.extend(_credential_volume(google_source.resolve(), google_target))
         injected["GOOGLE_APPLICATION_CREDENTIALS"] = google_target
     # Compose does not consistently replace a service-declared environment value when ``run -e
     # NAME`` only inherits it from the client process. Pin ALK-owned, non-secret routing values
@@ -3312,14 +3298,16 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
         )
         or "[]"
     )
-    for mount in mounts:
-        destination = Path(str(mount.get("Destination") or ""))
-        if not destination.is_absolute():
-            continue
-        try:
-            relative = trace.parent.relative_to(destination)
-        except ValueError:
-            continue
+    covering = [
+        (Path(str(mount.get("Destination") or "")), mount)
+        for mount in mounts
+        if isinstance(mount, dict)
+        and str(mount.get("Destination") or "").startswith("/")
+        and _covers(str(Path(str(mount["Destination"]))), str(trace.parent))
+    ]
+    # The deepest mount over the folder is the one the runner writes through.
+    for destination, mount in sorted(covering, key=lambda item: -len(str(item[0])))[:1]:
+        relative = trace.parent.relative_to(destination)
         kind = str(mount.get("Type") or "")
         if kind == "volume" and mount.get("Name"):
             # ``docker compose run`` does not accept ``--mount`` and ``--volume`` cannot select
@@ -3355,8 +3343,53 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
         if kind == "bind" and mount.get("Source"):
             source = Path(str(mount["Source"])) / relative
             return ["--volume", f"{source}:/run/harness-trace"], ""
-    # Local Docker execution has no outer runner mount to translate.
-    return ["--volume", f"{trace.parent}:/run/harness-trace"], ""
+    # No runner mount places the folder on the Docker host, which could read the path as another
+    # folder. The trace is optional: leave it out and keep the backend proxy as the evidence.
+    logger.info("tool trace not mounted: the runner's mounts do not place its folder")
+    return [], ""
+
+
+def _runtime_trace_settings(
+    trace_path: Path,
+) -> tuple[list[str], str, dict[str, str], str]:
+    """The tool trace's mount, exchange volume, variables and kept path for one runtime start;
+    all empty when the trace cannot be mounted."""
+    trace = trace_path.expanduser().resolve()
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    # The submitted runtime commonly runs as a non-root UID that is unrelated to the
+    # sandbox runner's UID. Mounting a root-owned result directory and asking that worker to
+    # create the trace file makes otherwise-successful tools fail with PermissionError in
+    # agents that trace synchronously. Pre-create only the job-owned file and make that file
+    # writable across the container boundary; the surrounding artifact tree stays private.
+    trace.touch(exist_ok=True)
+    trace.chmod(0o666)
+    # Mount only this scenario's result folder. Agents that support the generic harness trace
+    # seam write semantic/model-facing tool events here; agents that do not simply ignore the
+    # variable and the backend proxy remains the fallback evidence source.
+    arguments, volume = _runtime_trace_mount(trace)
+    if not arguments:
+        return [], "", {}, ""
+    container_trace = f"/run/harness-trace/{trace.name}"
+    # HARNESS_AGENT_TOOL_TRACE is the runtime-level contract. Keep the shorter historical
+    # name as a compatibility alias for submitted agents that already adopted it; both point
+    # at the same mounted file, so evidence is still collected exactly once.
+    settings = {
+        "HARNESS_AGENT_TOOL_TRACE": container_trace,
+        "HARNESS_TOOL_TRACE": container_trace,
+    }
+    return arguments, volume, settings, str(trace)
+
+
+def _credential_volume(source: Path | str, target: str) -> list[str]:
+    """A read-only bind of one credential file the harness mounts at runtime start. Where the
+    harness runs in a container, Docker reads the source on its own host, so the file's folder
+    must be shown at the same path there."""
+    folder = os.path.dirname(os.path.abspath(os.fspath(source)))
+    if not _folders_shown_on_docker_host((folder,)):
+        raise ProvisionError(
+            "a credential file the harness mounts is not at the same path on the Docker host"
+        )
+    return ["--volume", f"{source}:{target}:ro"]
 
 
 def _attach_runner_network(
