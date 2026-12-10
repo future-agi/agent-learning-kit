@@ -20,7 +20,12 @@ from concurrent.futures import wait
 from typing import Any
 
 from .contract import AgentContract
-from .run.conversation import after_unwritten_opening, customer_opens, customer_stage
+from .run.conversation import (
+    _spoke,
+    after_unwritten_opening,
+    customer_opens,
+    customer_stage,
+)
 from .scenario import Scenario
 
 
@@ -102,7 +107,7 @@ class StageCustomer:
         if self._unwritten_opening is not None:
             heard = after_unwritten_opening(self._unwritten_opening, heard)
             self._unwritten_opening = None
-        return self._run(self._stage.say(heard)).text.strip()
+        return _spoke(self._run(self._stage.say(heard))).strip()
 
     def close(self) -> None:
         """Stop the Stage, then the loop and its thread. Safe to call again, and after a failed open."""

@@ -39,7 +39,7 @@ from .tools import (
     RESULT,
     settle_proposal,
 )
-from .workspace import Modality, load_design, open_design, output_problem
+from .workspace import DESIGN, Modality, load_design, open_design, output_problem
 
 _NUDGES = 3
 _ROUNDS = 6
@@ -179,6 +179,38 @@ async def _design(args: argparse.Namespace) -> int:
         else None
     )
     try:
+        container_image = None
+        if args.container_image is not None:
+            from pydantic import ValidationError
+
+            from ..container_image.models import (
+                ContainerImageError,
+                ContainerImageInspection,
+            )
+            from ..container_image.world_builder import (
+                prepare_container_image_workspace,
+            )
+
+            try:
+                container_image = ContainerImageInspection.model_validate_json(
+                    Path(args.container_image).read_bytes()
+                )
+            except (OSError, ValidationError) as exc:
+                raise ReleaseError(
+                    "container_image_invalid",
+                    f"Cannot read container image inspection {args.container_image}: {exc}",
+                ) from exc
+            if not (workspace / DESIGN).is_file():
+                try:
+                    prepare_container_image_workspace(
+                        container_image,
+                        workspace,
+                        name=args.name,
+                        modality=args.modality or "chat",
+                        scenario_count=args.scenario_count,
+                    )
+                except ContainerImageError as exc:
+                    raise ReleaseError(exc.code, exc.detail) from exc
         receipt = None
         if args.reviewed_receipt is not None:
             if args.reviewed_receipt.resolve().is_relative_to(workspace.resolve()):
@@ -230,6 +262,7 @@ async def _design(args: argparse.Namespace) -> int:
                 postgres_dsn=lambda: args.postgres_dsn,
                 output=output,
                 view_proof=view_proof,
+                container_image=container_image,
             )
             async with stage:
                 await stage.say(message, on_event=_shown)
@@ -282,6 +315,12 @@ def _parser() -> argparse.ArgumentParser:
     requirements.add_argument("--requirements-file")
     run.add_argument("--template-environment")
     run.add_argument("--template-suite")
+    run.add_argument(
+        "--container-image",
+        type=Path,
+        default=None,
+        help="canonical ContainerImageInspection JSON file to design from",
+    )
     run.add_argument("--modality", choices=get_args(Modality), default=None)
     run.add_argument("--documents", help="a folder of the person's documents")
     run.add_argument("--scenario-count", type=int, default=10)

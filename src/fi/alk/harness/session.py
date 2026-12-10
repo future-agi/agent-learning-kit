@@ -22,12 +22,13 @@ import contextlib
 import logging
 import os
 import sys
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..providers.agent import _redact
+from ..providers.agent import _redact_text
 from . import spend
 from .live import Channel, carrying, folded_in
 from .backends import (
@@ -283,6 +284,10 @@ class Stage:
         self._backend = backend
         # None follows the process-wide setting, read when each message is sent.
         self._idle_retries = idle_retries
+        # Local validation can advance without a provider message. Monotonic, actual work only.
+        self.tool_progress_at: Callable[[], float] | None = None
+        # Replaying a turn is unsafe while its local work is still running or unwinding.
+        self.idle_retry_allowed: Callable[[], bool] | None = None
         # Whether this stage's turns are echoed to the run's conversation channel.
         self._overheard = overheard
         self._session: HarnessSession | None = None
@@ -385,46 +390,11 @@ class Stage:
         idle_bound = self._spec.idle_timeout_seconds or STAGE_IDLE_TIMEOUT_SECONDS
         loop = asyncio.get_running_loop()
         if sys.version_info < (3, 11):
+            # Python 3.10 reads the stream through _idle_replies_310, which bounds idle time without
+            # cancelling this task. The in-task watcher loop below is the 3.11+ path.
             replies = _idle_replies_310(replies, idle_bound, self.name)
-        try:
-            while True:
-                if sys.version_info >= (3, 11):
-                    # The next reply is awaited in this task, so the model's own context stays one context. A watcher stops it
-                    # once the bound passes with nobody asked; while a person is asked, it waits on. The task is read before
-                    # each wait: a generator may be stepped by another task than the one that began it.
-                    task = asyncio.current_task()
-                    expired = False
-
-                    def expire(task: asyncio.Task[Any] | None = task) -> None:
-                        nonlocal watcher, expired
-                        if _ASKING:
-                            watcher = loop.call_later(idle_bound, expire)
-                            return
-                        expired = True
-                        if task is not None:
-                            task.cancel()
-
-                    watcher = loop.call_later(idle_bound, expire)
-                    try:
-                        received = await replies.__anext__()
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.CancelledError as exc:
-                        self._record_interrupted_usage()
-                        if not expired:
-                            raise
-                        # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
-                        if task is not None and hasattr(task, "uncancel"):
-                            task.uncancel()
-                            # Cancelled from outside as well: that cancel stands, never read as an idle stage.
-                            if task.cancelling() > 0:
-                                raise
-                        raise StageIdleTimeout(
-                            f"{self.name or 'model'} produced no event for {idle_bound:g}s"
-                        ) from exc
-                    finally:
-                        watcher.cancel()
-                else:
+            try:
+                while True:
                     try:
                         received = await replies.__anext__()
                     except StopAsyncIteration:
@@ -432,19 +402,73 @@ class Stage:
                     except (asyncio.CancelledError, StageIdleTimeout):
                         self._record_interrupted_usage()
                         raise
-                for event in self._events(received, turn):
-                    # Which stage this came from, stamped once here rather than by every caller,
-                    # so a front end showing several stages can tell them apart.
-                    event.detail.setdefault("stage", self.name)
-                    turn.events.append(event)
-                    if self._overheard:
-                        self.channel.record(
-                            event.kind, event.text, tool=event.tool, **event.detail
-                        )
-                    yield event
-        finally:
-            if sys.version_info < (3, 11):
+                    for event in self._events(received, turn):
+                        # Stamped with its stage, as in the loop below.
+                        event.detail.setdefault("stage", self.name)
+                        turn.events.append(event)
+                        if self._overheard:
+                            self.channel.record(
+                                event.kind, event.text, tool=event.tool, **event.detail
+                            )
+                        yield event
+            finally:
                 await replies.aclose()
+            self.history.append(turn)
+            return
+        while True:
+            # The next reply is awaited in this task, so the model's own context stays one context. A watcher stops it
+            # once the bound passes with nobody asked; while a person is asked, it waits on. The task is read before
+            # each wait: a generator may be stepped by another task than the one that began it.
+            task = asyncio.current_task()
+            expired = False
+            waiting_since = time.monotonic()
+
+            def expire(
+                task: asyncio.Task[Any] | None = task, waiting_since: float = waiting_since
+            ) -> None:
+                nonlocal watcher, expired
+                if _ASKING:
+                    watcher = loop.call_later(idle_bound, expire)
+                    return
+                progress = self.tool_progress_at() if self.tool_progress_at else 0.0
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, progress))
+                if remaining > 0:
+                    watcher = loop.call_later(remaining, expire)
+                    return
+                expired = True
+                if task is not None:
+                    task.cancel()
+
+            watcher = loop.call_later(idle_bound, expire)
+            try:
+                received = await replies.__anext__()
+            except StopAsyncIteration:
+                break
+            except asyncio.CancelledError as exc:
+                self._record_interrupted_usage()
+                if not expired:
+                    raise
+                # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
+                if task is not None and hasattr(task, "uncancel"):
+                    task.uncancel()
+                    # Cancelled from outside as well: that cancel stands, never read as an idle stage.
+                    if task.cancelling() > 0:
+                        raise
+                raise StageIdleTimeout(
+                    f"{self.name or 'model'} produced no event for {idle_bound:g}s"
+                ) from exc
+            finally:
+                watcher.cancel()
+            for event in self._events(received, turn):
+                # Which stage this came from, stamped once here rather than by every caller,
+                # so a front end showing several stages can tell them apart.
+                event.detail.setdefault("stage", self.name)
+                turn.events.append(event)
+                if self._overheard:
+                    self.channel.record(
+                        event.kind, event.text, tool=event.tool, **event.detail
+                    )
+                yield event
         self.history.append(turn)
 
     def _record_interrupted_usage(self) -> None:
@@ -517,7 +541,7 @@ class Stage:
             events = [
                 Event(
                     RESULT,
-                    text=_shown(_redact(received.text)),
+                    text=_shown(_redact_text(received.text, [], [])),
                     detail={
                         "is_error": received.is_error,
                         "call_id": received.id,
@@ -585,7 +609,9 @@ class Stage:
                         on_event(event)
                 return self.history[-1]
             except StageIdleTimeout:
-                if attempt >= retries:
+                if attempt >= retries or (
+                    self.idle_retry_allowed is not None and not self.idle_retry_allowed()
+                ):
                     raise
                 # A timed-out receive has been cancelled and the provider session may still be
                 # waiting on a dead stream.  Reusing it can only reproduce the dead stream.

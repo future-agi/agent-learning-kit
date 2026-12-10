@@ -46,6 +46,8 @@ class ScenarioEvidence(BaseModel):
     transcript_path: str | None = None
     recording_paths: list[str] = Field(default_factory=list)
     tool_trace_path: str | None = None
+    visual_timeline_path: str | None = None
+    screenshot_paths: list[str] = Field(default_factory=list)
 
 
 class ArtifactManifest(BaseModel):
@@ -84,6 +86,7 @@ _TERMINAL_STATUSES = {
     "finished",
     "gave-up",
     "ran-out-of-turns",
+    "simulator-failed",
 }
 
 
@@ -240,6 +243,24 @@ def _scenario_evidence(root: Path) -> list[ScenarioEvidence]:
         ) and not recordings:
             raise ArtifactIntegrityError(f"recording_evidence_missing: {scenario}")
 
+        visual_dir = result_path.parent / "visual"
+        visual_video = visual_dir / "recording.webm"
+        if visual_video.is_file() and visual_video.stat().st_size > 0:
+            rel_video = visual_video.relative_to(root).as_posix()
+            if rel_video not in recordings:
+                recordings.append(rel_video)
+        visual_timeline = visual_dir / "timeline.json"
+        frames_dir = visual_dir / "frames"
+        screenshots = (
+            sorted(
+                f.relative_to(root).as_posix()
+                for f in frames_dir.iterdir()
+                if f.is_file() and f.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"}
+            )
+            if frames_dir.is_dir()
+            else []
+        )
+
         tool_trace = result_path.parent / "agent-tool-calls.jsonl"
         evidence.append(
             ScenarioEvidence(
@@ -257,6 +278,12 @@ def _scenario_evidence(root: Path) -> list[ScenarioEvidence]:
                     if tool_trace.is_file()
                     else None
                 ),
+                visual_timeline_path=(
+                    visual_timeline.relative_to(root).as_posix()
+                    if visual_timeline.is_file()
+                    else None
+                ),
+                screenshot_paths=screenshots,
             )
         )
     return evidence
@@ -282,8 +309,12 @@ def _kind(path: Path) -> str:
         return "transcript"
     if path.name == "agent-tool-calls.jsonl":
         return "tool_trace"
-    if path.suffix.lower() in {".wav", ".mp3", ".ogg", ".webm", ".m4a"}:
+    if path.suffix.lower() in {".wav", ".mp3", ".ogg", ".webm", ".m4a", ".mp4"}:
         return "recording"
+    if path.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"}:
+        return "screenshot"
+    if path.name == "timeline.json":
+        return "visual_timeline"
     if path.name == "harness-events.jsonl":
         return "event_stream"
     return "artifact"

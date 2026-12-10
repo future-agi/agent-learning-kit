@@ -1026,6 +1026,7 @@ def _runtime(workspace: Path, *, state=None, control_only=True) -> HostedChatRun
     runtime._nudge = None
     runtime._from_platform = False
     runtime._last_progress, runtime._idle_turns, runtime._opened_with = None, 0, None
+    runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: (False, False)
     runtime._after_saved = lambda: None
     runtime.handled = []
@@ -1105,13 +1106,95 @@ def test_opening_the_builder_installs_an_accepted_seed(tmp_path, monkeypatch):
     assert runtime.order == ["after_saved", "open"]
 
 
-def test_a_seed_without_the_marker_is_not_used(tmp_path, monkeypatch):
-    runtime = _builder(tmp_path, monkeypatch, marker=False)
-    runtime._what_exists = HostedChatRuntime._what_exists.__get__(runtime)
+def test_builder_waits_for_controller_acceptance(tmp_path, monkeypatch, capsys):
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+    waits = []
 
-    assert _open(runtime).contract is None
+    def controller_accepts(_seconds):
+        waits.append(True)
+        assert not runtime._seed_taken
+        assert not runtime.order  # No model stage may open while acceptance is pending.
+        assert not (runtime.workspace / SEED_RESULT).exists()
+        assert seed_contract.accept_seed(_seed_path(tmp_path), runtime.workspace) is None
 
-    assert not (tmp_path / "authoring" / "contract.json").exists()
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_accepts)
+    assert _open(runtime).contract is not None
+    assert waits == [True]
+    assert _outcome(tmp_path) == {"seed": "used", "differs": []}
+    assert "waiting for controller acceptance" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("refuse_start", [False, True], ids=["accepted", "refused"])
+def test_waiting_builder_requires_the_final_starting_check(tmp_path, monkeypatch, refuse_start):
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+    calls = _watch_authoring(monkeypatch)
+    checked = []
+    validate = seed_contract.validate_seed
+
+    def validate_first(path, output):
+        result = validate(path, output)
+        assert result is None
+        checked.append("seed")
+        return result
+
+    def starting_check(*_args):
+        assert checked == ["seed"]
+        checked.append("starting")
+        # The controller has validated the seed, but must not release the waiting builder.
+        assert not _marker(tmp_path).exists()
+        assert not (runtime.workspace / "contract.json").exists()
+        assert not runtime.order
+        if refuse_start:
+            return HarnessFailure(
+                domain=FailureDomain.PLATFORM_SYNC,
+                stage=HarnessStage.UNDERSTANDING_AGENT,
+                code="starting_environment_unavailable",
+                message="The starting environment is unavailable.",
+                retryable=False,
+            )
+        return None
+
+    def controller_runs(_seconds):
+        assert _build(tmp_path, *_seeded(tmp_path)) == (EXIT_REFUSED if refuse_start else 0)
+
+    monkeypatch.setattr(seed_contract, "validate_seed", validate_first)
+    monkeypatch.setattr(authoring_entrypoint, "_starting_environment_failure", starting_check)
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_runs)
+    if refuse_start:
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(runtime)
+        assert not runtime.order
+        assert not (runtime.workspace / "contract.json").exists()
+        assert not (runtime.workspace / SEED_RESULT).exists()
+        assert not _marker(tmp_path).exists()
+        assert json.loads((runtime.workspace / "failure.json").read_text())["code"] == "starting_environment_unavailable"
+        assert calls == []
+    else:
+        assert _open(runtime).contract is not None
+        assert _outcome(tmp_path) == {"seed": "used", "differs": []}
+        assert calls == ["compose", "await"]
+    assert checked == ["seed", "starting"]
+
+
+@pytest.mark.parametrize("stop", ["refused", "canceled", "failed"])
+def test_controller_stop_while_waiting_never_opens_a_reading(tmp_path, monkeypatch, stop):
+    runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
+
+    def controller_stops(_seconds):
+        if stop == "refused":
+            seed_contract.accept_seed(tmp_path / "wrong-path.json", runtime.workspace)
+        else:
+            runtime.client.turn_context["status"] = {"state": stop}
+
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint.time.sleep", controller_stops)
+    with pytest.raises(RuntimeError, match="build stopped"):
+        _open(runtime)
+    assert not runtime.order
+    assert not (runtime.workspace / "contract.json").exists()
+    if stop == "refused":
+        assert json.loads((runtime.workspace / "failure.json").read_text())["code"] == "seed_contract_invalid"
 
 
 @pytest.mark.parametrize("case", ["contract", "failure", "world", "build_over"])
@@ -1142,7 +1225,11 @@ def test_the_seed_is_left_alone_when(tmp_path, monkeypatch, case):
 
         runtime._open_built = built
 
-    _open(runtime)
+    if case in {"failure", "build_over"}:
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(runtime)
+    else:
+        _open(runtime)
 
     if case == "contract":
         assert (workspace / "contract.json").read_bytes() == kept
@@ -1190,26 +1277,26 @@ def _real_world(runtime) -> HostedChatRuntime:
     return runtime
 
 
-def test_a_later_opening_never_installs(tmp_path, monkeypatch):
+def test_acceptance_timeout_never_opens_a_reading_even_after_restart(tmp_path, monkeypatch):
     runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
-    workspace = tmp_path / "authoring"
+    workspace = runtime.workspace
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint._SEED_ACCEPTANCE_TIMEOUT_SECONDS", 0)
 
-    assert _open(runtime).contract is None
-    decided = (workspace / SEED_RESULT).read_bytes()
-    assert json.loads(decided) == {"seed": "not_accepted", "differs": []}
+    with pytest.raises(RuntimeError, match="did not accept"):
+        _open(runtime)
+    assert not runtime.order
+    assert _outcome(tmp_path) == {"seed": "acceptance_timeout", "differs": []}
+    failure = json.loads((workspace / "failure.json").read_text())
+    assert failure["code"] == "seed_acceptance_timeout"
+    assert failure["retryable"] is True
 
-    # The build command's mark lands after the builder's first opening.
+    # A late acceptance cannot turn a timed-out build into an unapproved reading.
     _marker(tmp_path).write_bytes(b"")
-    assert _open(runtime).contract is None
-
+    for opening in (runtime, _restarted(runtime)):
+        with pytest.raises(RuntimeError, match="build stopped"):
+            _open(opening)
     assert not (workspace / "contract.json").exists()
-    assert _marker(tmp_path).is_file()
-    assert (workspace / SEED_RESULT).read_bytes() == decided
-
-    # A new process finds only the file to go by.
-    assert _open(_restarted(runtime)).contract is None
-    assert not (workspace / "contract.json").exists()
-    assert (workspace / SEED_RESULT).read_bytes() == decided
+    assert _outcome(tmp_path) == {"seed": "acceptance_timeout", "differs": []}
 
 
 def _restarted(runtime) -> HostedChatRuntime:
@@ -1306,7 +1393,8 @@ def test_no_outcome_after_a_refusal(tmp_path, monkeypatch):
     )
     (tmp_path / "authoring" / "failure.json").write_text("{}", encoding="utf-8")
 
-    _open(runtime)
+    with pytest.raises(RuntimeError, match="build stopped"):
+        _open(runtime)
 
     assert not (tmp_path / "authoring" / SEED_RESULT).exists()
 
@@ -1489,20 +1577,22 @@ def test_the_outcome_is_written_whole_or_not_at_all(tmp_path, monkeypatch, capsy
     assert (workspace / "contract.json").read_bytes() == installed
 
 
-def test_a_lost_outcome_never_lets_a_reopen_install(tmp_path, monkeypatch):
+def test_a_lost_timeout_outcome_cannot_open_an_unapproved_reading(tmp_path, monkeypatch):
     runtime = _real_world(_builder(tmp_path, monkeypatch, marker=False))
-    workspace = tmp_path / "authoring"
+    workspace = runtime.workspace
+    monkeypatch.setattr("fi.alk.harness.hosted_chat_entrypoint._SEED_ACCEPTANCE_TIMEOUT_SECONDS", 0)
     _result_write_fails(monkeypatch, times=1)
 
-    assert _open(runtime).contract is None
+    with pytest.raises(RuntimeError, match="did not accept"):
+        _open(runtime)
     assert not (workspace / SEED_RESULT).exists()
+    assert (workspace / "failure.json").exists()
 
-    # The build command's mark lands while the reading is under way.
     _marker(tmp_path).write_bytes(b"")
-    assert _open(runtime).contract is None
-
+    with pytest.raises(RuntimeError, match="build stopped"):
+        _open(_restarted(runtime))
     assert not (workspace / "contract.json").exists()
-    assert _outcome(tmp_path) == {"seed": "not_accepted", "differs": []}
+    assert not runtime.order
 
 
 def test_a_restart_after_the_install_says_it_was_used(tmp_path, monkeypatch):

@@ -8,7 +8,7 @@ file imports, provider clients, setting names and tool registrations.
 A candidate imported by another, directly or through files that aren't candidates, is
 part of the importer's agent when the importer's sign is as strong or stronger, unless
 the importer sits in a side folder and the imported file doesn't. Candidates that import
-each other are one agent.
+each other are one agent. A test file is read for what it imports but is never a candidate.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import codecs
 import json
+import keyword
 import logging
 import math
 import os
@@ -36,6 +37,7 @@ from .framework_detection import (
     _has_long_line,
     _is_side_file,
     _is_side_part,
+    _is_test_file,
     _OverBudget,
     _own_modules,
     _read_file,
@@ -44,7 +46,11 @@ from .framework_detection import (
     _Work,
 )
 from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS as _BUILD_IGNORED
-from .credentials import _CONNECTOR_REQUIREMENTS, _LIVEKIT_PROVIDER_CREDENTIALS
+from .credentials import (
+    _CONNECTOR_REQUIREMENTS,
+    _LIVEKIT_PROVIDER_CREDENTIALS,
+    _OS_ENVIRONMENT,
+)
 from .reading_entry import MaskSecrets
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 
@@ -94,7 +100,28 @@ _MODULE_PATH_MAX = 4_096
 _STRENGTH = {"framework": 3, "graph": 2, "agent_py": 1, "client": 0, "model": 0}
 # A file that only talks to a model: listed unless a stronger agent shares its project.
 _WEAKEST = frozenset({"client", "model"})
-_PROJECT_FILES = ("pyproject.toml", "requirements.txt", "setup.py")
+_PYPROJECT = "pyproject.toml"
+_PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
+# The largest pyproject.toml inspected to tell a project manifest from a tool-only config
+# (for example `[tool.pyright]` or `[tool.ruff]` at a monorepo root), and the most bytes of
+# pyproject.toml files inspected in one walk. Past either cap, a pyproject.toml still counts.
+_PYPROJECT_BYTES = 256 * 1024
+_PYPROJECTS_BYTES = 4 * 1024 * 1024
+_PYPROJECT_PROJECT_KEYS = ("project", "build-system")
+_PYPROJECT_PROJECT_TOOLS = frozenset(
+    {
+        "flit",
+        "hatch",
+        "maturin",
+        "meson-python",
+        "pdm",
+        "pixi",
+        "poetry",
+        "rye",
+        "scikit-build",
+        "setuptools",
+    }
+)
 _PACKAGE_FILE = "package.json"
 _TEMPLATES = (".env.example", ".env.sample", ".env.template")
 # The setting names an SDK reads for itself when the code passes no value, so the customer's
@@ -185,19 +212,38 @@ _BUILT_FOLDERS = frozenset({"dist", "build", "static", "vendor", "node_modules"}
 _BUILT_ENDINGS = (".min.js", ".d.ts", ".d.mts", ".d.cts")
 _CONFIG_ENDINGS = tuple(".config" + suffix for suffix in _SCRIPT_SUFFIXES)
 
-_CLIENTS = {
-    ("OpenAI",): "openai",
-    ("AsyncOpenAI",): "openai",
-    ("AzureOpenAI",): "openai",
-    ("Anthropic",): "anthropic",
-    ("AsyncAnthropic",): "anthropic",
-    ("genai", "Client"): "google_genai",
-    ("Mistral",): "mistral",
-    ("cohere", "Client"): "cohere",
-    ("cohere", "ClientV2"): "cohere",
-    ("Groq",): "groq",
-    ("litellm", "completion"): "litellm",
-    ("litellm", "acompletion"): "litellm",
+# Each client's provider, and the key it reads for itself when the code passes no `api_key=`.
+# LiteLLM's key depends on the model, and Azure's client also needs an endpoint and a version,
+# so neither has one here.
+_CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
+    ("OpenAI",): ("openai", ("OPENAI_API_KEY",)),
+    ("AsyncOpenAI",): ("openai", ("OPENAI_API_KEY",)),
+    ("AzureOpenAI",): ("openai", ()),
+    ("Anthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
+    ("AsyncAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
+    # Either name: the credential check offers the two as one choice.
+    ("genai", "Client"): ("google_genai", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    ("Mistral",): ("mistral", ("MISTRAL_API_KEY",)),
+    ("cohere", "Client"): ("cohere", ("CO_API_KEY",)),
+    ("cohere", "ClientV2"): ("cohere", ("CO_API_KEY",)),
+    ("Groq",): ("groq", ("GROQ_API_KEY",)),
+    ("litellm", "completion"): ("litellm", ()),
+    ("litellm", "acompletion"): ("litellm", ()),
+}
+_MODEL_KEYS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("ChatOpenAI",): ("OPENAI_API_KEY",),
+    ("ChatAnthropic",): ("ANTHROPIC_API_KEY",),
+}
+# A client given its key, or put in Vertex AI mode, in its call reads no key for itself.
+_KEY_ARGUMENTS = (["api_key"], ["vertexai"])
+# Either flag, in a template or the code, puts google-genai in Vertex AI mode, where it uses the
+# cloud's credentials and no key.
+_VERTEX_FLAGS = frozenset({"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"})
+_GOOGLE_KEYS = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+# The key a framework's SDK reads for itself with its default model.
+_FRAMEWORK_KEYS = {
+    "openai_agents": ("OPENAI_API_KEY",),
+    "claude_agent_sdk": ("ANTHROPIC_API_KEY",),
 }
 _PROVIDER_MODULES = (
     ("openai",),
@@ -209,7 +255,53 @@ _PROVIDER_MODULES = (
     ("litellm",),
 )
 _TOOL_DECORATORS = frozenset({"tool", "function_tool"})
+# A `tools=[...]` argument, or a module's own `tools` or `TOOLS` list, names its tools.
+_TOOL_LISTS = (["tools"], ["TOOLS"])
+# A row's distinct tool names are counted up to this many, far past any one agent's.
+_TOOLS_COUNTED = 1_000
+_OPENERS = frozenset("([{")
+_CLOSERS = frozenset(")]}")
 _SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
+# Test files, and every file in a test folder: read for what they import, never an agent.
+_TEST_FOLDERS = frozenset({"tests", "test"})
+# Subfolders that hold child/sub-agents belonging to a parent coordinator in the same project.
+_SUB_AGENT_FOLDERS = frozenset({"sub_agents", "subagents", "workers", "crews", "sub_crews"})
+_DELEGATION_CALLS = frozenset(
+    {
+        "create_supervisor",
+        "create_swarm",
+        "create_handoff_tool",
+        "handoff",
+        "as_tool",
+        "AgentTool",
+        "AsyncSubAgent",
+        "CompiledSubAgent",
+        "Crew",
+        "GroupChat",
+        "RoundRobinGroupChat",
+        "SelectorGroupChat",
+        "MagenticOneGroupChat",
+        "Swarm",
+    }
+)
+_DELEGATION_ARGUMENTS = frozenset({"handoffs", "sub_agents", "subagents", "async_subagents"})
+_DELEGATION_CALL_ARGUMENTS = {"Team": "members", "AgentWorkflow": "agents"}
+_TRANSFER_PREFIX = "transfer_to_"
+_GENERIC_ENTRY_NAMES = frozenset({"main.py", "app.py", "server.py"})
+# Plain coordinator/entrypoint filenames that can unite multiple same-project child agents.
+_COORDINATOR_NAMES = frozenset(
+    {
+        "main.py",
+        "app.py",
+        "server.py",
+        "orchestrator.py",
+        "supervisor.py",
+        "coordinator.py",
+        "router.py",
+        "workflow.py",
+        "flow.py",
+    }
+)
 _STRING_PREFIXES = frozenset({"", "r", "u"})
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -276,8 +368,14 @@ class _Facts:
     provider: bool
     clients: tuple[tuple[str, int], ...]
     env: tuple[str, ...]
-    tools: int
+    # Distinct tool names: decorated, or listed in a `tools=` argument or a module's `TOOLS`.
+    tools: tuple[str, ...]
+    # The keys its clients and frameworks read for themselves (`_CLIENTS`, `_FRAMEWORK_KEYS`).
+    keys: tuple[str, ...]
     imports: tuple[tuple[int, tuple[str, ...]], ...]
+    # `graph_id` references (e.g. DeepAgents AsyncSubAgent specs) to sibling langgraph.json graphs.
+    graph_refs: tuple[str, ...] = ()
+    delegates: bool = False
 
 
 @dataclass(frozen=True)
@@ -286,6 +384,7 @@ class _Agent:
     sign: Sign
     side: bool
     subfolder: str
+    absorbed_builds: tuple[tuple[str, str, int], ...] = ()
 
 
 class _Unread(Exception):
@@ -341,10 +440,42 @@ def _held_names(names: Iterable[str]) -> int:
     return sum(_ENTRY + _text(name) for name in names)
 
 
+def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ...]) -> int:
+    return (
+        _ENTRY
+        + _text(folder)
+        + _tuple(len(found))
+        + sum(
+            _tuple(2) + _tuple(len(prefix)) + sum(map(_text, prefix)) + _text(target)
+            for prefix, target in found
+        )
+    )
+
+
+def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
+    import tomllib
+
+    document = tomllib.loads(data.decode("utf-8-sig"))
+    tool = document.get("tool")
+    setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
+    mapping = setuptools.get("package-dir") if isinstance(setuptools, dict) else None
+    if not isinstance(mapping, dict):
+        return ()
+    found: list[tuple[tuple[str, ...], str]] = []
+    for name, folder in list(mapping.items())[:_NAMES_PER_FILE]:
+        if not isinstance(name, str) or not isinstance(folder, str) or folder.startswith("/"):
+            continue
+        target = posixpath.normpath(folder) if folder else "."
+        if target == ".." or target.startswith("../"):
+            continue
+        found.append((tuple(name.split(".")) if name else (), "" if target == "." else target))
+    return tuple(sorted(found, key=lambda pair: -len(pair[0])))
+
+
 def _joined(path: str, facts: _Facts) -> bool:
     """Whether the file counts against `_MAX_JOINED`: it imports something or carries its own
     sign. A graph target isn't known yet when its facts are kept, so it doesn't count."""
-    return bool(facts.imports) or _sign(path, facts, {}) is not None
+    return bool(facts.imports) or bool(facts.graph_refs) or _sign(path, facts, {}) is not None
 
 
 def _join_share(path: str) -> int:
@@ -354,7 +485,7 @@ def _join_share(path: str) -> int:
 def _held_for_join(path: str, facts: _Facts) -> int:
     """What the join will hold for one kept file: its import list, its place in the sorted
     paths and one search's seen set, and, for a file with its own sign, its share."""
-    size = _ENTRY + _tuple(len(facts.imports)) + _JOIN_PER_FILE
+    size = _ENTRY + _tuple(len(facts.imports) + len(facts.graph_refs)) + _JOIN_PER_FILE
     if _sign(path, facts, {}) is not None:
         size += _join_share(path)
     return size
@@ -375,7 +506,8 @@ def _held_facts(path: str, facts: _Facts) -> int:
         )
         if level > _SMALL_INT:
             size += _INT
-    size += _tuple(len(facts.env)) + sum(_text(name) for name in facts.env)
+    for names in (facts.env, facts.tools, facts.keys, facts.graph_refs):
+        size += _tuple(len(names)) + sum(_text(name) for name in names)
     for pairs in (facts.builds, facts.models, facts.clients):
         size += _tuple(len(pairs))
         for name, line in pairs:
@@ -451,6 +583,8 @@ _MAX_EDGES = 5_000_000
 _RESULT_GRACE = 120.0
 
 
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
 # What reading or parsing one file can raise: that file's problem, never the walk's. Anything
 # else is a fault in the kit and reaches the scan's crash path.
 _FILE_ERRORS = (
@@ -492,6 +626,15 @@ def _below(path: str, folder: str) -> str:
 def _is_side_path(path: str) -> bool:
     parts = path.split("/")
     return any(_is_side_part(part) for part in parts[:-1]) or _is_side_file(parts[-1])
+
+
+def _is_test_path(path: str) -> bool:
+    parts = path.split("/")
+    return any(part in _TEST_FOLDERS for part in parts[:-1]) or _is_test_file(parts[-1])
+
+
+def _in_sub_agent_folder(path: str) -> bool:
+    return any(part.lower() in _SUB_AGENT_FOLDERS for part in path.split("/")[:-1])
 
 
 def _is_written_script(path: str) -> bool:
@@ -556,15 +699,53 @@ def _string_value(text: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _fstring_delegates(text: str, work: _Work) -> bool:
+    body = text.lstrip("rRbBuUfF")
+    if "f" not in text[: len(text) - len(body)].lower() or "{" not in body:
+        return False
+    work.charge(len(text))
+    try:
+        fields = [
+            ast.unparse(node.value)
+            for node in ast.walk(ast.parse(text, mode="eval"))
+            if isinstance(node, ast.FormattedValue)
+        ]
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    for field in fields:
+        reader = _OwnReader(work)
+        reader.read(_visible_tokens(field.encode(), work, fstrings=True))
+        if reader.delegates:
+            return True
+    return False
+
+
 class _OwnReader:
     """The scan's pass over one file's tokens, for what the framework reader drops."""
 
-    def __init__(self) -> None:
+    def __init__(self, work: _Work) -> None:
+        self._work = work
         self.imports: dict[tuple[int, tuple[str, ...]], None] = {}
         self.provider = False
         self.clients: dict[str, int] = {}
         self.env: set[str] = set()
-        self.tools = 0
+        self.tools: set[str] = set()
+        self.keys: set[str] = set()
+        self._depth = 0
+        self._indent = 0
+        # The client calls still open, innermost last: the depth inside each one's brackets and
+        # the keys it reads for itself, unless the depths in `_keyed` passed a key argument.
+        self._calls: list[tuple[int, tuple[str, ...]]] = []
+        self._keyed: set[int] = set()
+        self._client_keys: tuple[str, ...] | None = None
+        # The depth inside a tool list being read, or 0.
+        self._tool_list = 0
+        self._decorated = False
+        self.graph_refs: dict[str, None] = {}
+        self.delegates = False
+        self._signatures: list[tuple[int, int, bool]] = []
+        self._named_call: str | None = None
+        self._named_calls: list[tuple[int, str]] = []
 
     def read(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
         prev = ""
@@ -580,22 +761,131 @@ class _OwnReader:
                     token, prev, at_start = self._from_import(tokens), "", False
                     continue
                 if prev not in ("def", "class"):
+                    if text in ("def", "lambda"):
+                        self._signatures.append(
+                            (self._depth, self._depth + (text == "def"), False)
+                        )
                     line = token.start[0]
+                    listed = self._tool_list == self._depth != 0 and prev in (
+                        "[",
+                        "(",
+                        ",",
+                    )
                     parts, token = _chain(token, tokens)
-                    token = self._call(parts, token, tokens, line)
+                    token = self._call(
+                        parts, token, tokens, line, at_start=at_start, listed=listed
+                    )
                     prev, at_start = parts[-1], False
                     continue
+                if self._decorated:
+                    self._tool(text)
+                    self._decorated = False
+            if (
+                token.type == tokenize.STRING
+                and not self.delegates
+                and not self._in_signature()
+                and _fstring_delegates(text, self._work)
+            ):
+                self.delegates = True
+            if token.type == tokenize.STRING and _string_value(text) == "graph_id":
+                nxt = next(tokens, None)
+                while nxt is not None and nxt.type == tokenize.NL:
+                    nxt = next(tokens, None)
+                if nxt is not None and nxt.string == ":":
+                    val = next(tokens, None)
+                    while val is not None and val.type == tokenize.NL:
+                        val = next(tokens, None)
+                    if val is not None and val.type == tokenize.STRING:
+                        ref = _string_value(val.string)
+                        if ref and len(self.graph_refs) < _NAMES_PER_FILE:
+                            self.graph_refs[ref] = None
+                    token, prev, at_start = next(tokens, None), "", False
+                    continue
+                token, prev, at_start = nxt, ":", False
+                continue
             if text == "@" and at_start:
                 parts, token = _chain(next(tokens, None), tokens)
                 if parts and parts[-1] in _TOOL_DECORATORS:
-                    self.tools = min(self.tools + 1, _NAMES_PER_FILE)
+                    self._decorated = True
                 prev, at_start = (parts[-1] if parts else "@"), False
                 continue
             if token.type == tokenize.NEWLINE:
+                self._end_line()
                 prev, at_start = "", True
-            elif token.type not in (tokenize.INDENT, tokenize.DEDENT):
+            elif token.type == tokenize.INDENT:
+                self._indent += 1
+            elif token.type == tokenize.DEDENT:
+                self._indent = max(self._indent - 1, 0)
+            else:
+                self._signature_mark(text)
+                self._bracket(text)
                 prev, at_start = text, text == ";"
             token = next(tokens, None)
+
+    def _tool(self, name: str) -> None:
+        if len(self.tools) < _NAMES_PER_FILE:
+            self.tools.add(name)
+
+    def _in_signature(self) -> bool:
+        return bool(self._signatures) and not self._signatures[-1][2]
+
+    def _signature_mark(self, text: str) -> None:
+        if not self._signatures:
+            return
+        start, params, default = self._signatures[-1]
+        if text == ":" and start == self._depth:
+            self._signatures.pop()
+        elif params == self._depth and (
+            (text == "=" and not default) or (text in (",", *_CLOSERS) and default)
+        ):
+            self._signatures[-1] = (start, params, not default)
+
+    def _bracket(self, text: str) -> None:
+        if text in _OPENERS:
+            self._depth += 1
+            if self._client_keys is not None and text == "(":
+                self._calls.append((self._depth, self._client_keys))
+            self._client_keys = None
+            if self._named_call is not None and text == "(":
+                self._named_calls.append((self._depth, self._named_call))
+            self._named_call = None
+        elif text in _CLOSERS:
+            if self._calls and self._calls[-1][0] == self._depth:
+                self._close_call()
+            if self._named_calls and self._named_calls[-1][0] == self._depth:
+                self._named_calls.pop()
+            if self._tool_list == self._depth:
+                self._tool_list = 0
+            self._depth = max(self._depth - 1, 0)
+
+    def _close_call(self) -> None:
+        depth, keys = self._calls.pop()
+        if depth in self._keyed:
+            self._keyed.discard(depth)
+        else:
+            self.keys.update(keys)
+
+    def _end_line(self) -> None:
+        # Brackets never stay open past a statement's end; a call left open is read as
+        # passing no key.
+        while self._calls:
+            self._close_call()
+        self._keyed.clear()
+        self._client_keys = self._named_call = None
+        self._signatures.clear()
+        self._named_calls.clear()
+        self._depth = self._tool_list = 0
+
+    def _delegation(self, parts: list[str], following: str) -> bool:
+        if self._in_signature():
+            return False
+        if following == "(" and parts[-1] in _DELEGATION_CALLS:
+            return True
+        if following == "=" and self._depth and len(parts) == 1:
+            return parts[0] in _DELEGATION_ARGUMENTS or (
+                self._named_calls[-1:] == [(self._depth, parts[0])]
+            )
+        return parts[-1].startswith(_TRANSFER_PREFIX) and following in ("(", ",", "]", ")")
 
     def _call(
         self,
@@ -603,16 +893,78 @@ class _OwnReader:
         token: tokenize.TokenInfo | None,
         tokens: Iterator[tokenize.TokenInfo],
         line: int,
+        *,
+        at_start: bool,
+        listed: bool,
     ) -> tokenize.TokenInfo | None:
         following = token.string if token is not None else ""
+        if not self.delegates and self._delegation(parts, following):
+            self.delegates = True
+        if following == "=":
+            self._signature_mark(following)
+        if (
+            listed
+            and len(parts) == 1
+            and following in (",", "]", ")")
+            and not keyword.iskeyword(parts[0])
+        ):
+            self._tool(parts[0])
         if following == "(":
-            sdk = _CLIENTS.get(tuple(parts[-2:])) or _CLIENTS.get(tuple(parts[-1:]))
-            if sdk is not None and len(self.clients) < _NAMES_PER_FILE:
-                self.clients.setdefault(sdk, line)
+            self._named_call = _DELEGATION_CALL_ARGUMENTS.get(parts[-1])
+            client = _CLIENTS.get(tuple(parts[-2:])) or _CLIENTS.get(tuple(parts[-1:]))
+            if client is not None:
+                sdk, self._client_keys = client
+                if len(self.clients) < _NAMES_PER_FILE:
+                    self.clients.setdefault(sdk, line)
+            else:
+                self._client_keys = _MODEL_KEYS.get(
+                    tuple(parts[-2:])
+                ) or _MODEL_KEYS.get(tuple(parts[-1:]))
             if parts in _SETTING_CALLS:
+                # `_setting` takes the bracket, so it is counted here.
+                self._depth += 1
                 return self._setting(tokens, (",", ")"))
         elif following == "[" and parts == ["os", "environ"]:
+            self._depth += 1
             return self._setting(tokens, ("]",))
+        elif following == "=" and parts == ["graph_id"]:
+            val = next(tokens, None)
+            while val is not None and val.type == tokenize.NL:
+                val = next(tokens, None)
+            if val is not None and val.type == tokenize.STRING:
+                ref = _string_value(val.string)
+                if ref and len(self.graph_refs) < _NAMES_PER_FILE:
+                    self.graph_refs[ref] = None
+            return val
+        elif following == "=" and parts in _KEY_ARGUMENTS:
+            if self._calls and self._calls[-1][0] == self._depth:
+                value = next(tokens, None)
+                while value is not None and value.type == tokenize.NL:
+                    value = next(tokens, None)
+                if parts == ["api_key"]:
+                    if value is None or value.string not in ("None", '""', "''"):
+                        self._keyed.add(self._depth)
+                elif value is not None and value.string not in (
+                    "False",
+                    "None",
+                    "0",
+                    '""',
+                    "''",
+                ):
+                    self._keyed.add(self._depth)
+                return value
+        elif (
+            following == "="
+            and parts in _TOOL_LISTS
+            and (
+                (self._depth and parts == ["tools"])
+                or (at_start and not self._depth and not self._indent)
+            )
+        ):
+            opener = next(tokens, None)
+            if opener is not None and opener.string in ("[", "("):
+                self._tool_list = self._depth + 1
+            return opener
         return token
 
     def _setting(
@@ -629,6 +981,7 @@ class _OwnReader:
             if (
                 name is not None
                 and _good_env_name(name)
+                and name not in _OS_ENVIRONMENT
                 and len(self.env) < _NAMES_PER_FILE
             ):
                 self.env.add(name)
@@ -704,11 +1057,11 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
     scan = _FileScan(shadowed, frozenset(), work)
     if _scan_file(data, scan, read_uses=True):
         raise _Unread()
-    own = _OwnReader()
+    own = _OwnReader(work)
     with warnings.catch_warnings():
         # On 3.12 `tokenize` and `literal_eval` warn once per `\{`, which floods stderr.
         warnings.simplefilter("ignore")
-        own.read(_visible_tokens(data, work))
+        own.read(_visible_tokens(data, work, fstrings=True))
     builds = sorted(
         (framework, line)
         for (framework, strength), line in scan.found.items()
@@ -727,18 +1080,22 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         ),
         default=0,
     )
+    keys = own.keys.union(
+        *(_FRAMEWORK_KEYS.get(framework, ()) for framework, _ in builds)
+    )
     return _Facts(
         builds=tuple(builds),
         models=tuple(models),
         found_any=bool(scan.found),
         openai_agents=openai_agents,
         provider=own.provider,
-        clients=tuple(
-            sorted(own.clients.items(), key=lambda item: (item[1], item[0]))
-        ),
+        clients=tuple(sorted(own.clients.items(), key=lambda item: (item[1], item[0]))),
         env=tuple(sorted(own.env)),
-        tools=own.tools,
+        tools=tuple(sorted(own.tools)),
+        keys=tuple(sorted(keys)),
         imports=tuple(own.imports),
+        graph_refs=tuple(own.graph_refs) if own.delegates else (),
+        delegates=own.delegates,
     )
 
 
@@ -840,7 +1197,15 @@ def _template_names(data: bytes) -> set[str]:
             # read as a setting with no value.
             continue
         name = match.group(1)
-        if _good_env_name(name) and not _looks_encoded(name) and len(names) < _NAMES_PER_FILE:
+        if name in _VERTEX_FLAGS and value.split(" #", 1)[0].strip().strip(
+            "'\""
+        ).lower() in {"false", "0", "no", "off"}:
+            continue
+        if (
+            _good_env_name(name)
+            and not _looks_encoded(name)
+            and len(names) < _NAMES_PER_FILE
+        ):
             names.add(name)
     return names
 
@@ -849,9 +1214,34 @@ def _script_names(data: bytes) -> set[str]:
     names: set[str] = set()
     for match in _PROCESS_ENV.finditer(data.decode("utf-8")):
         name = next(group for group in match.groups() if group is not None)
-        if _good_env_name(name) and len(names) < _NAMES_PER_FILE:
+        if (
+            _good_env_name(name)
+            and name not in _OS_ENVIRONMENT
+            and len(names) < _NAMES_PER_FILE
+        ):
             names.add(name)
     return names
+
+
+def _is_project_pyproject(data: bytes) -> bool:
+    """Whether ``data`` from a ``pyproject.toml`` declares a Python project rather than only
+    repo-wide tool settings (such as ``[tool.pyright]``, ``[tool.ruff]``, ``[tool.pytest]``, or
+    a ``[tool.uv.workspace]`` root with no ``[project]``). Empty or unreadable files still count
+    as projects so a broken or stub manifest never drops a project's folder."""
+    if not data.strip():
+        return True
+    try:
+        import tomllib
+
+        document = tomllib.loads(data.decode("utf-8-sig"))
+    except (ImportError, ValueError, RecursionError):
+        return True
+    if not isinstance(document, dict) or not document:
+        return True
+    if any(isinstance(document.get(key), dict) for key in _PYPROJECT_PROJECT_KEYS):
+        return True
+    tool = document.get("tool")
+    return isinstance(tool, dict) and any(key in _PYPROJECT_PROJECT_TOOLS for key in tool)
 
 
 class _Projects:
@@ -866,6 +1256,19 @@ class _Projects:
         self._charge = charge
         self._file: dict[str, str | None] = {}
         self._nearest: dict[str, str | None] = {}
+        self._pyproject_bytes = 0
+
+    def _pyproject_is_project(self, path: str) -> bool:
+        if self._pyproject_bytes >= _PYPROJECTS_BYTES:
+            return True
+        try:
+            data = _read_file(path, _PYPROJECT_BYTES + 1)
+        except OSError:
+            return True
+        self._pyproject_bytes += len(data)
+        if len(data) > _PYPROJECT_BYTES:
+            return True
+        return _is_project_pyproject(data)
 
     def file_in(self, folder: str) -> str | None:
         if folder not in self._file:
@@ -873,6 +1276,8 @@ class _Projects:
             for name in self._names:
                 path = os.path.join(self._top, folder, name)
                 if os.path.isfile(path) and not os.path.islink(path):
+                    if name == _PYPROJECT and not self._pyproject_is_project(path):
+                        continue
                     found = name
                     break
             if self._charge is not None:
@@ -902,6 +1307,8 @@ class _Projects:
 
 
 def _sign(path: str, facts: _Facts, graph_files: dict[str, str]) -> Sign | None:
+    if _is_test_path(path):
+        return None
     if facts.builds:
         return "framework"
     if path in graph_files:
@@ -923,10 +1330,13 @@ def _evidence(
     agent_py: bool,
     project: tuple[str, str] | None,
     model: bool = False,
+    absorbed_builds: tuple[tuple[str, str, int], ...] = (),
 ) -> tuple[tuple[str, str, int], ...]:
     found: list[tuple[str, str, int]] = []
     if facts is not None:
         found += [(f"builds {name}", entry, line) for name, line in facts.builds]
+    if not found and absorbed_builds:
+        found += [(f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]]
     if graph is not None:
         found.append(("graph", graph, 0))
     if agent_py:
@@ -1054,7 +1464,13 @@ class _ShadowedNames:
         self._by_project: dict[str, frozenset[str]] = {}
 
     def for_folder(self, folder: str) -> frozenset[str]:
-        project = self._projects.nearest(folder) or ""
+        # An agent in a side folder is listed at its own folder (`_subfolder`), and a build of
+        # that folder reads only the names in it: an example that imports the project's own
+        # package, as a framework's own repository does, builds with the installed one.
+        if folder and any(_is_side_part(part) for part in folder.split("/")):
+            project = folder
+        else:
+            project = self._projects.nearest(folder) or ""
         if project not in self._by_project:
             names = _own_modules(Path(self._top, project) if project else Path(self._top), set())
             if self._charge is not None:
@@ -1081,6 +1497,7 @@ class _Walk:
         self.hazards: dict[str, Hazard] = {} if hazards is None else hazards
         self.facts: dict[str, _Facts] = {}
         self.graphs: dict[str, str] = {}
+        self.graph_by_id: dict[tuple[str, str], str] = {}
         self.templates: dict[str, set[str]] = {}
         self.prompt_paths: list[str] = []
         self.unread = 0
@@ -1101,9 +1518,10 @@ class _Walk:
         # Each kept path, so a resolved import holds the walk's own string, not a copy.
         self._keys: dict[str, str] = {}
         self._edges: dict[str, tuple[str, ...]] = {}
+        self.package_dirs: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {}
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
-        self._owned_by: dict[str, tuple[list[str], int]] = {}
+        self._owned_by: dict[str, tuple[list[str], int, tuple[str, ...]]] = {}
 
     def run(self) -> None:
         # The customer's own code first, then side folders, so tests and examples can't use
@@ -1137,6 +1555,9 @@ class _Walk:
         ):
             self.reader.charge(2 * _SLOT + _text(path))
             self.prompt_paths.append(path)
+        if name == _PYPROJECT:
+            self._keep_package_dirs(folder, full)
+            return
         if not (name.endswith(".py") or name == _LANGGRAPH or name in _TEMPLATES):
             return
         # Every read of one file sits in this one `try`: a file the tokenizer, the JSON
@@ -1144,6 +1565,8 @@ class _Walk:
         # is charged first, so at a cap the walk stops with none of the file kept.
         try:
             data = self.reader.read(full)
+            if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
+                return
             if name.endswith(".py"):
                 self._keep_facts(path, _python_facts(data, self.shadowed.for_folder(folder)))
             elif name == _LANGGRAPH:
@@ -1175,11 +1598,42 @@ class _Walk:
         self._keys[path] = path
         self.joined += joined
 
-    def _keep_graphs(self, path: str, targets: list[str]) -> None:
+    def _keep_graphs(self, path: str, entries: list[tuple[str, str]]) -> None:
+        targets = [target for _, target in entries]
         new = [target for target in dict.fromkeys(targets) if target not in self.graphs]
-        self.reader.charge(sum(_ENTRY + _text(target) + _join_share(target) for target in new))
+        folder = posixpath.dirname(path)
+        new_ids = [
+            (graph_id, target)
+            for graph_id, target in entries
+            if graph_id and (folder, graph_id) not in self.graph_by_id
+        ]
+        self.reader.charge(
+            sum(_ENTRY + _text(target) + _join_share(target) for target in new)
+            + sum(_ENTRY + _text(graph_id) + _text(folder) for graph_id, _ in new_ids)
+        )
         for target in new:
             self.graphs[target] = path
+        for graph_id, target in new_ids:
+            self.graph_by_id.setdefault((folder, graph_id), target)
+
+    def _graph_named(self, path: str, graph_id: str) -> str | None:
+        folder = posixpath.dirname(path)
+        while True:
+            target = self.graph_by_id.get((folder, graph_id))
+            if target is not None or not folder:
+                return target
+            folder = posixpath.dirname(folder)
+
+    def _keep_package_dirs(self, folder: str, full: str) -> None:
+        try:
+            found = _package_dirs(self.reader.read(full))
+            if found:
+                self.reader.charge(_held_package_dirs(folder, found))
+                self.package_dirs[folder] = found
+        except _CapReached:
+            self.stopped = "limit"
+        except (*_FILE_ERRORS, ImportError) as error:
+            logger.info("agent walk: package-dir not read, error=%s", type(error).__name__)
 
     def _keep_template(self, folder: str, names: set[str]) -> None:
         size = _held_names(names)
@@ -1189,14 +1643,14 @@ class _Walk:
         self.templates.setdefault(folder, set()).update(names)
 
     @staticmethod
-    def _graph_targets(folder: str, data: bytes) -> list[str]:
-        """The files a langgraph.json in ``folder`` declares graphs in."""
+    def _graph_targets(folder: str, data: bytes) -> list[tuple[str, str]]:
+        """The (graph_id, file_path) pairs a langgraph.json in ``folder`` declares."""
         document = json.loads(data.decode("utf-8"))
         graphs = document.get("graphs") if isinstance(document, dict) else None
         if not isinstance(graphs, dict):
             return []
-        targets = []
-        for declaration in list(graphs.values())[:_NAMES_PER_FILE]:
+        targets: list[tuple[str, str]] = []
+        for graph_id, declaration in list(graphs.items())[:_NAMES_PER_FILE]:
             if not isinstance(declaration, str) or ":" not in declaration:
                 continue
             file_name = declaration.rsplit(":", 1)[0]
@@ -1204,20 +1658,27 @@ class _Walk:
                 file_name = file_name[2:]
             target = posixpath.normpath(_join(folder, file_name))
             if target not in (".", "..") and not target.startswith(("../", "/")):
-                targets.append(target)
+                targets.append((str(graph_id), target))
         return targets
 
-    def _import_roots(self, folder: str) -> list[str]:
-        """Where an absolute import from ``folder`` is looked for, nearest first: each project
-        at or above it, and its `src`, then the root's. Worked out from the kept links to the
-        nearest project, not kept itself."""
-        roots: list[str] = []
+    def _import_roots(self, folder: str) -> list[tuple[tuple[str, ...], str]]:
+        """Where an absolute import from ``folder`` is looked for, nearest first, each with the
+        package prefix it stands for: each project at or above it, its setuptools
+        `package-dir` folders, itself and its `src`, then the root's. Worked out from the kept
+        links to the nearest project, not kept itself."""
+        roots: list[tuple[tuple[str, ...], str]] = []
         current = self.projects.nearest(folder)
         while current:
-            roots += [current, _join(current, "src")]
+            roots += [*self._mapped_roots(current), ((), current), ((), _join(current, "src"))]
             current = self.projects.nearest(posixpath.dirname(current))
-        roots += ["", "src"]
+        roots += [*self._mapped_roots(""), ((), ""), ((), "src")]
         return roots
+
+    def _mapped_roots(self, project: str) -> list[tuple[tuple[str, ...], str]]:
+        return [
+            (prefix, _join(project, target))
+            for prefix, target in self.package_dirs.get(project, ())
+        ]
 
     def _module_file(self, base: str, parts: tuple[str, ...]) -> str | None:
         stem = _join(base, *parts)
@@ -1231,15 +1692,17 @@ class _Walk:
         if path not in self._edges:
             folder = posixpath.dirname(path)
             found: dict[str, None] = {}
-            roots: list[str] | None = None
+            roots: list[tuple[tuple[str, ...], str]] | None = None
             for level, parts in self.facts[path].imports:
                 target = None
                 if level == 0:
                     if parts:
                         if roots is None:
                             roots = self._import_roots(folder)
-                        for root in roots:
-                            target = self._module_file(root, parts)
+                        for prefix, root in roots:
+                            if parts[: len(prefix)] != prefix:
+                                continue
+                            target = self._module_file(root, parts[len(prefix) :])
                             if target is not None:
                                 break
                 else:
@@ -1252,6 +1715,10 @@ class _Walk:
                         target = self._module_file(base, parts)
                 if target is not None and target != path:
                     found[target] = None
+            for graph_id in self.facts[path].graph_refs:
+                target = self._graph_named(path, graph_id)
+                if target is not None and target != path and target in self.facts:
+                    found[self._keys[target]] = None
             self._edges[path] = tuple(found)
         return self._edges[path]
 
@@ -1281,18 +1748,155 @@ class _Walk:
                 break
         return sorted(reached)
 
-    def _absorbs(self, importer: str, imported: str, signs: dict[str, Sign]) -> bool:
-        return _STRENGTH[signs[importer]] >= _STRENGTH[signs[imported]] and not (
-            _is_side_path(importer) and not _is_side_path(imported)
-        )
+    def _absorbs(
+        self,
+        importer: str,
+        imported: str,
+        signs: dict[str, Sign],
+        *,
+        coordinators: set[str] | None = None,
+        project_of: Callable[[str], str] | None = None,
+    ) -> bool:
+        if _is_side_path(importer) and not _is_side_path(imported):
+            return False
+        if _STRENGTH[signs[importer]] >= _STRENGTH[signs[imported]]:
+            return True
+        if signs[importer] == "graph":
+            return True
+        if (
+            coordinators
+            and importer in coordinators
+            and not _is_side_path(imported)
+            and (project_of or self._project_of)(importer)
+            == (project_of or self._project_of)(imported)
+        ):
+            return True
+        return False
+
+    def _absorbed_builds(
+        self, entry: str, edges: dict[str, list[str]]
+    ) -> tuple[tuple[str, str, int], ...]:
+        facts = self.facts.get(entry)
+        if facts is not None and facts.builds:
+            return ()
+        seen: set[str] = {entry}
+        frontier = list(edges.get(entry, ()))
+        builds: list[tuple[str, str, int]] = []
+        seen_names: set[str] = set()
+        while frontier and len(builds) < 5:
+            next_frontier: list[str] = []
+            for target in frontier:
+                if target in seen:
+                    continue
+                seen.add(target)
+                target_facts = self.facts.get(target)
+                if target_facts is not None:
+                    for name, line in target_facts.builds:
+                        if name not in seen_names:
+                            seen_names.add(name)
+                            builds.append((name, target, line))
+                next_frontier.extend(edges.get(target, ()))
+            frontier = next_frontier
+        return tuple(builds)
 
     def agents(self, signs: dict[str, Sign]) -> list[_Agent]:
-        nodes = sorted(signs)
+        work_signs = dict(signs)
+        coordinators: set[str] = set()
+        side_cache: dict[str, bool] = {}
+        project_cache: dict[str, str] = {}
+
+        def is_side(path: str) -> bool:
+            cached = side_cache.get(path)
+            if cached is None:
+                cached = _is_side_path(path)
+                side_cache[path] = cached
+            return cached
+
+        def project_of(path: str) -> str:
+            cached = project_cache.get(path)
+            if cached is None:
+                cached = self._project_of(path)
+                project_cache[path] = cached
+            return cached
+
+        non_side_strong_per_project: dict[str, int] = {}
+        for path, sign in work_signs.items():
+            if sign not in _WEAKEST and not is_side(path):
+                proj = project_of(path)
+                non_side_strong_per_project[proj] = (
+                    non_side_strong_per_project.get(proj, 0) + 1
+                )
+
+        # Promote plain Python coordinator entrypoints (e.g. main.py, orchestrator.py)
+        # that unite 2+ non-side agents within the same project.
+        multi_projects = {
+            proj for proj, count in non_side_strong_per_project.items() if count >= 2
+        }
+        if multi_projects:
+            for path in sorted(self.facts):
+                if (
+                    path in work_signs
+                    or posixpath.basename(path) not in _COORDINATOR_NAMES
+                    or _is_test_path(path)
+                    or is_side(path)
+                ):
+                    continue
+                facts = self.facts[path]
+                if not facts.imports:
+                    continue
+                proj = project_of(path)
+                if proj not in multi_projects:
+                    continue
+                reached = self._reached(path, work_signs)
+                same_strong = [
+                    target
+                    for target in reached
+                    if not is_side(target)
+                    and project_of(target) == proj
+                    and work_signs[target] not in _WEAKEST
+                ]
+                if len(same_strong) >= 2 and (
+                    posixpath.basename(path) not in _GENERIC_ENTRY_NAMES
+                    or facts.delegates
+                    or any(_in_sub_agent_folder(target) for target in same_strong)
+                ):
+                    work_signs[path] = "agent_py"
+                    coordinators.add(path)
+
+        nodes = sorted(work_signs)
+        for node in nodes:
+            if work_signs[node] not in ("agent_py", "client", "model") or is_side(node):
+                continue
+            reached = self._reached(node, work_signs)
+            if reached:
+                proj = project_of(node)
+                same_strong = [
+                    target
+                    for target in reached
+                    if not is_side(target)
+                    and _STRENGTH[work_signs[target]] > _STRENGTH[work_signs[node]]
+                    and project_of(target) == proj
+                ]
+                if (
+                    (work_signs[node] == "agent_py" and len(same_strong) >= 1)
+                    or len(same_strong) >= 2
+                    or any(_in_sub_agent_folder(target) for target in same_strong)
+                ):
+                    coordinators.add(node)
+
         edges: dict[str, list[str]] = {}
         held = 0
         for node in nodes:
             edges[node] = [
-                target for target in self._reached(node, signs) if self._absorbs(node, target, signs)
+                target
+                for target in self._reached(node, work_signs)
+                if self._absorbs(
+                    node,
+                    target,
+                    work_signs,
+                    coordinators=coordinators,
+                    project_of=project_of,
+                )
             ]
             held += len(edges[node])
             if held > _MAX_EDGES:
@@ -1309,36 +1913,57 @@ class _Walk:
             if component_of[target] != component_of[node]
         }
         entries = [
-            min(members, key=lambda path: (-_STRENGTH[signs[path]], len(path), path))
+            min(
+                members,
+                key=lambda path: (
+                    path not in coordinators,
+                    -_STRENGTH[work_signs[path]],
+                    len(path),
+                    path,
+                ),
+            )
             for number, members in enumerate(components)
             if number not in taken
         ]
         stronger_any: set[str] = set()
         stronger_own: set[str] = set()
-        for path, sign in signs.items():
+        for path, sign in work_signs.items():
             if sign not in _WEAKEST:
-                project = self._project_of(path)
+                project = project_of(path)
                 stronger_any.add(project)
-                if not _is_side_path(path):
+                if not is_side(path):
                     stronger_own.add(project)
+        outside_projects = {
+            self._project_of(path) for path in signs if not _is_side_path(path)
+        }
         kept = []
         for entry in sorted(entries):
             self._in_time()
-            side = _is_side_path(entry)
-            if signs[entry] in _WEAKEST:
-                project = self._project_of(entry)
+            side = is_side(entry)
+            if work_signs[entry] in _WEAKEST and entry not in coordinators:
+                project = project_of(entry)
+                if side and project in outside_projects:
+                    continue
                 if project in (stronger_any if side else stronger_own):
                     continue
             kept.append((entry, side))
         sharing: dict[str, int] = {}
         for other, other_side in kept:
             if not other_side:
-                key = self._project_of(other)
+                key = project_of(other)
                 sharing[key] = sharing.get(key, 0) + 1
         agents = []
         for entry, side in kept:
             self._in_time()
-            agents.append(_Agent(entry, signs[entry], side, self._subfolder(entry, side, sharing)))
+            agents.append(
+                _Agent(
+                    entry,
+                    work_signs[entry],
+                    side,
+                    self._subfolder(entry, side, sharing),
+                    self._absorbed_builds(entry, edges),
+                )
+            )
         return agents
 
     def _project_of(self, path: str) -> str:
@@ -1367,7 +1992,7 @@ class _Walk:
                 for other in listed
                 if other.subfolder != subfolder and _under(other.subfolder, subfolder)
             ]
-        names, tools = self._owned(subfolder, deeper)
+        names, tools, keys = self._owned(subfolder, deeper)
         facts = self.facts.get(agent.entry)
         if facts is not None and not (
             _under(agent.entry, subfolder)
@@ -1376,7 +2001,8 @@ class _Walk:
         ):
             # The entry is always its own row's, even where the folder rule leaves it out.
             names = _first_names((names, facts.env))
-            tools += facts.tools
+            tools += len(facts.tools)
+            keys = tuple(sorted({*keys, *facts.keys}))
         templates = self.templates.get(subfolder, set()) | self.templates.get("", set())
         project_file = self.projects.file_in(subfolder)
         return Candidate(
@@ -1386,7 +2012,11 @@ class _Walk:
             # The subfolder is always the entry's folder or one above it, so the
             # entry's path holds every part of it.
             side=agent.side,
-            builds=tuple(name for name, _ in facts.builds) if facts else (),
+            builds=(
+                tuple(name for name, _ in facts.builds)
+                if facts and facts.builds
+                else tuple(name for name, _, _ in agent.absorbed_builds)
+            ),
             build_may_stop=build_hazard(
                 self.source,
                 subfolder,
@@ -1395,23 +2025,28 @@ class _Walk:
                 hazards=self.hazards,
             ),
             partial=False,
-            env_names=_env_names(names, templates),
+            env_names=_env_names(names, templates, keys),
             tools=tools,
             prompt_files=_prompt_count(self.prompt_paths, subfolder),
             evidence=_evidence(
                 agent.entry,
                 facts,
                 graph=self.graphs.get(agent.entry),
-                agent_py=agent.sign == "agent_py",
+                agent_py=agent.sign == "agent_py"
+                and posixpath.basename(agent.entry) == "agent.py",
                 model=agent.sign == "model",
                 project=(subfolder, project_file) if project_file else None,
+                absorbed_builds=agent.absorbed_builds,
             ),
         )
 
-    def _owned(self, subfolder: str, deeper: list[str]) -> tuple[list[str], int]:
-        """The first setting names and the tool count of the kept files a row at ``subfolder``
-        owns: under it, under none of the ``deeper`` listed folders, and not in a side folder
-        below it. Rows of one folder share one pass over its range of the sorted paths."""
+    def _owned(
+        self, subfolder: str, deeper: list[str]
+    ) -> tuple[list[str], int, tuple[str, ...]]:
+        """The first setting names, the distinct tool names' count and the keys clients read for
+        themselves, of the kept files a row at ``subfolder`` owns: under it, under none of the
+        ``deeper`` listed folders, and not in a side folder below it. Rows of one folder share
+        one pass over its range of the sorted paths. The tool names are let go once counted."""
         if subfolder in self._owned_by:
             return self._owned_by[subfolder]
         if self._sorted is None:
@@ -1419,7 +2054,8 @@ class _Walk:
         paths = self._sorted
         start, end = _range(paths, subfolder)
         names: list[str] = []
-        tools = 0
+        tools: set[str] = set()
+        keys: set[str] = set()
         at = start
         checked = 0
         for skip_start, skip_end in [*sorted(_range(paths, folder) for folder in deeper), (end, end)]:
@@ -1433,10 +2069,13 @@ class _Walk:
                     facts = self.facts[path]
                     if facts.env:
                         names = _first_names((names, facts.env))
-                    tools += facts.tools
+                    if len(tools) < _TOOLS_COUNTED:
+                        tools.update(facts.tools)
+                    keys.update(facts.keys)
             at = max(at, skip_end)
-        self._owned_by[subfolder] = (names, tools)
-        return names, tools
+        owned = (names, min(len(tools), _TOOLS_COUNTED), tuple(sorted(keys)))
+        self._owned_by[subfolder] = owned
+        return owned
 
     def result(self, *, upload: bool) -> WalkResult:
         signs: dict[str, Sign] = {}
@@ -1504,17 +2143,37 @@ def _first_names(groups: Iterable[Iterable[str]]) -> list[str]:
     return kept
 
 
-def _env_names(code: list[str], templates: set[str]) -> tuple[str, ...]:
-    """A row's setting names: the code's first, then a template's that are in `_SDK_SETTINGS`
-    and that the code doesn't read, up to `ENV_NAMES_KEPT`, the most the answer file writes.
-    ``code`` is the code's first names (`_first_names`): when it is short, it is all of them.
+def _env_names(
+    code: list[str], templates: set[str], implied: Iterable[str] = ()
+) -> tuple[str, ...]:
+    """A row's setting names: the code's first, then the names in `_SDK_SETTINGS` the code
+    doesn't read that a template lists or ``implied`` holds, up to `ENV_NAMES_KEPT`, the most
+    the answer file writes. ``code`` is the code's first names (`_first_names`): when it is
+    short, it is all of them. ``implied`` is the keys the row's clients and frameworks read for
+    themselves when the code passes none (`_Facts.keys`), so a key no file names is still asked
+    for, and one the code or a template names is listed once. A Vertex AI flag
+    (`_VERTEX_FLAGS`) in either means google-genai reads no key.
 
     A template adds only SDK names, because a template is free text that can hold pasted
     values, and a name the code reads is listed from the code. Both the walk and
     `describe_entry` build their rows' names here."""
     if len(code) >= ENV_NAMES_KEPT:
         return tuple(code[:ENV_NAMES_KEPT])
-    return (*code, *sorted((templates & _SDK_SETTINGS) - set(code)))[:ENV_NAMES_KEPT]
+    keys = set(implied)
+    if _VERTEX_FLAGS & (templates | set(code)):
+        keys -= _GOOGLE_KEYS
+    sdk = (templates | keys) & _SDK_SETTINGS
+    return (*code, *sorted(sdk - set(code)))[:ENV_NAMES_KEPT]
+
+
+def _tool_count(groups: Iterable[tuple[str, ...]]) -> int:
+    """The distinct tool names in ``groups``, counted up to `_TOOLS_COUNTED`."""
+    seen: set[str] = set()
+    for names in groups:
+        if len(seen) >= _TOOLS_COUNTED:
+            break
+        seen.update(names)
+    return min(len(seen), _TOOLS_COUNTED)
 
 
 def _prompt_count(paths: list[str], subfolder: str) -> int:
@@ -1557,6 +2216,7 @@ def walk_repo(
         # Only finished rows survive a memory error, and the walk has none yet.
         walk.facts.clear()
         walk.graphs.clear()
+        walk.graph_by_id.clear()
         walk.templates.clear()
         walk.prompt_paths.clear()
         logger.warning("agent walk: stopped=memory unread=%d", walk.unread)
@@ -1833,8 +2493,12 @@ def describe_entry(
             source, subfolder, deadline=deadline, clock=clock, hazards=hazards
         ),
         partial=partial,
-        env_names=_env_names(code, reading.templates),
-        tools=sum(found.tools for found in reading.facts.values()),
+        env_names=_env_names(
+            code,
+            reading.templates,
+            {key for found in reading.facts.values() for key in found.keys},
+        ),
+        tools=_tool_count(found.tools for found in reading.facts.values()),
         prompt_files=reading.prompt_files,
         evidence=_evidence(
             entry,

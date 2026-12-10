@@ -9,16 +9,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .job import FailureDomain, HarnessStage
 from .outbound import redact_outbound_text
 
 HARNESS_DIAGNOSTIC_SCHEMA_VERSION = "futureagi.harness-diagnostic.v1"
+
+# Closed patterns indicating local provider selection / missing local credentials (not an upstream outage).
+PROVIDER_UNCONFIGURED = re.compile(
+    r"no_provider_configured|provider.{0,40}\b(?:not|isn't)\b.{0,20}configured|not connected to any AI provider",
+    re.IGNORECASE,
+)
+PROVIDER_CREDENTIALS_MISSING = re.compile(
+    r"Unable to locate credentials|NoCredentialsError",
+    re.IGNORECASE,
+)
 
 
 class RepairOwner(str, Enum):
@@ -64,6 +76,31 @@ class DiagnosticPolicy(BaseModel):
     owner: RepairOwner
     retryable: bool = False
     repair_strategy: str | None = None
+
+
+def normalize_portable_evidence(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Validate and deduplicate portable repo-relative evidence paths."""
+    normalized = []
+    for value in values:
+        path = Path(str(value).strip())
+        if not str(path) or path.is_absolute() or ".." in path.parts:
+            raise ValueError("runtime_repair_evidence_path_must_be_relative")
+        normalized.append(path.as_posix())
+    return tuple(dict.fromkeys(normalized))
+
+
+class UnsupportedTargetRefusal(BaseModel):
+    """Evidence-backed refusal proving a repository target uses an unsupported ingress or transport."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("evidence_paths")
+    @classmethod
+    def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return normalize_portable_evidence(values)
 
 
 _POLICIES = MappingProxyType(
@@ -249,6 +286,16 @@ _POLICIES = MappingProxyType(
         "unsupported_source_construct": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
+        ),
+        "unsupported_chat_ingress": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.UNSUPPORTED,
+            retryable=False,
+        ),
+        "unsupported_voice_transport": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.UNSUPPORTED,
+            retryable=False,
         ),
         "source_data_invariant_violated": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,

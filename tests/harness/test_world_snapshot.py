@@ -31,6 +31,43 @@ def test_internal_tables_are_never_compared():
     assert set(snap.tables) == {"orders"}
 
 
+def test_world_state_digest_source_only_ignores_harness_tables():
+    from fi.alk.harness.world.snapshot import world_state_digest
+
+    class FakeWorld:
+        def __init__(self, tables):
+            self._tables = tables
+
+        def read_only(self):
+            return self
+
+        def state(self):
+            return self._tables
+
+    first = FakeWorld({
+        "orders": [{"id": 1, "status": "open"}],
+        "_alk_tool_trace": [{"action_id": "a1", "at": "2026-01-01T00:00:00Z"}],
+        "harness_seed_sentinel": [{"marker": "ready", "seq": 1}],
+    })
+    second = FakeWorld({
+        "orders": [{"id": 1, "status": "open"}],
+        "_alk_tool_trace": [{"action_id": "a2", "at": "2026-01-01T00:00:05Z"}],
+        "harness_seed_sentinel": [{"marker": "ready", "seq": 2}],
+    })
+    changed_source = FakeWorld({
+        "orders": [{"id": 1, "status": "refunded"}],
+        "_alk_tool_trace": [{"action_id": "a1", "at": "2026-01-01T00:00:00Z"}],
+        "harness_seed_sentinel": [{"marker": "ready", "seq": 1}],
+    })
+
+    assert world_state_digest(first) != world_state_digest(second)
+    assert world_state_digest(first, source_only=True) == world_state_digest(second, source_only=True)
+    assert world_state_digest(first) != world_state_digest(changed_source)
+    assert world_state_digest(first, source_only=True) != world_state_digest(
+        changed_source, source_only=True
+    )
+
+
 def test_a_table_without_a_primary_key_is_skipped_and_named():
     before = from_rows({"audit": ([], [{"line": "a"}]), "orders": (["id"], [])})
     after = from_rows({"audit": ([], [{"line": "a"}, {"line": "b"}]), "orders": (["id"], [])})

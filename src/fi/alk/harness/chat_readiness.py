@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sys
 import time
 from dataclasses import replace
@@ -13,14 +14,23 @@ from uuid import uuid4
 
 from fi._diagnostics import _SECRET_FIELD, sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
+from fi.simulate.agent.wrappers.http import (
+    _SINGLE_STRING_TEMPLATE_HINT,
+    _STRING_TYPE_ERROR_MARKERS,
+)
 
 from .chat_transport import create_chat_wrapper
-from .diagnostics import HarnessDiagnostic
+from .diagnostics import (
+    PROVIDER_CREDENTIALS_MISSING,
+    PROVIDER_UNCONFIGURED,
+    HarnessDiagnostic,
+)
 from .job import FailureCause, HarnessStage
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
 
 logger = logging.getLogger(__name__)
+_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
 
 
 def _chat_target_cause(trace):
@@ -59,6 +69,25 @@ def _failure_code(trace):
         return "chat_ingress_configuration_invalid"
     if status in {401, 403}:
         return "credential_missing"
+    body = f"{trace.get('error') or ''}\n{trace.get('response_excerpt') or ''}"
+    if (
+        status in {502, 503, 504}
+        and stage != "tool_events"
+        and not trace.get("network_error")
+        and (PROVIDER_CREDENTIALS_MISSING.search(body) or PROVIDER_UNCONFIGURED.search(body))
+    ):
+        return "chat_ingress_failed"
+    if (
+        stage != "tool_events"
+        and not trace.get("network_error")
+        and isinstance(status, int)
+        and 500 <= status < 600
+        and any(
+            _MISSING_MODULE_RE.search(str(trace.get(field) or ""))
+            for field in ("error", "response_excerpt")
+        )
+    ):
+        return "chat_ingress_failed"
     if (
         status in {408, 429, 502, 503, 504}
         or trace.get("network_error")
@@ -81,6 +110,23 @@ def _reached_world(call):
         return True
     code = getattr(call, "refusal_code", "") if call.refused else ""
     return code == "world_rule" or (code in _WORKER_LIMIT_REFUSALS and bool(getattr(call, "worker_id", "")))
+
+
+def _enrich_422_detail(trace, detail: str) -> str:
+    if trace.get("status_code") != 422:
+        return detail
+    excerpt = str(trace.get("response_excerpt") or "").strip()
+    if excerpt and detail.strip() == "HTTP target returned status 422":
+        snippet = " ".join(excerpt.split())[:500]
+        detail = f"HTTP target returned status 422: {snippet}"
+    searchable = f"{detail}\n{excerpt}".lower()
+    if (
+        any(marker in searchable for marker in _STRING_TYPE_ERROR_MARKERS)
+        and "{{new_message_content}}" not in detail
+        and "{{user_message}}" not in detail
+    ):
+        detail = f"{detail}. {_SINGLE_STRING_TEMPLATE_HINT}"
+    return detail
 
 
 def _usable_tool_call(call):
@@ -111,6 +157,7 @@ async def probe_chat_ingress(
     scenario_key=None,
     timeout=120.0,
     local_auth_values=None,
+    headers=None,
 ):
     from .authoring_runtime_validation import RuntimeValidationError
 
@@ -140,6 +187,7 @@ async def probe_chat_ingress(
             total_timeout=timeout,
             secret_values=secret_values,
             local_auth_values=local_auth_values,
+            headers=headers,
         )
         response = await wrapper.call(
             AgentInput(
@@ -181,6 +229,7 @@ async def probe_chat_ingress(
                 if not valid_tools
                 else "Chat returned no text or tool calls"
             )
+            detail = _enrich_422_detail(trace, str(detail))
             if code == "chat_ingress_timeout":
                 detail = f"Chat ingress request timed out with a {timeout:g}s deadline"
             excerpt = trace.get("response_excerpt")

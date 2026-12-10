@@ -141,6 +141,8 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     One choice for both, so a contract a reading saves is one the build's gate would keep. A
     generic job read unattended must declare its setup, which takes more turns.
     """
+    from .job import provider_owns_tool_execution
+
     metadata = getattr(job, "metadata", None) if job is not None else None
     metadata = metadata if isinstance(metadata, dict) else {}
     offered = metadata.get("available_evals")
@@ -148,6 +150,7 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     return {
         "available_evals": offered if isinstance(offered, list) else None,
         "require_setup_contract": generic,
+        "provider_owned_tools": job is not None and provider_owns_tool_execution(job),
         "max_turns": 140 if generic else 70,
     }
 
@@ -160,6 +163,7 @@ def open_stage(
     max_turns: int = 70,
     available_evals: list[dict[str, Any]] | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
 ) -> tuple[Stage, Path]:
     """A live understand-the-agent stage, and where it will write."""
     from .compose_integration import runtime_capability_briefing
@@ -185,6 +189,7 @@ def open_stage(
                 scan_root=source.workdir() if source.kind in {"repo", "github"} else None,
                 require_setup_contract=require_setup_contract
                 and source.kind == "repo",
+                provider_owned_tools=provider_owned_tools,
                 subfolder=source.subfolder if source.kind == "repo" else None,
                 provider_owned_state=source.kind == "provider",
                 provider_profile=profile_in_force(source),

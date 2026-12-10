@@ -215,7 +215,11 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python -m pytest -q -rs tests/harness/test_kit_browser_chromium.py | tee chromium.out
+          python -m pytest -q -rs \
+            tests/harness/test_kit_browser_chromium.py \
+            tests/harness/test_browser_desktop_doors.py \
+            tests/harness/test_beyond_sota_cua.py \
+            -k "not desktop" | tee chromium.out
           ! grep -q "skipped" chromium.out
       - name: Show how each browser that failed to start began its output
         if: failure()
@@ -225,6 +229,42 @@ jobs:
           find /tmp/pytest-of-"$(id -un)" -name browser.log -size +0 2>/dev/null | head -n 5 | while read -r log; do
             echo "== $log"; head -n 60 "$log"
           done
+
+  cua-desktop-xvfb:
+    # Real Xvfb + Openbox + xdotool + scrot + headed Chromium desktop CUA tests; fails if anything skips.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install desktop X11 runtime dependencies and Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xauth xdotool scrot wmctrl xclip ffmpeg x11-utils
+          PLAYWRIGHT_VERSION=$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile.hosted)
+          test -n "$PLAYWRIGHT_VERSION"
+          websockets=$(python -c "import tomllib; print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package'] if p['name'] == 'websockets'))")
+          python -m pip install . pytest "websockets==$websockets" "playwright==$PLAYWRIGHT_VERSION"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright" python -m playwright install --with-deps --no-shell chromium
+          chrome=$(find "$RUNNER_TEMP/ms-playwright" -path '*/chrome-linux*/chrome' -type f | head -n 1)
+          test -n "$chrome"
+          echo "ALK_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          "$chrome" --version
+      - name: Run live desktop Xvfb tests, failing if they skip
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs \
+            tests/harness/test_browser_desktop_doors.py \
+            tests/harness/test_browser_desktop_e2e.py \
+            -k "desktop" | tee desktop.out
+          ! grep -q "skipped" desktop.out
 
   clean-install:
     # Install, doctor, the local simulation and the suites that need their own SDK versions. The
@@ -415,6 +455,7 @@ jobs:
           tests/harness/test_process_runtime.py
           tests/harness/test_provider_import.py
           tests/harness/test_provider_drift.py
+          tests/harness/test_provider_binding_cleaning_rule.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
@@ -541,6 +582,8 @@ jobs:
           tests/test_environment_inputs.py
           tests/test_environment_source_transport.py
           tests/episode
+          tests/trainer_adapters
+          tests/test_pydantic_floor.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
@@ -550,3 +593,19 @@ jobs:
           python -m pytest -q -rs tests/harness/test_livekit_reference.py \
             tests/harness/test_livekit_claude_reference.py | tee livekit.out
           ! grep -q "skipped" livekit.out
+
+  before-push-scripts:
+    # The tests of scripts/check_new_tests_in_ci.py and scripts/before_push.py. They build
+    # throwaway git repositories and install nothing. Named here so that CI runs them: the
+    # first of the two scripts fails a change whose new test files no job runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the tests of the before-push scripts
+        run: |
+          python -I scripts/test_check_new_tests_in_ci.py
+          python -I scripts/test_before_push.py

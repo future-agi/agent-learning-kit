@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -62,7 +62,9 @@ class SourceVisibility(str, Enum):
 def is_commit_sha(value: str) -> bool:
     """A full commit SHA: 40 hex characters, either case. The one rule for a GitHub source's
     commit, at intake and on the job, so the two can't drift."""
-    return len(value) == 40 and all(char in "0123456789abcdef" for char in value.lower())
+    return len(value) == 40 and all(
+        char in "0123456789abcdef" for char in value.lower()
+    )
 
 
 class RepositorySource(BaseModel):
@@ -222,6 +224,7 @@ class ProviderExecutionMode(str, Enum):
 
 
 PROVIDER_MANAGED_CONNECTORS = frozenset({"vapi", "retell", "retell_chat"})
+CUA_ENDPOINT = "cua_endpoint"
 
 
 def provider_profile_source(agent: AgentConnection) -> str | None:
@@ -232,7 +235,10 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     connect-only job on a provider-managed connector, and ``None`` when there is none.
     """
     connector = agent.connector.strip().lower()
-    if agent.mode is ProviderExecutionMode.CONNECT_ONLY and connector in {"phone", "livekit"}:
+    if agent.mode is ProviderExecutionMode.CONNECT_ONLY and connector in {
+        "phone",
+        "livekit",
+    }:
         return connector
     if agent.mode is ProviderExecutionMode.PROVIDER_IMPORT or (
         agent.mode is ProviderExecutionMode.CONNECT_ONLY
@@ -240,6 +246,18 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     ):
         return "provider"
     return None
+
+
+def provider_owns_tool_execution(job: Any) -> bool:
+    """Return True when a managed provider connector owns tool execution for ``job``."""
+    agent = getattr(job, "agent", None)
+    return str(
+        getattr(agent, "connector", "") or ""
+    ).strip().lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
+        ProviderExecutionMode.CONNECT_ONLY,
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }
 
 
 class ArtifactLevel(str, Enum):
@@ -381,6 +399,9 @@ class PolicyEndpoint(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     base_url: str = Field(min_length=1)
+    url_mode: Literal["header", "path"] = "header"
+    model: str | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")
     @classmethod
@@ -393,7 +414,9 @@ class PolicyEndpoint(BaseModel):
         """
         target = urlsplit(value)
         if target.scheme != "https" or not target.hostname:
-            raise ValueError("policy_endpoint_not_https: the policy endpoint must be an absolute https URL")
+            raise ValueError(
+                "policy_endpoint_not_https: the policy endpoint must be an absolute https URL"
+            )
         try:
             address = ipaddress.ip_address(target.hostname)
         except ValueError:
@@ -421,21 +444,38 @@ class HarnessJobMetadata(BaseModel):
     # The hosts a controlled run lets the agent reach; absent when the platform does not control its egress.
     egress_allowed_hosts: list[str] | None = None
     actors: ActorsSwitch | None = None
+    # Browser and desktop (computer-use) environment configuration for jobs whose agent needs them.
+    browser_allowed_sites: list[str] | None = None
+    browser_local_world: bool = False
+    desktop_environment: bool | dict[str, Any] | None = None
+    browser_read_only_writes: bool = False
+    browser_host_overrides: dict[str, str] | None = None
+    browser_storage_state: str | None = None
+    browser_viewport: dict[str, int] | None = None
+    browser_first_page: str | None = None
+    surface_works_by: str | None = None
     # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
 
-def actors_switch(metadata: Mapping[str, Any] | None, *, hosted: bool) -> ActorsSwitch | None:
+def actors_switch(
+    metadata: Mapping[str, Any] | None, *, hosted: bool
+) -> ActorsSwitch | None:
     """The job's switch. Absent: off for a hosted job, None (the kit's default, on) for a local one. Malformed: off."""
     if not isinstance(metadata, Mapping) or "actors" not in metadata:
         return ACTORS_OFF if hosted else None
     try:
-        switch = HarnessJobMetadata.model_validate({"actors": metadata["actors"]}).actors
+        switch = HarnessJobMetadata.model_validate(
+            {"actors": metadata["actors"]}
+        ).actors
     except ValueError:
         switch = None
     if switch is None:
-        logging.getLogger(__name__).warning("actors switch in the job is malformed, so actors are off")
+        logging.getLogger(__name__).warning(
+            "actors switch in the job is malformed, so actors are off"
+        )
         return ACTORS_OFF
     return switch
 
@@ -461,7 +501,10 @@ def current_actors_switch() -> ActorsSwitch | None:
 
 
 def job_actors_switch(job: Any) -> ActorsSwitch | None:
-    return actors_switch(getattr(job, "metadata", None), hosted=getattr(job, "execution", None) is ExecutionMode.HOSTED)
+    return actors_switch(
+        getattr(job, "metadata", None),
+        hosted=getattr(job, "execution", None) is ExecutionMode.HOSTED,
+    )
 
 
 def actors_on(switch: ActorsSwitch | None) -> bool:
@@ -628,9 +671,8 @@ class HarnessJob(BaseModel):
     @model_validator(mode="after")
     def _validate_job(self) -> HarnessJob:
         if (
-            (self.public_material_admissions or self.public_test_fixture_admissions)
-            and self.execution is not ExecutionMode.LOCAL
-        ):
+            self.public_material_admissions or self.public_test_fixture_admissions
+        ) and self.execution is not ExecutionMode.LOCAL:
             raise ValueError("public_material_admission_local_operator_required")
         if self.schema_version != HARNESS_JOB_SCHEMA_VERSION:
             raise ValueError(f"harness_job_version_unsupported: {self.schema_version}")
@@ -740,6 +782,7 @@ class FailureDomain(str, Enum):
     GRADING = "grading"
     ARTIFACT = "artifact"
     PLATFORM_SYNC = "platform_sync"
+    TRAINER = "trainer"
 
 
 class FailureCause(str, Enum):
@@ -753,6 +796,8 @@ class FailureCause(str, Enum):
     AGENT_NOT_READY_IN_TIME = "agent_not_ready_in_time"
     CHAT_TARGET_TIMEOUT = "chat_target_timeout"
     CHAT_TARGET_REFUSED = "chat_target_refused"
+    CHAT_INGRESS_UNSUPPORTED = "chat_ingress_unsupported"
+    VOICE_TRANSPORT_UNSUPPORTED = "voice_transport_unsupported"
     # A process the agent depends on, not the agent, was not ready in time. Its name stays out:
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
@@ -882,4 +927,5 @@ __all__ = [
     "SandboxSecurityPolicy",
     "SourceKind",
     "SourceVisibility",
+    "provider_owns_tool_execution",
 ]

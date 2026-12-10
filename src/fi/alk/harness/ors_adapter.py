@@ -78,7 +78,14 @@ _TERMINAL_DESCRIPTION = (
 )
 # The customer ending the conversation ends the episode, either way it ended.
 # A conversation that ended on a line to the customer: they left, or it ran out of turns.
-_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
+_CONVERSATION_OVER = frozenset(
+    {
+        EndReason.CUSTOMER_DONE,
+        EndReason.CUSTOMER_GAVE_UP,
+        EndReason.STEP_LIMIT,
+        EndReason.SIMULATOR_FAILED,
+    }
+)
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
@@ -245,10 +252,11 @@ def tasks_response(env_name: str, handles: list[str]) -> dict[str, Any]:
 
 
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
-    """The prompt as ORS Blocks. Text only here; the spec also allows base64 images."""
+    """The prompt as ORS Blocks (text plus any multimodal image/DOM blocks on CUA episodes)."""
     # An episode with a customer has no prompt of its own: the customer's opening is the first block.
     blocks: list[dict[str, Any]] = [{"type": "text", "text": observation.prompt}] if observation.prompt else []
     blocks.extend({"type": "text", "text": message} for message in observation.messages)
+    blocks.extend(dict(block) for block in getattr(observation, "blocks", ()))
     return blocks
 
 
@@ -363,19 +371,30 @@ def _in_format(
     return {"name": name, "description": description, "input_schema": dict(schema)}
 
 
+_UNSET: Any = object()
+
+
 def tools_response(
-    tools: Sequence[PublicTool], fmt: str | None = None
+    tools: Sequence[PublicTool],
+    fmt: str | None = None,
+    *,
+    speech_tool: str | None = _UNSET,
 ) -> dict[str, Any]:
     """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
     or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
 
     The provider shapes carry the terminal tool inside `tools` as well, with no arguments, so the
     list can be handed to that provider's API as it is; `terminal_tool` still names it.
+
+    `speech_tool=` is given where an episode is known (`task_tools`): the provider shapes then
+    carry `speech_tool`, `{"name": ...}` in the same naming as `tools`, or null with no
+    conversation. The `ors` shape stays the standard's own, which the reference client checks
+    strictly, so it never carries it.
     """
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
         raise UnknownToolFormat(fmt)
-    listing = _ors_tools_response(tools)
+    listing = ors_tools_response(tools)
     if fmt == "ors":
         return listing
     terminal = listing["terminal_tool"]
@@ -387,7 +406,11 @@ def tools_response(
         shaped.append(
             _in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt)
         )
-        return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+        return _with_speech(
+            {"format": fmt, "tools": shaped, "terminal_tool": terminal},
+            speech_tool,
+            None,
+        )
     # OpenAI and Anthropic accept only [A-Za-z0-9_-]{1,64}; a model calls back with the provider
     # name, which `/call` resolves to the tool's own name.
     provider = {
@@ -407,14 +430,31 @@ def tools_response(
             provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt
         )
     )
-    return {
-        "format": fmt,
-        "tools": shaped,
-        "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
-    }
+    return _with_speech(
+        {
+            "format": fmt,
+            "tools": shaped,
+            "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
+        },
+        speech_tool,
+        provider,
+    )
 
 
-def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+def _with_speech(
+    shaped: dict[str, Any], speech_tool: str | None, provider: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """Add `speech_tool` when the caller knows it, renamed as the shaped `tools` are."""
+    if speech_tool is not _UNSET:
+        shaped["speech_tool"] = (
+            None
+            if speech_tool is None
+            else {"name": (provider or {}).get(speech_tool, speech_tool)}
+        )
+    return shaped
+
+
+def ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
@@ -770,19 +810,33 @@ def _run_tool(
     try:
         receipt = episode.step(action_id=action_id, tool=name, arguments=arguments)
     except EpisodeClosed as exc:
+        if not session.finished and episode.observe().end_reason is EndReason.STEP_LIMIT:
+            return _finish(session, episode, grade, [{"type": "text", "text": str(exc)}])
         return run_tool_error(str(exc), "episode_finished")
     except ToolNotPermitted as exc:
         return run_tool_error(str(exc), "input_validation" if name in published else "not_found")
 
     public = receipt.public
     if not public.ok:
+        if episode.observe().end_reason in _CONVERSATION_OVER:
+            return _finish(
+                session,
+                episode,
+                grade,
+                [{"type": "text", "text": refusal_error(name, public.error)}],
+            )
         return run_tool_error(refusal_error(name, public.error))
-    blocks = [{"type": "text", "text": json.dumps(public.output)}]
+    blocks = (
+        [dict(block) for block in public.blocks]
+        if getattr(public, "blocks", ())
+        else [{"type": "text", "text": json.dumps(public.output)}]
+    )
     if episode.observe().end_reason in _CONVERSATION_OVER:
         # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
-    return run_tool_success(blocks)
+    step_reward = getattr(public, "step_reward", None)
+    return run_tool_success(blocks, reward=step_reward)
 
 
 def _finish(

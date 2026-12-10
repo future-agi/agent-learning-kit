@@ -430,7 +430,7 @@ The split is deliberate and worth defending:
 
 ## What is not built
 
-- Browser worlds: registered, not implemented
+- Browser and desktop worlds: implemented via `browser_door.py`, `desktop_door.py`, `world/kinds.py`, and `world/handle.py`
 - Snapshots are local files, not S3
 - Judged sub-goals are reported as judged, not actually sent to a judge yet
 - Results do not post to the platform
