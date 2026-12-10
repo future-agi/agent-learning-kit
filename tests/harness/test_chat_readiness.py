@@ -1792,3 +1792,251 @@ def test_a_traced_unreachable_tool_that_is_called_is_graded_and_observed(tmp_pat
     assert receipt["status"] == "passed"
     assert receipt["tool_call_count"] == 1
     assert "tool_evidence_status" not in receipt
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_probes", "expected_error_code", "expect_freeze", "expect_reset"),
+    [
+        (
+            {"a": "chat_tool_evidence_unverified", "b": None},
+            ["a", "b"],
+            None,
+            True,
+            True,
+        ),
+        (
+            {
+                "a": "chat_tool_evidence_unverified",
+                "b": "chat_tool_evidence_unverified",
+                "d": "chat_tool_evidence_unverified",
+            },
+            ["a", "b", "d"],
+            "chat_tool_evidence_unverified",
+            False,
+            True,
+        ),
+        (
+            {"a": "chat_ingress_configuration_invalid", "b": None},
+            ["a"],
+            "chat_ingress_configuration_invalid",
+            False,
+            False,
+        ),
+    ],
+    ids=["skip_then_pass", "all_skip", "non_retry_stops"],
+)
+def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
+    tmp_path,
+    monkeypatch,
+    script,
+    expected_probes,
+    expected_error_code,
+    expect_freeze,
+    expect_reset,
+):
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness import (
+        bundle_author_v2,
+        certification,
+        chat_readiness,
+        hosted_entrypoint,
+        process_preflight,
+        process_runtime,
+        scenario_source,
+        source_data_invariants,
+        tool_routing,
+    )
+    from fi.alk.harness.certification import CheckStatus
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text('ROUTE = "/chat"\n')
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text('{"key": "secret123"}')
+    contract = AgentContract(
+        runtime=Runtime(
+            language="python", command=["python", "app.py"], interface=interface()
+        )
+    )
+    contract_path = authoring / "contract.json"
+    contract_path.write_text(contract.model_dump_json())
+
+    calls: list[str] = []
+    probes: list[str] = []
+    evidence: dict = {}
+
+    class Store:
+        RUNTIME_EVIDENCE = "runtime-evidence.json"
+        CERTIFICATION = "certification.json"
+
+        def __init__(self, root):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(actions=(), fingerprint="schema", engine="none")
+
+        def read_world_ir(self):
+            return SimpleNamespace(fingerprint="world")
+
+        def write_runtime_evidence(self, value):
+            evidence["value"] = value
+
+        def write_tool_certification(self, value):
+            pass
+
+        def write_action_certification(self, value):
+            pass
+
+        def write_repair_history(self, value):
+            pass
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, manifest, **kwargs):
+            calls.append("provision")
+            artifacts = kwargs["work_directory"] / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "build.json").write_text('{"conformance":true}')
+            return [
+                SimpleNamespace(
+                    world_index=0,
+                    endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:9999")},
+                )
+            ]
+
+        async def reset(self, *args, **kwargs):
+            calls.append("reset")
+
+        async def clone_world_database(self, *_args, **_kwargs):
+            return None
+
+        async def close(self, **kwargs):
+            calls.append("close")
+
+    class World:
+        def read_only(self):
+            return self
+
+        def state(self):
+            return {}
+
+        def checkpoint(self):
+            return "baseline"
+
+    class Factory:
+        def __init__(self, work, bundle):
+            pass
+
+        async def create(self, *args, **kwargs):
+            return World()
+
+    def make_bundle(**kwargs):
+        target = kwargs["output"]
+        target.mkdir(parents=True)
+        (target / "contract.json").write_text(contract_path.read_text())
+        for key in ("a", "b", "c", "d"):
+            scenario_dir = target / f"scenarios/{key}"
+            scenario_dir.mkdir(parents=True)
+            (scenario_dir / "scenario.json").write_text(json.dumps({"scenario_key": key}))
+        return SimpleNamespace(
+            digest="bundle",
+            provenance=SimpleNamespace(source_digest="source"),
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL
+            ),
+        )
+
+    async def invariants(*args, **kwargs):
+        return []
+
+    async def check(*args, **kwargs):
+        pass
+
+    def freeze(*args):
+        calls.append("freeze")
+
+    async def noop_uncovered(*args, **kwargs):
+        return None
+
+    async def fake_workflow(**kwargs):
+        key = kwargs["scenario"].scenario_key
+        probes.append(key)
+        calls.append(f"probe:{key}")
+        code = script.get(key)
+        if code is not None:
+            raise validation.RuntimeValidationError(
+                "environment",
+                f"probe failed: {code}",
+                diagnostics=(
+                    HarnessDiagnostic.create(
+                        stage=HarnessStage.CONNECTING_AGENT,
+                        component="chat_ingress",
+                        code=code,
+                        message=f"failed on {key}",
+                    ),
+                ),
+            )
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", make_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+    monkeypatch.setattr(
+        scenario_source,
+        "load_scenarios",
+        lambda *a: [
+            SimpleNamespace(
+                scenario_key=key,
+                scenario_id=f"{key}-id",
+                requires_tool_evidence=True,
+                setup=lambda w, _k=key: calls.append(f"setup:{_k}"),
+                ready=lambda w: True,
+            )
+            for key in ("a", "b", "c", "d")
+        ],
+    )
+    monkeypatch.setattr(source_data_invariants, "author_invariants", invariants)
+    monkeypatch.setattr(source_data_invariants, "check_invariants", check)
+    monkeypatch.setattr(validation, "_freeze_certified_bundle", freeze)
+    monkeypatch.setattr(chat_readiness, "probe_chat_workflow", fake_workflow)
+    monkeypatch.setattr(tool_routing, "request_uncovered_tools", noop_uncovered)
+
+    job = SimpleNamespace(
+        source=SimpleNamespace(kind=None),
+        agent=SimpleNamespace(secret_refs={}),
+        metadata={"generic_harness_v1": True},
+        scenario_count=4,
+        runtime=RuntimeRequirements(),
+        seed=0,
+    )
+
+    if expected_error_code is None:
+        asyncio.run(
+            validation.validate_once(
+                job, source, authoring, secrets_path=secrets, local_runtime=True
+            )
+        )
+        assert evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+    else:
+        with pytest.raises(validation.RuntimeValidationError) as exc_info:
+            asyncio.run(
+                validation.validate_once(
+                    job, source, authoring, secrets_path=secrets, local_runtime=True
+                )
+            )
+        assert exc_info.value.diagnostics[0].code == expected_error_code
+
+    assert probes == expected_probes
+    assert ("freeze" in calls) is expect_freeze
+    if expect_reset:
+        first_probe_idx = calls.index(f"probe:{expected_probes[0]}")
+        second_probe_idx = calls.index(f"probe:{expected_probes[1]}")
+        assert "reset" in calls[first_probe_idx:second_probe_idx]
+    else:
+        assert "reset" not in calls[calls.index(f"probe:{expected_probes[0]}") :]

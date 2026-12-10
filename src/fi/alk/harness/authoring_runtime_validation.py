@@ -2223,12 +2223,14 @@ async def validate_once(
                                     getattr(d, "code", "")
                                     for d in (exc.diagnostics or ())
                                 }
+                                # One prompt answered without tools is the agent's choice; every candidate doing so is the failure.
                                 if not (
                                     diag_codes
                                     & {
                                         "chat_ingress_timeout",
                                         "chat_ingress_failed",
                                         "chat_target_failed",
+                                        "chat_tool_evidence_unverified",
                                     }
                                 ) or candidate is probe_order[-1]:
                                     raise
