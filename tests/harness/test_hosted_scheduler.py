@@ -4705,8 +4705,10 @@ def test_a_previous_calls_file_never_survives_into_the_next_call(
 
     path.write_text("call-1", encoding="utf-8")
     assert hs._write_call_file(path, "call-2") == path
-    assert path.read_text(encoding="utf-8") == "call-2"
+    assert path.read_text(encoding="utf-8") == "call-2\n1"
     assert path.stat().st_mode & 0o777 == 0o444
+    assert hs._write_call_file(path, "call-2", attempt=2) == path
+    assert path.read_text(encoding="utf-8") == "call-2\n2"
 
 
 class _FirstCreateFails:
@@ -4792,7 +4794,7 @@ def test_call_file_written_before_setup_and_removed_after_each_scenario(
         if case == "cancelled":
             run = asyncio.create_task(scheduler.run(scenarios))
             await asyncio.wait_for(in_call.wait(), timeout=5.0)
-            assert set(_call_files(tmp_path).values()) == {("call-1", 0o444)}
+            assert set(_call_files(tmp_path).values()) == {("call-1\n1", 0o444)}
             run.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await run
@@ -4811,7 +4813,8 @@ def test_call_file_written_before_setup_and_removed_after_each_scenario(
                 assert seen_at_setup == [{}]
             else:
                 world = f"w{receipt.world_index}"
-                assert seen_at_setup == [{world: ("call-1", 0o444)}]
+                expected_attempt = 2 if case == "retried" else 1
+                assert seen_at_setup == [{world: (f"call-1\n{expected_attempt}", 0o444)}]
             if case == "retried":
                 assert receipt.scenario_attempt == 2
 
@@ -6275,3 +6278,247 @@ def test_non_site_job_still_runs_when_start_differs() -> None:
         await pool.close()
 
     asyncio.run(scenario())
+
+
+def test_b1c_policy_bypassed_when_zero_relay_calls_in_policy_mode() -> None:
+    counts = {"call-bypass": 0, "call-ok": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return counts.get(episode, 0)
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            if scenario.call_execution_id == "call-ok":
+                counts["call-ok"] += 2
+            return await super().run(scenario, runtime)
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, provisioner=Provisioner(1), outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(
+                {
+                    "s-bypass": _call_outcome(turns=1),
+                    "s-ok": _call_outcome(turns=1),
+                }
+            ),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [
+            FakeScenario(
+                "s-bypass",
+                "id-bypass",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-bypass",
+                requires_tool_evidence=False,
+            ),
+            FakeScenario(
+                "s-ok",
+                "id-ok",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-ok",
+                requires_tool_evidence=False,
+            ),
+        ]
+        result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+        await pool.close()
+        return result
+
+    result = asyncio.run(scenario())
+    by_key = {receipt.scenario_key: receipt for receipt in result.receipts}
+    bypassed = by_key["s-bypass"]
+    assert bypassed.status == "errored"
+    assert bypassed.failure is not None
+    assert bypassed.failure.code == "policy_bypassed"
+    assert "OPENAI_BASE_URL" in bypassed.failure.message
+    assert bypassed.call is not None
+    assert bypassed.call.policy_calls == 0
+
+    ok = by_key["s-ok"]
+    assert ok.status == "passed"
+    assert ok.failure is None
+    assert ok.call is not None
+    assert ok.call.policy_calls == 2
+
+
+def test_b3_rl_attempt_writes_attempt_id_and_keeps_scenario_attempt_bounded(
+    tmp_path: Path,
+) -> None:
+    seen_call_files: list[str] = []
+
+    class PolicyProvisioner(FakeProvisioner):
+        def policy_calls(self, episode: str, attempt: int | str | None = None) -> int:
+            del episode, attempt
+            return 1
+
+        def policy_attempted_calls(
+            self, episode: str, attempt: int | str | None = None
+        ) -> int:
+            del episode, attempt
+            return 1
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            call_file = tmp_path / "worlds" / f"w{runtime.world_index}" / "simulation_call_execution_id"
+            seen_call_files.append(call_file.read_text(encoding="utf-8"))
+            return await super().run(scenario, runtime)
+
+    async def scenario(rl_attempt: int | None, *, policy_mode: bool = True) -> hs.RunResult:
+        (tmp_path / "worlds" / "w0").mkdir(parents=True, exist_ok=True)
+        outbound = FakeOutbound()
+        provisioner = PolicyProvisioner(1) if policy_mode else FakeProvisioner(1)
+        pool = hs.WorldPool(
+            provisioner,
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=tmp_path / "bundle",
+            work_directory=tmp_path,
+            instances=1,
+            outbound=outbound,
+        )
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner({"s1": _call_outcome(turns=1)}),
+            outbound=outbound,
+            job_seed=1,
+            rl_attempt=rl_attempt,
+        )
+        result = await asyncio.wait_for(
+            scheduler.run(
+                [
+                    FakeScenario(
+                        "s1",
+                        "id-1",
+                        sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                        call_execution_id="ep-replay-1",
+                        requires_tool_evidence=False,
+                    )
+                ]
+            ),
+            timeout=5.0,
+        )
+        await pool.close()
+        return result
+
+    res_explicit = asyncio.run(scenario(2, policy_mode=True))
+    assert seen_call_files[-1] == "ep-replay-1\n2.1"
+    assert res_explicit.receipts[0].scenario_attempt == 1
+    assert res_explicit.receipts[0].call is not None
+    assert res_explicit.receipts[0].call.attempt_id == "2.1"
+
+    res_default_policy = asyncio.run(scenario(None, policy_mode=True))
+    assert seen_call_files[-1] == "ep-replay-1\n1"
+    assert res_default_policy.receipts[0].scenario_attempt == 1
+    assert res_default_policy.receipts[0].call is not None
+    assert res_default_policy.receipts[0].call.attempt_id is None
+
+    res_non_policy = asyncio.run(scenario(None, policy_mode=False))
+    assert seen_call_files[-1] == "ep-replay-1\n1"
+    assert res_non_policy.receipts[0].scenario_attempt == 1
+    assert res_non_policy.receipts[0].call is not None
+    assert res_non_policy.receipts[0].call.attempt_id is None
+
+
+def test_b5_n7_trainer_policy_unreachable_and_zero_turns_not_bypassed() -> None:
+    calls_2xx = {"call-unreachable": 0, "call-partial": 0, "call-zero-turns": 0}
+    attempted = {"call-unreachable": 0, "call-partial": 0, "call-zero-turns": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str, attempt: int | str | None = None) -> int:
+            del attempt
+            return calls_2xx.get(episode, 0)
+
+        def policy_attempted_calls(
+            self, episode: str, attempt: int | str | None = None
+        ) -> int:
+            del attempt
+            return attempted.get(episode, 0)
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            if scenario.call_execution_id == "call-unreachable":
+                attempted["call-unreachable"] += 2
+            elif scenario.call_execution_id == "call-partial":
+                attempted["call-partial"] += 2
+                calls_2xx["call-partial"] += 1
+            return await super().run(scenario, runtime)
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, provisioner=Provisioner(1), outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(
+                {
+                    "s-unreachable": _call_outcome(turns=1),
+                    "s-partial": _call_outcome(turns=1),
+                    "s-zero-turns": _call_outcome(turns=0),
+                }
+            ),
+            outbound=outbound,
+            job_seed=1,
+            rl_attempt=3,
+        )
+        scenarios = [
+            FakeScenario(
+                "s-unreachable",
+                "id-unreach",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-unreachable",
+                requires_tool_evidence=False,
+            ),
+            FakeScenario(
+                "s-partial",
+                "id-partial",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-partial",
+                requires_tool_evidence=False,
+            ),
+            FakeScenario(
+                "s-zero-turns",
+                "id-zero",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="call-zero-turns",
+                requires_tool_evidence=False,
+            ),
+        ]
+        result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+        await pool.close()
+        return result
+
+    result = asyncio.run(scenario())
+    by_key = {receipt.scenario_key: receipt for receipt in result.receipts}
+
+    unreach = by_key["s-unreachable"]
+    assert unreach.status == "errored"
+    assert unreach.failure is not None
+    assert unreach.failure.code == "trainer_policy_unreachable"
+    assert unreach.failure.domain == hs.FailureDomain.TRAINER.value
+    assert not hs._is_retryable("trainer_policy_unreachable")
+    assert unreach.call is not None
+    assert unreach.call.policy_calls == 0
+    assert unreach.call.policy_attempted_calls == 2
+    assert unreach.call.attempt_id == "3.1"
+
+    partial = by_key["s-partial"]
+    assert partial.status == "passed"
+    assert partial.failure is None
+    assert partial.call is not None
+    assert partial.call.policy_calls == 1
+    assert partial.call.policy_attempted_calls == 2
+
+    zero = by_key["s-zero-turns"]
+    assert zero.status == "passed"
+    assert zero.failure is None
+    assert zero.call is not None
+    assert zero.call.policy_calls == 0
+    assert zero.call.policy_attempted_calls == 0

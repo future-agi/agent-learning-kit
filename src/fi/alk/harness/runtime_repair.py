@@ -39,6 +39,8 @@ from .diagnostics import (
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     HarnessDiagnostic,
+    UnsupportedTargetRefusal,
+    normalize_portable_evidence,
 )
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
@@ -161,16 +163,6 @@ def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path
     return agent_root, callable_folder
 
 
-def _normalize_portable_evidence(values: tuple[str, ...]) -> tuple[str, ...]:
-    normalized = []
-    for value in values:
-        path = Path(str(value).strip())
-        if not str(path) or path.is_absolute() or ".." in path.parts:
-            raise ValueError("runtime_repair_evidence_path_must_be_relative")
-        normalized.append(path.as_posix())
-    return tuple(dict.fromkeys(normalized))
-
-
 def _resolve_evidence_files(
     root: Path,
     evidence_paths: tuple[str, ...],
@@ -217,21 +209,11 @@ class RuntimePlanPatch(BaseModel):
     @field_validator("evidence_paths")
     @classmethod
     def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return _normalize_portable_evidence(values)
+        return normalize_portable_evidence(values)
 
 
-class UnsupportedChatIngressRefusal(BaseModel):
+class UnsupportedChatIngressRefusal(UnsupportedTargetRefusal):
     """Evidence-backed refusal proving a repository has no supported noninteractive chat ingress."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
-    reason: str = Field(min_length=1, max_length=1000)
-
-    @field_validator("evidence_paths")
-    @classmethod
-    def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return _normalize_portable_evidence(values)
 
 
 class _RuntimeSubmission(BaseModel):

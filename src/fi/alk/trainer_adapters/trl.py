@@ -44,7 +44,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 import httpx
 
@@ -63,6 +63,8 @@ from ._core import (
     observation,
     speech_tool_from_listing,
 )
+from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
+from .policy_capture import make_path_b_rollout_func
 
 try:
     from transformers import TrainerCallback as _TrainerCallback
@@ -77,6 +79,9 @@ DEFAULT_VLLM_GPU_MEMORY_UTILIZATION = 0.8
 DEFAULT_WEIGHT_SYNC_PROMPT = (
     "Customer: Hi, I need to check my recent savings transfer.\nAgent:"
 )
+
+if TYPE_CHECKING:
+    from .policy_capture import PolicyCaptureProxy
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPEECH_NAME = re.compile(r"^say_*$")
@@ -358,6 +363,7 @@ class FutureAgiEnvironment:
     _label_state: _LabelState | None = None
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
+    _tool_name_map: Mapping[str, str] = {}
     _speech_tool: str | None = None
 
     def __init__(self) -> None:
@@ -562,9 +568,30 @@ class FutureAgiEnvironment:
         return scored
 
 
-def _tool_method(spec: Mapping[str, Any]) -> Any:
+def _sanitize_tool_name(name: str, used: set[str]) -> str:
+    """Map an arbitrary tool name to a unique, public Python identifier."""
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not ident or ident[0].isdigit() or ident.startswith("_"):
+        stripped = ident.lstrip("_")
+        ident = f"tool_{stripped}" if stripped else "tool"
+    if keyword.iskeyword(ident):
+        ident = f"{ident}_"
+    candidate = ident
+    suffix = 2
+    while (
+        candidate in used
+        or keyword.iskeyword(candidate)
+        or not candidate.isidentifier()
+    ):
+        candidate = f"{ident}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any:
     """A typed method for one tool, with a Google-style docstring, so TRL can build the model's tool schema."""
     name = str(spec["name"])
+    py_name = method_name or name
     schema = spec.get("input_schema") or spec.get("parameters") or {}
     properties: Mapping[str, Mapping[str, Any]] = schema.get("properties") or {}
     required = set(schema.get("required") or [])
@@ -602,7 +629,7 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     def method(self: FutureAgiEnvironment, **arguments: Any) -> str:
         return self._call(name, {k: v for k, v in arguments.items() if v is not None})
 
-    method.__name__ = method.__qualname__ = name
+    method.__name__ = method.__qualname__ = py_name
     method.__signature__ = inspect.Signature(params, return_annotation=str)  # type: ignore[attr-defined]
     method.__annotations__ = annotations
     method.__doc__ = str(spec.get("description") or f"Call {name}.") + (
@@ -664,6 +691,17 @@ def environment_factory(
             tools = probe.tools()
             terminal = probe.terminal_tool
             openai_listing = probe._listing(format="openai")
+            if terminal and not any(
+                str(s.get("name") or "") == terminal for s in tools
+            ):
+                tools = [
+                    *tools,
+                    {
+                        "name": terminal,
+                        "description": "End the episode.",
+                        "input_schema": {},
+                    },
+                ]
         speech_tool = (
             speech_tool_from_listing(openai_listing)
             if "speech_tool" in openai_listing
@@ -684,19 +722,20 @@ def environment_factory(
         "_coordinator": _RoundCoordinator(gate),
     }
     tool_names: list[str] = []
+    tool_name_map: dict[str, str] = {}
+    used = set(namespace) | _RESERVED | set(dir(FutureAgiEnvironment))
     for spec in tools:
         name = str(spec.get("name") or "")
-        if not name or name == terminal:
+        if not name:
             continue
-        if name in _RESERVED or not _IDENTIFIER.match(name) or keyword.iskeyword(name):
-            warnings.warn(
-                f"tool {name!r} is not offered to the model: its name cannot be a Python method",
-                stacklevel=2,
-            )
-        elif (method := _tool_method(spec)) is not None:
-            namespace[name] = method
-            tool_names.append(name)
+        method_name = _sanitize_tool_name(name, used)
+        if (method := _tool_method(spec, method_name=method_name)) is not None:
+            used.add(method_name)
+            namespace[method_name] = method
+            tool_names.append(method_name)
+            tool_name_map[method_name] = name
     namespace["_tool_names"] = tuple(tool_names)
+    namespace["_tool_name_map"] = tool_name_map
     namespace["_speech_tool"] = speech_tool
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
@@ -833,14 +872,69 @@ def _run_rollout_tools(
                 continue
         else:
             arguments = dict(raw_args)
-        if name not in type(env)._tool_names:
-            content = f"error: tool {name} not found"
-        else:
+        tool_name_map = getattr(type(env), "_tool_name_map", {})
+        if name in tool_name_map:
+            content = env._call(tool_name_map[name], arguments)
+        elif name in tool_name_map.values() or name in type(env)._tool_names:
             content = env._call(name, arguments)
+        else:
+            content = f"error: tool {name} not found"
         tool_messages.append({"role": "tool", "name": name, "content": content})
         if env._ended or env.dropped is not None or env._fatal_error is not None:
             break
     return tool_messages
+
+
+def _generate_single_turn_resilient(
+    trainer: Any,
+    prompt_ids_list: list[list[int]],
+    *,
+    allow_all_fail: bool = False,
+) -> tuple[list[list[int] | None], list[list[float] | None] | None, dict[int, Exception]]:
+    """Run batched generation, falling back to per-prompt retry on generation or HTTP errors."""
+    try:
+        gen_ids, gen_logprobs, _ = trainer._generate_single_turn(
+            prompt_ids_list,
+            None,
+            {},
+            num_generations=1,
+        )
+        return (
+            [list(seq) for seq in gen_ids],
+            ([list(lp) for lp in gen_logprobs] if gen_logprobs is not None else None),
+            {},
+        )
+    except Exception:
+        pass
+
+    out_ids: list[list[int] | None] = [None] * len(prompt_ids_list)
+    out_lps: list[list[float] | None] = [None] * len(prompt_ids_list)
+    saw_lps = False
+    errors: dict[int, Exception] = {}
+    attempts = 1 if len(prompt_ids_list) == 1 else 2
+    for pos, single_prompt in enumerate(prompt_ids_list):
+        last_exc: Exception | None = None
+        for _attempt in range(attempts):
+            try:
+                one_ids, one_lps, _ = trainer._generate_single_turn(
+                    [single_prompt],
+                    None,
+                    {},
+                    num_generations=1,
+                )
+                out_ids[pos] = list(one_ids[0])
+                if one_lps is not None:
+                    saw_lps = True
+                    out_lps[pos] = list(one_lps[0])
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            errors[pos] = last_exc
+    if prompt_ids_list and len(errors) == len(prompt_ids_list) and not allow_all_fail:
+        raise errors[0]
+    return out_ids, (out_lps if saw_lps else None), errors
 
 
 def make_rollout_func(
@@ -954,24 +1048,37 @@ def make_rollout_func(
 
             active_idxs = [i for i, obs in enumerate(observations) if obs is not None]
             if active_idxs:
-                gen_ids, gen_logprobs, _ = trainer._generate_single_turn(
-                    [prompt_ids[i] for i in active_idxs],
-                    None,
-                    {},
-                    num_generations=1,
+                gen_ids, gen_logprobs, gen_errors = _generate_single_turn_resilient(
+                    trainer, [prompt_ids[i] for i in active_idxs]
                 )
                 if gen_logprobs is not None:
                     logprobs = [[0.0] for _ in range(n)]
                 last_turn_ids: dict[int, list[int]] = {}
                 last_prefix_ids: dict[int, list[int]] = {}
+                next_active_idxs: list[int] = []
                 for pos, idx in enumerate(active_idxs):
-                    seq = list(gen_ids[pos])
+                    if pos in gen_errors:
+                        envs[idx].dropped = Dropped(
+                            f"generation failed: {gen_errors[pos]}"
+                        )
+                        envs[idx]._close()
+                        warnings.warn(
+                            f"rollout {idx} dropped on generation error: {gen_errors[pos]}",
+                            stacklevel=2,
+                        )
+                        continue
+                    raw_seq = gen_ids[pos]
+                    assert raw_seq is not None
+                    seq = list(raw_seq)
                     completion_ids[idx] = seq
                     env_mask[idx] = [1] * len(seq)
                     if logprobs is not None and gen_logprobs is not None:
-                        logprobs[idx] = list(gen_logprobs[pos])
+                        lp = gen_logprobs[pos]
+                        logprobs[idx] = list(lp) if lp is not None else [0.0] * len(seq)
                     last_turn_ids[idx] = seq
                     last_prefix_ids[idx] = prompt_ids[idx]
+                    next_active_idxs.append(idx)
+                active_idxs = next_active_idxs
 
                 # Phase 2: batched generation + concurrent tool execution across active rollouts.
                 for _ in range(int(max_iters)):
@@ -981,13 +1088,22 @@ def make_rollout_func(
                         env = envs[idx]
                         if env._ended or env.dropped is not None or env._fatal_error is not None:
                             continue
-                        content, calls = _parse_completion_response(
-                            trainer,
-                            tokenizer,
-                            last_turn_ids[idx],
-                            prefix=last_prefix_ids[idx],
-                            tools=env_classes[idx]._tool_methods(),
-                        )
+                        try:
+                            content, calls = _parse_completion_response(
+                                trainer,
+                                tokenizer,
+                                last_turn_ids[idx],
+                                prefix=last_prefix_ids[idx],
+                                tools=env_classes[idx]._tool_methods(),
+                            )
+                        except Exception as exc:
+                            env.dropped = Dropped(f"parse failed: {exc}")
+                            env._close()
+                            warnings.warn(
+                                f"rollout {idx} dropped on response parse error: {exc}",
+                                stacklevel=2,
+                            )
+                            continue
                         if calls:
                             idxs_with_tool.append(idx)
                             tool_calls_by_idx[idx] = calls
@@ -1072,18 +1188,29 @@ def make_rollout_func(
                         prompt_ids[idx] + completion_ids[idx] + suffix_by_idx[idx]
                         for idx in surviving
                     ]
-                    post_ids, post_logprobs, _ = trainer._generate_single_turn(
+                    post_ids, post_logprobs, post_errors = _generate_single_turn_resilient(
+                        trainer,
                         next_prompt_ids,
-                        None,
-                        {},
-                        num_generations=1,
+                        allow_all_fail=len(surviving) < len(active_idxs),
                     )
                     for pos, idx in enumerate(surviving):
+                        if pos in post_errors:
+                            envs[idx].dropped = Dropped(
+                                f"generation failed: {post_errors[pos]}"
+                            )
+                            envs[idx]._close()
+                            warnings.warn(
+                                f"rollout {idx} dropped on generation error: {post_errors[pos]}",
+                                stacklevel=2,
+                            )
+                            continue
                         suffix = suffix_by_idx[idx]
-                        post_seq = list(post_ids[pos])
+                        raw_post_seq = post_ids[pos]
+                        assert raw_post_seq is not None
+                        post_seq = list(raw_post_seq)
                         post_lp = (
                             list(post_logprobs[pos])
-                            if post_logprobs is not None
+                            if post_logprobs is not None and post_logprobs[pos] is not None
                             else None
                         )
                         if max_completion_length is not None:
@@ -1571,3 +1698,39 @@ def __getattr__(name: str) -> Any:
     if name == "GRPOTrainer":
         return _get_grpo_trainer_class()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def path_b_rollout_func(
+    environment: str,
+    proxy: PolicyCaptureProxy | None = None,
+    *,
+    policy_base_url: str | None = None,
+    policy_api_key: str | None = None,
+    url_mode: str = "path",
+    trials: int = 1,
+    poll_interval: float = 2.0,
+    timeout: float = 1800.0,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Any = None,
+    start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
+    run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
+) -> Callable[..., dict[str, list[Any]]]:
+    """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``."""
+    return make_path_b_rollout_func(
+        environment,
+        proxy=proxy,
+        policy_base_url=policy_base_url,
+        policy_api_key=policy_api_key,
+        url_mode=url_mode,
+        trials=trials,
+        poll_interval=poll_interval,
+        timeout=timeout,
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+        start_run_fn=start_run_fn,
+        run_episodes_fn=run_episodes_fn,
+    )

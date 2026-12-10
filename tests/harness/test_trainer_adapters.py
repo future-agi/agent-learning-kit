@@ -13,6 +13,7 @@ import importlib
 import json
 import sys
 import types
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -243,8 +244,8 @@ def test_trl_environment_runs_an_episode_and_returns_its_reward() -> None:
     env = _trl_env(service)
     assert "Refund order" in env.reset(task="h1")
     assert json.loads(env.refund(order_id="ORD-1")) == {"refunded": True}
-    assert not hasattr(type(env), TERMINAL), (
-        "the terminal tool is called by get_reward, not by the model"
+    assert hasattr(type(env), TERMINAL), (
+        "the terminal tool is exposed to the model on the environment class"
     )
     assert env.get_reward() == 1.0
     assert service.paths()[-2:] == ["delete", "delete_session"]
@@ -293,7 +294,9 @@ def test_trl_refused_key_and_cancelled_run_reach_the_trainer() -> None:
         env.get_reward()
 
 
-def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> None:
+def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample() -> (
+    None
+):
     from fi.alk.trainer import TrainerError
 
     service = Service()
@@ -301,7 +304,10 @@ def test_trl_an_isolation_outage_stops_the_run_instead_of_dropping_every_sample(
     env.reset(task="h1")
     service.refuse_call = (
         410,
-        {"error": "sandbox_isolation_unavailable", "message": "rebuild the E2B template"},
+        {
+            "error": "sandbox_isolation_unavailable",
+            "message": "rebuild the E2B template",
+        },
     )
     assert env.refund(order_id="ORD-1") == "error: the episode ended"
     with pytest.raises(TrainerError) as stopped:
@@ -630,7 +636,8 @@ def test_a_tool_whose_argument_is_a_python_keyword_is_skipped_with_a_warning() -
     with pytest.warns(UserWarning) as caught:
         cls = environment_factory(ENV, tools=tools, transport=Service(), **KEYS)
     assert hasattr(cls, "refund") and not hasattr(cls, "book")
-    assert len(caught) == 2
+    assert hasattr(cls, "class_")
+    assert len(caught) == 1
 
 
 def test_a_cap_above_the_org_limit_warns() -> None:
@@ -2453,3 +2460,214 @@ def test_trl_trainer_kwargs_and_stock_trainer_fail_closed() -> None:
     stock_trainer = SimpleNamespace()
     with pytest.raises(TrainerError, match="_alk_batch_inputs"):
         rollout([[{"role": "user", "content": ""}]], stock_trainer)
+
+
+def test_trl_rollout_func_drops_failed_generation_per_task_and_grades_rest() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            text = "|".join(str(m.get("content", "")) for m in conversation)
+            if "bad_turn2" in text:
+                return {"input_ids": [1, 101]}
+            if "transient_turn1" in text:
+                return {"input_ids": [1, 102]}
+            return {"input_ids": [1, 103]}
+
+    class _FlakyGenTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        max_tool_calling_iterations = 3
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": "bad_turn2"}], "task": "h1"},
+            {"prompt": [{"role": "user", "content": "transient_turn1"}], "task": "h2"},
+            {"prompt": [{"role": "user", "content": "healthy"}], "task": "h3"},
+        ]
+
+        def __init__(self) -> None:
+            self._h2_attempts = 0
+            self._turn_by_sig: dict[int, dict[str, Any]] = {}
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            if len(prompt_ids) > 1:
+                raise RuntimeError("500 Internal Server Error: Failed to parse tool call arguments as JSON")
+            seq = prompt_ids[0]
+            if 501 in seq:
+                raise RuntimeError("500 Internal Server Error: Failed to parse tool call arguments as JSON")
+            sig = seq[1] if len(seq) > 1 else 0
+            if sig == 102:
+                self._h2_attempts += 1
+                if self._h2_attempts == 1:
+                    raise RuntimeError("500 Internal Server Error: transient")
+            if sig == 101:
+                tid = 201
+                self._turn_by_sig[tid] = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {"name": "say", "arguments": {"message": "hi"}},
+                        }
+                    ],
+                }
+                return [[tid]], [[-0.1]], None
+            tid = 202
+            self._turn_by_sig[tid] = {"role": "assistant", "content": "", "tool_calls": []}
+            return [[tid, 99]], [[-0.1, -0.2]], None
+
+        def _parse_response(self, _tok, ids, **_kw):
+            return self._turn_by_sig.get(ids[0], {"role": "assistant", "content": "", "tool_calls": []})
+
+        def _get_tool_suffix_ids(self, msgs):
+            if any(m.get("name") == "say" for m in msgs):
+                return [501]
+            return [500]
+
+    svc = Service(reward=1.0)
+    tools = [
+        {
+            "name": "say",
+            "description": "Speak to user",
+            "input_schema": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]},
+        },
+        {"name": TERMINAL, "description": "End", "input_schema": {"type": "object"}},
+    ]
+    Env = environment_factory(ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS)
+    rollout = make_rollout_func(Env)
+    trainer = _FlakyGenTrainer()
+    with pytest.warns(UserWarning, match="rollout 0 dropped on generation error"):
+        out = rollout([r["prompt"] for r in trainer._alk_batch_inputs], trainer)
+    assert out["rewards"] == [None, 1.0, 1.0]
+    assert Env.gate.active == 0
+
+
+def test_trl_rollout_func_terminal_method_and_non_identifier_tool_name_end_to_end() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, len(conversation)]}
+
+    class _ToolTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        max_tool_calling_iterations = 4
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "t1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "t2"},
+        ]
+
+        def __init__(self, use_terminal_tool: bool) -> None:
+            self._use_terminal_tool = use_terminal_tool
+            self._step = 0
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self._step += 1
+            return [[self._step, 99] for _ in prompt_ids], [[-0.1, -0.2] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, ids, **_kw):
+            if ids[0] == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {"name": "a_b", "arguments": {"x": "ok"}},
+                        }
+                    ],
+                }
+            if ids[0] == 2 and self._use_terminal_tool:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": TERMINAL, "arguments": {}}}
+                    ],
+                }
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    seen_calls: list[str] = []
+
+    class _NonIdentSvc(Service):
+        def stream(self, method, url, *, headers, json_body=None):
+            if url.endswith("/call") and json_body:
+                seen_calls.append(str(json_body.get("name")))
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _NonIdentSvc()
+    tools = [
+        {
+            "name": "a-b",
+            "description": "Hyphen tool",
+            "input_schema": {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            },
+        },
+        {"name": TERMINAL, "description": "End", "input_schema": {"type": "object"}},
+    ]
+    Env = environment_factory(ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS)
+    assert hasattr(Env, "a_b")
+    assert hasattr(Env, TERMINAL)
+    rollout = make_rollout_func(Env)
+
+    out_terminal = rollout(
+        [r["prompt"] for r in _ToolTrainer._alk_batch_inputs],
+        _ToolTrainer(use_terminal_tool=True),
+    )
+    out_plain = rollout(
+        [r["prompt"] for r in _ToolTrainer._alk_batch_inputs],
+        _ToolTrainer(use_terminal_tool=False),
+    )
+    assert out_terminal["rewards"] == [1.0, 1.0]
+    assert out_plain["rewards"] == [1.0, 1.0]
+    assert "a-b" in seen_calls
+    assert TERMINAL in seen_calls
+    assert Env.gate.active == 0
+
+
+def test_trl_rollout_func_raises_when_entire_batch_generation_fails() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _DownTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "t1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "t2"},
+        ]
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            raise ConnectionError("vLLM server unreachable")
+
+    svc = Service(reward=1.0)
+    Env = environment_factory(ENV, tools=[], transport=svc, keepalive_seconds=None, **KEYS)
+    rollout = make_rollout_func(Env)
+    with pytest.raises(ConnectionError, match="vLLM server unreachable"):
+        rollout([r["prompt"] for r in _DownTrainer._alk_batch_inputs], _DownTrainer())
+    assert Env.gate.active == 0

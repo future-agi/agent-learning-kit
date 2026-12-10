@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.harness.source_schema.alembic import AlembicSchemaError, alembic_revision_sql
+from fi.alk.harness.source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
+
+
+def alembic_revision_sql(versions: Path, *, root: Path) -> list[tuple[str, str]]:
+    return [(item.relative_path, item.sql) for item in alembic_revision_ddl(versions, root=root)]
 
 _INITIAL_TEMPLATE_MIGRATION = '''
 """Initial schema."""
@@ -1018,3 +1022,63 @@ def test_postgresql_where_non_text_expression_has_clear_error(tmp_path: Path) ->
         match=r"postgresql_where only supports sa\.text\(\.\.\.\) or a string literal",
     ):
         alembic_revision_sql(versions, root=tmp_path)
+
+
+def test_portable_server_defaults_and_dialect_guards_not_flagged_as_raw_sql(
+    tmp_path: Path,
+) -> None:
+    versions = _write_versions(
+        tmp_path,
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "from alembic import op\nimport sqlalchemy as sa\n\n"
+                "def upgrade():\n"
+                '    op.create_table(\n'
+                '        "events",\n'
+                '        sa.Column("id", sa.Integer(), primary_key=True),\n'
+                '        sa.Column("c1", sa.DateTime(timezone=True), server_default=sa.func.now()),\n'
+                '        sa.Column("c2", sa.DateTime(timezone=True), server_default=sa.func.current_timestamp()),\n'
+                '        sa.Column("c3", sa.DateTime(timezone=True), server_default=sa.text("CURRENT_TIMESTAMP")),\n'
+                '        sa.Column("c4", sa.DateTime(timezone=True), server_default=sa.text("(CURRENT_TIMESTAMP)")),\n'
+                '        sa.Column("c5", sa.DateTime(timezone=True), server_default=sa.text("now()")),\n'
+                "    )\n"
+                '    if op.get_bind().dialect.name == "sqlite":\n'
+                '        op.execute("CREATE TRIGGER sqlite_only AFTER INSERT ON events BEGIN SELECT 1; END")\n'
+                '    if op.get_bind().dialect.name == "postgresql":\n'
+                '        op.execute("CREATE INDEX IF NOT EXISTS ix_events_c1 ON events (c1)")\n'
+            )
+        },
+    )
+    [ddl] = alembic_revision_ddl(versions, root=tmp_path)
+    assert ddl.has_unguarded_raw_sql is False
+    assert "DEFAULT now()" in ddl.sql
+    assert "DEFAULT CURRENT_TIMESTAMP" in ddl.sql
+    assert "ix_events_c1" in ddl.sql
+    assert "sqlite_only" not in ddl.sql
+
+
+@pytest.mark.parametrize(
+    "default_expr",
+    [
+        'sa.text("(datetime(\'now\'))")',
+        'sa.text("0")',
+        "sa.func.datetime()",
+    ],
+)
+def test_non_portable_server_defaults_flagged_as_unguarded_raw_sql(
+    tmp_path: Path, default_expr: str
+) -> None:
+    versions = _write_versions(
+        tmp_path,
+        {
+            "001.py": (
+                'revision = "001"\ndown_revision = None\n'
+                "from alembic import op\nimport sqlalchemy as sa\n\n"
+                "def upgrade():\n"
+                f'    op.create_table("notes", sa.Column("v", sa.Text(), server_default={default_expr}))\n'
+            )
+        },
+    )
+    [ddl] = alembic_revision_ddl(versions, root=tmp_path)
+    assert ddl.has_unguarded_raw_sql is True
