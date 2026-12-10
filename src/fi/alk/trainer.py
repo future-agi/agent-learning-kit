@@ -52,7 +52,7 @@ import uuid
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -774,7 +774,7 @@ class Episode:
     @staticmethod
     def _parse_prompt(body: Any) -> str:
         blocks = body if isinstance(body, list) else []
-        return "\n".join(
+        return "\n\n".join(
             str(block.get("text") or "")
             for block in blocks
             if block.get("type") == "text"
@@ -1511,3 +1511,75 @@ def session_record(
     )
     Episode._raise_for(status, answer)
     return dict(answer or {})
+
+
+def wait_for_evaluation(
+    evaluation_id: str,
+    *,
+    poll_interval: float = 5.0,
+    timeout: float | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Poll ``GET /evaluations/{evaluation_id}`` until the evaluation leaves pending/running."""
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    headers = _headers(api_key, secret_key)
+    sleep = sleep_fn or time.sleep
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    while True:
+        status, answer = client.request(
+            "GET", f"{base}/evaluations/{evaluation_id}", headers=headers
+        )
+        Episode._raise_for(status, answer)
+        ev = dict(answer or {})
+        state = ev.get("state")
+        if state not in ("pending", "running"):
+            if state != "completed":
+                raise RuntimeError(
+                    f"evaluation {evaluation_id} ended in state={state!r}: {ev}"
+                )
+            unreach = (ev.get("ungraded_by") or {}).get("checkpoint_unreachable", 0)
+            if unreach:
+                warnings.warn(
+                    f"evaluation {evaluation_id} recorded checkpoint_unreachable={unreach}; "
+                    "keep the eval server and tunnel alive until state == 'completed'",
+                    stacklevel=2,
+                )
+            return ev
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"evaluation {evaluation_id} still {state!r} after {timeout}s"
+            )
+        sleep(poll_interval)
+
+
+class EvalServerSession:
+    """Context manager that keeps an eval server running until all registered evals finish."""
+
+    def __init__(self, stop_server: Callable[[], Any]) -> None:
+        self._stop_server = stop_server
+        self._waiters: list[Callable[[], Mapping[str, Any]]] = []
+        self.results: list[Mapping[str, Any]] = []
+
+    def register(self, waiter: Callable[[], Mapping[str, Any]]) -> None:
+        self._waiters.append(waiter)
+
+    def wait_all(self) -> list[Mapping[str, Any]]:
+        while self._waiters:
+            waiter = self._waiters.pop(0)
+            self.results.append(waiter())
+        return list(self.results)
+
+    def __enter__(self) -> EvalServerSession:
+        return self
+
+    def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        try:
+            if exc_type is None:
+                self.wait_all()
+        finally:
+            self._stop_server()
