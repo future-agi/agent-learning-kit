@@ -61,6 +61,125 @@ from ._core import (
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPEECH_NAME = re.compile(r"^say_*$")
+
+try:
+    from transformers import TrainerCallback as _TrainerCallback
+except ImportError:  # pragma: no cover - optional extra
+    _TrainerCallback = object
+
+
+@dataclass
+class _LabelState:
+    """Mutable per-environment label state shared between ``FutureAGILabels`` and opened episodes."""
+
+    training_run: str | None = None
+    round: int | None = None
+    checkpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def set_labels(
+        self,
+        *,
+        training_run: str | None = None,
+        round: int | None = None,  # noqa: A002
+        checkpoint: str | None = None,
+    ) -> None:
+        with self._lock:
+            if training_run is not None:
+                self.training_run = training_run
+            if round is not None:
+                self.round = round
+            if checkpoint is not None:
+                self.checkpoint = checkpoint
+
+    def as_kwargs(self) -> dict[str, Any]:
+        with self._lock:
+            out: dict[str, Any] = {}
+            if self.training_run is not None:
+                out["training_run"] = self.training_run
+            if self.round is not None:
+                out["round"] = self.round
+            if self.checkpoint is not None:
+                out["checkpoint"] = self.checkpoint
+            return out
+
+
+_LABEL_STATES_LOCK = threading.Lock()
+_LABEL_STATES_BY_RUN: dict[str, list[_LabelState]] = {}
+
+
+def _register_label_state(training_run: str, state: _LabelState) -> None:
+    with _LABEL_STATES_LOCK:
+        _LABEL_STATES_BY_RUN.setdefault(training_run, []).append(state)
+
+
+class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
+    """TRL ``TrainerCallback`` that updates ``round`` on each step and ``checkpoint`` on each save."""
+
+    def __init__(
+        self,
+        training_run: str,
+        checkpoint_prefix: str = "step",
+        *,
+        environment: type[FutureAgiEnvironment] | None = None,
+    ) -> None:
+        self.training_run = sdk._validate_label_str("training_run", training_run)
+        self.checkpoint_prefix = sdk._validate_label_str(
+            "checkpoint_prefix", checkpoint_prefix
+        )
+        self.round: int | None = None
+        self.checkpoint: str | None = None
+        self._bound: list[_LabelState] = []
+        if environment is not None:
+            self.bind(environment)
+
+    def bind(self, environment: type[FutureAgiEnvironment]) -> None:
+        """Attach an environment class created by ``environment_factory`` to receive label updates."""
+        state = getattr(environment, "_label_state", None)
+        if isinstance(state, _LabelState) and state not in self._bound:
+            self._bound.append(state)
+            state.set_labels(
+                training_run=self.training_run,
+                round=self.round,
+                checkpoint=self.checkpoint,
+            )
+
+    def _broadcast(
+        self,
+        *,
+        round: int | None = None,  # noqa: A002
+        checkpoint: str | None = None,
+    ) -> None:
+        with _LABEL_STATES_LOCK:
+            targets = list(_LABEL_STATES_BY_RUN.get(self.training_run, ()))
+        for state in self._bound:
+            if state not in targets:
+                targets.append(state)
+        for state in targets:
+            state.set_labels(
+                training_run=self.training_run,
+                round=round,
+                checkpoint=checkpoint,
+            )
+
+    def on_step_begin(
+        self, args: Any, state: Any, control: Any, **_kwargs: Any
+    ) -> None:
+        step = sdk._validate_round(int(getattr(state, "global_step", 0)))
+        self.round = step
+        self._broadcast(round=step)
+
+    def on_save(
+        self, args: Any, state: Any, control: Any, **_kwargs: Any
+    ) -> None:
+        step = sdk._validate_round(int(getattr(state, "global_step", 0)))
+        ckpt = sdk._validate_label_str(
+            "checkpoint", f"{self.checkpoint_prefix}-{step}"
+        )
+        self.checkpoint = ckpt
+        self._broadcast(checkpoint=ckpt)
 _JSON_TYPES: Mapping[str, type] = {
     "string": str,
     "integer": int,
@@ -216,9 +335,11 @@ class FutureAgiEnvironment:
 
     environment: str = ""
     split: str = "train"
+    training_run: str | None = None
     sdk_options: Mapping[str, Any] = {}
     reward_fn: RewardFn | None = None
     gate: SessionGate
+    _label_state: _LabelState | None = None
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
     _speech_tool: str | None = None
@@ -260,6 +381,12 @@ class FutureAgiEnvironment:
         return {"rollout_func": cls.rollout_func, "reward_funcs": [rollout_reward_func]}
 
     @classmethod
+    def _episode_labels(cls) -> dict[str, Any]:
+        if cls._label_state is not None:
+            return cls._label_state.as_kwargs()
+        return {"training_run": cls.training_run} if cls.training_run is not None else {}
+
+    @classmethod
     def _open_prefetched_episode(cls, opening: Mapping[str, Any]) -> _PrefetchedEpisode:
         stack = ExitStack()
         try:
@@ -269,6 +396,7 @@ class FutureAgiEnvironment:
                     cls.environment,
                     split=cls.split,
                     **opening,
+                    **cls._episode_labels(),
                     **dict(cls.sdk_options),
                 )
             )
@@ -341,6 +469,7 @@ class FutureAgiEnvironment:
                     self.environment,
                     split=self.split,
                     **opening,
+                    **self._episode_labels(),
                     **dict(self.sdk_options),
                 )
             )
@@ -479,6 +608,9 @@ def environment_factory(
     environment: str,
     *,
     split: str = "train",
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
     reward_fn: RewardFn | None = None,
     tools: list[Mapping[str, Any]] | None = None,
@@ -489,6 +621,19 @@ def environment_factory(
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
     """
+    if training_run is not None:
+        sdk._validate_label_str("training_run", training_run)
+    if round is not None:
+        sdk._validate_round(round)
+    if checkpoint is not None:
+        sdk._validate_label_str("checkpoint", checkpoint)
+    label_state = _LabelState(
+        training_run=training_run,
+        round=round,
+        checkpoint=checkpoint,
+    )
+    if training_run is not None:
+        _register_label_state(training_run, label_state)
     if tools is None:
         with sdk.episode(
             environment,
@@ -511,6 +656,8 @@ def environment_factory(
     namespace: dict[str, Any] = {
         "environment": environment,
         "split": split,
+        "training_run": training_run,
+        "_label_state": label_state,
         "sdk_options": dict(sdk_options),
         "reward_fn": staticmethod(reward_fn) if reward_fn else None,
         "gate": gate,
@@ -975,6 +1122,13 @@ def _get_grpo_trainer_class() -> type:
             **kwargs: Any,
         ) -> None:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
+            if (
+                environment_factory is not None
+                and _is_futureagi_environment(environment_factory)
+            ):
+                for cb in kwargs.get("callbacks") or ():
+                    if isinstance(cb, FutureAGILabels):
+                        cb.bind(environment_factory)
             if (
                 environment_factory is not None
                 and rollout_func is None

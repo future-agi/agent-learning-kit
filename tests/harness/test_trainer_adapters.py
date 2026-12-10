@@ -2087,3 +2087,50 @@ def test_trl_rollout_func_routes_plain_text_to_speech_tool_and_continues() -> No
     assert svc2.say_messages == []
     assert out2["rewards"] == [1.0, 1.0]
     assert Env2.gate.active == 0
+
+
+def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer_adapters.trl import FutureAGILabels, environment_factory
+
+    class _HeaderService(Service):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_headers: list[tuple[str, dict[str, str]]] = []
+
+        def stream(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None):
+            self.stream_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _HeaderService()
+    Env = environment_factory(
+        ENV,
+        training_run="qwen-grpo-dec10",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    cb = FutureAGILabels("qwen-grpo-dec10", checkpoint_prefix="ckpt")
+    cb.on_step_begin(None, SimpleNamespace(global_step=5), None)
+    cb.on_save(None, SimpleNamespace(global_step=5), None)
+
+    env = Env()
+    env.reset(task="h1")
+    env.get_reward()
+
+    cb.on_step_begin(None, SimpleNamespace(global_step=6), None)
+    Env.prefetch(["h2"])
+    env2 = Env()
+    env2.reset(task="h2")
+    env2.get_reward()
+    Env.close_round()
+
+    # Skip the tool-probe session; check the two rollout episodes.
+    rollout_headers = [hdrs for url, hdrs in svc.stream_headers if url.endswith("/create_session")][-2:]
+    assert rollout_headers[0]["X-FI-Training-Run"] == "qwen-grpo-dec10"
+    assert rollout_headers[0]["X-FI-Round"] == "5"
+    assert rollout_headers[0]["X-FI-Checkpoint"] == "ckpt-5"
+    assert rollout_headers[1]["X-FI-Training-Run"] == "qwen-grpo-dec10"
+    assert rollout_headers[1]["X-FI-Round"] == "6"
+    assert rollout_headers[1]["X-FI-Checkpoint"] == "ckpt-5"
