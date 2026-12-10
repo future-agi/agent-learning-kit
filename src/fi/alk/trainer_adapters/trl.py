@@ -53,11 +53,14 @@ from ._core import (
     RewardFn,
     SessionGate,
     classify,
+    clean_speech_text,
     label,
     observation,
+    speech_tool_from_listing,
 )
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SPEECH_NAME = re.compile(r"^say_*$")
 _JSON_TYPES: Mapping[str, type] = {
     "string": str,
     "integer": int,
@@ -218,6 +221,7 @@ class FutureAgiEnvironment:
     gate: SessionGate
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
+    _speech_tool: str | None = None
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -458,6 +462,19 @@ def _tool_method(spec: Mapping[str, Any]) -> Any:
     return method
 
 
+def _speech_tool_from_specs(tools: Iterable[Mapping[str, Any]]) -> str | None:
+    """Fallback speech-tool detection from tool specs, matching ``rl_test_trials._speech_of``."""
+    for spec in reversed(list(tools)):
+        fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+        name = str(fn.get("name") or "")
+        if not _SPEECH_NAME.match(name):
+            continue
+        schema = fn.get("input_schema") or fn.get("parameters") or {}
+        if schema.get("required") == ["message"]:
+            return name
+    return None
+
+
 def environment_factory(
     environment: str,
     *,
@@ -481,8 +498,15 @@ def environment_factory(
         ) as probe:
             tools = probe.tools()
             terminal = probe.terminal_tool
+            openai_listing = probe._listing(format="openai")
+        speech_tool = (
+            speech_tool_from_listing(openai_listing)
+            if "speech_tool" in openai_listing
+            else _speech_tool_from_specs(tools)
+        )
     else:
         terminal = None
+        speech_tool = _speech_tool_from_specs(tools)
     gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {
         "environment": environment,
@@ -506,6 +530,7 @@ def environment_factory(
             namespace[name] = method
             tool_names.append(name)
     namespace["_tool_names"] = tuple(tool_names)
+    namespace["_speech_tool"] = speech_tool
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
         (FutureAgiEnvironment,),
@@ -583,14 +608,14 @@ def _tokenize_prompt(
     return list(ids)
 
 
-def _parse_completion_tool_calls(
+def _parse_completion_response(
     trainer: Any,
     tokenizer: Any,
     ids: list[int],
     *,
     prefix: list[int],
     tools: list[Any],
-) -> list[dict[str, Any]]:
+) -> tuple[str, list[dict[str, Any]]]:
     custom_parser = getattr(trainer, "_parse_response", None)
     if callable(custom_parser):
         parsed = custom_parser(tokenizer, ids, prefix=prefix, tools=tools)
@@ -598,11 +623,15 @@ def _parse_completion_tool_calls(
         try:
             from transformers.utils.chat_template_utils import parse_response
         except ImportError:
-            return []
-        parsed = parse_response(tokenizer, ids, prefix=prefix, tools=tools)
+            parsed = None
+        else:
+            parsed = parse_response(tokenizer, ids, prefix=prefix, tools=tools)
     if isinstance(parsed, Mapping):
-        return list(parsed.get("tool_calls") or [])
-    return []
+        raw_content = parsed.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        calls = list(parsed.get("tool_calls") or [])
+        return content, calls
+    return "", []
 
 
 def _run_rollout_tools(
@@ -779,7 +808,7 @@ def make_rollout_func(
                         env = envs[idx]
                         if env._ended or env.dropped is not None or env._fatal_error is not None:
                             continue
-                        calls = _parse_completion_tool_calls(
+                        content, calls = _parse_completion_response(
                             trainer,
                             tokenizer,
                             last_turn_ids[idx],
@@ -789,6 +818,29 @@ def make_rollout_func(
                         if calls:
                             idxs_with_tool.append(idx)
                             tool_calls_by_idx[idx] = calls
+                            continue
+                        speech_tool = env_classes[idx]._speech_tool
+                        if speech_tool and speech_tool in env_classes[idx]._tool_names:
+                            if (
+                                not content.strip()
+                                and tokenizer is not None
+                                and hasattr(tokenizer, "decode")
+                            ):
+                                content = tokenizer.decode(
+                                    last_turn_ids[idx], skip_special_tokens=True
+                                )
+                            speech_text = clean_speech_text(content)
+                            if speech_text:
+                                idxs_with_tool.append(idx)
+                                tool_calls_by_idx[idx] = [
+                                    {
+                                        "type": "function",
+                                        "function": {
+                                            "name": speech_tool,
+                                            "arguments": {"message": speech_text},
+                                        },
+                                    }
+                                ]
                     if not idxs_with_tool:
                         break
 
@@ -827,6 +879,13 @@ def make_rollout_func(
                             max_completion_length is not None
                             and total_len > max_completion_length
                         ):
+                            continue
+                        env = envs[idx]
+                        if env._ended or env.dropped is not None or env._fatal_error is not None:
+                            completion_ids[idx] += suffix
+                            env_mask[idx] += [0] * len(suffix)
+                            if logprobs is not None:
+                                logprobs[idx] += [0.0] * len(suffix)
                             continue
                         suffix_by_idx[idx] = suffix
                         surviving.append(idx)
