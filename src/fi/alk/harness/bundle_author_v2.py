@@ -4788,13 +4788,13 @@ def resolve_environment_plan(
     root = Path(source).resolve()
     if not root.is_dir():
         raise BundleAuthorError(f"source_unavailable: {root}")
-    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
-
-    langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(root)
     subfolder = job.source.subfolder
     contract_runtime, agent_root, run_folder = _agent_scope(
         root, subfolder, contract_runtime
     )
+    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
+
+    langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
     connector = job.agent.connector.lower()
     if job.agent.mode is ProviderExecutionMode.ENVIRONMENT_BACKED:
         declaration = load_provider_manifest(
@@ -5182,8 +5182,8 @@ def resolve_environment_plan(
                     environment["ALK_OPENAI_AGENTS_CHAT_COMPLETIONS"] = "1"
                     # Off until the hook has kept the SDK's export local; it then turns it on.
                     _sdk_tracing_off_until_the_hook(environment)
-                if langgraph_postgres_checkpointer:
-                    environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+            if langgraph_postgres_checkpointer:
+                environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
             if is_livekit and service_name == control_name:
                 environment.setdefault(
                     "LIVEKIT_AGENT_NAME",

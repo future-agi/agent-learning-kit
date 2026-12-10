@@ -496,7 +496,8 @@ def _normalize_migration_sql(sql: str) -> str:
 
 
 def test_langgraph_checkpoint_ddl_matches_upstream_migrations() -> None:
-    """Catch upstream schema drift whenever langgraph-checkpoint-postgres is installed."""
+    """Optional drift guard: compares seeded DDL against upstream MIGRATIONS when
+    ``langgraph-checkpoint-postgres`` is installed (not declared in pyproject.toml)."""
     lg_pg = pytest.importorskip("langgraph.checkpoint.postgres")
     upstream = [_normalize_migration_sql(stmt) for stmt in lg_pg.PostgresSaver.MIGRATIONS]
     seeded = [_normalize_migration_sql(stmt) for stmt in LANGGRAPH_CHECKPOINT_MIGRATIONS]
@@ -511,9 +512,35 @@ def test_langgraph_checkpoint_ddl_migration_count_and_sql() -> None:
         assert f"public.{tbl}" in LANGGRAPH_CHECKPOINT_DDL
 
 
+def test_post_exec_loader_isolates_callback_errors(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    from fi.alk.harness import livekit_tool_trace_bootstrap as bootstrap
+
+    class _DummyLoader:
+        def __init__(self) -> None:
+            self.executed = False
+
+        def exec_module(self, module: object) -> None:
+            self.executed = True
+
+    def _boom(_module: object) -> None:
+        raise RuntimeError("hook exploded")
+
+    finder = bootstrap._LazyImportFinder({"fake_pkg": (_boom, None)})
+    inner = _DummyLoader()
+    wrapper = bootstrap._PostExecLoader(finder, inner)
+    mod = types.ModuleType("fake_pkg")
+    wrapper.exec_module(mod)  # Must NOT propagate RuntimeError into customer import
+    assert inner.executed
+    assert "alk: post-import hook for fake_pkg failed: RuntimeError" in capsys.readouterr().err
+
+
 def test_real_postgres_langgraph_ddl_and_revoke_create_invariant() -> None:
-    """Real Postgres proof: DDL seeds cleanly under empty search_path, REVOKE CREATE still blocks
-    unpatched setup(), and our patched setup() succeeds and allows read/write."""
+    """Manual integration test (requires ALK_TEST_POSTGRES_DSN): DDL seeds cleanly under empty
+    search_path, REVOKE CREATE still blocks unpatched setup(), and our patched setup() succeeds."""
     dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("ALK_TEST_POSTGRES_DSN not set")

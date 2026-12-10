@@ -425,7 +425,12 @@ class _PostExecLoader:
         self._loader.exec_module(module)
         callback = self._finder._consume(module.__name__)
         if callback is not None:
-            callback(module)
+            try:
+                callback(module)
+            except Exception as exc:  # noqa: BLE001 - a hook error must not break customer imports
+                sys.stderr.write(
+                    f"alk: post-import hook for {module.__name__} failed: {type(exc).__name__}\n"
+                )
 
     def __getattr__(self, name: str) -> Any:
         # Only reached for a name the wrapper lacks. Its own fields are absent while copy or
@@ -494,19 +499,6 @@ class _LazyImportFinder:
         return spec
 
 
-def _load_langgraph_postgres_bootstrap() -> Any:
-    try:
-        import langgraph_postgres_bootstrap as mod  # type: ignore[import-not-found]
-
-        return mod
-    except ImportError:
-        # Customer interpreters import the sibling file placed beside sitecustomize.py; this
-        # fallback only serves in-repo unit tests importing the module from fi.alk.harness.
-        from fi.alk.harness import langgraph_postgres_bootstrap as mod
-
-        return mod
-
-
 def _install_openai_agents_chat_style(
     hooks: dict[str, tuple[Any, Any | None]],
 ) -> None:
@@ -538,7 +530,8 @@ def _install_langgraph_postgres_setup(
         importlib.metadata.distribution("langgraph-checkpoint-postgres")
     except importlib.metadata.PackageNotFoundError:
         return
-    lg_mod = _load_langgraph_postgres_bootstrap()
+    import langgraph_postgres_bootstrap as lg_mod  # type: ignore[import-not-found]
+
     for mod_name, callback in (
         ("langgraph.checkpoint.postgres", lg_mod.patch_sync),
         ("langgraph.checkpoint.postgres.aio", lg_mod.patch_async),
