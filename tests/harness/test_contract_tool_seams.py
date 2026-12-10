@@ -583,3 +583,396 @@ def test_source_walk_prunes_node_modules_and_honors_path_lookup_budget(
     out2.mkdir()
     r2 = accept_contract(payload, out2, source_root=repo, require_setup_contract=True)
     assert not r2.get("is_error")
+
+
+def _declare_tool_from_suite(
+    contract: AgentContract,
+    out: Path,
+    source_root: Path,
+    *,
+    require_tool_entrypoints: bool,
+) -> Any:
+    from fi.alk.harness.builder import suite_server
+
+    server = suite_server(
+        out,
+        [],
+        contract=contract,
+        source_root=source_root,
+        require_tool_entrypoints=require_tool_entrypoints,
+    )
+    return next(one for one in server.tools if one.name == "declare_tool")
+
+
+def test_declare_tool_refuses_missing_entrypoint_when_required(tmp_path: Path) -> None:
+    """Reproduces aad6eab3: declare_tool adding emit_expense_alert without tool_entrypoint."""
+    repo = _write_ambient_repo(tmp_path / "repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    contract = AgentContract.model_validate(_base_payload(tools=[], tool_entrypoints=[]))
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "evidence_file": "expense_agent/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Agent invokes emit_expense_alert on high-value claims.",
+            }
+        )
+    )
+    assert result.get("is_error") is True
+    msg = _text(result)
+    assert "tool[emit_expense_alert]:no-entrypoint" in msg
+    assert "declare_tool's tool_entrypoint" in msg
+    assert "emit_expense_alert" not in contract.tool_names()
+    assert not (out / "contract.json").exists()
+
+
+def test_declare_tool_with_import_entrypoint_saves_it(tmp_path: Path) -> None:
+    repo = _write_ambient_repo(tmp_path / "repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    contract = AgentContract.model_validate(_base_payload(tools=[], tool_entrypoints=[]))
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "tool_entrypoint": {
+                    "mode": "import",
+                    "module": "expense_agent.agent",
+                    "callable": "emit_expense_alert",
+                },
+                "evidence_file": "expense_agent/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Agent invokes emit_expense_alert on high-value claims.",
+            }
+        )
+    )
+    assert not result.get("is_error")
+    assert "emit_expense_alert" in contract.tool_names()
+    saved_entries = [e for e in contract.tool_entrypoints if e.tool == "emit_expense_alert"]
+    assert len(saved_entries) == 1
+    assert saved_entries[0].mode == "import"
+    assert saved_entries[0].module == "expense_agent.agent"
+    assert saved_entries[0].callable == "emit_expense_alert"
+    reloaded = AgentContract.model_validate_json((out / "contract.json").read_text(encoding="utf-8"))
+    assert len([e for e in reloaded.tool_entrypoints if e.tool == "emit_expense_alert"]) == 1
+
+
+def test_declare_tool_refuses_path_shaped_module(tmp_path: Path) -> None:
+    repo = _write_ambient_repo(tmp_path / "repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    contract = AgentContract.model_validate(_base_payload(tools=[], tool_entrypoints=[]))
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "tool_entrypoint": {
+                    "mode": "import",
+                    "module": "expense_agent/agent.py",
+                    "callable": "emit_expense_alert",
+                },
+                "evidence_file": "expense_agent/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Agent invokes emit_expense_alert on high-value claims.",
+            }
+        )
+    )
+    assert result.get("is_error") is True
+    assert "module-not-dotted-identifier" in _text(result)
+    assert "emit_expense_alert" not in contract.tool_names()
+
+
+def test_declare_tool_rewrites_module_to_workdir_import(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    svc = repo / "svc"
+    svc.mkdir(parents=True)
+    (svc / "agent.py").write_text(
+        "def emit_expense_alert(submitter: str, amount: float):\n    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    (svc / "server.py").write_text("app = object()\n", encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    payload = _base_payload(
+        tools=[],
+        tool_entrypoints=[],
+        runtime={
+            "workdir": "svc",
+            "source_subfolder": "svc",
+            "command": ["python", "-m", "uvicorn", "server:app", "--port", "8000"],
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8000,
+                "path": "/v1/chat/completions",
+            },
+        },
+    )
+    contract = AgentContract.model_validate(payload)
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "tool_entrypoint": {
+                    "mode": "import",
+                    "module": "svc.agent",
+                    "callable": "emit_expense_alert",
+                },
+                "evidence_file": "svc/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Agent runs from svc workdir.",
+            }
+        )
+    )
+    assert not result.get("is_error")
+    entry = next(e for e in contract.tool_entrypoints if e.tool == "emit_expense_alert")
+    assert entry.module == "agent"
+
+
+def test_declare_tool_keeps_unreachable_module_without_subfolder_matching_submit_contract(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    svc = repo / "svc"
+    svc.mkdir(parents=True)
+    (svc / "agent.py").write_text(
+        "def emit_expense_alert(submitter: str, amount: float):\n    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    (svc / "server.py").write_text("app = object()\n", encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    payload = _base_payload(
+        tools=[],
+        tool_entrypoints=[],
+        runtime={
+            "workdir": "svc",
+            "command": ["python", "-m", "uvicorn", "server:app", "--port", "8000"],
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8000,
+                "path": "/v1/chat/completions",
+            },
+        },
+    )
+    contract = AgentContract.model_validate(payload)
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "tool_entrypoint": {
+                    "mode": "unreachable",
+                    "module": "svc.agent",
+                    "callable": "emit_expense_alert",
+                },
+                "evidence_file": "svc/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "No subfolder configured; module must stay svc.agent as in submit_contract.",
+            }
+        )
+    )
+    assert not result.get("is_error")
+    entry = next(e for e in contract.tool_entrypoints if e.tool == "emit_expense_alert")
+    assert entry.module == "svc.agent"
+
+
+def test_declare_tool_entrypoint_replaces_stale_entry(tmp_path: Path) -> None:
+    repo = _write_ambient_repo(tmp_path / "repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    contract = AgentContract.model_validate(
+        _base_payload(
+            tools=[],
+            tool_entrypoints=[
+                {
+                    "tool": "emit_expense_alert",
+                    "mode": "unreachable",
+                    "notes": "stale placeholder",
+                }
+            ],
+        )
+    )
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "tool_entrypoint": {
+                    "mode": "import",
+                    "module": "expense_agent.agent",
+                    "callable": "emit_expense_alert",
+                },
+                "evidence_file": "expense_agent/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Replace stale orphan entrypoint.",
+            }
+        )
+    )
+    assert not result.get("is_error")
+    saved = [e for e in contract.tool_entrypoints if e.tool == "emit_expense_alert"]
+    assert len(saved) == 1
+    assert saved[0].mode == "import"
+    assert saved[0].module == "expense_agent.agent"
+
+
+def test_declare_tool_ignores_other_tools_missing_entrypoints(tmp_path: Path) -> None:
+    repo = _write_ambient_repo(tmp_path / "repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    contract = AgentContract.model_validate(
+        _base_payload(
+            tools=[{"name": "auto_approve", "args": [], "returns": "dict"}],
+            tool_entrypoints=[],
+        )
+    )
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "tool_entrypoint": {
+                    "mode": "import",
+                    "module": "expense_agent.agent",
+                    "callable": "emit_expense_alert",
+                },
+                "evidence_file": "expense_agent/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Declare emit_expense_alert with its own entrypoint.",
+            }
+        )
+    )
+    assert not result.get("is_error")
+    assert "emit_expense_alert" in contract.tool_names()
+
+
+def test_declare_tool_exempt_when_not_required(tmp_path: Path) -> None:
+    repo = _write_ambient_repo(tmp_path / "repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    contract = AgentContract.model_validate(_base_payload(tools=[], tool_entrypoints=[]))
+    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=False)
+
+    result = asyncio.run(
+        declare.handler(
+            {
+                "name": "emit_expense_alert",
+                "description": "Emits an expense alert.",
+                "args": ["submitter", "amount"],
+                "evidence_file": "expense_agent/agent.py",
+                "evidence_quote": "def emit_expense_alert(submitter: str, amount: float):",
+                "why": "Provider-owned or non-setup contract.",
+            }
+        )
+    )
+    assert not result.get("is_error")
+    assert "emit_expense_alert" in contract.tool_names()
+
+
+def test_open_built_flags_tool_entrypoints_from_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import builder as builder_mod
+    from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+
+    captured: list[bool] = []
+
+    def _fake_open_builder(*_args: Any, **kwargs: Any) -> Any:
+        captured.append(bool(kwargs.get("require_tool_entrypoints")))
+        return SimpleNamespace(tool_progress_at=None)
+
+    monkeypatch.setattr(builder_mod, "open_builder", _fake_open_builder)
+
+    source = _write_ambient_repo(tmp_path / "src")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    contract = AgentContract.model_validate(_base_payload(tools=[], tool_entrypoints=[]))
+
+    def _runtime_for(job_payload: dict[str, Any]) -> HostedChatRuntime:
+        rt = object.__new__(HostedChatRuntime)
+        rt.job = job_payload
+        rt.source = source
+        rt.workspace = ws
+        rt._nudge = None
+        rt.reviewed = None
+        rt._control_only = lambda: False
+        rt._builder_platform_server = lambda: None
+        rt._world_servers = lambda _c, _cat: {}
+        rt._cast_servers = lambda _c: {}
+        rt._ask = None
+        rt._hosted_prompt = lambda: ""
+        rt._agent = lambda: object()
+        rt._probe_target = None
+        rt._provider_proof = None
+        rt._postgres_proof = None
+        rt._removed_with_key = None
+        rt._tab_status = None
+        rt._make_progress_bridge = None
+        rt._provider_profile = lambda _job: None
+        return rt
+
+    base_job = {
+        "job_id": "job-1",
+        "run_id": "run-1",
+        "execution": "hosted",
+        "source": {
+            "kind": "github",
+            "visibility": "public",
+            "repository": "acme/agent",
+            "commit_sha": "a" * 40,
+        },
+        "runtime": {"isolation": "dedicated_vm"},
+        "agent": {"connector": "auto"},
+        "metadata": {"generic_harness_v1": True},
+    }
+    _runtime_for(base_job)._open_built(contract, overview={})
+
+    archive_job = {
+        **base_job,
+        "metadata": {"generic_harness_v1": True, "source_kind": "archive"},
+    }
+    _runtime_for(archive_job)._open_built(contract, overview={})
+
+    spec_job = {
+        **base_job,
+        "metadata": {"generic_harness_v1": True, "source_kind": "spec"},
+    }
+    _runtime_for(spec_job)._open_built(contract, overview={})
+
+    vapi_job = {
+        **base_job,
+        "agent": {"connector": "vapi", "mode": "environment_backed"},
+    }
+    _runtime_for(vapi_job)._open_built(contract, overview={})
+
+    assert captured == [True, True, False, False]
