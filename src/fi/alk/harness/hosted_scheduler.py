@@ -85,6 +85,7 @@ from .world.errors import (
     WorldUnavailable,
     WorldUsageError,
 )
+from .world.judge_snapshot import capture_judge_world_snapshot
 from .world.runtime import Call, graded_calls
 
 logger = logging.getLogger(__name__)
@@ -405,6 +406,10 @@ JudgeFn = Callable[..., Awaitable[tuple[bool | None, str]]]
 JointJudgeFn = Callable[..., Awaitable[dict[str, tuple[bool | None, str]]]]
 # By default all of a call's judged sub-goals are judged in one conversation; "separate" judges each in its own.
 JUDGE_MODE_ENV = "ALK_JUDGE_MODE"
+# Max concurrent scenario judge batches. Defaults to 1 (preserving serialized provider-backed
+# judge sessions while early world release overlaps judging with the next scenario's reset + call).
+JUDGE_MAX_CONCURRENCY_ENV = "ALK_JUDGE_MAX_CONCURRENCY"
+_UNSET: Any = object()
 
 
 class Scenario(Protocol):
@@ -1597,6 +1602,11 @@ class WorldPool:
                 pass
         return counter(episode)
 
+    def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
+        """Whether the provisioner's Postgres engine for ``runtime`` is job-shared and survives resets."""
+        check = getattr(self._provisioner, "can_snapshot_world_database", None)
+        return bool(check(runtime)) if callable(check) else False
+
     def last_reset_ms(self, world_index: int) -> int | None:
         """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
         return self._last_reset_ms.get(world_index)
@@ -2546,6 +2556,7 @@ class HostedScheduler:
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
         rl_attempt: int | None = None,
+        judge_max_concurrency: int | None = None,
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
@@ -2581,9 +2592,15 @@ class HostedScheduler:
         # and ignore both injection and patching.
         self._judge = judge or _judge
         self._joint_judge = joint_judge
-        # Calls may run in parallel, but provider-backed judge sessions share one gateway lane.
-        # Keep each scenario's batch together so concurrent worlds cannot invalidate both verdicts.
-        self._judge_batch_lock = asyncio.Lock()
+        if judge_max_concurrency is not None and (
+            isinstance(judge_max_concurrency, bool)
+            or not isinstance(judge_max_concurrency, int)
+            or judge_max_concurrency < 1
+        ):
+            raise ValueError(
+                f"judge_max_concurrency must be a positive integer, got {judge_max_concurrency!r}"
+            )
+        self._judge_max_concurrency_override = judge_max_concurrency
         self._executor: ThreadPoolExecutor | None = None
         # Each scenario's in-flight call task, cancelled once by the job's one stop watcher; never runner state.
         self._in_flight: dict[int, asyncio.Task[CallOutcome]] = {}
@@ -2706,6 +2723,29 @@ class HostedScheduler:
                 task.cancel()
                 raise CallCancelled()
 
+    def _resolve_judge_max_concurrency(self) -> int:
+        if self._judge_max_concurrency_override is not None:
+            return self._judge_max_concurrency_override
+        raw = os.environ.get(JUDGE_MAX_CONCURRENCY_ENV, "").strip()
+        if raw:
+            try:
+                parsed = int(raw)
+            except ValueError:
+                logger.warning(
+                    "invalid %s=%r; falling back to default judge concurrency (1)",
+                    JUDGE_MAX_CONCURRENCY_ENV,
+                    raw,
+                )
+            else:
+                if parsed >= 1:
+                    return parsed
+                logger.warning(
+                    "non-positive %s=%r; falling back to default judge concurrency (1)",
+                    JUDGE_MAX_CONCURRENCY_ENV,
+                    raw,
+                )
+        return 1
+
     async def _judge_jointly(
         self,
         goals: Sequence[Any],
@@ -2762,6 +2802,8 @@ class HostedScheduler:
             thread_name_prefix="hosted-scenario",
         )
         try:
+            # Per-run semaphore so concurrent or sequential `run()` calls never share loop-bound state.
+            judge_semaphore = asyncio.Semaphore(self._resolve_judge_max_concurrency())
 
             async def worker(index: int, scenario: Scenario) -> None:
                 # `self._pool.fenced` is the same stop-path as `abort_holder`/`cancel_requested`
@@ -2779,7 +2821,11 @@ class HostedScheduler:
                         str(getattr(scenario, "key", "") or index), index
                     ) as span:
                         results[index] = await self._run_scenario(
-                            scenario, index, abort_holder=abort_holder, context=context
+                            scenario,
+                            index,
+                            abort_holder=abort_holder,
+                            context=context,
+                            judge_semaphore=judge_semaphore,
                         )
                         _record_scenario(span, results[index], context)
                 except NoWorldsAvailable as exc:
@@ -2818,9 +2864,16 @@ class HostedScheduler:
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
             finally:
-                watcher.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await watcher
+                try:
+                    pending = [task for task in tasks if not task.done()]
+                    if pending:
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                finally:
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
 
             receipts: list[ResultReceipt] = []
             for index, scenario in enumerate(scenarios):
@@ -3175,6 +3228,7 @@ class HostedScheduler:
         pending_retry: "_PendingRetryReceipt | None" = None,
         abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
+        judge_semaphore: asyncio.Semaphore | None = None,
     ) -> ResultReceipt | None:
         if self._is_benchmark_world_run():
             if abort_holder[0] is not None or self._cancel_requested():
@@ -3245,7 +3299,10 @@ class HostedScheduler:
             )
 
             rng = random.Random(self._job_seed + scenario_index)
-            outcome: ResultReceipt | _Retry
+            active_semaphore = judge_semaphore or asyncio.Semaphore(
+                self._resolve_judge_max_concurrency()
+            )
+            outcome: ResultReceipt | _Retry | _DeferredJudge
             episode = getattr(scenario, "call_execution_id", None)
             # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
@@ -3287,20 +3344,80 @@ class HostedScheduler:
                         world_index,
                         attempt=attempt,
                         context=context,
+                        judge_semaphore=active_semaphore,
                     )
             finally:
                 _remove_call_file(call_file)
-            outcome = self._with_policy_calls(
-                outcome,
-                episode,
-                policy_calls_before or 0,
-                attempted_before=policy_attempted_before or 0,
-                attempt_id=attempt_id,
-            )
+
+            if isinstance(outcome, _DeferredJudge):
+                deferred = outcome
+                try:
+                    policy_calls_after = (
+                        self._pool.policy_calls(episode) if episode else None
+                    )
+                    policy_attempted_after = (
+                        attempted_fn(episode)
+                        if (episode and attempted_fn is not None)
+                        else None
+                    )
+                    # Release the world slot BEFORE async LLM judging so the next scenario's world
+                    # reset and call overlap judging instead of idling behind judge latency.
+                    await self._pool.release(world_index)
+                    world_resolved = True
+                    if self._pool.fenced is not None:
+                        return None
+                    outcome = await self._settle_judged_and_decide(
+                        scenario=deferred.scenario,
+                        world=deferred.judge_world,
+                        check_handle=deferred.judge_world,
+                        world_index=deferred.world_index,
+                        attempt=deferred.attempt,
+                        call_outcome=deferred.call_outcome,
+                        calls=deferred.calls,
+                        sub_goal_results=deferred.sub_goal_results,
+                        judged_pending=deferred.judged_pending,
+                        checked=deferred.checked,
+                        broken_failure=None,
+                        note=deferred.note,
+                        evidence=True,
+                        surface_browser=None,
+                        surface_desktop=None,
+                        visual_recorder=None,
+                        pre_dom_snap=None,
+                        judge_semaphore=active_semaphore,
+                        judge_permit_held=True,
+                    )
+                finally:
+                    try:
+                        if deferred.cleanup is not None:
+                            await _run_shielded_cleanup(deferred.cleanup)
+                    finally:
+                        if deferred.release_judge_permit is not None:
+                            deferred.release_judge_permit()
+                if self._pool.fenced is not None:
+                    return None
+                outcome = self._with_policy_calls(
+                    outcome,
+                    episode,
+                    policy_calls_before or 0,
+                    attempted_before=policy_attempted_before or 0,
+                    attempt_id=attempt_id,
+                    calls_after=policy_calls_after,
+                    attempted_after=policy_attempted_after,
+                )
+            else:
+                outcome = self._with_policy_calls(
+                    outcome,
+                    episode,
+                    policy_calls_before or 0,
+                    attempted_before=policy_attempted_before or 0,
+                    attempt_id=attempt_id,
+                )
             pending_visual_recorder = context.visual_recorder
             context.visual_recorder = None
 
             if isinstance(outcome, _Retry):
+                assert not world_resolved, "deferred off-slot judging must never produce _Retry"
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
                 if outcome.mark_unhealthy:
@@ -3382,6 +3499,7 @@ class HostedScheduler:
                     pending_retry=pending,
                     abort_holder=abort_holder,
                     context=context,
+                    judge_semaphore=active_semaphore,
                 )
 
             # M13: a plain terminal receipt is either a real passed/failed verdict (release — the
@@ -3389,16 +3507,17 @@ class HostedScheduler:
             # exception/overrun code means the world is half-applied and must be discarded rather
             # than handed to the next scenario; `ready_not_ready` is a clean verdict and keeps
             # `release()`.
-            if (
-                outcome.failure is not None
-                and outcome.failure.code in _DISCARD_ON_ERROR_CODES
-            ):
-                await self._pool.mark_unhealthy(
-                    world_index, cause=outcome.failure.message
-                )
-            else:
-                await self._pool.release(world_index)
-            world_resolved = True
+            if not world_resolved:
+                if (
+                    outcome.failure is not None
+                    and outcome.failure.code in _DISCARD_ON_ERROR_CODES
+                ):
+                    await self._pool.mark_unhealthy(
+                        world_index, cause=outcome.failure.message
+                    )
+                else:
+                    await self._pool.release(world_index)
+                world_resolved = True
             if pending_visual_recorder is not None:
                 try:
                     call_score: float | None = None
@@ -3444,7 +3563,8 @@ class HostedScheduler:
         *,
         attempt: int,
         context: "_ScenarioContext",
-    ) -> "ResultReceipt | _Retry":
+        judge_semaphore: asyncio.Semaphore | None = None,
+    ) -> "ResultReceipt | _Retry | _DeferredJudge":
         async def audit_log(**value):
             await self._emit(self._outbound.log(**value), what="native_http")
 
@@ -3936,7 +4056,6 @@ class HostedScheduler:
         worker_names = self._worker_names
         sub_goal_results: list[SubGoalResult] = []
         judged_pending: list[tuple[int, Any]] = []
-        off_script = ""
         checked: dict[int, _Verdict] = {}
         check_handle = world.read_only()
         broken_failure: ReceiptFailure | None = None
@@ -4128,10 +4247,153 @@ class HostedScheduler:
                     reason=f"{UNMEASURED}the call left no words, actions or recording to judge it from",
                     judged=True,
                 )
+        has_task_sub_goal = any(
+            (getattr(goal, "subject", "task") or "task") == "task"
+            for goal in scenario.sub_goals
+        )
+        if (
+            judged_pending
+            and evidence
+            and broken_failure is None
+            and has_task_sub_goal
+            and surface_browser is None
+            and surface_desktop is None
+            and visual_recorder is None
+        ):
+            # Acquire the judge permit BEFORE creating a scratch clone so live scratch clones
+            # stay strictly bounded by `judge_max_concurrency` (acyclic order: world_index ->
+            # judge_semaphore -> clone -> release(world_index) -> judge -> drop -> release permit).
+            active_semaphore = judge_semaphore or asyncio.Semaphore(
+                self._resolve_judge_max_concurrency()
+            )
+            await active_semaphore.acquire()
+            transferred_permit = False
+            try:
+                allow_pg_clone = self._pool.can_snapshot_world_database(runtime)
+                abandoned = threading.Event()
+
+                def _capture_snapshot() -> Any:
+                    captured = capture_judge_world_snapshot(
+                        world,
+                        check_handle,
+                        allow_postgres_clone=allow_pg_clone,
+                    )
+                    if abandoned.is_set() and captured is not None and captured.cleanup is not None:
+                        try:
+                            captured.cleanup()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("abandoned judge snapshot cleanup failed: %s", type(exc).__name__)
+                        return None
+                    return captured
+
+                snapshot_task = asyncio.ensure_future(asyncio.to_thread(_capture_snapshot))
+                try:
+                    snapshot = await asyncio.shield(snapshot_task)
+                except BaseException:
+                    abandoned.set()
+                    try:
+                        orphan = await asyncio.shield(snapshot_task)
+                    except BaseException:
+                        _schedule_orphan_snapshot_cleanup(snapshot_task)
+                        raise
+                    if orphan is not None and orphan.cleanup is not None:
+                        await _run_shielded_cleanup(orphan.cleanup)
+                    raise
+                if snapshot is not None:
+                    transferred_permit = True
+                    return _DeferredJudge(
+                        scenario=scenario,
+                        world_index=world_index,
+                        attempt=attempt,
+                        call_outcome=call_outcome,
+                        calls=calls,
+                        judge_world=snapshot.world,
+                        cleanup=snapshot.cleanup,
+                        release_judge_permit=active_semaphore.release,
+                        sub_goal_results=sub_goal_results,
+                        judged_pending=judged_pending,
+                        checked=checked,
+                        note=note,
+                    )
+                return await self._settle_judged_and_decide(
+                    scenario=scenario,
+                    world=world,
+                    check_handle=check_handle,
+                    world_index=world_index,
+                    attempt=attempt,
+                    call_outcome=call_outcome,
+                    calls=calls,
+                    sub_goal_results=sub_goal_results,
+                    judged_pending=judged_pending,
+                    checked=checked,
+                    broken_failure=broken_failure,
+                    note=note,
+                    evidence=evidence,
+                    surface_browser=surface_browser,
+                    surface_desktop=surface_desktop,
+                    visual_recorder=visual_recorder,
+                    pre_dom_snap=pre_dom_snap,
+                    judge_semaphore=active_semaphore,
+                    judge_permit_held=True,
+                )
+            finally:
+                if not transferred_permit:
+                    active_semaphore.release()
+
+        return await self._settle_judged_and_decide(
+            scenario=scenario,
+            world=world,
+            check_handle=check_handle,
+            world_index=world_index,
+            attempt=attempt,
+            call_outcome=call_outcome,
+            calls=calls,
+            sub_goal_results=sub_goal_results,
+            judged_pending=judged_pending,
+            checked=checked,
+            broken_failure=broken_failure,
+            note=note,
+            evidence=evidence,
+            surface_browser=surface_browser,
+            surface_desktop=surface_desktop,
+            visual_recorder=visual_recorder,
+            pre_dom_snap=pre_dom_snap,
+            judge_semaphore=judge_semaphore,
+        )
+
+    async def _settle_judged_and_decide(
+        self,
+        *,
+        scenario: Scenario,
+        world: Any,
+        check_handle: Any,
+        world_index: int,
+        attempt: int,
+        call_outcome: CallOutcome,
+        calls: list[Call],
+        sub_goal_results: list[SubGoalResult],
+        judged_pending: list[tuple[int, Any]],
+        checked: dict[int, _Verdict],
+        broken_failure: ReceiptFailure | None,
+        note: str | None,
+        evidence: bool,
+        surface_browser: Any,
+        surface_desktop: Any,
+        visual_recorder: Any,
+        pre_dom_snap: dict[str, Any] | None,
+        judge_semaphore: asyncio.Semaphore | None = None,
+        judge_permit_held: bool = False,
+    ) -> "ResultReceipt | _Retry":
+        off_script = ""
         if judged_pending and evidence:
-            # A scenario's judged sub-goals can run together, but judge batches from parallel
-            # worlds must not overlap on the shared provider session.
-            async with self._judge_batch_lock:
+            # Bound concurrent judge batches (default 1, opt-in higher via ALK_JUDGE_MAX_CONCURRENCY)
+            # while early world release overlaps judging with the next scenario's reset + call.
+            async with contextlib.AsyncExitStack() as judge_stack:
+                if not judge_permit_held:
+                    active_semaphore = judge_semaphore or asyncio.Semaphore(
+                        self._resolve_judge_max_concurrency()
+                    )
+                    await judge_stack.enter_async_context(active_semaphore)
                 offered = {"scenario": scenario, "recording": call_outcome.recording}
                 if call_outcome.call_actors or call_outcome.world_actions:
                     offered["actors"] = {
@@ -4429,6 +4691,8 @@ class HostedScheduler:
         *,
         attempted_before: int = 0,
         attempt_id: str | None = None,
+        calls_after: Any = _UNSET,
+        attempted_after: Any = _UNSET,
     ) -> ResultReceipt | _Retry:
         """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
         if (
@@ -4437,13 +4701,19 @@ class HostedScheduler:
             or not episode
         ):
             return outcome
-        calls = self._pool.policy_calls(episode)
+        calls = (
+            self._pool.policy_calls(episode)
+            if calls_after is _UNSET
+            else calls_after
+        )
         if calls is None:
             return outcome
         attempt_calls = calls - before
         attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
         attempted_total = (
-            attempted_fn(episode) if attempted_fn is not None else None
+            (attempted_fn(episode) if attempted_fn is not None else None)
+            if attempted_after is _UNSET
+            else attempted_after
         )
         attempt_attempted = (
             (attempted_total - attempted_before)
@@ -4550,6 +4820,65 @@ class _Retry:
     reason: str | None = None
 
 
+def _schedule_orphan_snapshot_cleanup(snapshot_task: asyncio.Future[Any]) -> None:
+    """Attach a done-callback that drops a late-finishing snapshot if repeated cancellation
+    interrupts waiting on ``snapshot_task``."""
+
+    def _drop_late_orphan(done: asyncio.Future[Any]) -> None:
+        if done.cancelled():
+            return
+        try:
+            late = done.result()
+        except BaseException:
+            return
+        cleanup = getattr(late, "cleanup", None)
+        if callable(cleanup):
+            def _run() -> None:
+                try:
+                    cleanup()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("late orphan judge snapshot cleanup failed: %s", type(exc).__name__)
+
+            threading.Thread(
+                target=_run,
+                name="alk-judge-orphan-cleanup",
+                daemon=True,
+            ).start()
+
+    snapshot_task.add_done_callback(_drop_late_orphan)
+
+
+async def _run_shielded_cleanup(cleanup: Callable[[], None]) -> None:
+    """Run a blocking snapshot cleanup callback to completion even if the scenario task is cancelled."""
+    cleanup_task = asyncio.ensure_future(asyncio.to_thread(cleanup))
+    try:
+        await asyncio.shield(cleanup_task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(cleanup_task)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("judge snapshot cleanup failed: %s", type(exc).__name__)
+
+
+@dataclass(frozen=True)
+class _DeferredJudge:
+    """Immutable post-call inputs for off-slot judging after the leased world is released."""
+
+    scenario: Scenario
+    world_index: int
+    attempt: int
+    call_outcome: CallOutcome
+    calls: list[Call]
+    judge_world: Any
+    cleanup: Callable[[], None] | None
+    sub_goal_results: list[SubGoalResult]
+    judged_pending: list[tuple[int, Any]]
+    checked: dict[int, _Verdict]
+    note: str | None = None
+    release_judge_permit: Callable[[], None] | None = None
+
+
 def maybe_dispatch_benchmark_world(
     release_path_or_manifest: Any,
     task_id: str,
@@ -4601,6 +4930,7 @@ def maybe_dispatch_benchmark_world(
 
 __all__ = [
     "CHECK_TIMEOUT_SECONDS",
+    "JUDGE_MAX_CONCURRENCY_ENV",
     "READY_TIMEOUT_SECONDS",
     "SETUP_TIMEOUT_SECONDS",
     "Call",
