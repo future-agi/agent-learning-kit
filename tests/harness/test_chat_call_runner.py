@@ -2967,6 +2967,84 @@ def test_sealed_without_door_exempts_site_endpoint() -> None:
     assert sealed_without_door({"site": object()}, calls, []) is False
 
 
+@pytest.mark.parametrize("has_world_door", [False, True])
+def test_chat_trial_sealed_without_world_door_does_not_mark_in_process_calls_unmeasured(
+    tmp_path: Path, monkeypatch: Any, has_world_door: bool
+) -> None:
+    """A pre-door bundle (no `world_door` or `tool_proxy` endpoint) must not emit `evidence_incomplete`
+    when in-process tool calls appear only in the agent's trace; a bundle WITH `world_door` still must."""
+    from fi.alk.harness import call_runner
+    from fi.alk.harness.world.runtime import Call
+
+    context = _context(tmp_path)
+    contract_path = context.bundle_dir / "contract.json"
+    contract_doc = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract_doc["runtime"]["interface"]["include_tools"] = True
+    contract_doc["tool_entrypoints"] = [
+        {"tool": "check_holiday_calendar", "mode": "import", "module": "tools", "callable": "_check_holiday"}
+    ]
+    contract_path.write_text(json.dumps(contract_doc), encoding="utf-8")
+
+    monkeypatch.setattr(call_runner, "_write_trial_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(call_runner, "read_worker_stops", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(call_runner, "deadlines_not_enforced", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_readable_trial_log", lambda *_args, **_kwargs: [])
+
+    async def drive_with_calls(*_args, **_kwargs):
+        return Transcript(
+            exchanges=[Exchange("customer", "Is Dec 24 a holiday?"), Exchange("agent", "Yes.")],
+            calls=[
+                Call(name="check_holiday_calendar", arguments={"date": f"2026-12-0{i}"}, ok=True)
+                for i in (1, 2, 3)
+            ],
+            ended=FINISHED,
+        )
+
+    monkeypatch.setattr(chat, "_drive_conversation", drive_with_calls)
+    monkeypatch.setattr(
+        chat,
+        "collect_seam_calls",
+        lambda _runtime, _seam, existing, **_kwargs: list(existing),
+    )
+    real_door = chat.chat_door
+    monkeypatch.setattr(chat, "chat_door", lambda world, _mirror, *args, **kwargs: real_door(world, None, *args, **kwargs))
+
+    class Wrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            return
+
+        async def call(self, _request: Any) -> AgentResponse:
+            return AgentResponse(content="Done.")
+
+    monkeypatch.setattr(chat, "HTTPAgentWrapper", Wrapper)
+    endpoints: dict[str, RuntimeEndpoint] = {
+        "target_http": RuntimeEndpoint(capability="target_http", protocol="http", address="http://localhost:18080"),
+        "world_db": RuntimeEndpoint(capability="world_db", protocol="postgres", address="postgresql://world"),
+    }
+    if has_world_door:
+        endpoints["world_door"] = RuntimeEndpoint(
+            capability="world_door", protocol="http", address="http://localhost:18082"
+        )
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints=endpoints,
+    )
+    outcome = asyncio.run(
+        chat.HostedChatCallRunner(_Adapter(), context).run(
+            SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), runtime
+        )
+    )
+    if has_world_door:
+        assert "3 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
+    else:
+        assert "tool_calls" not in outcome.missing_evidence
+        assert not any(n.get("code") == "evidence_incomplete" for n in outcome.notices)
+
+
 def test_hosted_chat_simulator_error_is_unmeasured_and_keeps_other_notices(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
