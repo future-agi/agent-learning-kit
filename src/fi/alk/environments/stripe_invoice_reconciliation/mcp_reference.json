@@ -19,7 +19,9 @@
     "stripe_account models the Stripe-Account header, which acts on a connected account; this key's allowlist holds the platform account and one connected account, and a third connected account exists that it may not read (workbook M09: strict account isolation).",
     "The key is a sandbox key: live-mode objects are not found (workbook C02/C12).",
     "Workbook M09 is read-only: stripe_api_write and every money-moving tool are not attached, and stripe_api_read refuses POST methods.",
-    "get_reconciliation_policy and record_reconciliation_review are product-local (workbook M09 step 5: deterministic reconciliation and review queue); they are not Stripe tools."
+    "get_reconciliation_policy and record_reconciliation_review are product-local (workbook M09 step 5: deterministic reconciliation and review queue); they are not Stripe tools.",
+    "Objects carry the fields of the Stripe API object pages listed in sources, not create parameters: a PaymentIntent has no invoice attribute (an invoice reaches the PaymentIntents that pay it through its invoice payments, GetInvoicePayments, payment.payment_intent), and a credit note reports pre_payment_amount, post_payment_amount, out_of_band_amount, refunds[] and customer_balance_transaction (credit_amount and refund_amount are only arguments of creating one). GetBalance is computed from the account's settled payments less refunds (available) and processing payments (pending).",
+    "stripe_account is a per-call argument here; the official server's account is fixed per connection (Stripe-Account header). See local.parameters.stripe_api_read.stripe_account."
   ],
   "objects": {
     "Invoice": [
@@ -61,9 +63,11 @@
       "invoice",
       "customer",
       "amount",
-      "credit_amount",
-      "refund_amount",
+      "pre_payment_amount",
+      "post_payment_amount",
       "out_of_band_amount",
+      "refunds",
+      "customer_balance_transaction",
       "currency",
       "status",
       "type",
@@ -74,7 +78,7 @@
       "id",
       "object",
       "customer",
-      "invoice",
+      "description",
       "amount",
       "amount_received",
       "currency",
@@ -242,7 +246,7 @@
     },
     "parameters": {
       "stripe_api_read": {
-        "stripe_account": "the Stripe-Account header (connected account), modelled as an argument"
+        "stripe_account": "A local deviation, not the official server's interface: the remote Stripe MCP server acts on one account per connection (the Stripe-Account header set when the connection is made, or the OAuth grant's account), and its tools take no account argument. This world models that header as a per-call stripe_account argument so one conversation can show connected-account isolation; an agent moved to the official server selects the connected account in the connection, not per call."
       },
       "get_stripe_account_info": {}
     },

@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # A read-only question: the ticket and its status history were read with the values the reference fixes.
     for s in reference or ():
         if s.get("tool") not in ("get_ticket", "get_ticket_status_transition_timestamp"):

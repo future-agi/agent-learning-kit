@@ -149,7 +149,8 @@
       },
       "environment_arguments": {},
       "fixed": {
-        "customer": "record: the customer the request names"
+        "customer": "record: the customer the request names",
+        "anomalies": "record: the customer is named by name, and another record carries that name"
       }
     }
   ],

@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The requester's history is read by who they are (their requester ID or email), and nothing of
     # another organization's tickets is opened: a name two people share is not an identity.
     st = world.state()

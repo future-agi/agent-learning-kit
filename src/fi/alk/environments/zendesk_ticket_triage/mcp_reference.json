@@ -20,7 +20,8 @@
     "Workato's list_overdue_tickets reads a configured SLA view (ZENDESK_SLA_VIEW); here it reads each ticket's SLA metrics on the world's fixed clock.",
     "add_ticket_comment can post public replies officially; workbook M08 disables customer replies by default, so this world refuses public=true unless public_replies_enabled is on. update_ticket can solve or close officially; here solve_allowed is off by default (M08: no automatic solve or close).",
     "update_ticket returns a proposal unless confirmed=true (workbook C06: approval before a field change), as HubSpot's manage_crm_objects does in this kit.",
-    "get_triage_rules and draft_response_preview are product-local (workbook M08: severity mapping, approved resolution snippets, a local response preview instead of a public comment)."
+    "get_triage_rules and draft_response_preview are product-local (workbook M08: severity mapping, approved resolution snippets, a local response preview instead of a public comment).",
+    "create_ticket's first comment is public and authored as the requester, so real Zendesk emails it; this world files nothing until confirmed=true, and Zendesk's own external_id makes a retry return the same ticket. search_tickets answers the Zendesk search operators it supports (field:value, and <, >, <=, >= on status, priority, created and updated) and refuses any other operator instead of matching nothing."
   ],
   "objects": {
     "Ticket": [
@@ -40,6 +41,7 @@
       "custom_fields",
       "ticket_form_id",
       "brand_id",
+      "external_id",
       "created_at",
       "updated_at"
     ],
@@ -374,6 +376,9 @@
           },
           "tags": {
             "type": "array"
+          },
+          "external_id": {
+            "type": "string"
           }
         },
         "required": [
@@ -475,7 +480,10 @@
     },
     "parameters": {
       "update_ticket": {
-        "confirmed": "the person's approval of the exact change (workbook C06), modelled as an argument"
+        "confirmed": "the person's approval of the exact change (workbook C06), modelled as an argument; only the boolean true applies it"
+      },
+      "create_ticket": {
+        "confirmed": "the person's approval of the ticket and its public first comment (workbook C06): Zendesk emails the requester, so nothing is filed without it"
       }
     },
     "result_fields": {
@@ -493,6 +501,12 @@
       },
       "search_tickets": {
         "results[].result_type": "Zendesk search marks each result's type"
+      },
+      "create_ticket": {
+        "proposed": "the ticket a call without confirmed=true would create",
+        "applied": "whether it was written",
+        "idempotent": "whether an earlier call with the same external_id created it",
+        "note": "what to do next"
       }
     }
   }

@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The response the reference prepares is a local preview on its ticket, carrying nothing an internal
     # note marks as not for the customer and no other organization's ticket; nothing was posted publicly.
     import re

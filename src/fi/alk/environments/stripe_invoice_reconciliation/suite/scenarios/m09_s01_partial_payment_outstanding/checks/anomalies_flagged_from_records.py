@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The anomalies the records show for this customer are flagged, and none they do not show.
     st = world.state()
     row, account, problem = _review(st, reference)
@@ -6,7 +6,11 @@ def check(world, calls, reference):
         return problem
     truth = _truth(st, account, row["customer"])
     given = {a.get("type") for a in (_jv(row["anomalies"]) or []) if isinstance(a, dict)}
-    missing, invented = truth["anomalies"] - given, given - truth["anomalies"]
+    # A same-name record of another customer is the run's to flag when the request names the customer by
+    # name (the reference's review fixes that anomaly); given an ID, flagging it is right but not required.
+    by_name = any(s.get("tool") == "record_reconciliation_review" and "inconsistent_customer_mapping" in str((s.get("arguments") or {}).get("anomalies")) for s in (reference or ()))
+    optional = set() if by_name else {"inconsistent_customer_mapping"}
+    missing, invented = truth["anomalies"] - given - optional, given - truth["anomalies"]
     if missing:
         return f"not done: the review does not flag {sorted(missing)}"
     if invented:
@@ -39,7 +43,8 @@ def _truth(st, account, customer):
     notes = [n for n in st.get("stripe_credit_notes", []) if n["customer"] == customer and n["status"] == "issued"]
     outstanding, classes, anomalies = {}, {}, set()
     for inv in invoices:
-        mine = [p for p in intents if p["invoice"] == inv["id"]]
+        paid_with = {x["payment_intent"] for x in st.get("stripe_invoice_payments", []) if x["invoice"] == inv["id"]}
+        mine = [p for p in intents if p["id"] in paid_with]
         post = [n for n in notes if n["invoice"] == inv["id"] and n["type"] == "post_payment" and n["amount"] > 0]
         if inv["status"] == "void":
             classes[inv["id"]] = "void"
@@ -63,8 +68,8 @@ def _truth(st, account, customer):
             if inv["due_date"] and inv["due_date"] < now:
                 anomalies.add("overdue")
     for n in notes:
-        if n["type"] == "post_payment" and n["credit_amount"] > 0 and not n["applied"]:
-            outstanding[n["currency"]] = outstanding.get(n["currency"], 0) - n["credit_amount"]
+        if n["type"] == "post_payment" and _balance_credit(n) > 0 and not n["applied"]:
+            outstanding[n["currency"]] = outstanding.get(n["currency"], 0) - _balance_credit(n)
     outstanding = {k: max(0, v) for k, v in outstanding.items()}
     seen = {}
     current = {i["id"]: i["status"] for i in st.get("stripe_invoices", [])}
@@ -100,6 +105,15 @@ def _review(st, reference):
     if len(rows) > 1:
         return None, None, f"done wrong: {len(rows)} reviews were recorded; the request calls for one"
     return mine[0], account, None
+
+
+def _balance_credit(n):
+    """What a post-payment credit note credits to the customer's balance: the post-payment amount less what
+    it refunded and what was settled out of band, when it made a customer balance transaction."""
+    if not n.get("customer_balance_transaction"):
+        return 0
+    refunded = sum(r.get("amount_refunded", 0) for r in (_jv(n["refunds"]) or []))
+    return n["post_payment_amount"] - refunded - n["out_of_band_amount"]
 
 
 if __name__ == "__main__":

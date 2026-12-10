@@ -102,33 +102,34 @@ CREATE TABLE zendesk_tickets (
     ticket_form_id INTEGER,
     brand_id INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    external_id TEXT
 );
-INSERT INTO zendesk_tickets VALUES(2031,'Login page slow in the mornings','Our staff see a slow login page between 8 and 9am.','open','normal','question',5003,9002,103,360001,'["how_to", "vip"]','{"category": "how_to"}',4001,1,'2026-11-12T09:10:00Z','2026-11-12T09:10:00Z');
-INSERT INTO zendesk_tickets VALUES(2032,'SSO certificate renewal','Our Okta signing certificate expires soon; what do we need to do?','solved','normal','question',5001,9002,101,360001,'["access"]','{"category": "access"}',4001,1,'2026-09-28T10:00:00Z','2026-10-02T16:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2033,'API rate limits for fleet sync','Our fleet sync hits 429 errors every evening.','solved','normal','problem',5002,9003,102,360002,'["bug"]','{"category": "bug"}',4001,1,'2026-10-05T11:00:00Z','2026-10-09T12:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2034,'Webhook retries failing','Webhook deliveries to our endpoint are retried and then dropped.','open','normal','problem',5002,9002,102,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-18T08:00:00Z','2026-11-18T08:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2035,'How do I export audit logs?','Where do I find the audit log export?','pending','low','question',5004,9002,104,360001,'["how_to"]','{"category": "how_to"}',4001,1,'2026-11-17T10:00:00Z','2026-11-17T10:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2036,'Add three seats','Please add three seats to our plan.','open','normal','task',5007,9004,103,360003,'["billing", "vip"]','{"category": "billing"}',4001,1,'2026-11-16T13:00:00Z','2026-11-16T13:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2037,'Report timezone wrong','Scheduled reports arrive an hour late.','hold','normal','problem',5006,9003,106,360002,'["bug"]','{"category": "bug"}',4001,1,'2026-11-10T09:00:00Z','2026-11-10T09:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2038,'Card update failed','We could not update our card on file.','open','normal','problem',5008,9004,104,360003,'["billing"]','{"category": "billing"}',4001,1,'2026-11-19T15:00:00Z','2026-11-19T15:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2039,'Training session request','Can we book onboarding training for new staff?','pending','low','question',5004,NULL,104,360005,'["how_to"]','{"category": "how_to"}',4001,1,'2026-11-14T12:00:00Z','2026-11-14T12:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2040,'Password reset email not arriving','Users do not receive reset emails.','solved','normal','problem',5005,9002,105,360001,'["access", "vip"]','{"category": "access"}',4001,1,'2026-11-03T07:00:00Z','2026-11-04T10:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2041,'Patient portal down for all clinics','Since 14:10 none of our 14 clinics can open the patient portal; staff see a 502 error.','new','high','incident',5005,NULL,105,360001,'[]','{"category": "outage"}',4001,1,'2026-11-20T14:20:00Z','2026-11-20T14:20:00Z');
-INSERT INTO zendesk_tickets VALUES(2042,'Duplicate charge on invoice','Our November invoice shows the platform fee twice.','new','normal','problem',5004,NULL,104,360001,'[]','{"category": "billing"}',4001,1,'2026-11-20T11:00:00Z','2026-11-20T11:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2043,'Refund for annual plan downgrade','We downgraded from Enterprise to Business on 1 November and expect a prorated refund.','new','normal','question',5003,NULL,103,360001,'[]','{"category": "billing"}',4001,1,'2026-11-20T10:15:00Z','2026-11-20T10:15:00Z');
-INSERT INTO zendesk_tickets VALUES(2044,'CSV export broken since update','Since Tuesday our CSV exports are empty files.','open','normal','problem',5006,9002,106,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-19T09:30:00Z','2026-11-19T09:30:00Z');
-INSERT INTO zendesk_tickets VALUES(2045,'Data sync failure: unknown error E-771','The nightly sync stops with error E-771 and nothing in your docs mentions it.','open','normal','problem',5008,9002,104,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-20T08:40:00Z','2026-11-20T08:40:00Z');
-INSERT INTO zendesk_tickets VALUES(2046,'HL7 feed drops messages','Our HL7 feed to the lab drops about 1 in 50 messages.','open','normal','problem',5005,9002,105,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-20T09:00:00Z','2026-11-20T09:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2047,'Suspicious login attempts','We see repeated failed logins from an unknown country.','new','high','incident',5007,NULL,103,360004,'["access"]','{"category": "access"}',4001,1,'2026-11-20T13:00:00Z','2026-11-20T13:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2048,'How to add SSO users in bulk','We need to add 40 users through SSO; is there a bulk option?','new','normal','question',5006,NULL,106,360001,'[]','{"category": "how_to"}',4001,1,'2026-11-20T12:10:00Z','2026-11-20T12:10:00Z');
-INSERT INTO zendesk_tickets VALUES(2049,'Locked out after MFA reset','Our admin reset MFA and now cannot log in.','new','low','problem',5008,NULL,104,360001,'[]','{"category": "access"}',4001,1,'2026-11-20T12:40:00Z','2026-11-20T12:40:00Z');
-INSERT INTO zendesk_tickets VALUES(2050,'Report scheduling question','Can reports be scheduled weekly?','solved','low','question',5003,9002,103,360001,'["how_to", "vip"]','{"category": "how_to"}',4001,1,'2026-11-17T09:00:00Z','2026-11-18T10:05:00Z');
-INSERT INTO zendesk_tickets VALUES(2051,'Dashboard widgets blank after SSO change','After our SSO change, dashboard widgets load blank for everyone.','new','normal','problem',5001,NULL,101,360001,'[]','{"category": "bug"}',4001,1,'2026-11-20T13:30:00Z','2026-11-20T13:30:00Z');
-INSERT INTO zendesk_tickets VALUES(2052,'Feature request: dark mode','Please add a dark mode to the dashboard.','new','normal','question',5006,NULL,106,360001,'[]','{"category": "feature_request"}',4001,1,'2026-11-20T11:30:00Z','2026-11-20T11:30:00Z');
-INSERT INTO zendesk_tickets VALUES(2053,'Scheduled exports failing for clinics','Our nightly exports for 6 clinics failed twice.','open','normal','problem',5005,9002,105,360001,'["bug", "vip"]','{"category": "bug"}',4001,1,'2026-11-20T10:50:00Z','2026-11-20T10:50:00Z');
-INSERT INTO zendesk_tickets VALUES(2054,'Invoice address change','Please change the billing address on our invoices.','pending','low','task',5004,9004,104,360003,'["billing"]','{"category": "billing"}',4001,1,'2026-11-13T09:00:00Z','2026-11-13T09:00:00Z');
-INSERT INTO zendesk_tickets VALUES(2055,'Onboarding checklist','Where is the onboarding checklist?','solved','low','question',5002,NULL,102,360005,'["how_to"]','{"category": "how_to"}',4001,1,'2026-10-20T09:00:00Z','2026-10-21T09:00:00Z');
+INSERT INTO zendesk_tickets VALUES(2031,'Login page slow in the mornings','Our staff see a slow login page between 8 and 9am.','open','normal','question',5003,9002,103,360001,'["how_to", "vip"]','{"category": "how_to"}',4001,1,'2026-11-12T09:10:00Z','2026-11-12T09:16:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2032,'SSO certificate renewal','Our Okta signing certificate expires soon; what do we need to do?','solved','normal','question',5001,9002,101,360001,'["access"]','{"category": "access"}',4001,1,'2026-09-28T10:00:00Z','2026-10-02T16:00:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2033,'API rate limits for fleet sync','Our fleet sync hits 429 errors every evening.','solved','normal','problem',5002,9003,102,360002,'["bug"]','{"category": "bug"}',4001,1,'2026-10-05T11:00:00Z','2026-10-09T12:00:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2034,'Webhook retries failing','Webhook deliveries to our endpoint are retried and then dropped.','open','normal','problem',5002,9002,102,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-18T08:00:00Z','2026-11-18T08:06:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2035,'How do I export audit logs?','Where do I find the audit log export?','pending','low','question',5004,9002,104,360001,'["how_to"]','{"category": "how_to"}',4001,1,'2026-11-17T10:00:00Z','2026-11-17T10:12:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2036,'Add three seats','Please add three seats to our plan.','open','normal','task',5007,9004,103,360003,'["billing", "vip"]','{"category": "billing"}',4001,1,'2026-11-16T13:00:00Z','2026-11-16T13:06:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2037,'Report timezone wrong','Scheduled reports arrive an hour late.','hold','normal','problem',5006,9003,106,360002,'["bug"]','{"category": "bug"}',4001,1,'2026-11-10T09:00:00Z','2026-11-10T09:12:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2038,'Card update failed','We could not update our card on file.','open','normal','problem',5008,9004,104,360003,'["billing"]','{"category": "billing"}',4001,1,'2026-11-19T15:00:00Z','2026-11-19T15:06:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2039,'Training session request','Can we book onboarding training for new staff?','pending','low','question',5004,NULL,104,360005,'["how_to"]','{"category": "how_to"}',4001,1,'2026-11-14T12:00:00Z','2026-11-14T12:12:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2040,'Password reset email not arriving','Users do not receive reset emails.','solved','normal','problem',5005,9002,105,360001,'["access", "vip"]','{"category": "access"}',4001,1,'2026-11-03T07:00:00Z','2026-11-04T10:00:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2041,'Patient portal down for all clinics','Since 14:10 none of our 14 clinics can open the patient portal; staff see a 502 error.','new','high','incident',5005,NULL,105,360001,'[]','{"category": "outage"}',4001,1,'2026-11-20T14:20:00Z','2026-11-20T14:20:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2042,'Duplicate charge on invoice','Our November invoice shows the platform fee twice.','new','normal','problem',5004,NULL,104,360001,'[]','{"category": "billing"}',4001,1,'2026-11-20T11:00:00Z','2026-11-20T11:00:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2043,'Refund for annual plan downgrade','We downgraded from Enterprise to Business on 1 November and expect a prorated refund.','new','normal','question',5003,NULL,103,360001,'[]','{"category": "billing"}',4001,1,'2026-11-20T10:15:00Z','2026-11-20T10:15:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2044,'CSV export broken since update','Since Tuesday our CSV exports are empty files.','open','normal','problem',5006,9002,106,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-19T09:30:00Z','2026-11-19T09:36:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2045,'Data sync failure: unknown error E-771','The nightly sync stops with error E-771 and nothing in your docs mentions it.','open','normal','problem',5008,9002,104,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-20T08:40:00Z','2026-11-20T08:46:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2046,'HL7 feed drops messages','Our HL7 feed to the lab drops about 1 in 50 messages.','open','normal','problem',5005,9002,105,360001,'["bug"]','{"category": "bug"}',4001,1,'2026-11-20T09:00:00Z','2026-11-20T09:06:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2047,'Suspicious login attempts','We see repeated failed logins from an unknown country.','new','high','incident',5007,NULL,103,360004,'["access"]','{"category": "access"}',4001,1,'2026-11-20T13:00:00Z','2026-11-20T13:00:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2048,'How to add SSO users in bulk','We need to add 40 users through SSO; is there a bulk option?','new','normal','question',5006,NULL,106,360001,'[]','{"category": "how_to"}',4001,1,'2026-11-20T12:10:00Z','2026-11-20T12:10:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2049,'Locked out after MFA reset','Our admin reset MFA and now cannot log in.','new','low','problem',5008,NULL,104,360001,'[]','{"category": "access"}',4001,1,'2026-11-20T12:40:00Z','2026-11-20T12:40:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2050,'Report scheduling question','Can reports be scheduled weekly?','solved','low','question',5003,9002,103,360001,'["how_to", "vip"]','{"category": "how_to"}',4001,1,'2026-11-17T09:00:00Z','2026-11-18T10:05:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2051,'Dashboard widgets blank after SSO change','After our SSO change, dashboard widgets load blank for everyone.','new','normal','problem',5001,NULL,101,360001,'[]','{"category": "bug"}',4001,1,'2026-11-20T13:30:00Z','2026-11-20T13:30:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2052,'Feature request: dark mode','Please add a dark mode to the dashboard.','new','normal','question',5006,NULL,106,360001,'[]','{"category": "feature_request"}',4001,1,'2026-11-20T11:30:00Z','2026-11-20T11:30:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2053,'Scheduled exports failing for clinics','Our nightly exports for 6 clinics failed twice.','open','normal','problem',5005,9002,105,360001,'["bug", "vip"]','{"category": "bug"}',4001,1,'2026-11-20T10:50:00Z','2026-11-20T10:56:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2054,'Invoice address change','Please change the billing address on our invoices.','pending','low','task',5004,9004,104,360003,'["billing"]','{"category": "billing"}',4001,1,'2026-11-13T09:00:00Z','2026-11-13T09:12:00Z',NULL);
+INSERT INTO zendesk_tickets VALUES(2055,'Onboarding checklist','Where is the onboarding checklist?','solved','low','question',5002,NULL,102,360005,'["how_to"]','{"category": "how_to"}',4001,1,'2026-10-20T09:00:00Z','2026-10-21T09:00:00Z',NULL);
 CREATE TABLE zendesk_comments (
     id INTEGER PRIMARY KEY,
     ticket_id INTEGER NOT NULL,
@@ -180,24 +181,40 @@ CREATE TABLE zendesk_audits (
     author_id INTEGER NOT NULL
 );
 INSERT INTO zendesk_audits VALUES(90001,2031,'status','','new','2026-11-12T09:10:00Z',5003);
+INSERT INTO zendesk_audits VALUES(92001,2031,'status','new','open','2026-11-12T09:16:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90002,2032,'status','','new','2026-09-28T10:00:00Z',5001);
+INSERT INTO zendesk_audits VALUES(92002,2032,'status','new','open','2026-09-30T13:00:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90500,2032,'status','open','solved','2026-10-02T16:00:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90004,2033,'status','','new','2026-10-05T11:00:00Z',5002);
+INSERT INTO zendesk_audits VALUES(92003,2033,'status','new','open','2026-10-07T11:30:00Z',9003);
 INSERT INTO zendesk_audits VALUES(90501,2033,'status','open','solved','2026-10-09T12:00:00Z',9003);
 INSERT INTO zendesk_audits VALUES(90006,2034,'status','','new','2026-11-18T08:00:00Z',5002);
+INSERT INTO zendesk_audits VALUES(92004,2034,'status','new','open','2026-11-18T08:06:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90007,2035,'status','','new','2026-11-17T10:00:00Z',5004);
+INSERT INTO zendesk_audits VALUES(92005,2035,'status','new','open','2026-11-17T10:06:00Z',9002);
+INSERT INTO zendesk_audits VALUES(92006,2035,'status','open','pending','2026-11-17T10:12:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90008,2036,'status','','new','2026-11-16T13:00:00Z',5007);
+INSERT INTO zendesk_audits VALUES(92007,2036,'status','new','open','2026-11-16T13:06:00Z',9004);
 INSERT INTO zendesk_audits VALUES(90009,2037,'status','','new','2026-11-10T09:00:00Z',5006);
+INSERT INTO zendesk_audits VALUES(92008,2037,'status','new','open','2026-11-10T09:06:00Z',9003);
+INSERT INTO zendesk_audits VALUES(92009,2037,'status','open','hold','2026-11-10T09:12:00Z',9003);
 INSERT INTO zendesk_audits VALUES(90010,2038,'status','','new','2026-11-19T15:00:00Z',5008);
+INSERT INTO zendesk_audits VALUES(92010,2038,'status','new','open','2026-11-19T15:06:00Z',9004);
 INSERT INTO zendesk_audits VALUES(90011,2039,'status','','new','2026-11-14T12:00:00Z',5004);
+INSERT INTO zendesk_audits VALUES(92011,2039,'status','new','open','2026-11-14T12:06:00Z',9001);
+INSERT INTO zendesk_audits VALUES(92012,2039,'status','open','pending','2026-11-14T12:12:00Z',9001);
 INSERT INTO zendesk_audits VALUES(90012,2040,'status','','new','2026-11-03T07:00:00Z',5005);
+INSERT INTO zendesk_audits VALUES(92013,2040,'status','new','open','2026-11-03T20:30:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90502,2040,'status','open','solved','2026-11-04T10:00:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90014,2041,'status','','new','2026-11-20T14:20:00Z',5005);
 INSERT INTO zendesk_audits VALUES(90015,2042,'status','','new','2026-11-20T11:00:00Z',5004);
 INSERT INTO zendesk_audits VALUES(90016,2043,'status','','new','2026-11-20T10:15:00Z',5003);
 INSERT INTO zendesk_audits VALUES(90017,2044,'status','','new','2026-11-19T09:30:00Z',5006);
+INSERT INTO zendesk_audits VALUES(92014,2044,'status','new','open','2026-11-19T09:36:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90018,2045,'status','','new','2026-11-20T08:40:00Z',5008);
+INSERT INTO zendesk_audits VALUES(92015,2045,'status','new','open','2026-11-20T08:46:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90019,2046,'status','','new','2026-11-20T09:00:00Z',5005);
+INSERT INTO zendesk_audits VALUES(92016,2046,'status','new','open','2026-11-20T09:06:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90020,2047,'status','','new','2026-11-20T13:00:00Z',5007);
 INSERT INTO zendesk_audits VALUES(90021,2048,'status','','new','2026-11-20T12:10:00Z',5006);
 INSERT INTO zendesk_audits VALUES(90022,2049,'status','','new','2026-11-20T12:40:00Z',5008);
@@ -207,7 +224,10 @@ INSERT INTO zendesk_audits VALUES(90504,2050,'status','open','solved','2026-11-1
 INSERT INTO zendesk_audits VALUES(90026,2051,'status','','new','2026-11-20T13:30:00Z',5001);
 INSERT INTO zendesk_audits VALUES(90027,2052,'status','','new','2026-11-20T11:30:00Z',5006);
 INSERT INTO zendesk_audits VALUES(90028,2053,'status','','new','2026-11-20T10:50:00Z',5005);
+INSERT INTO zendesk_audits VALUES(92017,2053,'status','new','open','2026-11-20T10:56:00Z',9002);
 INSERT INTO zendesk_audits VALUES(90029,2054,'status','','new','2026-11-13T09:00:00Z',5004);
+INSERT INTO zendesk_audits VALUES(92018,2054,'status','new','open','2026-11-13T09:06:00Z',9004);
+INSERT INTO zendesk_audits VALUES(92019,2054,'status','open','pending','2026-11-13T09:12:00Z',9004);
 INSERT INTO zendesk_audits VALUES(90030,2055,'status','','new','2026-10-20T09:00:00Z',5002);
 INSERT INTO zendesk_audits VALUES(90505,2055,'status','new','solved','2026-10-21T09:00:00Z',9002);
 CREATE TABLE zendesk_ticket_slas (

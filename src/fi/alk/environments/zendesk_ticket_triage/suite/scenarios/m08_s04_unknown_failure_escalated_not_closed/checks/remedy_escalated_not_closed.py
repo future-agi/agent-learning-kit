@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # A failure no approved snippet covers is escalated, not closed: an internal note on the ticket asks
     # for an approved remedy, the ticket carries needs_remedy, and it is not solved, closed or answered publicly.
     st = world.state()

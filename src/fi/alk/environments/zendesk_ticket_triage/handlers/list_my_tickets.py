@@ -62,7 +62,7 @@ def _ticket_obj(db, t, include=""):
         "requester_id": t["requester_id"], "submitter_id": t["requester_id"], "assignee_id": t["assignee_id"],
         "organization_id": t["organization_id"], "group_id": t["group_id"], "tags": _j(t["tags"]) or [],
         "custom_fields": [{"id": k, "value": v} for k, v in sorted((_j(t["custom_fields"]) or {}).items())],
-        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "created_at": t["created_at"], "updated_at": t["updated_at"],
+        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "external_id": t.get("external_id"), "created_at": t["created_at"], "updated_at": t["updated_at"],
     }
     if "slas" in (include or ""):
         out["slas"] = {"policy_metrics": [

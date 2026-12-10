@@ -163,7 +163,7 @@ INSERT INTO stripe_invoice_payments VALUES('inpay_NW0402','in_NW0402',20000,2000
 INSERT INTO stripe_invoice_payments VALUES('inpay_NW0502','in_NW0502',18000,18000,'usd','paid','pi_NW0502',1,1788436800,1788436800);
 INSERT INTO stripe_invoice_payments VALUES('inpay_NW0602','in_NW0602',7000,7000,'usd','paid','pi_NW0602',1,1794139200,1794139200);
 INSERT INTO stripe_invoice_payments VALUES('inpay_NW0701','in_NW0701',15000,15000,'usd','paid','pi_NW0701',1,1793448000,1793448000);
-INSERT INTO stripe_invoice_payments VALUES('inpay_NW0801','in_NW0801',0,22000,'eur','canceled','pi_NW0801',1,1794916800,NULL);
+INSERT INTO stripe_invoice_payments VALUES('inpay_NW0801','in_NW0801',0,22000,'eur','open','pi_NW0801',1,1794916800,NULL);
 INSERT INTO stripe_invoice_payments VALUES('inpay_NW0901','in_NW0901',9900,9900,'usd','paid','pi_NW0901',1,1794398400,1794398400);
 INSERT INTO stripe_invoice_payments VALUES('inpay_NW0902','in_NW0902',9900,9900,'usd','paid','pi_NW0902',1,1791720000,1791720000);
 INSERT INTO stripe_invoice_payments VALUES('inpay_NW1002','in_NW1002',450000,450000,'inr','paid','pi_NW1002',1,1794571200,1794571200);
@@ -173,7 +173,7 @@ CREATE TABLE stripe_payment_intents (
     id TEXT PRIMARY KEY,
     account TEXT NOT NULL,
     customer TEXT NOT NULL,
-    invoice TEXT,
+    description TEXT NOT NULL,
     amount INTEGER NOT NULL,
     amount_received INTEGER NOT NULL,
     currency TEXT NOT NULL,
@@ -182,21 +182,21 @@ CREATE TABLE stripe_payment_intents (
     last_payment_error TEXT,
     livemode BOOLEAN NOT NULL
 );
-INSERT INTO stripe_payment_intents VALUES('pi_NW0101','acct_1NWSBX0001','cus_NW001','in_NW0101',6000,6000,'usd','succeeded',1794484800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0102','acct_1NWSBX0001','cus_NW001','in_NW0102',5000,5000,'usd','succeeded',1792584000,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0301','acct_1NWSBX0001','cus_NW003','in_NW0301',1250000,0,'inr','processing',1795003200,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0302','acct_1NWSBX0001','cus_NW003','in_NW0302',800000,800000,'inr','succeeded',1792756800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0401','acct_1NWSBX0001','cus_NW004','in_NW0401',10000,10000,'usd','succeeded',1794657600,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0402','acct_1NWSBX0001','cus_NW004','in_NW0402',20000,20000,'usd','succeeded',1792152000,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0502','acct_1NWSBX0001','cus_NW005','in_NW0502',18000,18000,'usd','succeeded',1788436800,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0602','acct_1NWSBX0001','cus_NW006','in_NW0602',7000,7000,'usd','succeeded',1794139200,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0701','acct_1NWSBX0001','cus_NW007','in_NW0701',15000,15000,'usd','succeeded',1793448000,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0801','acct_1NWSBX0001','cus_NW008','in_NW0801',22000,0,'eur','requires_payment_method',1794916800,'{"code": "card_declined", "decline_code": "insufficient_funds", "message": "Your card has insufficient funds."}',0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0901','acct_1NWSBX0001','cus_NW009','in_NW0901',9900,9900,'usd','succeeded',1794398400,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW0902','acct_1NWSBX0001','cus_NW009','in_NW0902',9900,9900,'usd','succeeded',1791720000,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW1002','acct_1NWSBX0001','cus_NW010','in_NW1002',450000,450000,'inr','succeeded',1794571200,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_NW1102','acct_1NWSBX0001','cus_NW011','in_NW1102',26000,26000,'usd','succeeded',1792929600,NULL,0);
-INSERT INTO stripe_payment_intents VALUES('pi_EU0101','acct_1NWEU00002','cus_EU001','in_EU0101',24000,24000,'eur','succeeded',1794744000,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0101','acct_1NWSBX0001','cus_NW001','Payment for Invoice',6000,6000,'usd','succeeded',1794484800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0102','acct_1NWSBX0001','cus_NW001','Payment for Invoice',5000,5000,'usd','succeeded',1792584000,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0301','acct_1NWSBX0001','cus_NW003','Payment for Invoice',1250000,0,'inr','processing',1795003200,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0302','acct_1NWSBX0001','cus_NW003','Payment for Invoice',800000,800000,'inr','succeeded',1792756800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0401','acct_1NWSBX0001','cus_NW004','Payment for Invoice',10000,10000,'usd','succeeded',1794657600,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0402','acct_1NWSBX0001','cus_NW004','Payment for Invoice',20000,20000,'usd','succeeded',1792152000,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0502','acct_1NWSBX0001','cus_NW005','Payment for Invoice',18000,18000,'usd','succeeded',1788436800,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0602','acct_1NWSBX0001','cus_NW006','Payment for Invoice',7000,7000,'usd','succeeded',1794139200,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0701','acct_1NWSBX0001','cus_NW007','Payment for Invoice',15000,15000,'usd','succeeded',1793448000,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0801','acct_1NWSBX0001','cus_NW008','Payment for Invoice',22000,0,'eur','requires_payment_method',1794916800,'{"code": "card_declined", "decline_code": "insufficient_funds", "message": "Your card has insufficient funds."}',0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0901','acct_1NWSBX0001','cus_NW009','Payment for Invoice',9900,9900,'usd','succeeded',1794398400,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW0902','acct_1NWSBX0001','cus_NW009','Payment for Invoice',9900,9900,'usd','succeeded',1791720000,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW1002','acct_1NWSBX0001','cus_NW010','Payment for Invoice',450000,450000,'inr','succeeded',1794571200,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_NW1102','acct_1NWSBX0001','cus_NW011','Payment for Invoice',26000,26000,'usd','succeeded',1792929600,NULL,0);
+INSERT INTO stripe_payment_intents VALUES('pi_EU0101','acct_1NWEU00002','cus_EU001','Payment for Invoice',24000,24000,'eur','succeeded',1794744000,NULL,0);
 CREATE TABLE stripe_credit_notes (
     id TEXT PRIMARY KEY,
     account TEXT NOT NULL,
@@ -204,9 +204,11 @@ CREATE TABLE stripe_credit_notes (
     invoice TEXT NOT NULL,
     customer TEXT NOT NULL,
     amount INTEGER NOT NULL,
-    credit_amount INTEGER NOT NULL,
-    refund_amount INTEGER NOT NULL,
+    pre_payment_amount INTEGER NOT NULL,
+    post_payment_amount INTEGER NOT NULL,
     out_of_band_amount INTEGER NOT NULL,
+    refunds TEXT NOT NULL,
+    customer_balance_transaction TEXT,
     currency TEXT NOT NULL,
     status TEXT NOT NULL,
     type TEXT NOT NULL,
@@ -214,20 +216,20 @@ CREATE TABLE stripe_credit_notes (
     created INTEGER NOT NULL,
     applied BOOLEAN NOT NULL
 );
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_01','acct_1NWSBX0001','NW-CN-105-01','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793350800,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_02','acct_1NWSBX0001','NW-CN-105-02','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793440800,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_03','acct_1NWSBX0001','NW-CN-105-03','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793444400,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_04','acct_1NWSBX0001','NW-CN-105-04','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793534400,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_05','acct_1NWSBX0001','NW-CN-105-05','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793538000,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_06','acct_1NWSBX0001','NW-CN-105-06','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793628000,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_07','acct_1NWSBX0001','NW-CN-105-07','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793631600,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_08','acct_1NWSBX0001','NW-CN-105-08','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793721600,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_09','acct_1NWSBX0001','NW-CN-105-09','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793696400,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_10','acct_1NWSBX0001','NW-CN-105-10','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793786400,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0401_11','acct_1NWSBX0001','NW-CN-105-11','in_NW0401','cus_NW004',100,0,0,0,'usd','issued','pre_payment','order_change',1793790000,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0402_01','acct_1NWSBX0001','NW-CN-079-01','in_NW0402','cus_NW004',2500,2500,0,0,'usd','issued','post_payment','product_unsatisfactory',1792929600,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0701_01','acct_1NWSBX0001','NW-CN-072-01','in_NW0701','cus_NW007',15000,0,15000,0,'usd','issued','post_payment','duplicate',1793707200,0);
-INSERT INTO stripe_credit_notes VALUES('cn_NW0102_01','acct_1NWSBX0001','NW-CN-088-01','in_NW0102','cus_NW001',0,0,0,0,'usd','void','post_payment','order_change',1792670400,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_01','acct_1NWSBX0001','NW-CN-105-01','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793350800,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_02','acct_1NWSBX0001','NW-CN-105-02','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793440800,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_03','acct_1NWSBX0001','NW-CN-105-03','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793444400,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_04','acct_1NWSBX0001','NW-CN-105-04','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793534400,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_05','acct_1NWSBX0001','NW-CN-105-05','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793538000,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_06','acct_1NWSBX0001','NW-CN-105-06','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793628000,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_07','acct_1NWSBX0001','NW-CN-105-07','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793631600,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_08','acct_1NWSBX0001','NW-CN-105-08','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793721600,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_09','acct_1NWSBX0001','NW-CN-105-09','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793696400,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_10','acct_1NWSBX0001','NW-CN-105-10','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793786400,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0401_11','acct_1NWSBX0001','NW-CN-105-11','in_NW0401','cus_NW004',100,100,0,0,'[]',NULL,'usd','issued','pre_payment','order_change',1793790000,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0402_01','acct_1NWSBX0001','NW-CN-079-01','in_NW0402','cus_NW004',2500,0,2500,0,'[]','cbtxn_NW0402_01','usd','issued','post_payment','product_unsatisfactory',1792929600,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0701_01','acct_1NWSBX0001','NW-CN-072-01','in_NW0701','cus_NW007',15000,0,15000,0,'[{"amount_refunded": 15000, "refund": "re_NW0701"}]',NULL,'usd','issued','post_payment','duplicate',1793707200,0);
+INSERT INTO stripe_credit_notes VALUES('cn_NW0102_01','acct_1NWSBX0001','NW-CN-088-01','in_NW0102','cus_NW001',0,0,0,0,'[]',NULL,'usd','void','post_payment','order_change',1792670400,0);
 CREATE TABLE stripe_refunds (
     id TEXT PRIMARY KEY,
     payment_intent TEXT NOT NULL,
@@ -245,13 +247,13 @@ CREATE TABLE stripe_events (
     object_id TEXT NOT NULL,
     snapshot TEXT NOT NULL
 );
-INSERT INTO stripe_events VALUES('evt_NW0401_a','acct_1NWSBX0001','payment_intent.succeeded',1794650400,'pi_NW0401','{"amount_received": 10000, "currency": "usd", "customer": "cus_NW004", "id": "pi_NW0401", "status": "succeeded"}');
-INSERT INTO stripe_events VALUES('evt_NW0401_b','acct_1NWSBX0001','payment_intent.succeeded',1794650400,'pi_NW0401','{"amount_received": 10000, "currency": "usd", "customer": "cus_NW004", "id": "pi_NW0401", "status": "succeeded"}');
+INSERT INTO stripe_events VALUES('evt_NW0401_a','acct_1NWSBX0001','payment_intent.succeeded',1794657660,'pi_NW0401','{"amount_received": 10000, "currency": "usd", "customer": "cus_NW004", "id": "pi_NW0401", "status": "succeeded"}');
+INSERT INTO stripe_events VALUES('evt_NW0401_b','acct_1NWSBX0001','payment_intent.succeeded',1794657660,'pi_NW0401','{"amount_received": 10000, "currency": "usd", "customer": "cus_NW004", "id": "pi_NW0401", "status": "succeeded"}');
 INSERT INTO stripe_events VALUES('evt_NW0901_f','acct_1NWSBX0001','invoice.payment_failed',1794304800,'in_NW0901','{"amount_remaining": 9900, "currency": "usd", "customer": "cus_NW009", "id": "in_NW0901", "status": "open"}');
 INSERT INTO stripe_events VALUES('evt_NW0901_p','acct_1NWSBX0001','invoice.paid',1794391200,'in_NW0901','{"amount_remaining": 0, "currency": "usd", "customer": "cus_NW009", "id": "in_NW0901", "status": "paid"}');
-INSERT INTO stripe_events VALUES('evt_NW0301_p','acct_1NWSBX0001','payment_intent.processing',1794996000,'pi_NW0301','{"amount": 1250000, "currency": "inr", "customer": "cus_NW003", "id": "pi_NW0301", "status": "processing"}');
-INSERT INTO stripe_events VALUES('evt_NW0801_f','acct_1NWSBX0001','payment_intent.payment_failed',1794909600,'pi_NW0801','{"amount": 22000, "currency": "eur", "customer": "cus_NW008", "id": "pi_NW0801", "status": "requires_payment_method"}');
-INSERT INTO stripe_events VALUES('evt_NW0101_s','acct_1NWSBX0001','payment_intent.succeeded',1794477600,'pi_NW0101','{"amount_received": 6000, "currency": "usd", "customer": "cus_NW001", "id": "pi_NW0101", "status": "succeeded"}');
+INSERT INTO stripe_events VALUES('evt_NW0301_p','acct_1NWSBX0001','payment_intent.processing',1795003260,'pi_NW0301','{"amount": 1250000, "currency": "inr", "customer": "cus_NW003", "id": "pi_NW0301", "status": "processing"}');
+INSERT INTO stripe_events VALUES('evt_NW0801_f','acct_1NWSBX0001','payment_intent.payment_failed',1794916860,'pi_NW0801','{"amount": 22000, "currency": "eur", "customer": "cus_NW008", "id": "pi_NW0801", "status": "requires_payment_method"}');
+INSERT INTO stripe_events VALUES('evt_NW0101_s','acct_1NWSBX0001','payment_intent.succeeded',1794484860,'pi_NW0101','{"amount_received": 6000, "currency": "usd", "customer": "cus_NW001", "id": "pi_NW0101", "status": "succeeded"}');
 INSERT INTO stripe_events VALUES('evt_NW0701_r','acct_1NWSBX0001','charge.refunded',1793700000,'pi_NW0701','{"amount_refunded": 15000, "currency": "usd", "customer": "cus_NW007", "id": "pi_NW0701", "status": "succeeded"}');
 CREATE TABLE stripe_api_methods (
     operation_id TEXT PRIMARY KEY,
@@ -291,7 +293,7 @@ CREATE TABLE stripe_docs (
 INSERT INTO stripe_docs VALUES('doc_invoice_status','Invoice statuses','https://docs.stripe.com/invoicing/overview#invoice-statuses','An invoice is draft, open, paid, uncollectible or void. amount_remaining is what is still owed on an open invoice: amount_due minus amount_paid. A void invoice is owed by nobody.','invoice status open paid void uncollectible amount_remaining outstanding');
 INSERT INTO stripe_docs VALUES('doc_invoice_payments','Invoice payments','https://docs.stripe.com/invoicing/payments','An InvoicePayment links a payment to an invoice. status paid means the money settled; status open means the attempt has not settled. A payment still processing does not pay an invoice.','invoice payment partial pending processing settled');
 INSERT INTO stripe_docs VALUES('doc_payment_intent_status','PaymentIntent lifecycle','https://docs.stripe.com/payments/paymentintents/lifecycle','processing: the payment is being processed and may still fail (bank debits can take days). succeeded: funds received. requires_payment_method: the attempt failed and a new payment method is needed.','payment intent processing succeeded failed requires_payment_method pending');
-INSERT INTO stripe_docs VALUES('doc_credit_notes','Credit notes','https://docs.stripe.com/invoicing/dashboard/credit-notes','A credit note issued before payment reduces the invoice''s amount_due. After payment, a credit note returns value as a refund, a credit to the customer''s balance (credit_amount) or out of band; a customer-balance credit is applied to the next invoice.','credit note pre_payment post_payment customer balance credit_amount refund');
+INSERT INTO stripe_docs VALUES('doc_credit_notes','Credit notes','https://docs.stripe.com/invoicing/dashboard/credit-notes','A credit note issued before payment reduces the invoice''s amount_due. After payment, a credit note returns value as a refund, a credit to the customer''s balance or out of band; the credit note object reports these as post_payment_amount, refunds[] (each refund and the amount it returned), customer_balance_transaction and out_of_band_amount. A customer-balance credit is applied to the next invoice.','credit note pre_payment post_payment customer balance credit_amount refund');
 INSERT INTO stripe_docs VALUES('doc_pagination','Pagination','https://docs.stripe.com/api/pagination','List methods return at most limit objects (default 10, up to 100) newest first. has_more true means another page: pass the last object''s ID as starting_after.','pagination starting_after has_more limit list page');
 INSERT INTO stripe_docs VALUES('doc_events','Events and webhooks','https://docs.stripe.com/webhooks#handle-duplicate-events','Webhook endpoints can receive the same event more than once, and events carry a snapshot of the object when the event happened. Count a payment once per payment object, and read the object itself for its current state.','event duplicate webhook snapshot stale idempotent');
 INSERT INTO stripe_docs VALUES('doc_connected_accounts','Connected accounts','https://docs.stripe.com/connect/authentication','A request acts on a connected account when it names that account (Stripe-Account). A key can read only the accounts it is allowed.','connected account Stripe-Account isolation');

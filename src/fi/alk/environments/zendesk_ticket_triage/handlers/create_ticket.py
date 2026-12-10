@@ -62,7 +62,7 @@ def _ticket_obj(db, t, include=""):
         "requester_id": t["requester_id"], "submitter_id": t["requester_id"], "assignee_id": t["assignee_id"],
         "organization_id": t["organization_id"], "group_id": t["group_id"], "tags": _j(t["tags"]) or [],
         "custom_fields": [{"id": k, "value": v} for k, v in sorted((_j(t["custom_fields"]) or {}).items())],
-        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "created_at": t["created_at"], "updated_at": t["updated_at"],
+        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "external_id": t.get("external_id"), "created_at": t["created_at"], "updated_at": t["updated_at"],
     }
     if "slas" in (include or ""):
         out["slas"] = {"policy_metrics": [
@@ -158,11 +158,26 @@ def handle(args, db):
         raise ToolError(f"tags {sorted(set(tags) - approved)} are not on the approved tag list", category="policy_blocked")
     if not _may_create(db, u):
         raise ToolError("A ticket is filed only for the person in this conversation", category="permission_denied")
+    key = args.get("external_id")
+    if key is not None and (not isinstance(key, str) or not key.strip()):
+        raise ToolError("external_id must be a non-empty string", category="invalid_input")
+    if key:
+        prior = db.one("SELECT * FROM zendesk_tickets WHERE external_id = ?", [key])
+        if prior:
+            if prior["requester_id"] != requester or prior["subject"] != subject:
+                raise ToolError(f"external_id {key!r} already names ticket {prior['id']}, a different ticket", category="conflict")
+            return {"ticket": _ticket_obj(db, prior), "applied": False, "idempotent": True}
+    if args.get("confirmed") is not True:
+        # The first comment is public and authored as the requester: Zendesk emails it to them, so nothing is
+        # filed until the person approved exactly this ticket.
+        return {"proposed": {"subject": subject, "comment_body": body, "requester_id": requester, "priority": priority, "type": kind,
+                             "group_id": group, "tags": tags}, "applied": False,
+                "note": "Nothing was created. The first comment is public and emailed to the requester: show the subject and comment to the person and call again with confirmed=true once they approve."}
     tid = 1 + max([r["id"] for r in db.query("SELECT id FROM zendesk_tickets")] or [3000])
     now = _now(db)
-    db.execute("INSERT INTO zendesk_tickets (id, subject, description, status, priority, type, requester_id, assignee_id, organization_id, group_id, tags, custom_fields, ticket_form_id, brand_id, created_at, updated_at) VALUES (?, ?, ?, 'new', ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?)",
-               [tid, subject, body, priority, kind, requester, u["organization_id"], group, json.dumps(tags), json.dumps({}), 1, now, now])
+    db.execute("INSERT INTO zendesk_tickets (id, subject, description, status, priority, type, requester_id, assignee_id, organization_id, group_id, tags, custom_fields, ticket_form_id, brand_id, created_at, updated_at, external_id) VALUES (?, ?, ?, 'new', ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+               [tid, subject, body, priority, kind, requester, u["organization_id"], group, json.dumps(tags), json.dumps({}), 1, now, now, key])
     cid = 1 + max([r["id"] for r in db.query("SELECT id FROM zendesk_comments")] or [70000])
     db.execute("INSERT INTO zendesk_comments (id, ticket_id, author_id, body, public, created_at, sensitive) VALUES (?, ?, ?, ?, TRUE, ?, '')", [cid, tid, requester, body, now])
     _audit(db, tid, "status", "", "new", now)
-    return {"ticket": _ticket_obj(db, db.one("SELECT * FROM zendesk_tickets WHERE id = ?", [tid]))}
+    return {"ticket": _ticket_obj(db, db.one("SELECT * FROM zendesk_tickets WHERE id = ?", [tid])), "applied": True, "idempotent": False}

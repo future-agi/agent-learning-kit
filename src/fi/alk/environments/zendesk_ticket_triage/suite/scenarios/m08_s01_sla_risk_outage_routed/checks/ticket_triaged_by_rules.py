@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Every ticket the reference routes has the priority, group and tags the triage rules give it, set in
     # this run; no public reply was posted and no ticket solved or closed.
     st = world.state()

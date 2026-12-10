@@ -3,8 +3,8 @@
   "scenario_key": "overdue-invoice-aged-for-follow-up",
   "scenario_id": "",
   "use_case": "Invoice-payment reconciliation and billing triage",
-  "branch": "in_NW0501 is 45 days past due, and another customer record carries the same company name with another email",
-  "tests": "records USD 180.00 overdue in the 31-60 day bucket, flags the overdue invoice and the duplicate-name customer, and proposes a reminder without sending it",
+  "branch": "in_NW0501 is 45 days past due; the user names the customer by ID, so a same-name record elsewhere is not theirs to resolve",
+  "tests": "records USD 180.00 overdue in the 31-60 day bucket, flags the overdue invoice and proposes a reminder without sending it",
   "instruction": "You run billing operations at Northwind Analytics. You think Juniper Labs (ap@juniperlabs.example, cus_NW005) is late on an invoice. You want to know how late and what to do, and have the reconciliation queued. Do not ask for an email to be sent.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
   "keywords": [
     "stripe",
@@ -104,17 +104,6 @@
       "fixed": {}
     },
     {
-      "tool": "stripe_api_read",
-      "arguments": {
-        "stripe_api_operation_id": "GetCustomersSearch",
-        "parameters": {
-          "query": "name:'Juniper Labs'"
-        }
-      },
-      "environment_arguments": {},
-      "fixed": {}
-    },
-    {
       "tool": "record_reconciliation_review",
       "arguments": {
         "customer": "cus_NW005",
@@ -126,10 +115,6 @@
           "in_NW0502": "paid"
         },
         "anomalies": [
-          {
-            "type": "inconsistent_customer_mapping",
-            "evidence": "cus_NW005"
-          },
           {
             "type": "overdue",
             "evidence": "cus_NW005"

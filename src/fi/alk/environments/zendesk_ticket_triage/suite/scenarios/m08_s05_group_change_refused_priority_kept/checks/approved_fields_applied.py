@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The approved change the world accepts is on the ticket with the values the reference fixes, and a
     # field the connection may not change keeps its seeded value (the refused part is not forced through).
     st = world.state()
