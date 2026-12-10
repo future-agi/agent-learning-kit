@@ -966,7 +966,7 @@ def test_workspace_membership_follows_npm_s_mapper(
 ) -> None:
     """npm's @npmcli/map-workspaces: minimatch globs, and a positive pattern that a preceding
     negation matches takes that negation back."""
-    assert instrumentation_evidence._names_member({"workspaces": workspaces}, member) is expected
+    assert instrumentation_evidence.names_workspace_member({"workspaces": workspaces}, member) is expected
 
 
 _ADVERSARIAL_WORKSPACES = {
@@ -999,7 +999,7 @@ def test_an_adversarial_workspace_field_is_answered_within_its_budget(
 ) -> None:
     """A manifest's patterns cannot stall a save: one question takes at most the budget's steps."""
     started = time.monotonic()
-    answer = instrumentation_evidence._names_member({"workspaces": workspaces}, member)
+    answer = instrumentation_evidence.names_workspace_member({"workspaces": workspaces}, member)
     assert time.monotonic() - started < 0.5
     assert answer is expected
 
@@ -1019,7 +1019,7 @@ def test_a_workspace_question_stops_at_its_step_budget() -> None:
     ids=["past_the_pattern_count", "past_the_pattern_length"],
 )
 def test_a_pattern_past_the_bounds_is_not_read(workspaces: list[str]) -> None:
-    assert instrumentation_evidence._names_member({"workspaces": workspaces}, "packages/agent") is False
+    assert instrumentation_evidence.names_workspace_member({"workspaces": workspaces}, "packages/agent") is False
 
 
 def test_an_unread_manifest_ends_the_walk(tmp_path: Path) -> None:
