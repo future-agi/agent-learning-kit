@@ -1882,7 +1882,7 @@ class HostedChatRuntime:
                     "Nothing is saved by hand while the environment is being built: finish_build checks, seals "
                     "and saves it. Call finish_build when the build is complete."
                 )
-            if self._land_on_turn_complete:
+            if getattr(self, "_land_on_turn_complete", False):
                 return text(
                     {
                         "applied": True,
@@ -2228,7 +2228,7 @@ class HostedChatRuntime:
     def _closing_status(self, overview: Mapping[str, Any] | None = None) -> str:
         """The code-written status line for the end of this reply, or "" before the environment has a suite. With the
         platform's `overview`, the counts and whether the page holds Unsaved changes are its own."""
-        if self._land_on_turn_complete:
+        if getattr(self, "_land_on_turn_complete", False):
             # Variations written in this turn land privately with the platform at turn_completed,
             # never under the environment's Unsaved changes; omit the environment status line.
             return ""
@@ -2452,7 +2452,7 @@ class HostedChatRuntime:
         if self._control_only():
             # While building, the build's own sealing publishes; there is nothing to save yet.
             return "", False
-        if self._land_on_turn_complete:
+        if getattr(self, "_land_on_turn_complete", False):
             # The platform lands this turn's checkpoint at turn_completed; publishing here would
             # run a redundant reseal and collide with a 409 right before the final checkpoint.
             return "", False
@@ -3317,7 +3317,7 @@ class HostedChatRuntime:
             )
         finally:
             self._land_on_turn_complete = False
-            if self._restart_after_turn:
+            if getattr(self, "_restart_after_turn", False):
                 self.stopping.set()
 
     async def _run_command(
@@ -3849,7 +3849,8 @@ class HostedChatRuntime:
                         tool in _WRITING_TOOLS
                         or not isinstance(self.conversation, BuilderConversation)
                     ) and not (
-                        self._land_on_turn_complete and tool == "submit_scenario"
+                        getattr(self, "_land_on_turn_complete", False)
+                        and tool == "submit_scenario"
                     ):
                         checkpoint = await self._checkpoint()
                         await self.client.emit(
