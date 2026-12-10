@@ -2358,15 +2358,7 @@ def test_trl_run_nograd_parity_check_matches_baseline_and_checks_length() -> Non
                 self._ep_idx += 1
             if json_body and json_body.get("name") == TERMINAL:
                 # 3 of 30 pass -> 10.0% (close to 7.9% baseline)
-                score = 1.0 if self._ep_idx in (1, 15, 29) else 0.0
-                yield "finished", {
-                    "finished": True,
-                    "observation": "done",
-                    "reward": score,
-                    "usable": True,
-                    "episode_info": {"passed": score == 1.0},
-                }
-                return
+                self.reward = 1.0 if self._ep_idx in (1, 15, 29) else 0.0
             yield from super().stream(method, url, headers=headers, json_body=json_body)
 
     svc = _ParityService()
