@@ -774,7 +774,8 @@ class RuntimeHttpSetupRequest(BaseModel):
         default_factory=dict,
         description="Headers for this setup request only. Chat headers_template is not applied "
         "during setup. If this route requires local_auth, bind its template_variable here too. "
-        "Earlier setup captures are available; later captures are not.",
+        "A source origin guard may require a static Origin header set to a trusted origin cited "
+        "from source. Earlier setup captures are available; later captures are not.",
     )
     capture_headers: dict[str, str] = Field(default_factory=dict)
     accepted_statuses: list[int] = Field(default_factory=lambda: [200, 201, 204, 409])
@@ -975,7 +976,8 @@ class RuntimeInterface(BaseModel):
         default_factory=dict,
         description="Chat headers rendered after setup completes, using setup captures or local "
         "auth. These are not inherited by setup_requests; declare required auth headers on each "
-        "protected setup request. Session cookies are preserved in an isolated cookie jar.",
+        "protected setup request. A source origin guard may require a static Origin header set to "
+        "a trusted origin cited from source. Session cookies are preserved in an isolated cookie jar.",
     )
     completed_tool_events: CompletedToolEvents | None = None
     completed_tools: CompletedToolRows | None = None
