@@ -715,3 +715,108 @@ def test_an_event_started_scenario_is_refused_rather_than_given_a_person(release
     object.__setattr__(release, "scenarios", scenarios)
     with pytest.raises(TaskUnavailable, match="starts with an event"):
         releases.open_episode(ENV, split=None, index=None, task=TASK)
+
+
+def test_grade_parts_matches_grade(built):
+    async def _undecided_judge(goal, world, calls, *, messages=(), scenario=None):
+        return None, "undecided"
+
+    passing_releases = BundleReleases([built], judge=_Judge())
+    verify, look, cancel = _solution(passing_releases)
+
+    ep_pass = passing_releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(ep_pass, [verify, look, cancel])
+    d_pass, p_pass = passing_releases.grade_parts(ep_pass)
+    assert d_pass == passing_releases.grade(ep_pass)
+    assert p_pass == {"order_cancelled_as_requested": True}
+
+    ep_fail = passing_releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(ep_fail, [verify, look])
+    d_fail, p_fail = passing_releases.grade_parts(ep_fail)
+    assert d_fail == passing_releases.grade(ep_fail)
+    assert p_fail == {"order_cancelled_as_requested": False}
+
+    ungraded_releases = BundleReleases([built], judge=_undecided_judge)
+    ep_ungraded = ungraded_releases.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
+    _play(ep_ungraded, [])
+    d_ungraded, _ = ungraded_releases.grade_parts(ep_ungraded)
+    assert d_ungraded == ungraded_releases.grade(ep_ungraded)
+
+
+def test_grade_parts_reads_check_before_judge(built):
+    async def _false_judge(goal, world, calls, *, messages=(), scenario=None):
+        return False, "judge failed"
+
+    releases = BundleReleases([built], judge=_false_judge)
+    verify, look, cancel = _solution(releases)
+    ep = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(ep, [verify, look, cancel])
+    decision, parts = releases.grade_parts(ep)
+    assert parts["order_cancelled_as_requested"] is True
+    assert decision.sub_goals["order_cancelled_as_requested"] is False
+
+
+def test_grade_parts_matches_grade(built):
+    """grade_parts returns the exact same Decision as grade for pass, fail, and ungraded episodes."""
+    from fi.alk.harness.episode_driver import EndReason
+
+    releases = BundleReleases(
+        [(built / "environment", built / "suite")],
+        customer=_scripted(),
+        judge=_Judge(),
+    )
+    verify, look, cancel = _solution(releases)
+
+    ep_pass = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(ep_pass, [verify, look, cancel])
+    dec_pass, parts_pass = releases.grade_parts(ep_pass)
+    assert dec_pass == releases.grade(ep_pass)
+    assert parts_pass == {"order_cancelled_as_requested": True}
+
+    ep_fail = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(ep_fail, [verify, look])
+    dec_fail, parts_fail = releases.grade_parts(ep_fail)
+    assert dec_fail == releases.grade(ep_fail)
+    assert parts_fail == {"order_cancelled_as_requested": False}
+
+    ep_err = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    ep_err.close()
+    ep_err._end_reason = EndReason.FAILED
+    dec_err, parts_err = releases.grade_parts(ep_err)
+    assert dec_err == releases.grade(ep_err)
+    assert parts_err == {}
+
+
+def test_grade_parts_reads_check_before_judge(built):
+    """For a 'both' goal whose check holds and whose judge rules False, parts keeps True while decision says False."""
+
+    class _FalseJudge:
+        async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
+            return False, "judge failed"
+
+    releases = BundleReleases(
+        [(built / "environment", built / "suite")],
+        customer=_scripted(),
+        judge=_FalseJudge(),
+    )
+    verify, look, cancel = _solution(releases)
+    ep = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(ep, [verify, look, cancel])
+    decision, parts = releases.grade_parts(ep)
+    assert parts["order_cancelled_as_requested"] is True
+    assert decision.sub_goals["order_cancelled_as_requested"] is False
+
+
+def test_bundle_releases_wires_step_limit(built):
+    releases = BundleReleases([(built / "environment", built / "suite")], customer=_scripted(), judge=_Judge())
+    ep_default = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    scenario = releases._release(ENV).scenarios[TASK]
+    expected = max(25, scenario.max_turns * 6)
+    assert ep_default.step_limit == expected
+    ep_default.close()
+
+    # Verify small max_turns clamps to the 25-step minimum and default 10 -> 60.
+    from fi.alk.harness.episode_driver import default_step_limit
+
+    assert default_step_limit(10) == 60
+    assert default_step_limit(2) == 25

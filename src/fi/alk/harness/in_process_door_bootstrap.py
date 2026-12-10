@@ -95,8 +95,19 @@ def _begin(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
 
 def _arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
     try:
-        bound = inspect.signature(function).bind_partial(*args, **kwargs)
-        named = dict(bound.arguments)
+        sig = inspect.signature(function)
+        bound = sig.bind_partial(*args, **kwargs)
+        named: dict[str, Any] = {}
+        for param_name, value in bound.arguments.items():
+            param = sig.parameters.get(param_name)
+            if (
+                param is not None
+                and param.kind is inspect.Parameter.VAR_KEYWORD
+                and isinstance(value, dict)
+            ):
+                named.update(value)
+            else:
+                named[param_name] = value
     except (TypeError, ValueError):
         named = {**{f"arg{index}": value for index, value in enumerate(args)}, **kwargs}
     named.pop("self", None)

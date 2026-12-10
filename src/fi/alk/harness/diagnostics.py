@@ -254,6 +254,11 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
         ),
+        "unsupported_chat_ingress": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.UNSUPPORTED,
+            retryable=False,
+        ),
         "source_data_invariant_violated": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,

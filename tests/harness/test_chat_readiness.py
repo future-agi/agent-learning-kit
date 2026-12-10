@@ -860,6 +860,38 @@ def test_ingress_classifies_timeout_type_not_message(
             },
             "chat_ingress_failed",
         ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "chat_ingress_failed",
+        ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 502,
+                "error": "ModuleNotFoundError: No module named 'anthropic'",
+            },
+            "chat_ingress_failed",
+        ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 503,
+                "response_excerpt": "upstream temporarily unavailable",
+            },
+            "external_service_unavailable",
+        ),
+        (
+            {
+                "failure_stage": "tool_events",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "external_service_unavailable",
+        ),
     ],
 )
 def test_ingress_classifies_stream_transport_failures(trace, code):

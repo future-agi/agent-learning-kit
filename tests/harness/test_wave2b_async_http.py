@@ -1,0 +1,592 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+from fi.alk.harness.chat_readiness import probe_chat_ingress
+from fi.alk.harness.contract import RuntimeInterface
+from fi.simulate.agent.wrapper import AgentInput
+from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
+
+
+def _sse_frame(payload: dict, *, event: str | None = None, event_id: str | None = None) -> bytes:
+    lines: list[str] = []
+    if event:
+        lines.append(f"event: {event}")
+    if event_id:
+        lines.append(f"id: {event_id}")
+    lines.append("data: " + json.dumps(payload, separators=(",", ":")))
+    return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
+@contextmanager
+def async_agent_server():
+    state: dict = {
+        "posts": [],
+        "gets": [],
+        "get_headers": [],
+        "poll_counts": {},
+        "hold_after_complete": threading.Event(),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def _send_json(self, status: int, body: dict | list | str) -> None:
+            raw = (
+                body.encode("utf-8")
+                if isinstance(body, str)
+                else json.dumps(body).encode("utf-8")
+            )
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8"))
+            state["posts"].append((self.path, payload, dict(self.headers)))
+
+            if self.path == "/api/runs":
+                prompt = payload.get("prompt")
+                if not isinstance(prompt, str):
+                    self._send_json(
+                        422,
+                        {
+                            "detail": [
+                                {
+                                    "type": "string_type",
+                                    "loc": ["body", "prompt"],
+                                    "msg": "Input should be a valid string",
+                                    "input": prompt,
+                                }
+                            ]
+                        },
+                    )
+                    return
+
+                if prompt == "complete_sse":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r1",
+                            "status": "running",
+                            "eventStreamUrl": "/api/runs/r1/events",
+                            "replayUrl": "/api/runs/r1/replay",
+                            "detail": {"run": {"id": "r1", "status": "running"}},
+                        },
+                    )
+                    return
+
+                if prompt == "complete_200_sse":
+                    self._send_json(
+                        200,
+                        {
+                            "runId": "r1_200",
+                            "status": "running",
+                            "eventStreamUrl": "/api/runs/r1/events",
+                            "detail": {"run": {"id": "r1_200", "status": "running"}},
+                        },
+                    )
+                    return
+
+                if prompt == "fallback_detail":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_fallback",
+                            "status": "running",
+                            "eventStreamUrl": "/api/runs/r_fallback/events",
+                        },
+                    )
+                    return
+
+                if prompt == "fail_sse":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_fail",
+                            "status": "running",
+                            "eventStreamUrl": "/api/runs/r_fail/events",
+                        },
+                    )
+                    return
+
+                if prompt == "cancel_sse":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_cancel",
+                            "status": "running",
+                            "eventStreamUrl": "/api/runs/r_cancel/events",
+                        },
+                    )
+                    return
+
+                if prompt == "ssrf_host":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_ssrf",
+                            "status": "running",
+                            "eventStreamUrl": "http://evil.example/events",
+                        },
+                    )
+                    return
+
+                if prompt == "ssrf_port":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_ssrf_port",
+                            "status": "running",
+                            "eventStreamUrl": "http://127.0.0.1:9/events",
+                        },
+                    )
+                    return
+
+                if prompt == "ssrf_scheme":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_ssrf_scheme",
+                            "status": "running",
+                            "eventStreamUrl": f"https://127.0.0.1:{self.server.server_port}/api/runs/r1/events",
+                        },
+                    )
+                    return
+
+                if prompt == "poll_explicit":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_poll",
+                            "status": "queued",
+                            "poll_url": "/api/runs/r_poll/status",
+                        },
+                    )
+                    return
+
+                if prompt == "poll_derived":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_poll_derived",
+                            "status": "running",
+                        },
+                    )
+                    return
+
+                if prompt == "poll_fail":
+                    self._send_json(
+                        202,
+                        {
+                            "runId": "r_poll_fail",
+                            "status": "running",
+                            "status_url": "/api/runs/r_poll_fail/status",
+                        },
+                    )
+                    return
+
+                self._send_json(200, {"output": f"echo:{prompt}"})
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def do_GET(self):
+            state["gets"].append(self.path)
+            state["get_headers"].append(
+                {k.lower(): v for k, v in self.headers.items()}
+            )
+
+            if self.path == "/api/runs/r1/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                frames = [
+                    _sse_frame({"sequence": 0, "type": "run_started", "runId": "r1"}),
+                    _sse_frame(
+                        {
+                            "sequence": 1,
+                            "type": "tool_call",
+                            "status": "completed",
+                            "message": "Clicked submit button",
+                        }
+                    ),
+                    _sse_frame(
+                        {
+                            "sequence": 2,
+                            "type": "run_completed",
+                            "payload": {"finalOutput": "Order #42 booked successfully."},
+                        }
+                    ),
+                ]
+                try:
+                    for frame in frames:
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                    # Hold briefly until client closes upon seeing terminal event.
+                    state["hold_after_complete"].wait(timeout=1.5)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
+            if self.path == "/api/runs/r_fallback/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for frame in (
+                    _sse_frame({"sequence": 0, "type": "step"}),
+                    _sse_frame({"sequence": 1, "type": "run_completed"}),
+                ):
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                return
+
+            if self.path == "/api/runs/r_fallback":
+                self._send_json(
+                    200,
+                    {
+                        "detail": {
+                            "run": {
+                                "id": "r_fallback",
+                                "status": "completed",
+                                "finalOutput": "Summary from fallback detail endpoint.",
+                            }
+                        }
+                    },
+                )
+                return
+
+            if self.path == "/api/runs/r_fail/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for frame in (
+                    _sse_frame({"sequence": 0, "type": "step", "message": "Navigating"}),
+                    _sse_frame(
+                        {
+                            "sequence": 1,
+                            "type": "run_failed",
+                            "error": "Browser navigation failed: target crashed",
+                        }
+                    ),
+                ):
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                return
+
+            if self.path == "/api/runs/r_cancel/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(_sse_frame({"sequence": 0, "type": "run_cancelled"}))
+                self.wfile.flush()
+                return
+
+            if self.path in {"/api/runs/r_poll/status", "/api/runs/r_poll_derived"}:
+                count = state["poll_counts"].get(self.path, 0) + 1
+                state["poll_counts"][self.path] = count
+                if count == 1:
+                    self._send_json(200, {"runId": "r_poll", "status": "running"})
+                else:
+                    self._send_json(
+                        200,
+                        {
+                            "runId": "r_poll",
+                            "status": "completed",
+                            "summary": f"Completed after {count} polls.",
+                        },
+                    )
+                return
+
+            if self.path == "/api/runs/r_poll_fail/status":
+                self._send_json(
+                    200,
+                    {
+                        "runId": "r_poll_fail",
+                        "status": "failed",
+                        "error": "Worker timed out during task",
+                    },
+                )
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", state
+    finally:
+        state["hold_after_complete"].set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _input(text: str, *, include_new_message: bool = True) -> AgentInput:
+    message = {"role": "user", "content": text}
+    return AgentInput(
+        thread_id="thread-wave2b",
+        execution_id="exec-wave2b",
+        messages=[message],
+        new_message=message if include_new_message else {},
+    )
+
+
+def test_async_202_sse_streams_to_run_completed_and_returns_final_output():
+    with async_agent_server() as (base_url, state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="detail.run.status",
+            headers={"X-Custom-Auth": "custom-token-123"},
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("complete_sse")))
+
+        assert response.content == "Order #42 booked successfully."
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is True
+        assert trace["status_code"] == 202
+        assert state["gets"] == ["/api/runs/r1/events"]
+        stream_headers = state["get_headers"][0]
+        assert stream_headers.get("x-custom-auth") == "custom-token-123"
+        assert "content-type" not in stream_headers
+        assert "content-length" not in stream_headers
+        assert not state["hold_after_complete"].is_set()
+
+
+def test_async_200_with_stream_url_and_running_status_follows_sse():
+    with async_agent_server() as (base_url, state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="detail.run.status",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("complete_200_sse")))
+
+        assert response.content == "Order #42 booked successfully."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/api/runs/r1/events"]
+
+
+def test_async_202_sse_without_event_text_fetches_same_origin_run_detail():
+    with async_agent_server() as (base_url, state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("fallback_detail")))
+
+        assert response.content == "Summary from fallback detail endpoint."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/api/runs/r_fallback/events", "/api/runs/r_fallback"]
+
+
+def test_async_202_sse_run_failed_records_application_failure_for_http_call_failure():
+    with async_agent_server() as (base_url, _state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("fail_sse")))
+        trace = response.metadata["external_agent"]
+
+        assert response.content == ""
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "application"
+        assert "Browser navigation failed: target crashed" in trace["error"]
+
+        # Chat runner converts non-success traces to HTTPCallFailure with trace["error"].
+        with pytest.raises(HTTPCallFailure, match="Browser navigation failed: target crashed"):
+            if not trace["success"]:
+                raise HTTPCallFailure(trace)
+
+
+def test_async_202_sse_run_cancelled_fails_cleanly():
+    with async_agent_server() as (base_url, _state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("cancel_sse")))
+        trace = response.metadata["external_agent"]
+
+        assert response.content == ""
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "application"
+        assert "Async run was cancelled" in trace["error"]
+
+
+@pytest.mark.parametrize("prompt", ["ssrf_host", "ssrf_port", "ssrf_scheme"])
+def test_async_202_cross_origin_stream_url_blocked_by_ssrf_guard(prompt):
+    with async_agent_server() as (base_url, state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input(prompt)))
+        trace = response.metadata["external_agent"]
+
+        assert response.content == ""
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "transport"
+        assert "Async event stream URL must match target origin" in trace["error"]
+        assert state["gets"] == []
+
+
+@pytest.mark.parametrize("prompt,expected_path", [
+    ("poll_explicit", "/api/runs/r_poll/status"),
+    ("poll_derived", "/api/runs/r_poll_derived"),
+])
+def test_async_202_polls_until_completed(prompt, expected_path):
+    with async_agent_server() as (base_url, state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input(prompt)))
+
+        assert response.content == "Completed after 2 polls."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == [expected_path, expected_path]
+
+
+def test_async_202_poll_failed_reports_application_failure():
+    with async_agent_server() as (base_url, _state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("poll_fail")))
+        trace = response.metadata["external_agent"]
+
+        assert response.content == ""
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "application"
+        assert "Worker timed out during task" in trace["error"]
+
+
+def test_user_message_placeholder_renders_plain_string():
+    with async_agent_server() as (base_url, state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{user_message}}"},
+            response_path="output",
+            secret_values={},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("hello plain string")))
+        assert response.content == "echo:hello plain string"
+        sent_payload = state["posts"][0][1]
+        assert isinstance(sent_payload["prompt"], str)
+        assert sent_payload["prompt"] == "hello plain string"
+
+        # Also works when new_message is empty and only messages history has the user turn.
+        response2 = asyncio.run(
+            wrapper.call(_input("from history", include_new_message=False))
+        )
+        assert response2.content == "echo:from history"
+        assert state["posts"][1][1]["prompt"] == "from history"
+
+
+def test_422_string_validation_error_surfaces_detail_and_placeholder_hint(tmp_path):
+    with async_agent_server() as (base_url, _state):
+        wrapper = HTTPAgentWrapper(
+            endpoint=f"{base_url}/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{messages}}"},
+            response_path="output",
+            secret_values={"api_key": "secret-xyz"},
+            timeout=5.0,
+        )
+        response = asyncio.run(wrapper.call(_input("Book flight")))
+        trace = response.metadata["external_agent"]
+
+        assert trace["success"] is False
+        assert trace["status_code"] == 422
+        assert trace["failure_stage"] == "http"
+        assert "HTTP target returned status 422:" in trace["error"]
+        assert "body.prompt" in trace["error"]
+        assert "Input should be a valid string" in trace["error"]
+        assert "{{new_message_content}}" in trace["error"]
+        assert "{{user_message}}" in trace["error"]
+        assert "{{messages}}" in trace["error"]
+
+        # Verify probe_chat_ingress surfaces the 422 detail + hint cleanly under configuration_invalid.
+        interface = RuntimeInterface(
+            kind="http",
+            port=8080,
+            path="/api/runs",
+            protocol="json_template",
+            request_template={"prompt": "{{messages}}"},
+            response_path="output",
+        )
+        with pytest.raises(RuntimeValidationError) as exc_info:
+            asyncio.run(
+                probe_chat_ingress(
+                    interface=interface,
+                    endpoint=base_url,
+                    document={"scenario_key": "s1", "persona": {"initial_message": "Book flight"}},
+                    authoring=tmp_path,
+                    candidate_hash="cand",
+                    bundle_digest="dig",
+                    secret_values={},
+                    redaction_values={},
+                    timeout=5.0,
+                )
+            )
+        diag = exc_info.value.diagnostics[0]
+        assert diag.code == "chat_ingress_configuration_invalid"
+        assert "HTTP target returned status 422:" in diag.redacted_message
+        assert "Input should be a valid string" in diag.redacted_message
+        assert "{{new_message_content}}" in diag.redacted_message

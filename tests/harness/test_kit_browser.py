@@ -314,8 +314,9 @@ def test_the_browser_is_started_with_its_proxy_for_loopback_too_and_no_traffic_a
     assert "--disable-quic" in argv
     assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in argv
     assert f"--user-data-dir={tmp_path}" in argv
-    assert "--remote-debugging-address=127.0.0.1" in argv
-    assert "--remote-debugging-port=0" in argv
+    assert "--remote-debugging-pipe" in argv
+    assert "--remote-debugging-port=0" not in argv
+    assert "--remote-debugging-address=127.0.0.1" not in argv
     # Chromium reads only the last of a repeated switch: the features it must not run are named once.
     assert sum(one.startswith("--disable-features=") for one in argv) == 1
     assert f"--gaia-url=http://{HOUSEKEEPING_HOST}" in argv
@@ -352,17 +353,19 @@ def _kit(tmp_path, profiles):
 def test_a_browser_whose_proxy_cannot_be_made_leaves_no_relay_open(
     tmp_path, monkeypatch
 ) -> None:
-    made: list[DevToolsRelay] = []
-    real = kit_browser.DevToolsRelay
+    from fi.alk.harness import browser_door
 
-    def relay(state_path):
-        made.append(real(state_path))
+    made: list[browser_door.CdpProxy] = []
+    real = browser_door.CdpProxy
+
+    def make_proxy(*args, **kwargs):
+        made.append(real(*args, **kwargs))
         return made[-1]
 
     def no_proxy(*args, **kwargs):
         raise OSError("no port for the proxy")
 
-    monkeypatch.setattr(kit_browser, "DevToolsRelay", relay)
+    monkeypatch.setattr(browser_door, "CdpProxy", make_proxy)
     monkeypatch.setattr(kit_browser, "BrowserProxy", no_proxy)
     with pytest.raises(OSError, match="no port for the proxy"):
         _kit(tmp_path, [])
@@ -381,7 +384,7 @@ def test_closing_a_browser_whose_stop_fails_still_closes_its_relay_and_proxy(
         raise OSError("the browser would not stop")
 
     kit._stop = broken
-    ports = (kit.relay.port, int(kit.proxy.url.rsplit(":", 1)[1].strip("/")))
+    ports = (kit.cdp_proxy.port, int(kit.proxy.url.rsplit(":", 1)[1].strip("/")))
     with pytest.raises(OSError, match="would not stop"):
         kit.close()
     for port in ports:
@@ -750,11 +753,11 @@ def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(
     kit, _ = _held_kit(tmp_path, devtools, log)
     try:
         kit.start()
-        _upgrade(kit.relay.port)
-        assert kit.relay.attached()
+        kit._tracker.on_attach()
+        assert kit._tracker.attached()
         kit.stop()
         # The last page, or the next browser's own start, asks for a site off the list before any client attaches.
-        assert not kit.relay.attached()
+        assert not kit._tracker.attached()
         _through(kit.proxy, "http://update.vendor.example/")
     finally:
         kit.close()
@@ -767,23 +770,23 @@ def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(
 
 
 def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.2)
-    stopped: list = []
-    handle = _Handle()
+    monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.3)
+    binary = tmp_path / "alk-chromium"
+    binary.write_text("#!/bin/sh\nsleep 30\n")
+    binary.chmod(0o755)
     kit = KitBrowser(
-        binary="/opt/alk-chromium",
+        binary=str(binary),
         sites=["shop.test"],
         log=MemoryLog(),
         directory=tmp_path / "browser",
         state_path=tmp_path / "state.json",
-        launch=lambda *args: handle,
-        stop=stopped.append,
     )
     try:
         with pytest.raises(RuntimeError, match="within"):
             kit.start()
         # Stopped by the failed start itself, before anything closes the kit.
-        assert stopped == [handle]
+        assert kit._session is None
+        assert not kit._tracker.running()
     finally:
         kit.close()
 
@@ -792,13 +795,14 @@ def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -
 def test_a_port_file_that_is_not_a_plain_file_is_never_read(
     tmp_path, monkeypatch, kind
 ) -> None:
-    # The browser's own user can write its profile: a pipe there must not hold the start past its time limit, and a
-    # link must not point the relay at a port of that user's choosing.
-    monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.3)
+    # With --remote-debugging-pipe there is no DevToolsActivePort file at all: a malicious FIFO or symlink
+    # placed in the profile directory is never read and can neither hang start() nor redirect CDP traffic.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_text("9333\n/devtools/browser/x\n")
 
     def launch(argv, cwd, env, log_path):
+        assert "--remote-debugging-pipe" in argv
+        assert "--remote-debugging-port=0" not in argv
         if kind == "fifo":
             os.mkfifo(cwd / "DevToolsActivePort")
         else:
@@ -814,33 +818,16 @@ def test_a_port_file_that_is_not_a_plain_file_is_never_read(
         launch=launch,
         stop=lambda handle: None,
     )
-    outcome: list = []
-
-    def start() -> None:
-        try:
-            kit.start()
-        except RuntimeError as error:
-            outcome.append(error)
-
-    worker = threading.Thread(target=start, daemon=True)
-    worker.start()
-    worker.join(10)
     try:
-        assert not worker.is_alive(), "the start waited on the port file"
-        assert outcome and "within" in str(outcome[0])
+        kit.start()
+        assert kit.environment()[kit_browser.BROWSER_CDP_URL_ENV] == kit.cdp_proxy.authed_http_url
     finally:
-        if worker.is_alive():
-            # Free the reader the start left waiting, so the test leaves nothing behind.
-            fifo = next((tmp_path / "browser").glob("profile-*/DevToolsActivePort"))
-            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
         kit.close()
 
 
 def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(
     tmp_path,
 ) -> None:
-    from fi.alk.harness.process_runtime import default_process_runner
-
     binary = tmp_path / "alk-chromium"
     binary.write_text(
         "#!/bin/sh\necho 'alk-chromium: error while loading shared libraries: libnss3.so: cannot open shared object "
@@ -854,10 +841,6 @@ def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(
         log=MemoryLog(),
         directory=tmp_path / "browser",
         state_path=tmp_path / "state.json",
-        launch=lambda argv, cwd, env, log_path: default_process_runner(
-            argv, cwd=cwd, env=env, log_path=log_path
-        ),
-        stop=lambda handle: None,
         retain_log=retained.append,
     )
     try:

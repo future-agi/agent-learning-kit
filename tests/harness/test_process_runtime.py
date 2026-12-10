@@ -773,6 +773,20 @@ def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
     assert captured["CACHE_URL"] == "redis://localhost:16379/2"
 
 
+@pytest.mark.parametrize("name, template", [("PORT", "{{PORT_svc}}"), ("HOST", "{{HOST_svc}}")])
+def test_spawn_source_process_keeps_its_allocated_port_over_a_saved_value(
+    tmp_path: Path, name: str, template: str
+) -> None:
+    # A saved agent environment (PORT=8080 from a pasted .env) used to replace the allocated port, so
+    # the process bound 8080 while its readiness probe dialed the allocated one.
+    process = _source_process(secret_purposes=["target_provider"], environment={name: template})
+
+    captured = _spawned_environment(process, tmp_path, {name: "8080"})
+
+    expected = str(_solo_port_plan("svc").port_for("svc", 0)) if name == "PORT" else "localhost"
+    assert captured[name] == expected
+
+
 @pytest.mark.parametrize("value", ["", "plain", "{{WORLD_INDEX}}", "{{WORLD_DIR}}"])
 def test_spawn_source_process_lets_a_saved_value_replace_one_no_endpoint_makes(
     tmp_path: Path, value: str
@@ -2289,10 +2303,10 @@ def test_spawn_managed_process_bootstraps_postgres_once_via_sync_run(
         sync_run=fake_sync_run,
     )
     assert len(bootstrap_calls) == 1
-    assert bootstrap_calls[0][0] == "initdb"
+    assert Path(bootstrap_calls[0][0]).name == "initdb"
     assert "--encoding=UTF8" in bootstrap_calls[0]
     assert "--locale=C" in bootstrap_calls[0]
-    assert run_calls[0][0] == "postgres"
+    assert Path(run_calls[0][0]).name == "postgres"
     # No pwfile left behind after bootstrap.
     assert not any(p.name.endswith(".pwfile") for p in data_dir.parent.glob(".*"))
 
@@ -2852,10 +2866,11 @@ def test_spawn_world_spawns_in_dependency_order_and_waits_between(
     result = pr.spawn_world(manifest, world_index=0, context=context)
     assert set(result.handles) == {"postgres", "tools-api", "agent"}
     # postgres has no dependency; tools-api depends on postgres; agent depends on both.
-    assert spawn_order.index("postgres") < spawn_order.index(
+    spawn_names = [Path(cmd).name for cmd in spawn_order]
+    assert spawn_names.index("postgres") < spawn_names.index(
         "node"
     )  # tools-api's run_command[0]
-    assert spawn_order.index("node") < spawn_order.index(
+    assert spawn_names.index("node") < spawn_names.index(
         "python3"
     )  # agent's run_command[0]
 
@@ -12226,6 +12241,267 @@ print('configured')
     assert (build / "owned.txt").read_text() == "source"
 
 
+def test_native_config_literal_yields_to_user_supplied_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'MODE': 'testing',
+    'MODEL': 'openai/gemini-3.7-flash',
+    'OPENAI_API_KEY': 'agentcc-secret',
+}
+assert os.environ['MODEL'] == 'openai/gemini-3.7-flash'
+assert os.environ['MODE'] == 'testing'
+assert os.environ['OPENAI_API_KEY'] == 'agentcc-secret'
+print('user-model-won')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"MODEL": "openai/gpt-4o-mini", "MODE": "testing"},
+                "secret_aliases": {"OPENAI_API_KEY": "OPENAI_API_KEY"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "MODEL": "openai/gemini-3.7-flash",
+            "OPENAI_API_KEY": "agentcc-secret",
+        },
+        secret_purposes={
+            "MODEL": "target_provider",
+            "OPENAI_API_KEY": "target_provider",
+        },
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "user-model-won\n"
+
+
+def test_native_config_explicit_alias_reads_its_source_not_same_name_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {'API_KEY': 'private'}
+assert os.environ['API_KEY'] == 'private'
+print('alias-won')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "secret_aliases": {"API_KEY": "SUPPLIED_KEY"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={"API_KEY": "other", "SUPPLIED_KEY": "private"},
+        secret_purposes={"API_KEY": "target_provider", "SUPPLIED_KEY": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "alias-won\n"
+
+
+def test_materialize_config_resources_empty_secret_keeps_literal_and_address_wins(tmp_path):
+    from fi.alk.harness.contract import RuntimeConfigFile
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    env = materialize_config_resources(
+        tmp_path,
+        {
+            ".env": RuntimeConfigFile(
+                values={
+                    "MODEL": "openai/gpt-4o-mini",
+                    "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+                }
+            )
+        },
+        [],
+        {"MODEL": "", "DATABASE_URL": "postgresql://customer-host/db"},
+        {"DATABASE_URL": "postgresql://world-host/db"},
+    )
+    assert env == {
+        "MODEL": "openai/gpt-4o-mini",
+        "DATABASE_URL": "postgresql://world-host/db",
+    }
+    parsed = {
+        k: json.loads(v)
+        for k, v in (
+            line.split("=", 1) for line in (tmp_path / ".env").read_text().splitlines()
+        )
+    }
+    assert parsed == env
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["line1\nline2", "null\x00byte", "${OTHER_SECRET}", "x" * 70000],
+)
+def test_materialize_config_resources_rejects_invalid_supplied_override(tmp_path, bad_value):
+    from fi.alk.harness.contract import RuntimeConfigFile
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    with pytest.raises(OSError):
+        materialize_config_resources(
+            tmp_path,
+            {".env": RuntimeConfigFile(values={"MODEL": "openai/gpt-4o-mini"})},
+            [],
+            {"MODEL": bad_value},
+            {},
+        )
+    assert not (tmp_path / ".env").exists()
+
+
+def test_native_config_provisioner_endpoint_not_overwritten_by_user_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://127.0.0.1:18787'
+print('endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        environment={"TOOLS_API_URL": "{{TOOLS_API_URL}}"},
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "endpoint-safe\n"
+
+
+def test_native_config_configuration_address_not_overwritten_when_undeclared_in_env(
+    tmp_path,
+):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://fallback:9000'
+print('undeclared-endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "undeclared-endpoint-safe\n"
+
+
+def test_native_config_literal_ignores_observability_export_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'FI_API_KEY': 'placeholder',
+    'MODEL': 'openai/gemini-3.7-flash',
+}
+assert 'platform-export-secret' not in pathlib.Path('.env').read_text()
+print('obs-secret-excluded')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {
+                    "FI_API_KEY": "placeholder",
+                    "MODEL": "openai/gpt-4o-mini",
+                }
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "FI_API_KEY": "platform-export-secret",
+            "MODEL": "openai/gemini-3.7-flash",
+        },
+        secret_purposes={
+            "FI_API_KEY": "observability_export",
+            "MODEL": "target_provider",
+        },
+        customer_code_environment={"FI_SIMULATION_EXPORT": "1"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "obs-secret-excluded\n"
+
+
 @pytest.mark.parametrize(
     "problem", ["unknown_alias", "wrong_purpose", "source_file", "symlink"]
 )
@@ -12566,6 +12842,8 @@ def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypa
     from types import SimpleNamespace
 
     monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
+    # A host PostgreSQL install outside PATH would otherwise satisfy the check.
+    monkeypatch.setattr(pr, "_resolve_postgres_binary", lambda name: name)
     process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
     provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
     with pytest.raises(pr.ProcessRuntimeError) as caught:

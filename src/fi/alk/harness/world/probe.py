@@ -74,6 +74,21 @@ class ProbeReport:
         return "\n".join(lines)
 
 
+def handler_crashes(report: ProbeReport) -> str | None:
+    """Why a world whose handlers crash cannot be locked, or None. Every handler is called once with schema-valid
+    arguments (the happy probe); a refusal there is the tool's own rule and fine, a raise is not. A crash is never
+    averaged into the score: one sealed handler that cannot run makes every scenario that needs it solution-assumed.
+    Names each tool and its error, with keys and named values masked, never the arguments."""
+    from ..outbound import redact_outbound_text
+
+    crashed = [one for one in report.failures if one.kind == HAPPY]
+    if not crashed:
+        return None
+    return "tool_handler_crashed: " + "; ".join(
+        f"{one.name}: {redact_outbound_text(one.detail or 'raised')[:300]}" for one in crashed
+    )
+
+
 def _valid_arguments(tool: ToolSpec) -> dict[str, Any]:
     """A plausible call, using the values the contract says each argument accepts."""
     arguments: dict[str, Any] = {}

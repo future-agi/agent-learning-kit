@@ -10,7 +10,9 @@ the harness authors synthetic non-PII seed data, tool handlers (validated by
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +20,7 @@ from typing import Any, Literal
 from ..design.contract import write_contract
 from ..design.handlers import source_problems
 from ..design.proof import ViewProof
+from ..design.schema import unseeded_schema
 from ..design.session import open_for_designing, unfinished
 from ..design.tools import Approve
 from ..design.workspace import (
@@ -216,7 +219,13 @@ def effective_source_model_and_schema(
             ck
             for ck in table.check_constraints
             if not any(
-                f'"{col}"' in ck.expression or ck.name == f"ck_{table.name}_{col}_in"
+                f'"{col}"' in ck.expression
+                or ck.name == f"ck_{table.name}_{col}_in"
+                or re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(col)}(?![A-Za-z0-9_])",
+                    re.sub(r"'(?:[^']|'')*'", "''", ck.expression),
+                )
+                is not None
                 for tbl, col in dropped
                 if tbl == table.name
             )
@@ -292,15 +301,34 @@ def build_authoring_brief(
     effective_model: SourceModel,
     *,
     effective_schema_sql: str,
+    scenario_count: int = 10,
 ) -> str:
     """Build a structured harness authoring brief from the canonical ``SourceModel``."""
+    target_scenarios = max(1, int(scenario_count))
     lines: list[str] = [
         f"Container image world derived from pinned image {inspection.image_ref} "
         f"(runtime: {inspection.runtime.value}, engine: {effective_model.engine}).",
         "",
-        "Author synthetic non-PII seed data, truthful tool handlers (via define_tool), "
-        "a simulator prompt, coded sub-goals, and grounded starter scenarios from the "
-        "discovered schema and tools below. Do not copy or assume raw production data.",
+        "The person has already inspected and reviewed the tables, tools, personal data, "
+        "and relationships below. Do not run an interview — call `propose_design` directly "
+        "so they can approve the proposed use cases.",
+        "- Agent type (modality) is `chat`. Leave `dependencies` empty (never list the "
+        "container image, database, or service under `dependencies`).",
+        "- Propose 3–6 realistic use cases covering every mutating tool, plus at least one "
+        "refusal or abstention case (either an `outcome='no_change'` abstention scenario "
+        "whose negative controls attempt the forbidden change and fail the checks, or a "
+        "scenario whose reference solution exercises a clean tool refusal with no mutation).",
+        f"- Starter suite size: author and prove {target_scenarios} distinct scenarios "
+        "covering all proposed use cases (adding realistic branches/variations per use case "
+        "to reach the full target count) before calling `finish_design`.",
+        "- Once approved, author synthetic non-PII seed data honoring every `personal_data` "
+        "action below (never copy or assume raw production rows).",
+        "- `tools.json` is already pre-populated with the image's tools: keep every tool's "
+        "name, `parameters` schema, and `mutates_state` intact, and attach each tool's "
+        "handler with `change_tool`. Never call `define_tool` or `drop_tool` on image tools.",
+        "- PostgreSQL hosted runs do not enforce the image's inherited foreign keys, CHECK "
+        "constraints, or enum constraints, so the tool handlers themselves must validate "
+        "inputs and cleanly refuse any call that violates those constraints.",
         "",
         "Tables:",
     ]
@@ -426,14 +454,28 @@ def prepare_container_image_workspace(
     )
 
     requirements = build_authoring_brief(
-        inspection, effective_model, effective_schema_sql=effective_schema_sql
+        inspection,
+        effective_model,
+        effective_schema_sql=effective_schema_sql,
+        scenario_count=scenario_count,
     )
+    inherited_schema: list[str] = []
+    if effective_schema_sql.strip():
+        with tempfile.TemporaryDirectory(prefix="alk-image-schema-") as tmp_dir:
+            schema_db = Path(tmp_dir) / "schema.sqlite"
+            probe_world = GeneratedWorld(str(schema_db), kind="sqlite")
+            try:
+                probe_world.store.apply(effective_schema_sql)
+            finally:
+                probe_world.close()
+            inherited_schema = unseeded_schema(schema_db)
     # Start in stage="interview" with proposal=None so the person reviews and approves
     # the design before the harness authors the world and starter suite.
     design = Design(
         name=validated_name,
         requirements=requirements,
         modality=modality,
+        inherited_schema=inherited_schema,
         proposal=None,
         stage="interview",
         scenario_count=max(1, scenario_count),
@@ -484,12 +526,14 @@ async def author_container_image_workspace(
     try:
         prompt = (
             "The container image schema and tool inventory have been inspected into "
-            f"{SOURCE_MODEL_FILE} and {TOOLS}. Review them and call propose_design so the "
-            "person can approve the environment design. Once approved, author the schema, "
-            "varied realistic non-PII baseline data honoring every personal_data action, "
-            "each tool handler with define_tool, the simulator prompt, coded sub-goals, "
-            "and grounded scenarios (including at least one refusal scenario), then run "
-            "save_world and finish_design."
+            f"{SOURCE_MODEL_FILE} and {TOOLS}. Review them and call propose_design directly "
+            "(with modality='chat' and empty dependencies) so the person can approve the "
+            "environment design. Once approved, author the schema, varied realistic non-PII "
+            "baseline data honoring every personal_data action, each pre-populated tool "
+            "handler using change_tool (keeping name, parameters, and mutates_state intact), "
+            "the simulator prompt, coded sub-goals, and grounded scenarios (including at "
+            "least one refusal or abstention scenario with failing negative controls), then "
+            "run save_world and finish_design."
         )
         for _ in range(max_reopens):
             stage, tools = open_for_designing(
@@ -499,6 +543,7 @@ async def author_container_image_workspace(
                 output=out,
                 view_proof=view_proof,
                 ask=ask,
+                container_image=inspection,
             )
             async with stage:
                 await stage.say(prompt, on_event=on_event)

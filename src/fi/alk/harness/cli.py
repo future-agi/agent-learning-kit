@@ -14,6 +14,8 @@ import functools
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 import time
 import uuid
@@ -91,6 +93,7 @@ def _render(event: Event) -> None:
     else:
         print(f"\n{line}", flush=True)
 
+
 _AUTO_EVENT_SINK: Any = None
 
 
@@ -98,6 +101,8 @@ def _render_observable(event: Event) -> None:
     _render(event)
     if _AUTO_EVENT_SINK is not None:
         _AUTO_EVENT_SINK(event)
+
+
 _AUTHORING_CLIENT: Any = None
 
 
@@ -147,7 +152,10 @@ async def _drain_authoring_commands(stage) -> None:
             await client.emit(
                 "turn_completed",
                 invocation_id=message_id,
-                payload={"command_message_id": command["message_id"], "outcome": "success"},
+                payload={
+                    "command_message_id": command["message_id"],
+                    "outcome": "success",
+                },
                 acknowledge_through=sequence,
             )
         except Exception as exc:  # noqa: BLE001 - report the active-stage failure to the UI.
@@ -164,9 +172,13 @@ async def _drain_authoring_commands(stage) -> None:
             await client.emit(
                 "turn_completed",
                 invocation_id=message_id,
-                payload={"command_message_id": command["message_id"], "outcome": "failed"},
+                payload={
+                    "command_message_id": command["message_id"],
+                    "outcome": "failed",
+                },
                 acknowledge_through=sequence,
             )
+
 
 async def _prompt(question: str) -> str:
     return (await asyncio.to_thread(input, question)).strip()
@@ -293,7 +305,9 @@ def after_world(source_root: Any, destination: Path, contract: Any) -> Any:
     this same internal bundle; the source repository is never a special runtime path after it."""
     from .bundle import export_session_bundle
 
-    return export_session_bundle(source_root, destination, name=f"{contract.agent}-environment")
+    return export_session_bundle(
+        source_root, destination, name=f"{contract.agent}-environment"
+    )
 
 
 def _report_failure_file(output: Path) -> None:
@@ -337,8 +351,9 @@ async def _understand(args: argparse.Namespace) -> int:
         stage,
         opening(source) + _guidance(args),
         interactive=args.interactive,
-        until=lambda: load(destination) is not None
-        or (destination / FAILURE_FILE).is_file(),
+        until=lambda: (
+            load(destination) is not None or (destination / FAILURE_FILE).is_file()
+        ),
         nudge=SUBMIT_REMINDER,
     )
 
@@ -411,6 +426,7 @@ async def _build(args: argparse.Namespace) -> int:
     source_root = _source_root(destination, args.path or "")
     external_runtime = bool(getattr(args, "external_runtime", False))
     from .build import uses_native_runtime
+
     native_runtime = uses_native_runtime(contract, source_root)
     try:
         require_buildable(
@@ -502,7 +518,9 @@ async def _build(args: argparse.Namespace) -> int:
     from .bundle import BundleError
 
     try:
-        bundle_path, bundle = await asyncio.to_thread(after_world, source_root, destination, contract)
+        bundle_path, bundle = await asyncio.to_thread(
+            after_world, source_root, destination, contract
+        )
     except BundleError as failed:
         print(f"Cannot seal the environment bundle: {failed}", file=sys.stderr)
         return 1
@@ -1013,6 +1031,114 @@ def _write_adjustment_status(
         stream.flush()
 
 
+def _local_host_runtime_limits() -> tuple[int, int]:
+    """Return ``(cpu_units, memory_mb)`` for the local host so ``alk harness auto --certified``
+    does not clamp an 8-vCPU / 32 GiB host to Pydantic's 1 vCPU / 512 MiB default."""
+    cpus = max(2, int(os.cpu_count() or 2))
+    mem_mb: int | None = None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_mb = int(line.split()[1]) // 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            mem_mb = None
+    if mem_mb is None:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                mem_mb = (pages * page_size) // (1024 * 1024)
+        except (AttributeError, OSError, ValueError):
+            mem_mb = None
+    return cpus, max(4096, int(mem_mb or 8192))
+
+
+def _slug_simulated_site_host(raw_host: str, fallback_name: str = "") -> str:
+    """Derive a valid reserved-TLD ``*.test`` simulated host from a real host or name."""
+    host_only = raw_host.strip().lower()
+    if "://" in host_only:
+        host_only = host_only.split("://", 1)[1]
+    host_only = host_only.split("/", 1)[0].split(":", 1)[0].strip(".")
+    source = host_only or fallback_name.strip().lower() or "app"
+    # Keep up to 3 clean DNS labels + .test
+    parts = [re.sub(r"[^a-z0-9-]+", "-", seg).strip("-") for seg in source.split(".")]
+    parts = [p for p in parts if p]
+    if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+        parts = parts[:-1]
+    if not parts:
+        parts = ["app"]
+    slug = "-".join(parts[:2])[:50].strip("-") or "app"
+    return f"{slug}.test"
+
+
+def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
+    """Enable local browser/desktop surface metadata + non-.test site aliases for local
+    ``--certified`` runs once ``understand`` saves ``contract.json``."""
+    from .job import ExecutionMode
+
+    if getattr(job, "execution", None) is not ExecutionMode.LOCAL:
+        return
+    meta = getattr(job, "metadata", None)
+    if not isinstance(meta, dict) or meta.get("generic_harness_v1") is not True:
+        return
+    from .contract import how_it_runs
+    from .releases import ReleaseError, validate_site_host
+    from .understand import load as load_contract
+
+    try:
+        contract = load_contract(destination)
+    except (OSError, ValueError):
+        return
+    if contract is None:
+        return
+    needs = tuple(how_it_runs(contract).needs or ())
+    changed = False
+    if "browser" in needs and meta.get("browser_local_world") is not False:
+        if not meta.get("browser_local_world"):
+            meta["browser_local_world"] = True
+            changed = True
+    if "desktop" in needs and meta.get("desktop_environment") is not False:
+        if not meta.get("desktop_environment") and shutil.which("Xvfb"):
+            meta["desktop_environment"] = {
+                "enabled": True,
+                "width": 1280,
+                "height": 800,
+                "local_world": True,
+                "record_video": True,
+            }
+            changed = True
+    surface = getattr(contract, "surface", None)
+    sites = getattr(surface, "sites", None) or ()
+    aliases = dict(meta.get("site_host_aliases") or {})
+    for site in sites:
+        if getattr(site, "mode", None) != "simulated":
+            continue
+        raw_host = str(getattr(site, "host", "") or "").strip()
+        if not raw_host:
+            continue
+        bare_host = raw_host.split("://")[-1].split("/", 1)[0].split(":", 1)[0].lower()
+        if not bare_host or "*" in bare_host or bare_host in {"localhost", "127.0.0.1", "::1"}:
+            continue
+        try:
+            validate_site_host(bare_host)
+        except ReleaseError:
+            target_host = _slug_simulated_site_host(
+                bare_host, str(getattr(site, "name", "") or "")
+            )
+            if bare_host not in aliases:
+                aliases[bare_host] = target_host
+                changed = True
+    if aliases:
+        meta["site_host_aliases"] = aliases
+    if changed:
+        (destination / "job.json").write_text(
+            job.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1028,8 +1154,90 @@ async def _auto(args: argparse.Namespace) -> int:
         if args.out
         else artifact_dir(new_id(name))
     )
+    if getattr(args, "certified", False) and getattr(args, "job", None) is None:
+        from fi.simulate.runtime.spec import RuntimeRequirements, SecretRef
+
+        from .executor import HarnessExecutor
+        from .job import (
+            AgentConnection,
+            ExecutionMode,
+            HarnessJob,
+            HarnessStage,
+            RepositorySource,
+            SandboxSecurityPolicy,
+            SourceKind,
+        )
+
+        secret_names = list(
+            dict.fromkeys(
+                [
+                    *(getattr(args, "secret_env", None) or []),
+                    *_declared_connection_env_names(source),
+                ]
+            )
+        )
+        secret_refs = {
+            alias: SecretRef(manager="env", key=alias, purpose="target_provider")
+            for alias in secret_names
+        }
+        agent_config: dict[str, Any] = {}
+        if getattr(args, "target_model", None):
+            agent_config["target_model"] = str(args.target_model)
+        egress_hosts = [
+            str(host).strip()
+            for host in (getattr(args, "egress_host", None) or [])
+            if str(host).strip()
+        ]
+        metadata: dict[str, Any] = {
+            "agent_name": name,
+            "source_kind": args.kind,
+            "environment_value_names": secret_names,
+            "generic_harness_v1": True,
+        }
+        if getattr(args, "browser_local_world", False):
+            metadata["browser_local_world"] = True
+        if getattr(args, "desktop_environment", False):
+            metadata["desktop_environment"] = {
+                "enabled": True,
+                "width": 1280,
+                "height": 800,
+                "local_world": True,
+                "record_video": True,
+            }
+        host_cpus, host_mem_mb = _local_host_runtime_limits()
+        certified_job = HarnessJob(
+            job_id=destination.name,
+            run_id=destination.name,
+            execution=ExecutionMode.LOCAL,
+            source=RepositorySource(
+                kind=SourceKind.LOCAL_REPOSITORY, local_path=str(source)
+            ),
+            agent=AgentConnection(
+                connector="auto",
+                config=agent_config,
+                secret_refs=secret_refs,
+            ),
+            scenario_count=args.count,
+            runtime=RuntimeRequirements(
+                parallelism=max(1, int(getattr(args, "parallelism", 1) or 1)),
+                cpu_units=host_cpus,
+                memory_mb=host_mem_mb,
+            ),
+            security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
+            metadata=metadata,
+        )
+        result = await HarnessExecutor().run(
+            certified_job,
+            source=source,
+            output=destination,
+            model=args.model,
+            run_model=args.run_model,
+        )
+        return 0 if result.stage is HarnessStage.COMPLETED else 1
     # A chat started beside this run may already have put its hidden state here.
-    if destination.is_dir() and any(not item.name.startswith(".") for item in destination.iterdir()):
+    if destination.is_dir() and any(
+        not item.name.startswith(".") for item in destination.iterdir()
+    ):
         raise FileExistsError(f"authoring destination is not empty: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
     reviewed = getattr(args, "reviewed", None)
@@ -1172,7 +1380,15 @@ async def _auto_stages(
         detail = event.detail or {}
         safe_detail = {
             key: detail[key]
-            for key in ("target", "label", "call_id", "is_error", "path", "outcome", "cost_usd")
+            for key in (
+                "target",
+                "label",
+                "call_id",
+                "is_error",
+                "path",
+                "outcome",
+                "cost_usd",
+            )
             if key in detail
         }
         # The job response carries these, so a URL's password or query is dropped first, in
@@ -1224,7 +1440,9 @@ async def _auto_stages(
             ]
         )
     )
-    authoring_only = reviewed is not None or bool(getattr(args, "authoring_only", False))
+    authoring_only = reviewed is not None or bool(
+        getattr(args, "authoring_only", False)
+    )
     readiness = getattr(args, "runtime_readiness", None)
 
     async def check_runtime_readiness(stage_args):
@@ -1242,11 +1460,19 @@ async def _auto_stages(
         try:
             await readiness(job, source, destination)
         except RuntimeValidationError as exc:
+            from .job import FailureCause
+            from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
+
+            is_unsupported_ingress = exc.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
             emit(
                 "harness.stage.failed",
                 "runtime_readiness",
-                status=1,
-                code=f"generic_{exc.phase}_validation_failed",
+                status=EXIT_REFUSED if is_unsupported_ingress else 1,
+                code=(
+                    UNSUPPORTED_CHAT_INGRESS_CODE
+                    if is_unsupported_ingress
+                    else f"generic_{exc.phase}_validation_failed"
+                ),
                 detail=str(exc),
             )
             raise
@@ -1459,12 +1685,21 @@ async def _auto_stages(
                     )
                     status = 1
             if label == "understand" and not status:
+                # For local certified runs, provision the local browser/desktop surface capability
+                # discovered by `understand` (and auto-alias non-.test simulated site hosts) when
+                # the host has the required binaries, so users do not have to guess surface flags
+                # before ALK inspects the repository.
+                _auto_enable_local_certified_surfaces(destination, job)
                 # The kind is known only now; refused before anything is installed for it.
                 from .browser_environment import refuse_saved_contract
 
-                refusal = refuse_saved_contract(destination, getattr(job, "metadata", None))
+                refusal = refuse_saved_contract(
+                    destination, getattr(job, "metadata", None)
+                )
                 if refusal is not None:
-                    emit("harness.stage.failed", label, status=EXIT_REFUSED, code=refusal)
+                    emit(
+                        "harness.stage.failed", label, status=EXIT_REFUSED, code=refusal
+                    )
                     _report_failure_file(destination)
                     return EXIT_REFUSED
             if label == "scenarios" and not status and job.require_tool_workflow:
@@ -1808,6 +2043,48 @@ async def _inspect_image(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _solvability(args: argparse.Namespace) -> int:
+    from .solvability import run_solvability
+
+    report = await run_solvability(
+        authoring=Path(args.authoring),
+        source=Path(args.source),
+        k=args.k,
+        per_category=args.per_category,
+        model=args.model,
+        budget_seconds=args.budget_seconds,
+        job_path=args.job,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    return 0
+
+
+async def _gate(args: argparse.Namespace) -> int:
+    from .launch_gate import LaunchGateMissingInputsError, audit_run
+
+    try:
+        report = audit_run(
+            Path(args.run_dir),
+            bundle_dir=Path(args.bundle) if args.bundle else None,
+        )
+    except (
+        LaunchGateMissingInputsError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"launch gate invalid or missing inputs: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    print(rendered, end="", flush=True)
+    return 0 if report.get("passed") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -1899,6 +2176,44 @@ def build_parser() -> argparse.ArgumentParser:
     scenarios.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
     scenarios.set_defaults(run=_scenarios, interactive=True)
 
+    solvability = add(
+        "solvability",
+        help="run post-seal pass@k reference-solver trials on sampled CUA scenarios",
+    )
+    solvability.add_argument(
+        "--authoring",
+        required=True,
+        help="authoring directory containing generic-harness/certified-bundle",
+    )
+    solvability.add_argument(
+        "--source", required=True, help="source repository directory"
+    )
+    solvability.add_argument(
+        "--k",
+        type=int,
+        default=4,
+        help="reference-solver attempts per sampled scenario",
+    )
+    solvability.add_argument(
+        "--per-category",
+        type=int,
+        default=2,
+        help="scenarios sampled per use-case category",
+    )
+    solvability.add_argument(
+        "--model",
+        default="vertex_ai/gemini-3.7-flash",
+        help="vision model for the reference solver",
+    )
+    solvability.add_argument(
+        "--budget-seconds",
+        type=float,
+        default=1800.0,
+        help="wall-clock budget in seconds before stopping and marking unfinished scenarios ungraded",
+    )
+    solvability.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
+    solvability.set_defaults(run=_solvability)
+
     live = add(
         "live", help="run the scenarios against the real agent, as a conversation"
     )
@@ -1963,6 +2278,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="fresh artifact directory (defaults to a unique session directory)",
     )
     auto.add_argument("--count", type=int, default=10, help="number of scenarios")
+    auto.add_argument(
+        "--certified",
+        action="store_true",
+        help="run the certified Bundle V2 local runtime and record all visual/CUA artifacts",
+    )
+    auto.add_argument(
+        "--parallelism",
+        type=int,
+        default=1,
+        help="number of concurrent world instances for certified local runs",
+    )
+    auto.add_argument(
+        "--secret-env",
+        action="append",
+        default=[],
+        help="environment variable name to forward as a target provider secret (repeatable)",
+    )
+    auto.add_argument(
+        "--egress-host",
+        action="append",
+        default=[],
+        help="external host to allowlist for agent egress (repeatable)",
+    )
+    auto.add_argument(
+        "--target-model",
+        default=None,
+        help="target model name for the submitted agent",
+    )
+    auto.add_argument(
+        "--browser-local-world",
+        action="store_true",
+        help="explicitly enable a local browser sandbox world for certified runs",
+    )
+    auto.add_argument(
+        "--desktop-environment",
+        action="store_true",
+        help="explicitly enable a local Xvfb desktop environment for certified runs",
+    )
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--keep-platform-secrets", action="store_true")
@@ -2120,6 +2473,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="local MCP tools JSON fixture path for offline inspection (cannot be combined with --seal)",
     )
     inspect_image.set_defaults(run=_inspect_image)
+
+    gate = add(
+        "gate",
+        help="audit a CUA run against certification and launch-gate invariants (T1-T10)",
+    )
+    gate.add_argument(
+        "--run-dir",
+        required=True,
+        help="run directory containing outbound-spool/receipts or LocalCertifiedSink runs",
+    )
+    gate.add_argument(
+        "--bundle",
+        default=None,
+        help="optional bundle directory containing cua-certification.json and scenarios",
+    )
+    gate.add_argument(
+        "--out",
+        default=None,
+        help="optional path to write the alk.launch-gate.v1 JSON report",
+    )
+    gate.set_defaults(run=_gate)
     return parser
 
 

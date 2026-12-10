@@ -1069,6 +1069,7 @@ def test_carrying_on_a_build_restates_how_many_scenarios_it_was_asked_for(tmp_pa
         "Client", (), {"turn_context": {"capabilities": {"control_only": True}}, "command_watermark": 3}
     )()
     runtime._last_progress, runtime._idle_turns, runtime._opened_with = None, 0, None
+    runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: (True, False)
     runtime._after_saved = lambda: None
     handled = []
@@ -1382,3 +1383,21 @@ def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
     assert event["digest"] == _canonical_digest(
         {k: v for k, v in event.items() if k != "digest"}
     )
+
+
+def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
+    policy_path = tmp_path / 'policy.yaml'
+    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
+    client = QuestionClient('Try repairing this mapping', 'typed')
+    runtime = HostedChatRuntime(
+        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
+        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    )
+    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    def no_approval():
+        raise AssertionError('An unproved binding has no approval data.')
+    runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
+    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
+    assert answer == 'Try repairing this mapping'
+    assert client.events[0]['payload']['data'] == data
+    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')

@@ -218,6 +218,22 @@ def test_a_contract_without_a_model_saves_and_builds_as_before(tmp_path):
     assert document["model"] is None
 
 
+def test_submit_refuses_a_native_runtime_that_names_a_dockerfile(tmp_path):
+    contract = json.loads((FIXTURES / "chat_source.json").read_text(encoding="utf-8"))["contract"]
+    contract["runtime"] = {
+        **contract["runtime"],
+        "execution": "native",
+        "compose_file": "",
+        "service": "",
+        "command": ["python", "agent.py"],
+        "dockerfile": "Dockerfile",
+    }
+    result = accept_contract(contract, tmp_path / "out")
+    assert result.get("is_error")
+    assert "native cannot select a Dockerfile" in json.dumps(result)
+    assert not (tmp_path / "out" / "contract.json").exists()
+
+
 # No source: nothing to check the model against
 
 

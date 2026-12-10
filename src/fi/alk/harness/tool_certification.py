@@ -7,18 +7,22 @@ behaviour can only be observed safely during a real call.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
+from collections.abc import Callable, Mapping
 from enum import Enum
 from pathlib import Path
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
-from .source_tool_evidence import module_defines_top_level_function
+from .source_tool_evidence import (
+    adk_agent_tool_names,
+    module_defines_top_level_function,
+)
 from .world_door import READ_METHODS
 
 if TYPE_CHECKING:
@@ -135,26 +139,71 @@ def _fingerprint(raw: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def framework_coordination(tool: Any, entry: Any, contract: AgentContract, source: Path) -> bool:
-    """Whether a tool is the agent framework's own worker coordination, in a contract with workers, reading and
-    changing no world table: imported from a package the submitted source does not contain, or, recorded as having no
-    importable seam (a framework middleware injects it while the agent runs), defined nowhere in the source."""
-    if not contract.workers or tool.tables_read or tool.tables_changed:
-        return False
-    if entry.mode in {"", "unreachable"}:
-        # Only on positive evidence: a known framework injects this tool, and the source uses that framework.
-        from .framework_servers import framework_injected
+def _ships_google_adk(source: Path) -> bool:
+    return any(
+        (folder / "adk").exists() or (folder / "adk.py").is_file()
+        for folder in _source_modules(source, "google")
+        if folder.is_dir()
+    )
 
-        return framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package)) is not None
-    if entry.mode not in {"import", "construct"}:
-        return False
-    package = entry.module.strip().split(".")[0]
-    if not package:
-        return False
-    found = _source_modules(source, package)
-    # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
-    # framework's monorepo holds both the library and its example apps).
-    return not found or _library_the_app_depends_on(source, package, found)
+
+def adk_agent_tool_lookup(source: Path) -> Callable[[], frozenset[str]]:
+    """Per-call cached lookup of ADK ``AgentTool`` sub-agent names exposed by ``source``.
+
+    Returns an empty set when ``source`` ships ``google.adk`` itself. Scanning is deferred until
+    first called and lives only for the caller's pass so later source edits are never masked.
+    """
+
+    @functools.cache
+    def lookup() -> frozenset[str]:
+        if _ships_google_adk(source):
+            return frozenset()
+        return adk_agent_tool_names(source)
+
+    return lookup
+
+
+def framework_coordination(
+    tool: Any,
+    entry: Any | None,
+    contract: AgentContract,
+    source: Path,
+    *,
+    adk_tools: Callable[[], frozenset[str]] | None = None,
+) -> str | None:
+    """The framework name when a tool is provided by the agent framework (reading and changing no
+    world table), else None: in a contract with workers, injected by a framework middleware or
+    imported from a package the submitted source does not contain; or (with or without workers)
+    an ADK sub-agent uniquely exposed in the source via ``google.adk`` ``AgentTool``."""
+    if tool.tables_read or tool.tables_changed:
+        return None
+    if entry is not None and contract.workers:
+        if entry.mode in {"", "unreachable"}:
+            # Only on positive evidence: a known framework injects this tool.
+            from .framework_servers import framework_injected
+
+            injected = framework_injected(
+                tool.name, entry.notes, lambda package: _source_imports(source, package)
+            )
+            if injected:
+                return injected
+        elif entry.mode in {"import", "construct"}:
+            package = entry.module.strip().split(".")[0]
+            if not package:
+                return None
+            found = _source_modules(source, package)
+            # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
+            # framework's monorepo holds both the library and its example apps).
+            if not found or _library_the_app_depends_on(source, package, found):
+                return package
+            return None
+        else:
+            return None
+    if entry is None or entry.mode in {"", "unreachable"}:
+        names = adk_tools() if adk_tools is not None else adk_agent_tool_lookup(source)()
+        if tool.name in names:
+            return "google.adk"
+    return None
 
 
 def traced_framework_tool(entry: Any, source: Path) -> bool:
@@ -265,6 +314,30 @@ def _http_seam(matches: list[Any]) -> bool:
     )
 
 
+def _framework_coordination_certification(
+    tool_name: str, entrypoint_mode: str, framework: str
+) -> ToolCertification:
+    if framework == "google.adk":
+        reason = (
+            f"provided by the agent framework ({framework}) as a sub-agent tool; "
+            "not a world action"
+        )
+    else:
+        reason = (
+            f"provided by the agent framework ({framework}) "
+            "to coordinate its workers; not a world action"
+        )
+    return ToolCertification(
+        tool=tool_name,
+        entrypoint_mode=entrypoint_mode,
+        probe_mode=ToolProbeMode.RUNTIME_ONLY,
+        availability=ToolAvailability.RUNTIME_ONLY,
+        schema_validated=True,
+        implementation_validated=False,
+        reason=reason,
+    )
+
+
 def certify_tool_inventory(
     contract: AgentContract,
     bundle_dir: Path,
@@ -283,6 +356,7 @@ def certify_tool_inventory(
     for entry in contract.tool_entrypoints:
         entries.setdefault(entry.tool, []).append(entry)
     defined: set[str] | None = None
+    adk_tools = adk_agent_tool_lookup(source) if source is not None else None
 
     results: list[ToolCertification] = []
     for tool in contract.tools:
@@ -328,6 +402,21 @@ def certify_tool_inventory(
             )
             continue
         if len(matches) != 1:
+            if (
+                not matches
+                and source is not None
+                and (
+                    coordination_framework := framework_coordination(
+                        tool, None, contract, source, adk_tools=adk_tools
+                    )
+                )
+            ):
+                results.append(
+                    _framework_coordination_certification(
+                        tool.name, "framework", coordination_framework
+                    )
+                )
+                continue
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -373,19 +462,16 @@ def certify_tool_inventory(
                     ),
                 )
             )
-        elif source is not None and framework_coordination(tool, entry, contract, source):
-            # The multi-agent framework's own tool (an async sub-agent launch or check): it starts and follows the
-            # workers, so it has no world code to compile and touches no table; its calls are observed in the run.
+        elif source is not None and (
+            coordination_framework := framework_coordination(
+                tool, entry, contract, source, adk_tools=adk_tools
+            )
+        ):
+            # Framework-provided tool (an async sub-agent launch/check or ADK AgentTool): it has no
+            # world code to compile and touches no table; its calls are observed in the run.
             results.append(
-                ToolCertification(
-                    tool=tool.name,
-                    entrypoint_mode=entry.mode,
-                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
-                    availability=ToolAvailability.RUNTIME_ONLY,
-                    schema_validated=True,
-                    implementation_validated=False,
-                    reason=f"provided by the agent framework ({entry.module.split('.')[0] or 'injected as it runs'}) "
-                    "to coordinate its workers; not a world action",
+                _framework_coordination_certification(
+                    tool.name, entry.mode, coordination_framework
                 )
             )
         elif entry.mode in {"import", "construct"}:

@@ -15,10 +15,17 @@ import json
 import re
 import shutil
 import tempfile
+import threading
+import time
 import traceback
+import uuid
 from collections.abc import Awaitable, Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, get_args
+
+if TYPE_CHECKING:
+    from ..container_image.models import ContainerImageInspection
 
 from pydantic import ValidationError
 
@@ -145,9 +152,9 @@ def approval_question(name: str, proposal: Proposal) -> str:
 
 
 BUILD_IT_NOW = (
-    "Build it now: the schema and seed rows, each tool with define_tool, the rules with "
-    "add_policy_rule, sequences, world checks, sub-goals and the simulator prompt, then "
-    "save_world."
+    "Build it now: the schema and seed rows, each tool with define_tool (change_tool for "
+    "tools already in tools.json), the rules with add_policy_rule, sequences, world checks, "
+    "sub-goals and the simulator prompt, then save_world."
 )
 
 
@@ -282,6 +289,9 @@ class DesignTools:
         output: Path,
         view_proof: ViewProof,
         attempt_id: str | None = None,
+        before_validation: Callable[[], Awaitable[Any]] | None = None,
+        validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        container_image: ContainerImageInspection | None = None,
     ) -> None:
         self.workspace = workspace
         self.world = world
@@ -290,12 +300,17 @@ class DesignTools:
         self.postgres_dsn = postgres_dsn
         self.output = output
         self.attempt_id = attempt_id
+        self.container_image = container_image
         # Proves scenarios that call attached servers' tools on PostgreSQL, and reads what a
         # server offers; the caller owns it across reopenings and closes it.
         self.view_proof = view_proof
         self.done = False
         # Held across a finish or stop: two concurrent calls would both seal into one output.
         self._finishing = asyncio.Lock()
+        self.before_validation = before_validation
+        self.validation_update = validation_update
+        self.last_seal_progress = 0.0
+        self._seal_task: asyncio.Task[Any] | None = None
         # Set when the session has to be opened again: the world was saved (the scenario tools
         # open), or the contract the writers were given changed.
         self.reopen = False
@@ -405,7 +420,7 @@ class DesignTools:
         lines.append(
             f"\nTools: {', '.join(tool.name for tool in tools) or 'none yet'}. "
             f"Policy rules: {', '.join(rule.id for rule in self._policy().rules) or 'none yet'}. "
-            f"Scenarios: {len(read_all(self.workspace))}."
+            f"Scenarios: {len(read_all(self.workspace))} (target: {design.scenario_count})."
         )
         if evidence := load_evidence(self.workspace, design):
             lines.append(SOURCE_OUTCOME_GUIDANCE + action_code_guidance(evidence["cases"]) + INDEPENDENT_SCENARIO_GUIDANCE)
@@ -750,8 +765,82 @@ class DesignTools:
             return _err(said)
         return _ok(f"{args.get('id')} dropped.")
 
-    def _seal(self, out: Path) -> tuple[Any, Any]:
-        return seal_design(self.workspace, out, postgres_dsn=self.postgres_dsn())
+    @property
+    def validation_running(self) -> bool:
+        return self._seal_task is not None and not self._seal_task.done()
+
+    async def _seal(self, out: Path | None) -> tuple[Any, Any]:
+        if self.validation_running:
+            raise ReleaseError(
+                "design_validation_running",
+                "Validation is already running or stopping; wait for it to finish before trying again.",
+            )
+        stopped = threading.Event()
+        operation_id = str(uuid.uuid4())
+        latest: dict[str, Any] = {"phase": "preparing", "completed": 0, "total": 0}
+
+        sent: dict[str, Any] = {}
+
+        async def publish(state: str = "running") -> None:
+            nonlocal sent
+            update = {
+                **latest,
+                "operation_id": operation_id,
+                "state": state,
+                "tool": "finish_design" if out is not None else "check_design",
+            }
+            if self.validation_update and update != sent:
+                await self.validation_update(update)
+                sent = update
+
+        def progress(phase: str = "preparing", completed: int = 0, total: int = 0) -> None:
+            nonlocal latest
+            if stopped.is_set():
+                raise CancelledError("design validation canceled")
+            self.last_seal_progress = time.monotonic()
+            latest = {"phase": phase, "completed": completed, "total": total}
+
+        def seal(destination: Path) -> tuple[Any, Any]:
+            progress()
+            return seal_design(
+                self.workspace,
+                destination,
+                postgres_dsn=self.postgres_dsn(),
+                on_progress=progress,
+                container_image=self.container_image,
+            )
+
+        def run() -> tuple[Any, Any]:
+            if out is not None:
+                return seal(out)
+            # The worker owns these files until it exits, including after async cancellation.
+            with tempfile.TemporaryDirectory(prefix="design-check-") as scratch:
+                return seal(Path(scratch) / "out")
+
+        async def validate() -> tuple[Any, Any]:
+            if self.before_validation:
+                await self.before_validation()
+            return await asyncio.to_thread(run)
+
+        task = self._seal_task = asyncio.create_task(validate())
+        # A canceled caller no longer awaits the worker's eventual exception.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        try:
+            await publish()
+            while not task.done():
+                await asyncio.wait({task}, timeout=1.0)
+                if not task.done():
+                    await publish()
+            result = task.result()
+            await publish("completed")
+            return result
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+        except Exception:
+            stopped.set()
+            await publish("failed")
+            raise
 
     def _finished(self) -> str:
         """Why a design that already finished takes no second finish or stop. Sealing again
@@ -792,13 +881,10 @@ class DesignTools:
     async def check_design(self, _args: dict[str, Any]) -> dict[str, Any]:
         if refused := self._not_ready():
             return _err(refused)
-        with tempfile.TemporaryDirectory(prefix="design-check-") as scratch:
-            try:
-                _environment, suite = await asyncio.to_thread(
-                    self._seal, Path(scratch) / "out"
-                )
-            except ReleaseError as exc:
-                return _err(f"Would not seal. {exc.code}: {exc.detail}")
+        try:
+            _environment, suite = await self._seal(None)
+        except ReleaseError as exc:
+            return _err(f"Would not seal. {exc.code}: {exc.detail}")
         unused = sorted(
             {tool.name for tool in self._tools()}
             - {
@@ -966,7 +1052,7 @@ class DesignTools:
             if refused := self._not_ready():
                 return _err(refused)
             try:
-                environment, suite = await asyncio.to_thread(self._seal, self.output)
+                environment, suite = await self._seal(self.output)
             except ReleaseError as exc:
                 return _err(
                     f"Not finished; nothing was sealed. {exc.code}: {exc.detail}"
