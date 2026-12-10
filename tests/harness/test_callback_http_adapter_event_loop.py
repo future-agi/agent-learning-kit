@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -30,7 +31,9 @@ def _free_port() -> int:
 def start_adapter(tmp_path):
     processes = []
 
-    def start(source, entrypoint="agent_mod:agent_callback", extra_paths=()):
+    def start(
+        source, entrypoint="agent_mod:agent_callback", extra_paths=(), extra_env=None
+    ):
         (tmp_path / "agent_mod.py").write_text(source, encoding="utf-8")
         # Bundles embed the adapter's source and run it from the bundle, not the package.
         script = tmp_path / "adapter.py"
@@ -44,6 +47,7 @@ def start_adapter(tmp_path):
                 "ALK_CALLBACK_ENTRYPOINT": entrypoint,
                 "PORT": str(port),
                 "PYTHONPATH": python_path,
+                **(extra_env or {}),
             },
             stderr=subprocess.PIPE,
         )
@@ -144,3 +148,40 @@ def test_d_adapter_runs_when_fi_simulate_cannot_be_imported(start_adapter, tmp_p
         extra_paths=(tmp_path / "broken",),
     )
     assert _invoke(base)["content"] == "got hello"
+
+
+def _status_and_body(request, timeout):
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, json.loads(error.read())
+
+
+def test_e_blocked_loop_times_out_the_turn_and_health_reports_it(start_adapter):
+    base = start_adapter(
+        "import time\n"
+        "async def agent_callback(agent_input):\n"
+        "    time.sleep(5)\n"
+        "    return {'content': 'late'}\n",
+        extra_env={"ALK_CALLBACK_TURN_TIMEOUT_SECONDS": "1"},
+    )
+    request = urllib.request.Request(
+        f"{base}/invoke",
+        data=json.dumps(PAYLOAD).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    started = time.monotonic()
+    status, body = _status_and_body(request, timeout=4.5)
+    elapsed = time.monotonic() - started
+    assert status == 500
+    assert "did not finish within 1 seconds" in body["error"]
+    assert elapsed < 4
+
+    # The callback is still blocking the loop (about 5 s from the turn start).
+    status, body = _status_and_body(
+        urllib.request.Request(f"{base}/health"), timeout=4.5
+    )
+    assert status == 503
+    assert body == {"status": "loop_unresponsive"}

@@ -9,9 +9,11 @@ either a canonical ``agent_callback(agent_input)`` or a generalized ``module:fun
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import importlib
 import inspect
 import json
+import math
 import os
 import sys
 import threading
@@ -380,11 +382,60 @@ async def _guarded(awaitable: Any) -> Any:
         raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
 
 
+def _read_turn_timeout() -> float | None:
+    raw = os.environ.get("ALK_CALLBACK_TURN_TIMEOUT_SECONDS")
+    if raw is None:
+        return 900.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if math.isnan(value) or math.isinf(value) or value <= 0:
+        return None
+    return value
+
+
+# Read once: the longest a request thread waits for one callback turn (None = no limit).
+TURN_TIMEOUT_SECONDS: float | None = _read_turn_timeout()
+HEALTH_LOOP_TIMEOUT_SECONDS = 2.0
+
+
+async def _noop() -> None:
+    return None
+
+
+def _loop_responsive() -> bool:
+    if LOOP is None:
+        return True
+    probe = _noop()
+    try:
+        future = asyncio.run_coroutine_threadsafe(probe, LOOP)
+    except RuntimeError:
+        probe.close()
+        return False
+    try:
+        future.result(HEALTH_LOOP_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - any failure means the loop cannot serve turns
+        future.cancel()
+        return False
+    return True
+
+
 def _run_on_loop(coro: Any) -> Any:
     if LOOP is None:
         coro.close()
         raise RuntimeError("the callback event loop is not running")
-    return asyncio.run_coroutine_threadsafe(coro, LOOP).result()
+    future = asyncio.run_coroutine_threadsafe(coro, LOOP)
+    try:
+        return future.result(TURN_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError:
+        if future.done():
+            # The callback itself raised a timeout; report it as its own error.
+            raise
+        future.cancel()
+        raise RuntimeError(
+            f"the callback did not finish within {TURN_TIMEOUT_SECONDS:g} seconds"
+        ) from None
 
 
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
@@ -417,7 +468,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if self.path.rstrip("/") == "/health":
-            self._respond(200, {"status": "ok"})
+            if _loop_responsive():
+                self._respond(200, {"status": "ok"})
+            else:
+                self._respond(503, {"status": "loop_unresponsive"})
         else:
             self._respond(404, {"error": "not_found"})
 
