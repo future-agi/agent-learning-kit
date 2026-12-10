@@ -1745,3 +1745,190 @@ def test_trl_prefetch_handles_drops_and_cancellation_cleanly() -> None:
         Env().reset(task="h1")
     Env.close_round()
     assert Env.gate.active == 0
+
+
+def test_trl_default_grpo_trainer_runs_all_three_phases_concurrently(monkeypatch) -> None:
+    """Default ``trl.GRPOTrainer`` wrapper wires ``rollout_func`` so boot + tool loop + grading all run concurrently."""
+    import threading
+    import time
+
+    class _FakeTokenizer:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kwargs):
+            text = json.dumps(conversation)
+            return {"input_ids": [1, 2, len(text) % 50 + 10]}
+
+    class _FakeBaseGRPOTrainer:
+        def __init__(
+            self,
+            *,
+            model=None,
+            args=None,
+            train_dataset=None,
+            environment_factory=None,
+            rollout_func=None,
+            reward_funcs=None,
+            processing_class=None,
+        ):
+            self.model = model
+            self.args = args
+            self.train_dataset = train_dataset
+            self.environment_factory = environment_factory
+            self.rollout_func = rollout_func
+            self.reward_funcs = list(reward_funcs or [])
+            self.processing_class = processing_class or _FakeTokenizer()
+            self._tokenizer = self.processing_class
+            self.chat_template = None
+            self.chat_template_kwargs = {}
+            self.max_completion_length = 64
+            self.max_tool_calling_iterations = 4
+            self._turn_calls = 0
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            assert num_generations == 1
+            self._turn_calls += 1
+            if self._turn_calls == 1:
+                ids = [[10, 11] for _ in prompt_ids]
+                lps = [[-0.1, -0.2] for _ in prompt_ids]
+            else:
+                ids = [[12, 99] for _ in prompt_ids]
+                lps = [[-0.3, -0.4] for _ in prompt_ids]
+            return ids, lps, None
+
+        def _parse_response(self, _tokenizer, ids, **_kwargs):
+            if ids == [10, 11]:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": "ORD-1"},
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "done"}
+
+        def _get_tool_suffix_ids(self, _tool_messages):
+            return [20, 21, 22]
+
+        def _generate_and_score_completions(self, inputs):
+            assert self.rollout_func is not None
+            assert self.environment_factory is None
+            prompts = [x["prompt"] for x in inputs]
+            out = self.rollout_func(prompts, self)
+            rewards = self.reward_funcs[0](
+                prompts=prompts,
+                completions=None,
+                completion_ids=out["completion_ids"],
+                rewards=out["rewards"],
+            )
+            return {**out, "calculated_rewards": rewards}
+
+    _install(monkeypatch, "trl", GRPOTrainer=_FakeBaseGRPOTrainer)
+
+    class _ThreePhaseService(Service):
+        def __init__(self, *, delay: float) -> None:
+            super().__init__(reward=1.0)
+            self._delay = delay
+            self._lock = threading.Lock()
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create_session"):
+                time.sleep(self._delay)
+                with self._lock:
+                    self.sessions += 1
+                    sid = f"sid-{self.sessions}"
+                yield "task_id", sid
+                return
+            if json_body and json_body.get("name") in ("refund", TERMINAL):
+                time.sleep(self._delay)
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    from fi.alk.trainer_adapters.trl import GRPOTrainer, environment_factory
+
+    svc = _ThreePhaseService(delay=0.2)
+    tools = [
+        {
+            "name": "refund",
+            "description": "Refund an order.",
+            "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    Env = environment_factory(
+        ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS
+    )
+    trainer = GRPOTrainer(model="fake", environment_factory=Env)
+    batch = [{"prompt": [{"role": "user", "content": ""}], "task": f"h{i % 3}"} for i in range(12)]
+
+    started = time.monotonic()
+    result = trainer._generate_and_score_completions(batch)
+    elapsed = time.monotonic() - started
+
+    assert result["calculated_rewards"] == [1.0] * 12
+    assert result["completion_ids"] == [[10, 11, 20, 21, 22, 12, 99]] * 12
+    assert result["env_mask"] == [[1, 1, 0, 0, 0, 1, 1]] * 12
+    assert result["logprobs"] == [[-0.1, -0.2, 0.0, 0.0, 0.0, -0.3, -0.4]] * 12
+    assert Env.gate.peak == 12
+    assert Env.gate.active == 0
+    assert elapsed < 1.8, (
+        f"expected 3-phase concurrent ~0.6-0.9s, took {elapsed:.2f}s (sequential >= 7.2s)"
+    )
+
+
+def test_trl_rollout_func_handles_drops_and_fatal_cleanup() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    class _MinimalTok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kwargs):
+            return {"input_ids": [1, len(conversation)]}
+
+    class _FakeTrainer:
+        processing_class = _MinimalTok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 32
+        max_tool_calling_iterations = 2
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "h1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "h2"},
+        ]
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], [[-0.1, -0.2] for _ in prompt_ids], None
+
+    # 1. One episode drops at prompt, other succeeds.
+    svc = Service(reward=1.0)
+    orig_req = svc.request
+    calls = {"prompt": 0}
+
+    def drop_first_prompt(method, url, **kwargs):
+        if url.endswith("/prompt"):
+            calls["prompt"] += 1
+            if calls["prompt"] == 1:
+                return 410, {"error": "session_expired", "message": "idle"}
+        return orig_req(method, url, **kwargs)
+
+    svc.request = drop_first_prompt  # type: ignore[method-assign]
+    Env = environment_factory(ENV, tools=[], transport=svc, keepalive_seconds=None, **KEYS)
+    rollout = make_rollout_func(Env)
+    out = rollout([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], _FakeTrainer())
+    assert out["rewards"] == [None, 1.0]
+    assert out["env_mask"] == [[0], [1, 1]]
+    assert Env.gate.active == 0
+
+    # 2. Fatal error cleans up all sessions via close_round().
+    svc.refuse["/prompt"] = (410, {"error": "session_cancelled"})
+    with pytest.raises(RunStopped):
+        rollout([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], _FakeTrainer())
+    assert Env.gate.active == 0

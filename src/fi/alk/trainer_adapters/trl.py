@@ -1,7 +1,7 @@
-"""TRL: a Future AGI environment as a ``GRPOTrainer(environment_factory=...)`` class (TRL 1.19, extra ``trainer-trl``).
+"""TRL: a Future AGI environment as a ``GRPOTrainer`` integration (TRL 1.19, extra ``trainer-trl``).
 
-    from trl import GRPOConfig, GRPOTrainer
-    from fi.alk.trainer_adapters.trl import environment_factory, train_dataset
+    from trl import GRPOConfig
+    from fi.alk.trainer_adapters.trl import GRPOTrainer, environment_factory, train_dataset
 
     Env = environment_factory("retail@retail_base", split="train")
     trainer = GRPOTrainer(
@@ -9,22 +9,30 @@
         environment_factory=Env,
     )
 
-TRL creates one instance per rollout, calls ``reset(**row)`` to open the episode, gives the model the instance's public
-methods as tools, and reads ``get_reward()`` as a reward column. An ungraded or lost episode returns ``None``; TRL keeps
-such a row out of its group's mean and std and gives it no advantage (``grpo_trainer.py`` ``unscorable_mask``), as long
-as no other reward function scores that row. Do not add a reward function that returns a number for every row.
+``GRPOTrainer`` wires ``Env.rollout_func`` and ``rollout_reward_func`` by default so all three rollout phases
+(sandbox boot/``reset()``, multi-turn tool execution, and ``get_reward()`` grading) run concurrently across the
+generation batch within ``SessionGate`` (default 12 live sessions) with zero notebook boilerplate.
+
+If you use ``trl.GRPOTrainer`` directly, pass ``**Env.trainer_kwargs()`` for full 3-phase concurrency; passing only
+``environment_factory=Env`` to ``trl.GRPOTrainer`` still parallelises ``get_reward()`` automatically, while TRL 1.19's
+own ``reset()`` and ``_tool_call_loop()`` remain sequential.
+
+An ungraded or lost episode returns ``None``; TRL keeps such a row out of its group's mean and std and gives it no
+advantage (``grpo_trainer.py`` ``unscorable_mask``), as long as no other reward function scores that row. Do not add a
+reward function that returns a number for every row.
 
 TRL opens every rollout of a generation batch before it scores any, so each one holds a live session at once. Keep the
 generation batch per process (``per_device_train_batch_size x steps_per_generation``) at most
 ``max_concurrent_sessions``, and the total across all processes at most 12: the organisation's 20 live sessions are
 shared with test evaluations, which use up to 8 by default, so training gets 12 while evaluations use their default 8.
-Past the cap,
-``reset`` raises a ``TrainerError`` saying so rather than waiting for a slot that only this same thread could free.
+Past the cap, ``reset`` raises a ``TrainerError`` saying so rather than waiting for a slot that only this same thread
+could free.
 """
 
 from __future__ import annotations
 
 import inspect
+import json
 import keyword
 import re
 import threading
@@ -209,6 +217,7 @@ class FutureAgiEnvironment:
     reward_fn: RewardFn | None = None
     gate: SessionGate
     _coordinator: _RoundCoordinator | None = None
+    _tool_names: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -231,6 +240,20 @@ class FutureAgiEnvironment:
         coordinator = cls._coordinator
         if coordinator is not None:
             coordinator.close_all()
+
+    @classmethod
+    def _tool_methods(cls) -> list[Any]:
+        return [getattr(cls, name) for name in cls._tool_names if hasattr(cls, name)]
+
+    @classmethod
+    def rollout_func(cls, prompts: list[Any], trainer: Any) -> dict[str, Any]:
+        """TRL 1.19 ``rollout_func`` running all 3 rollout phases concurrently within ``SessionGate``."""
+        return make_rollout_func(cls)(prompts, trainer)
+
+    @classmethod
+    def trainer_kwargs(cls) -> dict[str, Any]:
+        """Keyword arguments for ``trl.GRPOTrainer(...)`` to enable full 3-phase concurrency."""
+        return {"rollout_func": cls.rollout_func, "reward_funcs": [rollout_reward_func]}
 
     @classmethod
     def _open_prefetched_episode(cls, opening: Mapping[str, Any]) -> _PrefetchedEpisode:
@@ -469,6 +492,7 @@ def environment_factory(
         "gate": gate,
         "_coordinator": _RoundCoordinator(gate),
     }
+    tool_names: list[str] = []
     for spec in tools:
         name = str(spec.get("name") or "")
         if not name or name == terminal:
@@ -480,6 +504,8 @@ def environment_factory(
             )
         elif (method := _tool_method(spec)) is not None:
             namespace[name] = method
+            tool_names.append(name)
+    namespace["_tool_names"] = tuple(tool_names)
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
         (FutureAgiEnvironment,),
@@ -498,3 +524,439 @@ def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any)
             for handle in handles
         ]
     )
+
+
+def rollout_reward_func(
+    *, rewards: Iterable[float | None], **_: Any
+) -> list[float | None]:
+    """TRL reward function that reads per-rollout rewards produced by ``rollout_func``."""
+    return list(rewards)
+
+
+def _is_futureagi_environment(obj: Any) -> bool:
+    if isinstance(obj, type) and issubclass(obj, FutureAgiEnvironment):
+        return True
+    if isinstance(obj, Mapping) and obj:
+        return all(
+            isinstance(v, type) and issubclass(v, FutureAgiEnvironment)
+            for v in obj.values()
+        )
+    return False
+
+
+def _append_observation(prompt: Any, observation: str | list[Any]) -> Any:
+    if not isinstance(prompt, list) or not prompt:
+        return prompt
+    last = prompt[-1]
+    content = last.get("content", "")
+    if isinstance(observation, list) and isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if isinstance(observation, str) and isinstance(content, list):
+        observation = [{"type": "text", "text": observation}]
+    return prompt[:-1] + [{**last, "content": content + observation}]
+
+
+def _tokenize_prompt(
+    processing_class: Any,
+    prompt: Any,
+    *,
+    tools: list[Any],
+    chat_template: Any,
+    chat_template_kwargs: Mapping[str, Any],
+) -> list[int]:
+    if not isinstance(prompt, list):
+        encoded = processing_class(text=prompt)
+        ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
+        return list(ids[0] if ids and isinstance(ids[0], list) else ids)
+    tokenized = processing_class.apply_chat_template(
+        conversation=prompt,
+        tools=tools or None,
+        chat_template=chat_template,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        **dict(chat_template_kwargs),
+    )
+    ids = tokenized["input_ids"] if isinstance(tokenized, Mapping) else tokenized
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return list(ids)
+
+
+def _parse_completion_tool_calls(
+    trainer: Any,
+    tokenizer: Any,
+    ids: list[int],
+    *,
+    prefix: list[int],
+    tools: list[Any],
+) -> list[dict[str, Any]]:
+    custom_parser = getattr(trainer, "_parse_response", None)
+    if callable(custom_parser):
+        parsed = custom_parser(tokenizer, ids, prefix=prefix, tools=tools)
+    else:
+        try:
+            from transformers.utils.chat_template_utils import parse_response
+        except ImportError:
+            return []
+        parsed = parse_response(tokenizer, ids, prefix=prefix, tools=tools)
+    if isinstance(parsed, Mapping):
+        return list(parsed.get("tool_calls") or [])
+    return []
+
+
+def _run_rollout_tools(
+    env: FutureAgiEnvironment, tool_calls: list[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    tool_messages: list[dict[str, Any]] = []
+    for tool_call in tool_calls:
+        if tool_call.get("type", "function") != "function":
+            name = str(tool_call.get("name", "unknown"))
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "name": name,
+                    "content": f"error: unsupported tool call type: {tool_call.get('type')}",
+                }
+            )
+            continue
+        function = tool_call["function"]
+        name = str(function["name"])
+        raw_args = function.get("arguments") or {}
+        if isinstance(raw_args, str):
+            try:
+                arguments = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError as exc:
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "name": name,
+                        "content": f"error: invalid JSON arguments: {exc}",
+                    }
+                )
+                continue
+        else:
+            arguments = dict(raw_args)
+        if name not in type(env)._tool_names:
+            content = f"error: tool {name} not found"
+        else:
+            content = env._call(name, arguments)
+        tool_messages.append({"role": "tool", "name": name, "content": content})
+        if env._ended or env.dropped is not None or env._fatal_error is not None:
+            break
+    return tool_messages
+
+
+def make_rollout_func(
+    environment_factory: type[FutureAgiEnvironment]
+    | Mapping[str, type[FutureAgiEnvironment]],
+) -> Callable[[list[Any], Any], dict[str, Any]]:
+    """Build a TRL 1.19 ``rollout_func`` running boot/reset, tool calls, and grading concurrently."""
+    is_multi = isinstance(environment_factory, Mapping)
+
+    def rollout_func(prompts: list[Any], trainer: Any) -> dict[str, Any]:
+        n = len(prompts)
+        if n == 0:
+            return {
+                "prompt_ids": [],
+                "completion_ids": [],
+                "logprobs": [],
+                "env_mask": [],
+                "rewards": [],
+            }
+
+        batch_inputs = getattr(trainer, "_alk_batch_inputs", None)
+        env_classes: list[type[FutureAgiEnvironment]] = []
+        openings: list[dict[str, Any]] = []
+        for i in range(n):
+            row = (
+                batch_inputs[i]
+                if batch_inputs is not None and i < len(batch_inputs)
+                else None
+            )
+            if is_multi:
+                env_name = row.get("environment") if isinstance(row, Mapping) else None
+                if env_name not in environment_factory:
+                    raise ValueError(
+                        f"Example has `environment={env_name!r}`, expected one of "
+                        f"{list(environment_factory)}."
+                    )
+                env_cls = environment_factory[env_name]
+            else:
+                env_cls = environment_factory  # type: ignore[assignment]
+            env_classes.append(env_cls)
+            if isinstance(row, Mapping):
+                task = row.get("task")
+                task_index = row.get("task_index", row.get("index"))
+            else:
+                task = None
+                task_index = i
+            openings.append({"task": task, "task_index": task_index})
+
+        distinct_classes = list(dict.fromkeys(env_classes))
+        coordinator = distinct_classes[0]._coordinator
+        executor = coordinator._get_executor() if coordinator is not None else None
+        envs = [cls() for cls in env_classes]
+
+        tokenizer = getattr(trainer, "_tokenizer", None) or getattr(
+            trainer, "processing_class", None
+        )
+        processing_class = getattr(trainer, "processing_class", tokenizer)
+        chat_template = getattr(trainer, "chat_template", None)
+        chat_template_kwargs = getattr(trainer, "chat_template_kwargs", None) or {}
+        max_completion_length = getattr(trainer, "max_completion_length", None)
+        max_iters = getattr(trainer, "max_tool_calling_iterations", None)
+        if max_iters is None:
+            max_iters = getattr(
+                getattr(trainer, "args", None), "max_tool_calling_iterations", None
+            )
+        if max_iters is None:
+            max_iters = 16
+        pad_id = getattr(tokenizer, "eos_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+
+        try:
+            # Phase 1: concurrent sandbox boot + reset across all N rollouts.
+            by_cls: dict[type[FutureAgiEnvironment], list[dict[str, Any]]] = {}
+            for cls, opening in zip(env_classes, openings, strict=True):
+                by_cls.setdefault(cls, []).append(opening)
+            for cls, cls_openings in by_cls.items():
+                cls.prefetch(cls_openings)
+
+            observations: list[str | None] = [
+                env.reset(**opening)
+                for env, opening in zip(envs, openings, strict=True)
+            ]
+
+            prompt_ids: list[list[int]] = []
+            for i, obs in enumerate(observations):
+                aug_prompt = (
+                    _append_observation(prompts[i], obs)
+                    if obs is not None
+                    else prompts[i]
+                )
+                prompt_ids.append(
+                    _tokenize_prompt(
+                        processing_class,
+                        aug_prompt,
+                        tools=env_classes[i]._tool_methods(),
+                        chat_template=chat_template,
+                        chat_template_kwargs=chat_template_kwargs,
+                    )
+                )
+
+            completion_ids: list[list[int]] = [[pad_id] for _ in range(n)]
+            env_mask: list[list[int]] = [[0] for _ in range(n)]
+            logprobs: list[list[float]] | None = None
+
+            active_idxs = [i for i, obs in enumerate(observations) if obs is not None]
+            if active_idxs:
+                gen_ids, gen_logprobs, _ = trainer._generate_single_turn(
+                    [prompt_ids[i] for i in active_idxs],
+                    None,
+                    {},
+                    num_generations=1,
+                )
+                if gen_logprobs is not None:
+                    logprobs = [[0.0] for _ in range(n)]
+                last_turn_ids: dict[int, list[int]] = {}
+                last_prefix_ids: dict[int, list[int]] = {}
+                for pos, idx in enumerate(active_idxs):
+                    seq = list(gen_ids[pos])
+                    completion_ids[idx] = seq
+                    env_mask[idx] = [1] * len(seq)
+                    if logprobs is not None and gen_logprobs is not None:
+                        logprobs[idx] = list(gen_logprobs[pos])
+                    last_turn_ids[idx] = seq
+                    last_prefix_ids[idx] = prompt_ids[idx]
+
+                # Phase 2: batched generation + concurrent tool execution across active rollouts.
+                for _ in range(int(max_iters)):
+                    idxs_with_tool: list[int] = []
+                    tool_calls_by_idx: dict[int, list[dict[str, Any]]] = {}
+                    for idx in active_idxs:
+                        env = envs[idx]
+                        if env._ended or env.dropped is not None or env._fatal_error is not None:
+                            continue
+                        calls = _parse_completion_tool_calls(
+                            trainer,
+                            tokenizer,
+                            last_turn_ids[idx],
+                            prefix=last_prefix_ids[idx],
+                            tools=env_classes[idx]._tool_methods(),
+                        )
+                        if calls:
+                            idxs_with_tool.append(idx)
+                            tool_calls_by_idx[idx] = calls
+                    if not idxs_with_tool:
+                        break
+
+                    if executor is not None:
+                        futures = {
+                            idx: executor.submit(
+                                _run_rollout_tools, envs[idx], tool_calls_by_idx[idx]
+                            )
+                            for idx in idxs_with_tool
+                        }
+                        tool_msgs_by_idx = {
+                            idx: fut.result() for idx, fut in futures.items()
+                        }
+                    else:
+                        tool_msgs_by_idx = {
+                            idx: _run_rollout_tools(envs[idx], tool_calls_by_idx[idx])
+                            for idx in idxs_with_tool
+                        }
+
+                    suffix_by_idx: dict[int, list[int]] = {}
+                    surviving: list[int] = []
+                    for idx in idxs_with_tool:
+                        msgs = tool_msgs_by_idx[idx]
+                        if hasattr(trainer, "_get_tool_suffix_ids"):
+                            suffix = list(trainer._get_tool_suffix_ids(msgs))
+                        else:
+                            suffix = _tokenize_prompt(
+                                processing_class,
+                                msgs,
+                                tools=[],
+                                chat_template=chat_template,
+                                chat_template_kwargs=chat_template_kwargs,
+                            )
+                        total_len = len(completion_ids[idx]) + len(suffix)
+                        if (
+                            max_completion_length is not None
+                            and total_len > max_completion_length
+                        ):
+                            continue
+                        suffix_by_idx[idx] = suffix
+                        surviving.append(idx)
+
+                    if not surviving:
+                        break
+
+                    next_prompt_ids = [
+                        prompt_ids[idx] + completion_ids[idx] + suffix_by_idx[idx]
+                        for idx in surviving
+                    ]
+                    post_ids, post_logprobs, _ = trainer._generate_single_turn(
+                        next_prompt_ids,
+                        None,
+                        {},
+                        num_generations=1,
+                    )
+                    for pos, idx in enumerate(surviving):
+                        suffix = suffix_by_idx[idx]
+                        post_seq = list(post_ids[pos])
+                        post_lp = (
+                            list(post_logprobs[pos])
+                            if post_logprobs is not None
+                            else None
+                        )
+                        if max_completion_length is not None:
+                            budget = (
+                                max_completion_length
+                                - len(completion_ids[idx])
+                                - len(suffix)
+                            )
+                            if budget < len(post_seq):
+                                post_seq = post_seq[: max(0, budget)]
+                                if post_lp is not None:
+                                    post_lp = post_lp[: max(0, budget)]
+                        completion_ids[idx] += suffix + post_seq
+                        env_mask[idx] += [0] * len(suffix) + [1] * len(post_seq)
+                        if logprobs is not None:
+                            lp_tail = (
+                                post_lp
+                                if post_lp is not None
+                                else [0.0] * len(post_seq)
+                            )
+                            logprobs[idx] += [0.0] * len(suffix) + lp_tail
+                        last_turn_ids[idx] = post_seq
+                        last_prefix_ids[idx] = next_prompt_ids[pos]
+
+            # Phase 3: concurrent finish() + LLM-judge grading across all N rollouts.
+            # Calling get_reward() on the caller thread avoids nested executor deadlock: the first
+            # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
+            # episodes to the coordinator's ThreadPoolExecutor at once.
+            rewards = [env.get_reward() for env in envs]
+
+            return {
+                "prompt_ids": prompt_ids,
+                "completion_ids": completion_ids,
+                "logprobs": logprobs,
+                "env_mask": env_mask,
+                "rewards": rewards,
+            }
+        finally:
+            for cls in distinct_classes:
+                cls.close_round()
+
+    return rollout_func
+
+
+_GRPO_TRAINER_CACHE: dict[type, type] = {}
+
+
+def _get_grpo_trainer_class() -> type:
+    from trl import GRPOTrainer as BaseGRPOTrainer
+
+    cached = _GRPO_TRAINER_CACHE.get(BaseGRPOTrainer)
+    if cached is not None:
+        return cached
+
+    class FutureAgiGRPOTrainer(BaseGRPOTrainer):  # type: ignore[misc,valid-type]
+        """TRL ``GRPOTrainer`` that wires full 3-phase concurrent rollouts by default."""
+
+        def __init__(
+            self,
+            *args: Any,
+            environment_factory: Any = None,
+            rollout_func: Any = None,
+            reward_funcs: Any = None,
+            **kwargs: Any,
+        ) -> None:
+            self._alk_batch_inputs: list[dict[str, Any]] | None = None
+            if (
+                environment_factory is not None
+                and rollout_func is None
+                and _is_futureagi_environment(environment_factory)
+            ):
+                rollout_func = make_rollout_func(environment_factory)
+                if reward_funcs is None:
+                    reward_funcs = [rollout_reward_func]
+                elif isinstance(reward_funcs, (list, tuple)):
+                    reward_funcs = [rollout_reward_func, *reward_funcs]
+                else:
+                    reward_funcs = [rollout_reward_func, reward_funcs]
+                super().__init__(
+                    *args,
+                    rollout_func=rollout_func,
+                    reward_funcs=reward_funcs,
+                    **kwargs,
+                )
+            else:
+                super().__init__(
+                    *args,
+                    environment_factory=environment_factory,
+                    rollout_func=rollout_func,
+                    reward_funcs=reward_funcs,
+                    **kwargs,
+                )
+
+        def _generate_and_score_completions(
+            self, inputs: list[dict[str, Any]]
+        ) -> Any:
+            self._alk_batch_inputs = inputs
+            try:
+                return super()._generate_and_score_completions(inputs)
+            finally:
+                self._alk_batch_inputs = None
+
+    _GRPO_TRAINER_CACHE[BaseGRPOTrainer] = FutureAgiGRPOTrainer
+    return FutureAgiGRPOTrainer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "GRPOTrainer":
+        return _get_grpo_trainer_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
