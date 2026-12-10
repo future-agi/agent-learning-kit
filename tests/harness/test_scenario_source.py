@@ -3578,19 +3578,38 @@ def test_a_cell_holds_its_share_of_a_large_suite_before_a_like_case_is_refused()
     assert "already occupies this cell" in _already_in_the_suite(ask, kept[:1])
 
 
-def test_the_build_s_authoring_stage_never_suggests_dealing_rounds(tmp_path: Path) -> None:
+def test_the_build_s_authoring_stage_deals_rounds_and_keeps_native_runtime_single_session(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness import scenarios as stage
     from fi.alk.harness.contract import AgentContract
 
+    readable = tmp_path / "readable"
+    readable.mkdir()
     with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
         stage, "load_skill", lambda *a, **k: "s"
     ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
-        planner, _ = stage.open_stage(AgentContract(agent="a"), out=tmp_path / "suite", wanted=200)
+        planner, _ = stage.open_stage(
+            AgentContract(agent="a"), out=readable, wanted=200
+        )
     said = planner._spec.system_prompt
     writer = planner._spec.workers[stage.WRITER]
 
-    assert "Do not deal rounds with suite_progress `deal`" in said and "Deal each round" not in said
-    assert "deal from suite_progress" not in writer.description
-    assert "Your brief carries a deal" not in writer.instructions
-    # The stage still hands the suite out to writers, as on the proven build.
+    assert "From ten scenarios up, deal each round with suite_progress and `deal`" in said
+    assert "deal from suite_progress" in writer.description
+    assert "Your brief carries a deal" in writer.instructions
     assert planner._spec.workers
+
+    native = tmp_path / "native"
+    native.mkdir()
+    (native / "manifest.json").write_text(
+        json.dumps({"native_runtime": True}), encoding="utf-8"
+    )
+    with mock.patch.object(stage, "world_summary", lambda _: "w"), mock.patch.object(
+        stage, "load_skill", lambda *a, **k: "s"
+    ), mock.patch.object(stage, "discovered_skills", lambda **k: ""):
+        native_planner, _ = stage.open_stage(
+            AgentContract(agent="a"), out=native, wanted=200
+        )
+    assert "in-process; write the suite in this session" in native_planner._spec.system_prompt
+    assert not native_planner._spec.workers
