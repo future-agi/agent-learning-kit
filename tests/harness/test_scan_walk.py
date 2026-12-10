@@ -2123,7 +2123,13 @@ def test_a_rows_setting_names_are_its_first_fifty(tmp_path: Path, names: int) ->
     walk.run()
     full = _all_names(walk, "")
     sdk = sorted(SDK_NAMES - set(full))
-    expected = (*full, *sdk)[: scan_walk.ENV_NAMES_KEPT]
+    listed = [*full, *sdk]
+    first = [name for name in listed if name != "OPENAI_API_KEY"][
+        : scan_walk.ENV_NAMES_KEPT - 1
+    ]
+    expected = tuple(
+        name for name in listed if name in first or name == "OPENAI_API_KEY"
+    )
 
     row = _agent(walk.result(upload=False), "bot.py")
     described = describe_entry(tmp_path, "bot.py", "", deadline=FOREVER)
@@ -2135,9 +2141,9 @@ def test_a_rows_setting_names_are_its_first_fifty(tmp_path: Path, names: int) ->
         # With no code names, a template fills at most the 47 SDK names, sorted.
         assert row.env_names == tuple(sorted(SDK_NAMES))
     if names == 49:
-        # One SDK name fills the 50th place.
+        # The key the client reads for itself fills the 50th place, ahead of a template's names.
         assert len(row.env_names) == scan_walk.ENV_NAMES_KEPT
-        assert row.env_names[-1] == sdk[0]
+        assert row.env_names[-1] == "OPENAI_API_KEY"
     assert scan_walk.ENV_NAMES_KEPT == 50
     from fi.alk.harness import scan_document
 
@@ -4071,4 +4077,213 @@ def test_script_reads_with_a_fallback_are_optional_and_asserted_ones_required(
         "GATEWAY_KEY": ("required", 1),
         "MODEL_NAME": ("unclear", 3),
         "PORT": ("optional", 2),
+    }
+
+
+def test_genai_client_requires_the_gemini_key_and_leaves_the_google_one_optional(
+    tmp_path: Path,
+) -> None:
+    implied = tmp_path / "implied"
+    read = tmp_path / "read"
+    client = "from google import genai\ngenai.Client()\n"
+    _write(implied, {"agent.py": GRAPH + client})
+    _write(
+        read, {"agent.py": GRAPH + client + "import os\nos.environ['GOOGLE_API_KEY']\n"}
+    )
+
+    [only_implied] = _walk(implied).agents
+    [also_read] = _walk(read).agents
+    described = describe_entry(implied, "agent.py", "", deadline=FOREVER)
+
+    assert _kinds(only_implied) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+    assert described is not None
+    assert _kinds(described) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+    assert _kinds(also_read)["GOOGLE_API_KEY"] == "required"
+
+
+@pytest.mark.parametrize("in_entry", [True, False])
+def test_a_local_agents_package_adds_no_openai_key(
+    tmp_path: Path, in_entry: bool
+) -> None:
+    local = "from agents import Agent\nhelper = Agent()\n"
+    graph = (
+        "from langgraph.graph import StateGraph\n"
+        "from langchain_anthropic import ChatAnthropic\n"
+        "llm = ChatAnthropic(model='m')\n"
+        "graph = StateGraph(dict)\n"
+    )
+    files = {"agents/__init__.py": "class Agent:\n    pass\n"}
+    if in_entry:
+        files["graph.py"] = local + graph
+    else:
+        files.update({"graph.py": graph, "helper.py": local})
+    _write(tmp_path, files)
+
+    agent = _agent(_walk(tmp_path), "graph.py")
+    described = describe_entry(tmp_path, "graph.py", "", deadline=FOREVER)
+
+    assert "ANTHROPIC_API_KEY" in agent.required_env
+    assert "OPENAI_API_KEY" not in agent.env_names
+    assert described is not None and "OPENAI_API_KEY" not in described.env_names
+
+
+def test_a_local_agents_package_keeps_the_frameworks_an_entry_absorbs(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agents/__init__.py": "class Agent:\n    pass\n",
+            "agent.py": "from agents import Agent\n"
+            "from openai import OpenAI\n"
+            "from sub_agents.worker import graph\n"
+            "local = Agent()\n"
+            "OpenAI()\n",
+            "sub_agents/worker.py": GRAPH,
+        },
+    )
+
+    agent = _agent(_walk(tmp_path), "agent.py")
+
+    assert "openai_agents" not in agent.builds
+    assert "langgraph" in agent.builds
+
+
+def test_required_and_implied_names_survive_fifty_optional_ones(tmp_path: Path) -> None:
+    optional = "".join(
+        f'OPT_{n:02d} = os.getenv("APP_OPT_{n:02d}", "default")\n'
+        for n in range(scan_walk.ENV_NAMES_KEPT)
+    )
+    _write(
+        tmp_path,
+        {
+            "config.py": "import os\n" + optional,
+            "agent.py": "import os\n"
+            + CLIENT
+            + GRAPH
+            + "STRIPE = os.environ['STRIPE_API_KEY']\n"
+            "DB = os.getenv('SUPPORT_DB_URL')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    described = describe_entry(tmp_path, "agent.py", "", deadline=FOREVER)
+
+    for row in (agent, described):
+        assert row is not None
+        assert len(row.env_names) == scan_walk.ENV_NAMES_KEPT
+        assert {"OPENAI_API_KEY", "STRIPE_API_KEY"} <= set(row.required_env)
+        assert "SUPPORT_DB_URL" in row.unclear_env
+
+
+def test_implied_keys_win_the_last_places_over_a_templates_names(
+    tmp_path: Path,
+) -> None:
+    optional = "".join(
+        f'OPT_{n:02d} = os.getenv("APP_OPT_{n:02d}", "x")\n'
+        for n in range(scan_walk.ENV_NAMES_KEPT - 2)
+    )
+    _write(
+        tmp_path,
+        {
+            ".env.example": "ANTHROPIC_BASE_URL=\nAWS_ACCESS_KEY_ID=\nAWS_REGION=\n",
+            "config.py": "import os\n" + optional,
+            "agent.py": "from livekit.agents import Agent, AgentSession\n"
+            "session = AgentSession()\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    for key in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
+        assert key in agent.env_names
+        assert key in agent.required_env
+
+
+@pytest.mark.parametrize(
+    ("code", "kinds"),
+    [
+        (
+            "assert os.getenv('FIRST_KEY') and os.getenv('SECOND_KEY')\n",
+            {"FIRST_KEY": "required", "SECOND_KEY": "required"},
+        ),
+        ("assert not os.getenv('DISABLE_AUTH')\n", {"DISABLE_AUTH": "unclear"}),
+        ("x = os.getenv('DEBUG_FLAG')\nassert x is None\n", {"DEBUG_FLAG": "unclear"}),
+        (
+            "x = os.getenv('APP_MODE')\nassert x in (None, 'dev')\n",
+            {"APP_MODE": "unclear"},
+        ),
+        ("x = os.getenv('KEY')\nassert x is not None\n", {"KEY": "required"}),
+        ("assert os.getenv('KEY') != ''\n", {"KEY": "required"}),
+        ("x = os.getenv('KEY') and build()\n", {"KEY": "unclear"}),
+    ],
+    ids=["and", "not", "is_none", "in_none", "is_not_none", "not_empty", "and_value"],
+)
+def test_only_or_is_a_fallback_and_only_a_presence_assert_requires(
+    tmp_path: Path, code: str, kinds: dict[str, str]
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == kinds
+
+
+def _env_reads_work(reads: int) -> int:
+    data = (
+        "import os\n"
+        "def build(fake):\n"
+        "    if fake:\n"
+        "        return None\n" + "    x = os.environ['KEY']\n" * reads
+    ).encode()
+    work = fd._Work(ALLOWANCE)
+    found = scan_walk._python_env_reads(data, ("KEY",), work)
+    assert found == {"KEY": ("unclear", 5)}
+    return work._spent
+
+
+def test_python_env_reads_charge_the_file_budget_and_grow_linearly() -> None:
+    assert 0 < _env_reads_work(1_000)
+    assert _env_reads_work(2_000) < 3 * _env_reads_work(1_000)
+    with pytest.raises(fd._OverBudget):
+        scan_walk._python_env_reads(
+            ("import os\n" + "os.environ['KEY']\n" * 50).encode(),
+            ("KEY",),
+            fd._Work(10),
+        )
+
+
+def test_script_reads_keep_checks_and_destructured_names(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const db = process.env.SUPPORT_DB_URL?.trim();\n"
+            "if (!process.env.AUTH_SECRET || !process.env.WEBHOOK_TOKEN) {\n"
+            "  throw new Error('missing');\n"
+            "}\n"
+            "if (!process.env.FEATURE_FLAG || other) return;\n"
+            "const {\n  STRIPE_SECRET_KEY,\n  REGION = 'us',\n  LABEL: label,\n  ...rest\n}"
+            " = process.env;\n"
+            "const port = process.env.PORT ?? '8080';\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "AUTH_SECRET": ("required", 2),
+        "FEATURE_FLAG": ("unclear", 5),
+        "LABEL": ("unclear", 9),
+        "PORT": ("optional", 12),
+        "REGION": ("optional", 8),
+        "STRIPE_SECRET_KEY": ("unclear", 7),
+        "SUPPORT_DB_URL": ("unclear", 1),
+        "WEBHOOK_TOKEN": ("required", 2),
     }

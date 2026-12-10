@@ -835,3 +835,35 @@ def test_a_one_shot_script_not_named_agent_py_is_still_dropped(
     )
 
     assert _walk(repo).agents == ()
+
+
+def test_names_the_platform_refuses_are_never_listed_in_any_case(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "agent.py": (
+                "import os\n"
+                "from langgraph.graph import StateGraph\n"
+                "os.getenv('CUSTOM_API_KEY')\n"
+                "os.getenv('ld_preload')\n"
+                "os.getenv('LD_PRELOAD')\n"
+                "os.getenv('PYTHONSTARTUP')\n"
+                "os.getenv('NODE_OPTIONS')\n"
+                "os.getenv('HARNESS_WEBHOOK_URL')\n"
+                "os.getenv('fi_api_key')\n"
+                "os.getenv('alk_harness_model')\n"
+                "os.getenv('HTTPS_PROXY')\n"
+                "os.getenv('GIT_TOKEN')\n"
+                "g = StateGraph(dict)\n"
+            ),
+        },
+    )
+
+    [agent] = _walk(repo).agents
+
+    assert set(agent.env_names) == {"CUSTOM_API_KEY", "HTTPS_PROXY", "GIT_TOKEN"}
+    assert scan_walk.sanitize_required_env_names(
+        ["node_options", "Ld_Preload", "DB_URL"]
+    ) == ("DB_URL",)

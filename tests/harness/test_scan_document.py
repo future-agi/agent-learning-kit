@@ -46,6 +46,7 @@ class _Candidate:
     evidence: tuple[tuple[str, str, int], ...] = ()
     required_env: tuple[str, ...] = ()
     unclear_env: tuple[str, ...] = ()
+    env_reads: tuple[tuple[str, str, str, int], ...] = ()
 
 
 def _framework(name: str = "langgraph", label: str | None = None) -> dict[str, Any]:
@@ -658,3 +659,33 @@ def test_required_env_names_outside_env_names_are_refused() -> None:
     document["agents"][0].update(env_names=["A_KEY"], required_env_names=["OTHER_KEY"])
 
     assert wire_problems(document) == ["agents[0].required_env_names.not_in_env_names"]
+
+
+def test_past_the_name_cap_required_then_unclear_then_read_names_are_kept() -> None:
+    optional = tuple(f"APP_OPT_{number:02d}" for number in range(ENV_NAMES_KEPT))
+    required = _row(
+        "main.py",
+        env_names=(*optional, "STRIPE_API_KEY"),
+        required_env=("STRIPE_API_KEY",),
+        env_reads=tuple((name, "optional", "config.py", 1) for name in optional),
+    )
+    templates = tuple(f"T{number:02d}" for number in range(ENV_NAMES_KEPT - 1))
+    ranked = _row(
+        "graph.py",
+        env_names=(*templates, "CODE_OPT", "MAYBE"),
+        unclear_env=("MAYBE",),
+        env_reads=(
+            *((name, "optional", ".env.example", 0) for name in templates),
+            ("CODE_OPT", "optional", "graph.py", 3),
+            ("MAYBE", "unclear", "graph.py", 4),
+        ),
+    )
+
+    kept = sd._wire_row(required, name="shop", shares=False)
+    order = sd._wire_row(ranked, name="shop", shares=False)
+
+    assert len(kept["env_names"]) == ENV_NAMES_KEPT
+    assert kept["required_env_names"] == ["STRIPE_API_KEY"]
+    assert "STRIPE_API_KEY" in kept["env_names"]
+    assert "APP_OPT_49" not in kept["env_names"]
+    assert order["env_names"] == [*templates[:-1], "CODE_OPT", "MAYBE"]

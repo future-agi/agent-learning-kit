@@ -16,12 +16,18 @@ import re
 import tempfile
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .scan_walk import ENV_NAMES_KEPT, fits_path_rule, sanitize_required_env_names
+from .scan_walk import (
+    ENV_NAMES_KEPT as ENV_NAMES_KEPT,
+    _kept_by_rank,
+    _read_rank,
+    fits_path_rule,
+    sanitize_required_env_names,
+)
 
 if TYPE_CHECKING:
     from .job import HarnessJob
@@ -335,6 +341,26 @@ def _evidence(row: Row, shares: bool) -> list[str]:
     return list(dict.fromkeys(ordered))[:EVIDENCE_KEPT]
 
 
+def _env_rank(candidate: Candidate, required: frozenset[str]) -> Callable[[str], int]:
+    unclear = frozenset(candidate.unclear_env)
+    read = frozenset(
+        name
+        for name, kind, _, line in candidate.env_reads
+        if kind == "optional" and line
+    )
+
+    def rank(name: str) -> int:
+        if name in required:
+            return _read_rank("required")
+        if name in unclear:
+            return _read_rank("unclear")
+        if name in read:
+            return _read_rank("optional")
+        return _read_rank("optional") + 1
+
+    return rank
+
+
 def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
     candidate = row.candidate
     framework = row.framework
@@ -345,9 +371,10 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
             *(env for env in row.required_env_names if env in read),
         ]
     )
-    merged_env = list(
-        dict.fromkeys([*candidate.env_names[:ENV_NAMES_KEPT], *required])
-    )[:ENV_NAMES_KEPT]
+    merged_env = _kept_by_rank(
+        list(dict.fromkeys([*candidate.env_names, *required])),
+        _env_rank(candidate, frozenset(required)),
+    )
     kept_env = set(merged_env)
     required = tuple(name for name in required if name in kept_env)
     return {
