@@ -3946,6 +3946,51 @@ def test_each_read_kind_is_decided_from_the_code(
     assert agent.unclear_env == (("KEY",) if kind == "unclear" else ())
 
 
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("x = os.getenv('{name}', 'fallback')\n", "optional"),
+        ("x = os.environ.get('{name}') or ''\n", "optional"),
+        ("x = os.getenv('{name}')\n", "unclear"),
+        ("if mode:\n    x = os.environ['{name}']\n", "unclear"),
+        (
+            "def f(fake):\n    if fake:\n        return None\n"
+            "    return Client(api_key=os.getenv('{name}'))\n",
+            "unclear",
+        ),
+    ],
+)
+@pytest.mark.parametrize("name", ["OPENAI_API_KEY", "AGENTCC_API_KEY", "LIVEKIT_URL"])
+def test_a_key_the_platform_validates_is_required_however_the_code_reads_it(
+    tmp_path: Path, code: str, kind: str, name: str
+) -> None:
+    validated = tmp_path / "validated"
+    other = tmp_path / "other"
+    script = tmp_path / "script"
+    _write(validated, {"agent.py": GRAPH + "import os\n" + code.format(name=name)})
+    _write(
+        other, {"agent.py": GRAPH + "import os\n" + code.format(name="GROQ_API_KEY")}
+    )
+    _write(
+        script,
+        {
+            "web/agent.ts": f"const a = process.env.{name} ?? '';\n"
+            "const b = process.env.GROQ_API_KEY ?? '';\n",
+        },
+    )
+
+    [kept] = _walk(validated).agents
+    [plain] = _walk(other).agents
+    described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert _kinds(kept) == {name: "required"}
+    assert kept.required_env == (name,)
+    assert kept.unclear_env == ()
+    assert _kinds(plain) == {"GROQ_API_KEY": kind}
+    assert described is not None
+    assert _kinds(described) == {name: "required", "GROQ_API_KEY": "optional"}
+
+
 def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
     _write(
         tmp_path,

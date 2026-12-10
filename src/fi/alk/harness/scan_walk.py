@@ -292,6 +292,21 @@ _FRAMEWORK_KEYS = {
     "livekit": _CONNECTOR_REQUIREMENTS["livekit"],
 }
 EnvKind = Literal["required", "optional", "unclear"]
+_VALIDATED_KEYS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "AGENTCC_API_KEY",
+        "DEEPGRAM_API_KEY",
+        "CARTESIA_API_KEY",
+        "ELEVENLABS_API_KEY",
+        "ELEVEN_API_KEY",
+        "VAPI_API_KEY",
+        "RETELL_API_KEY",
+        *_CONNECTOR_REQUIREMENTS["livekit"],
+    }
+)
 _KIND_RANK: dict[str, int] = {"optional": 0, "unclear": 1, "required": 2}
 _SECRET_ARGUMENTS = frozenset(
     {
@@ -967,6 +982,8 @@ def _is_reserved_env(name: str) -> bool:
 def _keep_read(
     reads: dict[str, tuple[EnvKind, int]], name: str, kind: EnvKind, line: int
 ) -> None:
+    if name in _VALIDATED_KEYS:
+        kind = "required"
     held = reads.get(name)
     if held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]:
         reads[name] = (kind, line)
