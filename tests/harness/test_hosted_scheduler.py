@@ -3838,8 +3838,7 @@ def test_a_retry_reseeds_the_rng_identically() -> None:
 
 
 def test_a_passing_sub_goal_explains_what_it_verified():
-    """A check returns nothing when it holds, so every passing sub-goal used to hover blank and a
-    real pass could not be told from one nobody wrote a check for."""
+    """A check returns nothing when it holds; distinguish silent returns from explicit True."""
     from types import SimpleNamespace
 
     from fi.alk.harness.hosted_scheduler import _classify_check, _sub_goal_reason
@@ -3852,7 +3851,28 @@ def test_a_passing_sub_goal_explains_what_it_verified():
 
     reason = _sub_goal_reason(goal, _classify_check(None))
     assert reason == (
-        "Held: the agent gave no premium figure before a licensed agent was involved."
+        "Held (no evidence returned): the agent gave no premium figure before a licensed agent was involved."
+    )
+
+
+def test_a_check_returning_true_keeps_held_reason():
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_scheduler import _classify_check, _sub_goal_reason
+
+    goal = SimpleNamespace(
+        name="order_approved",
+        what="order ORD-1 is approved in the database",
+        judged="",
+    )
+
+    assert (
+        _sub_goal_reason(goal, _classify_check(True))
+        == "Held: order ORD-1 is approved in the database."
+    )
+    assert (
+        _sub_goal_reason(goal, _classify_check(""))
+        == "Held (no evidence returned): order ORD-1 is approved in the database."
     )
 
 
@@ -3890,6 +3910,9 @@ def test_a_sub_goal_with_no_description_still_says_something_useful():
 
     goal = SimpleNamespace(name="x", what="", judged="")
     assert _sub_goal_reason(goal, _classify_check(None)) == (
+        "Held (no evidence returned). The check returned nothing."
+    )
+    assert _sub_goal_reason(goal, _classify_check(True)) == (
         "Held. The check found nothing wrong."
     )
     assert _sub_goal_reason(goal, _classify_check(False)) is None

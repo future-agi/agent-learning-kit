@@ -56,7 +56,15 @@ def relocate_runtime_files(build: Path, runtime: Path) -> None:
                 path.write_bytes(data.replace(old.encode(), new.encode()))
 
 
-def materialize_config_resources(root, config_files, directories, secrets, addresses):
+def materialize_config_resources(
+    root,
+    config_files,
+    directories,
+    secrets,
+    addresses,
+    *,
+    protected_names=(),
+):
     """Write declared dotenv files only into a private runtime copy, never a build."""
     import json
 
@@ -66,6 +74,7 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
     root = root.resolve()
     rendered = {}
     environment = {}
+    protected = frozenset(addresses) | frozenset(protected_names)
     for relative in [*directories, *config_files]:
         path = root / relative
         if any(
@@ -77,15 +86,26 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
         if relative in config_files and path.exists():
             raise OSError("runtime config would overwrite a source file")
     for relative, resource in config_files.items():
+        # A value the user saved under the key beats the builder's literal, as for
+        # process.environment; provisioner-owned endpoints and the world's database
+        # address beat both.
+        supplied = {
+            name: name
+            for name, value in resource.values.items()
+            if value != "{{WORLD_DATABASE_URL}}"
+            and name not in protected
+            and secrets.get(name)
+        }
         values = {
             name: addresses.get(name, value)
             if value == "{{WORLD_DATABASE_URL}}"
             else value
             for name, value in resource.values.items()
+            if name not in supplied
         }
         if "{{WORLD_DATABASE_URL}}" in values.values():
             raise OSError("runtime config database address missing")
-        for name, alias in resource.secret_aliases.items():
+        for name, alias in {**supplied, **resource.secret_aliases}.items():
             value = secrets.get(alias)
             if (
                 not value

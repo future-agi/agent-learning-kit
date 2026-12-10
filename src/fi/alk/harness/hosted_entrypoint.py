@@ -48,14 +48,26 @@ from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
 from .artifact_masking import mask_artifact
 from .backends import GOOGLE_ADK_APPROVAL_ENV
-from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
+from .bundle_v2 import (
+    BUNDLE_V2_MANIFEST,
+    BundleV2Error,
+    EnvironmentBundleV2,
+    RuntimeKindV2,
+    load_bundle_v2,
+)
 from .compose_broker import BrokerError, ComposeBrokerClient
 from .framework_detection import FrameworkFolders, framework_folders_for
 from .hosted_compose_bootstrap import initialize_hosted_compose
 from .source_folder import folder_failure, non_github_folder_failure
 from .world.observation import ObservationWorldFactory
-from .call_runner import CallRunnerContext, CallRunnerImpl, _bundle_contract, contract_worker_names
+from .call_runner import (
+    CallRunnerContext,
+    CallRunnerImpl,
+    _bundle_contract,
+    contract_worker_names,
+)
 from .hosted_scheduler import (
+    CallAborted,
     CallOutcome,
     CallRunner,
     HostedScheduler,
@@ -66,8 +78,10 @@ from .hosted_scheduler import (
     WorldFactory,
     WorldPool,
     WorldProvisioner,
+    _domain_for,
 )
 from .job import (
+    CUA_ENDPOINT,
     ArtifactLevel,
     ExecutionMode,
     FailureDomain,
@@ -77,7 +91,12 @@ from .job import (
     HarnessStage,
     publish_actors_switch,
 )
-from .privilege import IsolationMode, IsolationUnavailable, establish_isolation, isolation_mode
+from .privilege import (
+    IsolationMode,
+    IsolationUnavailable,
+    establish_isolation,
+    isolation_mode,
+)
 from .process_preflight import PreflightError, preflight_bundle
 from .process_runtime import (
     SECTION_2F_DOMAIN,
@@ -111,9 +130,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_OFFLINE_CONTROL_TIMEOUT_SECONDS = 15 * 60.0
 
 
-
 # How long to wait before each further try of an artifact upload the platform did not take.
 UPLOAD_RETRY_BACKOFF_SECONDS = (5.0, 15.0, 40.0)
+
 
 class _JobIdFilter(logging.Filter):
     """Stamp every log record with the job this runner is serving.
@@ -270,7 +289,9 @@ def load_job(job_path: Path) -> HarnessJob:
     return job
 
 
-def _read_raw_job_failure(job_path: Path, error: ValidationError) -> HarnessFailure | None:
+def _read_raw_job_failure(
+    job_path: Path, error: ValidationError
+) -> HarnessFailure | None:
     try:
         raw = json.loads(job_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -341,12 +362,16 @@ def peek_secret_values_for_purpose(
     }
 
 
-def require_deferred_agent_settings(manifest: EnvironmentBundleV2, target_values: dict[str, str]) -> None:
+def require_deferred_agent_settings(
+    manifest: EnvironmentBundleV2, target_values: dict[str, str]
+) -> None:
     from .secrets import process_secret_environment_names, target_provider_environment
 
     required = manifest.metadata.get("deferred_agent_settings", [])
     supplied = process_secret_environment_names(
-        name for name, value in target_provider_environment(target_values).items() if value.strip()
+        name
+        for name, value in target_provider_environment(target_values).items()
+        if value.strip()
     )
     missing = sorted(set(required) - supplied)
     if missing:
@@ -518,7 +543,9 @@ class DefaultBundleSource:
         return manifest, bundle_dir
 
 
-def close_actor_files(bundle_dir: Path, *, chown: user_files.Chown = user_files.chown_no_follow) -> None:
+def close_actor_files(
+    bundle_dir: Path, *, chown: user_files.Chown = user_files.chown_no_follow
+) -> None:
     """Under per-user isolation, the bundle's actor files become the harness's own, mode 0600: actors act in the
     harness's process, which still reads them, and no customer process can. Without it nothing changes."""
     if isolation_mode() is not IsolationMode.PER_USER:
@@ -766,7 +793,13 @@ class ProcessWorldFactory:
     a container's own lifecycle, matching a hosted world where `ProcessRuntimeProvider` already
     owns the postgres process."""
 
-    def __init__(self, work_directory: Path, bundle_dir: Path | None = None, *, surface_lookup: Any = None) -> None:
+    def __init__(
+        self,
+        work_directory: Path,
+        bundle_dir: Path | None = None,
+        *,
+        surface_lookup: Any = None,
+    ) -> None:
         from .world.observation import load_observations
 
         self._work_directory = work_directory
@@ -774,7 +807,9 @@ class ProcessWorldFactory:
         self._observations = load_observations(bundle_dir)
         # A release's scenario code is authored with its environment, so it runs isolated; a
         # submitted agent's runs as it always did.
-        self._from_release = bundle_dir is not None and _composed_from_release(bundle_dir)
+        self._from_release = bundle_dir is not None and _composed_from_release(
+            bundle_dir
+        )
 
     async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> World:
         from .world.observation import http_endpoints
@@ -875,7 +910,9 @@ def _worker_processes(bundle_dir: Path) -> dict[str, str]:
     return {
         str(one["id"]): str(one["process"]).strip()
         for one in workers or []
-        if isinstance(one, dict) and one.get("id") and str(one.get("process") or "").strip()
+        if isinstance(one, dict)
+        and one.get("id")
+        and str(one.get("process") or "").strip()
     }
 
 
@@ -939,6 +976,17 @@ def _default_build_call_runner(
         if spoken:
             call_environ["ALK_AGENT_LANGUAGES"] = ",".join(spoken)
         return CallRunnerImpl(adapter, context, environ=call_environ)
+    # Surface-driven agents (`hosted_agent` or `cua_endpoint`) run in-process against the
+    # leased world's BrowserSession / DesktopSession via `SurfaceAgentCallRunner`.
+    surface_needs = _bundle_contract_list(context.bundle_dir, "environment_needs")
+    if surface_needs and connector in {"hosted_agent", CUA_ENDPOINT}:
+        from .surface_agent import SurfaceAgentCallRunner, build_surface_policy_factory
+
+        return SurfaceAgentCallRunner(
+            adapter,
+            context,
+            policy_factory=build_surface_policy_factory(context),
+        )
     # Repository-hosted text targets advertise their concrete HTTP interface in the frozen
     # contract adopted into Bundle V2. Connector-only Vapi/Retell remains on the existing
     # NotWired path and is deliberately not inferred as repository chat.
@@ -1185,7 +1233,9 @@ _TERMINAL_FAILURE_MESSAGE_MAX_CHARS = 4096  # an unbounded `failure.message` can
 _RECEIPT_REASON_MAX_CHARS = 500
 
 
-def _cap_failure_message(message: str, limit: int = _TERMINAL_FAILURE_MESSAGE_MAX_CHARS) -> str:
+def _cap_failure_message(
+    message: str, limit: int = _TERMINAL_FAILURE_MESSAGE_MAX_CHARS
+) -> str:
     if len(message) <= limit:
         return message
     marker = "…[truncated]"
@@ -1206,6 +1256,7 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.VISUAL_TIMELINE,
             ob.ArtifactKind.SCREENSHOT,
             ob.ArtifactKind.CUA_GUARDS,
+            ob.ArtifactKind.RLDS_TRAJECTORY,
             ob.ArtifactKind.TRACE,
             ob.ArtifactKind.TOOL_TRACE,
             ob.ArtifactKind.TRANSCRIPT,
@@ -1223,6 +1274,7 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.VISUAL_TIMELINE,
             ob.ArtifactKind.SCREENSHOT,
             ob.ArtifactKind.CUA_GUARDS,
+            ob.ArtifactKind.RLDS_TRAJECTORY,
             ob.ArtifactKind.OTHER,
         }
     ),
@@ -1474,9 +1526,7 @@ class OutboundAdapter:
     def scenario_counts(self) -> dict[str, int]:
         return dict(self._scenario_counts)
 
-    def set_certification_metadata(
-        self, certification: dict[str, Any] | None
-    ) -> None:
+    def set_certification_metadata(self, certification: dict[str, Any] | None) -> None:
         """Wire the terminal event's `certification` provenance echo. Called once
         after job.json parses with `job.metadata.get("certification")` — None on
         ordinary runs, leaving the terminal payload byte-identical to before."""
@@ -2338,7 +2388,10 @@ class OutboundAdapter:
         sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.CALL_CONNECTED,
-            payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
+            payload={
+                "scenario_key": scenario_key,
+                "provider_call_id": provider_call_id,
+            },
         )
         # Sent while the call is live: a stop checks this call with its provider by id.
         if sequence is not None:
@@ -2686,7 +2739,11 @@ class OutboundAdapter:
                 # is left to the final flush.
                 window = self.best_effort_deadline()
                 if window is None:
-                    window = time.monotonic() + (self._upload_retry_backoff[:1] or (0.0,))[0] + 1.0
+                    window = (
+                        time.monotonic()
+                        + (self._upload_retry_backoff[:1] or (0.0,))[0]
+                        + 1.0
+                    )
                 await self.retry_failed_uploads(queued, deadline=window)
             if transcript_artifact is not None:
                 bare = transcript_artifact.split(":", 1)[-1]
@@ -2798,7 +2855,8 @@ class OutboundAdapter:
             extra_secret_values=self._extra_secret_values,
             # Redacted whole, then capped, as `failure.message` is.
             reason=_cap_failure_message(
-                ob.redact_outbound_text(receipt.reason, self._extra_secret_values), _RECEIPT_REASON_MAX_CHARS
+                ob.redact_outbound_text(receipt.reason, self._extra_secret_values),
+                _RECEIPT_REASON_MAX_CHARS,
             )
             if receipt.reason is not None
             else None,
@@ -2928,11 +2986,13 @@ class OutboundAdapter:
             transient = (
                 result is not None
                 and result.error is not None
-                and result.error.outcome in (ob.ChannelOutcome.RETRYABLE, ob.ChannelOutcome.CHANNEL_FAILED)
+                and result.error.outcome
+                in (ob.ChannelOutcome.RETRYABLE, ob.ChannelOutcome.CHANNEL_FAILED)
             )
             await self.log(
                 level="error",
-                message=f"artifact upload failed ({kind.value}): {code}" + ("; queued to try again" if transient else ""),
+                message=f"artifact upload failed ({kind.value}): {code}"
+                + ("; queued to try again" if transient else ""),
             )
             if not transient:
                 return None
@@ -2942,11 +3002,17 @@ class OutboundAdapter:
         self._failed_uploads.pop(digest, None)
         return f"sha256:{digest}"
 
-    async def retry_failed_uploads(self, digests: set[str] | None = None, *, deadline: float | None = None) -> None:
+    async def retry_failed_uploads(
+        self, digests: set[str] | None = None, *, deadline: float | None = None
+    ) -> None:
         """Try each queued upload again (`digests` only, when given), waiting `_upload_retry_backoff` between tries
         and never past `deadline` (`time.monotonic()`); one the platform takes is acked, one it still refuses stays
         queued."""
-        for digest in [one for one in list(self._failed_uploads) if digests is None or one in digests]:
+        for digest in [
+            one
+            for one in list(self._failed_uploads)
+            if digests is None or one in digests
+        ]:
             if digest in self._uploaded_digests:
                 self._failed_uploads.pop(digest, None)
                 continue
@@ -2956,14 +3022,20 @@ class OutboundAdapter:
                 continue
             data, kind, scenario_key = queued
             for wait in (0.0, *self._upload_retry_backoff):
-                if self.is_fenced or (deadline is not None and time.monotonic() + wait >= deadline):
+                if self.is_fenced or (
+                    deadline is not None and time.monotonic() + wait >= deadline
+                ):
                     return
                 if wait:
                     await asyncio.sleep(wait)
                 result = await asyncio.to_thread(
                     self._guarded,
                     lambda: self._artifacts.upload(
-                        digest, data, kind=kind, scenario_key=scenario_key, deadline=deadline
+                        digest,
+                        data,
+                        kind=kind,
+                        scenario_key=scenario_key,
+                        deadline=deadline,
                     ),
                 )
                 if result is not None and result.error is None:
@@ -2971,7 +3043,10 @@ class OutboundAdapter:
                     self._failed_uploads.pop(digest, None)
                     break
             else:
-                await self.log(level="error", message=f"artifact upload failed again ({kind.value}) after retries")
+                await self.log(
+                    level="error",
+                    message=f"artifact upload failed again ({kind.value}) after retries",
+                )
 
     async def push_manifest(
         self, *, complete: bool, deadline: float | None = None
@@ -3039,9 +3114,15 @@ class OutboundAdapter:
             if hashlib.sha256(data).hexdigest() != digest:
                 continue
             # Acked, not merely queued: an upload the platform refused returns its id to try again later.
-            if await self.upload_artifact(
-                data, kind=kind, scenario_key=entry["scenario_key"], deadline=deadline
-            ) and digest in self._uploaded_digests:
+            if (
+                await self.upload_artifact(
+                    data,
+                    kind=kind,
+                    scenario_key=entry["scenario_key"],
+                    deadline=deadline,
+                )
+                and digest in self._uploaded_digests
+            ):
                 acknowledged_kinds.add(kind.value)
 
     async def ensure_terminal_artifacts(
@@ -3189,7 +3270,11 @@ def sub_goal_wire(goal: Any) -> dict[str, Any]:
         "judged": goal.judged,
         **({"verdict": goal.verdict} if goal.verdict else {}),
         **({"evidence": list(goal.evidence)} if getattr(goal, "evidence", ()) else {}),
-        **({"subject": goal.subject} if getattr(goal, "subject", "task") != "task" else {}),
+        **(
+            {"subject": goal.subject}
+            if getattr(goal, "subject", "task") != "task"
+            else {}
+        ),
     }
 
 
@@ -3364,7 +3449,7 @@ class HostedEntrypointDeps:
             )
         )
     )
-    build_world_factory: Callable[[Path, Path], WorldFactory] = field(
+    build_world_factory: Callable[..., WorldFactory] = field(
         default=ProcessWorldFactory
     )
     retry_policy: Callable[[], ob.RetryPolicy] = field(default=lambda: ob.RetryPolicy())
@@ -3756,7 +3841,9 @@ async def run_job(
             )
             return
         except Exception:  # noqa: BLE001 - cleanup must never cost the terminal event
-            logger.exception("provider target cleanup before the canceled terminal failed")
+            logger.exception(
+                "provider target cleanup before the canceled terminal failed"
+            )
             return
         if not left:
             return
@@ -3856,7 +3943,9 @@ async def run_job(
         adapter.start_background_loops()
 
         try:
-            broker_socket = await asyncio.to_thread(initialize_hosted_compose, job, source)
+            broker_socket = await asyncio.to_thread(
+                initialize_hosted_compose, job, source
+            )
         except BrokerError as exc:
             return await _fail(
                 domain=FailureDomain.ENVIRONMENT,
@@ -3988,7 +4077,8 @@ async def run_job(
 
         provider = (
             ComposeBrokerClient(broker_socket)
-            if manifest.runtime.kind is RuntimeKindV2.COMPOSE and broker_socket is not None
+            if manifest.runtime.kind is RuntimeKindV2.COMPOSE
+            and broker_socket is not None
             else deps.build_provider(capabilities, transport)
         )
         pool = WorldPool(
@@ -4132,7 +4222,11 @@ async def run_job(
         world_factory = (
             ObservationWorldFactory(bundle_dir)
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE
-            else deps.build_world_factory(work_directory, bundle_dir)
+            else deps.build_world_factory(
+                work_directory,
+                bundle_dir,
+                surface_lookup=getattr(provider, "world_surface", None),
+            )
         )
         # An injected `ScenarioSource` (every test, every future caller) always wins -- the real
         # bundle-reading adapter (scenario_source.py) only steps in when the default
@@ -4259,8 +4353,10 @@ async def run_job(
             source_directory=source,
             usage_reporter=usage_reporter,
             stop_requested=cancel_requested,
-            call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
-                scenario_key=scenario_key, provider_call_id=provider_call_id
+            call_connected=lambda scenario_key, provider_call_id: (
+                adapter.call_connected(
+                    scenario_key=scenario_key, provider_call_id=provider_call_id
+                )
             ),
             call_monitor=lambda scenario_key, provider, listen_url, expires_at: adapter.call_monitor(
                 scenario_key=scenario_key,
@@ -4286,7 +4382,22 @@ async def run_job(
             is_benchmark_world_release,
         )
 
-        call_runner = deps.build_call_runner(adapter, call_runner_context)
+        try:
+            call_runner = deps.build_call_runner(adapter, call_runner_context)
+        except CallAborted as exc:
+            return await _fail(
+                domain=_domain_for(exc.code),
+                fail_stage=HarnessStage.RUNNING,
+                code=exc.code,
+                message=str(exc),
+            )
+        except (ValueError, ValidationError) as exc:
+            return await _fail(
+                domain=FailureDomain.AGENT,
+                fail_stage=HarnessStage.RUNNING,
+                code="target_protocol_error",
+                message=f"call_runner_config_invalid: {type(exc).__name__}",
+            )
         benchmark_release_path = (
             bundle_dir if is_benchmark_world_release(bundle_dir) else None
         )
@@ -4346,7 +4457,8 @@ async def run_job(
                 _judge_sub_goal, agent_instructions=_agent_instructions(job, bundle_dir)
             ),
             joint_judge=functools.partial(
-                _judge_sub_goals_jointly, agent_instructions=_agent_instructions(job, bundle_dir)
+                _judge_sub_goals_jointly,
+                agent_instructions=_agent_instructions(job, bundle_dir),
             ),
             worker_processes=_worker_processes(bundle_dir),
             worker_names=contract_worker_names(bundle_dir),

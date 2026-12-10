@@ -354,10 +354,6 @@ def test_voice_call_paths_emit_and_flush_scenario_grading_before_grading(
     execution_key = f"{source_key}__t2"
     bundle = _write_scenario_bundle(tmp_path, scenario_key=source_key, modality="voice")
     trace = tmp_path / "agent-tool-calls.jsonl"
-    trace.write_text(
-        json.dumps({"name": "lookup_account", "arguments": {}, "output": {"ok": True}}) + "\n",
-        encoding="utf-8",
-    )
     runtime = EnvironmentRuntime(
         runtime_id="rt-voice",
         world_index=0,
@@ -384,6 +380,10 @@ def test_voice_call_paths_emit_and_flush_scenario_grading_before_grading(
     async def place_call(_spec: Any) -> SimulationReport:
         timeline.append("call_executed")
         assert all(record["type"] != "scenario_grading" for record in transport.event_records)
+        trace.write_text(
+            json.dumps({"name": "lookup_account", "arguments": {}, "output": {"ok": True}}) + "\n",
+            encoding="utf-8",
+        )
         return _voice_report()
 
     runner = CallRunnerImpl(adapter, context, place_call=place_call, environ=_VOICE_SECRETS)

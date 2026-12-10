@@ -1263,6 +1263,137 @@ def test_hosted_agent_call_runner_wires_live_mcp_tool_calls(
     assert emitted[2]["tool_calls"][0]["result_preview"] == '{"status":"paid"}'
 
 
+def test_hosted_chat_call_runner_reference_host_wires_live_mcp_tool_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
+    from fi.alk.harness.run.conversation import Transcript
+
+    bundle = tmp_path / "bundle"
+    scenario_dir = bundle / "scenarios" / "mcp-ref"
+    scenario_dir.mkdir(parents=True)
+    contract = AgentContract(
+        agent="qa-mcp",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            command=["python", "server.py"],
+            interface=RuntimeInterface(kind="mcp", protocol="fi.alk"),
+        ),
+    )
+    (bundle / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+    (scenario_dir / "scenario.json").write_text(
+        json.dumps({"scenario_key": "mcp-ref", "name": "mcp-ref", "instruction": "Check order"}),
+        encoding="utf-8",
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-ref",
+            "run_id": "run-ref",
+            "execution": "hosted",
+            "runtime": {"isolation": "dedicated_vm"},
+            "source": {"kind": "archive", "archive_artifact_id": "src-1"},
+            "agent": {"connector": "auto", "config": {}},
+        }
+    )
+    emitted: list[dict[str, Any]] = []
+    recorded_tokens: list[int] = []
+
+    async def capture(payload: Mapping[str, Any]) -> None:
+        emitted.append(dict(payload))
+
+    context = CallRunnerContext(
+        job=job,
+        bundle_dir=bundle,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values={},
+        attempt_number=1,
+        scenario_turn=capture,
+        monotonic_clock=_StepClock(1.0),
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-ref",
+        world_index=0,
+        bundle_digest="sha256:" + "c" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "target_http": RuntimeEndpoint(
+                capability="target_http",
+                protocol="http",
+                address="http://127.0.0.1:9",
+                configuration_name="target_http",
+            )
+        },
+        metadata={"observation_mode": "native"},
+    )
+
+    class _UploadStub:
+        async def upload_artifact(self, _data: bytes, **_kw: Any) -> str:
+            return "sha256:" + "0" * 64
+
+    async def fake_fetch_tools(_ingress: str, *, timeout: float = 30.0) -> list[dict[str, Any]]:
+        del timeout
+        return [
+            {"name": "get_order", "inputSchema": {"type": "object"}},
+            {"name": "refund_order", "inputSchema": {"type": "object"}},
+        ]
+
+    async def fake_record_usage(
+        _reporter: Any, *, agent_tokens: int = 0, **_kw: Any
+    ) -> None:
+        recorded_tokens.append(agent_tokens)
+
+    monkeypatch.setattr(chat_call_runner, "_fetch_mcp_tools", fake_fetch_tools)
+    monkeypatch.setattr(chat_call_runner, "_record_text_usage", fake_record_usage)
+    monkeypatch.setattr(hosted_agent, "_client", lambda: object())
+
+    async def fake_drive(
+        target: Any,
+        _scenario: Any,
+        _contract: Any,
+        _bundle_dir: Path,
+        **kwargs: Any,
+    ) -> Transcript:
+        assert isinstance(target, hosted_agent.McpAgent)
+        on_exchange = kwargs["on_exchange"]
+        on_exchange(Exchange("customer", "Check order 5"))
+        target._session = SimpleNamespace(
+            call_tool=lambda _name, _args: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    isError=False,
+                    content=[SimpleNamespace(type="text", text='{"status":"paid"}')],
+                ),
+            )
+        )
+        target.tokens = 42
+        await target._call("get_order", '{"order_id": 5}', call_id="mcp-ref-1")
+        on_exchange(Exchange("agent", "Order 5 is paid."))
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Check order 5"),
+                Exchange("agent", "Order 5 is paid."),
+            ]
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_drive)
+    runner = chat_call_runner.HostedChatCallRunner(_UploadStub(), context)
+    outcome = asyncio.run(
+        runner.run(SimpleNamespace(scenario_key="mcp-ref", scenario_id="sc-1"), runtime)
+    )
+    assert outcome.turns == 2
+    assert recorded_tokens == [42]
+    assert any(n.get("mcp_driver") == "reference_host" for n in outcome.notices)
+    assert [ev["turn"] for ev in emitted] == [0, 1, 2, 3]
+    assert emitted[1]["tool_calls"][0]["id"] == "mcp-ref-1"
+    assert emitted[1]["tool_calls"][0]["status"] == "pending"
+    assert emitted[2]["tool_calls"][0]["id"] == "mcp-ref-1"
+    assert emitted[2]["tool_calls"][0]["status"] == "ok"
+    assert emitted[2]["tool_calls"][0]["result_preview"] == '{"status":"paid"}'
+
+
 # ---------------------------------------------------------------------------
 # 6. T23 safety: redact-before-truncate, <=100 tools, <=32 KB, error isolation
 # ---------------------------------------------------------------------------
