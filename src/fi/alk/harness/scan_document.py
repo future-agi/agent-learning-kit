@@ -338,8 +338,12 @@ def _evidence(row: Row, shares: bool) -> list[str]:
 def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
     candidate = row.candidate
     framework = row.framework
+    read = {*candidate.required_env, *candidate.unclear_env}
     required = sanitize_required_env_names(
-        [*candidate.required_env, *row.required_env_names]
+        [
+            *candidate.required_env,
+            *(env for env in row.required_env_names if env in read),
+        ]
     )
     merged_env = list(
         dict.fromkeys([*candidate.env_names[:ENV_NAMES_KEPT], *required])

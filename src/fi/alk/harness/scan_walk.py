@@ -52,6 +52,7 @@ from .credentials import (
     _OS_ENVIRONMENT,
 )
 from .reading_entry import MaskSecrets
+from .secrets import RUNNER_RESERVED_ENVIRONMENT
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 
 logger = logging.getLogger(__name__)
@@ -116,21 +117,6 @@ _STRENGTH = {
 # A file that only shows ambiguous model/chat usage: kept only to trigger AI verification
 # when no stronger agent exists in the repository.
 _WEAKEST = frozenset({"client", "model"})
-# Platform-owned and runner-reserved names that must never be surfaced in scan env_names.
-_RESERVED_ENV_NAMES = frozenset(
-    {
-        "DOCKER_HOST",
-        "FI_API_KEY",
-        "FI_BASE_URL",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-        "HARNESS_PLATFORM_URL",
-        "HOME",
-        "PATH",
-        "PYTHONPATH",
-    }
-)
 _RESERVED_ENV_PREFIXES = ("SIMULATOR_", "ALK_")
 # Bounded AST parse size per file for script-vs-agent classification.
 _MAX_AST_BYTES = 256 * 1024
@@ -976,7 +962,7 @@ def _good_env_name(name: str) -> bool:
 
 
 def _is_reserved_env(name: str) -> bool:
-    return name in _RESERVED_ENV_NAMES or name.startswith(_RESERVED_ENV_PREFIXES)
+    return name in RUNNER_RESERVED_ENVIRONMENT or name.startswith(_RESERVED_ENV_PREFIXES)
 
 
 def _keep_read(
@@ -2494,7 +2480,10 @@ def _sign(
             or ast_sig.has_server_or_chat_ui
         )
     )
-    if is_one_shot_chat or (not facts.models and ast_sig.only_factory_client):
+    named_agent_py = posixpath.basename(path) == "agent.py"
+    if not named_agent_py and (
+        is_one_shot_chat or (not facts.models and ast_sig.only_factory_client)
+    ):
         return None
     if (
         not facts.models
@@ -2503,7 +2492,7 @@ def _sign(
         and (ast_sig.has_agent_loop or ast_sig.has_tool_dispatch)
     ):
         return "custom_agent"
-    if posixpath.basename(path) == "agent.py" and (
+    if named_agent_py and (
         facts.provider
         or (facts.found_any and not (facts.only_openai_agents and shadowed_openai))
     ):

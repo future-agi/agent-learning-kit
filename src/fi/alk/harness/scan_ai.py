@@ -106,7 +106,7 @@ _OPENING = (
     "Determine whether any runnable AI agents exist in this repository and submit ONLY real "
     "runnable agents with mcp__scan__submit_agents, as your instructions say. A plain code check "
     "found no definite agent outside example folders. Any ambiguous files it notes below are NOT "
-    "kept unless you verify and submit them — if the repository only holds scripts, CLI tools, "
+    "kept unless you verify and submit them, and if the repository only holds scripts, CLI tools, "
     "one-shot LLM helpers, or non-agent code, submit {\"agents\": []}. What it found: "
 )
 

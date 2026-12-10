@@ -542,6 +542,8 @@ def test_reserved_env_names_are_stripped_from_scan_env_names(tmp_path: Path) -> 
                 "os.getenv('SIMULATOR_URL')\n"
                 "os.getenv('ALK_HARNESS_MODEL')\n"
                 "os.getenv('DOCKER_HOST')\n"
+                "os.getenv('HARNESS_WEBHOOK_HOST')\n"
+                "os.getenv('HARNESS_WEBHOOK_PORT')\n"
                 "g = StateGraph(dict)\n"
             ),
         },
@@ -559,6 +561,8 @@ def test_reserved_env_names_are_stripped_from_scan_env_names(tmp_path: Path) -> 
         "SIMULATOR_URL",
         "ALK_HARNESS_MODEL",
         "DOCKER_HOST",
+        "HARNESS_WEBHOOK_HOST",
+        "HARNESS_WEBHOOK_PORT",
     ):
         assert reserved not in agent.env_names
 
@@ -796,6 +800,38 @@ def test_a_command_line_script_only_a_test_imports_is_still_rejected(
             "agent.py": ARGPARSE_AGENT,
             "tests/test_agent.py": "from agent import respond\n",
         },
+    )
+
+    assert _walk(repo).agents == ()
+
+
+ONE_CALL_PER_TURN = (
+    "from openai import OpenAI\n"
+    "client = OpenAI()\n"
+    "def reply(history):\n"
+    "    resp = client.chat.completions.create(model='gpt-4o', messages=history)\n"
+    "    return resp.choices[0].message.content\n"
+)
+
+
+def test_an_agent_py_making_one_provider_call_per_turn_is_found(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path, {"requirements.txt": "openai\n", "agent.py": ONE_CALL_PER_TURN}
+    )
+
+    result = _walk(repo)
+
+    assert _entries(result) == ["agent.py"]
+    assert result.agents[0].sign == "agent_py"
+
+
+def test_a_one_shot_script_not_named_agent_py_is_still_dropped(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path, {"requirements.txt": "openai\n", "reply.py": ONE_CALL_PER_TURN}
     )
 
     assert _walk(repo).agents == ()

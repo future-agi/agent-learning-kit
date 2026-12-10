@@ -15,10 +15,10 @@ from fi.alk.harness import agent_scan, scan_ai, scan_env_ai, session, spend
 from fi.alk.harness.backends import Call, ModelReply, Say, StageDone, ToolReturned
 from fi.alk.harness.job import HarnessJob
 from fi.alk.harness.scan_ai import AiOutcome
-from fi.alk.harness.scan_document import Row, finish, wire_problems
+from fi.alk.harness.scan_document import Row, _wire_row, finish, wire_problems
 from fi.alk.harness.scan_env_ai import EnvAiOutcome, _build_prompt, classify_required_envs, sanitize_required_env_names
 from fi.alk.harness.scan_folders import FolderWord
-from fi.alk.harness.scan_walk import Candidate
+from fi.alk.harness.scan_walk import Candidate, describe_entry
 
 GEMINI = "gemini-fake-model"
 SUBMIT_ENV = "mcp__scan_env__submit_required_envs"
@@ -321,9 +321,17 @@ def test_scan_ai_submit_agents_captures_required_env_names(
     assert outcome.required_envs == {"web/src/agent.ts": ("OPENAI_API_KEY", "STRIPE_KEY")}
 
 
-def test_scan_document_merges_required_env_names_into_env_names_and_validates() -> None:
+def test_scan_document_keeps_only_read_required_env_names_and_validates() -> None:
     row = Row(
-        candidate=_row("app/agent.py", "app", env_names=("LOG_LEVEL", "OPENAI_API_KEY")).candidate,
+        candidate=_row(
+            "app/agent.py",
+            "app",
+            env_names=("LOG_LEVEL", "OPENAI_API_KEY"),
+            reads=(
+                ("LOG_LEVEL", "optional", "app/agent.py", 2),
+                ("OPENAI_API_KEY", "unclear", "app/agent.py", 3),
+            ),
+        ).candidate,
         framework={"name": "langgraph", "version": None, "label": None},
         finished=True,
         found_by_ai=False,
@@ -340,9 +348,8 @@ def test_scan_document_merges_required_env_names_into_env_names_and_validates() 
     doc = json.loads(body)
     assert wire_problems(doc) == []
     agent = doc["agents"][0]
-    assert agent["required_env_names"] == ["OPENAI_API_KEY", "NEW_REQUIRED_KEY"]
-    assert set(agent["required_env_names"]).issubset(set(agent["env_names"]))
-    assert "FI_API_KEY" not in agent["required_env_names"]
+    assert agent["env_names"] == ["LOG_LEVEL", "OPENAI_API_KEY"]
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
 
 
 def test_agent_scan_reuses_find_agents_required_envs_without_second_llm_call(
@@ -351,7 +358,11 @@ def test_agent_scan_reuses_find_agents_required_envs_without_second_llm_call(
     repo = _write(
         tmp_path / "src",
         {
-            "web/src/agent.ts": "export const agent = {};\n",
+            "web/src/agent.ts": (
+                "const openai = process.env.OPENAI_API_KEY;\n"
+                "const slack = process.env.SLACK_BOT_TOKEN;\n"
+                "export const agent = {};\n"
+            ),
         },
     )
     out = tmp_path / "out"
@@ -598,7 +609,12 @@ def test_every_required_env_cleaner_drops_os_and_credential_file_names(
         (("app", "app/agent.py"),),
     )
     row = Row(
-        candidate=_row("app/agent.py", "app", env_names=("OPENAI_API_KEY",)).candidate,
+        candidate=_row(
+            "app/agent.py",
+            "app",
+            env_names=("OPENAI_API_KEY",),
+            reads=(("OPENAI_API_KEY", "unclear", "app/agent.py", 1),),
+        ).candidate,
         framework={"name": "langgraph", "version": None, "label": None},
         finished=True,
         found_by_ai=False,
@@ -611,6 +627,62 @@ def test_every_required_env_cleaner_drops_os_and_credential_file_names(
     assert sanitize_required_env_names(names) == ("OPENAI_API_KEY",)
     assert from_model == {"app/agent.py": ("OPENAI_API_KEY",)}
     assert json.loads(body)["agents"][0]["required_env_names"] == ["OPENAI_API_KEY"]
+
+
+def _model_row(
+    root: Path, entry: str, folder: str, names: list[str]
+) -> dict[str, Any]:
+    from_model = scan_ai._required_envs_for_kept(
+        str(root),
+        ("./",),
+        [{"entry": entry, "required_env_names": names}],
+        ((folder, entry),),
+    )
+    candidate = describe_entry(root, entry, folder, deadline=time.monotonic() + 60)
+    assert candidate is not None
+    row = Row(
+        candidate=candidate,
+        framework={"name": "none", "version": None, "label": None},
+        finished=True,
+        found_by_ai=True,
+        required_env_names=from_model[entry],
+    )
+    return _wire_row(row, name=folder, shares=False)
+
+
+def test_model_required_names_the_code_never_reads_are_not_added(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path, {"web/src/agent.ts": "export const agent = {};\n"})
+
+    agent = _model_row(
+        tmp_path, "web/src/agent.ts", "web", ["OPENAI_API_KEY", "UNREAD_VAR"]
+    )
+
+    assert "OPENAI_API_KEY" not in agent["env_names"]
+    assert "UNREAD_VAR" not in agent["env_names"]
+    assert agent["required_env_names"] == []
+
+
+def test_a_name_the_code_reads_and_the_model_marks_required_is_kept(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/src/agent.ts": (
+                "const slack = process.env.SLACK_BOT_TOKEN;\n"
+                "export const agent = {};\n"
+            )
+        },
+    )
+
+    agent = _model_row(
+        tmp_path, "web/src/agent.ts", "web", ["SLACK_BOT_TOKEN", "UNREAD_VAR"]
+    )
+
+    assert agent["env_names"] == ["SLACK_BOT_TOKEN"]
+    assert agent["required_env_names"] == ["SLACK_BOT_TOKEN"]
 
 
 def test_no_model_is_asked_when_no_agent_has_an_unclear_name(

@@ -45,6 +45,7 @@ class _Candidate:
     prompt_files: int = 1
     evidence: tuple[tuple[str, str, int], ...] = ()
     required_env: tuple[str, ...] = ()
+    unclear_env: tuple[str, ...] = ()
 
 
 def _framework(name: str = "langgraph", label: str | None = None) -> dict[str, Any]:
@@ -624,7 +625,7 @@ def test_a_chat_model_row_is_low_with_its_own_sentence() -> None:
 def test_env_names_past_the_cap_keep_the_names_the_code_reads_first() -> None:
     code = tuple(f"CODE_{number:02d}" for number in range(ENV_NAMES_KEPT))
     row = replace(
-        _row("main.py", env_names=code),
+        _row("main.py", env_names=code, unclear_env=code),
         required_env_names=("CODE_03", "EXTRA_A", "EXTRA_B"),
     )
 
@@ -635,19 +636,21 @@ def test_env_names_past_the_cap_keep_the_names_the_code_reads_first() -> None:
     assert agent["required_env_names"] == ["CODE_03"]
 
 
-def test_env_names_under_the_cap_add_the_models_extra_picks_after_the_code_names() -> (
-    None
-):
+def test_the_models_required_picks_are_kept_only_when_the_code_reads_them() -> None:
     row = replace(
-        _row("main.py", env_names=("LOG_LEVEL", "OPENAI_API_KEY")),
-        required_env_names=("EXTRA_A", "OPENAI_API_KEY"),
+        _row(
+            "main.py",
+            env_names=("LOG_LEVEL", "OPENAI_API_KEY"),
+            unclear_env=("OPENAI_API_KEY",),
+        ),
+        required_env_names=("EXTRA_A", "LOG_LEVEL", "OPENAI_API_KEY"),
     )
 
     document, _, _ = _finish([row])
 
     agent = document["agents"][0]
-    assert agent["env_names"] == ["LOG_LEVEL", "OPENAI_API_KEY", "EXTRA_A"]
-    assert agent["required_env_names"] == ["EXTRA_A", "OPENAI_API_KEY"]
+    assert agent["env_names"] == ["LOG_LEVEL", "OPENAI_API_KEY"]
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
 
 
 def test_required_env_names_outside_env_names_are_refused() -> None:
