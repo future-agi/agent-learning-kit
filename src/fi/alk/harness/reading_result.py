@@ -170,16 +170,26 @@ def classify(
             status,
             retryable=not _refusing(status),
         )
+    last_outcome = stage.done[-1].outcome if stage.done else ""
+    read_loop_done = next((done for done in reversed(stage.done) if done.outcome == READ_LOOP), None)
+    details: dict[str, Any] = {
+        "outcome": last_outcome,
+        "turns": sum(int(done.turns or 0) for done in stage.done),
+    }
+    if read_loop_done is not None and read_loop_done.errors:
+        details["reason"] = list(read_loop_done.errors)
     write_reading_failure(
         reading_failure(
             FailureDomain.INFRASTRUCTURE,
             AGENT_READING_INCOMPLETE,
-            "The model finished without saving the agent's description.",
+            (
+                "We stopped reading this agent because the model kept re-reading the same file "
+                "lines without saving the agent's description."
+                if last_outcome == READ_LOOP
+                else "The model finished without saving the agent's description."
+            ),
             retryable=False,
-            details={
-                "outcome": stage.done[-1].outcome if stage.done else "",
-                "turns": sum(int(done.turns or 0) for done in stage.done),
-            },
+            details=details,
         ),
         output,
     )

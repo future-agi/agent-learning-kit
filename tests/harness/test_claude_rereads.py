@@ -1,31 +1,46 @@
-"""Tests for the Claude Code redundant-Read interval tracker and circuit breaker (A45)."""
+"""Tests for Claude Code interval-based Read deduplication and read-loop circuit breaker."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from claude_agent_sdk import ResultMessage
+from claude_agent_sdk import AssistantMessage, ResultMessage, ToolResultBlock, ToolUseBlock, UserMessage
 
-from fi.alk.harness.backends import READ_LOOP, SessionSpec, StageDone
-from fi.alk.harness.backends.claude import (
-    ClaudeBackend,
-    _REREADS_BEFORE_STOP,
+from fi.alk.harness.agent_reading import _reminder_due
+from fi.alk.harness.backends import CALL_BUDGET_SPENT, READ_LOOP, SessionSpec, StageDone
+from fi.alk.harness.backends.claude import ClaudeBackend
+from fi.alk.harness.backends.claude_rereads import (
+    REREADS_BEFORE_STOP,
+    covered_lines,
+    format_spans,
+    merged_spans,
+    uncovered_gaps,
 )
 from fi.alk.harness.reading_result import (
     AGENT_READING_INCOMPLETE,
+    EXIT_REFUSED,
+    FAILURE_FILE,
     classify,
     out_of_turns,
 )
 
 
-def _session(cwd: Path, *, builtins: tuple[str, ...] = ("Read", "Grep", "Glob")):
+def _session(
+    cwd: Path,
+    *,
+    builtins: tuple[str, ...] = ("Read", "Grep", "Glob"),
+    gated: bool = False,
+):
     spec = SessionSpec(
         system_prompt="test",
         cwd=cwd,
         builtins=builtins,
+        gated=gated,
         model="vertex_ai/gemini-3.7-flash",
     )
     return ClaudeBackend().create(spec)
@@ -36,30 +51,60 @@ def _make_file(path: Path, lines: int) -> Path:
     return path
 
 
+def _decision(res: dict[str, Any]) -> str | None:
+    return (res.get("hookSpecificOutput") or {}).get("permissionDecision")
+
+
+def _reason(res: dict[str, Any]) -> str:
+    return str((res.get("hookSpecificOutput") or {}).get("permissionDecisionReason") or "")
+
+
 class _Driver:
-    def __init__(self, cwd: Path, *, builtins: tuple[str, ...] = ("Read", "Grep", "Glob")) -> None:
+    """Runs all registered session hooks in order, matching SDK hook dispatch."""
+
+    def __init__(
+        self,
+        cwd: Path,
+        *,
+        builtins: tuple[str, ...] = ("Read", "Grep", "Glob"),
+        gated: bool = False,
+    ) -> None:
         self.cwd = cwd
-        self.session = _session(cwd, builtins=builtins)
-        # PreToolUse: [gate, reread_before, (optional budget)]
-        self.before = self.session._options.hooks["PreToolUse"][1].hooks[0]
-        self.after = self.session._options.hooks["PostToolUse"][0].hooks[0]
+        self.session = _session(cwd, builtins=builtins, gated=gated)
         self._seq = 0
 
     def _next_id(self) -> str:
         self._seq += 1
         return f"toolu_{self._seq}"
 
-    def read(
+    def _hooks(self, event: str) -> list[Any]:
+        hooks = self.session._options.hooks or {}
+        return [fn for matcher in hooks.get(event, []) for fn in matcher.hooks]
+
+    def _run_pre(self, payload: dict[str, Any], tool_use_id: str) -> dict[str, Any]:
+        for hook in self._hooks("PreToolUse"):
+            res = asyncio.run(hook(payload, tool_use_id, None))
+            if _decision(res) == "deny" or res.get("continue_") is False:
+                return res
+        return {}
+
+    def _run_post(self, payload: dict[str, Any], tool_use_id: str) -> None:
+        for hook in self._hooks("PostToolUse"):
+            asyncio.run(hook(payload, tool_use_id, None))
+
+    def compact(self) -> None:
+        for hook in self._hooks("PreCompact"):
+            asyncio.run(hook({}, None, None))
+
+    def _build_read_payload(
         self,
         path: Path | str,
         *,
+        tool_use_id: str,
         offset: int | None = None,
         limit: int | None = None,
         agent: str | None = None,
-        response_override: Any = ...,
-        between_pre_and_post: Any = None,
     ) -> dict[str, Any]:
-        tool_use_id = self._next_id()
         tool_input: dict[str, Any] = {"file_path": str(path)}
         if offset is not None:
             tool_input["offset"] = offset
@@ -73,39 +118,87 @@ class _Driver:
         }
         if agent is not None:
             payload["agent_id"] = agent
+        return payload
 
-        pre = asyncio.run(self.before(payload, tool_use_id, None))
-        decision = (pre.get("hookSpecificOutput") or {}).get("permissionDecision")
-        if decision == "deny":
+    def _default_read_response(
+        self, path: Path | str, *, offset: int | None = None, limit: int | None = None
+    ) -> dict[str, Any]:
+        p = Path(path) if os.path.isabs(str(path)) else self.cwd / str(path)
+        all_lines = p.read_text(encoding="utf-8").splitlines()
+        start = max(1, offset or 1)
+        sliced = (
+            all_lines[start - 1 : start - 1 + limit]
+            if limit is not None
+            else all_lines[start - 1 :]
+        )
+        return {
+            "type": "text",
+            "file": {
+                "filePath": str(p),
+                "content": "\n".join(sliced),
+                "startLine": start,
+                "numLines": len(sliced),
+                "totalLines": len(all_lines),
+            },
+        }
+
+    def start_read(
+        self,
+        path: Path | str,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+        agent: str | None = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        tool_use_id = self._next_id()
+        payload = self._build_read_payload(
+            path, tool_use_id=tool_use_id, offset=offset, limit=limit, agent=agent
+        )
+        pre = self._run_pre(payload, tool_use_id)
+        return tool_use_id, payload, pre
+
+    def finish_read(
+        self,
+        tool_use_id: str,
+        payload: dict[str, Any],
+        path: Path | str,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+        response_override: Any = ...,
+    ) -> None:
+        tool_response = (
+            response_override
+            if response_override is not ...
+            else self._default_read_response(path, offset=offset, limit=limit)
+        )
+        self._run_post({**payload, "tool_response": tool_response}, tool_use_id)
+
+    def read(
+        self,
+        path: Path | str,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+        agent: str | None = None,
+        response_override: Any = ...,
+        between_pre_and_post: Any = None,
+    ) -> dict[str, Any]:
+        tool_use_id, payload, pre = self.start_read(
+            path, offset=offset, limit=limit, agent=agent
+        )
+        if _decision(pre) == "deny":
             return pre
-
         if between_pre_and_post is not None:
             between_pre_and_post()
-
-        if response_override is not ...:
-            tool_response = response_override
-        else:
-            p = Path(path) if os.path.isabs(str(path)) else self.cwd / str(path)
-            all_lines = p.read_text(encoding="utf-8").splitlines()
-            start = max(1, offset or 1)
-            sliced = (
-                all_lines[start - 1 : start - 1 + limit]
-                if limit is not None
-                else all_lines[start - 1 :]
-            )
-            tool_response = {
-                "type": "text",
-                "file": {
-                    "filePath": str(p),
-                    "content": "\n".join(sliced),
-                    "startLine": start,
-                    "numLines": len(sliced),
-                    "totalLines": len(all_lines),
-                },
-            }
-
-        post_payload = {**payload, "tool_response": tool_response}
-        asyncio.run(self.after(post_payload, tool_use_id, None))
+        self.finish_read(
+            tool_use_id,
+            payload,
+            path,
+            offset=offset,
+            limit=limit,
+            response_override=response_override,
+        )
         return pre
 
     def run_tool(self, tool_name: str, *, agent: str | None = None) -> None:
@@ -119,16 +212,23 @@ class _Driver:
         }
         if agent is not None:
             payload["agent_id"] = agent
-        asyncio.run(self.before(payload, tool_use_id, None))
-        asyncio.run(self.after(payload, tool_use_id, None))
+        self._run_pre(payload, tool_use_id)
+        self._run_post(payload, tool_use_id)
 
 
-def _decision(res: dict[str, Any]) -> str | None:
-    return (res.get("hookSpecificOutput") or {}).get("permissionDecision")
+# --- Pure interval math ---
 
 
-def _reason(res: dict[str, Any]) -> str:
-    return str((res.get("hookSpecificOutput") or {}).get("permissionDecisionReason") or "")
+def test_interval_helpers_cover_merge_and_gap_edges() -> None:
+    assert merged_spans([(1, 10), (20, 30)], 11, 19) == [(1, 30)]
+    assert merged_spans([(1, 5), (10, 15)], 6, 8) == [(1, 8), (10, 15)]
+    assert covered_lines([(1, 5), (10, 15)], 4, 12) == 5
+    assert uncovered_gaps([(1, 5), (10, 15)], 1, 20) == [(6, 9), (16, 20)]
+    assert uncovered_gaps([(1, 20)], 5, 10) == []
+    assert format_spans([(5, 5), (10, 12)]) == "5, 10-12"
+
+
+# --- Deduplication and circuit breaker behavior ---
 
 
 def test_exact_repeat_is_refused(tmp_path: Path) -> None:
@@ -146,17 +246,49 @@ def test_sliding_window_over_a_file_read_in_full_stops_the_session(tmp_path: Pat
     d = _Driver(tmp_path)
     assert _decision(d.read(f)) is None
 
-    for i in range(_REREADS_BEFORE_STOP - 1):
+    for i in range(REREADS_BEFORE_STOP - 1):
         res = d.read(f, offset=160 - i, limit=10)
         assert _decision(res) == "deny"
         assert res.get("continue_") is not False
-        assert d.session._rereads.stopped == ""
 
-    tenth = d.read(f, offset=160 - (_REREADS_BEFORE_STOP - 1), limit=10)
+    tenth = d.read(f, offset=160 - (REREADS_BEFORE_STOP - 1), limit=10)
     assert _decision(tenth) == "deny"
     assert tenth.get("continue_") is False
     assert tenth.get("stopReason")
-    assert d.session._rereads.stopped == tenth["stopReason"]
+    assert "no new file or non-read tool call between" in tenth["stopReason"]
+
+
+def test_fresh_file_one_line_sliding_window_stops_the_session(tmp_path: Path) -> None:
+    """Sliding a 10-line window by 1 line on a fresh file must still trip the breaker."""
+    f = _make_file(tmp_path / "pipeline.ts", 500)
+    d = _Driver(tmp_path)
+    stopped_at: int | None = None
+    for i in range(1, 134):
+        res = d.read(f, offset=i, limit=10)
+        if res.get("continue_") is False:
+            stopped_at = i
+            break
+    assert stopped_at is not None
+    assert stopped_at <= 20
+
+
+def test_gap_chasing_sliding_window_cannot_defeat_breaker(tmp_path: Path) -> None:
+    """Reading the single uncovered line named in a deny hint must not reset the streak."""
+    f = _make_file(tmp_path / "pipeline.ts", 200)
+    d = _Driver(tmp_path)
+    assert _decision(d.read(f, offset=1, limit=10)) is None
+
+    stopped = False
+    for step in range(REREADS_BEFORE_STOP + 2):
+        # Overlapping 10-line window (9/10 covered -> denied).
+        res = d.read(f, offset=2 + step, limit=10)
+        assert _decision(res) == "deny"
+        if res.get("continue_") is False:
+            stopped = True
+            break
+        # Follow the hint and read only the 1 new trailing line.
+        assert _decision(d.read(f, offset=11 + step, limit=1)) is None
+    assert stopped
 
 
 def test_partial_overlap_names_only_the_new_lines(tmp_path: Path) -> None:
@@ -175,15 +307,24 @@ def test_sequential_pagination_is_never_refused(tmp_path: Path) -> None:
     for start in range(1, 1001, 200):
         res = d.read(f, offset=start, limit=200)
         assert _decision(res) is None
-    assert d.session._rereads.streak.get("", 0) == 0
+    # A single accidental repeat afterwards starts at Re-read 1, not an inflated count.
+    repeat = d.read(f, offset=1, limit=200)
+    assert _decision(repeat) == "deny"
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(repeat)
 
 
 def test_forty_distinct_files_are_never_refused(tmp_path: Path) -> None:
     d = _Driver(tmp_path)
-    for i in range(40):
+    first = _make_file(tmp_path / "resume_00.txt", 30)
+    assert _decision(d.read(first)) is None
+    assert _decision(d.read(first)) == "deny"
+    for i in range(1, 40):
         f = _make_file(tmp_path / f"resume_{i:02d}.txt", 30)
         assert _decision(d.read(f)) is None
-    assert d.session._rereads.streak.get("", 0) == 0
+    # Reading fresh files cleared the earlier streak.
+    again = d.read(first)
+    assert _decision(again) == "deny"
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(again)
 
 
 def test_overlap_below_threshold_is_allowed(tmp_path: Path) -> None:
@@ -192,6 +333,36 @@ def test_overlap_below_threshold_is_allowed(tmp_path: Path) -> None:
     assert _decision(d.read(f, offset=1, limit=200)) is None
     # 190..389 overlaps only 11/200 = 5.5% (< 80%).
     assert _decision(d.read(f, offset=190, limit=200)) is None
+
+
+def test_parallel_reads_in_pre_pre_post_post_order_record_both_spans(tmp_path: Path) -> None:
+    f = _make_file(tmp_path / "app.py", 200)
+    d = _Driver(tmp_path)
+    id1, payload1, pre1 = d.start_read(f, offset=1, limit=20)
+    id2, payload2, pre2 = d.start_read(f, offset=50, limit=20)
+    assert _decision(pre1) is None
+    assert _decision(pre2) is None
+
+    d.finish_read(id1, payload1, f, offset=1, limit=20)
+    d.finish_read(id2, payload2, f, offset=50, limit=20)
+
+    # Both ranges are now cached; the unread middle range is still allowed.
+    assert _decision(d.read(f, offset=1, limit=20)) == "deny"
+    assert _decision(d.read(f, offset=50, limit=20)) == "deny"
+    assert _decision(d.read(f, offset=21, limit=29)) is None
+
+
+def test_symlinks_and_relative_paths_share_canonical_coverage(tmp_path: Path) -> None:
+    real_file = _make_file(tmp_path / "real.py", 100)
+    link_file = tmp_path / "alias.py"
+    link_file.symlink_to(real_file)
+
+    d = _Driver(tmp_path)
+    assert _decision(d.read(real_file, offset=1, limit=30)) is None
+    # Reading via relative path or symlink hits the same canonical entry.
+    assert _decision(d.read("real.py", offset=1, limit=30)) == "deny"
+    assert _decision(d.read(link_file, offset=1, limit=30)) == "deny"
+    assert _decision(d.read("alias.py", offset=1, limit=30)) == "deny"
 
 
 def test_a_file_changed_on_disk_is_read_again(tmp_path: Path) -> None:
@@ -223,18 +394,19 @@ def test_a_change_during_the_read_records_nothing(tmp_path: Path) -> None:
     assert _decision(d.read(f, offset=1, limit=20)) is None
 
 
-def test_any_other_tool_resets_the_streak_and_coverage(tmp_path: Path) -> None:
+def test_non_read_tool_resets_streak_without_dropping_coverage(tmp_path: Path) -> None:
     f = _make_file(tmp_path / "app.py", 100)
     d = _Driver(tmp_path)
     assert _decision(d.read(f, offset=1, limit=20)) is None
-    for _ in range(_REREADS_BEFORE_STOP - 1):
+    for _ in range(REREADS_BEFORE_STOP - 1):
         assert _decision(d.read(f, offset=1, limit=20)) == "deny"
 
+    # A non-read tool resets the streak, but unchanged lines stay covered so dedup cannot be bypassed.
     d.run_tool("mcp__world__check_world")
-    assert _decision(d.read(f, offset=1, limit=20)) is None
     next_deny = d.read(f, offset=1, limit=20)
     assert _decision(next_deny) == "deny"
-    assert f"Re-read 1/{_REREADS_BEFORE_STOP}" in _reason(next_deny)
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(next_deny)
+    assert "continue_" not in next_deny
 
 
 def test_grep_and_glob_do_not_reset_the_streak(tmp_path: Path) -> None:
@@ -246,7 +418,7 @@ def test_grep_and_glob_do_not_reset_the_streak(tmp_path: Path) -> None:
     d.run_tool("Glob")
     third = d.read(f, offset=1, limit=20)
     assert _decision(third) == "deny"
-    assert f"Re-read 2/{_REREADS_BEFORE_STOP}" in _reason(third)
+    assert f"Re-read 2/{REREADS_BEFORE_STOP}" in _reason(third)
 
 
 def test_coverage_is_per_agent(tmp_path: Path) -> None:
@@ -257,21 +429,30 @@ def test_coverage_is_per_agent(tmp_path: Path) -> None:
     assert _decision(d.read(f, offset=1, limit=20, agent="w1")) == "deny"
 
 
-def test_unknown_shapes_fail_open(tmp_path: Path) -> None:
+def test_unknown_shapes_fail_open_without_resetting_streak(tmp_path: Path) -> None:
     f = _make_file(tmp_path / "app.py", 50)
     d = _Driver(tmp_path)
-    # Missing file fails open.
+    assert _decision(d.read(f, offset=1, limit=10)) is None
+    assert _decision(d.read(f, offset=1, limit=10)) == "deny"
+
+    # Missing file and blank path fail open and preserve the existing streak.
     assert _decision(d.read(tmp_path / "missing.py", offset=1, limit=10, response_override={})) is None
-    # file_unchanged response with no limit records nothing.
-    assert _decision(d.read(f, response_override={"type": "file_unchanged"})) is None
-    # Non-structured text response is not cached, so a subsequent no-limit Read is allowed.
-    assert _decision(d.read(f, offset=1, limit=10, response_override="raw text")) is None
-    assert _decision(d.read(f)) is None
+    assert _decision(d.read("   ", offset=1, limit=10, response_override={})) is None
+    # Next duplicate on the real file continues at Re-read 2.
+    second = d.read(f, offset=1, limit=10)
+    assert _decision(second) == "deny"
+    assert f"Re-read 2/{REREADS_BEFORE_STOP}" in _reason(second)
+
+    # Unstructured or file_unchanged responses on a new file record nothing.
+    g = _make_file(tmp_path / "other.py", 50)
+    assert _decision(d.read(g, response_override={"type": "file_unchanged"})) is None
+    assert _decision(d.read(g, offset=1, limit=10, response_override="raw text")) is None
+    assert _decision(d.read(g)) is None
 
 
 def test_no_limit_repeat_on_large_file_is_refused(tmp_path: Path) -> None:
     """Claude Code returns at most 2000 lines when limit is omitted; repeating a no-limit
-    Read on a 5000-line file must still be caught as a re-read and cannot reset the streak."""
+    Read on a 5000-line file must still be caught as a re-read."""
     f = _make_file(tmp_path / "huge.py", 5000)
     d = _Driver(tmp_path)
     first_page = {
@@ -289,7 +470,7 @@ def test_no_limit_repeat_on_large_file_is_refused(tmp_path: Path) -> None:
     second = d.read(f, response_override=first_page)
     assert _decision(second) == "deny"
     assert "1-2000" in _reason(second)
-    # Sequential pagination past line 2000 is still allowed!
+    # Sequential pagination past line 2000 is still allowed.
     second_page = {
         "type": "text",
         "file": {
@@ -303,13 +484,21 @@ def test_no_limit_repeat_on_large_file_is_refused(tmp_path: Path) -> None:
     assert _decision(d.read(f, offset=2001, response_override=second_page)) is None
 
 
+def test_gated_session_runs_gate_and_reread_guard_together(tmp_path: Path) -> None:
+    f = _make_file(tmp_path / "app.py", 50)
+    d = _Driver(tmp_path, gated=True)
+    assert _decision(d.read(f, offset=1, limit=20)) is None
+    assert _decision(d.read(f, offset=1, limit=20)) == "deny"
+
+
 def test_session_reports_a_read_loop_stop(tmp_path: Path) -> None:
     f = _make_file(tmp_path / "app.py", 100)
     d = _Driver(tmp_path)
     assert _decision(d.read(f)) is None
-    for _ in range(_REREADS_BEFORE_STOP):
-        d.read(f, offset=1, limit=10)
-    assert d.session._rereads.stopped
+    last: dict[str, Any] = {}
+    for _ in range(REREADS_BEFORE_STOP):
+        last = d.read(f, offset=1, limit=10)
+    assert last.get("continue_") is False
 
     class FakeClient:
         def __init__(self) -> None:
@@ -340,22 +529,73 @@ def test_session_reports_a_read_loop_stop(tmp_path: Path) -> None:
     done = [item for item in replies if isinstance(item, StageDone)][-1]
     assert done.outcome == READ_LOOP
     assert done.is_error is True
-    assert any("consecutive re-reads" in err for err in done.errors)
+    assert any("redundant re-reads" in err for err in done.errors)
 
     # send() clears stopped while preserving streak so a subsequent re-read stops on call 1.
     asyncio.run(d.session.send("please proceed"))
-    assert d.session._rereads.stopped == ""
     immediate_stop = d.read(f, offset=1, limit=10)
     assert _decision(immediate_stop) == "deny"
     assert immediate_stop.get("continue_") is False
-    assert d.session._rereads.stopped
+
+
+def test_terminal_save_takes_precedence_over_read_loop_stop(tmp_path: Path) -> None:
+    f = _make_file(tmp_path / "app.py", 100)
+    d = _Driver(tmp_path)
+    assert _decision(d.read(f)) is None
+    for _ in range(REREADS_BEFORE_STOP):
+        d.read(f, offset=1, limit=10)
+
+    class FakeClient:
+        async def interrupt(self) -> None:
+            pass
+
+        async def receive_response(self):
+            yield AssistantMessage(
+                content=[
+                    ToolUseBlock(
+                        id="toolu_save",
+                        name="mcp__world__save_world",
+                        input={},
+                    )
+                ],
+                model="gemini-3.7-flash",
+            )
+            yield UserMessage(
+                content=[
+                    ToolResultBlock(
+                        tool_use_id="toolu_save",
+                        content="saved",
+                        is_error=False,
+                    )
+                ]
+            )
+            yield ResultMessage(
+                subtype="error_during_execution",
+                duration_ms=10,
+                duration_api_ms=10,
+                is_error=True,
+                num_turns=1,
+                session_id="sess_1",
+                total_cost_usd=0.01,
+                usage={},
+                result="interrupted",
+            )
+
+    d.session._client = FakeClient()
+
+    async def collect() -> list[Any]:
+        return [item async for item in d.session.replies()]
+
+    replies = asyncio.run(collect())
+    done = [item for item in replies if isinstance(item, StageDone)][-1]
+    assert done.outcome == "success"
+    assert done.is_error is False
+    assert done.errors == []
 
 
 def test_no_read_no_guard(tmp_path: Path) -> None:
-    session = _session(tmp_path, builtins=("Glob",))
-    assert session._rereads is None
+    session = _session(tmp_path, builtins=("Glob",), gated=True)
     assert len(session._options.hooks["PreToolUse"]) == 1
-    assert "PostToolUse" not in session._options.hooks
     assert "PreCompact" not in session._options.hooks
 
 
@@ -381,32 +621,34 @@ def test_past_eof_reads_are_denied_and_cannot_defeat_breaker(tmp_path: Path) -> 
     assert _decision(d.read(f, offset=1, limit=100)) is None
 
     # Unparseable arguments fail open without resetting streak.
-    assert _decision(d.read(f, offset=1, limit=10)) == "deny"
-    assert d.session._rereads.streak[""] == 1
+    first = d.read(f, offset=1, limit=10)
+    assert _decision(first) == "deny"
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(first)
     assert _decision(d.read(f, offset=1, limit=-5, response_override={})) is None
     assert _decision(d.read(f, offset=True, limit=10, response_override={})) is None  # type: ignore[arg-type]
-    assert d.session._rereads.streak[""] == 1
 
-    # Past-EOF reads are denied and increment the streak until the breaker stops the session.
+    # Past-EOF reads are denied and continue the streak until the breaker stops the session.
     last_res: dict[str, Any] = {}
-    for _ in range(_REREADS_BEFORE_STOP - 1):
+    for expected in range(2, REREADS_BEFORE_STOP + 1):
         last_res = d.read(f, offset=250, limit=10)
         assert _decision(last_res) == "deny"
         assert "only has 100 lines" in _reason(last_res)
+        assert f"Re-read {expected}/{REREADS_BEFORE_STOP}" in _reason(last_res)
     assert last_res.get("continue_") is False
-    assert d.session._rereads.stopped
 
 
 def test_subagent_reread_loop_does_not_stop_or_poison_parent_session(tmp_path: Path) -> None:
     f = _make_file(tmp_path / "app.py", 100)
     d = _Driver(tmp_path)
     assert _decision(d.read(f, offset=1, limit=20, agent="w1")) is None
-    for i in range(_REREADS_BEFORE_STOP + 5):
+    for _ in range(REREADS_BEFORE_STOP + 5):
         res = d.read(f, offset=1, limit=20, agent="w1")
         assert _decision(res) == "deny"
         assert "continue_" not in res
         assert "report your findings to the parent" in _reason(res)
-    assert d.session._rereads.stopped == ""
+
+    # Parent session is unaffected and can read the file cleanly.
+    assert _decision(d.read(f, offset=1, limit=20)) is None
 
 
 def test_pre_compact_clears_cached_coverage_and_streak(tmp_path: Path) -> None:
@@ -414,14 +656,13 @@ def test_pre_compact_clears_cached_coverage_and_streak(tmp_path: Path) -> None:
     d = _Driver(tmp_path)
     assert _decision(d.read(f, offset=1, limit=20)) is None
     assert _decision(d.read(f, offset=1, limit=20)) == "deny"
-    assert d.session._rereads.streak[""] == 1
 
-    on_compact = d.session._options.hooks["PreCompact"][0].hooks[0]
-    asyncio.run(on_compact({}, None, None))
-    assert d.session._rereads.seen == {}
-    assert d.session._rereads.streak == {}
-    # Legitimate re-read after compaction succeeds.
+    d.compact()
+    # Legitimate re-read after compaction succeeds and restarts coverage fresh.
     assert _decision(d.read(f, offset=1, limit=20)) is None
+    after_compact_repeat = d.read(f, offset=1, limit=20)
+    assert _decision(after_compact_repeat) == "deny"
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(after_compact_repeat)
 
 
 def test_send_resets_streak_on_normal_turn(tmp_path: Path) -> None:
@@ -430,7 +671,6 @@ def test_send_resets_streak_on_normal_turn(tmp_path: Path) -> None:
     assert _decision(d.read(f, offset=1, limit=20)) is None
     for _ in range(3):
         assert _decision(d.read(f, offset=1, limit=20)) == "deny"
-    assert d.session._rereads.streak[""] == 3
 
     class DummyClient:
         async def query(self, _message: str) -> None:
@@ -438,18 +678,43 @@ def test_send_resets_streak_on_normal_turn(tmp_path: Path) -> None:
 
     d.session._client = DummyClient()
     asyncio.run(d.session.send("next user turn"))
-    assert d.session._rereads.streak == {}
+    next_deny = d.read(f, offset=1, limit=20)
+    assert _decision(next_deny) == "deny"
+    assert f"Re-read 1/{REREADS_BEFORE_STOP}" in _reason(next_deny)
 
 
-def test_read_loop_classified_as_non_retryable_incomplete(tmp_path: Path) -> None:
-    import json
-    from types import SimpleNamespace
-    from fi.alk.harness.reading_result import EXIT_REFUSED, FAILURE_FILE
+def test_reminder_is_due_after_read_loop_but_not_after_budget_or_max_turns(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    output.mkdir()
+    stopping = asyncio.Event()
 
+    read_loop_stage = SimpleNamespace(
+        done=[StageDone(outcome=READ_LOOP, is_error=True, errors=["stopped on read loop"])]
+    )
+    assert _reminder_due(read_loop_stage, output, stopping) is True
+
+    budget_stage = SimpleNamespace(
+        done=[StageDone(outcome=CALL_BUDGET_SPENT, is_error=True)]
+    )
+    assert _reminder_due(budget_stage, output, stopping) is False
+
+    max_turns_stage = SimpleNamespace(
+        done=[StageDone(outcome="error_max_turns", is_error=True)]
+    )
+    assert _reminder_due(max_turns_stage, output, stopping) is False
+
+    api_err_stage = SimpleNamespace(
+        done=[StageDone(outcome=READ_LOOP, is_error=True, api_error_status=500)]
+    )
+    assert _reminder_due(api_err_stage, output, stopping) is False
+
+
+def test_read_loop_classified_as_non_retryable_incomplete_with_reason(tmp_path: Path) -> None:
+    stop_msg = "stopped after 10 redundant re-reads of lines already in context"
     done = StageDone(
         outcome=READ_LOOP,
         is_error=True,
-        errors=["stopped after 10 consecutive re-reads"],
+        errors=[stop_msg],
     )
     assert out_of_turns(done) is True
     output = tmp_path / "out"
@@ -460,4 +725,6 @@ def test_read_loop_classified_as_non_retryable_incomplete(tmp_path: Path) -> Non
     failure = json.loads((output / FAILURE_FILE).read_text(encoding="utf-8"))
     assert failure["code"] == AGENT_READING_INCOMPLETE
     assert failure["retryable"] is False
+    assert "re-reading the same file lines" in failure["message"]
     assert failure["details"]["outcome"] == READ_LOOP
+    assert failure["details"]["reason"] == [stop_msg]
