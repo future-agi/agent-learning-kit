@@ -21,6 +21,7 @@ from fi.alk.harness.generated_runtime import (
     _copy_sanitized_context,
     python_requirements_root,
     python_workspace_root,
+    select_python_requirements,
 )
 
 
@@ -80,6 +81,7 @@ def test_mcp_agent_file_uri_widens_to_repo_root(tmp_path: Path) -> None:
         "--no-index -f ../../../wheels",
         "-i ../../../idx",
         "--index-url ../../../idx",
+        "--pypi-url ../../../idx",
         "--extra-index-url file://../../../idx",
     ],
 )
@@ -98,6 +100,9 @@ def test_plain_and_remote_requirements_keep_component_unchanged(tmp_path: Path) 
         "git+https://github.com/example/repo.git@main\n"
         "./local_pkg\n"
         "--index-url https://pypi.org/simple\n"
+        "--extra-index-url /opt/simple\n"
+        "-i file:///opt/simple\n"
+        "-f /opt/wheels\n"
         "--require-hashes\n"
         "-r https://example.com/common.txt\n"
         "-f https://download.pytorch.org/whl/torch_stable.html\n",
@@ -510,7 +515,7 @@ def test_widened_requirements_root_glob_context_excludes_filter_entire_staged_tr
 ) -> None:
     from test_bundle_author_v2 import _authoring, _job
 
-    # Direct check that prefixed `**/` globs match both direct children and nested paths.
+    # Direct check that prefixed and chained `**/` globs match both direct children and nested paths.
     assert _context_path_excluded(
         Path("examples/basic/mcp_basic_agent/y.secret"),
         ("examples/basic/mcp_basic_agent/**/*.secret",),
@@ -519,6 +524,8 @@ def test_widened_requirements_root_glob_context_excludes_filter_entire_staged_tr
         Path("examples/basic/mcp_basic_agent/nested/z.secret"),
         ("examples/basic/mcp_basic_agent/**/*.secret",),
     )
+    assert _context_path_excluded(Path("a/foo/b/c/bar"), ("**/foo/**/bar",))
+    assert _context_path_excluded(Path("a/x/b/y/w/z.txt"), ("a/**/b/**/*.txt",))
 
     repo, sub = _write_mcp_agent_repo(
         tmp_path / "repo",
@@ -571,6 +578,26 @@ def test_widened_requirements_root_glob_context_excludes_filter_entire_staged_tr
     assert not (staged / "examples" / "basic" / "mcp_basic_agent" / "y.secret").exists()
     assert not (staged / "examples" / "basic" / "mcp_basic_agent" / "nested" / "z.secret").exists()
     assert (staged / "pyproject.toml").is_file()
+
+
+def test_nested_index_option_resolves_against_component_and_invalid_utf8_in_comment_is_safe(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    reqs = repo / "examples" / "reqs"
+    reqs.mkdir(parents=True)
+    (repo / "idx").mkdir()
+    # `-i ../../idx` inside `examples/reqs/base.txt` resolves against CWD (`examples/app`),
+    # widening cleanly to `repo`.
+    (sub / "requirements.txt").write_text("-r ../reqs/base.txt\n", encoding="utf-8")
+    (reqs / "base.txt").write_text("-i ../../idx\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+    # Shared walker decodes non-UTF-8 bytes in comments with replacement instead of crashing.
+    (sub / "extra.txt").write_bytes(b"# caf\xe9\nrequests>=2.0\n")
+    assert select_python_requirements(sub, ["extra.txt"]) == ("extra.txt",)
 
 
 def test_plan_python_widens_requirements_context_and_wraps_build_commands(tmp_path: Path) -> None:

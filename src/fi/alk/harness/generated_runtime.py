@@ -643,9 +643,9 @@ _PATH_OPTION_FLAGS: tuple[tuple[str | None, str, str], ...] = (
     ("-r", "--requirement", "include"),
     ("-c", "--constraint", "include"),
     ("-f", "--find-links", "find_links"),
-    ("-i", "--index-url", "find_links"),
-    (None, "--pypi-url", "find_links"),
-    (None, "--extra-index-url", "find_links"),
+    ("-i", "--index-url", "index"),
+    (None, "--pypi-url", "index"),
+    (None, "--extra-index-url", "index"),
 )
 _OTHER_VALUE_OPTIONS = frozenset(
     {
@@ -934,8 +934,16 @@ def python_requirements_root(source: Path, component: Path) -> Path:
                     # Match uv's relative `file://../../../` URIs while rejecting absolute
                     # paths (`file:///...`) and host authorities (`file://host/...`).
                     unquoted = urllib.parse.unquote(rest.removeprefix("//"))
+                    if "\x00" in unquoted:
+                        raise GeneratedRuntimeError(
+                            f"generated_runtime_requirements_path_invalid: {token}"
+                        )
                     first_segment = unquoted.replace("\\", "/").split("/", 1)[0]
                     if first_segment not in {".", ".."}:
+                        if kind in {"find_links", "index"}:
+                            # Absolute index/find-links paths are never staged and pip
+                            # ignores missing ones; skip without widening or failing.
+                            continue
                         raise GeneratedRuntimeError(
                             f"generated_runtime_requirements_path_invalid: {token}"
                         )
@@ -947,13 +955,17 @@ def python_requirements_root(source: Path, component: Path) -> Path:
             else:
                 rel = _TRAILING_EXTRAS.sub("", bare) if kind == "requirement" else bare
             rel = rel.replace("\\", "/")
+            if not rel or "\x00" in rel:
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_requirements_path_invalid: {token}"
+                )
             if (
-                not rel
-                or "\x00" in rel
-                or os.path.isabs(rel)
+                os.path.isabs(rel)
                 or rel.startswith("/")
                 or (len(rel) >= 2 and rel[1] == ":")
             ):
+                if kind in {"find_links", "index"}:
+                    continue
                 raise GeneratedRuntimeError(
                     f"generated_runtime_requirements_path_invalid: {token}"
                 )
@@ -982,7 +994,7 @@ def python_requirements_root(source: Path, component: Path) -> Path:
                     target, resolved = _validate_target(component, rel)
                 _widen(target, resolved)
             else:
-                # pip and uv resolve requirement paths relative to the working directory.
+                # pip and uv resolve requirement and index paths relative to CWD.
                 target, resolved = _validate_target(component, rel)
                 _widen(target, resolved)
         return includes
@@ -1650,13 +1662,20 @@ def _context_path_excluded(relative: Path, exclusions: tuple[str, ...]) -> bool:
         if path.match(value):
             return True
         if value.startswith("**/"):
-            return matches(path, value.removeprefix("**/"))
+            rest = value.removeprefix("**/")
+            return any(
+                matches(Path(*path.parts[idx:]), rest)
+                for idx in range(len(path.parts))
+            )
         if "/**/" in value:
             head, _, tail = value.partition("/**/")
             head_path = Path(head)
             if head and path.is_relative_to(head_path):
                 sub = path.relative_to(head_path)
-                return matches(sub, tail) or matches(sub, f"**/{tail}")
+                return any(
+                    matches(Path(*sub.parts[idx:]), tail)
+                    for idx in range(len(sub.parts))
+                )
         return False
 
     return any(
