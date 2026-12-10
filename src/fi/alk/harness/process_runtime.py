@@ -4341,6 +4341,10 @@ def default_capability_prober(
     if protocol is CapabilityProtocol.POSTGRES:
         return _probe_postgres(host, port, user=user, password=password, dbname=dbname)
     if protocol is CapabilityProtocol.HTTP:
+        # An HTTP capability with no declared GET readiness path (e.g. a POST-only
+        # chat server) checks TCP listen readiness; chat readiness verifies the POST route.
+        if not (path and path.strip()):
+            return _tcp_probe(host, port)
         return _probe_http(host, port, path, user=user, password=password)
     return _tcp_probe(host, port)
 
