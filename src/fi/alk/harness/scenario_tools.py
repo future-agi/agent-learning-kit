@@ -947,9 +947,11 @@ def worth_delegating(wanted: int) -> bool:
 
 def persona_properties(
     languages: str = "The one language the caller speaks on the call.",
+    *,
+    include_accent: bool = True,
 ) -> dict[str, Any]:
     """Who a person is, in the platform's own persona fields: the simulated user's and every actor's."""
-    return {
+    properties: dict[str, Any] = {
         "name": {
             "type": "string",
             "description": "A given name and a family name you would hear every day where this person lives and "
@@ -966,8 +968,10 @@ def persona_properties(
             "items": persona_field("languages"),
             "description": languages,
         },
-        "accent": persona_field("accent"),
     }
+    if include_accent:
+        properties["accent"] = persona_field("accent")
+    return properties
 
 
 def persona_field(name: str) -> dict[str, Any]:
@@ -5037,7 +5041,7 @@ def scenario_tools(
                     "details. This fills the simulator prompt's persona slot."
                     + persona_vocabulary_note(),
                     "properties": {
-                        **persona_properties(),
+                        **persona_properties(include_accent=_is_spoken(contract)),
                         "initial_message": {
                             "type": "string",
                             "description": "The caller's natural opening request, specific to "
