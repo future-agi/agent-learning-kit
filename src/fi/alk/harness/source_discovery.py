@@ -88,6 +88,18 @@ def parse_schema_from_entries(raw: object) -> list[str]:
     text = str(raw).strip()
     if not text:
         return []
+    if "\n" in text:
+        entries = []
+        for line in text.splitlines():
+            part = line.strip()
+            if not part:
+                continue
+            if _looks_like_multi_path_string(part):
+                raise ValueError(
+                    f"source_schema_invalid: {part!r}: one path per entry; give a list"
+                )
+            entries.append(part)
+        return entries
     if _looks_like_multi_path_string(text):
         raise ValueError(
             f"source_schema_invalid: {text!r}: one path per entry; give a list"

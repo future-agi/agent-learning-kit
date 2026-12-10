@@ -743,9 +743,9 @@ tested, so the run never plays them. Add one only where the agent's own contract
 material shows someone else is part of its users' situation (someone with them who speaks up or takes over) or owns a
 decision the agent depends on (an approval, a refusal, a grant of access). A channel `add_actor` offers is not a
 reason to add anyone: an agent whose material names no one else gets no cast, and that is a complete environment.
-When the agent declares Slack MCP (`.mcp.json` or Slack tools) or `proposal.people` lists channel participants,
+When the agent declares a shared-channel MCP server (in `.mcp.json` or MCP tool definitions) or `proposal.people` lists channel participants,
 add the channel's people (teammates, requesters, approvers) with `add_actor` (`channel="chat_message"` or
-`permitted_actions` with `identities={"slack": ...}`), citing `.mcp.json` or the Slack MCP tools.
+`permitted_actions` with `identities={<service>: ...}`), citing `.mcp.json` or the MCP tool definitions.
 
 The list says who each one is: an ordinary, invented name that is never the person's and never a known public
 figure (Priya Sharma, not "Sales manager"), a `role` that is their part as a short singular title ("Sales

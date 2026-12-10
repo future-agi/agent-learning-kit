@@ -1069,7 +1069,10 @@ def _source_schema_paths(
     for path in candidates:
         relative = path.relative_to(source.resolve()).as_posix()
         candidate_map.setdefault(relative, path)
-    if isinstance(raw_declared, (list, tuple)):
+    is_ordered_multi = isinstance(raw_declared, (list, tuple)) or (
+        isinstance(raw_declared, str) and "\n" in raw_declared.strip()
+    )
+    if is_ordered_multi:
         declared_map: dict[str, Path] = {}
         for path in declared_paths:
             relative = path.relative_to(source.resolve()).as_posix()

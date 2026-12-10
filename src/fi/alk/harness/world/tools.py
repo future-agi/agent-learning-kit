@@ -38,7 +38,7 @@ from ..actors import (
     Actor,
     ActorList,
     actor_input_schema,
-    declares_slack_mcp,
+    declares_channel_mcp_server,
     load_actors,
     save_actors,
     environment_actions,
@@ -954,7 +954,7 @@ def world_actor_tools(
 
     modality = str(getattr(contract, "modality", "") or "")
     speaking = available_channels(modality)
-    slack_mcp = declares_slack_mcp(destination, contract)
+    channel_mcp = declares_channel_mcp_server(destination, contract)
 
     # Known before the call when the world is already built (the builder chat), so one request is one confirmation.
     listed = world_actions()
@@ -962,9 +962,9 @@ def world_actor_tools(
     input_schema = actor_input_schema()
     if sourced:
         mcp_hint = (
-            " For a Slack MCP agent, citing `.mcp.json` (`ref` `file:.mcp.json`) places channel teammates, "
+            " For a shared-channel MCP agent, citing `.mcp.json` (`ref` `file:.mcp.json`) places channel teammates, "
             "requesters, and approvers."
-            if slack_mcp
+            if channel_mcp
             else ""
         )
         input_schema["properties"]["named_in"] = {
@@ -1016,10 +1016,10 @@ def world_actor_tools(
         + (f" The world's actions: {', '.join(listed)}." if listed else "")
         + (f" Record changes: {', '.join(records)}." if records else "")
         + (
-            " Slack MCP is declared: this agent shares a channel with teammates, requesters, or approvers who may be "
-            "added with `add_actor` (`channel='chat_message'` or `permitted_actions` with `identities={'slack': ...}`), "
-            "citing `.mcp.json` or Slack MCP tools."
-            if slack_mcp
+            " Shared-channel MCP is declared: this agent may share a workspace or channel with teammates, requesters, "
+            "or approvers who may be added with `add_actor` (`channel='chat_message'` or `permitted_actions` with "
+            "`identities={<service>: ...}`), citing `.mcp.json` or MCP tool definitions."
+            if channel_mcp
             else ""
         ),
         input_schema,

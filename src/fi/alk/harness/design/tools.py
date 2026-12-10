@@ -445,14 +445,12 @@ class DesignTools:
             )
             + "."
         )
-        from ..actors import declares_slack_mcp
+        from ..actors import declares_channel_mcp_server
 
-        if declares_slack_mcp(self.workspace) or any(
-            str(getattr(one, "server", "") or "").lower() == "slack" for one in servers
-        ):
+        if declares_channel_mcp_server(self.workspace) or bool(servers):
             lines.append(
-                "Slack MCP declared: include the channel's people (teammates, requesters, approvers) "
-                "in proposal.people and add them with add_actor."
+                "MCP server declared: include any shared-channel or workspace participants "
+                "(teammates, requesters, approvers) in proposal.people and add them with add_actor."
             )
         return "\n".join(lines)
 

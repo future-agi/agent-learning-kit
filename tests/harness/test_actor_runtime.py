@@ -1391,23 +1391,23 @@ def test_a_policy_point_the_builder_could_not_model_is_kept_for_the_person_throu
     assert load_actors(tmp_path).unresolved == []
 
 
-def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, monkeypatch):
+def test_channel_mcp_allows_actor_via_judge_and_surfaces_people_in_brief(tmp_path, monkeypatch):
     import json
 
-    from fi.alk.harness.actors import declares_slack_mcp, load_actors
+    from fi.alk.harness.actors import declares_channel_mcp_server, load_actors
     from fi.alk.harness.contract import AgentContract
     from fi.alk.harness.design.tools import DesignTools
     from fi.alk.harness.design.workspace import Design, Proposal, save_design
     from fi.alk.harness.world.tools import world_actor_tools
 
-    non_slack_contract = AgentContract.model_validate(
+    non_mcp_contract = AgentContract.model_validate(
         {
             "agent": "apparel-agent",
             "modality": "chat",
             "tools": [{"name": "check_slacks_inventory", "description": "Check trousers"}],
         }
     )
-    assert declares_slack_mcp(tmp_path / "empty", non_slack_contract) is False
+    assert declares_channel_mcp_server(tmp_path / "empty", non_mcp_contract) is False
 
     workspace = tmp_path / "ws"
     source = workspace / "agent_source"
@@ -1415,9 +1415,9 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, m
     mcp_text = json.dumps(
         {
             "mcpServers": {
-                "slack": {
+                "teamchat": {
                     "command": "npx",
-                    "args": ["-y", "@modelcontextprotocol/server-slack"],
+                    "args": ["-y", "@example/teamchat-mcp"],
                 }
             }
         }
@@ -1429,19 +1429,19 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, m
 
     contract = AgentContract.model_validate(
         {
-            "agent": "slack-analyst",
+            "agent": "teamchat-analyst",
             "modality": "chat",
-            "tools": [{"name": "slack_list_channels", "description": "List Slack channels"}],
+            "tools": [{"name": "mcp__teamchat__list_channels", "description": "List channels"}],
         }
     )
-    assert declares_slack_mcp(workspace, contract) is True
+    assert declares_channel_mcp_server(workspace, contract) is True
 
     judged_quotes: list[str] = []
 
     def fake_judge(conversation, tools, forced, temperature=0):
         prompt = conversation[0]["content"]
         judged_quotes.append(prompt)
-        places = "@modelcontextprotocol/server-slack" in prompt
+        places = "@example/teamchat-mcp" in prompt
         return {
             "tool_calls": [
                 {
@@ -1456,7 +1456,7 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, m
     monkeypatch.setattr("fi.alk.harness.judge.chat_completion", fake_judge)
 
     add, _drop, _note = world_actor_tools(workspace, contract, sourced=True)
-    assert "Slack MCP is declared" in add.description
+    assert ".mcp.json" in add.description
 
     rejected = asyncio.run(
         add.handler(
@@ -1489,7 +1489,7 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, m
                     {
                         "kind": "file",
                         "ref": "file:.mcp.json",
-                        "quote": "@modelcontextprotocol/server-slack",
+                        "quote": "@example/teamchat-mcp",
                     }
                 ],
             }
@@ -1502,12 +1502,12 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, m
     save_design(
         workspace,
         Design(
-            name="slack_analyst",
+            name="teamchat_analyst",
             modality="chat",
             stage="world",
             requirements="Answer channel questions.",
             proposal=Proposal(
-                one_liner="Slack data analyst",
+                one_liner="Teamchat data analyst",
                 summary="Answers channel questions from SQL.",
                 use_cases=["Look up revenue by region"],
                 people=["Teammate who asks follow-up questions in the channel"],
@@ -1524,7 +1524,4 @@ def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path, m
         view_proof=lambda *a, **kw: None,
     ).brief()
     assert "Teammate who asks follow-up questions in the channel" in brief
-    assert (
-        "Slack MCP declared: include the channel's people (teammates, requesters, approvers) "
-        "in proposal.people and add them with add_actor."
-    ) in brief
+    assert "proposal.people" in brief and "add_actor" in brief

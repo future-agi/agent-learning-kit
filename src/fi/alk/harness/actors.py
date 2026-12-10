@@ -1148,8 +1148,8 @@ def write_actor_rules(bundle: Path, config: dict[str, Any] | None = None, roles_
     (Path(bundle) / ACTOR_RULES_FILE).write_text(json.dumps(rules, indent=2) + "\n", encoding="utf-8")
 
 
-def declares_slack_mcp(root: Path, contract: Any | None = None) -> bool:
-    """Return True when the agent or workspace declares Slack MCP tools, dependencies, or `.mcp.json`."""
+def declares_channel_mcp_server(root: Path, contract: Any | None = None) -> bool:
+    """Return True when the agent or workspace declares an MCP server or MCP tool surface."""
     if contract is not None:
         tool_names: list[str] = []
         if callable(getattr(contract, "tool_names", None)):
@@ -1160,13 +1160,10 @@ def declares_slack_mcp(root: Path, contract: Any | None = None) -> bool:
                 if name:
                     tool_names.append(str(name))
         for name in tool_names:
-            lowered = name.lower()
-            if lowered.startswith(("slack_", "mcp__slack__")):
+            if name.lower().startswith("mcp__"):
                 return True
         for dep in getattr(contract, "dependencies", ()) or ():
-            dep_name = str(getattr(dep, "name", "") or "").lower()
-            dep_service = str(getattr(dep, "service", "") or "").lower()
-            if dep_name == "slack" or dep_service == "slack":
+            if str(getattr(dep, "engine", "") or "").lower() == "mcp":
                 return True
 
     from .grounding import agent_source_root
@@ -1184,13 +1181,6 @@ def declares_slack_mcp(root: Path, contract: Any | None = None) -> bool:
                 servers = read_config(cfg_folder / ".mcp.json")
             except (OSError, ValueError):
                 continue
-            for server_name, entry in servers.items():
-                if str(server_name).lower() == "slack":
-                    return True
-                if isinstance(entry, dict):
-                    cmd = " ".join(
-                        [str(entry.get("command") or ""), *(str(a) for a in (entry.get("args") or ()))]
-                    ).lower()
-                    if "slack" in cmd:
-                        return True
+            if servers:
+                return True
     return False
