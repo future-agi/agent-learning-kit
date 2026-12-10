@@ -3392,6 +3392,54 @@ def test_unlocked_uv_sync_keeps_other_failures(tmp_path: Path) -> None:
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_unlocked_uv_sync_fallback_propagates_pip_install_failure(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
+        encoding="utf-8",
+    )
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'if [ "$1" = "sync" ]; then\n'
+        '  echo "hint: requires-python includes Python versions that are not supported by your dependencies." >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'if [ "$1" = "pip" ]; then\n'
+        '  echo "pip install failed for selected interpreter" >&2\n'
+        "  exit 5\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(tmp_path, "python3.12"),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 5
+    assert "includes Python versions that are not supported by your dependencies" in completed.stderr
+    assert "pip install failed for selected interpreter" in completed.stderr
+    attempts = calls.read_text(encoding="utf-8").splitlines()
+    assert len(attempts) == 3
+    assert attempts[0].startswith("sync ")
+    assert attempts[1].startswith("venv ")
+    assert attempts[2].startswith("pip install ")
+
+
 def test_unlocked_uv_sync_handles_non_table_tool_key(tmp_path: Path) -> None:
     from fi.alk.harness.generated_runtime import _python_language_version
 

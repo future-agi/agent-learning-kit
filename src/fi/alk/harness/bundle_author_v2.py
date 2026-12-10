@@ -102,7 +102,6 @@ from .generated_runtime import (
     GeneratedRuntimeError,
     _NATIVE_PYTHONS,
     _minor_in_specifier,
-    _native_python_minor,
     _python_install,
     _uv_environment_filter,
     framework_instrumentation_command,
@@ -2955,17 +2954,19 @@ def _uv_sync_retry_command(
         [
             "set -u",
             'log="$(mktemp)"',
+            'rc="$(mktemp)"',
+            'trap \'rm -f "$log" "$rc"\' EXIT',
             "set +e",
-            f'{run_first} >"$log" 2>&1',
-            "status=$?",
+            f'{{ {run_first} 2>&1; echo $? >"$rc"; }} | tee "$log" >&2',
+            'status="$(cat "$rc")"',
+            'status="${status:-1}"',
             "set -e",
-            'cat "$log" >&2',
-            'if [ "$status" -eq 0 ]; then rm -f "$log"; exit 0; fi',
+            'if [ "$status" -eq 0 ]; then exit 0; fi',
             f'if tr "\\n" " " < "$log" | tr -s " " | {grep_cmd}; then',
-            '  rm -f "$log"',
+            '  rm -f "$log" "$rc"',
+            "  trap - EXIT",
             body,
             "fi",
-            'rm -f "$log"',
             'exit "$status"',
         ]
     )
@@ -3101,15 +3102,12 @@ def _docker_python(root: Path) -> str:
     except InvalidSpecifier:
         specifier = SpecifierSet("")
     _, supported = _uv_environment_filter(doc)
-    if not (_minor_in_specifier(candidate, specifier) and supported(candidate)):
-        compatible = [
-            version
-            for version in _NATIVE_PYTHONS
-            if _minor_in_specifier(version, specifier) and supported(version)
-        ]
-        if compatible:
-            candidate = compatible[0]
-    candidate = _native_python_minor(candidate, specifier, supported)
+
+    def admitted(version: str) -> bool:
+        return _minor_in_specifier(version, specifier) and supported(version)
+
+    if not (candidate in _NATIVE_PYTHONS and admitted(candidate)):
+        candidate = next((v for v in _NATIVE_PYTHONS if admitted(v)), candidate)
     return f"python{candidate}"
 
 

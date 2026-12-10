@@ -19,9 +19,12 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from packaging.utils import canonicalize_name
+
+if TYPE_CHECKING:
+    from packaging.specifiers import SpecifierSet
 
 from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
 
@@ -402,7 +405,7 @@ def _language_version(value: str, default: str) -> str:
 _NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
 
 
-def _minor_in_specifier(minor: str, specifier: Any) -> bool:
+def _minor_in_specifier(minor: str, specifier: SpecifierSet) -> bool:
     """Return True if any patch release of ``minor`` satisfies ``specifier``."""
     from packaging.version import Version
 
@@ -411,7 +414,7 @@ def _minor_in_specifier(minor: str, specifier: Any) -> bool:
 
 def _uv_environment_filter(
     document: dict[str, Any],
-) -> tuple[Any, Callable[[str], bool]]:
+) -> tuple[object, Callable[[str], bool]]:
     """Return ``(raw_environments, supported)`` from ``[tool.uv].environments``."""
     from packaging.markers import InvalidMarker, Marker
 
@@ -441,7 +444,7 @@ def _uv_environment_filter(
 
 def _native_python_minor(
     declared: str,
-    project: Any,
+    project: SpecifierSet,
     supported: Callable[[str], bool],
 ) -> str:
     """Substitute an unprovisioned minor with a preinstalled native Python when admitted."""
