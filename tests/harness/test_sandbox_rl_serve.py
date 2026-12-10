@@ -490,6 +490,10 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, mo
             (Path(root_dir) / name).chmod(0o755)
         for name in files:
             (Path(root_dir) / name).chmod(0o644)
+    sibling_dirs = [sandbox / name for name in ("jobs", "artifacts", "uploads")]
+    for sibling in sibling_dirs:
+        sibling.mkdir()
+        sibling.chmod(0o700)
     sandbox.chmod(0o700)
 
     seen: dict = {}
@@ -543,3 +547,5 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, mo
         for name in files:
             mode = stat.S_IMODE((Path(root_dir) / name).stat().st_mode)
             assert mode == 0o600 and (mode & 0o077) == 0
+    for sibling in sibling_dirs:
+        assert (stat.S_IMODE(sibling.stat().st_mode) & 0o077) == 0
