@@ -273,6 +273,19 @@ class Customer(Protocol):
         ...
 
 
+_MIN_DEFAULT_STEP_LIMIT = 25
+_STEPS_PER_TURN = 6
+
+
+def default_step_limit(max_turns: int) -> int:
+    """Default per-episode step cap derived from a scenario's ``max_turns``.
+
+    Scales ``max_turns`` by ``_STEPS_PER_TURN`` with a floor of ``_MIN_DEFAULT_STEP_LIMIT`` so
+    multi-tool turns have headroom while runaway tool loops still terminate.
+    """
+    return max(_MIN_DEFAULT_STEP_LIMIT, max_turns * _STEPS_PER_TURN)
+
+
 @dataclass
 class Episode:
     """One trainer's episode against one leased world.
@@ -366,6 +379,10 @@ class Episode:
             receipt = self._receipt(action_id, sequence, tool, call.action, outcome)
             if self.customer is not None and tool == self.speech_tool and receipt.public.ok:
                 receipt = self._customer_replies(receipt, str(cleaned.get("message", "")))
+            if not self._closed and self.step_limit is not None and self._sequence >= self.step_limit:
+                # Close on the final allowed step so the caller receives this receipt and
+                # subsequent calls see EpisodeClosed instead of running past the limit.
+                self._stop(EndReason.STEP_LIMIT)
         return receipt
 
     def say(self, *, action_id: str, tool: str, message: str) -> StepReceipt:

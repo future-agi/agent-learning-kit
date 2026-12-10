@@ -86,16 +86,23 @@ def blockers(
     # The provisioning stage still has to prove that the submitted worker can be packaged.
     runtime_owned = runtime_owns_tools(contract)
     entries = {entry.tool: entry for entry in contract.tool_entrypoints}
+    source_path = Path(source_root) if source_root else None
+    adk_tools = None
     for tool in contract.tools:
         entry = entries.get(tool.name)
         if entry is None or entry.mode in ("", "generate", "unreachable"):
             if runtime_owned:
                 continue
-            if entry is not None and source_root:
-                from .tool_certification import framework_coordination
+            if source_path is not None:
+                from .tool_certification import adk_agent_tool_lookup, framework_coordination
 
-                if framework_coordination(tool, entry, contract, Path(source_root)):
-                    # The framework injects it to coordinate the workers; its calls are observed in the run.
+                if adk_tools is None:
+                    adk_tools = adk_agent_tool_lookup(source_path)
+                if framework_coordination(
+                    tool, entry, contract, source_path, adk_tools=adk_tools
+                ):
+                    # The framework provides it (injected middleware or ADK AgentTool);
+                    # its calls are observed in the run.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "

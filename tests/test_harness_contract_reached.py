@@ -142,3 +142,26 @@ def test_round_trips_through_json() -> None:
     assert again.reached.host == "db.internal"
     assert again.reached.port == 5432
     assert again.provisionable()
+
+
+def test_runtime_connection_brief_omits_stand_up_and_missing_seam_warning() -> None:
+    inference = Dependency(
+        name="google_vertex_ai",
+        kind="inference",
+        what="LLM inference",
+        engine="google-genai",
+    )
+    transport = Dependency(
+        name="livekit",
+        kind="transport",
+        what="RTC room",
+        engine="livekit",
+        reached=Reached(dsn_env="LIVEKIT_URL"),
+    )
+    assert not inference.needs_connection_seam()
+    assert not transport.needs_connection_seam()
+    text = contract(runtime_dependencies=[inference, transport]).brief()
+    assert "google_vertex_ai: LLM inference" in text
+    assert "livekit: RTC room point it there with $LIVEKIT_URL" in text
+    assert "stand up" not in text
+    assert "NO CONFIGURATION SEAM" not in text

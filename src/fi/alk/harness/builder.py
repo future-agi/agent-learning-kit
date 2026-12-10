@@ -40,7 +40,7 @@ from .scenario_tools import (
 from .source_folder import contract_folder
 from .scenarios import writer_worker
 from .session import Stage
-from .tools import schema
+from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
 from .progress import (
     AsyncProgressBridge,
@@ -211,6 +211,7 @@ def suite_server(
     postgres_proof: Callable[[Any, Any], str] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
+    require_tool_entrypoints: bool = False,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -411,11 +412,22 @@ def suite_server(
             "where the agent runs, or its world is described in a form only a new build changes."
         )
 
+    declare_tool_entry_schema: dict[str, Any] = {
+        **TOOL_ENTRY_SCHEMA,
+        "properties": {
+            key: value
+            for key, value in TOOL_ENTRY_SCHEMA["properties"].items()
+            if key != "tool"
+        },
+    }
+
     @tool(
         "declare_tool",
         "Add a tool the agent really has to the contract, when the contract lacks it (the agent "
         "gained a tool, or the contract lost one). `evidence` names a file in the agent's source "
-        "and quotes the line that defines the tool; it is checked before anything changes. The "
+        "and quotes the line that defines the tool; it is checked before anything changes. When "
+        "the agent's own code runs the tool, pass `tool_entrypoint` (mode, module, callable, ...) "
+        "as in submit_contract's tool_entrypoints; the build refuses a tool without one. The "
         "addition is recorded on the contract as an amendment with `why`.",
         schema(
             {
@@ -441,6 +453,7 @@ def suite_server(
                     "description": "Each field the tool hands back, with its type and unit: "
                     "<an id field> -> string; <an amount field> -> integer, <its minor unit and currency>.",
                 },
+                "tool_entrypoint": declare_tool_entry_schema,
                 "evidence_file": str,
                 "evidence_quote": str,
                 "why": str,
@@ -449,10 +462,17 @@ def suite_server(
         ),
     )
     async def declare_tool(args: dict[str, Any]) -> dict[str, Any]:
+        from contextlib import suppress
+
+        from pydantic import ValidationError
+
         from .amend import _persist
         from .backends.files import secret_text
-        from .contract import AmendmentRecord, ToolSpec, validate_contract
+        from .contract import AmendmentRecord, ToolEntry, ToolSpec, validate_contract
+        from .runtime_selection import PathLookupsSpent, path_lookup_budget
         from .source_folder import agent_scope, in_agent_scope
+        from .tool_certification import unseamed_tool_problems
+        from .tools import _modules_as_the_process_imports_them
 
         if contract is None:
             return _err("there is no contract loaded to add a tool to")
@@ -499,11 +519,60 @@ def suite_server(
                 "returns": {str(k): str(v) for k, v in dict(args.get("returns") or {}).items()},
             }
         )
+        raw_entry = args.get("tool_entrypoint")
+        entries = (
+            [e for e in contract.tool_entrypoints if e.tool != name]
+            if raw_entry is not None
+            else list(contract.tool_entrypoints)
+        )
+        if raw_entry is not None:
+            if not isinstance(raw_entry, dict):
+                return _err("tool_entrypoint must be an object matching submit_contract's tool_entrypoints item")
+            cleaned_entry = {k: v for k, v in raw_entry.items() if v is not None}
+            cleaned_entry["tool"] = name
+            try:
+                entry = ToolEntry.model_validate(cleaned_entry)
+            except ValidationError as invalid:
+                return _err(f"invalid tool_entrypoint: {invalid}")
+            if bad := module_problems([entry]):
+                return _err("; ".join(bad))
+            if folder:
+                try:
+                    with path_lookup_budget():
+                        if rooted := _modules_as_the_process_imports_them(
+                            [entry],
+                            source_root,
+                            contract.runtime.workdir if contract.runtime else "",
+                            folder,
+                        ):
+                            entry = rooted[0]
+                except PathLookupsSpent as spent:
+                    return _err(str(spent))
+            entries.append(entry)
+        if require_tool_entrypoints:
+            with suppress(PathLookupsSpent), path_lookup_budget():
+                candidate = contract.model_copy(
+                    update={
+                        "tools": [spec],
+                        "tool_entrypoints": [e for e in entries if e.tool == name],
+                    }
+                )
+                if seam_problems := unseamed_tool_problems(candidate, source_root):
+                    formatted = [
+                        f"{msg} Pass that entry as declare_tool's tool_entrypoint."
+                        if ":no-entrypoint" in msg
+                        else msg
+                        for msg in seam_problems
+                    ]
+                    return _err("; ".join(formatted))
+        old_entries = contract.tool_entrypoints
         contract.tools.append(spec)
+        contract.tool_entrypoints = entries
         contract.amendments.append(f"{name} added from {args['evidence_file']}: {args['why']}")
         problems = validate_contract(contract)
         if problems:
             contract.tools.pop()
+            contract.tool_entrypoints = old_entries
             contract.amendments.pop()
             return _err("the contract would not be valid: " + "; ".join(problems))
         contract.amendment_records.append(AmendmentRecord(kind="tool", key=name, action="added"))
@@ -835,10 +904,10 @@ def open_for_building(
     """The same harness before its environment has a contract or a world: it has the tools for
     what can be done next, and gains the rest when it is opened again after saving."""
     if contract is None:
-        from .understand import open_stage as understand_stage
+        from .understand import open_stage as understand_stage, reading_settings
 
-        offered = ((getattr(job, "metadata", None) or {}) if job is not None else {}).get("available_evals")
-        work, _ = understand_stage(source, out=out, available_evals=offered if isinstance(offered, list) else None)
+        # The conversation seals a generated bundle, so it reads the agent the way an unattended reading does.
+        work, _ = understand_stage(source, out=out, **reading_settings(job))
     else:
         from .build import open_stage as build_stage
 
@@ -972,6 +1041,7 @@ def open_builder(
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
+    require_tool_entrypoints: bool = False,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
@@ -1005,6 +1075,7 @@ def open_builder(
             postgres_proof=postgres_proof,
             tab_status=tab_status,
             progress_factory=progress_factory,
+            require_tool_entrypoints=require_tool_entrypoints,
         ),
     }
     if platform is not None:

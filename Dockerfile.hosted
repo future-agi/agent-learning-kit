@@ -25,7 +25,7 @@ COPY --from=node20 /usr/local/bin/node /opt/node20/bin/node
 COPY --from=node20 /usr/local/lib/node_modules/npm /opt/node20/lib/node_modules/npm
 COPY --from=node22 /usr/local/bin/node /opt/node22/bin/node
 COPY --from=node22 /usr/local/lib/node_modules/npm /opt/node22/lib/node_modules/npm
-# Corepack installs a Node agent's lockfile with the exact npm or pnpm its packageManager pins.
+# Corepack installs a Node agent's lockfile with the exact npm, pnpm or yarn its packageManager pins.
 COPY --from=node22 /usr/local/lib/node_modules/corepack /opt/node22/lib/node_modules/corepack
 # Keep alternate interpreters at the prefix they were compiled for. Copying the same tree under
 # /opt makes the executable start, but every venv it creates still searches /usr/local for the

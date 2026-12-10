@@ -285,6 +285,7 @@ _DELEGATION_CALLS = frozenset(
     }
 )
 _DELEGATION_ARGUMENTS = frozenset({"handoffs", "sub_agents", "subagents", "async_subagents"})
+_DELEGATION_CALL_ARGUMENTS = {"Team": "members", "AgentWorkflow": "agents"}
 _TRANSFER_PREFIX = "transfer_to_"
 _GENERIC_ENTRY_NAMES = frozenset({"main.py", "app.py", "server.py"})
 # Plain coordinator/entrypoint filenames that can unite multiple same-project child agents.
@@ -582,6 +583,8 @@ _MAX_EDGES = 5_000_000
 _RESULT_GRACE = 120.0
 
 
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
 # What reading or parsing one file can raise: that file's problem, never the walk's. Anything
 # else is a fault in the kit and reaches the scan's crash path.
 _FILE_ERRORS = (
@@ -696,10 +699,32 @@ def _string_value(text: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _fstring_delegates(text: str, work: _Work) -> bool:
+    body = text.lstrip("rRbBuUfF")
+    if "f" not in text[: len(text) - len(body)].lower() or "{" not in body:
+        return False
+    work.charge(len(text))
+    try:
+        fields = [
+            ast.unparse(node.value)
+            for node in ast.walk(ast.parse(text, mode="eval"))
+            if isinstance(node, ast.FormattedValue)
+        ]
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    for field in fields:
+        reader = _OwnReader(work)
+        reader.read(_visible_tokens(field.encode(), work, fstrings=True))
+        if reader.delegates:
+            return True
+    return False
+
+
 class _OwnReader:
     """The scan's pass over one file's tokens, for what the framework reader drops."""
 
-    def __init__(self) -> None:
+    def __init__(self, work: _Work) -> None:
+        self._work = work
         self.imports: dict[tuple[int, tuple[str, ...]], None] = {}
         self.provider = False
         self.clients: dict[str, int] = {}
@@ -718,7 +743,9 @@ class _OwnReader:
         self._decorated = False
         self.graph_refs: dict[str, None] = {}
         self.delegates = False
-        self._signature: int | None = None
+        self._signatures: list[tuple[int, int, bool]] = []
+        self._named_call: str | None = None
+        self._named_calls: list[tuple[int, str]] = []
 
     def read(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
         prev = ""
@@ -735,7 +762,9 @@ class _OwnReader:
                     continue
                 if prev not in ("def", "class"):
                     if text in ("def", "lambda"):
-                        self._signature = self._depth
+                        self._signatures.append(
+                            (self._depth, self._depth + (text == "def"), False)
+                        )
                     line = token.start[0]
                     listed = self._tool_list == self._depth != 0 and prev in (
                         "[",
@@ -751,6 +780,13 @@ class _OwnReader:
                 if self._decorated:
                     self._tool(text)
                     self._decorated = False
+            if (
+                token.type == tokenize.STRING
+                and not self.delegates
+                and not self._in_signature()
+                and _fstring_delegates(text, self._work)
+            ):
+                self.delegates = True
             if token.type == tokenize.STRING and _string_value(text) == "graph_id":
                 nxt = next(tokens, None)
                 while nxt is not None and nxt.type == tokenize.NL:
@@ -781,8 +817,7 @@ class _OwnReader:
             elif token.type == tokenize.DEDENT:
                 self._indent = max(self._indent - 1, 0)
             else:
-                if text == ":" and self._signature == self._depth:
-                    self._signature = None
+                self._signature_mark(text)
                 self._bracket(text)
                 prev, at_start = text, text == ";"
             token = next(tokens, None)
@@ -791,15 +826,34 @@ class _OwnReader:
         if len(self.tools) < _NAMES_PER_FILE:
             self.tools.add(name)
 
+    def _in_signature(self) -> bool:
+        return bool(self._signatures) and not self._signatures[-1][2]
+
+    def _signature_mark(self, text: str) -> None:
+        if not self._signatures:
+            return
+        start, params, default = self._signatures[-1]
+        if text == ":" and start == self._depth:
+            self._signatures.pop()
+        elif params == self._depth and (
+            (text == "=" and not default) or (text in (",", *_CLOSERS) and default)
+        ):
+            self._signatures[-1] = (start, params, not default)
+
     def _bracket(self, text: str) -> None:
         if text in _OPENERS:
             self._depth += 1
             if self._client_keys is not None and text == "(":
                 self._calls.append((self._depth, self._client_keys))
             self._client_keys = None
+            if self._named_call is not None and text == "(":
+                self._named_calls.append((self._depth, self._named_call))
+            self._named_call = None
         elif text in _CLOSERS:
             if self._calls and self._calls[-1][0] == self._depth:
                 self._close_call()
+            if self._named_calls and self._named_calls[-1][0] == self._depth:
+                self._named_calls.pop()
             if self._tool_list == self._depth:
                 self._tool_list = 0
             self._depth = max(self._depth - 1, 0)
@@ -817,17 +871,20 @@ class _OwnReader:
         while self._calls:
             self._close_call()
         self._keyed.clear()
-        self._client_keys = None
-        self._signature = None
+        self._client_keys = self._named_call = None
+        self._signatures.clear()
+        self._named_calls.clear()
         self._depth = self._tool_list = 0
 
     def _delegation(self, parts: list[str], following: str) -> bool:
-        if self._signature is not None:
+        if self._in_signature():
             return False
         if following == "(" and parts[-1] in _DELEGATION_CALLS:
             return True
         if following == "=" and self._depth and len(parts) == 1:
-            return parts[0] in _DELEGATION_ARGUMENTS
+            return parts[0] in _DELEGATION_ARGUMENTS or (
+                self._named_calls[-1:] == [(self._depth, parts[0])]
+            )
         return parts[-1].startswith(_TRANSFER_PREFIX) and following in ("(", ",", "]", ")")
 
     def _call(
@@ -843,6 +900,8 @@ class _OwnReader:
         following = token.string if token is not None else ""
         if not self.delegates and self._delegation(parts, following):
             self.delegates = True
+        if following == "=":
+            self._signature_mark(following)
         if (
             listed
             and len(parts) == 1
@@ -851,6 +910,7 @@ class _OwnReader:
         ):
             self._tool(parts[0])
         if following == "(":
+            self._named_call = _DELEGATION_CALL_ARGUMENTS.get(parts[-1])
             client = _CLIENTS.get(tuple(parts[-2:])) or _CLIENTS.get(tuple(parts[-1:]))
             if client is not None:
                 sdk, self._client_keys = client
@@ -997,11 +1057,11 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
     scan = _FileScan(shadowed, frozenset(), work)
     if _scan_file(data, scan, read_uses=True):
         raise _Unread()
-    own = _OwnReader()
+    own = _OwnReader(work)
     with warnings.catch_warnings():
         # On 3.12 `tokenize` and `literal_eval` warn once per `\{`, which floods stderr.
         warnings.simplefilter("ignore")
-        own.read(_visible_tokens(data, work))
+        own.read(_visible_tokens(data, work, fstrings=True))
     builds = sorted(
         (framework, line)
         for (framework, strength), line in scan.found.items()
@@ -1505,6 +1565,8 @@ class _Walk:
         # is charged first, so at a cap the walk stops with none of the file kept.
         try:
             data = self.reader.read(full)
+            if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
+                return
             if name.endswith(".py"):
                 self._keep_facts(path, _python_facts(data, self.shadowed.for_folder(folder)))
             elif name == _LANGGRAPH:

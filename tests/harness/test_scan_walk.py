@@ -174,7 +174,7 @@ def test_a_file_the_tokenizer_rejects_is_unread_not_a_crash(
     assert "z_agent.py" in _entries(result)
     assert ("a_shape.py" in _entries(result)) != (result.unread_files == 1)
 
-    def rejects(data: bytes, work: object) -> object:
+    def rejects(data: bytes, work: object, **options: object) -> object:
         raise LookupError("a reader fault of any kind")
 
     monkeypatch.setattr(scan_walk, "_visible_tokens", rejects)
@@ -241,6 +241,29 @@ def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -
     assert _entries(result) == ["bot.py"]
     assert result.unread_files == 0
     assert result.stopped == ""
+
+
+def test_macos_metadata_files_in_an_upload_are_not_unread(tmp_path: Path) -> None:
+    _write(tmp_path, {"agent/graph.py": GRAPH})
+    (tmp_path / "agent" / "._graph.py").write_bytes(
+        b"\x00\x05\x16\x07\x00\x02\x00\x00\xff\xfe"
+    )
+
+    result = _walk(tmp_path, upload=True)
+
+    assert _entries(result) == ["agent/graph.py"]
+    assert result.unread_files == 0
+
+
+def test_a_dot_underscore_python_file_without_the_metadata_header_is_still_read(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "._graph.py").write_bytes(b"\xff\xfe not python")
+    _write(tmp_path, {"graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    assert result.unread_files == 1
 
 
 def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
@@ -3620,6 +3643,25 @@ DELEGATING_SOURCES = {
         "    return sales\n"
         "triage = Agent(name='triage', functions=[transfer_to_sales])\n"
     ),
+    "agno_team_members": (
+        "from agno.team import Team\n"
+        "team = Team(name='support', members=[researcher, writer], model=model)\n"
+    ),
+    "llamaindex_agent_workflow": (
+        "from llama_index.core.agent.workflow import AgentWorkflow\n"
+        "workflow = AgentWorkflow(agents=[research, write], root_agent=research.name)\n"
+    ),
+    "parameter_default_call": "def build(app=create_supervisor([research, math])):\n    return app\n",
+    "annotated_parameter_default_call": (
+        "def build(handoffs: list[str] = None, app: 'object' = create_swarm([a, b])) -> None:\n"
+        "    return app\n"
+    ),
+    "lambda_default_argument": (
+        "pick = lambda agent=Agent(name='t', handoffs=[a, b]): agent\n"
+    ),
+    "fstring_call": 'print(f"built {create_supervisor([research, math])!r:>10}")\n',
+    "fstring_argument": "print(f\"{Team(name='t', members=[a, b])}\")\n",
+    "nested_fstring_call": "print(f\"{f'{create_swarm([a, b])}'}\")\n",
 }
 
 NON_DELEGATING_SOURCES = {
@@ -3639,6 +3681,31 @@ NON_DELEGATING_SOURCES = {
     ),
     "transfer_defined_only": "def transfer_to_sales():\n    return 1\n",
     "named_functions": "def orchestrate(a):\n    return delegate(a)\nsupervisor(orchestrate(1))\n",
+    "team_without_members": "from agno.team import Team\nteam = Team(name='x', mode='coordinate')\n",
+    "members_on_other_calls": (
+        "group = Group(members=[alice, bob])\n"
+        "team = Team(name='x', roster=Roster(members=[alice, bob]))\n"
+    ),
+    "agents_on_other_calls": (
+        "registry = Registry(agents=[a, b])\n"
+        "workflow = AgentWorkflow.from_tools_or_functions([search], agents=None, llm=llm)\n"
+    ),
+    "team_and_workflow_words": (
+        '"""Builds a Team(members=[a, b]) or an AgentWorkflow(agents=[a, b]) later."""\n'
+        "# team = Team(members=[a, b])\n"
+        "members = [a, b]\n"
+        "agents = {'members': members, 'agents': members}\n"
+    ),
+    "annotated_parameters": (
+        "def build(handoffs: list[str] = None, sub_agents: 'list' = (), *, subagents=DEFAULT) -> list:\n"
+        "    return [handoffs]\n"
+        "def plan(pick=lambda handoffs=None: handoffs, sub_agents=None):\n"
+        "    return pick\n"
+    ),
+    "fstring_text": (
+        'print(f"create_supervisor( {name} handoffs=[x] transfer_to_{dest}(")\n'
+        "note = f\"{'create_swarm(' + name} Team(members={count}) AgentWorkflow(agents=)\"\n"
+    ),
 }
 
 
@@ -3685,6 +3752,75 @@ def test_a_generic_main_is_a_parent_only_when_it_calls_into_delegation(
             "main.py": main,
             "agents/support.py": GRAPH,
             "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == expected
+
+
+TEAM_CHILDREN = {
+    "agno": (
+        "agno\n",
+        "from agno.agent import Agent\n{name} = Agent(name='{name}', model=model)\n",
+    ),
+    "llama_index": (
+        "llama-index\n",
+        "from llama_index.core.agent.workflow import FunctionAgent\n"
+        "{name} = FunctionAgent(name='{name}', llm=llm, tools=[])\n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("framework", "constructor", "call", "expected"),
+    [
+        (
+            "agno",
+            "from agno.team import Team\n",
+            "team = Team(name='desk', members=[support, sales])\n",
+            ["main.py"],
+        ),
+        (
+            "agno",
+            "from agno.team import Team\n",
+            "team = Team(name='desk')\nteam.add(Group(members=[support, sales]))\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+        (
+            "llama_index",
+            "from llama_index.core.agent.workflow import AgentWorkflow\n",
+            "app = AgentWorkflow(agents=[support, sales], root_agent=support.name)\n",
+            ["main.py"],
+        ),
+        (
+            "llama_index",
+            "from llama_index.core.agent.workflow import AgentWorkflow\n",
+            "app = AgentWorkflow.from_tools_or_functions([support, sales], llm=llm)\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+    ],
+    ids=[
+        "agno_members",
+        "agno_no_members",
+        "llamaindex_agents",
+        "llamaindex_from_tools",
+    ],
+)
+def test_a_generic_main_on_a_team_or_agent_workflow_is_a_parent_only_when_it_passes_agents(
+    tmp_path: Path, framework: str, constructor: str, call: str, expected: list[str]
+) -> None:
+    requirements, child = TEAM_CHILDREN[framework]
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": requirements,
+            "agents/common.py": constructor,
+            "agents/support.py": child.format(name="support"),
+            "agents/sales.py": child.format(name="sales"),
+            "main.py": (
+                "from agents.common import Team, AgentWorkflow\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n" + call
+            ),
         },
     )
     assert _entries(_walk(tmp_path)) == expected

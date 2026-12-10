@@ -216,8 +216,6 @@ def test_adk_web_command_in_a_subfolder_is_saved_without_a_written_interface(tmp
         # Two apps: the build can't tell which one `adk web` serves, so it writes nothing.
         (("support_agent", "billing_agent"), ADK_WEB),
         (("",), ADK_WEB),
-        # `adk run` answers once and exits; the build writes no interface for it.
-        (("support_agent",), ["adk", "run", "support_agent"]),
         (("support_agent",), ["python", "-m", "agent_cli"]),
     ],
 )
@@ -339,8 +337,9 @@ def test_chat_interface_schema_teaches_the_supported_bridge(tmp_path, required):
     schema = server.tools[0].input_schema
     fields = schema["properties"]["runtime"]["properties"]["interface"]["properties"]
     assert "command" in fields["kind"]["enum"]
+    assert "mcp" in fields["kind"]["enum"]
     assert "websocket" in fields["kind"]["enum"]
-    assert "Generated chat supports http, callable, or command" in fields["kind"]["description"]
+    assert "Generated chat supports http, callable, command, or mcp" in fields["kind"]["description"]
     assert "JSON stdin" in fields["kind"]["description"]
     assert "require fi.alk" in fields["protocol"]["description"]
     canonical = RuntimeInterface.model_json_schema()["properties"]
@@ -640,3 +639,187 @@ def test_callable_validation_applies_only_when_setup_contract_required(tmp_path)
     assert setup_required["is_error"]
     assert "callable-entrypoint-missing" in setup_required["content"][0]["text"]
     assert not (tmp_path / "out-setup" / "contract.json").exists()
+
+
+def _langgraph_source(root, graphs: dict[str, str]):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "langgraph.json").write_text(
+        json.dumps({"graphs": graphs}), encoding="utf-8"
+    )
+    return root
+
+
+@pytest.mark.parametrize("generic", [True, False])
+def test_conversational_build_refuses_a_command_without_an_interface(tmp_path, generic):
+    import asyncio
+    from types import SimpleNamespace
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.sources import RepoSource
+    from fi.alk.harness.tools import CONTRACT_SERVER
+
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "agent.py").write_text("def respond(x): return x\n", encoding="utf-8")
+    out = tmp_path / "out"
+    stage = open_for_building(
+        None,
+        out=out,
+        source=RepoSource(name="fixture", root=src),
+        job=SimpleNamespace(metadata={"generic_harness_v1": generic}),
+    )
+    submit = stage.spec.servers[CONTRACT_SERVER].tools[0].handler
+    result = asyncio.run(
+        submit(
+            payload(
+                hard_constraints=["Never fabricate data"],
+                data_store={"kind": "none"},
+                runtime={
+                    "command": [
+                        "uv",
+                        "run",
+                        "uvicorn",
+                        "app.fast_api_app:app",
+                        "--port",
+                        "8080",
+                    ]
+                },
+            )
+        )
+    )
+    if generic:
+        assert result.get("is_error")
+        assert "missing-chat-interface" in result["content"][0]["text"]
+        assert not (out / "contract.json").exists()
+    else:
+        assert not result.get("is_error"), result["content"][0]["text"]
+        assert (out / "contract.json").exists()
+
+
+def test_conversational_build_briefs_runtime_capabilities(tmp_path):
+    from types import SimpleNamespace
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.compose_integration import runtime_capability_briefing
+    from fi.alk.harness.sources import RepoSource
+
+    src = tmp_path / "source"
+    src.mkdir()
+    stage = open_for_building(
+        None,
+        out=tmp_path / "out",
+        source=RepoSource(name="fixture", root=src),
+        job=SimpleNamespace(metadata={"generic_harness_v1": True}),
+    )
+    assert runtime_capability_briefing() in stage.spec.system_prompt
+
+
+def test_langgraph_dev_command_is_saved_without_a_written_interface(tmp_path):
+    source = _langgraph_source(tmp_path / "source", {"agent": "./agent.py:graph"})
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"command": ["langgraph", "dev", "--config", "langgraph.json"]},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert not result.get("is_error"), result["content"][0]["text"]
+    assert (out / "contract.json").exists()
+
+
+def test_langgraph_dev_with_two_graphs_and_no_model_still_needs_an_interface(tmp_path):
+    source = _langgraph_source(
+        tmp_path / "source",
+        {"agent": "./agent.py:graph", "other": "./other.py:graph"},
+    )
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={"command": ["langgraph", "dev", "--config", "langgraph.json"]},
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result.get("is_error")
+    assert "missing-chat-interface" in result["content"][0]["text"]
+    assert not (out / "contract.json").exists()
+
+
+@pytest.mark.parametrize(
+    "kind,expected_ok",
+    [
+        ("adk_one", True),
+        ("adk_two", False),
+        ("langgraph_one", True),
+        ("langgraph_two", False),
+    ],
+)
+def test_save_and_seal_agree_on_framework_servers(tmp_path, kind, expected_ok):
+    from fi.alk.harness.framework_servers import server_runtime
+
+    source = tmp_path / "source"
+    if kind == "adk_one":
+        _adk_source(source, "support_agent")
+        runtime = {"command": ADK_WEB}
+    elif kind == "adk_two":
+        _adk_source(source, "support_agent", "billing_agent")
+        runtime = {"command": ADK_WEB}
+    elif kind == "langgraph_one":
+        _langgraph_source(source, {"agent": "./agent.py:graph"})
+        runtime = {"command": ["langgraph", "dev", "--config", "langgraph.json"]}
+    else:
+        _langgraph_source(
+            source, {"agent": "./agent.py:graph", "other": "./other.py:graph"}
+        )
+        runtime = {"command": ["langgraph", "dev", "--config", "langgraph.json"]}
+
+    seal_accepts = server_runtime(source, runtime) is not None
+    save_result = accept_contract(
+        payload(data_store={"kind": "none"}, runtime=runtime),
+        tmp_path / "out",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    save_accepts = not save_result.get("is_error")
+    assert save_accepts is expected_ok
+    assert save_accepts is seal_accepts
+
+
+@pytest.mark.parametrize(
+    ("command", "include_interface"),
+    [
+        (["adk", "run", "llm_auditor"], True),
+        (["adk", "run", "llm_auditor"], False),
+        (["poetry", "run", "adk", "run", "llm_auditor"], True),
+        (["uvx", "--from", "google-adk", "adk", "run", "llm_auditor"], True),
+        (["python", "-m", "google.adk.cli", "eval", "llm_auditor"], True),
+    ],
+)
+def test_adk_run_and_eval_refused_at_contract_save(tmp_path, command, include_interface):
+    source = tmp_path / "source"
+    _adk_source(source, "llm_auditor")
+    out = tmp_path / "out"
+    runtime: dict[str, object] = {"command": command}
+    if include_interface:
+        runtime["interface"] = {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "stdin_text"},
+        }
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime=runtime,
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result.get("is_error")
+    text = result["content"][0]["text"]
+    assert "adk-interactive-cli-unsupported" in text
+    assert "adk api_server" in text
+    assert not (out / "contract.json").exists()

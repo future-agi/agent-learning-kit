@@ -2774,6 +2774,12 @@ def create_app(
             )
         return await call_next(request)
 
+    @app.middleware("http")
+    async def _stamp_ors_server_header(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-ORS-Server"] = "alk"
+        return response
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {
@@ -3014,9 +3020,14 @@ class _ServedReleases:
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
 
-        bundle = Path(request.bundle_root).resolve()
+        base = os.path.normpath(os.path.realpath(str(root)))
+        norm_bundle = os.path.normpath(os.path.realpath(request.bundle_root))
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
-        if not bundle.is_relative_to(Path(root).resolve()):
+        if norm_bundle == base:
+            bundle = Path(base)
+        elif norm_bundle.startswith(base + os.sep):
+            bundle = Path(norm_bundle)
+        else:
             raise HTTPException(
                 status_code=400, detail="bundle_root is outside the sandbox root"
             )
@@ -3054,7 +3065,7 @@ class _ServedReleases:
                 )
             try:
                 loaded = (
-                    self._lane_releases(bundle, request)
+                    self._lane_releases(bundle, Path(base), request)
                     if built
                     else self._bundle_releases(bundle, request)
                 )
@@ -3157,7 +3168,7 @@ class _ServedReleases:
         )
 
     @staticmethod
-    def _lane_releases(bundle: Path, request: ServeRequest) -> Any:
+    def _lane_releases(bundle: Path, sandbox_root: Path, request: ServeRequest) -> Any:
         import asyncio
         import tempfile
 
@@ -3173,7 +3184,7 @@ class _ServedReleases:
                 "source_missing",
                 "a built environment needs the agent's source in source/",
             )
-        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
+        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))
         # Passed only when given, so a request without secrets starts lanes exactly as before.
         secrets = {
             alias: (one.purpose.value, one.value.get_secret_value())

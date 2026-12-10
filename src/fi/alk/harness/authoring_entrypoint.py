@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 from functools import partial
+import hashlib
 import json
+import logging
 import os
 import sys
 import shutil
@@ -19,7 +21,10 @@ import threading
 import time
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .source_model import SourceModel
 
 from pydantic import ValidationError
 
@@ -168,6 +173,46 @@ def _persist_authored_scenario_count(
 
 
 CERTIFY_REPORT = "certify-report.json"
+RL_SERVE_FILE = "rl-serve.json"
+
+logger = logging.getLogger(__name__)
+
+
+def _rl_serve_inputs_ready(output: Path) -> bool:
+    """Return True when bundle manifest, contract, and tool certification exist under output."""
+    from .bundle_v2 import BUNDLE_V2_MANIFEST
+    from .certification import GenericHarnessArtifactStore
+    from .lane_releases import BUNDLE, CERTIFICATIONS
+
+    return (
+        (output / BUNDLE / BUNDLE_V2_MANIFEST).is_file()
+        and (output / BUNDLE / "contract.json").is_file()
+        and (output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION).is_file()
+    )
+
+
+def _write_rl_serve_data(output: Path, drivable: Mapping[str, str | None] | None) -> None:
+    """Write advisory pre-session rl-serve.json atomically; warn and unlink on failure."""
+    from .bundle_v2 import BundleV2Error
+    from .lane_releases import rl_serve_payload
+
+    rl_serve_path = output / RL_SERVE_FILE
+    if drivable is None or not _rl_serve_inputs_ready(output):
+        rl_serve_path.unlink(missing_ok=True)
+        return
+
+    tmp_path = output / f".{RL_SERVE_FILE}.tmp-{os.getpid()}"
+    try:
+        payload = rl_serve_payload(output, drivable)
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, rl_serve_path)
+    except (OSError, ValueError, BundleV2Error) as exc:
+        logger.warning("Could not write %s: %s", RL_SERVE_FILE, _one_line(exc))
+        tmp_path.unlink(missing_ok=True)
+        rl_serve_path.unlink(missing_ok=True)
 
 
 def _job_document(path: Path) -> dict[str, Any]:
@@ -337,10 +382,178 @@ def _drop_stale_invariants(source: Path, output: Path) -> list[str]:
     return stale
 
 
-def _prepare_source_data_invariants(job: HarnessJob, output: Path) -> list[str]:
+def _read_source_model(output: Path) -> SourceModel | None:
+    """The recorded SourceModel on disk, or None when absent or unreadable."""
+    from .certification import GenericHarnessArtifactStore
+
+    store = GenericHarnessArtifactStore(output / "generic-harness")
+    if not (store.root / store.SOURCE_MODEL).is_file():
+        return None
+    try:
+        return store.read_source_model()
+    except (OSError, ValueError):
+        return None
+
+
+def _for_agent_fix(job: HarnessJob) -> bool:
+    """Whether this certify-only job belongs to an Epoch / agent-fix run."""
+    run_request = job.metadata.get("run_request")
+    return isinstance(run_request, dict) and run_request.get("for_agent_fix") is True
+
+
+def _source_file_sha256(root: Path, relative: str) -> str | None:
+    """Hex SHA-256 of ``relative`` inside ``root``, or None if missing, symlinked, escaping, or unreadable."""
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    cursor = root
+    for part in candidate.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+    raw = root / candidate
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        return None
+    try:
+        return hashlib.sha256(resolved.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _recorded_legacy_digests(
+    output: Path, previous_model: SourceModel
+) -> dict[str, str] | None:
+    """Recorded source path -> hex SHA-256 digests for a pre-manifest bundle.
+
+    Reads all digests recorded on ``previous_model`` and every file cited in
+    ``source-data-invariants.json`` (before stale-quote pruning), regardless of extension.
+    Returns None when recorded digests are unreadable or inconsistent (fail-closed).
+    """
+    from .source_data_invariants import ARTIFACT
+
+    digests: dict[str, str] = {}
+
+    def record(path: str, digest: str) -> bool:
+        normalized = digest.strip().removeprefix("sha256:").lower()
+        if not path or not normalized:
+            return False
+        existing = digests.get(path)
+        if existing is not None and existing != normalized:
+            return False
+        digests[path] = normalized
+        return True
+
+    for item in (
+        *previous_model.migrations,
+        *previous_model.seeds,
+        *previous_model.evidence,
+    ):
+        if not record(item.path, item.digest):
+            return None
+
+    artifact = output / ARTIFACT
+    if artifact.is_file():
+        try:
+            body = json.loads(artifact.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        checks = body.get("checks")
+        if checks is not None and not isinstance(checks, list):
+            return None
+        for check in checks or ():
+            if not isinstance(check, dict):
+                continue
+            for ev in check.get("evidence") or ():
+                if not isinstance(ev, dict):
+                    continue
+                ev_path = str(ev.get("path") or "").strip()
+                ev_sha = str(ev.get("sha256") or "").strip()
+                if ev_path and ev_sha and not record(ev_path, ev_sha):
+                    return None
+    return digests
+
+
+def _source_seed_or_migration_changed(
+    source: Path, output: Path, previous_model: SourceModel | None
+) -> bool:
+    """Whether source schema, migration, seed, or (when no SQL/data seeds exist) loader files changed.
+
+    New bundles (``schema_manifest_complete=True``) compare the exact deterministic
+    ``(migrations, seeds)`` manifest from ``discover_source_schema_and_seed_evidence`` against
+    ``previous_model``. Legacy pre-manifest bundles verify every digest recorded on
+    ``previous_model`` and every file cited in ``source-data-invariants.json`` regardless of
+    extension without falsely rejecting uncited files. Fails closed on missing/corrupt
+    ``source-model.json`` or ``contract.json``, symlinks, escapes, or invalid Compose mounts.
+    """
+    from .source_discovery import discover_source_schema_and_seed_evidence
+
+    if previous_model is None:
+        return True
+    root = source.resolve()
+    contract_path = output / "contract.json"
+    try:
+        contract_dict = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(contract_dict, dict):
+        return True
+
+    if previous_model.schema_manifest_complete:
+        try:
+            current_migrations, current_seeds = (
+                discover_source_schema_and_seed_evidence(root, contract_dict)
+            )
+        except (OSError, ValueError):
+            return True
+        return (current_migrations, current_seeds) != (
+            previous_model.migrations,
+            previous_model.seeds,
+        )
+
+    recorded_digests = _recorded_legacy_digests(output, previous_model)
+    if recorded_digests is None:
+        return True
+    for rel_path, expected in sorted(recorded_digests.items()):
+        actual = _source_file_sha256(root, rel_path)
+        if actual is None or actual != expected:
+            return True
+    return False
+
+
+def _warn_only_source_invariants(
+    job: HarnessJob, source: Path, output: Path
+) -> bool:
+    """Whether certify-only is validating a candidate agent version whose world/seed DB was not modified.
+
+    When an agent patch changes prompts or business logic without modifying schema, migration,
+    or seed files, pre-existing source-data invariant violations in the assembled world or scenario
+    setup scripts are non-blocking warnings rather than certification failures; runtime startup,
+    health checks, tool contracts, chat ingress, world-door routing, scenario setup/ready, and
+    reset equivalence remain strictly enforced.
+    """
+    from .cli import source_model_is_stale
+
+    previous_model = _read_source_model(output)
+    if previous_model is None:
+        return False
+    source_changed = source_model_is_stale(output, source)
+    return (source_changed or _for_agent_fix(job)) and not _source_seed_or_migration_changed(
+        source, output, previous_model
+    )
+
+
+def _prepare_source_data_invariants(
+    job: HarnessJob, output: Path, *, allow_empty: bool = False
+) -> list[str]:
     """Reuse the environment's invariant review without asking a model for a new one."""
     from .authoring_runtime_validation import RuntimeValidationError
-    from .contract import AgentContract, is_data_free_conversation
+    from .contract import AgentContract, holds_no_business_state
     from .source_data_invariants import ARTIFACT, prune_invariant_scopes
 
     artifact = output / ARTIFACT
@@ -355,6 +568,12 @@ def _prepare_source_data_invariants(job: HarnessJob, output: Path) -> list[str]:
             for name in prune_invariant_scopes(output)
         ]
         if not json.loads(artifact.read_text(encoding="utf-8")).get("checks"):
+            if allow_empty:
+                notes.append(
+                    "source-data invariants skipped for candidate agent version: "
+                    "no saved invariant still applies to this source and suite"
+                )
+                return notes
             raise RuntimeValidationError(
                 "environment",
                 "Certify-only: no saved source-data invariant applies to the scenarios "
@@ -373,7 +592,7 @@ def _prepare_source_data_invariants(job: HarnessJob, output: Path) -> list[str]:
     in_process = bool(
         contract.data_store and contract.data_store.kind.strip().lower() == "in_process"
     )
-    if not (is_data_free_conversation(contract) or in_process):
+    if not (holds_no_business_state(contract) or in_process):
         raise RuntimeValidationError(
             "environment",
             "Certify-only: environment has no saved source-data invariant review",
@@ -502,12 +721,14 @@ def _certify_only(args: argparse.Namespace) -> int:
     output = args.output.resolve()
     bundle_output = args.bundle_output.resolve()
     report_path = output / CERTIFY_REPORT
+    rl_serve_path = output / RL_SERVE_FILE
     try:
         if args.target_secrets is not None:
             # One-shot provider credential; certify-only never uses it, so drop it before any
             # environment process starts.
             args.target_secrets.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)
+        rl_serve_path.unlink(missing_ok=True)
     except OSError as exc:
         raise RuntimeValidationError(
             "environment", f"Certify-only could not clear stale files: {_one_line(exc)}"
@@ -532,6 +753,9 @@ def _certify_only(args: argparse.Namespace) -> int:
         runtime_job = HarnessJob.model_validate_json(
             args.job.read_text(encoding="utf-8")
         )
+        warn_only_invariants = _warn_only_source_invariants(
+            runtime_job, source, output
+        )
         stale = _drop_stale_invariants(source, output)
         notes += [
             f"source-data invariant {name} dropped, it quotes a line this agent "
@@ -540,7 +764,11 @@ def _certify_only(args: argparse.Namespace) -> int:
         ]
         if stale:
             report["stale_invariants"] = stale
-        notes += _prepare_source_data_invariants(runtime_job, output)
+        notes += (
+            _prepare_source_data_invariants(runtime_job, output, allow_empty=True)
+            if warn_only_invariants
+            else _prepare_source_data_invariants(runtime_job, output)
+        )
         notes += _refresh_source_facts(runtime_job, source, output)
     except RuntimeValidationError:
         raise
@@ -554,13 +782,24 @@ def _certify_only(args: argparse.Namespace) -> int:
     async def refuse_repair(phase: str, guidance: str) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
+    invariant_warnings: list[str] = []
+    validator = (
+        partial(
+            validate_once,
+            reuse_invariants_only=True,
+            warn_on_source_invariants=True,
+            invariant_warnings=invariant_warnings,
+        )
+        if warn_only_invariants
+        else partial(validate_once, reuse_invariants_only=True)
+    )
     try:
         outcome = asyncio.run(
             validate_and_repair(
                 runtime_job,
                 source,
                 output,
-                validate=partial(validate_once, reuse_invariants_only=True),
+                validate=validator,
                 repair=refuse_repair,
                 controller=RepairController(
                     RepairBudgets(
@@ -577,6 +816,12 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(
             "environment", f"Certify-only validation failed: {_one_line(exc)}"
         ) from exc
+    if invariant_warnings:
+        report["invariant_warnings"] = sorted(
+            redact_outbound_text(warning) for warning in invariant_warnings
+        )
+        for warning in report["invariant_warnings"]:
+            print(f"certify-only: warning: {warning}", file=sys.stderr, flush=True)
     cua_cert_path = output / "generic-harness" / "cua-certification.json"
     rl_eligible = True
     rl_blocked_reason: str | None = None
@@ -616,12 +861,14 @@ def _certify_only(args: argparse.Namespace) -> int:
             getattr(args, "deadline_at", None),
             agent_document=getattr(args, "agent_document", None),
         )
+    _write_rl_serve_data(output, getattr(outcome, "drivable", outcome))
     try:
         # Written before sealing: the platform's fill gate keys on the sealed certificate.
         report_path.write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
     except OSError as exc:
+        rl_serve_path.unlink(missing_ok=True)
         _discard_certify_report(report_path)
         raise RuntimeValidationError(
             "environment",
@@ -843,7 +1090,7 @@ def _review_while_writing(
 
     Best effort: whatever it does not finish, validation reviews exactly as before."""
     from .authoring_runtime_validation import validate_once
-    from .contract import is_data_free_conversation
+    from .contract import holds_no_business_state
     from .source_data_invariants import review_while_writing, world_digest
     from .understand import load as load_contract
     from .world.snapshot import saved as world_saved
@@ -856,7 +1103,7 @@ def _review_while_writing(
         contract = load_contract(output)
         if (
             contract is None
-            or is_data_free_conversation(contract)
+            or holds_no_business_state(contract)
             or (
                 contract.data_store
                 and contract.data_store.kind.strip().lower() == "in_process"
@@ -1049,12 +1296,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         from .agent_reading import READ_AGENT
         from .reading_entry import run_reading_mode
 
-        # The reading's start line is how its start-up is timed, and nothing else in this process
-        # sets up logging, so its INFO lines would otherwise be dropped.
-        reading_log = logging.getLogger("fi.alk.harness.reading_entry")
-        reading_log.setLevel(logging.INFO)
-        if not logging.getLogger().handlers:
-            reading_log.addHandler(logging.StreamHandler())
+        # The reading's start and progress lines are how live progress and start-up are observed,
+        # and nothing else in this process sets up logging, so its INFO lines would otherwise be
+        # dropped.
+        for logger_name in ("fi.alk.harness.reading_entry", "fi.alk.harness.agent_reading"):
+            reading_log = logging.getLogger(logger_name)
+            reading_log.setLevel(logging.INFO)
+            if not logging.getLogger().handlers and not reading_log.handlers:
+                reading_log.addHandler(logging.StreamHandler())
         return run_reading_mode(
             replace(
                 READ_AGENT,
@@ -1230,6 +1479,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     reviewer.join()
             if status == 0 and validate_runtime and reviewed is None:
                 from .authoring_runtime_validation import validate_and_repair
+                from .understand import load as load_contract
 
                 _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
@@ -1237,7 +1487,27 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
-                asyncio.run(
+                if (
+                    args.await_harness
+                    and runtime_job.metadata.get("generic_harness_v1") is True
+                    and runtime_job.source.kind is not SourceKind.PROVIDER
+                ):
+                    try:
+                        contract = load_contract(args.output.resolve())
+                    except (OSError, ValueError):
+                        contract = None  # full validation reports an unreadable contract, as before
+                    if contract is not None and contract.modality != "voice":
+                        # The conversation's harness replaces _auto, so its runtime_readiness stage — the
+                        # only place a wrong connection declaration may be repaired — must run here,
+                        # before certification.
+                        asyncio.run(
+                            runtime_readiness(
+                                runtime_job,
+                                args.source.resolve(),
+                                args.output.resolve(),
+                            )
+                        )
+                outcome = asyncio.run(
                     validate_and_repair(
                         runtime_job,
                         args.source.resolve(),
@@ -1247,6 +1517,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 )
                 # A fresh build shows each case's verdict from the live runtime it was just played on.
                 _prove_scenarios(args.output.resolve(), None, stage="build")
+                _write_rl_serve_data(
+                    args.output.resolve(), getattr(outcome, "drivable", outcome)
+                )
         finally:
             if previous_profile_path is None:
                 os.environ.pop(PROVIDER_IMPORT_PROFILE_PATH_ENV, None)

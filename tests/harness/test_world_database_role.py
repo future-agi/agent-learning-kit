@@ -1007,6 +1007,53 @@ def test_a_migration_that_needs_a_superuser_says_where_the_statement_belongs(tmp
     assert said.count("seed/seed_failed") == 1
 
 
+def test_a_world_seed_run_as_the_login_keeps_its_typed_diagnostics(tmp_path: Path, monkeypatch):
+    from fi.alk.harness.authoring_runtime_validation import _needs_runtime_plan_repair
+    from fi.alk.harness.diagnostics import DiagnosticLocation, HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="world_ir",
+        code="required_value_missing",
+        message="required value missing",
+        location=DiagnosticLocation(table="refills", column="refill_id"),
+    )
+
+    def apply(engine, path, **kw):
+        raise pr.ProcessRuntimeError(
+            "seed",
+            "seed_failed",
+            "generic_world_import_failed: semantic world import failed: "
+            "required_value_missing at refills.refill_id",
+            process=kw["process_name"],
+            domain=pr.FailureDomain.ENVIRONMENT,
+            diagnostics=(diagnostic,),
+        )
+
+    monkeypatch.setattr(pr, "apply_seed_file", apply)
+    store = SimpleNamespace(migrations=[], seed_files=["world.sqlite"])
+
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr.apply_store_seed(
+            store,
+            engine=pr.ManagedEngine.POSTGRES,
+            bundle_dir=tmp_path,
+            port=5432,
+            dbname="b",
+            credentials=pr.EngineCredentials("harness", "pw"),
+            process_name="db",
+            sync_run=None,
+            migration_credentials=pr.EngineCredentials(pr.MIGRATOR_ROLE, "pw"),
+        )
+
+    assert raised.value.diagnostics == (diagnostic,)
+    assert not _needs_runtime_plan_repair(raised.value.diagnostics)
+    said = str(raised.value)
+    assert said.count("seed/seed_failed") == 1
+    assert "world.sqlite: " in said and "refills.refill_id" in said
+
+
 def _migrated(migration: str, seed: str, *, alk_table: bool = False, adopt: bool = True):
     """A baseline whose migrations ran as the migrations login and whose seed ran as the superuser; the check, and a
     runner for each login."""
@@ -1690,6 +1737,92 @@ def test_with_one_fixed_user_a_reset_suspends_the_world_s_triggers_and_refuses_o
     assert [row["name"] for row in store.table("riders")] == ["ada"]
     with psycopg.connect(superuser, autocommit=True) as connection:
         assert connection.execute("SELECT count(*) FROM audit.ran_as").fetchone() == (0,)
+
+
+def test_replica_trigger_guard_scopes_all_customer_schemas_and_formats_schema_prefix() -> None:
+    """Unit check (no live Postgres needed): `_TRIGGERS_FIRING_ANYWAY` inspects all customer
+    schemas and `_restore_as_admin` / `_restore_as_role_itself` report custom-schema triggers
+    qualified as `schema.table.trigger` while keeping `public` triggers as `table.trigger`."""
+    from fi.alk.harness.world.stores import Snapshot, StoreError
+    from fi.alk.harness.world.stores.postgres import _TRIGGERS_FIRING_ANYWAY, AttachedPostgresStore
+
+    assert "n.nspname = 'public'" not in _TRIGGERS_FIRING_ANYWAY
+    assert "n.nspname NOT IN ('pg_catalog', 'information_schema')" in _TRIGGERS_FIRING_ANYWAY
+    assert "SELECT n.nspname, c.relname, t.tgname" in _TRIGGERS_FIRING_ANYWAY
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[str, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[str, ...]]:
+            return self._rows
+
+    class _FakeConn:
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> _FakeCursor:
+            if sql == _TRIGGERS_FIRING_ANYWAY:
+                return _FakeCursor(
+                    [("planner_internal", "events", "always_fire"), ("public", "riders", "noted")]
+                )
+            return _FakeCursor([("planner_internal", "events"), ("public", "riders")])
+
+    store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=False)
+    store._admin_connect = lambda: _FakeConn()  # type: ignore[method-assign]
+    store._reset_tables = lambda _c: [("planner_internal", "events"), ("public", "riders")]  # type: ignore[method-assign]
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire, riders\.noted"):
+        store._restore_as_admin(Snapshot())
+
+    role_store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=True)
+    role_store._reader_connect = lambda writable=False: _FakeConn()  # type: ignore[method-assign]
+    role_store._reset_tables = lambda _c: [("planner_internal", "events")]  # type: ignore[method-assign]
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        role_store._restore_as_role_itself(Snapshot())
+
+
+@real_postgres
+def test_custom_schema_always_trigger_refuses_reset(door_worlds, monkeypatch) -> None:
+    """Real Postgres check: an ENABLE ALWAYS trigger on a table in a custom schema refuses
+    reset in both PER_USER and FIXED_USER modes, naming `schema.table.trigger`."""
+    from fi.alk.harness import privilege
+    from fi.alk.harness.world.stores import StoreError
+    from fi.alk.harness.world.stores.postgres import attached_world_store
+
+    superuser, world, _door, _reset = door_worlds(True)
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        connection.execute(
+            "CREATE SCHEMA planner_internal; "
+            "CREATE TABLE planner_internal.events (id serial PRIMARY KEY, note text); "
+            "CREATE FUNCTION planner_internal.noop() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN NEW; END $$; "
+            "CREATE TRIGGER always_fire AFTER INSERT ON planner_internal.events "
+            "FOR EACH ROW EXECUTE FUNCTION planner_internal.noop(); "
+            "ALTER TABLE planner_internal.events ENABLE ALWAYS TRIGGER always_fire; "
+            "GRANT USAGE ON SCHEMA planner_internal TO PUBLIC; "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA planner_internal TO PUBLIC;"
+        )
+
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.FIXED_USER)
+    admin_store = attached_world_store(SimpleNamespace(address=superuser, tool_address=None))
+    admin_snap = admin_store.freeze()
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        admin_store.restore(admin_snap)
+
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER)
+    endpoint = SimpleNamespace(
+        address=superuser,
+        tool_address=world,
+        store_address=door_worlds.store_url,
+        log_address=door_worlds.log_url,
+    )
+    role_store = attached_world_store(endpoint)
+    role_snap = role_store.freeze()
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        role_store.restore(role_snap)
 
 
 @real_postgres
@@ -3424,10 +3557,47 @@ def test_a_world_s_role_reads_the_trial_faults_the_runner_wrote(worlds, monkeypa
         """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
         "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
     )
+    conn = connect(0, "w0")
     monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
-    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", connect(0, "w0"))
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", conn)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+    finally:
+        conn.close()
 
-    assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+
+@real_postgres
+def test_a_world_s_role_reopens_its_faults_connection_after_backend_termination(worlds, monkeypatch):
+    """When a world reset terminates the proxy's cached faults connection with AdminShutdown, the next read
+    reopens it and succeeds instead of holding writes with faults_unknown."""
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy
+    from fi.alk.harness.world_door import TRIAL_FAULTS_DDL
+
+    connect, _reset, _baseline = worlds
+    _as_superuser("w0", TRIAL_FAULTS_DDL)
+    _as_superuser(
+        "w0",
+        "INSERT INTO _alk_trial_faults (id, faults) VALUES "
+        """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
+        "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
+    )
+    first = connect(0, "w0")
+    second = connect(0, "w0")
+    monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", first)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        _as_superuser("postgres", f"SELECT pg_terminate_backend({first.info.backend_pid})")
+        monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: second)
+
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        assert first.closed
+        assert tool_trace_proxy._FAULTS_CONNECTION is second
+    finally:
+        first.close()
+        second.close()
 
 
 @real_postgres

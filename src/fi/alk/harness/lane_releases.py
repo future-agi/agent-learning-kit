@@ -88,13 +88,13 @@ from .chat_call_runner import (
 )
 from .contract import AgentContract
 from .episode_customer import CustomerTimeout
-from .episode_driver import Episode, PublicTool
+from .episode_driver import Episode, PublicTool, default_step_limit
 from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
 from .hosted_scheduler import NoWorldsAvailable, WorldPool
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
-from .ors_adapter import OrsError
+from .ors_adapter import OrsError, ors_tools_response
 from .process_runtime import (
     AgentProcess,
     EnvironmentRuntime,
@@ -612,10 +612,7 @@ class LaneReleases(Served):
         drivable = drivable_tools(contract, report, endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
         proofs = load_shown_proofs(root)
-        unserved: dict[str, str] = {}
-        for key, scenario in scenarios.items():
-            if why := _unplayable(proofs.get(key), scenario, drivable):
-                unserved[key] = why
+        unserved = _classify_unserved_from(scenarios, proofs, drivable)
         if roster is None:
             split = plan(
                 [Task(key, category(one.use_case)) for key, one in scenarios.items()],
@@ -1043,6 +1040,8 @@ class LaneReleases(Served):
                 catalogue=built.tools,
                 customer=customer,
                 speech_tool=speech or SPEECH_TOOL,
+                step_limit=default_step_limit(scenario.max_turns),
+                turn_limit=max(1, scenario.max_turns) if customer is not None else None,
                 release=lease.release,
             )
         except (
@@ -1299,3 +1298,37 @@ def _unplayable(
         if stuck
         else ""
     )
+
+
+def _classify_unserved_from(
+    scenarios: Mapping[str, Scenario],
+    proofs: Mapping[str, Mapping[str, Any]],
+    drivable: Mapping[str, str | None],
+) -> dict[str, str]:
+    unserved: dict[str, str] = {}
+    for key, scenario in scenarios.items():
+        if why := _unplayable(proofs.get(key), scenario, drivable):
+            unserved[key] = why
+    return unserved
+
+
+def _published_tools_from(contract: AgentContract, drivable: Mapping[str, str | None]) -> dict[str, Any]:
+    catalogue = _LaneCatalogue(contract, drivable, speaks=False)
+    return {
+        "tools": ors_tools_response(catalogue.published())["tools"],
+        "speech_tool": speech_tool_name(contract.tool_names()),
+    }
+
+
+def rl_serve_payload(root: Path, drivable: Mapping[str, str | None]) -> dict[str, Any]:
+    """Build the pre-session ``rl-serve.json`` payload from ``root`` and a live ``drivable`` map."""
+    manifest = load_bundle_v2(root / BUNDLE)
+    contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+    scenarios = {proof_key(one): one for one in load_scenarios(root)}
+    proofs = load_shown_proofs(root)
+    return {
+        "version": 1,
+        "bundle_digest": manifest.digest,
+        "unserved": _classify_unserved_from(scenarios, proofs, drivable),
+        "published_tools": _published_tools_from(contract, drivable),
+    }

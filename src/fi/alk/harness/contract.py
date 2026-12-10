@@ -197,19 +197,36 @@ def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
 
 def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
     """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
-    can never fill; authoring, save and repair refuse it."""
+    can never fill or places a placeholder outside URL path segments and query values; authoring,
+    save and repair refuse it."""
     interface = runtime.interface if runtime else None
     if interface is None or interface.kind != "http":
         return None
     unfillable = _unfillable_placeholders(interface)
-    if not unfillable:
-        return None
-    return (
-        "runtime_http_request_unknown_placeholders: "
-        + ", ".join(sorted(unfillable))
-        + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
-        "{{new_message_content}} or {{thread_id}}."
-    )
+    if unfillable:
+        return (
+            "runtime_http_request_unknown_placeholders: "
+            + ", ".join(sorted(unfillable))
+            + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+            "{{new_message_content}} or {{thread_id}}."
+        )
+    from urllib.parse import urljoin
+
+    from fi.simulate.agent.wrappers.http import _render_endpoint_path
+
+    paths = [interface.path, *(setup.path for setup in interface.setup_requests)]
+    for path in paths:
+        names = _runtime_template_names(path)
+        if not names:
+            continue
+        try:
+            _render_endpoint_path(
+                urljoin("http://alk-runtime.invalid/", path.lstrip("/")),
+                {name: "x" for name in names},
+            )
+        except ValueError:
+            return f"runtime_http_path_placeholder_position_invalid: {path}"
+    return None
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -1329,8 +1346,33 @@ class RuntimeToolService(BaseModel):
     )
     url_environment: str = Field(
         pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
-        description="The environment variable the agent reads the tools server's base URL from.",
+        description="The environment variable the agent reads the tools server's URL from; ALK sets it to the tool proxy's address plus url_path.",
     )
+    url_path: str = Field(
+        default="",
+        max_length=256,
+        pattern=r"^((/[A-Za-z0-9._~-]+)+/?)?$",
+        description="The path the source's own default value of url_environment carries after its origin, "
+        'copied from that default (e.g. MCP_SERVER_URL=http://localhost:8001/mcp -> "/mcp"). Empty when the '
+        "default is a bare origin or the client appends its own path.",
+    )
+
+    @field_validator("url_path")
+    @classmethod
+    def _validate_url_path(cls, value: str) -> str:
+        if not value:
+            return value
+        segments = [seg for seg in value.split("/") if seg]
+        if any(seg in {".", ".."} for seg in segments) or segments[0] == "w":
+            raise ValueError("runtime_tool_service_url_path_invalid")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_url_path(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if not data.get("url_path"):
+            data.pop("url_path", None)
+        return data
 
 
 class Runtime(BaseModel):
@@ -1341,13 +1383,16 @@ class Runtime(BaseModel):
     language: str = Field(
         default="",
         description="Source language. Native process supports Python, Bun or Node. Bun needs "
-        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
-        "and that exact Bun version in the image. Node supports npm (package-lock.json with "
-        "packageManager npm@x.y.z) and pnpm (pnpm-lock.yaml, optionally inside a single "
-        "workspace package selected via runtime.workdir); yarn and bare workspace roots are "
-        "refused. Node installs without lifecycle scripts and runs on the image's Node 22 "
-        "whatever version the source asks for. Node supports node (including node --import tsx), "
-        "npx tsx, and pnpm exec tsx commands; Bun needs a command starting with bun.",
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb, "
+        "that exact Bun version in the image, and a command starting with bun. Node "
+        "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
+        "holds the package's package.json, and either that folder or its workspace root holds "
+        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); packageManager "
+        "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
+        "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
+        "whatever version the source asks for, and supports node (including node --import tsx), "
+        "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
+        "and pnpm exec tsx).",
     )
     version: str = ""
     install: str = Field(
@@ -1394,8 +1439,20 @@ class Runtime(BaseModel):
         ),
     )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
-    config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
-    directories: list[str] = Field(default_factory=list)
+    config_files: dict[str, RuntimeConfigFile] = Field(
+        default_factory=dict,
+        description=(
+            "Repository-relative dotenv paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/.env" when runtime.workdir is "backend".'
+        ),
+    )
+    directories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Repository-relative directory paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/data" when runtime.workdir is "backend".'
+        ),
+    )
     dockerfile: str = ""
     # For repositories without container metadata, this is an argv vector for the submitted
     # process. It is optional when one conventional entrypoint can be proven from source.
@@ -1545,6 +1602,11 @@ class Runtime(BaseModel):
                 )
         if self.execution == "native" and (self.compose_file or self.service):
             raise ValueError("runtime_selection_conflict: native cannot select Compose")
+        if self.execution == "native" and self.dockerfile:
+            raise ValueError(
+                "runtime_selection_conflict: native cannot select a Dockerfile; "
+                "leave dockerfile empty, the process runs command"
+            )
         if self.execution == "native" and not self.command:
             raise ValueError(
                 "runtime_native_command_missing: explicit native selection needs command"
@@ -1616,6 +1678,11 @@ class Runtime(BaseModel):
 
 
 def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
+    if runtime and runtime.command:
+        from .framework_servers import adk_cli_chat_problem
+
+        if problem := adk_cli_chat_problem(list(runtime.command)):
+            return problem
     interface = runtime.interface if runtime else None
     if interface and (
         interface.kind == "http"
@@ -1644,6 +1711,35 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     )
 
 
+# Runtime connections reached with supplied credentials; no seam inside the sandbox to configure.
+RUNTIME_CONNECTION_KINDS = frozenset({"transport", "inference"})
+# Fields on Reached that satisfy the runtime-dependency compiler connection seam check.
+RUNTIME_DEPENDENCY_SEAM_FIELDS = ("dsn_env", "host", "config_key", "loader_module")
+
+
+def is_runtime_connection_kind(kind: Any) -> bool:
+    return str(kind or "").strip().lower() in RUNTIME_CONNECTION_KINDS
+
+
+def dependency_needs_connection_seam(
+    dependency: Dependency | collections.abc.Mapping[str, Any],
+) -> bool:
+    """Whether a runtime dependency declares an engine requiring a local connection seam."""
+    if isinstance(dependency, Dependency):
+        engine = dependency.engine
+        kind = dependency.kind
+        reached = dependency.reached
+        has_seam = any(
+            getattr(reached, field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS
+        )
+    else:
+        engine = dependency.get("engine")
+        kind = dependency.get("kind")
+        reached = dependency.get("reached") or {}
+        has_seam = any(reached.get(field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS)
+    return bool(engine) and not is_runtime_connection_kind(kind) and not has_seam
+
+
 class Dependency(BaseModel):
     """Something the agent reaches for that has to exist before it can work.
 
@@ -1666,6 +1762,12 @@ class Dependency(BaseModel):
 
     def provisionable(self) -> bool:
         return bool(self.engine) and self.reached.has_seam()
+
+    def is_runtime_connection(self) -> bool:
+        return is_runtime_connection_kind(self.kind)
+
+    def needs_connection_seam(self) -> bool:
+        return dependency_needs_connection_seam(self)
 
 
 def _sampled(environment: Any, keep: int) -> tuple[Any, str]:
@@ -1692,7 +1794,8 @@ def _reached(one: Dependency) -> str:
     if not one.engine and not one.reached.has_seam():
         return ""
     said: list[str] = []
-    if one.engine:
+    runtime_connection = one.is_runtime_connection()
+    if one.engine and not runtime_connection:
         said.append(f"stand up {one.engine}{' ' + one.version if one.version else ''}")
     where = one.reached
     if where.loader_module or where.loader_function:
@@ -1718,7 +1821,7 @@ def _reached(one: Dependency) -> str:
     ]
     if expected:
         said.append("build it to match " + ", ".join(expected))
-    if one.engine and not where.has_seam():
+    if one.engine and not runtime_connection and not where.has_seam():
         said.append("NO CONFIGURATION SEAM RECORDED")
     return "; ".join(said)
 
@@ -2129,7 +2232,8 @@ class AgentContract(BaseModel):
             parts.append(
                 "RUNTIME CONNECTIONS (not business-world state; do not rebuild):\n"
                 + "\n".join(
-                    f"  {one.name}: {one.what} {_reached(one)}"
+                    f"  {one.name}: {one.what}"
+                    + (f" {_reached(one)}" if _reached(one) else "")
                     for one in self.runtime_dependencies
                 )
             )
@@ -2593,6 +2697,13 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
 
     Callers must also inspect the actual world; this claim alone is not a runtime exemption.
     """
+    return bool(contract.conversational and holds_no_business_state(contract))
+
+
+def holds_no_business_state(contract: AgentContract) -> bool:
+    """Whether the contract names no tool, dependency, schema, base data or data store: nothing a world could
+    hold for the agent, whether or not it converses (a crew that turns one request into a file is not
+    conversational, and has no more state than a chat agent)."""
     store = (
         contract.data_store.model_dump(exclude_defaults=True)
         if contract.data_store
@@ -2600,16 +2711,13 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
     )
     if store.get("kind") in {"", "none", "in_process"}:
         store.pop("kind", None)
-    return bool(
-        contract.conversational
-        and not (
-            contract.tools
-            or contract.tool_entrypoints
-            or contract.dependencies
-            or contract.data_schema
-            or contract.base_environment
-            or store
-        )
+    return not (
+        contract.tools
+        or contract.tool_entrypoints
+        or contract.dependencies
+        or contract.data_schema
+        or contract.base_environment
+        or store
     )
 
 

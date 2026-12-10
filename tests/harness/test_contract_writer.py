@@ -1552,6 +1552,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "installs the platform's seed, a reading's saved contract, as written; a reading from "
         "before the cleaner stays as written (a named limit), and every send cleans again",
     ),
+    ("fi.alk.harness.seed_contract", "use_seed", "after_contract"): (
+        1,
+        "records the source model (generic-harness/source-model.json) after seeding the contract; "
+        + _TEMP_COMPOSE,
+    ),
     # A composition's chat workspace is laid out from sealed release archives: the files are
     # copied as the releases hold them (contract.json among them), never written anew.
     ("fi.alk.harness.composition_edit", "_lay_out", "shutil.copytree"): (
@@ -1650,6 +1655,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "prune_invariant_scopes",
     ): (1, _READS + " (the invariants file)"),
     (
+        "fi.alk.harness.authoring_entrypoint",
+        "_source_seed_or_migration_changed",
+        "discover_source_schema_and_seed_evidence",
+    ): (1, _READS + "; reads the agent's schema/seed manifest; " + _TEMP_COMPOSE),
+    (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
         "_write_generic_certificate",
@@ -1659,7 +1669,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "_validate_and_repair",
         "_seal_soft_cua_outcome",
     ): (
-        5,
+        2,
         _READS
         + " (seals eval-only soft-failure certificates/manifest metadata; writes no contract.json)",
     ),
@@ -2073,11 +2083,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
-        "validate",
-    ): (2, "calls its nested validate, which runs validate_once (listed above)"),
-    (
-        "fi.alk.harness.authoring_runtime_validation",
-        "_validate_and_repair",
         "write_scenarios",
     ): (1, "writes the scenario folders (folder.write_folder and write_index)"),
     (
@@ -2094,6 +2099,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "_validate_and_repair.repair",
         "_scenarios",
     ): (1, "the scenario stage (cli._scenarios), which writes the scenario folders"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair.repair",
+        "_understand",
+    ): (
+        1,
+        "the understand stage (cli._understand), which saves the contract through write_contract "
+        "and records source-model.json via after_contract; " + _TEMP_COMPOSE,
+    ),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair.repair",
