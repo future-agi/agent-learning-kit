@@ -919,3 +919,73 @@ def test_fork_clears_episode_log_snapshot_so_forked_session_does_not_serve_paren
     forked_log = client.get("/episode_log", headers={"X-Session-ID": sid})
     assert forked_log.status_code == 200
     assert forked_log.json() == {"rows": [{"tool": "forked_action", "ok": True}]}
+
+
+def test_fork_clears_trial_door_episode_log_snapshot_so_forked_session_reads_new_log() -> None:
+    """Forking a finished session also clears `door.episode_log_snapshot` on trial doors."""
+
+    class _BranchLog:
+        def __init__(self) -> None:
+            self._rows = [{"tool": "parent_action", "ok": True}]
+
+        def rows(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _TrialDoor:
+        def __init__(self) -> None:
+            self.log = _BranchLog()
+            self.sub_goal_reasons: dict[str, str] | None = {"rule_a": "parent reason"}
+            self.episode_log_snapshot: dict[str, Any] | None = None
+
+    class _ForkableTrialEpisode(Episode):
+        def checkpoint(self, *, label: str = "") -> dict[str, Any]:
+            return {"checkpoint_id": "ckpt-1", "label": label}
+
+        def fork(self, checkpoint_id: str) -> dict[str, Any]:
+            if checkpoint_id != "ckpt-1":
+                raise KeyError(checkpoint_id)
+            self.door.log._rows = [{"tool": "forked_action", "ok": True}]
+            self.door.sub_goal_reasons = None
+            return {"checkpoint_id": checkpoint_id, "step_count": 0}
+
+    class _ForkableTrialReleases(_Releases):
+        def __init__(self, decision: Decision | None = None) -> None:
+            super().__init__(decision)
+            self.trial_door = _TrialDoor()
+
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.__class__ = _ForkableTrialEpisode
+            opened.door = self.trial_door
+            return opened
+
+        def grade(self, episode):
+            episode.door.episode_log_snapshot = {
+                "rows": episode.door.log.rows(),
+                "sub_goal_reasons": dict(episode.door.sub_goal_reasons or {}),
+            }
+            return self.decision
+
+    releases = _ForkableTrialReleases(Decision(status=Status.FAILED, sub_goals={"rule_a": False}))
+    client = _client(releases)
+    sid = _open(client)
+    ckpt = client.post("/retail-returns/checkpoint", json={"label": "start"}, headers={"X-Session-ID": sid})
+    assert ckpt.status_code == 200
+
+    _finish(client, sid)
+    assert releases.trial_door.episode_log_snapshot == {
+        "rows": [{"tool": "parent_action", "ok": True}],
+        "sub_goal_reasons": {"rule_a": "parent reason"},
+    }
+
+    forked = client.post(
+        "/retail-returns/fork",
+        json={"checkpoint_id": "ckpt-1"},
+        headers={"X-Session-ID": sid},
+    )
+    assert forked.status_code == 200
+    assert releases.trial_door.episode_log_snapshot is None
+
+    forked_log = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert forked_log.status_code == 200
+    assert forked_log.json() == {"rows": [{"tool": "forked_action", "ok": True}]}
