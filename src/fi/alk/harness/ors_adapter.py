@@ -34,6 +34,7 @@ What the spec gives us, and what it does not:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -62,6 +63,8 @@ SESSION_IDLE_ENV = "ALK_RL_SESSION_IDLE_SECONDS"
 EXPIRED_REMEMBERED = 1024
 # Responses above this are split across `chunk` events before `end`.
 CHUNK_BYTES = 4096
+
+logger = logging.getLogger(__name__)
 
 # Our extension, named so it is obviously not the standard's.
 GRADING_FIELD = "futureagi_grading"
@@ -545,7 +548,12 @@ def ping(store: SessionStore, sid: str | None) -> dict[str, Any]:
 
 def _read_episode_log(episode: Episode) -> dict[str, Any]:
     door = getattr(episode, "door", None)
+    cached = getattr(door, "episode_log_snapshot", None)
+    if isinstance(cached, Mapping):
+        return dict(cached)
     log = getattr(door, "log", None)
+    if log is None:
+        log = getattr(getattr(door, "door", None), "log", None)
     rows = (
         [dict(row) if isinstance(row, Mapping) else row for row in log.rows()]
         if log is not None and hasattr(log, "rows")
@@ -556,6 +564,22 @@ def _read_episode_log(episode: Episode) -> dict[str, Any]:
     if isinstance(reasons, Mapping):
         out["sub_goal_reasons"] = dict(reasons)
     return out
+
+
+def snapshot_episode_log(episode: Episode) -> dict[str, Any]:
+    """Read `/episode_log` safely for terminal-time snapshots, never failing the terminal call."""
+    try:
+        return _read_episode_log(episode)
+    except Exception:
+        logger.exception(
+            "failed to snapshot episode log for %s",
+            getattr(episode, "episode_id", None),
+        )
+        out: dict[str, Any] = {"rows": []}
+        reasons = getattr(getattr(episode, "door", None), "sub_goal_reasons", None)
+        if isinstance(reasons, Mapping):
+            out["sub_goal_reasons"] = dict(reasons)
+        return out
 
 
 def episode_log(store: SessionStore, sid: str | None) -> dict[str, Any]:
@@ -884,7 +908,7 @@ def _finish(
     ended = episode.freeze().end_reason
     decision = grade(episode) or _UNGRADED
     session.finished = True
-    session.episode_log_snapshot = _read_episode_log(episode)
+    session.episode_log_snapshot = snapshot_episode_log(episode)
     return terminal_output(
         decision,
         blocks,

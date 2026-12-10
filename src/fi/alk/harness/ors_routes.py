@@ -460,6 +460,9 @@ def ors_router(
                 raise HTTPException(status_code=404, detail=f"unknown checkpoint: {exc}") from exc
             session.finished = False
             session.episode_log_snapshot = None
+            door = getattr(episode, "door", None)
+            if hasattr(door, "episode_log_snapshot"):
+                door.episode_log_snapshot = None
             session.results.clear()
             session.requests.clear()
             return result

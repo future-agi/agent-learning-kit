@@ -94,7 +94,7 @@ from .hosted_entrypoint import ProcessWorldFactory
 from .hosted_scheduler import NoWorldsAvailable, WorldPool
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
-from .ors_adapter import OrsError, ors_tools_response
+from .ors_adapter import OrsError, ors_tools_response, snapshot_episode_log
 from .process_runtime import (
     AgentProcess,
     EnvironmentRuntime,
@@ -1249,6 +1249,7 @@ class LaneReleases(Served):
             )
         else:
             decision = grade_trial(episode, self._judge, self._joint_judge)
+        trial.episode_log_snapshot = snapshot_episode_log(episode)
         episode.close()
         return decision
 

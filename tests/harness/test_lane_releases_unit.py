@@ -257,3 +257,73 @@ def test_lane_trial_marks_user_built_and_records_train_sub_goal_reasons():
         )
         grade_trial(ep, _fail_judge, None)
         assert trial.sub_goal_reasons == expected
+
+
+def test_lane_releases_grade_snapshots_log_before_closing_lane():
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.episode_driver import Episode
+    from fi.alk.harness.lane_releases import LaneReleases, _LaneTrial
+    from fi.alk.harness.ors_adapter import snapshot_episode_log
+    from fi.alk.harness.scenarios import Scenario
+
+    closed = False
+
+    class _LaneLog:
+        def rows(self):
+            if closed:
+                raise RuntimeError("lane was already released and reset")
+            return [{"tool": "refund", "ok": True, "outcome": "committed"}]
+
+    class _FakeDoor:
+        log = _LaneLog()
+
+        def events(self, *_args, **_kwargs):
+            return []
+
+    class _FakeWorld:
+        calls = [SimpleNamespace(name="refund", arguments={}, result={}, ok=True, error=None)]
+
+    scenario = Scenario(key="k1", name="k1", instruction="do x", sub_goals=["rule_a"])
+    catalogue = Catalogue(sub_goals=[SubGoal(name="rule_a", what="did x", judged="did x?")])
+    lease = SimpleNamespace(held=True)
+    trial = _LaneTrial(
+        scenario,
+        _FakeWorld(),
+        catalogue,
+        None,
+        {"task": "k1", "split": "train"},
+        door=lambda _faults: _FakeDoor(),
+        methods={},
+        lease=lease,
+        secrets={},
+    )
+
+    async def _fail_judge(_goal, _world, _calls, *, messages=(), scenario=None):
+        return False, "missed the policy step"
+
+    def _on_close():
+        nonlocal closed
+        closed = True
+        lease.held = False
+
+    ep = Episode(
+        episode_id="ep1",
+        prompt="hi",
+        door=trial,  # type: ignore[arg-type]
+        catalogue=SimpleNamespace(published=lambda: (), world_action=lambda t: t, effect=lambda t: ""),
+        customer=None,
+        speech_tool="say",
+        step_limit=5,
+        release=_on_close,
+    )
+    releases = object.__new__(LaneReleases)
+    releases._judge = _fail_judge
+    releases._joint_judge = None
+
+    releases.grade(ep)
+    assert closed is True
+    assert trial.episode_log_snapshot == {
+        "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
+        "sub_goal_reasons": {"rule_a": "missed the policy step"},
+    }
+    assert snapshot_episode_log(ep) == trial.episode_log_snapshot

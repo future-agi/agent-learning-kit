@@ -180,6 +180,7 @@ class _Trial:
         self.door = chat_door(world, None, {}, self.faults) if door is None else door(self.faults)
         self.user_built = bool(user_built)
         self.sub_goal_reasons: dict[str, str] | None = None
+        self.episode_log_snapshot: dict[str, Any] | None = None
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
         self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 

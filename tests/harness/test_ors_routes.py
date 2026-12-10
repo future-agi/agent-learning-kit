@@ -829,3 +829,93 @@ def test_slow_episode_log_does_not_block_concurrent_requests() -> None:
             assert ping_resp.json() == {"status": "ok"}
 
     asyncio.run(_run())
+
+
+def test_terminal_call_succeeds_and_keeps_reward_when_episode_log_read_fails(caplog) -> None:
+    """A failing log read in `_finish` must not fail the terminal call or drop the reward."""
+    import logging
+
+    class _BrokenLog:
+        def rows(self) -> list[dict[str, Any]]:
+            raise RuntimeError("pg read failed")
+
+    class _DoorWithBrokenLog:
+        log = _BrokenLog()
+        sub_goal_reasons = {"rule_a": "missed step"}
+
+    class _ReleasesWithBrokenLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithBrokenLog()
+            return opened
+
+    client = _client(_ReleasesWithBrokenLog(Decision(status=Status.PASSED)))
+    sid = _open(client)
+    with caplog.at_level(logging.ERROR):
+        finished = _finish(client, sid)
+
+    assert finished["output"]["finished"] is True
+    assert finished["output"]["reward"] == 1.0
+    assert any("failed to snapshot episode log" in rec.message for rec in caplog.records)
+
+    log_resp = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert log_resp.status_code == 200
+    assert log_resp.json() == {"rows": [], "sub_goal_reasons": {"rule_a": "missed step"}}
+
+
+def test_fork_clears_episode_log_snapshot_so_forked_session_does_not_serve_parent_log() -> None:
+    """Forking a finished session clears the frozen snapshot so `/episode_log` reflects the new branch."""
+
+    class _BranchLog:
+        def __init__(self) -> None:
+            self._rows = [{"tool": "parent_action", "ok": True}]
+
+        def rows(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _BranchDoor:
+        def __init__(self) -> None:
+            self.log = _BranchLog()
+            self.sub_goal_reasons = {"rule_a": "parent reason"}
+
+    class _ForkableEpisode(Episode):
+        def checkpoint(self, *, label: str = "") -> dict[str, Any]:
+            return {"checkpoint_id": "ckpt-1", "label": label}
+
+        def fork(self, checkpoint_id: str) -> dict[str, Any]:
+            if checkpoint_id != "ckpt-1":
+                raise KeyError(checkpoint_id)
+            self.door.log._rows = [{"tool": "forked_action", "ok": True}]
+            self.door.sub_goal_reasons = None
+            return {"checkpoint_id": checkpoint_id, "step_count": 0}
+
+    class _ForkableReleases(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.__class__ = _ForkableEpisode
+            opened.door = _BranchDoor()
+            return opened
+
+    client = _client(_ForkableReleases(Decision(status=Status.FAILED, sub_goals={"rule_a": False})))
+    sid = _open(client)
+    ckpt = client.post("/retail-returns/checkpoint", json={"label": "start"}, headers={"X-Session-ID": sid})
+    assert ckpt.status_code == 200
+
+    _finish(client, sid)
+    parent_log = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert parent_log.status_code == 200
+    assert parent_log.json() == {
+        "rows": [{"tool": "parent_action", "ok": True}],
+        "sub_goal_reasons": {"rule_a": "parent reason"},
+    }
+
+    forked = client.post(
+        "/retail-returns/fork",
+        json={"checkpoint_id": "ckpt-1"},
+        headers={"X-Session-ID": sid},
+    )
+    assert forked.status_code == 200
+
+    forked_log = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert forked_log.status_code == 200
+    assert forked_log.json() == {"rows": [{"tool": "forked_action", "ok": True}]}
