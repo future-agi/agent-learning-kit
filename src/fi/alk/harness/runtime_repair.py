@@ -4008,6 +4008,8 @@ Entrypoint capabilities supported natively by ALK:
   or factory callables work natively with uvicorn <module:Class.app> --host 0.0.0.0 --port $PORT.
 - For HTTP json_template endpoints expecting a single string field (e.g. {"prompt": "..."}), use
   "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
+- Native Python runs on the sandbox's preinstalled 3.11–3.14; CPython downloads are blocked, so set
+  runtime.version empty or to one of those that requires-python admits, never a version outside them.
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing

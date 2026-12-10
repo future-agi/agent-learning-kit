@@ -1394,7 +1394,10 @@ class Runtime(BaseModel):
         "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
         "and pnpm exec tsx).",
     )
-    version: str = ""
+    version: str = Field(
+        default="",
+        description="Python: leave empty unless the source pins an interpreter (.python-version, Dockerfile FROM, runtime.txt); never copy the requires-python floor.",
+    )
     install: str = Field(
         default="",
         description="Source install command recorded as evidence only; never executed. Required source-declared optional groups must also appear in extras.",

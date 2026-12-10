@@ -2944,9 +2944,12 @@ def _uv_sync_build_command(
     mandatory and reproducible. If uv specifically reports that the repository's own lock is
     stale relative to ``pyproject.toml``, resolve only the runtime dependencies in that isolated
     copy; never mutate the submitted checkout and never reinterpret unrelated install failures as
-    a stale lock.
+    a stale lock. For unlocked non-workspace projects, if ``uv sync`` fails solely because
+    universal lock resolution cannot satisfy *other* Python versions in ``requires-python``, fall
+    back to installing for the selected interpreter into ``.venv``.
     """
 
+    extras_args = list(extra_arguments or [])
     base = [
         "uv",
         "sync",
@@ -2954,10 +2957,60 @@ def _uv_sync_build_command(
         "--python",
         python,
         "--no-dev",
-        *(extra_arguments or []),
+        *extras_args,
     ]
     if not (root / "uv.lock").is_file():
-        return base
+        doc = _pyproject_document(root / "pyproject.toml")
+        tool = doc.get("tool")
+        uv_cfg = tool.get("uv", {}) if isinstance(tool, dict) else {}
+        if (
+            (isinstance(uv_cfg, dict) and "workspace" in uv_cfg)
+            or "--package" in extras_args
+            or "--all-packages" in extras_args
+        ):
+            return base
+        uv_package = uv_cfg.get("package") if isinstance(uv_cfg, dict) else None
+        is_package = (
+            uv_package if isinstance(uv_package, bool) else ("build-system" in doc)
+        )
+        # shortcut: non-dev default-groups are skipped on this fallback; read them with
+        # uv pip --group once the image's uv supports it.
+        venv_cmd = shlex.join(["uv", "venv", "--allow-existing", "--python", python, ".venv"])
+        pip_cmd = shlex.join(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--no-cache",
+                "--python",
+                ".venv/bin/python",
+                "-r",
+                "pyproject.toml",
+                *extras_args,
+                *(["-e", "."] if is_package else []),
+            ]
+        )
+        fallback_script = "\n".join(
+            [
+                "set -u",
+                'log="$(mktemp)"',
+                "set +e",
+                '"$@" >"$log" 2>&1',
+                "status=$?",
+                "set -e",
+                'cat "$log" >&2',
+                'if [ "$status" -eq 0 ]; then rm -f "$log"; exit 0; fi',
+                'if tr "\\n" " " < "$log" | tr -s " " | grep -Fq -e "the resolution failed for other Python versions" -e "includes Python versions that are not supported by your dependencies"; then',
+                '  rm -f "$log"',
+                '  echo "uv sync: unsatisfiable only for other Python versions; installing for the selected interpreter" >&2',
+                f"  {venv_cmd}",
+                f"  exec {pip_cmd}",
+                "fi",
+                'rm -f "$log"',
+                'exit "$status"',
+            ]
+        )
+        return ["sh", "-c", fallback_script, "sh", *base]
     locked = shlex.join([*base, "--locked"])
     unlocked = shlex.join(base)
     script = "\n".join(

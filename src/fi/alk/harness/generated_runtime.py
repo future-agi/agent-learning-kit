@@ -398,6 +398,10 @@ def _language_version(value: str, default: str) -> str:
     return match.group(1) if match else default
 
 
+# Preinstalled by Dockerfile.hosted; sandbox egress blocks CPython downloads.
+_NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
+
+
 def _python_language_version(
     root: Path, configured: str, *, interpreter_selector: bool = False
 ) -> str:
@@ -434,6 +438,26 @@ def _python_language_version(
         )
     try:
         project = SpecifierSet(requires)
+        if (
+            interpreter_selector
+            and re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
+            and ".".join(declared.split(".")[:2]) not in _NATIVE_PYTHONS
+        ):
+            minor_allowed = (
+                Version(declared) in project
+                if declared.count(".") >= 2
+                else Version(f"{declared}.0") in project
+                or Version(f"{declared}.9999") in project
+            )
+            if minor_allowed:
+                declared = next(
+                    (
+                        v
+                        for v in _NATIVE_PYTHONS
+                        if Version(v) in project and supported(v)
+                    ),
+                    declared,
+                )
         if re.fullmatch(r"3\.\d+", declared) and supported(declared):
             if interpreter_selector:
                 return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))

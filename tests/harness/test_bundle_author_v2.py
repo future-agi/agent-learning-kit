@@ -1360,7 +1360,7 @@ def test_src_layout_keeps_nearest_project_manifest(tmp_path, project_dir, manife
     assert agent.run_command[-1:] == ["start"]
     assert agent.fixed_port == 8081
     if manifest.endswith("toml"):
-        assert agent.build_commands[0] == [
+        assert agent.build_commands[0][4:] == [
             "uv",
             "sync",
             "--no-cache",
@@ -3248,6 +3248,198 @@ def test_uv_sync_does_not_reinterpret_other_install_failures(tmp_path: Path) -> 
 
     assert completed.returncode == 7
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("pyproject_body", "expect_editable"),
+    [
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
+            '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n',
+            True,
+        ),
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
+            '[tool.uv]\npackage = false\n',
+            False,
+        ),
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n',
+            False,
+        ),
+    ],
+    ids=["package_with_build_system", "uv_package_false", "no_build_system"],
+)
+def test_unlocked_uv_sync_falls_back_to_selected_interpreter_on_other_python_split(
+    tmp_path: Path, pyproject_body: str, expect_editable: bool
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(pyproject_body, encoding="utf-8")
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'if [ "$1" = "sync" ]; then\n'
+        '  echo "hint: While the active Python version is 3.12, the resolution failed for other Python versions supported by your project." >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(
+            tmp_path, "python3.12", extra_arguments=["--extra", "cloud"]
+        ),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    attempts = calls.read_text(encoding="utf-8").splitlines()
+    assert attempts[0] == "sync --no-cache --python python3.12 --no-dev --extra cloud"
+    assert attempts[1] == "venv --allow-existing --python python3.12 .venv"
+    expected_pip = (
+        "pip install --no-cache --python .venv/bin/python -r pyproject.toml --extra cloud"
+        + (" -e ." if expect_editable else "")
+    )
+    assert attempts[2] == expected_pip
+    assert len(attempts) == 3
+
+
+def test_unlocked_uv_sync_keeps_other_failures(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'echo "Could not connect to package registry" >&2\n'
+        "exit 7\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(tmp_path, "python3.12"),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        check=False,
+    )
+
+    assert completed.returncode == 7
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_unlocked_uv_sync_handles_non_table_tool_key(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\ntool = "not-a-table"\n',
+        encoding="utf-8",
+    )
+    # Also test top-level `tool = "x"` (valid TOML, non-dict).
+    (tmp_path / "pyproject.toml").write_text(
+        'tool = "x"\n[project]\nname = "demo"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    command = _uv_sync_build_command(tmp_path, "python3.12")
+    assert command[:2] == ["sh", "-c"]
+    assert command[4:] == ["uv", "sync", "--no-cache", "--python", "python3.12", "--no-dev"]
+
+
+def test_uv_workspace_root_keeps_plain_sync(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0.1.0"\n[tool.uv.workspace]\nmembers = ["apps/*"]\n',
+        encoding="utf-8",
+    )
+    command = _uv_sync_build_command(
+        tmp_path, "python3.12", extra_arguments=["--all-packages"]
+    )
+    assert command == [
+        "uv",
+        "sync",
+        "--no-cache",
+        "--python",
+        "python3.12",
+        "--no-dev",
+        "--all-packages",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("declared", "python_version_file", "requires", "expected_selector"),
+    [
+        ("3.10", None, ">=3.10,<3.14", "<3.14,==3.12.*,>=3.10"),
+        ("3.10.12", None, ">=3.10,<3.14", "<3.14,==3.12.*,>=3.10"),
+        ("", "3.10", ">=3.10,<3.14", "<3.14,==3.12.*,>=3.10"),
+        ("3.10", None, ">=3.10,<3.11", "<3.11,==3.10.*,>=3.10"),
+    ],
+    ids=["minor_310", "patch_310", "dot_python_version_310", "only_310_allowed"],
+)
+def test_native_python_never_requests_unprovisioned_minor(
+    tmp_path: Path,
+    declared: str,
+    python_version_file: str | None,
+    requires: str,
+    expected_selector: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+    from fi.alk.harness.generated_runtime import _python_language_version
+
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+    if python_version_file is not None:
+        (tmp_path / ".python-version").write_text(python_version_file + "\n", encoding="utf-8")
+
+    process = _plan_python(
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
+        needs_secrets=False,
+        version=declared,
+    )
+    build_cmd = process.build_commands[0]
+    py_idx = build_cmd.index("--python")
+    assert build_cmd[py_idx + 1] == expected_selector
+
+    # Docker image-tag path (interpreter_selector=False) remains unchanged.
+    assert _python_language_version(tmp_path, "3.10") == "3.10"
+
+
+def test_native_pythons_match_hosted_image() -> None:
+    import re
+
+    from fi.alk.harness.generated_runtime import _NATIVE_PYTHONS
+
+    dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile.hosted"
+    text = dockerfile.read_text(encoding="utf-8")
+    found = {
+        match.group(1)
+        for match in re.finditer(r"\bpython(3\.1\d)\b", text)
+    }
+    assert found == set(_NATIVE_PYTHONS)
 
 
 def test_generic_pipeline_prefers_canonical_world_ir(tmp_path: Path) -> None:
