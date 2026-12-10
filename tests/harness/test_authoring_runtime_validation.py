@@ -1874,7 +1874,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             "AgentContract",
             SimpleNamespace(
                 model_validate_json=lambda text: SimpleNamespace(
-                    modality="voice", runtime=runtime
+                    modality="voice", runtime=runtime, tool_names=lambda: [], tools=[]
                 )
             ),
         ),
@@ -1883,7 +1883,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             "certify_tool_inventory",
             lambda *args, **kwargs: (
                 certified.append(kwargs) if certified is not None else None,
-                SimpleNamespace(tools=[]),
+                SimpleNamespace(tools=[], external_driver_blockers=[]),
             )[1],
         ),
         (
@@ -1950,6 +1950,36 @@ def test_database_clone_checks_use_the_lane_count(tmp_path, monkeypatch):
     clones = _validate_with_stubs(tmp_path, monkeypatch)
 
     assert sorted(set(clones)) == ["lane0", "lane1", "lane2"]
+
+
+def test_drivable_tools_error_warns_and_does_not_fail_validation(tmp_path, monkeypatch, caplog):
+    import logging
+    from fi.alk.harness import authoring_entrypoint, authoring_runtime_validation, tool_certification
+
+    recorded = []
+    real_outcome = authoring_runtime_validation.ValidationOutcome
+
+    def _capture(count, drivable=None):
+        outcome = real_outcome(count, drivable)
+        recorded.append(outcome)
+        return outcome
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("toolbox probe failed")
+
+    monkeypatch.setattr(authoring_runtime_validation, "ValidationOutcome", _capture)
+    monkeypatch.setattr(tool_certification, "drivable_tools", _boom)
+    with caplog.at_level(logging.WARNING):
+        clones = _validate_with_stubs(tmp_path, monkeypatch)
+
+    assert sorted(set(clones)) == ["lane0", "lane1", "lane2"]
+    assert len(recorded) == 1
+    assert recorded[0].drivable is None
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    stale = tmp_path / "authoring" / authoring_entrypoint.RL_SERVE_FILE
+    stale.write_text('{"stale": true}\n', encoding="utf-8")
+    authoring_entrypoint._write_rl_serve_data(tmp_path / "authoring", recorded[0].drivable)
+    assert not stale.exists()
 
 
 @pytest.mark.parametrize(
@@ -2219,6 +2249,99 @@ def test_provider_lifecycle_transient_failure_is_retryable_infrastructure(detail
     assert diagnostic.code == "external_service_unavailable"
     assert diagnostic.owner.value == "infrastructure"
     assert diagnostic.retryable is True
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+@pytest.mark.parametrize("status", (400, 401, 403, 404))
+def test_provider_import_definitive_rejection_is_source_owned(status):
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: "
+            f'provider_api_error: POST returned HTTP {status}: '
+            '{"status":"error","message":"API key does not have the required scope: Agent.Write"}',
+        )
+    )
+
+    assert diagnostic.code == "external_service_request_rejected"
+    assert diagnostic.owner.value == "source"
+    assert diagnostic.retryable is False
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+@pytest.mark.parametrize(
+    "detail",
+    (
+        "provider_api_error: POST returned HTTP 408: request timeout",
+        "provider_api_error: POST returned HTTP 429: rate limited",
+        "provider_api_error: POST returned HTTP 500: internal server error",
+        "provider_api_error: POST returned HTTP 503: unavailable",
+        "provider_api_unavailable: POST URLError: temporary failure",
+        "provider_api_unavailable: POST ConnectionResetError: peer reset",
+    ),
+)
+def test_provider_import_transient_failure_is_retryable_infrastructure(detail):
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: " + detail,
+        )
+    )
+
+    assert diagnostic.code == "external_service_unavailable"
+    assert diagnostic.owner.value == "infrastructure"
+    assert diagnostic.retryable is True
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+def test_provider_import_status_ignores_quoted_status_in_response_body():
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: "
+            'provider_api_error: POST returned HTTP 503: '
+            '{"message":"provider_api_error: GET returned HTTP 404"}',
+        )
+    )
+
+    assert diagnostic.code == "external_service_unavailable"
+    assert diagnostic.owner.value == "infrastructure"
+    assert diagnostic.retryable is True
+    assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
+
+
+def test_provider_import_tool_name_with_timeout_is_not_misclassified_as_unavailable():
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_import/spawn_failed: "
+            "provider_tool_implementation_missing: vapi tool 'extend_timeout' is not declared",
+        )
+    )
+
+    assert diagnostic.code == "generated_setup_invalid"
+    assert diagnostic.stage is HarnessStage.VALIDATING_ENVIRONMENT
+
+
+@pytest.mark.parametrize(
+    "detail",
+    (
+        "HTTP Error 503: unavailable\nretrying...\nHTTP Error 403: forbidden",
+        "HTTP Error 401: Unauthorized\ncleanup: HTTP Error 502: Bad Gateway",
+        "HTTP Error 429: rate limited\nretrying...\nHTTP Error 403: forbidden",
+    ),
+)
+def test_provider_lifecycle_definitive_4xx_wins_over_transient_status(detail):
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "environment",
+            "ProcessRuntimeError: provider_lifecycle/spawn_failed (agent): " + detail,
+        )
+    )
+
+    assert diagnostic.code == "external_service_request_rejected"
+    assert diagnostic.owner.value == "source"
+    assert diagnostic.retryable is False
     assert diagnostic.stage is HarnessStage.CONNECTING_AGENT
 
 

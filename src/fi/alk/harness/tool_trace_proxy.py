@@ -15,6 +15,7 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
         pinned_options,
         AGENT,
         HttpExecutor,
+        MCP_REQUEST_HEADERS,
         PostgresLog,
         PostgresRecords,
         PostgresRoster,
@@ -32,6 +33,7 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
         WorldDoor,
         action_tool,
         declared_read,
+        forwarded,
         is_timeout,
         method_action,
         route_values,
@@ -42,6 +44,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
         pinned_options,
         AGENT,
         HttpExecutor,
+        MCP_REQUEST_HEADERS,
         PostgresLog,
         PostgresRecords,
         PostgresRoster,
@@ -59,6 +62,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
         WorldDoor,
         action_tool,
         declared_read,
+        forwarded,
         is_timeout,
         method_action,
         route_values,
@@ -223,10 +227,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             return
+        accept = (self.headers.get("accept") or "").lower()
+        if "text/event-stream" in accept and "application/json" not in accept:
+            # MCP's standalone server stream: the spec's 405 says this server offers none; never held open, never logged.
+            self._not_allowed("POST")
+            return
         self._enter()
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._enter()
+
+    def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._not_allowed("GET, POST")
+
+    def _not_allowed(self, allow: str) -> None:
+        self.send_response(405)
+        self.send_header("allow", allow)
+        self.send_header("content-length", "0")
+        self.end_headers()
 
     def _call(self) -> ToolCall:
         size = int(self.headers.get("content-length") or 0)
@@ -278,6 +296,7 @@ class Handler(BaseHTTPRequestHandler):
             tool=action_tool(actions, sealed),
             # A templated read (`GET <resource>.{id}`) covers each record it is called for, as an allow-list does.
             effect="read" if declared_read(READ_ACTIONS, sealed, (actions or {}).keys()) else "",
+            headers=forwarded(self.headers, MCP_REQUEST_HEADERS),
         )
 
     def _enter(self) -> None:
@@ -310,6 +329,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(outcome.status)
         if outcome.content_type:
             self.send_header("content-type", outcome.content_type)
+        for header_name, header_value in outcome.headers.items():
+            self.send_header(header_name, header_value)
         self.send_header("content-length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
