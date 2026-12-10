@@ -2059,7 +2059,7 @@ async def validate_once(
                                 detail,
                                 diagnostics=(
                                     HarnessDiagnostic.create(
-                                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                                        stage=HarnessStage.BUILDING_ENVIRONMENT,
                                         component="runtime_validation",
                                         code="process_dependency_timeout",
                                         message=detail,
@@ -2235,8 +2235,8 @@ async def validate_once(
                         last_workflow_exc: Exception | None = None
                         for candidate in probe_order:
                             representative = candidate
+                            await restart_for_agent_call(representative)
                             try:
-                                await restart_for_agent_call(representative)
                                 await probe_chat_workflow(
                                     job=job,
                                     source=source,
@@ -2267,7 +2267,6 @@ async def validate_once(
                                         "chat_ingress_timeout",
                                         "chat_ingress_failed",
                                         "chat_target_failed",
-                                        "process_dependency_timeout",
                                     }
                                 ) or candidate is probe_order[-1]:
                                     raise
