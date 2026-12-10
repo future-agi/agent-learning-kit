@@ -120,6 +120,7 @@ from .secrets import (
     controller_name_reserved,
     process_secret_environment_names,
 )
+from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -1041,16 +1042,19 @@ def _source_schema_paths(
             candidates.append(path)
 
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        raise BundleAuthorError(str(exc)) from exc
+    declared_paths: list[Path] = []
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".sql":
-                candidates.append(path)
+                declared_paths.append(path)
             elif path.is_dir():
-                candidates.extend(
+                declared_paths.extend(
                     candidate
                     for candidate in sorted(path.rglob("*.sql"))
                     if candidate.is_file() and _schema_like(candidate)
@@ -1059,10 +1063,10 @@ def _source_schema_paths(
             raise BundleAuthorError(f"source_schema_missing: {declared}")
 
     unique: dict[str, Path] = {}
-    for path in candidates:
+    for path in candidates + declared_paths:
         relative = path.relative_to(source.resolve()).as_posix()
         unique.setdefault(relative, path)
-    return [unique[key] for key in sorted(unique)]
+    return list(unique.values())
 
 
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
@@ -1073,10 +1077,12 @@ def _alembic_versions_candidates(
 ) -> list[Path]:
     candidates: list[Path] = []
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        raise BundleAuthorError(str(exc)) from exc
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".py":

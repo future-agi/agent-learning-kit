@@ -677,7 +677,7 @@ class DataStore(BaseModel):
     # by connecting to anything. Recorded so the environment can call the agent's own loader
     # rather than reading its files and rebuilding the structure itself, which would be a second
     # implementation of the one thing this path exists to stop reimplementing.
-    schema_from: str = ""
+    schema_from: str | list[str] = ""
     loaded_by: str = ""
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
@@ -2244,11 +2244,16 @@ class AgentContract(BaseModel):
             )
         if self.data_store:
             store = self.data_store
+            schema_from_display = (
+                ", ".join(store.schema_from)
+                if isinstance(store.schema_from, list)
+                else store.schema_from
+            )
             parts.append(
                 "ITS DATA STORE:\n"
                 f"  kind: {store.kind or 'unspecified'}\n"
                 f"  connection comes from: {store.configured_by or 'unknown'}\n"
-                f"  schema from: {store.schema_from or 'unknown'}\n"
+                f"  schema from: {schema_from_display or 'unknown'}\n"
                 f"  its own loader: {store.loaded_by or 'none'}"
             )
         if self.runtime:

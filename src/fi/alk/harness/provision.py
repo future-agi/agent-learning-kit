@@ -54,6 +54,7 @@ from .secrets import (
     target_provider_aliases,
     runtime_configuration_value,
 )
+from .source_discovery import parse_schema_from_entries
 
 logger = logging.getLogger(__name__)
 
@@ -2039,15 +2040,19 @@ def _managed_compose(
         )
 
     init_mounts: list[str] = []
-    schema_value = str(getattr(store, "schema_from", "") or "").strip()
-    if schema_value:
+    try:
+        schema_entries = parse_schema_from_entries(getattr(store, "schema_from", ""))
+    except ValueError:
+        schema_entries = []
+    source_root = source.resolve()
+    mount_index = 1
+    for schema_value in schema_entries:
         # ``schema_from`` is evidence extracted from source, not guaranteed to be a path. Models
         # may accurately describe an inline DDL constant here (including table names), and feeding
         # that prose to ``stat`` can raise ENAMETOOLONG before a submitted Dockerfile is built.
         # Only a real path contained by the submitted checkout is eligible for an init mount.
         try:
             schema = (source / schema_value).resolve()
-            source_root = source.resolve()
             schema_is_source_path = (
                 schema.is_relative_to(source_root) and schema.exists()
             )
@@ -2056,12 +2061,16 @@ def _managed_compose(
         if schema_is_source_path and (
             schema.is_dir() or schema.suffix.lower() == ".sql"
         ):
-            target = (
-                "/docker-entrypoint-initdb.d/source"
-                if schema.is_dir()
-                else "/docker-entrypoint-initdb.d/001-source.sql"
-            )
+            if schema.is_dir():
+                target = (
+                    "/docker-entrypoint-initdb.d/source"
+                    if mount_index == 1 and len(schema_entries) == 1
+                    else f"/docker-entrypoint-initdb.d/{mount_index:03d}-source"
+                )
+            else:
+                target = f"/docker-entrypoint-initdb.d/{mount_index:03d}-source.sql"
             init_mounts.append(f"{schema}:{target}:ro")
+            mount_index += 1
 
     database = str(getattr(store, "database", "") or "harness")
     user = str(getattr(store, "user", "") or "harness")

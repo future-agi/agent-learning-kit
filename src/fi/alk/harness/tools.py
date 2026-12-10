@@ -2113,9 +2113,13 @@ def contract_tools(
                             "the agent, so say if it is hardcoded.",
                         },
                         "schema_from": {
-                            "type": "string",
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}},
+                            ],
                             "description": "Where the schema comes from: its migrations, a DDL "
-                            "file, its ORM models.",
+                            "file, or its ORM models. Give a single path/directory string or a "
+                            "list of paths in apply order (one path per entry).",
                         },
                         "loaded_by": {
                             "type": "string",

@@ -3964,6 +3964,38 @@ def test_bundle_rejects_missing_declared_source_schema(tmp_path: Path) -> None:
         )
 
 
+def test_source_schema_paths_accepts_list_in_order_and_rejects_multipath_string(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_paths
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "db" / "01_roles.sql").write_text(
+        "CREATE ROLE reader;\n", encoding="utf-8"
+    )
+    (source / "db" / "00_schema.sql").write_text(
+        "CREATE TABLE items (id INT PRIMARY KEY);\n", encoding="utf-8"
+    )
+
+    paths = _source_schema_paths(
+        source,
+        contract={"data_store": {"schema_from": ["db/01_roles.sql", "db/00_schema.sql"]}},
+    )
+    assert [p.relative_to(source).as_posix() for p in paths] == [
+        "db/01_roles.sql",
+        "db/00_schema.sql",
+    ]
+
+    with pytest.raises(BundleAuthorError, match="one path per entry; give a list"):
+        _source_schema_paths(
+            source,
+            contract={
+                "data_store": {"schema_from": "db/00_schema.sql and db/01_roles.sql"}
+            },
+        )
+
+
 # --- C1 (world-port-model v1.3): authoring the parallelism seams (Track A′) ------------------
 
 
