@@ -43,7 +43,7 @@ class StdioPlan:
     tools its stand-in lists (the name the agent sees -> the name the world's binding knows)."""
 
     config: str
-    servers: dict[str, dict[str, str]]
+    servers: dict[str, dict[str, str] | str]
     # Tools the reading recorded as functions in a server's module: the door is not put in front of them.
     moved: frozenset[str] = field(default_factory=frozenset)
     # Why the file could not be read, when it could not; nothing is assigned then.
@@ -51,7 +51,12 @@ class StdioPlan:
 
     @property
     def tools(self) -> set[str]:
-        return {world for tools in self.servers.values() for world in tools.values()}
+        return {
+            world
+            for tools in self.servers.values()
+            if isinstance(tools, Mapping)
+            for world in tools.values()
+        }
 
     def as_environment(self) -> str:
         return json.dumps(
@@ -434,7 +439,15 @@ def plan_stdio_servers(
         return None
     modules = {name: server_modules(entry) for name, entry in stdio.items()}
     door = {str(item["name"]): str(item.get("module") or "") for item in in_process}
-    servers: dict[str, dict[str, str]] = {name: {} for name in stdio}
+    servers: dict[str, dict[str, str] | str] = {name: {} for name in stdio}
+    if not agent_tools and not door:
+        # The agent names no tools statically (e.g., MultiServerMCPClient discovering tools at
+        # runtime from `.mcp.json`): let the stand-in expose and forward the world's tools.
+        return StdioPlan(
+            config=config_path,
+            servers={name: "*" for name in stdio},
+            moved=frozenset(),
+        )
     moved: set[str] = set()
     # Longest server name first, so `mcp__a__b__c` goes to server `a__b` when both `a` and `a__b` exist.
     by_length = sorted(stdio, key=len, reverse=True)
