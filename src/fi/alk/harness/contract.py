@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections.abc
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from typing import Any, Literal, NamedTuple
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     TypeAdapter,
     ValidationError,
@@ -51,6 +53,69 @@ MODALITIES = ("voice", "chat", "browser")
 # a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
 # also provides a browser). Both are reached as chat agents.
 ENVIRONMENT_NEEDS = ("browser", "desktop")
+
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]*)$", re.IGNORECASE | re.ASCII)
+_NON_PUBLIC_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+def _is_exact_public_host(host: str) -> bool:
+    """Whether ``host`` is an exact public DNS hostname (no IP literal, wildcard, or single label)."""
+    raw = str(host or "").strip()
+    if not raw or raw != host or len(raw) > 253 or any(ch.isspace() for ch in raw):
+        return False
+    if "://" in raw or "/" in raw or ":" in raw or raw.startswith("*."):
+        return False
+    lowered = raw.lower().rstrip(".")
+    if not lowered or "." not in lowered:
+        return False
+    if lowered == "localhost" or any(
+        lowered.endswith(sfx) for sfx in _NON_PUBLIC_SUFFIXES
+    ):
+        return False
+    try:
+        ipaddress.ip_address(lowered)
+        return False
+    except ValueError:
+        pass
+    labels = lowered.split(".")
+    if len(labels) < 2:
+        return False
+    if _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
+        return False
+    return all(_DNS_LABEL_RE.fullmatch(label) is not None for label in labels)
+
+
+def _is_valid_live_host(host: str) -> bool:
+    """Whether ``host`` is a public DNS hostname or valid ``*.domain`` wildcard for ``mode="live"``."""
+    raw = str(host or "")
+    if raw.startswith("*."):
+        return _is_exact_public_host(raw[2:])
+    return _is_exact_public_host(raw)
+
+
+class SurfaceSite(BaseModel):
+    """One website targeted by a browser/desktop agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    purpose: str
+    host: str
+    mode: Literal["simulated", "live"] = "simulated"
+    key_flows: list[str] = Field(default_factory=list)
+
+
+class SurfaceNeeds(BaseModel):
+    """Structured browser/desktop surface needs declared during Understand."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sites: list[SurfaceSite] = Field(default_factory=list)
+    desktop_apps: list[str] = Field(default_factory=list)
+    collateral_kinds: list[Literal["download", "upload", "workspace_file", "auth"]] = (
+        Field(default_factory=list)
+    )
 
 
 class HowItRuns(NamedTuple):
@@ -87,6 +152,7 @@ _RUNTIME_TEMPLATE_INPUTS = frozenset(
         "messages",
         "new_message",
         "new_message_content",
+        "user_message",
         "tools",
         "metadata",
     }
@@ -831,19 +897,36 @@ class RuntimeInterface(BaseModel):
 
     kind: str = Field(
         default="",
-        description="Generated chat supports http, callable, or command. Use callable only "
-        "for a source-exported agent_callback. Use command only for a noninteractive "
+        description="Generated chat supports http, callable, command, or mcp. Use callable "
+        "for a source-exported agent_callback or an explicit module:callable entrypoint "
+        "(e.g. pkg.mod:func or pkg.mod:Class.method). Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
-        "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the response on stdout. Interactive "
+        "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
+        "Use mcp for an MCP stdio server command invoked via JSON-RPC tools/call. Interactive "
         "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
-        description="HTTP supports fi.alk, openai_chat, or json_template. Callable and "
-        "command bridges require fi.alk. Use command_input to declare stdin_json, stdin_text, "
-        "argv, or temp_file delivery for command bridges. Use json_template only for a "
-        "source-owned HTTP JSON API, not ACP or WebSocket.",
+        description="HTTP supports fi.alk, openai_chat, or json_template. Callable, "
+        "command, and mcp bridges require fi.alk. Use command_input to declare stdin_json, "
+        "stdin_text, argv, or temp_file delivery for command bridges. Use json_template only "
+        "for a source-owned HTTP JSON API, not ACP or WebSocket.",
+    )
+    entrypoint: str = Field(
+        default="",
+        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
+        "Python import target. Omit to auto-discover a module-level agent_callback.",
+    )
+    mcp_tool: str = Field(
+        default="",
+        description="For mcp stdio only: optional MCP tool name to invoke per turn. "
+        "When omitted, the adapter discovers the tool via tools/list.",
+    )
+    mcp_arg_name: str = Field(
+        default="",
+        description="For mcp stdio only: optional tool argument key for the turn message. "
+        "When omitted, inferred from the tool's inputSchema.",
     )
     model: str | None = Field(
         default=None,
@@ -921,7 +1004,11 @@ class RuntimeInterface(BaseModel):
     @classmethod
     def _known_kind(cls, value: str) -> str:
         normalized = str(value or "").strip().lower().replace("-", "_")
-        aliases = {"openai": "http", "openai_compatible": "http"}
+        aliases = {
+            "openai": "http",
+            "openai_compatible": "http",
+            "mcp_stdio": "mcp",
+        }
         return aliases.get(normalized, normalized)
 
     @field_validator("protocol")
@@ -1057,11 +1144,37 @@ class RuntimeInterface(BaseModel):
             raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
+        if self.entrypoint:
+            if self.kind != "callable":
+                raise ValueError("runtime_callable_entrypoint_requires_callable")
+            module_part, sep, attr_part = self.entrypoint.strip().partition(":")
+            ident_chain = r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            if (
+                not sep
+                or not re.fullmatch(ident_chain, module_part)
+                or not re.fullmatch(ident_chain, attr_part)
+            ):
+                raise ValueError(
+                    "runtime_callable_entrypoint_invalid: expected module:callable "
+                    "or pkg.mod:Class.method"
+                )
+            self.entrypoint = f"{module_part}:{attr_part}"
+        if self.mcp_tool or self.mcp_arg_name:
+            if self.kind != "mcp":
+                raise ValueError("runtime_mcp_options_require_mcp")
+        if self.kind == "mcp":
+            if self.protocol != "fi.alk":
+                raise ValueError("runtime_mcp_protocol_unsupported: expected fi.alk")
+            if not self.path:
+                self.path = "/invoke"
         return self
 
     @model_serializer(mode="wrap")
-    def _omit_absent_command_input(self, handler: Any) -> dict[str, Any]:
+    def _omit_empty_optional_fields(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
+        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name"):
+            if not data.get(field_name):
+                data.pop(field_name, None)
         if data.get("command_input") is None:
             data.pop("command_input", None)
         return data
@@ -1124,12 +1237,23 @@ class RuntimeConfigFile(BaseModel):
 
     @model_validator(mode="after")
     def _bounded_values(self):
-        if (set(self.values) & set(self.secret_aliases)
+        if (
+            set(self.values) & set(self.secret_aliases)
             or len(self.values) + len(self.secret_aliases) > 256
-            or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
-                   for key in [*self.values, *self.secret_aliases, *self.secret_aliases.values()])
+            or any(
+                not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                for key in [
+                    *self.values,
+                    *self.secret_aliases,
+                    *self.secret_aliases.values(),
+                ]
+            )
             or sum(len(value.encode()) for value in self.values.values()) > 65536
-            or any("\x00" in value or "\n" in value or "\r" in value for value in self.values.values())):
+            or any(
+                "\x00" in value or "\n" in value or "\r" in value
+                for value in self.values.values()
+            )
+        ):
             raise ValueError("runtime_config_file_invalid")
         return self
 
@@ -1152,24 +1276,38 @@ def runtime_public_environment(runtime: dict) -> dict[str, str]:
 def validate_runtime_resource_paths(config_files, directories):
     from pathlib import PurePosixPath
 
-    if (not isinstance(config_files, dict) or not isinstance(directories, list)
+    if (
+        not isinstance(config_files, dict)
+        or not isinstance(directories, list)
         or any(not isinstance(value, str) for value in [*config_files, *directories])
-        or len(config_files) > 32 or len(directories) > 64 or len(set(directories)) != len(directories)):
+        or len(config_files) > 32
+        or len(directories) > 64
+        or len(set(directories)) != len(directories)
+    ):
         raise ValueError("runtime_resources_limit")
     paths = [*config_files, *directories]
     for value in paths:
         path = PurePosixPath(value)
-        if (not value or path.is_absolute() or str(path) != value or value == "."
-            or ".." in path.parts or any(char in value for char in "$\\\x00")
-            or any(part in {".git", ".aws", ".ssh"} for part in path.parts)):
+        if (
+            not value
+            or path.is_absolute()
+            or str(path) != value
+            or value == "."
+            or ".." in path.parts
+            or any(char in value for char in "$\\\x00")
+            or any(part in {".git", ".aws", ".ssh"} for part in path.parts)
+        ):
             raise ValueError("runtime_resource_path_invalid")
     for value in config_files:
         path = PurePosixPath(value)
         if not (path.name == ".env" or path.suffix in {".env", ".dotenv"}):
             raise ValueError("runtime_config_file_extension_invalid")
     for index, value in enumerate(paths):
-        if any(PurePosixPath(value).is_relative_to(old) or PurePosixPath(old).is_relative_to(value)
-               for old in paths[:index]):
+        if any(
+            PurePosixPath(value).is_relative_to(old)
+            or PurePosixPath(old).is_relative_to(value)
+            for old in paths[:index]
+        ):
             raise ValueError("runtime_resources_overlap")
 
 
@@ -1181,8 +1319,14 @@ class RuntimeToolService(BaseModel):
         max_length=64,
         description="Source-declared argv that starts the tools server, run from workdir. Never invent a command.",
     )
-    workdir: str = Field(default="", description="Repository-relative directory the command runs from.")
-    port: int = Field(ge=1, le=65535, description="The port the command listens on, as the source declares it.")
+    workdir: str = Field(
+        default="", description="Repository-relative directory the command runs from."
+    )
+    port: int = Field(
+        ge=1,
+        le=65535,
+        description="The port the command listens on, as the source declares it.",
+    )
     url_environment: str = Field(
         pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
         description="The environment variable the agent reads the tools server's base URL from.",
@@ -1198,11 +1342,12 @@ class Runtime(BaseModel):
         default="",
         description="Source language. Native process supports Python, Bun or Node. Bun needs "
         "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
-        "and that exact Bun version in the image. Node supports one npm package: runtime.workdir "
-        "holds package.json with an exact packageManager npm@x.y.z and package-lock.json; npm or "
-        "pnpm workspaces, pnpm and yarn are refused. Node installs without lifecycle scripts and "
-        "runs on the image's Node 22 whatever version the source asks for. Both need an HTTP "
-        "command whose first argument is bun or node.",
+        "and that exact Bun version in the image. Node supports npm (package-lock.json with "
+        "packageManager npm@x.y.z) and pnpm (pnpm-lock.yaml, optionally inside a single "
+        "workspace package selected via runtime.workdir); yarn and bare workspace roots are "
+        "refused. Node installs without lifecycle scripts and runs on the image's Node 22 "
+        "whatever version the source asks for. Node supports node (including node --import tsx), "
+        "npx tsx, and pnpm exec tsx commands; Bun needs a command starting with bun.",
     )
     version: str = ""
     install: str = Field(
@@ -1286,7 +1431,8 @@ class Runtime(BaseModel):
         # run puts this folder on the import path, so it is never absolute or climbs with `..`.
         # A folder that is a link out of the source is caught at the save (`agent_folder`).
         if folder and (
-            folder.startswith("/") or any(part in ("", ".", "..") for part in folder.split("/"))
+            folder.startswith("/")
+            or any(part in ("", ".", "..") for part in folder.split("/"))
         ):
             raise ValueError("runtime_source_subfolder_invalid")
         return folder
@@ -1341,12 +1487,11 @@ class Runtime(BaseModel):
         if self.compose_image_services:
             if self.execution == "native" or not (self.compose_file and self.service):
                 raise ValueError("runtime_compose_images_require_compose_selection")
-            if (
-                len(set(self.compose_image_services)) != len(self.compose_image_services)
-                or any(
-                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
-                    for name in self.compose_image_services
-                )
+            if len(set(self.compose_image_services)) != len(
+                self.compose_image_services
+            ) or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
+                for name in self.compose_image_services
             ):
                 raise ValueError("runtime_compose_image_services_invalid")
         if self.additional_services:
@@ -1400,6 +1545,11 @@ class Runtime(BaseModel):
                 )
         if self.execution == "native" and (self.compose_file or self.service):
             raise ValueError("runtime_selection_conflict: native cannot select Compose")
+        if self.execution == "native" and self.dockerfile:
+            raise ValueError(
+                "runtime_selection_conflict: native cannot select a Dockerfile; "
+                "leave dockerfile empty, the process runs command"
+            )
         if self.execution == "native" and not self.command:
             raise ValueError(
                 "runtime_native_command_missing: explicit native selection needs command"
@@ -1410,10 +1560,21 @@ class Runtime(BaseModel):
             )
         if self.service and not self.compose_file:
             raise ValueError("runtime_selection_incomplete: service needs compose_file")
-        if self.tool_service is not None and (self.execution == "compose" or self.compose_file or self.service):
-            raise ValueError("runtime_tool_service_requires_native: a Compose selection starts its own services")
-        tool_workdir = (self.tool_service.workdir,) if self.tool_service is not None else ()
-        for path in (self.compose_file, self.dockerfile, *self.compose_overrides, *tool_workdir):
+        if self.tool_service is not None and (
+            self.execution == "compose" or self.compose_file or self.service
+        ):
+            raise ValueError(
+                "runtime_tool_service_requires_native: a Compose selection starts its own services"
+            )
+        tool_workdir = (
+            (self.tool_service.workdir,) if self.tool_service is not None else ()
+        )
+        for path in (
+            self.compose_file,
+            self.dockerfile,
+            *self.compose_overrides,
+            *tool_workdir,
+        ):
             if path and (path.startswith("/") or ".." in path.split("/")):
                 raise ValueError(
                     "runtime_selection_path_invalid: use a repository-relative path"
@@ -1464,7 +1625,8 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     if interface and (
         interface.kind == "http"
         and interface.protocol in {"fi.alk", "openai_chat", "json_template"}
-        or interface.kind in {"callable", "command"} and interface.protocol == "fi.alk"
+        or interface.kind in {"callable", "command", "mcp"}
+        and interface.protocol == "fi.alk"
     ):
         return None
     code = (
@@ -1474,15 +1636,46 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     )
     return (
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
-        "supports http with fi.alk, openai_chat, or json_template, and callable or command "
-        "with fi.alk. Callable requires a source-exported agent_callback. Declare command "
-        "only for a proven noninteractive entrypoint consuming JSON/text stdin, an argv "
-        "prompt ({{new_message_content}} with command_input.mode='argv'), a file path "
-        "argument ({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
-        "ALK_MESSAGES_JSON and returning the response on stdout. An interactive CLI, "
-        "startup command, ACP, or WebSocket is not supported generated chat ingress. "
-        "The declared interface must still pass a real chat readiness check."
+        "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
+        "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
+        "module:function / pkg.mod:Class.method entrypoint. Declare command only for a proven "
+        "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
+        "({{new_message_content}} with command_input.mode='argv'), a file path argument "
+        "({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
+        "ALK_MESSAGES_JSON and returning the chat response on stdout. Declare mcp for a stdio "
+        "MCP server command. An interactive CLI, startup command, ACP, or WebSocket is not "
+        "supported generated chat ingress. The declared interface must still pass a real chat "
+        "readiness check."
     )
+
+
+# Runtime connections reached with supplied credentials; no seam inside the sandbox to configure.
+RUNTIME_CONNECTION_KINDS = frozenset({"transport", "inference"})
+# Fields on Reached that satisfy the runtime-dependency compiler connection seam check.
+RUNTIME_DEPENDENCY_SEAM_FIELDS = ("dsn_env", "host", "config_key", "loader_module")
+
+
+def is_runtime_connection_kind(kind: Any) -> bool:
+    return str(kind or "").strip().lower() in RUNTIME_CONNECTION_KINDS
+
+
+def dependency_needs_connection_seam(
+    dependency: Dependency | collections.abc.Mapping[str, Any],
+) -> bool:
+    """Whether a runtime dependency declares an engine requiring a local connection seam."""
+    if isinstance(dependency, Dependency):
+        engine = dependency.engine
+        kind = dependency.kind
+        reached = dependency.reached
+        has_seam = any(
+            getattr(reached, field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS
+        )
+    else:
+        engine = dependency.get("engine")
+        kind = dependency.get("kind")
+        reached = dependency.get("reached") or {}
+        has_seam = any(reached.get(field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS)
+    return bool(engine) and not is_runtime_connection_kind(kind) and not has_seam
 
 
 class Dependency(BaseModel):
@@ -1507,6 +1700,12 @@ class Dependency(BaseModel):
 
     def provisionable(self) -> bool:
         return bool(self.engine) and self.reached.has_seam()
+
+    def is_runtime_connection(self) -> bool:
+        return is_runtime_connection_kind(self.kind)
+
+    def needs_connection_seam(self) -> bool:
+        return dependency_needs_connection_seam(self)
 
 
 def _sampled(environment: Any, keep: int) -> tuple[Any, str]:
@@ -1533,7 +1732,8 @@ def _reached(one: Dependency) -> str:
     if not one.engine and not one.reached.has_seam():
         return ""
     said: list[str] = []
-    if one.engine:
+    runtime_connection = one.is_runtime_connection()
+    if one.engine and not runtime_connection:
         said.append(f"stand up {one.engine}{' ' + one.version if one.version else ''}")
     where = one.reached
     if where.loader_module or where.loader_function:
@@ -1559,7 +1759,7 @@ def _reached(one: Dependency) -> str:
     ]
     if expected:
         said.append("build it to match " + ", ".join(expected))
-    if one.engine and not where.has_seam():
+    if one.engine and not runtime_connection and not where.has_seam():
         said.append("NO CONFIGURATION SEAM RECORDED")
     return "; ".join(said)
 
@@ -1665,6 +1865,9 @@ class AgentContract(BaseModel):
     # (`ENVIRONMENT_NEEDS`). The save sets `browser`, with modality chat, for an agent read as
     # driving a web browser.
     environment_needs: list[str] = Field(default_factory=list)
+    # Sites, desktop apps, and collateral kinds declared when `environment_needs` is non-empty.
+    # Older sealed contracts have no `surface`; `None` loads cleanly.
+    surface: SurfaceNeeds | None = None
     # Voice only: whether this agent places calls or answers them. Chat is always started by the
     # person, so it stays inbound. It changes how the simulated person is briefed, not who speaks
     # first: an outbound agent still greets, it just has to say who it is and why it called.
@@ -1748,11 +1951,15 @@ class AgentContract(BaseModel):
         # And for what the agent needs from its environment: only a browser agent has any.
         if not data.get("environment_needs"):
             data.pop("environment_needs", None)
+        if data.get("surface") is None:
+            data.pop("surface", None)
         return data
 
     def rule_source(self, rule: str) -> RuleSource | None:
         """Where `rule` is written in the agent's material, when that was recorded."""
-        return next((one for one in reversed(self.rule_sources) if one.rule == rule), None)
+        return next(
+            (one for one in reversed(self.rule_sources) if one.rule == rule), None
+        )
 
     @model_validator(mode="after")
     def _resolvable_workers(self) -> AgentContract:
@@ -1810,17 +2017,40 @@ class AgentContract(BaseModel):
                             ),
                         ),
                         ("effects", tool.effects),
-                        ("arguments from", ", ".join(f"{arg} <- {source}" for arg, source in tool.inputs_from.items())),
-                        ("units", ", ".join(f"{arg} in {unit}" for arg, unit in sorted(tool.arg_units.items()))),
+                        (
+                            "arguments from",
+                            ", ".join(
+                                f"{arg} <- {source}"
+                                for arg, source in tool.inputs_from.items()
+                            ),
+                        ),
+                        (
+                            "units",
+                            ", ".join(
+                                f"{arg} in {unit}"
+                                for arg, unit in sorted(tool.arg_units.items())
+                            ),
+                        ),
                         ("required", ", ".join(tool.arg_required)),
                         (
                             "limits",
                             ", ".join(
-                                f"{arg} " + " ".join(f"{side} {bound[side]}" for side in ("min", "max") if side in bound)
+                                f"{arg} "
+                                + " ".join(
+                                    f"{side} {bound[side]}"
+                                    for side in ("min", "max")
+                                    if side in bound
+                                )
                                 for arg, bound in sorted(tool.arg_bounds.items())
                             ),
                         ),
-                        ("returns", ", ".join(f"{field}: {kind}" for field, kind in tool.returns.items())),
+                        (
+                            "returns",
+                            ", ".join(
+                                f"{field}: {kind}"
+                                for field, kind in tool.returns.items()
+                            ),
+                        ),
                         ("reads tables (declared)", ", ".join(tool.tables_read)),
                         ("changes tables (declared)", ", ".join(tool.tables_changed)),
                     )
@@ -1898,10 +2128,15 @@ class AgentContract(BaseModel):
                     f"{one.id} ({one.name or one.id}): {', '.join(one.tools) or 'no tools'}"
                     + (
                         f"; may use only {', '.join(one.allowed_tools)}"
-                        if one.allowed_tools and set(one.allowed_tools) != set(one.tools)
+                        if one.allowed_tools
+                        and set(one.allowed_tools) != set(one.tools)
                         else ""
                     )
-                    + ("; its own channel to the world" if one.binding == "separate" else "")
+                    + (
+                        "; its own channel to the world"
+                        if one.binding == "separate"
+                        else ""
+                    )
                     + f"; its checks take subject worker:{one.id}"
                     for one in self.workers
                 )
@@ -1935,7 +2170,8 @@ class AgentContract(BaseModel):
             parts.append(
                 "RUNTIME CONNECTIONS (not business-world state; do not rebuild):\n"
                 + "\n".join(
-                    f"  {one.name}: {one.what} {_reached(one)}"
+                    f"  {one.name}: {one.what}"
+                    + (f" {_reached(one)}" if _reached(one) else "")
                     for one in self.runtime_dependencies
                 )
             )
@@ -2036,6 +2272,9 @@ KEPT_AS_WRITTEN = (
     "AmendmentRecord.replaced_by",
     "AgentContract.modality",
     "AgentContract.environment_needs",
+    "AgentContract.surface",
+    "SurfaceNeeds",
+    "SurfaceSite",
     "AgentContract.call_direction",
     "AgentContract.agent_languages",
     "AgentContract.conversational",
@@ -2188,7 +2427,9 @@ def _walks_as_mapping(origin: Any) -> bool:
     return isinstance(origin, type) and issubclass(origin, _MAPPINGS)
 
 
-def _holders(contract: AgentContract, body: dict[str, Any], model: str) -> list[tuple[Any, Any]]:
+def _holders(
+    contract: AgentContract, body: dict[str, Any], model: str
+) -> list[tuple[Any, Any]]:
     """Each (saved form, held object) of one free-text model, wherever the contract holds it.
 
     The walk follows each field's type, so a model is found in a field of any shape: a list, a
@@ -2216,19 +2457,33 @@ def _holders(contract: AgentContract, body: dict[str, Any], model: str) -> list[
                 seen.add(id(saved))
                 pairs.append((saved, held))
             for key, field in annotation.model_fields.items():
-                inner = held.get(key) if isinstance(held, dict) else getattr(held, key, None)
+                inner = (
+                    held.get(key)
+                    if isinstance(held, dict)
+                    else getattr(held, key, None)
+                )
                 walk(field.annotation, saved.get(key), inner)
             return
         origin, arguments = typing.get_origin(annotation), typing.get_args(annotation)
         if _walks_as_sequence(origin):
             # model_dump keeps a tuple a tuple. A tuple[A, B] has a type for each place.
-            if arguments and isinstance(saved, (list, tuple)) and isinstance(held, (list, tuple)):
-                fixed = origin is tuple and not (len(arguments) == 2 and arguments[1] is Ellipsis)
+            if (
+                arguments
+                and isinstance(saved, (list, tuple))
+                and isinstance(held, (list, tuple))
+            ):
+                fixed = origin is tuple and not (
+                    len(arguments) == 2 and arguments[1] is Ellipsis
+                )
                 for index, (saved_item, held_item) in enumerate(zip(saved, held)):
                     if not fixed or index < len(arguments):
                         walk(arguments[index if fixed else 0], saved_item, held_item)
         elif _walks_as_mapping(origin):
-            if len(arguments) == 2 and isinstance(saved, dict) and isinstance(held, dict):
+            if (
+                len(arguments) == 2
+                and isinstance(saved, dict)
+                and isinstance(held, dict)
+            ):
                 for key, held_item in held.items():
                     walk(arguments[1], saved.get(key), held_item)
         else:
@@ -2297,7 +2552,11 @@ def write_contract(
             elif isinstance(saved, dict) and isinstance(saved.get(field), dict):
                 # A mapping of prose (a tool's `returns`): each value is cleaned as a text of its
                 # own, never by its key, so an output field named `token` keeps its description.
-                kept = held.get(field) if isinstance(held, dict) else getattr(held, field, None)
+                kept = (
+                    held.get(field)
+                    if isinstance(held, dict)
+                    else getattr(held, field, None)
+                )
                 if isinstance(kept, dict):
                     for key, value in saved[field].items():
                         if isinstance(value, str):
@@ -2337,7 +2596,9 @@ def write_contract(
 
     for saved, held, _, field in places:
         value = saved[field]
-        current = held.get(field) if isinstance(held, dict) else getattr(held, field, None)
+        current = (
+            held.get(field) if isinstance(held, dict) else getattr(held, field, None)
+        )
         if isinstance(current, list) and isinstance(value, list):
             current[:] = value
         elif isinstance(held, dict):
@@ -2348,12 +2609,16 @@ def write_contract(
 
 
 def runtime_owns_tools(contract: AgentContract) -> bool:
-    """Whether a submitted voice worker is itself the runnable seam for every tool.
+    """Whether a submitted worker is itself the runnable seam for every tool.
 
     Frameworks commonly create function tools as closures that capture session state; forcing
     those closures to also be importable outside the worker rejects valid agents or encourages
-    the harness to rewrite their behavior.
+    the harness to rewrite their behavior. Browser and desktop agents operate through the
+    surface itself, so their closure tools (e.g. browser-use actions, CrewAI MCPServerAdapter
+    tools) are likewise owned by the runtime.
     """
+    if contract.environment_needs:
+        return True
     return bool(
         contract.modality == "voice"
         and contract.runtime
@@ -2448,6 +2713,22 @@ def validate_contract(contract: AgentContract) -> list[str]:
     if "desktop" in contract.environment_needs and contract.modality != "chat":
         # A computer-use (desktop) agent is reached as a chat agent is.
         problems.append(f"environment_needs:desktop-needs-chat:{contract.modality}")
+    has_needs = bool(contract.environment_needs)
+    has_surface = contract.surface is not None
+    if has_surface and not has_needs:
+        problems.append(
+            "contract_surface_mismatch: surface may only be set when environment_needs is non-empty"
+        )
+    elif has_surface and contract.surface is not None:
+        if "browser" in contract.environment_needs and not contract.surface.sites:
+            problems.append(
+                "contract_surface_mismatch: browser environment_needs requires at least one site in surface.sites"
+            )
+        for site in contract.surface.sites:
+            if site.mode == "live" and not _is_valid_live_host(site.host):
+                problems.append(
+                    f"contract_live_host_invalid: live site host {site.host!r} must be a valid public host or *.domain wildcard"
+                )
     for dependency in contract.dependencies:
         if dependency.reached.dsn_env in {"LIVEKIT_URL", "LIVEKIT_INFERENCE_URL"}:
             problems.append(
@@ -2504,13 +2785,25 @@ def validate_contract(contract: AgentContract) -> list[str]:
             )
         for refusal in tool.refusals:
             if refusal.argument not in tool.args:
-                problems.append(f"tool[{tool.name}]:refusal-on-unknown-arg:{refusal.argument}")
-            if not (refusal.table.strip() and refusal.column.strip() and refusal.field.strip()):
-                problems.append(f"tool[{tool.name}]:refusal-needs-table-column-and-field")
+                problems.append(
+                    f"tool[{tool.name}]:refusal-on-unknown-arg:{refusal.argument}"
+                )
+            if not (
+                refusal.table.strip()
+                and refusal.column.strip()
+                and refusal.field.strip()
+            ):
+                problems.append(
+                    f"tool[{tool.name}]:refusal-needs-table-column-and-field"
+                )
             if not refusal.values:
-                problems.append(f"tool[{tool.name}]:refusal-needs-the-values-that-refuse")
+                problems.append(
+                    f"tool[{tool.name}]:refusal-needs-the-values-that-refuse"
+                )
             if not 400 <= refusal.status < 600:
-                problems.append(f"tool[{tool.name}]:refusal-status-not-an-http-error:{refusal.status}")
+                problems.append(
+                    f"tool[{tool.name}]:refusal-status-not-an-http-error:{refusal.status}"
+                )
     # Conversational agents may expose no tools. Zero-argument tools are also legitimate;
     # cardinality alone is not evidence that authoring omitted something.
     if not contract.real_use_cases:
