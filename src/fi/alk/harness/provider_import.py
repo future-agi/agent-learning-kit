@@ -1446,7 +1446,7 @@ def clone_provider_target(
 _CLEANUP_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 # The status `_request_json` puts at the start of a provider's error answer. Read only there:
 # the rest of the message is up to 512 bytes of the provider's own body, which can say anything.
-_PROVIDER_HTTP_STATUS = re.compile(r"provider_api_error: \w+ returned HTTP (\d{3})\b")
+PROVIDER_HTTP_STATUS = re.compile(r"provider_api_error: \w+ returned HTTP (\d{3})\b")
 # A cleanup DELETE waits less than an import request: cleanup runs inside the run's flush window.
 _CLEANUP_REQUEST_TIMEOUT_SECONDS = 10.0
 _NOT_TRIED_BEFORE_DEADLINE = "not tried before the cleanup deadline"
@@ -1461,7 +1461,7 @@ def _cleanup_request_json(
 
 
 def _provider_http_status(message: str) -> int | None:
-    matched = _PROVIDER_HTTP_STATUS.match(message)
+    matched = PROVIDER_HTTP_STATUS.match(message)
     return int(matched.group(1)) if matched else None
 
 
