@@ -1932,3 +1932,158 @@ def test_trl_rollout_func_handles_drops_and_fatal_cleanup() -> None:
     with pytest.raises(RunStopped):
         rollout([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], _FakeTrainer())
     assert Env.gate.active == 0
+
+
+def test_trl_rollout_func_routes_plain_text_to_speech_tool_and_continues() -> None:
+    """Plain-text reply mid-episode is sent to speech_tool (``say``) and continues until customer_done/end."""
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+    from trainer_fakes import ok
+
+    class _SpeechService(Service):
+        def __init__(self) -> None:
+            super().__init__(reward=1.0)
+            self.say_messages: list[str] = []
+
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(method, url, headers=headers, json_body=json_body)
+            if "/task_tools" in url and isinstance(body, dict):
+                say_spec = {
+                    "name": "say",
+                    "description": "Speak to the customer.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"message": {"type": "string"}},
+                        "required": ["message"],
+                    },
+                }
+                if "?format=openai" in url:
+                    body["speech_tool"] = {"name": "say"}
+                    body["tools"] = [
+                        *body["tools"],
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "say",
+                                "description": "Speak to the customer.",
+                                "parameters": say_spec["input_schema"],
+                            },
+                        },
+                    ]
+                else:
+                    body["tools"] = [say_spec, *body["tools"]]
+            return status, body
+
+        def stream(self, method, url, *, headers, json_body=None):
+            if json_body and json_body.get("name") == "say":
+                self.calls.append((url, json_body))
+                msg = (json_body.get("input") or {}).get("message", "")
+                self.say_messages.append(msg)
+                if "All set" in msg:
+                    yield "end", json.dumps(self.terminal())
+                else:
+                    yield "end", json.dumps(ok("My order is ORD-1.", finished=False))
+                return
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    class _MinimalTok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kwargs):
+            return {"input_ids": [1, len(conversation)]}
+
+        def decode(self, ids, **_kwargs):
+            if ids == [10]:
+                return "Could you share your order number?"
+            if ids == [12]:
+                return "<think>reasoning only</think>"
+            return ""
+
+    class _FakeTrainer:
+        processing_class = _MinimalTok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        max_tool_calling_iterations = 6
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "h1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "h2"},
+        ]
+
+        def __init__(self) -> None:
+            self.turn = 0
+            self.batch_sizes: list[int] = []
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            assert num_generations == 1
+            self.turn += 1
+            self.batch_sizes.append(len(prompt_ids))
+            if self.turn == 1:
+                # Plain-text reply mid-episode (no tool_calls)
+                return [[10] for _ in prompt_ids], [[-0.1] for _ in prompt_ids], None
+            if self.turn == 2:
+                # Tool call after receiving customer's response from say()
+                return [[11] for _ in prompt_ids], [[-0.2] for _ in prompt_ids], None
+            # Second plain-text reply that triggers customer_done (finished=True)
+            return [[13] for _ in prompt_ids], [[-0.3] for _ in prompt_ids], None
+
+        def _parse_response(self, _tokenizer, ids, **_kwargs):
+            if ids == [10]:
+                return {"role": "assistant", "content": "Could you share your order number?", "tool_calls": []}
+            if ids == [11]:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {"name": "refund", "arguments": {"order_id": "ORD-1"}},
+                        }
+                    ],
+                }
+            if ids == [13]:
+                return {"role": "assistant", "content": "All set, refunded!", "tool_calls": []}
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+        def _get_tool_suffix_ids(self, _tool_messages):
+            return [20, 21]
+
+    svc = _SpeechService()
+    Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+    assert Env._speech_tool == "say"
+    trainer = _FakeTrainer()
+    rollout = make_rollout_func(Env)
+    out = rollout([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], trainer)
+
+    assert trainer.turn == 3
+    assert trainer.batch_sizes == [2, 2, 2]
+    assert svc.say_messages == [
+        "Could you share your order number?",
+        "Could you share your order number?",
+        "All set, refunded!",
+        "All set, refunded!",
+    ]
+    assert out["rewards"] == [1.0, 1.0]
+    assert out["completion_ids"] == [[10, 20, 21, 11, 20, 21, 13, 20, 21]] * 2
+    assert out["env_mask"] == [[1, 0, 0, 1, 0, 0, 1, 0, 0]] * 2
+    assert Env.gate.active == 0
+
+    # Reasoning-only / empty plain text ends the rollout without calling say().
+    svc2 = _SpeechService()
+    Env2 = environment_factory(ENV, transport=svc2, keepalive_seconds=None, **KEYS)
+
+    class _EmptySpeechTrainer(_FakeTrainer):
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.turn += 1
+            return [[12] for _ in prompt_ids], [[-0.1] for _ in prompt_ids], None
+
+        def _parse_response(self, _tokenizer, ids, **_kwargs):
+            return {"role": "assistant", "content": "<think>reasoning only</think>", "tool_calls": []}
+
+    trainer2 = _EmptySpeechTrainer()
+    out2 = make_rollout_func(Env2)([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], trainer2)
+    assert trainer2.turn == 1
+    assert svc2.say_messages == []
+    assert out2["rewards"] == [1.0, 1.0]
+    assert Env2.gate.active == 0
