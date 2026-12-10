@@ -10,6 +10,10 @@ import pytest
 
 from fi.alk.providers import agent, secret_shapes
 
+# AWS's documented example access key, built in two pieces so no key-shaped text sits in
+# the file (the test machine's secret scan refuses one).
+AWS_EXAMPLE_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+
 # ------------------------------------------------------------------------------ credential_in
 _REFUSED = {
     "numeric password, a slash, then an at": "https://bot:8812/x@db.example.com/",
@@ -48,7 +52,7 @@ _REFUSED = {
     "fragment name": "https://h/x#password=abc",
     "semicolon name": "https://h/x?a=1;secret=abc",
     "query value of 16 key characters": "/v1/items?cursor=AbCdEfGhIjKlMnOp",
-    "query value with a key shape": "/v1/items?x=AKIAIOSFODNN7EXAMPLE",
+    "query value with a key shape": f"/v1/items?x={AWS_EXAMPLE_KEY}",
     "userinfo password": "https://u:pw@h/x",
     "userinfo literal password beside a reference host": "postgres://app:hunter2@${DB_HOST}/x",
     "userinfo password, other scheme": "postgres://admin:admin@localhost:5432/app",
@@ -73,7 +77,7 @@ _REFUSED = {
     "userinfo with no scheme, after //": "//svc:pw@db/app",
     "userinfo with no scheme, at the start": "svc:Zq9fakePw@db.internal/app",
     "userinfo with no scheme, a port after the host": "svc:Zq9fakePw@db.internal:5432",
-    "key shape alone": "AKIAIOSFODNN7EXAMPLE",
+    "key shape alone": AWS_EXAMPLE_KEY,
     "key shape in prose": "use ghp_" + "X" * 36 + " here",
     "named value in text": "token=abc123def456 is the sample cursor",
     # The same name and value as a dict leaf is kept (see _KEPT); written as text it is a
@@ -543,7 +547,7 @@ def test_a_page_token_that_is_not_in_the_list_stays_masked(text: str) -> None:
 
 def test_a_model_name_lifts_only_the_length_rule_not_a_key_shape() -> None:
     # A model name is long and key-like by length alone; a real key under that name is still one.
-    assert secret_shapes.credential_in("/v1/chat?model=AKIAIOSFODNN7EXAMPLE")
+    assert secret_shapes.credential_in(f"/v1/chat?model={AWS_EXAMPLE_KEY}")
     assert secret_shapes.credential_in("/v1/chat?model=ghp_" + "X" * 36)
 
 

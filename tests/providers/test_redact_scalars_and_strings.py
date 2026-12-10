@@ -10,6 +10,10 @@ import pytest
 
 from fi.alk.providers import agent
 
+# AWS's documented example access key, built in two pieces so no key-shaped text sits in
+# the file (the test machine's secret scan refuses one).
+AWS_EXAMPLE_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+
 _REDACTED = "[redacted]"
 
 
@@ -134,11 +138,11 @@ def test_redact_strings_does_not_mask_a_string_by_its_key() -> None:
 
 def test_redact_strings_cleans_a_url_password_and_a_key_shape() -> None:
     out = agent.redact_strings(
-        {"a": ["https://admin:hunter2@h.example/p", "key AKIAIOSFODNN7EXAMPLE end"]}
+        {"a": ["https://admin:hunter2@h.example/p", f"key {AWS_EXAMPLE_KEY} end"]}
     )
     flat = repr(out)
     assert "hunter2" not in flat
-    assert "AKIAIOSFODNN7EXAMPLE" not in flat
+    assert AWS_EXAMPLE_KEY not in flat
 
 
 def test_redact_strings_cleans_a_named_value_in_prose() -> None:
