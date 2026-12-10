@@ -1113,3 +1113,48 @@ def test_the_sessions_python_answer_is_kept_for_a_python_runtime(tmp_path: Path)
     runtime = {"language": "python", "command": ["python", "agent.py"]}
 
     assert _session_saved(tmp_path, files, runtime, cached="traceai") == "traceai"
+
+
+def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path: Path) -> None:
+    from fi.alk.harness.instrumentation_evidence import langgraph_checkpoint_schemas
+
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "app/main.py": (
+                '"""SET search_path TO docschema"""\n'
+                "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n"
+                '    _TC = "SET search_path TO tc_only"\n'
+                "async def init(conn, env):\n"
+                '    await conn.execute("SET search_path TO planner_internal")\n'
+                '    await conn.execute("SET SESSION search_path = custom_ckpt, public")\n'
+                '    await conn.execute("SET LOCAL search_path TO local_ckpt")\n'
+                '    await conn.execute("SET SEARCH_PATH TO upper_ckpt")\n'
+                '    opts = "-c search_path=opt_ckpt"\n'
+                '    opts2 = "-c statement_timeout=5000 -c search_path=opt_multi,public"\n'
+                '    bad_opts = "-c search_path=app%s"\n'
+                '    bad_opts_default = "-c search_path=default"\n'
+                '    bad_opts_public = "-c search_path=public,ignored_second"\n'
+                '    await conn.execute("SET search_path TO DEFAULT")\n'
+                '    await conn.execute("SET search_path = user")\n'
+                '    await conn.execute("SET search_path TO select")\n'
+                '    await conn.execute("SET search_path TO current_user")\n'
+                '    await conn.execute("SET search_path TO %s")\n'
+                '    await conn.execute(f"SET search_path TO app{env}")\n'
+                '    await conn.execute("SET search_path TO public")\n'
+                '    await conn.execute(\'SET search_path TO "$user", public\')\n'
+                '    await conn.execute("SET search_path TO pg_catalog")\n'
+                '    await conn.execute("SET search_path TO alk_w0")\n'
+                '    await conn.execute("SET search_path TO k\\u212aelvin")\n'
+            )
+        },
+    )
+    assert langgraph_checkpoint_schemas(repo) == (
+        "custom_ckpt",
+        "local_ckpt",
+        "opt_ckpt",
+        "opt_multi",
+        "planner_internal",
+        "upper_ckpt",
+    )

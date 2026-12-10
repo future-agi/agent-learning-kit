@@ -510,7 +510,7 @@ def test_trip_planner_partial_index_dialect_guard_and_rls_loop(tmp_path: Path) -
         "WHERE (status IN ('queued', 'running'));"
     ) in sql
     assert "ROW LEVEL SECURITY" not in sql.upper()
-    assert "CREATE SCHEMA" not in sql.upper()
+    assert "CREATE SCHEMA IF NOT EXISTS planner_internal;" in sql
     assert "REVOKE" not in sql.upper()
 
 
@@ -1082,3 +1082,27 @@ def test_non_portable_server_defaults_flagged_as_unguarded_raw_sql(
     )
     [ddl] = alembic_revision_ddl(versions, root=tmp_path)
     assert ddl.has_unguarded_raw_sql is True
+
+
+def test_alembic_dialect_guarded_create_schema_adopted_and_authorization_dropped(
+    tmp_path: Path,
+) -> None:
+    versions = _write_versions(
+        tmp_path,
+        {
+            "0001_trips.py": (
+                'revision = "0001"\ndown_revision = None\n'
+                "from alembic import op\nimport sqlalchemy as sa\n\n"
+                "def upgrade():\n"
+                '    if op.get_bind().dialect.name == "postgresql":\n'
+                '        op.execute("CREATE SCHEMA IF NOT EXISTS planner_internal")\n'
+                '        op.execute("CREATE SCHEMA IF NOT EXISTS bad_auth AUTHORIZATION other_role")\n'
+                '    op.create_table("trips", sa.Column("id", sa.String(), primary_key=True))\n'
+            )
+        },
+    )
+    [ddl] = alembic_revision_ddl(versions, root=tmp_path)
+    assert ddl.has_unguarded_raw_sql is False
+    assert "CREATE SCHEMA IF NOT EXISTS planner_internal;" in ddl.sql
+    assert "bad_auth" not in ddl.sql
+    assert "AUTHORIZATION" not in ddl.sql
