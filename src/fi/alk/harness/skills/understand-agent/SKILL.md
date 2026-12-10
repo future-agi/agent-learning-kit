@@ -357,7 +357,7 @@ Find, in roughly this order:
    Record a Node.js project as `language: node` with its Node version, the Node command its
    source starts (node, a package.json script via npm/pnpm/yarn, or a local package
    binary) and, as `workdir`, the package folder holding its package.json (with its
-   lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
+   lockfile, if any — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
    the workspace root); record Bun only when its source
    pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not

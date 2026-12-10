@@ -1785,6 +1785,18 @@ _COREPACK_ENV = (
 # Pinned npm keeps the byte-identical v1 argv so already-sealed bundles stay recognized.
 _NPM_INSTALL = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
 _NPM_INSTALL_UNPINNED = [*_COREPACK_ENV, "corepack", "npm", "ci", "--ignore-scripts"]
+# Unlocked npm install for repos with package.json and no committed lockfile; --no-package-lock
+# avoids mutating the build tree with a synthetic lockfile that could look author-committed.
+_NPM_INSTALL_UNLOCKED = [
+    *_COREPACK_ENV,
+    "corepack",
+    "npm",
+    "install",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--no-package-lock",
+]
 # Unpinned pnpm installs use the image's bundled Corepack pnpm version; repos with older lockfile
 # formats (e.g. pnpm 8 lockfile v6) should pin an exact packageManager in package.json.
 _PNPM_INSTALL = [
@@ -1821,6 +1833,7 @@ _YARN_BERRY_INSTALL = [
 _NODE_INSTALLS: dict[tuple[str, ...], str] = {
     tuple(_NPM_INSTALL): "package-lock.json",
     tuple(_NPM_INSTALL_UNPINNED): "package-lock.json",
+    tuple(_NPM_INSTALL_UNLOCKED): "package.json",
     tuple(_PNPM_INSTALL): "pnpm-lock.yaml",
     tuple(_YARN1_INSTALL): "yarn.lock",
     tuple(_YARN_BERRY_INSTALL): "yarn.lock",
@@ -1828,6 +1841,7 @@ _NODE_INSTALLS: dict[tuple[str, ...], str] = {
 _NODE_INSTALL_COMMANDS = (
     _NPM_INSTALL,
     _NPM_INSTALL_UNPINNED,
+    _NPM_INSTALL_UNLOCKED,
     _PNPM_INSTALL,
     _YARN1_INSTALL,
     _YARN_BERRY_INSTALL,
@@ -2057,7 +2071,7 @@ def _node_install_step_info(process: Any) -> tuple[str, str] | None:
 
 
 def _node_install_step(process: Any) -> str | None:
-    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+    """Lockfile name (or ``package.json`` when unlocked) when ``process`` carries an admitted Node install step, else None."""
     info = _node_install_step_info(process)
     return info[0] if info is not None else None
 
@@ -2695,14 +2709,29 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             "runtime_node_package_manager_mismatch: member packageManager does not match workspace root"
         )
 
-    locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
-    if len(locks) != 1 or locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS:
-        raise BundleAuthorError(
-            "runtime_node_lock_required: expected exactly one lockfile "
-            "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
-        )
-    lock_name = locks[0]
-    lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
+    present = [
+        name
+        for name in _NODE_ALL_LOCKS
+        if (ws_root / name).exists() or (ws_root / name).is_symlink()
+    ]
+    if not present:
+        if pinned and pinned_manager != "npm":
+            raise BundleAuthorError(
+                f"runtime_node_lock_required: packageManager pins {pinned_manager}; "
+                "commit its lockfile (only npm installs without one)"
+            )
+        # Unlocked: no committed lockfile, so the installer reads package.json directly.
+        lock_name = "package.json"
+        lock_manager = "npm"
+    else:
+        locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
+        if len(locks) != 1 or locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS:
+            raise BundleAuthorError(
+                "runtime_node_lock_required: expected exactly one lockfile "
+                "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
+            )
+        lock_name = locks[0]
+        lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
     lock_path = ws_root / lock_name
 
     yarn_berry = False
@@ -2774,7 +2803,9 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             *run_command[1:],
         ]
 
-    if lock_manager == "npm":
+    if lock_name == "package.json":
+        install_cmd = list(_NPM_INSTALL_UNLOCKED)
+    elif lock_manager == "npm":
         install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
     elif lock_manager == "pnpm":
         install_cmd = list(_PNPM_INSTALL)
@@ -7199,7 +7230,9 @@ def _package_process_sources(
                 return (node_prefix / rel_name).as_posix()
 
             required = ["package.json", *startup_files]
-            root_required = [_at_node_root(node_lockfile), _at_node_root("package.json")]
+            root_required = list(
+                dict.fromkeys([_at_node_root(node_lockfile), _at_node_root("package.json")])
+            )
             pnpm_ws_path = node_root / "pnpm-workspace.yaml"
             if pnpm_ws_path.exists():
                 root_required.append(_at_node_root("pnpm-workspace.yaml"))

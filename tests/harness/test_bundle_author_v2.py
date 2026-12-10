@@ -8104,7 +8104,6 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
         ({"packageManager": "npm@latest"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "npm@10"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "bun@1.3.14"}, ["bun.lock"], {}, "package_manager_unpinned"),
-        ({"packageManager": "npm@10.9.2"}, [], {}, "lock_required"),
         ({"packageManager": "npm@10.9.2"}, ["npm-shrinkwrap.json"], {}, "lock_required"),
         (
             {"packageManager": "npm@10.9.2"},
@@ -11135,13 +11134,25 @@ def test_compose_node_control_service_gets_no_python_tracer(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "excluded", ["package-lock.json", "package.json", "*.json", "*-lock.json"]
+    ("unlocked", "excluded"),
+    [
+        (False, "package-lock.json"),
+        (False, "package.json"),
+        (False, "*.json"),
+        (False, "*-lock.json"),
+        (True, "package.json"),
+        (True, "*.json"),
+    ],
 )
-def test_native_node_bundle_refuses_to_exclude_its_admitted_lockfile(tmp_path, excluded):
-    """Admission checked the lockfile, so the sealed context must carry it to ``npm ci``."""
+def test_native_node_bundle_refuses_to_exclude_its_admitted_lockfile(
+    tmp_path, unlocked, excluded
+):
+    """Admission checked the manifest/lockfile, so the sealed context must carry it to npm."""
     source = tmp_path / "source"
     source.mkdir()
     _node_package(source)
+    if unlocked:
+        (source / "package-lock.json").unlink()
     (source / "server.js").write_text(_NODE_CHAT_SERVER)
     authoring = _authoring(tmp_path)
     (authoring / "contract.json").write_text(
@@ -12598,6 +12609,7 @@ def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Pat
 
 def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_UNLOCKED,
         _NPM_INSTALL_UNPINNED,
         _PNPM_INSTALL,
         _YARN1_INSTALL,
@@ -12622,6 +12634,7 @@ def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> N
     }
     for argv, expected_flag in [
         (_NPM_INSTALL_UNPINNED, "--ignore-scripts"),
+        (_NPM_INSTALL_UNLOCKED, "--ignore-scripts"),
         (_PNPM_INSTALL, "--ignore-pnpmfile"),
         (_YARN1_INSTALL, "--frozen-lockfile"),
         (_YARN_BERRY_INSTALL, "--mode=skip-build"),
@@ -12633,6 +12646,72 @@ def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> N
             assert "ENV:0:0:0:1:" in out, out
         if argv is _YARN_BERRY_INSTALL:
             assert "ENV:0:0:0:1:0 " in out, out
+
+
+@pytest.mark.parametrize("package_manager", [None, "npm@10.9.2"])
+def test_native_node_without_lockfile_installs_unlocked_without_scripts(
+    tmp_path: Path, package_manager: str | None
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _NPM_INSTALL_UNLOCKED, _plan_source_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    manifest: dict[str, object] = {"name": "unlocked-node-agent", "version": "1.0.0"}
+    if package_manager is not None:
+        manifest["packageManager"] = package_manager
+    (source / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+
+    process = _plan_source_process(source, **_node_plan_kwargs(source))
+    assert process.build_commands[1] == _NPM_INSTALL_UNLOCKED
+    assert "--ignore-scripts" in process.build_commands[1]
+    assert "--no-package-lock" in process.build_commands[1]
+    assert process.run_command == ["node", "server.js"]
+
+
+@pytest.mark.parametrize(
+    ("package_manager", "extra_setup", "expected_error"),
+    [
+        ("pnpm@9.15.4", None, "runtime_node_lock_required"),
+        ("yarn@1.22.22", None, "runtime_node_lock_required"),
+        ("yarn@4.5.0", None, "runtime_node_lock_required"),
+        (None, "pnpm_workspace", "runtime_node_layout_unsupported"),
+        (None, "dangling_lock_symlink", "runtime_node_lock_required"),
+        (None, "lock_directory", "runtime_node_lock_required"),
+    ],
+    ids=[
+        "pnpm_pin",
+        "yarn1_pin",
+        "yarn4_pin",
+        "pnpm_workspace_yaml",
+        "dangling_lock_symlink",
+        "lock_directory",
+    ],
+)
+def test_native_node_without_lockfile_refusals(
+    tmp_path: Path,
+    package_manager: str | None,
+    extra_setup: str | None,
+    expected_error: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    manifest: dict[str, object] = {"name": "unlocked-refusal", "version": "1.0.0"}
+    if package_manager is not None:
+        manifest["packageManager"] = package_manager
+    (source / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+    if extra_setup == "pnpm_workspace":
+        (source / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+    elif extra_setup == "dangling_lock_symlink":
+        (source / "package-lock.json").symlink_to(source / "nonexistent-lock.json")
+    elif extra_setup == "lock_directory":
+        (source / "package-lock.json").mkdir()
+
+    with pytest.raises(BundleAuthorError, match=expected_error):
+        _plan_source_process(source, **_node_plan_kwargs(source))
 
 
 @pytest.mark.parametrize(
