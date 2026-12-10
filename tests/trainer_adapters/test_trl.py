@@ -2159,3 +2159,237 @@ def test_trl_rollout_func_truncated_post_seq_stops_rollout() -> None:
     assert len(out["completion_ids"][0]) == 4
     assert out["rewards"][1] == 1.0
     assert Env.gate.active == 0
+
+
+def test_trl_tool_schema_preserves_enum_nested_items_array_of_enums_and_required() -> (
+    None
+):
+    """Tool schemas passed to apply_chat_template preserve enum, nested items, array of enums, required, and match /task_tools?format=openai."""
+    import typing
+
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    ors_tools = [
+        {
+            "name": "verify_identity",
+            "description": "Verify customer identity.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "challenge_type": {
+                        "type": "string",
+                        "enum": ["passcode", "kba", "otp"],
+                        "description": "Verification method.",
+                    },
+                    "flags": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["urgent", "vip"]},
+                        "description": "Priority flags.",
+                    },
+                    "line_items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "sku": {"type": "string"},
+                                "quantities": {
+                                    "type": "array",
+                                    "items": {"type": "integer"},
+                                },
+                            },
+                            "required": ["sku"],
+                        },
+                        "description": "Order line items.",
+                    },
+                },
+                "required": ["challenge_type", "flags"],
+            },
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    openai_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "verify_identity",
+                "description": "Verify customer identity.",
+                "parameters": ors_tools[0]["input_schema"],
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": TERMINAL,
+                "description": "End.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
+
+    class _OpenAISchemaService(Service):
+        def request(self, method, url, *, headers, json_body=None):
+            if "task_tools" in url and "format=openai" in url:
+                return 200, {
+                    "tools": openai_tools,
+                    "terminal_tool": {"name": TERMINAL},
+                    "speech_tool": None,
+                }
+            if "task_tools" in url:
+                return 200, {
+                    "tools": ors_tools,
+                    "terminal_tool": {"name": TERMINAL},
+                    "speech_tool": None,
+                }
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    svc = _OpenAISchemaService(reward=1.0)
+    Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+
+    # 1. Exact JSON schema match with /task_tools?format=openai
+    assert Env._tool_schemas() == openai_tools
+
+    # 2. Method annotations also preserve Literal enums and typed list items
+    ann = Env.verify_identity.__annotations__
+    assert ann["challenge_type"] == typing.Literal["passcode", "kba", "otp"]
+    assert ann["flags"] == list[typing.Literal["urgent", "vip"]]
+    assert ann["line_items"] == list[dict]
+
+    # 3. apply_chat_template receives the exact OpenAI JSON schemas during rollout
+    seen_tools: list[Any] = []
+
+    class _CaptureTok:
+        eos_token_id = 2
+
+        def apply_chat_template(self, conversation, tools=None, **_kw):
+            if tools:
+                seen_tools.append(tools)
+            return {"input_ids": [1, len(conversation)]}
+
+    class _Trainer:
+        processing_class = _CaptureTok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        args = SimpleNamespace(max_tool_calling_iterations=None)
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "h1"}
+        ]
+
+        def _generate_single_turn(
+            self, prompt_ids, _i=None, _m=None, num_generations=1
+        ):
+            return [[9] for _ in prompt_ids], None, None
+
+        def _parse_response(self, _tok, _ids, *, prefix=None, tools=None):
+            del prefix, tools
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {"name": TERMINAL, "arguments": {}},
+                    }
+                ],
+            }
+
+    out = make_rollout_func(Env)([[{"role": "user", "content": ""}]], _Trainer())
+    assert out["rewards"] == [1.0]
+    assert seen_tools and seen_tools[0] == openai_tools
+    assert Env.gate.active == 0
+
+
+def test_trl_qwen25_chat_template_renders_same_json_schema_as_openai_listing() -> None:
+    """Rendered Qwen2.5 prompt with Env._tool_schemas() is identical to /task_tools?format=openai."""
+    pytest.importorskip("trl")
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    ors_tools = [
+        {
+            "name": "verify_identity",
+            "description": "Verify customer identity.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "challenge_type": {
+                        "type": "string",
+                        "enum": ["passcode", "kba", "otp"],
+                    },
+                    "flags": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["urgent", "vip"]},
+                    },
+                    "line_items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "sku": {"type": "string"},
+                                "nested": {
+                                    "type": "array",
+                                    "items": {"type": "integer"},
+                                },
+                            },
+                            "required": ["sku"],
+                        },
+                    },
+                },
+                "required": ["challenge_type", "flags"],
+            },
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    openai_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "verify_identity",
+                "description": "Verify customer identity.",
+                "parameters": ors_tools[0]["input_schema"],
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": TERMINAL,
+                "description": "End.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
+
+    class _OpenAISchemaService(Service):
+        def request(self, method, url, *, headers, json_body=None):
+            if "task_tools" in url and "format=openai" in url:
+                return 200, {
+                    "tools": openai_tools,
+                    "terminal_tool": {"name": TERMINAL},
+                    "speech_tool": None,
+                }
+            if "task_tools" in url:
+                return 200, {
+                    "tools": ors_tools,
+                    "terminal_tool": {"name": TERMINAL},
+                    "speech_tool": None,
+                }
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    Env = environment_factory(
+        ENV,
+        transport=_OpenAISchemaService(reward=1.0),
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    convo = [{"role": "user", "content": "Help me."}]
+    rendered_env = tok.apply_chat_template(
+        convo, tools=Env._tool_schemas(), tokenize=False, add_generation_prompt=True
+    )
+    rendered_oai = tok.apply_chat_template(
+        convo, tools=openai_tools, tokenize=False, add_generation_prompt=True
+    )
+    assert rendered_env == rendered_oai
+    assert '"enum": ["passcode", "kba", "otp"]' in rendered_env
+    assert '"enum": ["urgent", "vip"]' in rendered_env
+    assert '"required": ["challenge_type", "flags"]' in rendered_env

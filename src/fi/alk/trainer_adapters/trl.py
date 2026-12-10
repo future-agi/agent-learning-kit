@@ -39,10 +39,11 @@ import re
 import threading
 import warnings
 from collections import deque
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping
 
 from .. import trainer as sdk
 from ._core import (
@@ -281,6 +282,13 @@ class FutureAgiEnvironment:
         return [getattr(cls, name) for name in cls._tool_names if hasattr(cls, name)]
 
     @classmethod
+    def _tool_schemas(cls) -> list[Any]:
+        schemas = getattr(cls, "_tool_schemas_list", ())
+        if schemas:
+            return [dict(s) for s in schemas]
+        return cls._tool_methods()
+
+    @classmethod
     def rollout_func(cls, prompts: list[Any], trainer: Any) -> dict[str, Any]:
         """TRL 1.19 ``rollout_func`` running all 3 rollout phases concurrently within ``SessionGate``."""
         return make_rollout_func(cls)(prompts, trainer)
@@ -464,6 +472,50 @@ def _sanitize_tool_name(name: str, used: set[str]) -> str:
     return candidate
 
 
+def _schema_to_annotation(pdef: Mapping[str, Any]) -> Any:
+    """Map a JSON Schema property definition to a Python type annotation for TRL/transformers."""
+    enum_vals = pdef.get("enum")
+    if (
+        isinstance(enum_vals, Sequence)
+        and not isinstance(enum_vals, (str, bytes))
+        and enum_vals
+    ):
+        try:
+            return Literal[tuple(enum_vals)]  # type: ignore[valid-type]
+        except TypeError:
+            pass
+    raw_type = str(pdef.get("type") or "")
+    if raw_type == "array":
+        items = pdef.get("items")
+        if isinstance(items, Mapping):
+            elem = _schema_to_annotation(items)
+            return list[elem]  # type: ignore[valid-type]
+        return list
+    return _JSON_TYPES.get(raw_type, str)
+
+
+def _openai_tool_schema(
+    spec: Mapping[str, Any], method_name: str | None = None
+) -> dict[str, Any]:
+    """Normalize an ORS or OpenAI tool spec into the OpenAI tool dict accepted by apply_chat_template."""
+    fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+    name = method_name or str(fn.get("name") or "")
+    description = str(fn.get("description") or f"Call {name}.")
+    parameters = (
+        fn.get("parameters")
+        or fn.get("input_schema")
+        or {"type": "object", "properties": {}}
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": dict(parameters),
+        },
+    }
+
+
 def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any:
     """A typed method for one tool, with a Google-style docstring, so TRL can build the model's tool schema."""
     name = str(spec["name"])
@@ -488,7 +540,7 @@ def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any
     annotations: dict[str, Any] = {"return": str}
     lines = []
     for pname, pdef in ordered:
-        annotations[pname] = _JSON_TYPES.get(str(pdef.get("type")), str)
+        annotations[pname] = _schema_to_annotation(pdef)
         default = inspect.Parameter.empty if pname in required else pdef.get("default")
         params.append(
             inspect.Parameter(
@@ -541,6 +593,7 @@ def environment_factory(
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
     """
+    openai_by_name: dict[str, Mapping[str, Any]] = {}
     if tools is None:
         with sdk.episode(
             environment,
@@ -551,6 +604,16 @@ def environment_factory(
             tools = probe.tools()
             terminal = probe.terminal_tool
             openai_listing = probe._listing(format="openai")
+            for entry in openai_listing.get("tools") or []:
+                if isinstance(entry, Mapping):
+                    fn = (
+                        entry.get("function")
+                        if isinstance(entry.get("function"), Mapping)
+                        else entry
+                    )
+                    ename = str(fn.get("name") or "")
+                    if ename:
+                        openai_by_name[ename] = entry
             if terminal and not any(
                 str(s.get("name") or "") == terminal for s in tools
             ):
@@ -577,19 +640,42 @@ def environment_factory(
     }
     tool_names: list[str] = []
     tool_name_map: dict[str, str] = {}
+    tool_schemas: list[dict[str, Any]] = []
     used = set(namespace) | _RESERVED | set(dir(FutureAgiEnvironment))
     for spec in tools:
-        name = str(spec.get("name") or "")
+        fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+        name = str(fn.get("name") or "")
         if not name:
             continue
         method_name = _sanitize_tool_name(name, used)
-        if (method := _tool_method(spec, method_name=method_name)) is not None:
+        if (method := _tool_method(fn, method_name=method_name)) is not None:
             used.add(method_name)
             namespace[method_name] = method
             tool_names.append(method_name)
             tool_name_map[method_name] = name
+            oai_entry = openai_by_name.get(name)
+            if (
+                oai_entry is not None
+                and oai_entry.get("type") == "function"
+                and isinstance(oai_entry.get("function"), Mapping)
+            ):
+                if method_name == name:
+                    tool_schemas.append(dict(oai_entry))
+                else:
+                    tool_schemas.append(
+                        {
+                            **dict(oai_entry),
+                            "function": {
+                                **dict(oai_entry["function"]),
+                                "name": method_name,
+                            },
+                        }
+                    )
+            else:
+                tool_schemas.append(_openai_tool_schema(spec, method_name=method_name))
     namespace["_tool_names"] = tuple(tool_names)
     namespace["_tool_name_map"] = tool_name_map
+    namespace["_tool_schemas_list"] = tuple(tool_schemas)
     namespace["_speech_tool"] = speech_tool
     namespace["_terminal_tool"] = terminal
     return type(
@@ -907,9 +993,9 @@ def _drop_rollout(env: FutureAgiEnvironment, reason: str, detail: str) -> None:
 
 def _ensure_tool_chat_template(trainer: Any, env_factory: Any) -> None:
     if isinstance(env_factory, Mapping):
-        has_tools = any(cls._tool_methods() for cls in env_factory.values())
+        has_tools = any(cls._tool_schemas() for cls in env_factory.values())
     else:
-        has_tools = bool(env_factory._tool_methods())
+        has_tools = bool(env_factory._tool_schemas())
     if not has_tools:
         return
     processing = getattr(trainer, "processing_class", None)
@@ -1051,7 +1137,7 @@ def make_rollout_func(
                     _tokenize_prompt(
                         processing_class,
                         aug_prompt,
-                        tools=env_classes[i]._tool_methods(),
+                        tools=env_classes[i]._tool_schemas(),
                         chat_template=chat_template,
                         chat_template_kwargs=chat_template_kwargs,
                     )
@@ -1120,7 +1206,7 @@ def make_rollout_func(
                                 tokenizer,
                                 last_turn_ids[idx],
                                 prefix=last_prefix_ids[idx],
-                                tools=env_classes[idx]._tool_methods(),
+                                tools=env_classes[idx]._tool_schemas(),
                             )
                         except Exception as exc:
                             warnings.warn(
