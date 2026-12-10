@@ -594,14 +594,15 @@ def test_discover_mutating_route_from_write_overlay_site_routes_and_fallbacks(
     assert wo_route["tool"] == "add_to_cart"
     assert wo_route["payload"] == {"sku": "SKU-9", "qty": 2}
 
-    # Browser-only solution picks the first mutating route with empty payload {}
+    # Browser-only solution picks the first mutating route and derives reference payload
+    # from the DB verifier where/expected fields so Probe E actually attempts a real write.
     wo_browser_only = _discover_mutating_route_for_probe_e(
         browser_only_scenario, None, wo_bundle, None
     )
     assert wo_browser_only is not None
     assert wo_browser_only["method"] == "PATCH"
     assert wo_browser_only["path"] == "/api/cart/other"
-    assert wo_browser_only["payload"] == {}
+    assert wo_browser_only["payload"] == {"id": "ORD-1", "status": "approved"}
 
     # 2. Discover from generated/tool-server/site_routes.json
     sr_bundle = tmp_path / "sr_bundle"
