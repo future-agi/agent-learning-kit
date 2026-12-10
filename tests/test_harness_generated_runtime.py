@@ -1122,6 +1122,22 @@ def test_generated_python_range_intersects_project_requirement(tmp_path: Path) -
     assert "FROM python:3.13-slim" in plan.dockerfile
 
 
+@pytest.mark.parametrize(
+    "requires_python,image",
+    [("", "FROM python:3.12-slim"), ("requires-python='>=3.13'\n", "FROM python:3.13-slim")],
+)
+def test_generated_python_reads_legacy_plus_version_as_floor(
+    tmp_path: Path, requires_python: str, image: str
+) -> None:
+    # Contracts written by an older kit carry README text such as "3.10+".
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\n" + requires_python
+    )
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version="3.10+"))
+    assert image in plan.dockerfile
+
+
 def test_generated_python_minor_image_allows_source_patch_floor(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12.1,<3.13'\n"
