@@ -704,7 +704,7 @@ def _checked_against_source(
         and "required-environment" not in asked
         and (
             unanswered := _settings_unanswered(
-                runtime, source_root, runtime.source_subfolder
+                runtime, source_root, runtime.source_subfolder or subfolder
             )
         )
     ):
@@ -733,9 +733,12 @@ def _settings_unanswered(
         service, compose_file = runtime.get("service"), runtime.get("compose_file")
         execution = runtime.get("execution")
         answers = runtime.get("required_environment")
-        if not isinstance(answers, dict):
-            # Malformed, or not sent: the schema says so when it is malformed.
-            answers = {} if answers is None else {"": answers}
+        if answers is None:
+            answers = {}
+        elif not isinstance(answers, dict):
+            # Malformed: the schema says so. That is not "no answer", so the one question is
+            # kept for a contract that gives none.
+            return None
     else:
         service, compose_file = runtime.service, runtime.compose_file
         execution = runtime.execution
@@ -745,8 +748,10 @@ def _settings_unanswered(
     if not compose_file and execution != "native" and source_root is not None:
         folder = source_root / subfolder if subfolder else source_root
         compose_file = any((folder / name).is_file() for name in COMPOSE_FILE_NAMES)
-    process = (service if isinstance(service, str) else "") or (
-        "" if compose_file else "agent"
+    # A Compose run is a service of it, named or not.
+    runs_compose = compose_file or execution == "compose"
+    process = (service.strip() if isinstance(service, str) else "") or (
+        "" if runs_compose else "agent"
     )
     if (process and process in answers) or (not process and answers):
         return None
