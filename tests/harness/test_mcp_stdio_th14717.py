@@ -313,7 +313,7 @@ def test_exact_slack_npx_standin_launches_never_npx_and_lists_world_tools(
                     {"channel_id": "C123", "text": "hello from world"},
                 )
                 return (
-                    init.serverInfo.name,
+                    init.model_dump(by_alias=True)["serverInfo"]["name"],
                     sorted(tool.name for tool in listed.tools),
                     result,
                 )
@@ -412,7 +412,7 @@ def test_bundle_author_v2_and_runtime_validation_rewrite_mcp_json_without_npx(
             async with ClientSession(read, write) as session:
                 init = await session.initialize()
                 await session.list_tools()
-                return init.serverInfo.name
+                return init.model_dump(by_alias=True)["serverInfo"]["name"]
 
     assert asyncio.run(exercise_validation_standin()) == "slack"
     assert not npx_sentinel.exists()
