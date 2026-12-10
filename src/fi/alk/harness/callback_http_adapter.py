@@ -3,20 +3,22 @@
 The bundle producer serializes this module into the process command.  It uses only the standard
 library plus the submitted agent's own optional ``fi.simulate`` dependency, so repositories with
 either a canonical ``agent_callback(agent_input)`` or a generalized ``module:function`` /
-``pkg.mod:Class.method`` entrypoint can run without modification. That published ``fi.simulate``
-may predate ``fi.simulate.agent.content``, so ``_text_of`` below is a private copy of it, not an
-import.
+``pkg.mod:Class.method`` entrypoint can run without modification. That published
+``fi.simulate`` may predate ``fi.simulate.agent.content``, so ``_text_of`` below is a
+private copy of it, not an import.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib
 import inspect
 import json
 import os
 import sys
 import time
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any
@@ -429,25 +431,144 @@ def _extract_content_blocks(value: Any) -> str:
         return "\n".join(piece for piece in pieces if piece)
     return str(value)
 
-# Keys a callback's dict commonly puts its answer under, read in this order when it has no
-# ``content`` or ``message``.
+# The fields ``_text_of`` reads; ``_readable`` keeps only these.
+_WALKED_TEXT_FIELDS = (
+    "type",
+    "role",
+    "source",
+    "content",
+    "text",
+    "thought",
+    "refusal",
+    "messages",
+)
+
+
+def _present(node: Any, name: str) -> tuple[bool, Any]:
+    if isinstance(node, Mapping):
+        return (name in node, node.get(name))
+    return (hasattr(node, name), getattr(node, name, None))
+
+
+def _object_fields(value: Any) -> dict[str, Any] | None:
+    """A dataclass's or a model's fields, or None."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    for method_name in ("model_dump", "dict"):
+        method = getattr(value, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            dumped = method()
+        except TypeError:
+            continue
+        if isinstance(dumped, Mapping):
+            return dict(dumped)
+    return None
+
+
+def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
+    """``value`` cut down to what ``_text_of`` reads, with nothing it would print whole.
+
+    The same as ``_readable`` in ``fi.simulate.agent.content``. ``_text_of`` ends in
+    ``str(content)`` for a node with no string ``type`` and no ``content``; such a node
+    is replaced by None (no text) here, and fields ``_text_of`` never reads are left
+    out.
+    """
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if depth > _MOST_DEPTH:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [_readable(item, depth + 1, False) for item in value]
+    if not isinstance(value, Mapping):
+        fields = _object_fields(value)
+        if fields is not None:
+            value = fields
+    kept: dict[str, Any] = {}
+    for name in _WALKED_TEXT_FIELDS:
+        present, field = _present(value, name)
+        if not present:
+            continue
+        if name in ("type", "role"):
+            if field is not None:
+                kept[name] = field if isinstance(field, str) else "unknown"
+        elif name == "content":
+            kept[name] = _readable(field, depth + 1, True)
+        elif name == "messages":
+            if isinstance(field, (list, tuple)) and field:
+                items = [_readable(item, depth + 1, False) for item in field[:-1]]
+                kept[name] = [*items, _readable(field[-1], depth + 1, True)]
+        elif name == "text":
+            if isinstance(field, str):
+                kept[name] = field
+            elif isinstance(field, Mapping) and isinstance(field.get("value"), str):
+                kept[name] = {"value": field["value"]}
+        elif name == "thought":
+            if field is True:
+                kept[name] = True
+        elif isinstance(field, str):
+            kept[name] = field
+    if (
+        is_node
+        and not isinstance(kept.get("type"), str)
+        and "content" not in kept
+        and not kept.get("messages")
+    ):
+        return None
+    return kept
+
+
+def _reply_text(value: Any) -> str:
+    """The one way a reply's text leaves this adapter: ``_text_of`` of ``_readable``."""
+    return _text_of(_readable(value))
+
+
+# Keys a callback's dict commonly puts its answer under, read in this order when it
+# has no ``content`` or ``message``.
 _ANSWER_KEYS = ("output", "result", "response", "text", "answer", "final_result")
+
+# Keys a flat reply never sends: a model's reasoning and its signatures.
+_REASONING_KEYS = frozenset(
+    {
+        "thinking",
+        "redacted_thinking",
+        "thought_signature",
+        "signature",
+        "encrypted_content",
+        "reasoning",
+        "reasoning_content",
+        "reasoningContent",
+    }
+)
 
 
 def _object_text(value: Any) -> str:
-    """The reply in an object that is not a dict: the shared rule first (a message, a list of
-    them, a block); else a ``text``, ``output`` or ``result`` field, read by the same rule. Its
-    printed form is never the reply. An object whose printed form is the default ``<... object
-    at 0x...>`` is a class the entrypoint did not run, and is said so."""
-    text = _text_of(value)
-    if text or _is_block_or_message(value) or isinstance(value, (list, tuple)):
-        return text
+    """The reply in an object that is not a dict.
+
+    A message, a block or a list of them is read by the shared rule; else a ``text``,
+    ``output`` or ``result`` field is. Its printed form is never the reply. An object
+    whose printed form is the default ``<... object at 0x...>`` is a class the
+    entrypoint did not run, and is said so.
+    """
+    if (
+        _is_block_or_message(value)
+        or isinstance(value, (list, tuple))
+        or hasattr(value, "content")
+    ):
+        return _reply_text(value)
     for attr in ("text", "output", "result"):
         candidate = getattr(value, attr, None)
         if isinstance(candidate, (str, list)):
-            return _text_of(candidate)
+            return _reply_text(candidate)
     rendered = repr(value)
-    if rendered.startswith("<") and " object at 0x" in rendered and rendered.endswith(">"):
+    if (
+        rendered.startswith("<")
+        and " object at 0x" in rendered
+        and rendered.endswith(">")
+    ):
         raise RuntimeError(
             f"callback returned an unexecuted Python object instance ({rendered}); "
             "specify a runnable function or module:Class.method entrypoint"
@@ -455,7 +576,7 @@ def _object_text(value: Any) -> str:
     return ""
 
 
-def _json_body(value: Any) -> dict[str, Any]:
+def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
     if value is None:
         return {"content": ""}
     if isinstance(value, str):
@@ -466,9 +587,7 @@ def _json_body(value: Any) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise TypeError("callback response must serialize to a JSON object")
     if isinstance(value, dict):
-        if "content" in value or "messages" not in value:
-            body = dict(value)
-        else:
+        if "messages" in value and "content" not in value:
             # Graph state: the answer is its last message; the other fields travel with it.
             # The shared rule reads the whole history: the agent's last turn, never a tool's
             # output or the caller's words.
@@ -476,36 +595,49 @@ def _json_body(value: Any) -> dict[str, Any]:
             turns = list(messages) if isinstance(messages, (list, tuple)) else []
             body = {
                 **_json_fields(value),
-                "content": _text_of({"messages": turns}) if turns else "",
+                "content": _reply_text({"messages": turns}) if turns else "",
             }
+        elif _is_block_or_message(value):
+            # A message or a block returned whole is read as one: a message of the
+            # caller, the system or a tool, or a thinking or tool block, gives nothing.
+            # Only an agent's message keeps its other fields.
+            body = dict(value) if _is_agent_turn(value) else {}
+            body["content"] = _reply_text(value)
+        else:
+            body = dict(value)
     elif callable(getattr(value, "final_result", None)):
-        # A run's handle (a workflow's, for one): its final result is the reply.
+        # A run's handle (a workflow's, for one): its final result is read like a reply.
         final = value.final_result()
-        body = {"content": "" if final is None else _text_of(final)}
+        if depth or final is value:
+            return {"content": ""}
+        return {"content": _json_body(final, depth + 1)["content"]}
     else:
         body = {"content": _object_text(value)}
     if "content" in body and not isinstance(body["content"], str):
-        body["content"] = _text_of(body["content"])
+        body["content"] = _reply_text(body["content"])
     if "content" not in body and "message" in body:
-        body["content"] = _text_of(body.pop("message"))
+        body["content"] = _reply_text(body.pop("message"))
     elif "message" in body and not isinstance(body["message"], str):
-        body["message"] = _text_of(
-            body["message"]
-        )  # a record of blocks goes out as its text
+        # A record of blocks goes out as its text.
+        body["message"] = _reply_text(body["message"])
     if "content" not in body:
-        # A reply under one of the usual answer keys is read by the shared rule. A reply under
-        # none of them goes out whole only when it is flat, plain data that is not itself a
-        # message or a block: nothing in it can hold thinking or a tool's output.
+        # A reply under one of the usual answer keys is read by the shared rule. A reply
+        # under none of them goes out whole only when it is flat, plain data, less any
+        # reasoning or signature key: nothing left in it can hold thinking or a tool's
+        # output.
         for key in _ANSWER_KEYS:
             if body.get(key) is not None:
-                body["content"] = _text_of(body[key])
+                body["content"] = _reply_text(body[key])
                 break
         else:
-            if not _is_block_or_message(body) and all(
+            plain = {
+                key: item for key, item in body.items() if key not in _REASONING_KEYS
+            }
+            if plain and all(
                 item is None or isinstance(item, (str, int, float, bool))
-                for item in body.values()
+                for item in plain.values()
             ):
-                body["content"] = json.dumps(body, default=str)
+                body["content"] = json.dumps(plain, default=str)
     body.setdefault("content", "")
     return body
 

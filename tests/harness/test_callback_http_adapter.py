@@ -452,7 +452,9 @@ TEXT_DONE = {"type": "text", "text": "Done."}
 
 
 def test_a_reply_under_an_answer_key_is_read_by_the_shared_rule(adapter_module):
-    body = adapter_module._json_body({"output": [BLOCK_THINKING, TEXT_DONE], "steps": 2})
+    body = adapter_module._json_body(
+        {"output": [BLOCK_THINKING, TEXT_DONE], "steps": 2}
+    )
     assert body["content"] == "Done."
     assert "plan the reply" not in json.dumps(body["content"])
 
@@ -517,3 +519,121 @@ def test_an_object_with_its_own_printed_form_is_never_the_reply(adapter_module):
         __str__ = __repr__
 
     assert adapter_module._json_body(Shown())["content"] == ""
+
+
+class _Shown:
+    def __repr__(self):
+        return "Shown(secret=1)"
+
+    __str__ = __repr__
+
+
+@pytest.mark.parametrize(
+    "reply, text",
+    [
+        ({"thought": True, "text": "SECRET gemini thought"}, ""),
+        ({"type": "thinking", "text": "SECRET plan"}, ""),
+        ({"type": "reasoning", "text": "SECRET"}, ""),
+        ({"type": "tool_result", "output": "SECRET"}, ""),
+        ({"type": "tool_use", "result": "SECRET"}, ""),
+        ({"role": "tool", "output": "SECRET"}, ""),
+        ({"role": "user", "text": "SECRET caller"}, ""),
+        ({"role": "tool", "content": "SECRET"}, ""),
+        ({"role": "user", "content": "SECRET caller"}, ""),
+        ({"type": "message", "text": "SECRET hello"}, ""),
+        ({"type": "text", "text": {"value": "Done."}}, "Done."),
+        ({"type": "refusal", "refusal": "Cannot comply."}, "Cannot comply."),
+        ({"role": "assistant", "content": [BLOCK_THINKING, TEXT_DONE]}, "Done."),
+    ],
+    ids=[
+        "gemini-thought",
+        "thinking-with-text",
+        "reasoning-with-text",
+        "tool-result-output",
+        "tool-use-result",
+        "tool-role-output",
+        "user-role-text",
+        "tool-role-content",
+        "user-role-content",
+        "message-type-with-text",
+        "text-block-with-value",
+        "refusal",
+        "assistant-message",
+    ],
+)
+def test_a_block_or_message_returned_whole_is_read_as_one_before_any_answer_key(
+    adapter_module, reply, text
+):
+    body = adapter_module._json_body(reply)
+    assert body["content"] == text
+    assert "SECRET" not in json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"output": {"thinking": "SECRET plan", "signature": "sig"}},
+        {"result": {"thought": True, "text": "SECRET"}},
+        {"output": {"reasoningContent": {"text": "SECRET"}}},
+        {"output": _Shown()},
+    ],
+    ids=["thinking-dict", "gemini-thought", "bedrock-reasoning", "an-object"],
+)
+def test_an_answer_key_never_gives_a_printed_value(adapter_module, reply):
+    content = adapter_module._json_body(reply)["content"]
+    assert content == ""
+
+
+@pytest.mark.parametrize(
+    "final, text",
+    [
+        ({"output": "Paris"}, "Paris"),
+        ({"thinking": "SECRET", "signature": "sig"}, ""),
+        ({"data": {"thinking": "SECRET"}}, ""),
+        (_Shown(), ""),
+    ],
+    ids=["answer-key", "thinking-dict", "nested", "an-object"],
+)
+def test_a_final_result_is_read_like_a_reply(adapter_module, final, text):
+    class Handle:
+        def final_result(self):
+            return final
+
+    body = adapter_module._json_body(Handle())
+    assert body["content"] == text
+    assert "SECRET" not in json.dumps(body) and "Shown(" not in json.dumps(body)
+
+
+def test_a_flat_reply_goes_out_without_its_reasoning_keys(adapter_module):
+    body = adapter_module._json_body(
+        {"thinking": "SECRET plan", "signature": "sig-abc", "status": "ok"}
+    )
+    assert body["content"] == json.dumps({"status": "ok"})
+    only = adapter_module._json_body({"reasoning": "SECRET", "reasoning_content": "x"})
+    assert only["content"] == ""
+
+
+def test_a_message_object_holding_only_thinking_is_an_empty_turn(adapter_module):
+    class Message:
+        content = [BLOCK_THINKING]
+
+    assert adapter_module._json_body(Message())["content"] == ""
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"thought": True, "text": "SECRET"},
+        {"type": "message", "text": "hello"},
+        {"type": "text", "text": {"value": "Done."}},
+        {"role": "tool", "output": "SECRET"},
+        {"messages": [{"role": "assistant", "content": "Hi."}, _Shown()]},
+        [BLOCK_THINKING, TEXT_DONE],
+        {"content": _Shown()},
+        _Shown(),
+    ],
+)
+def test_the_adapters_reply_text_matches_the_kits_answer_text(adapter_module, value):
+    from fi.simulate.agent import content
+
+    assert adapter_module._reply_text(value) == content.answer_text(value)
