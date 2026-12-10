@@ -2323,6 +2323,8 @@ def test_trl_eval_server_session_keeps_server_alive_until_eval_done() -> None:
 
 
 def test_trl_run_nograd_parity_check_matches_baseline_and_checks_length() -> None:
+    import threading
+
     from fi.alk.trainer_adapters.trl import (
         environment_factory,
         run_nograd_parity_check,
@@ -2351,14 +2353,17 @@ def test_trl_run_nograd_parity_check_matches_baseline_and_checks_length() -> Non
     class _ParityService(Service):
         def __init__(self) -> None:
             super().__init__(reward=0.0)
-            self._ep_idx = 0
+            self._finish_idx = 0
+            self._lock = threading.Lock()
 
         def stream(self, method, url, *, headers, json_body=None):
-            if url.endswith("/create_session"):
-                self._ep_idx += 1
             if json_body and json_body.get("name") == TERMINAL:
-                # 3 of 30 pass -> 10.0% (close to 7.9% baseline)
-                self.reward = 1.0 if self._ep_idx in (1, 15, 29) else 0.0
+                with self._lock:
+                    self._finish_idx += 1
+                    # 3 of 30 pass -> 10.0% (close to 7.9% baseline)
+                    self.reward = 1.0 if self._finish_idx in (1, 15, 29) else 0.0
+                    yield from super().stream(method, url, headers=headers, json_body=json_body)
+                return
             yield from super().stream(method, url, headers=headers, json_body=json_body)
 
     svc = _ParityService()
