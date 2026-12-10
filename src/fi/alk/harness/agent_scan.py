@@ -33,7 +33,14 @@ from .reading_entry import (
     write_reading_failure,
 )
 from .scan_ai import AiOutcome, run_ai_step
-from .scan_document import Row, ScanResultInvalid, finish, root_name, write_agents_json
+from .scan_document import (
+    Row,
+    ScanResultInvalid,
+    choose_rows,
+    finish,
+    root_name,
+    write_agents_json,
+)
 from .scan_env_ai import (
     ENV_AI_ENV,
     ENV_AI_MIN_LEFT,
@@ -130,6 +137,16 @@ def _fail(
     write_reading_failure(reading_failure(domain, code, message, retryable=retryable), output)
     logger.warning("agent scan: failed, code=%s retryable=%s", code, retryable)
     return EXIT_RETRYABLE if retryable else EXIT_REFUSED
+
+
+def _forbidden(output: Path) -> int:
+    return _fail(
+        output,
+        FailureDomain.INFRASTRUCTURE,
+        SCAN_MODEL_FORBIDDEN,
+        "The provider billed a model this kit may not spend on, so the scan stopped.",
+        retryable=False,
+    )
 
 
 def _check_job(job: HarnessJob) -> HarnessFailure | None:
@@ -357,13 +374,7 @@ def _result(
             # model again to add at most what it missed, so the rows are kept, marked partial.
             truncated = True
         elif outcome.kind == "forbidden":
-            return _fail(
-                output,
-                FailureDomain.INFRASTRUCTURE,
-                SCAN_MODEL_FORBIDDEN,
-                "The provider billed a model this kit may not spend on, so the scan stopped.",
-                retryable=False,
-            )
+            return _forbidden(output)
         elif outcome.kind in ("no_answer", "timed_out"):
             if rows:
                 truncated = True
@@ -404,8 +415,9 @@ async def _enrich_required_envs(
     ai_required_envs: dict[str, tuple[str, ...]] | None = None,
     deadline: float,
     clock: Callable[[], float],
-) -> None:
-    """Attach LLM-classified `required_env_names` to discovered rows.
+) -> bool:
+    """Attach LLM-classified `required_env_names` to discovered rows, and say whether the
+    provider billed a model this kit may not spend on.
 
     The walk's code rules already decide most names; the answer file always keeps the names they
     require (`_wire_row`), so the model can only add to them. Rows already classified during
@@ -435,23 +447,23 @@ async def _enrich_required_envs(
             if row.candidate.entry not in provided and row.candidate.unclear_env
         ]
     else:
-        seen: set[str] = set()
-        pending = []
-        for row in (*scan.walk_rows, *scan.ai_rows):
-            entry = row.candidate.entry
-            if entry in seen or entry in provided or not row.candidate.unclear_env:
-                continue
-            seen.add(entry)
-            pending.append(row)
+        chosen, _ = choose_rows(
+            [*scan.walk_rows, *scan.ai_rows], models_first=scan.models_first
+        )
+        pending = [
+            row
+            for row in chosen
+            if row.candidate.entry not in provided and row.candidate.unclear_env
+        ]
 
     if not pending:
-        return
+        return False
     remaining = deadline - clock()
     if remaining < ENV_AI_MIN_LEFT:
-        return
+        return False
     budget = min(limit_seconds(ENV_AI_ENV, ENV_AI_SECONDS), remaining - 5.0)
     if budget <= 0:
-        return
+        return False
     try:
         env_outcome = await classify_required_envs(
             source,
@@ -460,13 +472,17 @@ async def _enrich_required_envs(
             on_turn_end=lambda: write_reading_cost(output, complete=False),
         )
     except Exception:
+        scan.complete = False
         logger.warning("agent scan: required env classification failed", exc_info=True)
-        return
+        return False
     if not env_outcome.complete:
         scan.complete = False
+    if env_outcome.forbidden:
+        return True
     if env_outcome.required_by_entry:
         scan.walk_rows = _apply(scan.walk_rows, env_outcome.required_by_entry)
         scan.ai_rows = _apply(scan.ai_rows, env_outcome.required_by_entry)
+    return False
 
 
 async def _after_ai(
@@ -481,6 +497,8 @@ async def _after_ai(
     deadline: float,
     clock: Callable[[], float],
 ) -> int:
+    if outcome.kind == "forbidden":
+        return _result(job, output, scan, walk, outcome)
     for folder, entry in outcome.pairs:
         candidate = describe_entry(
             source,
@@ -514,14 +532,15 @@ async def _after_ai(
         deadline=deadline,
         clock=clock,
     )
-    await _enrich_required_envs(
+    if await _enrich_required_envs(
         source,
         output,
         scan,
         ai_required_envs=outcome.required_envs,
         deadline=deadline,
         clock=clock,
-    )
+    ):
+        return _forbidden(output)
     return _result(job, output, scan, walk, outcome)
 
 
@@ -638,13 +657,14 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             and deadline - clock() >= AI_LEAST_LEFT
         )
         if not asks_the_model:
-            await _enrich_required_envs(
+            if await _enrich_required_envs(
                 source,
                 output,
                 scan,
                 deadline=deadline,
                 clock=clock,
-            )
+            ):
+                return _forbidden(output)
             return _result(job, output, scan, walk, None)
         scan.models_first = walk.candidate_outside_side
         outcome = await run_ai_step(

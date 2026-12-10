@@ -20,12 +20,14 @@ import math
 import os
 import posixpath
 import re
+import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..providers import secret_shapes
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
 from .backends.files import secret_path
 from .config import chosen_model, load_skill
@@ -92,6 +94,7 @@ _SUBMIT_AFTER_SUBMIT = "Already submitted: end your turn."
 class EnvAiOutcome:
     required_by_entry: dict[str, tuple[str, ...]]
     complete: bool
+    forbidden: bool = False
 
 
 @dataclass
@@ -125,9 +128,9 @@ class _EnvStage(Stage):
                     )
 
 
-def _is_hidden_secret(path: str) -> bool:
+def _is_hidden_secret(path: str, root: Path | None = None) -> bool:
     parts = path.split("/")
-    if secret_path(path):
+    if secret_path(path, root):
         return True
     for part in parts:
         lowered = part.lower()
@@ -136,28 +139,77 @@ def _is_hidden_secret(path: str) -> bool:
     return False
 
 
+def _refused_path(rel: str, root: Path) -> bool:
+    return (
+        posixpath.basename(rel) in _TEMPLATES
+        or _is_hidden_secret(rel, root)
+        or _in_skipped_folder(rel.split("/")[:-1])
+    )
+
+
 def _read_safe_text(root: Path, rel: str, *, max_bytes: int = _MAX_SNIPPET_FILE_BYTES) -> str | None:
-    if posixpath.basename(rel) in _TEMPLATES or _is_hidden_secret(rel):
-        return None
-    parts = rel.split("/")
-    if _in_skipped_folder(parts[:-1]):
-        return None
-    full = root / rel
     try:
-        resolved_root = os.path.realpath(str(root))
-        resolved_file = os.path.realpath(str(full))
-        if resolved_file != resolved_root and not resolved_file.startswith(resolved_root + os.sep):
+        real_root = os.path.realpath(str(root))
+        if _refused_path(rel, Path(real_root)):
             return None
-        if not full.is_file() or full.is_symlink():
+        joined = os.path.join(real_root, rel)
+        real = os.path.realpath(joined)
+        if not real.startswith(real_root.rstrip(os.sep) + os.sep):
             return None
-        with open(full, "rb") as handle:
-            data = handle.read(max_bytes + 1)
+        resolved = os.path.relpath(real, real_root).replace(os.sep, "/")
+        if resolved != posixpath.normpath(rel) or _refused_path(
+            resolved, Path(real_root)
+        ):
+            return None
+        descriptor = os.open(joined, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+                return None
+            chunks: list[bytes] = []
+            remaining = max_bytes + 1
+            while remaining > 0:
+                chunk = os.read(descriptor, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            os.close(descriptor)
     except OSError:
         logger.info("classify_env: a file could not be read", exc_info=True)
         return None
+    data = b"".join(chunks)
     if b"\x00" in data[:4096]:
         return None
     return data[:max_bytes].decode("utf-8", errors="replace")
+
+
+def _redacted_lines(text: str) -> list[str]:
+    end = len(text)
+    spans = sorted(
+        (start, min(stop, end))
+        for start, stop, _ in secret_shapes.find(text + "...", True)
+        if start < end
+    )
+    pieces: list[str] = []
+    at = 0
+    for start, stop in spans:
+        if stop <= at:
+            continue
+        start = max(start, at)
+        breaks = len((text[start:stop] + "x").splitlines()) - 1
+        pieces.append(text[at:start])
+        pieces.append(secret_shapes.REDACTED + "\n" * breaks)
+        at = stop
+    pieces.append(text[at:])
+    hits: list[str] = []
+    lines = [
+        redact_outbound_text(line, hits=hits) for line in "".join(pieces).splitlines()
+    ]
+    if spans or hits:
+        logger.info("classify_env: masked secrets in a file before excerpting it")
+    return lines
 
 
 @dataclass
@@ -167,7 +219,8 @@ class _PromptFiles:
     deadline: float = math.inf
     listings: dict[str, tuple[str, ...]] = field(default_factory=dict)
     hits: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
-    lines: dict[str, list[str]] = field(default_factory=dict)
+    texts: dict[str, str] = field(default_factory=dict)
+    shown: dict[str, list[str]] = field(default_factory=dict)
 
     def out_of_time(self) -> bool:
         return time.monotonic() > self.deadline
@@ -184,6 +237,12 @@ class _PromptFiles:
         files: list[str] = []
         seen = 0
         if not search_root.is_dir():
+            return ()
+        real_root = os.path.realpath(str(self.source))
+        expected = (
+            os.path.join(real_root, *subfolder.split("/")) if subfolder else real_root
+        )
+        if os.path.realpath(str(search_root)) != expected:
             return ()
         for dirpath, dirnames, filenames in os.walk(search_root, followlinks=False):
             dirnames.sort()
@@ -206,12 +265,19 @@ class _PromptFiles:
                 break
         return tuple(files)
 
-    def text_lines(self, rel: str) -> list[str]:
-        cached = self.lines.get(rel)
+    def text(self, rel: str) -> str:
+        cached = self.texts.get(rel)
         if cached is None:
-            text = _read_safe_text(self.source, rel)
-            cached = text.splitlines() if text else []
-            self.lines[rel] = cached
+            cached = _read_safe_text(self.source, rel) or ""
+            self.texts[rel] = cached
+        return cached
+
+    def text_lines(self, rel: str) -> list[str]:
+        cached = self.shown.get(rel)
+        if cached is None:
+            text = self.text(rel)
+            cached = _redacted_lines(text) if text else []
+            self.shown[rel] = cached
         return cached
 
     def file_hits(self, rel: str) -> tuple[tuple[str, int], ...]:
@@ -225,14 +291,14 @@ class _PromptFiles:
                 + "|".join(map(re.escape, sorted(self.names)))
                 + r")(?![A-Za-z0-9_])"
             )
-            for number, line in enumerate(self.text_lines(rel), start=1):
+            for number, line in enumerate(self.text(rel).splitlines(), start=1):
                 for match in pattern.finditer(line):
                     if len(found) < _HITS_PER_FILE:
                         found.append((match.group(1), number))
         cached = tuple(found)
         self.hits[rel] = cached
         if not cached:
-            self.lines.pop(rel, None)
+            self.texts.pop(rel, None)
         return cached
 
 
@@ -264,7 +330,7 @@ def _excerpt(files: _PromptFiles, rel: str, line: int) -> str:
         f"{'>' if number == line else ' '}{number}: {lines[number - 1][:_MAX_LINE_CHARS]}"
         for number in range(first, last + 1)
     ]
-    return redact_outbound_text("\n".join(shown))
+    return "\n".join(shown)
 
 
 def _agent_context(source: Path, row: Row, files: _PromptFiles | None = None) -> str:
@@ -431,12 +497,12 @@ async def _classify_batch(
     try:
         try:
             await asyncio.wait_for(stage.__aenter__(), OPEN_SECONDS)
-        except Exception as exc:
+        except Exception:
             logger.warning(
-                "classify_env: session did not open (%s); falling back to the rule-required names",
-                type(exc).__name__,
+                "classify_env: session did not open; falling back to the rule-required names",
+                exc_info=True,
             )
-            return EnvAiOutcome({}, complete=True)
+            return EnvAiOutcome({}, complete=False)
         task = asyncio.create_task(stage.say(prompt))
         try:
             finished, _ = await asyncio.wait({task}, timeout=seconds)
@@ -447,8 +513,7 @@ async def _classify_batch(
                 exc = task.exception()
                 if exc is not None:
                     logger.warning(
-                        "classify_env: model step failed (%s); falling back",
-                        type(exc).__name__,
+                        "classify_env: model step failed; falling back", exc_info=exc
                     )
         finally:
             if not task.done():
@@ -456,13 +521,17 @@ async def _classify_batch(
     finally:
         await _leave(stage)
 
-    complete = not stopped
+    complete = bool(stage.done) and not stopped
+    forbidden = bool(stage.forbidden_models())
     logger.info(
-        "classify_env: classified=%d/%d complete=%s",
+        "classify_env: classified=%d/%d complete=%s forbidden=%s",
         len(answer.required_by_entry),
         len(rows),
         complete,
+        forbidden,
     )
+    if forbidden:
+        return EnvAiOutcome({}, complete=complete, forbidden=True)
     return EnvAiOutcome(dict(answer.required_by_entry), complete=complete)
 
 
@@ -494,7 +563,9 @@ async def classify_required_envs(
             on_turn_end=on_turn_end,
             deadline=deadline,
         )
-        combined.update(outcome.required_by_entry)
         if not outcome.complete:
             complete = False
+        if outcome.forbidden:
+            return EnvAiOutcome({}, complete=complete, forbidden=True)
+        combined.update(outcome.required_by_entry)
     return EnvAiOutcome(combined, complete=complete)

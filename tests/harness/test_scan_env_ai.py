@@ -96,6 +96,8 @@ class _FakeSession:
                 )
             elif kind == "say":
                 yield ModelReply(parts=[Say(text=step[1])], model=GEMINI)
+            elif kind == "raise":
+                raise step[1]
             elif kind == "done":
                 yield step[1]
 
@@ -282,7 +284,7 @@ def test_classify_required_envs_degrades_gracefully_when_session_fails(
             on_turn_end=lambda: None,
         )
     )
-    assert outcome == EnvAiOutcome({}, complete=True)
+    assert outcome == EnvAiOutcome({}, complete=False)
     assert len(backend.specs) == 1
 
 
@@ -457,27 +459,31 @@ def test_build_prompt_masks_keys_written_into_the_entry_and_its_neighbours(
     assert HARDCODED_KEY not in prompt
 
 
-def test_a_template_that_links_outside_the_source_or_to_the_real_env_is_not_read(
+def test_a_code_file_that_links_outside_the_source_or_to_the_real_env_is_not_read(
     tmp_path: Path,
 ) -> None:
     outside_repo = _write(
         tmp_path / "outside", {"agent.py": "import os\nos.environ['X']\n"}
     )
-    notes = tmp_path / "outside_notes.txt"
-    notes.write_text("LEAKED_OUTSIDE_NAME=hunter2\n")
-    os.symlink(notes, outside_repo / ".env.example")
+    notes = tmp_path / "outside_notes.py"
+    notes.write_text("X = 'LEAKED_OUTSIDE_NAME hunter2'\n")
+    os.symlink(notes, outside_repo / "settings.py")
     env_repo = _write(
         tmp_path / "env",
         {
             "agent.py": "import os\nos.environ['X']\n",
-            ".env": "REAL_ENV_ONLY_NAME=sk-live-123\n",
+            ".env": "X=1\nREAL_ENV_ONLY_NAME=sk-live-123\n",
         },
     )
-    os.symlink(env_repo / ".env", env_repo / ".env.example")
+    os.symlink(env_repo / ".env", env_repo / "config.yaml")
 
-    reads = (("X", "unclear", "agent.py", 2),)
-    outside_prompt = _build_prompt(outside_repo, [_row("agent.py", reads=reads)])
-    env_prompt = _build_prompt(env_repo, [_row("agent.py", reads=reads)])
+    outside_prompt = _build_prompt(
+        outside_repo,
+        [_row("agent.py", reads=(("X", "unclear", "settings.py", 1),))],
+    )
+    env_prompt = _build_prompt(
+        env_repo, [_row("agent.py", reads=(("X", "unclear", "config.yaml", 1),))]
+    )
 
     assert "LEAKED_OUTSIDE_NAME" not in outside_prompt
     assert "REAL_ENV_ONLY_NAME" not in env_prompt
@@ -551,7 +557,10 @@ class _HungStage:
     opened = 0
 
     def __init__(self, spec, *, name, on_turn_end):
-        pass
+        self.done = []
+
+    def forbidden_models(self):
+        return set()
 
     async def __aenter__(self):
         type(self).opened += 1
@@ -836,3 +845,193 @@ def test_an_agent_with_no_unclear_name_skips_the_model(
     document = _scan_document(tmp_path, monkeypatch, files, _never)
 
     assert document["agents"][0]["required_env_names"] == ["DB_URL"]
+
+
+PEM_BODY = [
+    f"MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK{number:02d}DummyBase64LinePayload"
+    for number in range(12)
+]
+
+
+def test_a_key_past_the_line_cut_is_masked_before_the_line_is_cut(
+    tmp_path: Path,
+) -> None:
+    key = "sk-proj-" + "A1b2C3d4E5" * 5
+    _write(
+        tmp_path,
+        {
+            "agent.py": "import os\n"
+            f'note = "{"a" * 270} {key}"\n'
+            'url = os.getenv("SERVICE_URL")\n'
+        },
+    )
+
+    prompt = _build_prompt(
+        tmp_path, [_row("agent.py", reads=(("SERVICE_URL", "unclear", "agent.py", 3),))]
+    )
+
+    assert '>3: url = os.getenv("SERVICE_URL")' in prompt
+    assert "sk-proj-A1b2" not in prompt
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+def test_a_key_block_cut_by_the_window_is_masked_and_line_numbers_hold(
+    tmp_path: Path, read_first: bool
+) -> None:
+    block = [
+        'PEM = """',
+        "-----BEGIN PRIVATE KEY-----",
+        *PEM_BODY,
+        "-----END PRIVATE KEY-----",
+        '"""',
+    ]
+    read = 'url = os.getenv("SERVICE_URL")'
+    lines = [read, *block] if read_first else [*block, read]
+    _write(tmp_path, {"agent.py": "\n".join(lines) + "\n"})
+    line = lines.index(read) + 1
+
+    prompt = _build_prompt(
+        tmp_path,
+        [_row("agent.py", reads=(("SERVICE_URL", "unclear", "agent.py", line),))],
+    )
+
+    assert f">{line}: {read}" in prompt
+    assert "DummyBase64LinePayload" not in prompt
+
+
+def test_a_symlinked_folder_or_file_inside_the_source_is_not_read(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "secrets/config.yaml": "SERVICE_URL: https://internal.invalid\nADMIN: x1y2z3\n",
+            "real/notes.py": "SERVICE_URL = 'kept-out'\n",
+        },
+    )
+    os.symlink(tmp_path / "secrets", tmp_path / "app")
+    os.symlink(tmp_path / "real" / "notes.py", tmp_path / "link.py")
+
+    assert scan_env_ai._read_safe_text(tmp_path, "app/config.yaml") is None
+    assert scan_env_ai._read_safe_text(tmp_path, "link.py") is None
+    assert (
+        scan_env_ai._read_safe_text(tmp_path, "real/notes.py")
+        == "SERVICE_URL = 'kept-out'\n"
+    )
+    files = scan_env_ai._PromptFiles(tmp_path, frozenset({"SERVICE_URL"}))
+    assert files.listing("app") == ()
+    assert files.listing("real") == ("real/notes.py",)
+
+
+def test_a_hard_link_or_a_pipe_is_not_read(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": 'import os\nurl = os.getenv("SERVICE_URL")\n',
+            ".env": "SERVICE_URL=https://internal.invalid\nRAW_VALUE=custom_unprefixed_val\n",
+        },
+    )
+    os.link(tmp_path / ".env", tmp_path / "settings.yaml")
+    os.mkfifo(tmp_path / "pipe.py")
+
+    assert scan_env_ai._read_safe_text(tmp_path, "settings.yaml") is None
+    assert scan_env_ai._read_safe_text(tmp_path, "pipe.py") is None
+    prompt = _build_prompt(
+        tmp_path, [_row("agent.py", reads=(("SERVICE_URL", "unclear", "agent.py", 2),))]
+    )
+    assert "custom_unprefixed_val" not in prompt
+
+
+def test_reading_a_file_does_not_depend_on_the_working_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _write(repo, {"agent.py": 'import os\nurl = os.getenv("SERVICE_URL")\n'})
+    claude = tmp_path / ".claude"
+    claude.mkdir()
+    monkeypatch.chdir(claude)
+
+    text = scan_env_ai._read_safe_text(repo, "agent.py")
+
+    assert text is not None and "SERVICE_URL" in text
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        (("raise", RuntimeError("upstream stream reset")),),
+        (("raise", session.StageIdleTimeout("classify_env produced no event")),),
+        (("say", "thinking"),),
+    ],
+    ids=["stream_error", "idle", "no_stage_done"],
+)
+def test_a_turn_with_no_bill_marks_the_cost_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    steps: tuple,
+) -> None:
+    _write(tmp_path, {"agent.py": "import os\nos.getenv('MAYBE_KEY')\n"})
+    backend = _FakeBackend(*steps)
+    monkeypatch.setattr(session, "resolve", lambda *a, **k: backend)
+
+    with caplog.at_level("WARNING", logger=scan_env_ai.logger.name):
+        outcome = asyncio.run(
+            classify_required_envs(
+                tmp_path,
+                [_row("agent.py", reads=(("MAYBE_KEY", "unclear", "agent.py", 2),))],
+                seconds=5.0,
+                on_turn_end=lambda: None,
+            )
+        )
+
+    assert outcome == EnvAiOutcome({}, complete=False)
+    if steps[0][0] == "raise":
+        assert any(record.exc_info for record in caplog.records)
+
+
+def test_a_session_that_does_not_open_is_logged_with_its_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    backend = _FakeBackend(fail_open=True)
+    monkeypatch.setattr(session, "resolve", lambda *a, **k: backend)
+
+    with caplog.at_level("WARNING", logger=scan_env_ai.logger.name):
+        outcome = asyncio.run(
+            classify_required_envs(
+                tmp_path,
+                [_row("agent.py", reads=(("KEY", "unclear", "agent.py", 1),))],
+                seconds=5.0,
+                on_turn_end=lambda: None,
+            )
+        )
+
+    assert outcome == EnvAiOutcome({}, complete=False)
+    assert any(record.exc_info for record in caplog.records)
+
+
+def test_a_forbidden_model_stops_the_batches_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path, {"a.py": "import os\nos.getenv('MAYBE_KEY')\n"})
+    billed = StageDone(
+        outcome="success", turns=1, cost_usd=0.05, models={"claude-sonnet-4-6"}
+    )
+    backend = _FakeBackend(("done", billed))
+    monkeypatch.setattr(session, "resolve", lambda *a, **k: backend)
+
+    outcome = asyncio.run(
+        classify_required_envs(
+            tmp_path,
+            [
+                _row(f"a{number}.py", reads=(("MAYBE_KEY", "unclear", "a.py", 2),))
+                for number in range(25)
+            ],
+            seconds=30.0,
+            on_turn_end=lambda: None,
+        )
+    )
+
+    assert len(backend.specs) == 1
+    assert outcome.forbidden is True
+    assert outcome.required_by_entry == {}
