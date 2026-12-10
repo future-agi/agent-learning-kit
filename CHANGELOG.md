@@ -18,6 +18,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 - `Runtime` validation and `submit_contract` now reject `execution: "native"` paired with a non-empty
   `runtime.dockerfile` (`runtime_selection_conflict`), and the `submit_contract` schema clarifies that
   `runtime.dockerfile` is only for `execution=auto`.
+- LangGraph.js repositories whose `langgraph.json` declares JS/TS graphs (`.js`, `.cjs`, `.mjs`, `.jsx`,
+  `.ts`, `.cts`, `.mts`, `.tsx`) no longer fail bundle authoring with `langgraph_graph_invalid`, and
+  `langgraphjs dev` / `@langchain/langgraph-cli dev` commands are now recognized as LangGraph dev servers
+  and served through the threads and runs API.
 - The LangGraph HTTP adapter (`fi.alk.harness.langgraph_http_adapter`) now passes a fresh `context={}` to
   `GRAPH.ainvoke()` on each turn when a compiled LangGraph graph declares a dataclass or Pydantic `BaseModel`
   `context_schema` and accepts `context`, so those graphs receive their schema defaults instead of
@@ -770,6 +774,12 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   file of its own now stays in its folder instead of claiming the repository root and the environment variables
   of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
   table still counts, as does one that is empty, unreadable or too large to inspect.
+- Tool certification (`fi.alk.harness.tool_certification`) and buildability checks (`fi.alk.harness.build`)
+  now certify Google ADK `AgentTool` sub-agents as `RUNTIME_ONLY` framework tools (with or without
+  `tool_entrypoints` or `workers`), based on positive static AST evidence in
+  `fi.alk.harness.source_tool_evidence.adk_agent_tool_names` / `exposes_adk_agent_tool`: unshadowed
+  `google.adk` imports, a literal sub-agent `name=`, unique exposure across agent modules, no `def <tool>(`,
+  no `tables_read`/`tables_changed`, and no local `google/adk` package shipped in the submitted source.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

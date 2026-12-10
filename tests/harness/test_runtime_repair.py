@@ -3704,6 +3704,158 @@ def test_a_repair_that_keeps_the_runtimes_reader_keeps_the_saved_instrumentation
     assert repaired.instrumentation == "traceai"
 
 
+def _chatkit_contract(tmp_path):
+    (tmp_path / "main.py").write_text("ROUTE = '/chatkit'\n# threads.create\n")
+    (tmp_path / "sub").mkdir(exist_ok=True)
+    interface = RuntimeInterface(
+        kind="http",
+        protocol="json_template",
+        port=8000,
+        path="/chatkit",
+        request_template={
+            "type": "threads.messages.create",
+            "input": {"content": [{"type": "input_text", "text": "{{new_message_content}}"}]},
+        },
+        response_path="reply",
+    )
+    return AgentContract(
+        agent="chatkit-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "main.py"],
+            interface=interface,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("allow_ingress_repair", "runtime_update", "expected_code", "expect_hint"),
+    [
+        (
+            False,
+            lambda runtime: runtime.model_copy(
+                update={
+                    "interface": runtime.interface.model_copy(
+                        update={
+                            "request_template": {
+                                "type": "threads.create",
+                                "input": {
+                                    "content": [
+                                        {"type": "input_text", "text": "{{new_message_content}}"}
+                                    ]
+                                },
+                            }
+                        }
+                    )
+                }
+            ),
+            "runtime_repair_readiness_interface_changed",
+            False,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(
+                update={
+                    "interface": runtime.interface.model_copy(
+                        update={
+                            "request_template": {
+                                "type": "threads.create",
+                                "input": {
+                                    "content": [
+                                        {"type": "input_text", "text": "{{new_message_content}}"}
+                                    ]
+                                },
+                            }
+                        }
+                    )
+                }
+            ),
+            "runtime_repair_readiness_interface_changed",
+            True,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(update={"command": ["python", "-u", "main.py"]}),
+            "runtime_repair_readiness_only_setup_allowed",
+            True,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(update={"workdir": "sub"}),
+            "runtime_repair_readiness_only_setup_allowed",
+            False,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(
+                update={
+                    "interface": runtime.interface.model_copy(
+                        update={"include_tools": False}
+                    )
+                }
+            ),
+            "runtime_repair_readiness_interface_changed",
+            False,
+        ),
+    ],
+)
+def test_readiness_rejection_hints_chat_ingress_mode_only_for_eligible_changes(
+    tmp_path, allow_ingress_repair, runtime_update, expected_code, expect_hint
+):
+    contract = _chatkit_contract(tmp_path)
+    patch = RuntimePlanPatch(
+        mode="runtime_plan",
+        base_contract_hash=_contract_hash(contract),
+        runtime=runtime_update(contract.runtime),
+        evidence_paths=("main.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Update ChatKit runtime declaration",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress_repair,
+        )
+    message = str(exc_info.value)
+    assert expected_code in message
+    assert ("mode=chat_ingress" in message) is expect_hint
+
+
+def test_chat_ingress_mode_allows_request_template_tag_fix(tmp_path):
+    contract = _chatkit_contract(tmp_path)
+    fixed_interface = contract.runtime.interface.model_copy(
+        update={
+            "request_template": {
+                "type": "threads.create",
+                "input": {"content": [{"type": "input_text", "text": "{{new_message_content}}"}]},
+            }
+        }
+    )
+    patch = RuntimePlanPatch(
+        mode="chat_ingress",
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(update={"interface": fixed_interface}),
+        evidence_paths=("main.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Fix ChatKit request tag from threads.messages.create to threads.create",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert repaired.runtime.interface.request_template["type"] == "threads.create"
+
+
 def _command_cli_repo(tmp_path):
     (tmp_path / "src" / "m2a").mkdir(parents=True)
     (tmp_path / "src" / "m2a" / "__init__.py").write_text("", encoding="utf-8")
