@@ -73,6 +73,10 @@ except ImportError:  # pragma: no cover - optional extra
 
 
 DEFAULT_MAX_TOOL_CALLING_ITERATIONS = 40
+DEFAULT_EVAL_SYSTEM_PROMPT = (
+    "You are an agent helping a customer. Use the tools to act. {speech_line}"
+    "When the conversation is over, call {terminal}."
+)
 DEFAULT_VLLM_GPU_MEMORY_UTILIZATION = 0.8
 DEFAULT_WEIGHT_SYNC_PROMPT = (
     "Customer: Hi, I need to check my recent savings transfer.\nAgent:"
@@ -245,6 +249,7 @@ class FutureAgiEnvironment:
     _tool_names: tuple[str, ...] = ()
     _tool_name_map: Mapping[str, str] = {}
     _speech_tool: str | None = None
+    _terminal_tool: str | None = None
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -554,11 +559,7 @@ def environment_factory(
                         "input_schema": {},
                     },
                 ]
-        speech_tool = (
-            speech_tool_from_listing(openai_listing)
-            if "speech_tool" in openai_listing
-            else _speech_tool_from_specs(tools)
-        )
+        speech_tool = speech_tool_from_listing(openai_listing)
     else:
         terminal = None
         speech_tool = _speech_tool_from_specs(tools)
@@ -587,6 +588,7 @@ def environment_factory(
     namespace["_tool_names"] = tuple(tool_names)
     namespace["_tool_name_map"] = tool_name_map
     namespace["_speech_tool"] = speech_tool
+    namespace["_terminal_tool"] = terminal
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
         (FutureAgiEnvironment,),
@@ -623,6 +625,29 @@ def _is_futureagi_environment(obj: Any) -> bool:
             for v in obj.values()
         )
     return False
+
+
+def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+    speech = getattr(env_cls, "_speech_tool", None)
+    terminal = getattr(env_cls, "_terminal_tool", None)
+    speech_line = f"Speak to the customer only by calling {speech}. " if speech else ""
+    if terminal:
+        return DEFAULT_EVAL_SYSTEM_PROMPT.format(
+            speech_line=speech_line, terminal=terminal
+        )
+    return (
+        f"You are an agent helping a customer. Use the tools to act. {speech_line}"
+    ).strip()
+
+
+def _with_default_system_prompt(
+    prompt: Any, env_cls: type[FutureAgiEnvironment]
+) -> Any:
+    if not isinstance(prompt, list):
+        return prompt
+    if any(isinstance(m, Mapping) and m.get("role") == "system" for m in prompt):
+        return prompt
+    return [{"role": "system", "content": _default_system_prompt(env_cls)}, *prompt]
 
 
 def _append_observation(prompt: Any, observation: str | list[Any]) -> Any:
@@ -662,6 +687,82 @@ def _tokenize_prompt(
     if ids and isinstance(ids[0], list):
         ids = ids[0]
     return list(ids)
+
+
+def _apply_template_ids(
+    processing_class: Any,
+    conversation: list[dict[str, Any]],
+    *,
+    add_generation_prompt: bool,
+    chat_template: Any,
+    chat_template_kwargs: Mapping[str, Any],
+) -> list[int]:
+    tokenized = processing_class.apply_chat_template(
+        conversation=conversation,
+        chat_template=chat_template,
+        add_generation_prompt=add_generation_prompt,
+        tokenize=True,
+        return_dict=True,
+        **dict(chat_template_kwargs),
+    )
+    ids = tokenized["input_ids"] if isinstance(tokenized, Mapping) else tokenized
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return list(ids)
+
+
+def _get_user_suffix_ids(
+    trainer: Any,
+    processing_class: Any,
+    tokenizer: Any,
+    user_messages: list[dict[str, Any]],
+    *,
+    chat_template: Any,
+    chat_template_kwargs: Mapping[str, Any],
+) -> list[int]:
+    custom = getattr(trainer, "_get_user_suffix_ids", None)
+    if callable(custom):
+        return list(custom(user_messages))
+    if hasattr(processing_class, "apply_chat_template"):
+        dummy_messages = [
+            {"role": "user", "content": "dummy"},
+            {"role": "assistant", "content": "dummy"},
+        ]
+        prefix_ids = _apply_template_ids(
+            processing_class,
+            dummy_messages,
+            add_generation_prompt=False,
+            chat_template=chat_template,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+        full_ids = _apply_template_ids(
+            processing_class,
+            dummy_messages + user_messages,
+            add_generation_prompt=True,
+            chat_template=chat_template,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+        if tokenizer is not None and hasattr(tokenizer, "decode"):
+            while prefix_ids and not tokenizer.decode(prefix_ids[-1:]).strip():
+                prefix_ids = prefix_ids[:-1]
+        if full_ids[: len(prefix_ids)] == prefix_ids:
+            suffix_ids = full_ids[len(prefix_ids) :]
+            eos_ids = set(getattr(trainer, "eos_token_ids", None) or ())
+            eos_tok = getattr(tokenizer, "eos_token_id", None)
+            if eos_tok is not None:
+                eos_ids.add(eos_tok)
+            if suffix_ids and suffix_ids[0] in eos_ids:
+                suffix_ids = suffix_ids[1:]
+            return suffix_ids
+    if hasattr(trainer, "_get_tool_suffix_ids"):
+        return list(trainer._get_tool_suffix_ids(user_messages))
+    return _tokenize_prompt(
+        processing_class,
+        user_messages,
+        tools=[],
+        chat_template=chat_template,
+        chat_template_kwargs=chat_template_kwargs,
+    )
 
 
 def _parse_completion_response(
@@ -842,11 +943,11 @@ def make_rollout_func(
         chat_template = getattr(trainer, "chat_template", None)
         chat_template_kwargs = getattr(trainer, "chat_template_kwargs", None) or {}
         max_completion_length = getattr(trainer, "max_completion_length", None)
-        max_iters = getattr(trainer, "max_tool_calling_iterations", None)
-        if max_iters is None:
-            max_iters = getattr(
-                getattr(trainer, "args", None), "max_tool_calling_iterations", None
-            )
+        args_obj = getattr(trainer, "args", None)
+        if args_obj is not None:
+            max_iters = getattr(args_obj, "max_tool_calling_iterations", None)
+        else:
+            max_iters = getattr(trainer, "max_tool_calling_iterations", None)
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
         clipped_by_max_completion = False
@@ -869,10 +970,11 @@ def make_rollout_func(
 
             prompt_ids: list[list[int]] = []
             for i, obs in enumerate(observations):
+                base_prompt = _with_default_system_prompt(prompts[i], env_classes[i])
                 aug_prompt = (
-                    _append_observation(prompts[i], obs)
+                    _append_observation(base_prompt, obs)
                     if obs is not None
-                    else prompts[i]
+                    else base_prompt
                 )
                 prompt_ids.append(
                     _tokenize_prompt(
@@ -926,6 +1028,7 @@ def make_rollout_func(
                 for _ in range(int(max_iters)):
                     idxs_with_tool: list[int] = []
                     tool_calls_by_idx: dict[int, list[dict[str, Any]]] = {}
+                    relayed_speech_idxs: set[int] = set()
                     for idx in active_idxs:
                         env = envs[idx]
                         if env._ended or env.dropped is not None or env._fatal_error is not None:
@@ -963,6 +1066,7 @@ def make_rollout_func(
                             speech_text = clean_speech_text(content)
                             if speech_text:
                                 idxs_with_tool.append(idx)
+                                relayed_speech_idxs.add(idx)
                                 tool_calls_by_idx[idx] = [
                                     {
                                         "type": "function",
@@ -994,8 +1098,28 @@ def make_rollout_func(
                     suffix_by_idx: dict[int, list[int]] = {}
                     surviving: list[int] = []
                     for idx in idxs_with_tool:
+                        env = envs[idx]
+                        if (
+                            env._ended
+                            or env.dropped is not None
+                            or env._fatal_error is not None
+                        ):
+                            continue
                         msgs = tool_msgs_by_idx[idx]
-                        if hasattr(trainer, "_get_tool_suffix_ids"):
+                        if idx in relayed_speech_idxs:
+                            user_msgs = [
+                                {"role": "user", "content": str(msg.get("content", ""))}
+                                for msg in msgs
+                            ]
+                            suffix = _get_user_suffix_ids(
+                                trainer,
+                                processing_class,
+                                tokenizer,
+                                user_msgs,
+                                chat_template=chat_template,
+                                chat_template_kwargs=chat_template_kwargs,
+                            )
+                        elif hasattr(trainer, "_get_tool_suffix_ids"):
                             suffix = list(trainer._get_tool_suffix_ids(msgs))
                         else:
                             suffix = _tokenize_prompt(
@@ -1011,13 +1135,6 @@ def make_rollout_func(
                             and total_len > max_completion_length
                         ):
                             clipped_by_max_completion = True
-                            continue
-                        env = envs[idx]
-                        if env._ended or env.dropped is not None or env._fatal_error is not None:
-                            completion_ids[idx] += suffix
-                            env_mask[idx] += [0] * len(suffix)
-                            if logprobs is not None:
-                                logprobs[idx] += [0.0] * len(suffix)
                             continue
                         suffix_by_idx[idx] = suffix
                         surviving.append(idx)
