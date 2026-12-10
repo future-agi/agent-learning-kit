@@ -5,7 +5,7 @@ import json
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -13,14 +13,7 @@ from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
 from fi.alk.harness.chat_readiness import probe_chat_ingress
 from fi.alk.harness.contract import RuntimeInterface
 from fi.simulate.agent.wrapper import AgentInput
-from fi.simulate.agent.wrappers.http import (
-    HTTPAgentWrapper,
-    HTTPCallFailure,
-    _ResponseFailure,
-    _child_resource_url,
-    _encoded_path_segment,
-    _resolve_same_origin_url,
-)
+from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
 
 def _sse_frame(payload: dict, *, event: str | None = None, event_id: str | None = None) -> bytes:
@@ -62,7 +55,8 @@ def async_agent_server():
                 else json.dumps(body).encode("utf-8")
             )
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            if not any(name.lower() == "content-type" for name in (headers or {})):
+                self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             for header_name, header_value in (headers or {}).items():
                 self.send_header(header_name, header_value)
@@ -369,13 +363,19 @@ def async_agent_server():
                     self.wfile.flush()
                 return
 
-            trip_gets: dict[str, list[tuple[int, dict]]] = state.get("trip_gets", {})
+            trip_get_delays: dict[str, float] = state.get("trip_get_delays", {})
+            if self.path in trip_get_delays:
+                state["hold_after_complete"].wait(timeout=trip_get_delays[self.path])
+
+            trip_gets: dict[str, list[tuple]] = state.get("trip_gets", {})
             if self.path in trip_gets:
                 script = trip_gets[self.path]
                 idx = state["poll_counts"].get(self.path, 0)
                 state["poll_counts"][self.path] = idx + 1
-                status, body = script[min(idx, len(script) - 1)]
-                self._send_json(status, body)
+                entry = script[min(idx, len(script) - 1)]
+                status, body = entry[0], entry[1]
+                entry_headers = entry[2] if len(entry) > 2 else None
+                self._send_json(status, body, headers=entry_headers)
                 return
 
             if urlsplit(self.path).path.startswith("/api/trips"):
@@ -649,14 +649,16 @@ def test_422_string_validation_error_surfaces_detail_and_placeholder_hint(tmp_pa
         assert "{{new_message_content}}" in diag.redacted_message
 
 
-def _trips_wrapper(base_url: str, path: str = "/api/trips") -> HTTPAgentWrapper:
+def _trips_wrapper(
+    base_url: str, path: str = "/api/trips", *, timeout: float = 5.0
+) -> HTTPAgentWrapper:
     return HTTPAgentWrapper(
         endpoint=f"{base_url}{path}",
         protocol="json_template",
         request_template={"prompt": "{{new_message_content}}"},
         response_path="output",
         secret_values={},
-        timeout=5.0,
+        timeout=timeout,
     )
 
 
@@ -770,18 +772,24 @@ def test_trips_202_same_origin_location_is_authoritative(location):
 
 
 @pytest.mark.parametrize(
-    "bad_location_factory",
+    "bad_location_factory,expected_reason",
     [
-        lambda _base: "http://127.0.0.1:9/api/trips/t1",
-        lambda _base: "http://evil.example/api/trips/t1",
-        lambda _base: "http://[",
-        lambda _base: "/api/trips",
-        lambda _base: "/api/trips/",
-        lambda base: base.replace("http://", "https://", 1) + "/api/trips/t1",
-        lambda base: base.replace("http://", "http://user:pass@", 1) + "/api/trips/t1",
+        (lambda _base: "http://127.0.0.1:9/api/trips/t1", "invalid_or_cross_origin"),
+        (lambda _base: "http://evil.example/api/trips/t1", "invalid_or_cross_origin"),
+        (lambda _base: "http://[", "invalid_or_cross_origin"),
+        (lambda _base: "/api/trips", "self_referential"),
+        (lambda _base: "/api/trips/", "self_referential"),
+        (
+            lambda base: base.replace("http://", "https://", 1) + "/api/trips/t1",
+            "invalid_or_cross_origin",
+        ),
+        (
+            lambda base: base.replace("http://", "http://user:pass@", 1) + "/api/trips/t1",
+            "userinfo",
+        ),
     ],
 )
-def test_trips_202_unusable_location_is_ignored(bad_location_factory):
+def test_trips_202_unusable_location_is_ignored(bad_location_factory, expected_reason):
     with async_agent_server() as (base_url, state):
         bad_location = bad_location_factory(base_url)
         state["trip_launches"] = {
@@ -798,8 +806,83 @@ def test_trips_202_unusable_location_is_ignored(bad_location_factory):
         }
         response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
         assert response.content == "Trip t1 planned."
-        assert response.metadata["external_agent"]["success"] is True
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is True
+        assert trace["async_location_rejected"] == expected_reason
         assert state["gets"] == ["/api/trips/r1", "/api/trips/t1", "/api/trips/t1"]
+
+
+def test_trips_202_location_404_falls_back_to_derived_ids():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"id": "t1", "run_id": "r1", "status": "queued"},
+                {"Location": "/api/trips/missing-location"},
+            )
+        }
+        state["trip_gets"] = {
+            "/api/trips/t1": [
+                (200, {"id": "t1", "status": "queued"}),
+                (200, {"id": "t1", "status": "completed", "summary": "Fallback after Location 404."}),
+            ]
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "Fallback after Location 404."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == [
+            "/api/trips/missing-location",
+            "/api/trips/r1",
+            "/api/trips/t1",
+            "/api/trips/t1",
+        ]
+
+
+def test_trips_202_location_html_page_falls_back_to_derived_ids():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"id": "t1", "run_id": "r1", "status": "queued"},
+                {"Location": "/trips/t1"},
+            )
+        }
+        state["trip_gets"] = {
+            "/trips/t1": [
+                (200, "<html><body>Trip t1 UI</body></html>", {"Content-Type": "text/html"}),
+            ],
+            "/api/trips/t1": [
+                (200, {"id": "t1", "status": "completed", "summary": "Trip JSON answer."}),
+            ],
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "Trip JSON answer."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/trips/t1", "/api/trips/r1", "/api/trips/t1"]
+
+
+def test_trips_202_location_mid_poll_404_does_not_fall_back():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"id": "t1", "run_id": "r1", "status": "queued"},
+                {"Location": "/api/trips/t1/status"},
+            )
+        }
+        state["trip_gets"] = {
+            "/api/trips/t1/status": [
+                (200, {"id": "t1", "status": "queued"}),
+                (404, {"error": "JOB_EVICTED"}),
+            ],
+            "/api/trips/t1": [
+                (200, {"id": "t1", "status": "completed", "summary": "should not reach"}),
+            ],
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "http"
+        assert trace["status_code"] == 404
+        assert "JOB_EVICTED" in trace["error"]
+        assert state["gets"] == ["/api/trips/t1/status", "/api/trips/t1/status"]
 
 
 def test_trips_202_location_only_empty_body():
@@ -856,8 +939,15 @@ def test_trips_202_replay_url_fallback_when_derived_404():
         assert state["gets"] == ["/api/trips/t_ok"]
 
 
-@pytest.mark.parametrize("url_key", ["status_url", "poll_url"])
-def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key):
+@pytest.mark.parametrize(
+    "url_key,bad_url",
+    [
+        ("status_url", "http://evil.example/status"),
+        ("poll_url", "http://evil.example/status"),
+        ("status_url", "http://["),
+    ],
+)
+def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key, bad_url):
     with async_agent_server() as (base_url, state):
         state["trip_launches"] = {
             "go": (
@@ -865,7 +955,7 @@ def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key):
                     "id": "t1",
                     "run_id": "r1",
                     "status": "queued",
-                    url_key: "http://evil.example/status",
+                    url_key: bad_url,
                 },
                 {},
             )
@@ -874,7 +964,7 @@ def test_trips_202_cross_origin_explicit_poll_url_fails_hard(url_key):
         trace = response.metadata["external_agent"]
         assert trace["success"] is False
         assert trace["failure_stage"] == "transport"
-        assert "Async event stream URL must match target origin" in trace["error"]
+        assert "Async poll URL must match target origin" in trace["error"]
         assert state["gets"] == []
 
 
@@ -950,18 +1040,75 @@ def test_trips_202_query_endpoint_preserves_query():
         ]
 
 
-def test_child_resource_url_and_malformed_same_origin_url():
-    assert _child_resource_url("http://h/a?x=1#f", "a/b.c") == "http://h/a/a%2Fb%2Ec?x=1"
-    for ep in ("http://h/api/runs", "http://h/api/runs/"):
-        assert _child_resource_url(ep, "r1") == urljoin(
-            ep.rstrip("/") + "/", _encoded_path_segment("r1")
+def test_trips_202_all_derived_ids_404_exhausts_candidates_and_surfaces_last_error():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"run_id": "r1", "trip_id": "t1", "id": "i1", "status": "queued"},
+                {},
+            )
+        }
+        state["trip_gets"] = {
+            "/api/trips/r1": [(404, {"error": "RUN_NOT_FOUND"})],
+            "/api/trips/t1": [(404, {"error": "TRIP_ID_NOT_FOUND"})],
+            "/api/trips/i1": [(404, {"error": "FINAL_ID_NOT_FOUND"})],
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is False
+        assert trace["failure_stage"] == "http"
+        assert trace["status_code"] == 404
+        assert "FINAL_ID_NOT_FOUND" in trace["error"]
+        assert state["gets"] == ["/api/trips/r1", "/api/trips/t1", "/api/trips/i1"]
+
+
+def test_trips_202_fallback_respects_shared_deadline():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"run_id": "r1", "trip_id": "t1", "id": "i1", "status": "queued"},
+                {},
+            )
+        }
+        state["trip_get_delays"] = {
+            "/api/trips/r1": 0.15,
+            "/api/trips/t1": 0.5,
+        }
+        state["trip_gets"] = {
+            "/api/trips/r1": [(404, {"error": "RUN_NOT_FOUND"})],
+            "/api/trips/t1": [(200, {"status": "completed", "summary": "too slow"})],
+            "/api/trips/i1": [(200, {"status": "completed", "summary": "unreachable"})],
+        }
+        response = asyncio.run(_trips_wrapper(base_url, timeout=0.3).call(_input("go")))
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is False
+        assert trace["timeout_error"] is True
+        assert "/api/trips/r1" in state["gets"]
+        assert "/api/trips/i1" not in state["gets"]
+
+
+def test_trips_202_encodes_traversal_and_special_chars_in_resource_ids():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"run_id": "../admin", "id": "a/b.c", "status": "queued"},
+                {},
+            )
+        }
+        state["trip_gets"] = {
+            "/api/admin": [
+                (200, {"status": "completed", "summary": "traversal should not happen"}),
+            ],
+            "/api/trips/a%2Fb%2Ec?x=1": [
+                (200, {"status": "completed", "summary": "Encoded resource id ok."}),
+            ],
+        }
+        response = asyncio.run(
+            _trips_wrapper(base_url, path="/api/trips?x=1#frag").call(_input("go"))
         )
-    with pytest.raises(_ResponseFailure) as exc_info:
-        _resolve_same_origin_url(
-            "http://[",
-            base_url="http://127.0.0.1:8000/api/trips",
-            target_origin_url="http://127.0.0.1:8000/api/trips",
-            status_code=202,
-            error_message="bad url",
-        )
-    assert exc_info.value.stage == "transport"
+        assert response.content == "Encoded resource id ok."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == [
+            "/api/trips/%2E%2E%2Fadmin?x=1",
+            "/api/trips/a%2Fb%2Ec?x=1",
+        ]

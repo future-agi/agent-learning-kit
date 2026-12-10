@@ -824,7 +824,7 @@ class HTTPAgentWrapper(AgentWrapper):
                                 except json.JSONDecodeError:
                                     parsed = None
                                 if isinstance(parsed, Mapping) and self._is_async_job_launch(
-                                    status, parsed
+                                    status, parsed, endpoint=endpoint
                                 ):
                                     for cookie in response.cookies.jar:
                                         self._cookies.set_cookie(cookie)
@@ -1035,15 +1035,18 @@ class HTTPAgentWrapper(AgentWrapper):
                 error_message="Async status URL must match target origin",
             )
         except _ResponseFailure:
+            self._stream_trace["async_location_rejected"] = "invalid_or_cross_origin"
             return None
         resolved_parts = urlsplit(resolved)
         if resolved_parts.username is not None or resolved_parts.password is not None:
+            self._stream_trace["async_location_rejected"] = "userinfo"
             return None
         endpoint_parts = urlsplit(endpoint)
         if (
             resolved_parts.path.rstrip("/") == endpoint_parts.path.rstrip("/")
             and resolved_parts.query == endpoint_parts.query
         ):
+            self._stream_trace["async_location_rejected"] = "self_referential"
             return None
         return resolved
 
@@ -1179,54 +1182,36 @@ class HTTPAgentWrapper(AgentWrapper):
             )
             return normalized, final_text, evidence
 
+        def resolve_poll_url(raw_url: str) -> str:
+            return _resolve_same_origin_url(
+                raw_url,
+                base_url=endpoint,
+                target_origin_url=self.endpoint,
+                status_code=status_code,
+                error_message="Async poll URL must match target origin",
+            )
+
         if poll_url:
-            resolved_polls = [
-                _resolve_same_origin_url(
-                    poll_url,
-                    base_url=endpoint,
-                    target_origin_url=self.endpoint,
-                    status_code=status_code,
-                    error_message="Async event stream URL must match target origin",
-                )
-            ]
-        elif location_url:
-            resolved_polls = [location_url]
-        elif derived_urls:
+            resolved_polls = [resolve_poll_url(poll_url)]
+        elif location_url or derived_urls:
+            raw_candidates: list[str] = []
+            if location_url:
+                raw_candidates.append(location_url)
+            raw_candidates.extend(derived_urls)
             resolved_polls = list(
                 dict.fromkeys(
-                    _resolve_same_origin_url(
-                        candidate,
-                        base_url=endpoint,
-                        target_origin_url=self.endpoint,
-                        status_code=status_code,
-                        error_message="Async event stream URL must match target origin",
-                    )
-                    for candidate in derived_urls
+                    resolve_poll_url(candidate) for candidate in raw_candidates
                 )
             )
             if replay_url:
                 try:
-                    resolved_replay = _resolve_same_origin_url(
-                        replay_url,
-                        base_url=endpoint,
-                        target_origin_url=self.endpoint,
-                        status_code=status_code,
-                        error_message="Async event stream URL must match target origin",
-                    )
+                    resolved_replay = resolve_poll_url(replay_url)
                 except _ResponseFailure:
                     resolved_replay = None
                 if resolved_replay and resolved_replay not in resolved_polls:
                     resolved_polls.append(resolved_replay)
         elif replay_url:
-            resolved_polls = [
-                _resolve_same_origin_url(
-                    replay_url,
-                    base_url=endpoint,
-                    target_origin_url=self.endpoint,
-                    status_code=status_code,
-                    error_message="Async event stream URL must match target origin",
-                )
-            ]
+            resolved_polls = [resolve_poll_url(replay_url)]
         else:
             fallback_text = (
                 _extract_async_text(
@@ -1243,6 +1228,7 @@ class HTTPAgentWrapper(AgentWrapper):
             headers=headers,
             launch_status=status_code,
             run_id=run_id,
+            location_url=None if poll_url else location_url,
         )
         normalized = _merge_async_payload(
             launch_payload,
@@ -1552,6 +1538,7 @@ class HTTPAgentWrapper(AgentWrapper):
         headers: Mapping[str, str],
         launch_status: int,
         run_id: str | None = None,
+        location_url: str | None = None,
     ) -> tuple[Any, str]:
         poll_url, *fallbacks = poll_urls
         delay = 0.5
@@ -1568,6 +1555,13 @@ class HTTPAgentWrapper(AgentWrapper):
                     status,
                     _http_error_message(status, payload, self._response_text),
                 )
+            if (
+                poll_url == location_url
+                and fallbacks
+                and not isinstance(payload, Mapping)
+            ):
+                poll_url = fallbacks.pop(0)
+                continue
             fallbacks = []
             if isinstance(payload, Mapping):
                 terminal = _async_terminal_state(payload)
@@ -2878,7 +2872,8 @@ def _async_resource_ids(payload: Mapping[str, Any], endpoint: str) -> list[str]:
         if singular
         else []
     )
-    # Keep the primary run_id first so existing targets send the exact same first GET.
+    # Keep the primary run_id first among derived ID candidates so path-only targets
+    # without a Location header keep the same first GET.
     return list(dict.fromkeys([*ids[:1], *resource, *ids[1:]]))
 
 
