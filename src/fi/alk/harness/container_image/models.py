@@ -202,18 +202,34 @@ class ContainerImageError(RuntimeError):
         self.stages = list(stages)
 
 
+AUTO_RUNTIME = "auto"
+
+
 class ContainerRuntime(str, Enum):
     POSTGRES_REST = "postgres_rest"
+    POSTGRES_MCP = "postgres_mcp"
     MYSQL_REST = "mysql_rest"
+    MYSQL_MCP = "mysql_mcp"
+    SQLITE_REST = "sqlite_rest"
     SQLITE_MCP = "sqlite_mcp"
 
     @property
     def source_engine(self) -> str:
-        if self is ContainerRuntime.POSTGRES_REST:
+        if self in (ContainerRuntime.POSTGRES_REST, ContainerRuntime.POSTGRES_MCP):
             return "postgres"
-        if self is ContainerRuntime.MYSQL_REST:
+        if self in (ContainerRuntime.MYSQL_REST, ContainerRuntime.MYSQL_MCP):
             return "mysql"
         return "sqlite"
+
+    @property
+    def surface(self) -> Literal["rest", "mcp"]:
+        if self in (
+            ContainerRuntime.POSTGRES_REST,
+            ContainerRuntime.MYSQL_REST,
+            ContainerRuntime.SQLITE_REST,
+        ):
+            return "rest"
+        return "mcp"
 
 
 SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
@@ -278,7 +294,7 @@ _EXAMPLE_KEYS = frozenset({"example", "examples"})
 
 
 def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
-    """Validate that ``runtime`` is a supported container world runtime."""
+    """Validate that ``runtime`` is a concrete supported container world runtime."""
     if isinstance(runtime, ContainerRuntime):
         return runtime
     if not isinstance(runtime, str):
@@ -303,6 +319,15 @@ def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
             failed_stage="detect_runtime",
             stages=build_failed_stages("detect_runtime", detail),
         ) from None
+
+
+def validate_inspect_runtime(
+    runtime: str | ContainerRuntime,
+) -> ContainerRuntime | None:
+    """Validate an inspection runtime request, returning ``None`` for ``'auto'``."""
+    if isinstance(runtime, str) and runtime.strip() == AUTO_RUNTIME:
+        return None
+    return validate_runtime(runtime)
 
 
 def validate_release_name(name: str) -> str:
@@ -426,6 +451,10 @@ class ImageProbeOutput(_Strict):
     openapi_spec: dict[str, Any] | None = None
     mcp_tools: list[dict[str, Any]] | None = None
     declared_runtime: str | None = None
+    detected_engine: Literal["sqlite", "postgres", "mysql", "sql"] | None = None
+    detected_schema_source: str | None = None
+    detected_openapi_source: str | None = None
+    detected_mcp_source: str | None = None
     probe_source: ProbeSource = "fixture"
     resolved_image_digest: str | None = None
     errors: list[str] = Field(default_factory=list)
@@ -526,6 +555,7 @@ class ContainerProofReport(_Strict):
 
 
 __all__ = [
+    "AUTO_RUNTIME",
     "CheckConstraint",
     "ContainerImageError",
     "ContainerImageInspection",
@@ -559,6 +589,7 @@ __all__ = [
     "build_failed_stages",
     "default_not_read_items",
     "strip_example_values",
+    "validate_inspect_runtime",
     "validate_pinned_image_ref",
     "validate_release_name",
     "validate_runtime",

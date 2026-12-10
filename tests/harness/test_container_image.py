@@ -669,7 +669,7 @@ def test_inspection_produces_canonical_source_model(tmp_path: Path) -> None:
     db_path = _create_sample_sqlite_db(tmp_path / "canonical.sqlite")
     inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -745,18 +745,142 @@ def test_validate_pinned_image_ref_rejects_invalid_and_injection(bad_ref: str) -
 
 
 @pytest.mark.parametrize("bad_runtime", ["redis_rpc", "graphql_mongo", "", "sqlite"])
-def test_three_supported_runtimes_and_unsupported_runtime_refusal(
+def test_six_supported_runtimes_and_unsupported_runtime_refusal(
     bad_runtime: str,
 ) -> None:
     assert {r.value for r in ContainerRuntime} == {
         "postgres_rest",
+        "postgres_mcp",
         "mysql_rest",
+        "mysql_mcp",
+        "sqlite_rest",
         "sqlite_mcp",
     }
     with pytest.raises(ContainerImageError) as exc_info:
         inspect_container_image(VALID_IMAGE_REF, bad_runtime)
     assert exc_info.value.code == "runtime_unsupported"
     assert exc_info.value.failed_stage == "detect_runtime"
+
+
+@pytest.mark.parametrize(
+    ("runtime", "engine", "surface"),
+    [
+        ("postgres_rest", "postgres", "rest"),
+        ("postgres_mcp", "postgres", "mcp"),
+        ("mysql_rest", "mysql", "rest"),
+        ("mysql_mcp", "mysql", "mcp"),
+        ("sqlite_rest", "sqlite", "rest"),
+        ("sqlite_mcp", "sqlite", "mcp"),
+    ],
+)
+def test_all_six_runtimes_inspect_cleanly(
+    tmp_path: Path, runtime: str, engine: str, surface: str
+) -> None:
+    pg_ddl = "CREATE TABLE accounts (id SERIAL PRIMARY KEY, email TEXT NOT NULL);"
+    mysql_ddl = "CREATE TABLE `accounts` (`id` INT AUTO_INCREMENT PRIMARY KEY, `email` VARCHAR(255)) ENGINE=InnoDB;"
+    kwargs: dict[str, Any] = {}
+    if engine == "sqlite":
+        kwargs["sqlite_path"] = _create_sample_sqlite_db(tmp_path / f"{runtime}.sqlite")
+    elif engine == "mysql":
+        kwargs["ddl_sql"] = mysql_ddl
+    else:
+        kwargs["ddl_sql"] = pg_ddl
+
+    if surface == "rest":
+        kwargs["openapi_spec"] = SAMPLE_OPENAPI
+    else:
+        kwargs["mcp_tools"] = [
+            {
+                "name": "list_accounts",
+                "description": "List accounts",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
+
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        runtime,
+        runner=LocalFixtureProbeRunner(**kwargs),
+    )
+    assert inspection.runtime.value == runtime
+    assert inspection.runtime.source_engine == engine
+    assert inspection.runtime.surface == surface
+    assert inspection.source_model.engine == engine
+
+
+def test_auto_runtime_detection_resolves_all_stacks_and_refuses_empty(
+    tmp_path: Path,
+) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "auto.sqlite")
+    # 1. SQLite + OpenAPI -> sqlite_rest
+    sq_rest = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    assert sq_rest.runtime is ContainerRuntime.SQLITE_REST
+    detect_stage = next(s for s in sq_rest.stages if s.id == "detect_runtime")
+    assert "auto-detected sqlite_rest" in detect_stage.detail
+
+    # 2. Postgres DDL + MCP -> postgres_mcp (and MCP tools parsed even on non-sqlite_mcp!)
+    pg_mcp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            ddl_sql="CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT);",
+            mcp_tools=[
+                {
+                    "name": "list_items",
+                    "description": "List items",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ],
+        ),
+    )
+    assert pg_mcp.runtime is ContainerRuntime.POSTGRES_MCP
+    assert [t.name for t in pg_mcp.tool_definitions] == ["list_items"]
+
+    # 3. MySQL DDL + OpenAPI -> mysql_rest
+    my_rest = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            ddl_sql="CREATE TABLE `items` (`id` INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;",
+            openapi_spec=SAMPLE_OPENAPI,
+        ),
+    )
+    assert my_rest.runtime is ContainerRuntime.MYSQL_REST
+
+    # 4. Both OpenAPI and MCP present -> prefers REST surface and merges both tool sets
+    hybrid = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path,
+            openapi_spec=SAMPLE_OPENAPI,
+            mcp_tools=[
+                {
+                    "name": "mcp_extra_tool",
+                    "description": "Extra MCP tool",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ],
+        ),
+    )
+    assert hybrid.runtime is ContainerRuntime.SQLITE_REST
+    assert "mcp_extra_tool" in {t.name for t in hybrid.tool_definitions}
+
+    # 5. Empty image with auto fails loudly at detect_runtime
+    with pytest.raises(ContainerImageError) as empty_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(),
+        )
+    assert empty_exc.value.code == "runtime_unsupported"
+    assert empty_exc.value.failed_stage == "detect_runtime"
 
 
 # --- 3. Host-derived limits, Docker isolation & guaranteed container cleanup (Points #4, #5, Minor #2) ---
@@ -1503,7 +1627,7 @@ def test_hostile_sqlite_table_names_and_schema_sql_injection_rejected(
     db_path = _create_sample_sqlite_db(tmp_path / "clean.sqlite")
     base = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -1644,7 +1768,7 @@ def test_personal_data_drop_column_removes_column_and_refuses_pk_fk(
     db_path = _create_sample_sqlite_db(tmp_path / "pii_drop.sqlite")
     inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -2128,7 +2252,7 @@ def test_fixture_probe_fails_pinned_check_and_api_refuses_seal(tmp_path: Path) -
     db_path = _create_sample_sqlite_db(tmp_path / "fixture.sqlite")
     fixture_inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -2175,7 +2299,7 @@ def test_deserialized_inspection_cannot_spoof_docker_verification(
     db_path = _create_sample_sqlite_db(tmp_path / "spoof.sqlite")
     base = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -2223,7 +2347,7 @@ def test_reset_check_fails_without_mutating_steps_or_on_nondeterministic_handler
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2287,7 +2411,7 @@ def test_seal_container_world_and_authored_suite_end_to_end(tmp_path: Path) -> N
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2349,7 +2473,7 @@ def test_seal_container_suite_forwards_postgres_dsn(
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2507,7 +2631,7 @@ def test_cli_inspect_image_prepare_workspace_and_fixture_seal_refusal(
             "--image",
             VALID_IMAGE_REF,
             "--runtime",
-            "sqlite_mcp",
+            "sqlite_rest",
             "--sqlite",
             str(db_path),
             "--openapi",
@@ -2531,7 +2655,7 @@ def test_cli_inspect_image_prepare_workspace_and_fixture_seal_refusal(
             "--image",
             VALID_IMAGE_REF,
             "--runtime",
-            "sqlite_mcp",
+            "sqlite_rest",
             "--sqlite",
             str(db_path),
             "--openapi",
@@ -2556,7 +2680,7 @@ def test_author_container_image_workspace_forwards_explicit_approval_callback(
     db_path = _create_sample_sqlite_db(tmp_path / "author.sqlite")
     inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -2690,7 +2814,7 @@ def test_wrong_answer_fails_accepts_abstention_with_failing_controls_and_rejects
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2863,7 +2987,7 @@ def test_container_tool_problems_rejects_drift_in_names_mutates_and_parameters(
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2933,7 +3057,7 @@ def test_prepare_workspace_records_inherited_schema_and_strips_unquoted_checks(
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2983,7 +3107,7 @@ def test_run_hosted_container_image_prepares_verifies_sha_and_handles_errors(
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -3035,7 +3159,7 @@ def test_run_hosted_container_image_prepares_verifies_sha_and_handles_errors(
     # 2. Fixture probe refused cleanly
     fixture_insp = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -3250,7 +3374,7 @@ def test_seal_design_with_container_image_enforces_inherited_schema_proof_and_ch
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -3498,3 +3622,65 @@ def test_seal_design_with_container_image_enforces_inherited_schema_proof_and_ch
         assert env_rel.metadata["proof"]["all_passed"] is True
         assert len(env_rel.metadata["proof"]["checks"]) == 4
         assert suite_rel.scenarios
+
+
+def test_pr2_declared_runtime_steers_auto_discovery_and_rejects_engine_mismatch(
+    tmp_path: Path,
+) -> None:
+    """PR 2: declared_runtime steers auto discovery; explicit engine mismatch fails loudly."""
+    from fi.alk.harness.container_image import sqlite_introspect
+
+    # Image root has BOTH a SQLite DB (e.g. dev cache) AND Postgres DDL + OpenAPI,
+    # with declared_runtime=postgres_rest. Auto discovery must pick Postgres DDL.
+    root = tmp_path / "mixed_root"
+    app = root / "app"
+    app.mkdir(parents=True)
+    _create_sample_sqlite_db(app / "cache.db")
+    (app / "schema.sql").write_text(
+        "CREATE TABLE tickets (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL);\n",
+        encoding="utf-8",
+    )
+    (app / "openapi.json").write_text(
+        json.dumps(SAMPLE_OPENAPI), encoding="utf-8"
+    )
+    (app / "alk_runtime.json").write_text(
+        json.dumps({"runtime": "postgres_rest"}), encoding="utf-8"
+    )
+
+    payload = sqlite_introspect.probe_filesystem(
+        {"search_roots": [str(app)], "runtime": "auto"}
+    )
+    assert payload["declared_runtime"] == "postgres_rest"
+    assert payload["detected_engine"] == "postgres"
+    assert [t["name"] for t in payload["tables"]] == ["tickets"]
+
+    # Explicit mysql_rest against Postgres-only BIGSERIAL DDL must fail loudly.
+    pg_ddl = tmp_path / "pg_only.sql"
+    pg_ddl.write_text(
+        "CREATE TABLE tickets (id BIGSERIAL PRIMARY KEY, meta JSONB);\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ContainerImageError) as mm_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "mysql_rest",
+            runner=LocalFixtureProbeRunner(
+                ddl_path=pg_ddl,
+                openapi_spec=SAMPLE_OPENAPI,
+            ),
+        )
+    assert mm_exc.value.code == "runtime_unsupported"
+    assert "Postgres-specific" in mm_exc.value.detail
+
+    # Explicit sqlite_rest against Postgres DDL must also fail loudly.
+    with pytest.raises(ContainerImageError) as sq_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                ddl_path=pg_ddl,
+                openapi_spec=SAMPLE_OPENAPI,
+            ),
+        )
+    assert sq_exc.value.code == "runtime_unsupported"
+    assert "expects SQLite schema" in sq_exc.value.detail
