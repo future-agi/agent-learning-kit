@@ -40,11 +40,14 @@ from . import (
     tool_routing,
 )
 from .egress_failure import (
-    detect_blocked_egress_hosts,
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    clear_runtime_proxy_blocked_hosts,
     effective_egress_allowed_hosts,
     egress_blocked_diagnostic,
     egress_blocked_failure,
     runtime_endpoint_hosts,
+    strip_egress_blocked_note,
 )
 from .contract import AgentContract
 from .prove import JUDGED_CODES
@@ -551,7 +554,7 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .job import HarnessStage
     from .provider_import import PROVIDER_HTTP_STATUS
 
-    detail = str(error)
+    detail = strip_egress_blocked_note(str(error))
     normalized = detail.casefold()
     lifecycle_failure = "provider_lifecycle/" in normalized
     import_failure = "provider_import/" in normalized
@@ -803,6 +806,8 @@ class RuntimeValidationError(RuntimeError):
         failure: HarnessFailure | None = None,
         severity: Literal["hard", "soft"] = "hard",
         soft_problems: Sequence[RepairProblem] = (),
+        blocked_egress_notes: Sequence[str] = (),
+        unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -811,9 +816,57 @@ class RuntimeValidationError(RuntimeError):
         self.failure = failure
         self.severity: Literal["hard", "soft"] = severity
         self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
+        self.blocked_egress_notes: tuple[str, ...] = tuple(blocked_egress_notes)
+        self.unconfirmed_proxy_blocked_hosts: tuple[str, ...] = tuple(
+            unconfirmed_proxy_blocked_hosts
+        )
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
+
+
+def _with_egress_note(
+    error: RuntimeValidationError,
+    note_hosts: Sequence[str],
+    *,
+    stage,
+) -> RuntimeValidationError:
+    """Attach blocked egress hosts as an advisory note without changing failure identity."""
+    normalized_hosts = tuple(note_hosts)
+    if error.blocked_egress_notes == normalized_hosts:
+        return error
+    updated_detail = append_egress_blocked_note(
+        str(error), normalized_hosts, stage=stage
+    )
+    updated_diagnostics = error.diagnostics
+    if updated_diagnostics:
+        first = updated_diagnostics[0]
+        updated_first = first.model_copy(
+            update={
+                "redacted_message": outbound.redact_outbound_text(
+                    append_egress_blocked_note(
+                        first.redacted_message,
+                        normalized_hosts,
+                        stage=stage,
+                    )
+                )
+            }
+        )
+        updated_diagnostics = (updated_first, *updated_diagnostics[1:])
+    annotated = RuntimeValidationError(
+        error.phase,
+        updated_detail,
+        diagnostics=updated_diagnostics,
+        cause=error.cause,
+        failure=error.failure,
+        severity=error.severity,
+        soft_problems=error.soft_problems,
+        blocked_egress_notes=normalized_hosts,
+        unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
+    )
+    annotated.process_evidence = error.process_evidence
+    annotated.target_process_evidence = error.target_process_evidence
+    return annotated
 
 
 def _is_soft_only_error(exc: RuntimeValidationError) -> bool:
@@ -1702,6 +1755,8 @@ async def validate_once(
         provider = _runtime_provider(
             job, secrets, authoring, local_runtime=local_runtime, generic=generic
         )
+        if hasattr(provider, "clear_blocked_egress_hosts"):
+            provider.clear_blocked_egress_hosts()
         # Parallel runtime instances inside the one sandbox, each with its own ports and databases.
         # One setting for a build's validation and a Validate's proof (`live_proof.prove_concurrency`).
         requested_lanes = live_proof.prove_concurrency()
@@ -1892,6 +1947,7 @@ async def validate_once(
             )
             runtime = runtimes[0]
             if readiness_only:
+                clear_runtime_proxy_blocked_hosts(runtime)
                 egress_sensitive = True
                 await _probe_runtime_readiness(
                     job=job,
@@ -2142,6 +2198,7 @@ async def validate_once(
                         for candidate in probe_order:
                             representative = candidate
                             await check_setup(representative, [])
+                            clear_runtime_proxy_blocked_hosts(runtime)
                             try:
                                 await probe_chat_workflow(
                                     job=job,
@@ -2186,6 +2243,7 @@ async def validate_once(
                             raise last_workflow_exc
                     else:
                         await check_setup(representative, [])
+                        clear_runtime_proxy_blocked_hosts(runtime)
                         source_key = (
                             getattr(representative, "source_scenario_key", None)
                             or representative.scenario_key
@@ -2476,6 +2534,8 @@ async def validate_once(
                 failure=exc.failure,
                 severity=exc.severity,
                 soft_problems=exc.soft_problems,
+                blocked_egress_notes=exc.blocked_egress_notes,
+                unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
             )
         except Exception as exc:
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
@@ -2505,25 +2565,35 @@ async def validate_once(
                 raw_process_evidence = ""
 
             if validation_error.failure is None and egress_sensitive:
-                proxy_blocked = (
+                provider_blocked = (
                     provider.blocked_egress_hosts()
                     if hasattr(provider, "blocked_egress_hosts")
                     else ()
                 )
-                blocked_hosts = detect_blocked_egress_hosts(
+                proxy_blocked = tuple(
+                    dict.fromkeys(
+                        (
+                            *provider_blocked,
+                            *validation_error.unconfirmed_proxy_blocked_hosts,
+                        )
+                    )
+                )
+                detection = analyze_blocked_egress(
                     allowed_hosts=effective_egress_allowed_hosts(job),
                     proxy_blocked_hosts=proxy_blocked,
                     world_hosts=world_hosts,
                     texts=(str(validation_error), raw_process_evidence),
                 )
-                if blocked_hosts:
+                if detection.confirmed_hosts:
                     from .job import FailureCause, HarnessStage
 
                     egress_failure = egress_blocked_failure(
-                        blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+                        detection.confirmed_hosts,
+                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
                     )
                     diagnostic = egress_blocked_diagnostic(
-                        blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+                        detection.confirmed_hosts,
+                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
                     )
                     validation_error = RuntimeValidationError(
                         "environment",
@@ -2532,6 +2602,23 @@ async def validate_once(
                         cause=FailureCause.EGRESS_BLOCKED,
                         failure=egress_failure,
                     )
+                else:
+                    note_hosts = tuple(
+                        dict.fromkeys(
+                            (
+                                *validation_error.blocked_egress_notes,
+                                *detection.note_hosts,
+                            )
+                        )
+                    )
+                    if note_hosts:
+                        from .job import HarnessStage
+
+                        validation_error = _with_egress_note(
+                            validation_error,
+                            note_hosts,
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                        )
 
             try:
                 # The listed files in the agent's source, walked once a run (and only when
@@ -2643,6 +2730,8 @@ async def prove_on_sealed_runtime(
         provider = _runtime_provider(
             job, secrets, authoring, local_runtime=local_runtime, generic=generic
         )
+        if hasattr(provider, "clear_blocked_egress_hosts"):
+            provider.clear_blocked_egress_hosts()
         try:
             # Up to `prove_concurrency()` instances in this one sandbox; provisioning admits only what its own CPU and
             # memory limits fit (`admit_parallelism`), and one when the agent holds a fixed port.

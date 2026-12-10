@@ -9823,6 +9823,21 @@ class ProcessRuntimeProvider:
                 return tuple(dict.fromkeys(hosts))
         return self._last_blocked_egress_hosts if world_index is None else ()
 
+    def clear_blocked_egress_hosts(self, world_index: int | None = None) -> None:
+        """Clear refused-host history for one world or all worlds on this provider."""
+        if world_index is None:
+            self._last_blocked_egress_hosts = ()
+        if self._context is not None and self._context.egress_proxies:
+            proxies = (
+                [self._context.egress_proxies[world_index]]
+                if world_index is not None and world_index in self._context.egress_proxies
+                else list(self._context.egress_proxies.values())
+                if world_index is None
+                else []
+            )
+            for proxy in proxies:
+                proxy.clear_blocked()
+
     async def provision(
         self,
         bundle: EnvironmentBundleV2,
@@ -10274,12 +10289,12 @@ class ProcessRuntimeProvider:
             # a corrupt/missing file already raised inside the load above.
             self._verify_secret_refs_resolved(work_directory)
 
+            self.clear_blocked_egress_hosts()
             # A fresh attempt (FIRST BUILD, not a digest rebuild) starts the per-attempt state
             # cleared; a DIGEST REBUILD carries ceiling + ledger + retained port-set FORWARD.
             if not is_digest_rebuild:
                 self._degrade_ledger = []
                 self._retained_scan_ports = set()
-                self._last_blocked_egress_hosts = ()
 
             # STAGE 1 — admission clamp (C2 §2). W′ from runtime-observed resources, declared
             # fallback; never raises. Ledger `resource_limited` iff admission ITSELF clamps below

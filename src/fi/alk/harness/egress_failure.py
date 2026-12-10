@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -95,8 +96,13 @@ _EGRESS_BLOCK_ERROR_PATTERN = re.compile(
     r"|received\s+http\s+code\s+403\s+from\s+proxy"
     r"|proxyconnect"
     r"|proxyerror"
+    r"|tunnel\s+connection\s+failed"
     r"|clienthttpproxyerror"
     r"|clientproxyconnectionerror"
+    r"|connectionerror"
+    r"|sslerror"
+    r"|maxretryerror"
+    r"|fetch\s+failed"
     r"|connection\s+reset"
     r"|connection\s+refused"
     r"|connection\s+aborted"
@@ -136,13 +142,25 @@ def effective_egress_allowed_hosts(job_or_metadata: Any) -> tuple[str, ...] | No
         if isinstance(job_or_metadata, Mapping)
         else getattr(job_or_metadata, "metadata", None)
     )
-    if not isinstance(metadata, Mapping) or "egress_allowed_hosts" not in metadata:
+    if isinstance(metadata, Mapping) and "egress_allowed_hosts" in metadata:
+        raw = metadata["egress_allowed_hosts"]
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)) and all(isinstance(entry, str) for entry in raw):
+            return tuple(entry.strip().lower() for entry in raw if entry.strip())
         return None
-    raw = metadata["egress_allowed_hosts"]
-    if raw is None:
-        return None
-    if isinstance(raw, (list, tuple)) and all(isinstance(entry, str) for entry in raw):
-        return tuple(entry.strip().lower() for entry in raw if entry.strip())
+    if not isinstance(job_or_metadata, Mapping):
+        security = getattr(job_or_metadata, "security", None)
+        raw_domains = (
+            security.get("allowed_egress_domains")
+            if isinstance(security, Mapping)
+            else getattr(security, "allowed_egress_domains", None)
+        )
+        if isinstance(raw_domains, (list, tuple)) and raw_domains and all(
+            isinstance(entry, str) for entry in raw_domains
+        ):
+            normalized = tuple(entry.strip().lower() for entry in raw_domains if entry.strip())
+            return normalized or None
     return None
 
 
@@ -172,6 +190,14 @@ def runtime_proxy_blocked_hosts(runtime: Any) -> tuple[str, ...]:
     if callable(reader):
         return tuple(reader())
     return ()
+
+
+def clear_runtime_proxy_blocked_hosts(runtime: Any) -> None:
+    """Clear previously recorded refused hosts on the runtime's local EgressProxy."""
+    proxy = getattr(runtime, "_egress_proxy", None)
+    clear = getattr(proxy, "clear_blocked", None)
+    if callable(clear):
+        clear()
 
 
 def call_error_texts(calls: Iterable[Any]) -> tuple[str, ...]:
@@ -267,31 +293,60 @@ def _record_if_blocked(
         blocked.append(normalized)
 
 
-def detect_blocked_egress_hosts(
+_NOTE_STRIP_PATTERN = re.compile(
+    r"(?:\r?\n)?Note: outbound access to [^\n]*? was blocked by this environment's "
+    r"allowed egress hosts \(not confirmed as the cause of this failure; [^\n]*\)\.",
+)
+
+
+@dataclass(frozen=True)
+class EgressDetection:
+    """Split confirmed egress blocks from advisory note-only hosts."""
+
+    confirmed_hosts: tuple[str, ...] = ()
+    note_hosts: tuple[str, ...] = ()
+    unconfirmed_proxy_hosts: tuple[str, ...] = ()
+
+
+def strip_egress_blocked_note(text: str) -> str:
+    """Remove any appended advisory egress note before scanning or classifying failure text."""
+    return _NOTE_STRIP_PATTERN.sub("", text).rstrip()
+
+
+def _text_names_host(text: str, host: str) -> bool:
+    pattern = re.compile(
+        rf"(?<![a-z0-9.-]){re.escape(host)}(?![a-z0-9.-])",
+        re.IGNORECASE,
+    )
+    return pattern.search(text) is not None
+
+
+def analyze_blocked_egress(
     *,
     allowed_hosts: Iterable[str] | None = None,
     proxy_blocked_hosts: Iterable[str] = (),
     action_log: Iterable[Mapping[str, Any]] = (),
     texts: Iterable[str | None] = (),
     world_hosts: Iterable[str] = (),
-) -> tuple[str, ...]:
-    """Identify external hosts blocked by sandbox egress policy.
+) -> EgressDetection:
+    """Classify blocked outbound hosts into confirmed causes vs advisory notes.
 
-    Checks authoritative EgressProxy / action-log refusal records first. When
-    ``allowed_hosts`` is set (restricted egress), also scans failure text for
-    generic TLS/connection/proxy errors targeting hosts outside the effective
-    allowlist.
+    A proxy-recorded refusal confirms ``egress_blocked`` only when the failure
+    text itself names that host or matches a hostless network-error pattern.
+    Matches that come only from text scanning, or proxy refusals unrelated to
+    the failure text, are returned in ``note_hosts`` so callers attach them as
+    a note without replacing the original failure.
     """
     effective_allowed = (
         tuple(dict.fromkeys((*allowed_hosts, *world_hosts)))
         if allowed_hosts is not None
         else None
     )
-    blocked: list[str] = []
+    recorded_hosts: list[str] = []
 
     for host in proxy_blocked_hosts:
         if isinstance(host, str):
-            _record_if_blocked(host, effective_allowed, blocked, allow_file_suffixes=True)
+            _record_if_blocked(host, effective_allowed, recorded_hosts, allow_file_suffixes=True)
 
     for row in action_log:
         if not isinstance(row, Mapping) or row.get("refusal_code") != EGRESS_BLOCKED:
@@ -308,18 +363,27 @@ def detect_blocked_egress_hosts(
             else row.get("name")
         )
         if isinstance(raw_host, str):
-            _record_if_blocked(raw_host, effective_allowed, blocked, allow_file_suffixes=True)
+            _record_if_blocked(raw_host, effective_allowed, recorded_hosts, allow_file_suffixes=True)
 
-    valid_texts = [text for text in texts if isinstance(text, str) and text.strip()]
+    valid_texts = [
+        cleaned
+        for text in texts
+        if isinstance(text, str)
+        and (cleaned := strip_egress_blocked_note(text)).strip()
+    ]
+
+    explicit_refusal_hosts: list[str] = []
     for text in valid_texts:
         for match in _PROXY_REFUSAL_PATTERN.finditer(text):
             _record_if_blocked(
-                match.group(1), effective_allowed, blocked, allow_file_suffixes=True
+                match.group(1),
+                effective_allowed,
+                explicit_refusal_hosts,
+                allow_file_suffixes=True,
             )
 
-    if effective_allowed is None:
-        return tuple(blocked)
-
+    text_scanned_hosts: list[str] = []
+    has_hostless_network_error = False
     for text in valid_texts:
         lines = text.splitlines()
         for line_index, line in enumerate(lines):
@@ -337,11 +401,65 @@ def detect_blocked_egress_hosts(
                     neighbor_hosts, neighbor_saw_target = _extract_line_hosts(lines[neighbor_index])
                     if neighbor_saw_target:
                         candidates = neighbor_hosts
+                        saw_target_host = True
                         break
-            for host in candidates:
-                _record_if_blocked(host, effective_allowed, blocked, allow_file_suffixes=True)
+            if not saw_target_host:
+                has_hostless_network_error = True
+            if effective_allowed is not None:
+                for host in candidates:
+                    _record_if_blocked(
+                        host, effective_allowed, text_scanned_hosts, allow_file_suffixes=True
+                    )
 
-    return tuple(blocked)
+    named_recorded_hosts = [
+        host
+        for host in recorded_hosts
+        if any(_text_names_host(text, host) for text in valid_texts)
+    ]
+    confirmed_recorded_hosts = (
+        named_recorded_hosts
+        if named_recorded_hosts
+        else (recorded_hosts if recorded_hosts and has_hostless_network_error else [])
+    )
+    confirmed_hosts = tuple(dict.fromkeys((*explicit_refusal_hosts, *confirmed_recorded_hosts)))
+    confirmed_set = set(confirmed_hosts)
+    unconfirmed_proxy_hosts = tuple(
+        host for host in recorded_hosts if host not in confirmed_set
+    )
+    text_only_hosts = tuple(
+        host for host in text_scanned_hosts if host not in confirmed_set
+    )
+    note_hosts = tuple(dict.fromkeys((*text_only_hosts, *unconfirmed_proxy_hosts)))
+    return EgressDetection(
+        confirmed_hosts=confirmed_hosts,
+        note_hosts=note_hosts,
+        unconfirmed_proxy_hosts=unconfirmed_proxy_hosts,
+    )
+
+
+def detect_blocked_egress_hosts(
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+    proxy_blocked_hosts: Iterable[str] = (),
+    action_log: Iterable[Mapping[str, Any]] = (),
+    texts: Iterable[str | None] = (),
+    world_hosts: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Identify external hosts blocked by sandbox egress policy.
+
+    Checks authoritative EgressProxy / action-log refusal records first. When
+    ``allowed_hosts`` is set (restricted egress), also scans failure text for
+    generic TLS/connection/proxy errors targeting hosts outside the effective
+    allowlist.
+    """
+    detection = analyze_blocked_egress(
+        allowed_hosts=allowed_hosts,
+        proxy_blocked_hosts=proxy_blocked_hosts,
+        action_log=action_log,
+        texts=texts,
+        world_hosts=world_hosts,
+    )
+    return tuple(dict.fromkeys((*detection.confirmed_hosts, *detection.note_hosts)))
 
 
 def _clean_hosts(hosts: Sequence[str]) -> tuple[str, ...]:
@@ -384,6 +502,50 @@ def egress_blocked_message(
         f"so the connections were blocked. If your agent needs them, add them to the environment's "
         f"allowed egress hosts (or configure them via *_BASE_URL credentials) and {action}."
     )
+
+
+def egress_blocked_note(
+    hosts: Sequence[str],
+    *,
+    stage: HarnessStage = HarnessStage.VALIDATING_ENVIRONMENT,
+) -> str:
+    """Build a plain-language advisory note naming blocked host(s) without claiming causation."""
+    cleaned = _clean_hosts(hosts)
+    action = "re-run" if stage is HarnessStage.RUNNING else "rebuild"
+    if len(cleaned) == 1:
+        host = cleaned[0]
+        return (
+            f"Note: outbound access to {host} was blocked by this environment's allowed egress hosts "
+            f"(not confirmed as the cause of this failure; if your agent needs it, add {host} to the "
+            f"environment's allowed egress hosts and {action})."
+        )
+    named = _format_host_list(cleaned)
+    return (
+        f"Note: outbound access to {named} was blocked by this environment's allowed egress hosts "
+        f"(not confirmed as the cause of this failure; if your agent needs them, add them to the "
+        f"environment's allowed egress hosts and {action})."
+    )
+
+
+def append_egress_blocked_note(
+    message: str,
+    hosts: Sequence[str],
+    *,
+    stage: HarnessStage = HarnessStage.VALIDATING_ENVIRONMENT,
+    max_length: int | None = None,
+) -> str:
+    """Attach an advisory blocked-egress note to an original failure message idempotently."""
+    base = strip_egress_blocked_note(message)
+    note = egress_blocked_note(hosts, stage=stage)
+    if not base:
+        return note[:max_length] if max_length is not None else note
+    combined = f"{base}\n{note}"
+    if max_length is None or len(combined) <= max_length:
+        return combined
+    suffix = f"…\n{note}"
+    if len(suffix) >= max_length:
+        return note[:max_length]
+    return base[: max_length - len(suffix)].rstrip() + suffix
 
 
 def egress_blocked_failure(

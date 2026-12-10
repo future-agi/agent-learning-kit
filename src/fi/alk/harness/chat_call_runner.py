@@ -22,8 +22,10 @@ from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 from .actors import as_played
 from .egress_failure import (
     EGRESS_BLOCKED,
+    analyze_blocked_egress,
+    append_egress_blocked_note,
     call_error_texts,
-    detect_blocked_egress_hosts,
+    clear_runtime_proxy_blocked_hosts,
     effective_egress_allowed_hosts,
     egress_blocked_message,
     runtime_endpoint_hosts,
@@ -1720,6 +1722,7 @@ class HostedChatCallRunner:
         failure: CallAborted | None = None
         http_trace: dict[str, Any] = {}
         _clear_file_tool_calls(runtime)
+        clear_runtime_proxy_blocked_hosts(runtime)
         acting: asyncio.Task[None] | None = None
         deadline_notices: list[dict[str, Any]] = []
         # An agent that runs its own tools reaches them through the tool proxy, which reads this trial's faults from
@@ -2188,33 +2191,65 @@ class HostedChatCallRunner:
                 **(dispatcher.briefs if dispatcher is not None else {}),
             },
         )
-        if (
-            (failure is not None and failure.code != "user_canceled")
-            or (
-                failure is None
-                and not self._context.readiness_probe
-                and (bool(outcome.unmeasured) or bool(outcome.missing_evidence))
-            )
-        ):
-            blocked_hosts = detect_blocked_egress_hosts(
+        egress_stage = (
+            HarnessStage.VALIDATING_ENVIRONMENT
+            if self._context.readiness_probe
+            else HarnessStage.RUNNING
+        )
+        if failure is not None and failure.code != "user_canceled":
+            detection = analyze_blocked_egress(
                 allowed_hosts=effective_egress_allowed_hosts(self._context.job),
                 proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
                 action_log=trial_log or (),
                 world_hosts=runtime_endpoint_hosts(runtime),
                 texts=(
-                    str(failure) if failure is not None else "",
+                    str(failure),
                     http_trace.get("error"),
                     http_trace.get("response_excerpt"),
                     *call_error_texts(calls),
                 ),
             )
-            if blocked_hosts:
+            if detection.confirmed_hosts:
                 failure = CallAborted(
-                    egress_blocked_message(blocked_hosts, stage=HarnessStage.RUNNING),
+                    egress_blocked_message(detection.confirmed_hosts, stage=egress_stage),
                     code=EGRESS_BLOCKED,
                     partial=outcome,
-                    blocked_hosts=blocked_hosts,
+                    blocked_hosts=detection.confirmed_hosts,
                 )
+            elif detection.note_hosts:
+                failure = CallAborted(
+                    append_egress_blocked_note(
+                        str(failure),
+                        detection.note_hosts,
+                        stage=egress_stage,
+                        max_length=2000,
+                    ),
+                    partial=outcome,
+                    marker=failure.marker,
+                    code=failure.code,
+                    blocked_egress_notes=detection.note_hosts,
+                )
+        elif (
+            failure is None
+            and not self._context.readiness_probe
+            and (bool(outcome.unmeasured) or bool(outcome.missing_evidence))
+        ):
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=trial_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=call_error_texts(calls),
+            )
+            if detection.confirmed_hosts:
+                failure = CallAborted(
+                    egress_blocked_message(detection.confirmed_hosts, stage=egress_stage),
+                    code=EGRESS_BLOCKED,
+                    partial=outcome,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+            elif detection.note_hosts:
+                outcome = replace(outcome, blocked_egress_notes=detection.note_hosts)
         if failure is not None and failure.code == "user_canceled":
             outcome = replace(outcome, stop_reason="user_canceled")
         if failure is not None:

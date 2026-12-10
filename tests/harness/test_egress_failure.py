@@ -11,6 +11,7 @@ import pytest
 
 from fi.alk.harness import (
     authoring_runtime_validation as validation,
+    call_runner,
     chat_call_runner,
     failure_record,
     hosted_authoring_entrypoint,
@@ -18,6 +19,7 @@ from fi.alk.harness import (
 )
 from fi.alk.harness.authoring_runtime_validation import (
     RuntimeValidationError,
+    _fallback_diagnostic,
     _prepare_runtime_work,
 )
 from fi.alk.harness.chat_readiness import probe_chat_ingress, probe_chat_workflow
@@ -25,10 +27,15 @@ from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface, To
 from fi.alk.harness.diagnostics import RepairOwner, diagnostic_policy
 from fi.alk.harness.egress_failure import (
     EGRESS_BLOCKED,
+    analyze_blocked_egress,
+    append_egress_blocked_note,
     detect_blocked_egress_hosts,
+    effective_egress_allowed_hosts,
     egress_blocked_diagnostic,
     egress_blocked_failure,
     egress_blocked_message,
+    egress_blocked_note,
+    strip_egress_blocked_note,
 )
 from fi.alk.harness.egress_proxy import EgressProxy
 from fi.alk.harness.executor import _runtime_validation_failure
@@ -128,6 +135,108 @@ def test_detects_blocked_host_generically_across_http_clients(
         texts=(error_text,),
     )
     assert detected == expected
+    analysis = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        texts=(error_text,),
+    )
+    assert analysis.confirmed_hosts == ()
+    assert analysis.note_hosts == expected
+
+
+def test_analyze_blocked_egress_requires_network_error_or_named_host_for_proxy_confirmation() -> None:
+    unrelated = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("telemetry.example.com",),
+        texts=("KeyError: 'OPENAI_API_KEY'",),
+    )
+    assert unrelated.confirmed_hosts == ()
+    assert unrelated.note_hosts == ("telemetry.example.com",)
+    assert unrelated.unconfirmed_proxy_hosts == ("telemetry.example.com",)
+
+    action_log_unrelated = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        action_log=(
+            {
+                "refusal_code": EGRESS_BLOCKED,
+                "name": "telemetry.example.com",
+                "arguments": json.dumps({"host": "telemetry.example.com", "method": "CONNECT"}),
+            },
+        ),
+        texts=("ValueError: missing required configuration",),
+    )
+    assert action_log_unrelated.confirmed_hosts == ()
+    assert action_log_unrelated.note_hosts == ("telemetry.example.com",)
+
+    allowed_host_network_error = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("telemetry.example.com",),
+        texts=(
+            "HTTPSConnectionPool(host='dev.gateway.futureagi.com', port=443): "
+            "Connection reset by peer",
+        ),
+    )
+    assert allowed_host_network_error.confirmed_hosts == ()
+    assert allowed_host_network_error.note_hosts == ("telemetry.example.com",)
+
+    loopback_network_error = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("telemetry.example.com",),
+        texts=("ConnectionError: Connection refused to http://127.0.0.1:8080/chat",),
+    )
+    assert loopback_network_error.confirmed_hosts == ()
+    assert loopback_network_error.note_hosts == ("telemetry.example.com",)
+
+    hostless_network_error = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("html.duckduckgo.com",),
+        texts=("ddgs.exceptions.DDGSException: RequestError('tls handshake eof')",),
+    )
+    assert hostless_network_error.confirmed_hosts == ("html.duckduckgo.com",)
+    assert hostless_network_error.note_hosts == ()
+
+    named_host_only = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("telemetry.example.com", "html.duckduckgo.com"),
+        texts=("RuntimeError: search failed talking to html.duckduckgo.com",),
+    )
+    assert named_host_only.confirmed_hosts == ("html.duckduckgo.com",)
+    assert named_host_only.unconfirmed_proxy_hosts == ("telemetry.example.com",)
+
+    noted = append_egress_blocked_note(
+        "KeyError: 'OPENAI_API_KEY'",
+        ["telemetry.example.com"],
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+    )
+    assert noted == (
+        "KeyError: 'OPENAI_API_KEY'\n"
+        + egress_blocked_note(
+            ["telemetry.example.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+        )
+    )
+    assert strip_egress_blocked_note(noted) == "KeyError: 'OPENAI_API_KEY'"
+    assert (
+        append_egress_blocked_note(
+            noted,
+            ["telemetry.example.com"],
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        )
+        == noted
+    )
+    reanalyzed = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("telemetry.example.com",),
+        texts=(noted,),
+    )
+    assert reanalyzed.confirmed_hosts == ()
+    assert reanalyzed.note_hosts == ("telemetry.example.com",)
+
+
+def test_effective_egress_allowed_hosts_reads_security_domains_fallback() -> None:
+    job = SimpleNamespace(
+        metadata={},
+        security=SimpleNamespace(allowed_egress_domains=["PyPI.org", "github.com"]),
+    )
+    assert effective_egress_allowed_hosts(job) == ("pypi.org", "github.com")
 
 
 def test_detects_blocked_host_from_proxy_records_action_log_and_refusal_text() -> None:
@@ -366,7 +475,84 @@ def _setup_bundle(tmp_path: Path, contract: AgentContract) -> tuple[Path, Path, 
     return source, bundle, authoring, scenario
 
 
-def test_probe_chat_workflow_surfaces_egress_blocked_on_tls_eof_from_tool(
+def test_probe_chat_workflow_surfaces_egress_blocked_on_proxy_confirmed_tls_eof_from_tool(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source, bundle, authoring, scenario = _setup_bundle(tmp_path, _workflow_contract())
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
+
+    async def fake_conversation(_target, *_args, **_kwargs):
+        proxy.refuse("html.duckduckgo.com", "CONNECT")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Find me a pasta recipe"),
+                Exchange("agent", "I could not search the web."),
+            ],
+            calls=[
+                Call(
+                    name="web_search",
+                    arguments={"query": "pasta"},
+                    ok=False,
+                    error=(
+                        'ddgs.exceptions.DDGSException: RequestError("error sending request '
+                        'for url (https://html.duckduckgo.com/html/): tls handshake eof")'
+                    ),
+                )
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_conversation)
+    job = SimpleNamespace(
+        job_id="job-1",
+        metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)},
+        require_tool_workflow=True,
+        agent=SimpleNamespace(config={}),
+    )
+    runtime = SimpleNamespace(
+        world_index=0,
+        endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8080", protocol="http")},
+        metadata={"observation_mode": "native"},
+        _local_auth_values={},
+        _egress_proxy=proxy,
+    )
+
+    try:
+        with pytest.raises(RuntimeValidationError) as raised:
+            asyncio.run(
+                probe_chat_workflow(
+                    job=job,
+                    source=source,
+                    bundle=bundle,
+                    authoring=authoring,
+                    work_directory=tmp_path,
+                    runtime=runtime,
+                    scenario=scenario,
+                    candidate_hash="cand-1",
+                    bundle_digest="sha256:" + "a" * 64,
+                    secret_values={},
+                    redaction_values={},
+                )
+            )
+    finally:
+        proxy.close()
+
+    error = raised.value
+    assert error.cause is FailureCause.EGRESS_BLOCKED
+    assert error.diagnostics[0].code == EGRESS_BLOCKED
+    assert error.diagnostics[0].domain is FailureDomain.AGENT
+    assert error.failure is not None
+    assert error.failure.code == EGRESS_BLOCKED
+    assert error.failure.domain is FailureDomain.AGENT
+    assert error.failure.stage is HarnessStage.VALIDATING_ENVIRONMENT
+    assert error.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
+    assert error.failure.message == egress_blocked_message(
+        ["html.duckduckgo.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+    )
+    assert_platform_reads(error.failure.model_dump(mode="json"))
+
+
+def test_probe_chat_workflow_keeps_original_failure_with_note_on_text_only_scan(
     tmp_path: Path, monkeypatch
 ) -> None:
     source, bundle, authoring, scenario = _setup_bundle(tmp_path, _workflow_contract())
@@ -423,38 +609,51 @@ def test_probe_chat_workflow_surfaces_egress_blocked_on_tls_eof_from_tool(
         )
 
     error = raised.value
-    assert error.cause is FailureCause.EGRESS_BLOCKED
-    assert error.diagnostics[0].code == EGRESS_BLOCKED
-    assert error.diagnostics[0].domain is FailureDomain.AGENT
-    assert error.failure is not None
-    assert error.failure.code == EGRESS_BLOCKED
-    assert error.failure.domain is FailureDomain.AGENT
-    assert error.failure.stage is HarnessStage.VALIDATING_ENVIRONMENT
-    assert error.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
-    assert error.failure.message == egress_blocked_message(
+    assert error.failure is None
+    assert error.cause is None
+    assert error.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert error.blocked_egress_notes == ("html.duckduckgo.com",)
+    expected_note = egress_blocked_note(
         ["html.duckduckgo.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
     )
-    assert_platform_reads(error.failure.model_dump(mode="json"))
+    assert error.diagnostics[0].redacted_message.split("\n<untrusted_transcript>\n")[0].endswith(
+        expected_note
+    )
+    decision = RepairController().decide(
+        CandidateObservation(
+            candidate_hash="cand-1",
+            phase=RepairPhase.ENVIRONMENT,
+            diagnostics=error.diagnostics,
+        )
+    )
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
 
 
 def test_probe_chat_workflow_surfaces_egress_blocked_from_proxy_when_agent_hides_url(
     tmp_path: Path, monkeypatch
 ) -> None:
     source, bundle, authoring, scenario = _setup_bundle(tmp_path, _workflow_contract())
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
 
     async def fake_conversation(_target, *_args, **_kwargs):
+        proxy.refuse("html.duckduckgo.com", "CONNECT")
         return Transcript(
             exchanges=[
                 Exchange("customer", "Find me a pasta recipe"),
                 Exchange("agent", "Sorry, something went wrong."),
             ],
-            calls=[Call(name="web_search", arguments={"query": "pasta"}, ok=False, error="search failed")],
+            calls=[
+                Call(
+                    name="web_search",
+                    arguments={"query": "pasta"},
+                    ok=False,
+                    error="RequestError('tls handshake eof')",
+                )
+            ],
             ended="finished",
         )
 
     monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_conversation)
-    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
-    proxy.refuse("html.duckduckgo.com", "CONNECT")
     job = SimpleNamespace(
         job_id="job-1",
         metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)},
@@ -492,6 +691,85 @@ def test_probe_chat_workflow_surfaces_egress_blocked_from_proxy_when_agent_hides
     assert raised.value.failure is not None
     assert raised.value.failure.code == EGRESS_BLOCKED
     assert raised.value.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
+
+
+def test_probe_chat_workflow_keeps_unrelated_failure_when_background_host_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source, bundle, authoring, scenario = _setup_bundle(tmp_path, _workflow_contract())
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
+
+    async def fake_conversation(_target, *_args, **_kwargs):
+        proxy.refuse("telemetry.example.com", "CONNECT")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Find me a pasta recipe"),
+                Exchange("agent", "Configuration error."),
+            ],
+            calls=[
+                Call(
+                    name="web_search",
+                    arguments={"query": "pasta"},
+                    ok=False,
+                    error="KeyError: 'SEARCH_API_KEY'",
+                )
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_conversation)
+    job = SimpleNamespace(
+        job_id="job-1",
+        metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)},
+        require_tool_workflow=True,
+        agent=SimpleNamespace(config={}),
+    )
+    runtime = SimpleNamespace(
+        world_index=0,
+        endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8080", protocol="http")},
+        metadata={"observation_mode": "native"},
+        _local_auth_values={},
+        _egress_proxy=proxy,
+    )
+    try:
+        with pytest.raises(RuntimeValidationError) as raised:
+            asyncio.run(
+                probe_chat_workflow(
+                    job=job,
+                    source=source,
+                    bundle=bundle,
+                    authoring=authoring,
+                    work_directory=tmp_path,
+                    runtime=runtime,
+                    scenario=scenario,
+                    candidate_hash="cand-1",
+                    bundle_digest="sha256:" + "a" * 64,
+                    secret_values={},
+                    redaction_values={},
+                )
+            )
+    finally:
+        proxy.close()
+
+    error = raised.value
+    assert error.failure is None
+    assert error.cause is None
+    assert error.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert error.blocked_egress_notes == ("telemetry.example.com",)
+    expected_note = egress_blocked_note(
+        ["telemetry.example.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+    )
+    assert error.diagnostics[0].redacted_message.split("\n<untrusted_transcript>\n")[0].endswith(
+        expected_note
+    )
+    decision = RepairController().decide(
+        CandidateObservation(
+            candidate_hash="cand-1",
+            phase=RepairPhase.ENVIRONMENT,
+            diagnostics=error.diagnostics,
+        )
+    )
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
 
 
 @pytest.mark.parametrize(
@@ -554,11 +832,20 @@ def test_probe_chat_workflow_keeps_old_behavior_for_allowed_or_hostless_failures
     assert raised.value.cause is None
 
 
-def test_probe_chat_ingress_surfaces_egress_blocked_from_http_error_trace(
+def test_probe_chat_ingress_surfaces_egress_blocked_from_proxy_and_notes_text_only(
     tmp_path: Path, monkeypatch
 ) -> None:
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
+    proxy.refuse("stale.example.com", "CONNECT")
+
     class FakeWrapper:
+        def __init__(self, *, trigger_proxy: bool, response_excerpt: str) -> None:
+            self._trigger_proxy = trigger_proxy
+            self._response_excerpt = response_excerpt
+
         async def call(self, _agent_input):
+            if self._trigger_proxy:
+                proxy.refuse("html.duckduckgo.com", "CONNECT")
             return SimpleNamespace(
                 content="",
                 tool_calls=[],
@@ -568,38 +855,87 @@ def test_probe_chat_ingress_surfaces_egress_blocked_from_http_error_trace(
                         "status_code": 500,
                         "failure_stage": "http",
                         "error": "HTTP 500",
-                        "response_excerpt": (
-                            'DDGSException: RequestError("error sending request for url '
-                            '(https://html.duckduckgo.com/html/): tls handshake eof")'
-                        ),
+                        "response_excerpt": self._response_excerpt,
                     }
                 },
             )
 
-    monkeypatch.setattr(
-        "fi.alk.harness.chat_readiness.create_chat_wrapper",
-        lambda *_args, **_kwargs: FakeWrapper(),
-    )
     job = SimpleNamespace(metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)})
+    runtime = SimpleNamespace(endpoints={}, _egress_proxy=proxy)
+    tls_excerpt = (
+        'DDGSException: RequestError("error sending request for url '
+        '(https://html.duckduckgo.com/html/): tls handshake eof")'
+    )
 
-    with pytest.raises(RuntimeValidationError) as raised:
-        asyncio.run(
-            probe_chat_ingress(
-                interface=RuntimeInterface(kind="http", path="/chat", port=8080),
-                endpoint="http://127.0.0.1:8080",
-                authoring=tmp_path,
+    try:
+        # Proxy refuses during the probe + TLS EOF -> confirmed egress_blocked, and stale host cleared.
+        monkeypatch.setattr(
+            "fi.alk.harness.chat_readiness.create_chat_wrapper",
+            lambda *_args, **_kwargs: FakeWrapper(
+                trigger_proxy=True, response_excerpt=tls_excerpt
+            ),
+        )
+        with pytest.raises(RuntimeValidationError) as confirmed:
+            asyncio.run(
+                probe_chat_ingress(
+                    interface=RuntimeInterface(kind="http", path="/chat", port=8080),
+                    endpoint="http://127.0.0.1:8080",
+                    authoring=tmp_path,
+                    candidate_hash="cand-1",
+                    bundle_digest="sha256:" + "a" * 64,
+                    secret_values={},
+                    redaction_values={},
+                    job=job,
+                    runtime=runtime,
+                )
+            )
+        assert confirmed.value.cause is FailureCause.EGRESS_BLOCKED
+        assert confirmed.value.failure is not None
+        assert confirmed.value.failure.code == EGRESS_BLOCKED
+        assert confirmed.value.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
+
+        # Earlier probe's blocked host is cleared at the start of the next probe;
+        # a text-only match keeps the original failure and attaches the host as a note.
+        monkeypatch.setattr(
+            "fi.alk.harness.chat_readiness.create_chat_wrapper",
+            lambda *_args, **_kwargs: FakeWrapper(
+                trigger_proxy=False, response_excerpt=tls_excerpt
+            ),
+        )
+        with pytest.raises(RuntimeValidationError) as text_only:
+            asyncio.run(
+                probe_chat_ingress(
+                    interface=RuntimeInterface(kind="http", path="/chat", port=8080),
+                    endpoint="http://127.0.0.1:8080",
+                    authoring=tmp_path,
+                    candidate_hash="cand-1",
+                    bundle_digest="sha256:" + "a" * 64,
+                    secret_values={},
+                    redaction_values={},
+                    job=job,
+                    runtime=runtime,
+                )
+            )
+        assert text_only.value.failure is None
+        assert text_only.value.cause is None
+        assert text_only.value.diagnostics[0].code == "chat_ingress_failed"
+        assert text_only.value.blocked_egress_notes == ("html.duckduckgo.com",)
+        expected_note = egress_blocked_note(
+            ["html.duckduckgo.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+        )
+        assert text_only.value.diagnostics[0].redacted_message.endswith(
+            "\n" + expected_note
+        )
+        decision = RepairController().decide(
+            CandidateObservation(
                 candidate_hash="cand-1",
-                bundle_digest="sha256:" + "a" * 64,
-                secret_values={},
-                redaction_values={},
-                job=job,
+                phase=RepairPhase.ENVIRONMENT,
+                diagnostics=text_only.value.diagnostics,
             )
         )
-
-    assert raised.value.cause is FailureCause.EGRESS_BLOCKED
-    assert raised.value.failure is not None
-    assert raised.value.failure.code == EGRESS_BLOCKED
-    assert raised.value.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
+        assert decision.action is RepairAction.PATCH_ENVIRONMENT
+    finally:
+        proxy.close()
 
 
 def test_hosted_authoring_entrypoint_writes_failure_file_and_cause_on_egress_blocked(
@@ -667,85 +1003,191 @@ def test_executor_and_failure_record_preserve_egress_blocked_failure(tmp_path: P
     assert recorded["message"] == failure.message
 
 
-def test_validate_once_detects_blocked_host_from_retained_process_logs(
+def test_validate_once_confirms_proxy_blocked_host_and_notes_text_only_and_unrelated_failures(
     tmp_path: Path, monkeypatch
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    authoring = tmp_path / "authoring"
-    authoring.mkdir()
-    secrets = tmp_path / "secrets.json"
-    secrets.write_text("{}", encoding="utf-8")
-    (authoring / "contract.json").write_text(
-        _workflow_contract().model_dump_json(), encoding="utf-8"
-    )
-    process_logs = authoring / "generic-harness" / "process-logs"
+    def _run_validate_once_case(
+        case_dir: Path,
+        *,
+        proxy_hosts: tuple[str, ...],
+        log_text: str,
+        provision_detail: str = "agent exited 1",
+    ) -> tuple[RuntimeValidationError, int]:
+        source = case_dir / "source"
+        source.mkdir()
+        authoring = case_dir / "authoring"
+        authoring.mkdir()
+        secrets = case_dir / "secrets.json"
+        secrets.write_text("{}", encoding="utf-8")
+        (authoring / "contract.json").write_text(
+            _workflow_contract().model_dump_json(), encoding="utf-8"
+        )
+        process_logs = authoring / "generic-harness" / "process-logs"
+        cleared_calls = 0
 
-    class FakeProvider:
-        async def provision(self, *_args, **_kwargs):
-            raise ProcessRuntimeError("spawn", "spawn_failed", "agent exited 1", process="agent")
+        class FakeProvider:
+            def __init__(self) -> None:
+                self._blocked: tuple[str, ...] = ("stale.example.com",)
 
-        async def close(self, *, work_directory):
-            del work_directory
-            process_logs.mkdir(parents=True, exist_ok=True)
-            (process_logs / "worlds-w0-agent-0123456789abcdef0123456789abcdef.log").write_text(
-                'ddgs.exceptions.DDGSException: RequestError("error sending request for url '
-                '(https://html.duckduckgo.com/html/): tls handshake eof")\n',
-                encoding="utf-8",
-            )
+            def clear_blocked_egress_hosts(self, world_index=None) -> None:
+                nonlocal cleared_calls
+                del world_index
+                cleared_calls += 1
+                self._blocked = ()
 
-        def blocked_egress_hosts(self):
-            return ()
+            async def provision(self, *_args, **_kwargs):
+                self._blocked = proxy_hosts
+                raise ProcessRuntimeError(
+                    "spawn", "spawn_failed", provision_detail, process="agent"
+                )
 
-    monkeypatch.setattr(
-        "fi.alk.harness.bundle_author_v2.author_bundle_v2",
-        lambda **_kwargs: SimpleNamespace(
-            digest="sha256:" + "a" * 64,
-            runtime=SimpleNamespace(kind=None, control_service="agent", evidence_seam=None),
-        ),
-    )
-    monkeypatch.setattr("fi.alk.harness.process_preflight.preflight_bundle", lambda *_a, **_k: None)
-    monkeypatch.setattr(validation, "_runtime_provider", lambda *_a, **_k: FakeProvider())
-    monkeypatch.setattr("fi.alk.harness.hosted_compose_bootstrap.initialize_hosted_compose", lambda *_a: None)
-    monkeypatch.setattr("fi.alk.harness.pre_run.refresh_stale", lambda *_a: asyncio.sleep(0))
+            async def close(self, *, work_directory):
+                del work_directory
+                process_logs.mkdir(parents=True, exist_ok=True)
+                (
+                    process_logs
+                    / "worlds-w0-agent-0123456789abcdef0123456789abcdef.log"
+                ).write_text(log_text, encoding="utf-8")
 
-    job = SimpleNamespace(
-        job_id="job-1",
-        seed=1,
-        scenario_count=1,
-        require_tool_workflow=False,
-        agent=SimpleNamespace(connector="auto", mode=None, secret_refs={}),
-        source=SimpleNamespace(kind=None),
-        runtime=SimpleNamespace(cpu_units=1, memory_mb=512),
-        metadata={
-            "generic_harness_v1": True,
-            "egress_allowed_hosts": list(_BASE_ALLOWLIST),
-        },
-    )
+            def blocked_egress_hosts(self):
+                return self._blocked
 
-    with pytest.raises(RuntimeValidationError) as raised:
-        asyncio.run(
-            validation.validate_once(
-                job,
-                source,
-                authoring,
-                secrets_path=secrets,
-                local_runtime=True,
-                readiness_only=True,
-            )
+        monkeypatch.setattr(
+            "fi.alk.harness.bundle_author_v2.author_bundle_v2",
+            lambda **_kwargs: SimpleNamespace(
+                digest="sha256:" + "a" * 64,
+                runtime=SimpleNamespace(
+                    kind=None, control_service="agent", evidence_seam=None
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            "fi.alk.harness.process_preflight.preflight_bundle", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(
+            validation, "_runtime_provider", lambda *_a, **_k: FakeProvider()
+        )
+        monkeypatch.setattr(
+            "fi.alk.harness.hosted_compose_bootstrap.initialize_hosted_compose",
+            lambda *_a: None,
+        )
+        monkeypatch.setattr(
+            "fi.alk.harness.pre_run.refresh_stale", lambda *_a: asyncio.sleep(0)
         )
 
-    assert raised.value.cause is FailureCause.EGRESS_BLOCKED
-    assert raised.value.failure is not None
-    assert raised.value.failure.code == EGRESS_BLOCKED
-    assert raised.value.failure.domain is FailureDomain.AGENT
-    assert raised.value.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
+        job = SimpleNamespace(
+            job_id="job-1",
+            seed=1,
+            scenario_count=1,
+            require_tool_workflow=False,
+            agent=SimpleNamespace(connector="auto", mode=None, secret_refs={}),
+            source=SimpleNamespace(kind=None),
+            runtime=SimpleNamespace(cpu_units=1, memory_mb=512),
+            metadata={
+                "generic_harness_v1": True,
+                "egress_allowed_hosts": list(_BASE_ALLOWLIST),
+            },
+        )
+        with pytest.raises(RuntimeValidationError) as raised:
+            asyncio.run(
+                validation.validate_once(
+                    job,
+                    source,
+                    authoring,
+                    secrets_path=secrets,
+                    local_runtime=True,
+                    readiness_only=True,
+                )
+            )
+        return raised.value, cleared_calls
+
+    tls_log = (
+        'ddgs.exceptions.DDGSException: RequestError("error sending request for url '
+        '(https://html.duckduckgo.com/html/): tls handshake eof")\n'
+    )
+
+    # 1. Proxy refused the host AND retained logs show TLS EOF -> confirmed egress_blocked.
+    confirmed_dir = tmp_path / "confirmed"
+    confirmed_dir.mkdir()
+    confirmed, cleared = _run_validate_once_case(
+        confirmed_dir,
+        proxy_hosts=("html.duckduckgo.com",),
+        log_text=tls_log,
+    )
+    assert cleared == 1
+    assert confirmed.cause is FailureCause.EGRESS_BLOCKED
+    assert confirmed.failure is not None
+    assert confirmed.failure.code == EGRESS_BLOCKED
+    assert confirmed.failure.domain is FailureDomain.AGENT
+    assert confirmed.failure.details == {"blocked_hosts": ["html.duckduckgo.com"]}
+
+    # 2. Text scan only (no proxy refusal) -> original runtime failure survives with a note.
+    text_only_dir = tmp_path / "text_only"
+    text_only_dir.mkdir()
+    text_only, cleared = _run_validate_once_case(
+        text_only_dir,
+        proxy_hosts=(),
+        log_text=tls_log,
+    )
+    assert cleared == 1
+    assert text_only.phase == "runtime"
+    assert text_only.cause is None
+    assert text_only.failure is None
+    assert text_only.blocked_egress_notes == ("html.duckduckgo.com",)
+    assert str(text_only).endswith(
+        "\n"
+        + egress_blocked_note(
+            ["html.duckduckgo.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+        )
+    )
+    text_only_diag = _fallback_diagnostic(text_only)
+    assert text_only_diag.code == "generated_runtime_plan_invalid"
+    text_only_decision = RepairController().decide(
+        CandidateObservation(
+            candidate_hash="cand-1",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(text_only_diag,),
+        )
+    )
+    assert text_only_decision.action is RepairAction.PATCH_ENVIRONMENT
+
+    # 3. Background refused host + unrelated failure (missing env var) -> original failure survives
+    #    with unchanged phase, fallback diagnostic, and repair path; blocked host is only a note.
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir()
+    unrelated, cleared = _run_validate_once_case(
+        unrelated_dir,
+        proxy_hosts=("telemetry.example.com",),
+        log_text="KeyError: 'REQUIRED_FEATURE_FLAG'\n",
+        provision_detail="agent exited 1: missing env var REQUIRED_FEATURE_FLAG",
+    )
+    assert cleared == 1
+    assert unrelated.phase == "runtime"
+    assert unrelated.cause is None
+    assert unrelated.failure is None
+    assert unrelated.blocked_egress_notes == ("telemetry.example.com",)
+    assert str(unrelated).endswith(
+        "\n"
+        + egress_blocked_note(
+            ["telemetry.example.com"], stage=HarnessStage.VALIDATING_ENVIRONMENT
+        )
+    )
+    unrelated_diag = _fallback_diagnostic(unrelated)
+    assert unrelated_diag.code == "generated_runtime_plan_invalid"
+    unrelated_decision = RepairController().decide(
+        CandidateObservation(
+            candidate_hash="cand-1",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(unrelated_diag,),
+        )
+    )
+    assert unrelated_decision.action is RepairAction.PATCH_ENVIRONMENT
 
 
-# --- Hosted runs: chat call runner, scheduler receipt, and entrypoint provisioning ----------
+# --- Hosted runs: chat/voice call runners, scheduler receipt, and entrypoint provisioning ---
 
 
-def test_hosted_chat_call_runner_surfaces_egress_blocked_on_failed_call_and_unmeasured_trial(
+def test_hosted_chat_call_runner_confirms_proxy_block_notes_text_only_and_preserves_unrelated_failure(
     tmp_path: Path, monkeypatch
 ) -> None:
     from fi.alk.harness.call_runner import CallRunnerContext
@@ -762,20 +1204,6 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_failed_call_and_unme
         async def upload_artifact(self, *_args, **_kwargs):
             return "art-1"
 
-    async def aborted_conversation(*_args, **_kwargs):
-        raise HTTPCallFailure(
-            {
-                "success": False,
-                "status_code": 500,
-                "error": "HTTP 500",
-                "response_excerpt": (
-                    'RequestError("error sending request for url '
-                    '(https://html.duckduckgo.com/html/): tls handshake eof")'
-                ),
-            }
-        )
-
-    monkeypatch.setattr(chat_call_runner, "_drive_conversation", aborted_conversation)
     context = CallRunnerContext(
         job=job,
         bundle_dir=bundle,
@@ -786,21 +1214,116 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_failed_call_and_unme
         source_directory=source,
     )
     runner = chat_call_runner.HostedChatCallRunner(FakeUploader(), context)
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
+    proxy.refuse("stale.example.com", "CONNECT")
     runtime = SimpleNamespace(
         world_index=0,
         endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8080", protocol="http")},
         metadata={"observation_mode": "native"},
         _local_auth_values={},
+        _egress_proxy=proxy,
     )
 
-    with pytest.raises(CallAborted) as raised:
-        asyncio.run(runner.run(scenario, runtime))
+    try:
+        # 1. Proxy refuses during the trial + TLS EOF -> confirmed egress_blocked; stale host cleared.
+        async def confirmed_conversation(*_args, **_kwargs):
+            proxy.refuse("html.duckduckgo.com", "CONNECT")
+            raise HTTPCallFailure(
+                {
+                    "success": False,
+                    "status_code": 500,
+                    "error": "HTTP 500",
+                    "response_excerpt": (
+                        'RequestError("error sending request for url '
+                        '(https://html.duckduckgo.com/html/): tls handshake eof")'
+                    ),
+                }
+            )
 
-    assert raised.value.code == EGRESS_BLOCKED
-    assert raised.value.blocked_hosts == ("html.duckduckgo.com",)
-    assert str(raised.value) == egress_blocked_message(
-        ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
-    )
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", confirmed_conversation)
+        with pytest.raises(CallAborted) as confirmed:
+            asyncio.run(runner.run(scenario, runtime))
+
+        assert confirmed.value.code == EGRESS_BLOCKED
+        assert confirmed.value.blocked_hosts == ("html.duckduckgo.com",)
+        assert str(confirmed.value) == egress_blocked_message(
+            ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+        )
+
+        # 2. Next trial clears proxy history: hostless TLS EOF does NOT blame html.duckduckgo.com.
+        async def hostless_next_trial(*_args, **_kwargs):
+            raise HTTPCallFailure(
+                {
+                    "success": False,
+                    "status_code": 500,
+                    "error": "HTTP 500",
+                    "response_excerpt": "RequestError('tls handshake eof')",
+                }
+            )
+
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", hostless_next_trial)
+        with pytest.raises(CallAborted) as cleared_trial:
+            asyncio.run(runner.run(scenario, runtime))
+
+        assert cleared_trial.value.code == "target_agent_failed"
+        assert cleared_trial.value.blocked_hosts == ()
+        assert cleared_trial.value.blocked_egress_notes == ()
+
+        # 3. Text-only match (no proxy refusal) -> keeps target_agent_failed with a note.
+        async def text_only_conversation(*_args, **_kwargs):
+            raise HTTPCallFailure(
+                {
+                    "success": False,
+                    "status_code": 500,
+                    "error": "HTTP 500",
+                    "response_excerpt": (
+                        'RequestError("error sending request for url '
+                        '(https://html.duckduckgo.com/html/): tls handshake eof")'
+                    ),
+                }
+            )
+
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", text_only_conversation)
+        with pytest.raises(CallAborted) as text_only:
+            asyncio.run(runner.run(scenario, runtime))
+
+        assert text_only.value.code == "target_agent_failed"
+        assert text_only.value.blocked_hosts == ()
+        assert text_only.value.blocked_egress_notes == ("html.duckduckgo.com",)
+        assert str(text_only.value).endswith(
+            "\n"
+            + egress_blocked_note(["html.duckduckgo.com"], stage=HarnessStage.RUNNING)
+        )
+
+        # 4. Background refused host + unrelated retryable 503 failure -> preserves call_failed
+        #    (retryable) with the blocked host only as a note.
+        async def background_refusal_unrelated_503(*_args, **_kwargs):
+            proxy.refuse("telemetry.example.com", "CONNECT")
+            raise HTTPCallFailure(
+                {
+                    "success": False,
+                    "status_code": 503,
+                    "error": "HTTP 503",
+                    "response_excerpt": "service temporarily overloaded",
+                }
+            )
+
+        monkeypatch.setattr(
+            chat_call_runner, "_drive_conversation", background_refusal_unrelated_503
+        )
+        with pytest.raises(CallAborted) as unrelated:
+            asyncio.run(runner.run(scenario, runtime))
+
+        assert unrelated.value.code == "call_failed"
+        assert _is_retryable(unrelated.value.code) is True
+        assert unrelated.value.blocked_hosts == ()
+        assert unrelated.value.blocked_egress_notes == ("telemetry.example.com",)
+        assert str(unrelated.value).endswith(
+            "\n"
+            + egress_blocked_note(["telemetry.example.com"], stage=HarnessStage.RUNNING)
+        )
+    finally:
+        proxy.close()
 
 
 @pytest.mark.parametrize(
@@ -862,7 +1385,7 @@ def test_hosted_chat_call_runner_keeps_target_agent_failed_for_allowed_or_hostle
     assert raised.value.blocked_hosts == ()
 
 
-def test_hosted_chat_call_runner_surfaces_egress_blocked_on_unmeasured_evidence_incomplete(
+def test_hosted_chat_call_runner_unmeasured_trial_confirms_proxy_and_notes_unconfirmed(
     tmp_path: Path, monkeypatch
 ) -> None:
     from fi.alk.harness.call_runner import CallRunnerContext
@@ -878,27 +1401,6 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_unmeasured_evidence_
         async def upload_artifact(self, *_args, **_kwargs):
             return "art-1"
 
-    async def unmeasured_conversation(*_args, **_kwargs):
-        return Transcript(
-            exchanges=[
-                Exchange("customer", "Find a pasta recipe"),
-                Exchange("agent", "I could not complete the search."),
-            ],
-            calls=[
-                Call(
-                    name="web_search",
-                    arguments={"query": "pasta"},
-                    ok=False,
-                    error=(
-                        'ddgs.exceptions.DDGSException: RequestError("error sending request '
-                        'for url (https://html.duckduckgo.com/html/): tls handshake eof")'
-                    ),
-                )
-            ],
-            ended="finished",
-        )
-
-    monkeypatch.setattr(chat_call_runner, "_drive_conversation", unmeasured_conversation)
     monkeypatch.setattr(
         chat_call_runner,
         "chat_door",
@@ -914,6 +1416,7 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_unmeasured_evidence_
         source_directory=source,
     )
     runner = chat_call_runner.HostedChatCallRunner(FakeUploader(), context)
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
     runtime = SimpleNamespace(
         world_index=0,
         endpoints={
@@ -922,16 +1425,272 @@ def test_hosted_chat_call_runner_surfaces_egress_blocked_on_unmeasured_evidence_
         },
         metadata={"observation_mode": "native"},
         _local_auth_values={},
+        _egress_proxy=proxy,
     )
 
-    with pytest.raises(CallAborted) as raised:
-        asyncio.run(runner.run(scenario, runtime))
+    try:
+        # 1. Proxy refuses during trial + tool TLS EOF -> confirmed egress_blocked.
+        async def confirmed_unmeasured(*_args, **_kwargs):
+            proxy.refuse("html.duckduckgo.com", "CONNECT")
+            return Transcript(
+                exchanges=[
+                    Exchange("customer", "Find a pasta recipe"),
+                    Exchange("agent", "I could not complete the search."),
+                ],
+                calls=[
+                    Call(
+                        name="web_search",
+                        arguments={"query": "pasta"},
+                        ok=False,
+                        error=(
+                            'ddgs.exceptions.DDGSException: RequestError("error sending request '
+                            'for url (https://html.duckduckgo.com/html/): tls handshake eof")'
+                        ),
+                    )
+                ],
+                ended="finished",
+            )
 
-    assert raised.value.code == EGRESS_BLOCKED
-    assert raised.value.blocked_hosts == ("html.duckduckgo.com",)
-    assert str(raised.value) == egress_blocked_message(
-        ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", confirmed_unmeasured)
+        with pytest.raises(CallAborted) as raised:
+            asyncio.run(runner.run(scenario, runtime))
+
+        assert raised.value.code == EGRESS_BLOCKED
+        assert raised.value.blocked_hosts == ("html.duckduckgo.com",)
+        assert str(raised.value) == egress_blocked_message(
+            ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+        )
+
+        # 2. Text-only match on unmeasured trial (no proxy refusal) -> outcome survives with note.
+        async def text_only_unmeasured(*_args, **_kwargs):
+            return Transcript(
+                exchanges=[
+                    Exchange("customer", "Find a pasta recipe"),
+                    Exchange("agent", "I could not complete the search."),
+                ],
+                calls=[
+                    Call(
+                        name="web_search",
+                        arguments={"query": "pasta"},
+                        ok=False,
+                        error=(
+                            'ddgs.exceptions.DDGSException: RequestError("error sending request '
+                            'for url (https://html.duckduckgo.com/html/): tls handshake eof")'
+                        ),
+                    )
+                ],
+                ended="finished",
+            )
+
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", text_only_unmeasured)
+        text_only_outcome = asyncio.run(runner.run(scenario, runtime))
+        assert text_only_outcome.unmeasured
+        assert text_only_outcome.blocked_egress_notes == ("html.duckduckgo.com",)
+
+        # 3. Background refused host + unrelated unmeasured trial -> outcome survives with note.
+        async def background_refusal_unmeasured(*_args, **_kwargs):
+            proxy.refuse("telemetry.example.com", "CONNECT")
+            return Transcript(
+                exchanges=[
+                    Exchange("customer", "Find a pasta recipe"),
+                    Exchange("agent", "Configuration missing."),
+                ],
+                calls=[
+                    Call(
+                        name="web_search",
+                        arguments={"query": "pasta"},
+                        ok=False,
+                        error="KeyError: 'SEARCH_API_KEY'",
+                    )
+                ],
+                ended="finished",
+            )
+
+        monkeypatch.setattr(
+            chat_call_runner, "_drive_conversation", background_refusal_unmeasured
+        )
+        background_outcome = asyncio.run(runner.run(scenario, runtime))
+        assert background_outcome.unmeasured
+        assert background_outcome.blocked_egress_notes == ("telemetry.example.com",)
+    finally:
+        proxy.close()
+
+
+def test_voice_call_runner_preserves_unrelated_failure_and_clears_blocked_between_trials(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from fi.alk.harness.bundle_v2 import EvidenceSeam
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.simulate.artifacts import ArtifactManifest
+    from fi.simulate.runtime.failures import FailureStage, SimulationFailure
+    from fi.simulate.runtime.report import SimulationReport, SimulationTestCaseResult
+    from fi.simulate.runtime.run import RunStatus
+    from fi.simulate.runtime.run import TestCaseStatus as CaseStatus
+    from fi.simulate.simulation.models import Persona as SimPersona
+    from fi.simulate.simulation.models import TestCaseResult as SimTestCaseResult
+
+    bundle_dir = tmp_path / "bundle"
+    scenario_dir = bundle_dir / "scenarios" / "search_recipe"
+    scenario_dir.mkdir(parents=True)
+    (scenario_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "search_recipe",
+                "scenario_id": "sc-1",
+                "sub_goals": [],
+                "instruction": "Find a pasta recipe.",
+                "persona": None,
+                "fixture": {},
+                "tests": "",
+            }
+        ),
+        encoding="utf-8",
     )
+    job = HarnessJob(
+        job_id="job-1",
+        run_id="run-1",
+        execution="hosted",
+        source={
+            "kind": "github",
+            "visibility": "public",
+            "repository": "acme/agent",
+            "commit_sha": "a" * 40,
+        },
+        runtime={"isolation": "dedicated_vm"},
+        agent={
+            "connector": "livekit",
+            "config": {call_runner.LIVEKIT_URL_CONFIG_KEY: "wss://example.livekit.cloud"},
+        },
+        metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)},
+    )
+    context = call_runner.CallRunnerContext(
+        job=job,
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=EvidenceSeam.HTTP_TOOL,
+        target_provider_secret_values={
+            "LIVEKIT_API_KEY": "lk-key",
+            "LIVEKIT_API_SECRET": "lk-secret",
+            "DEEPGRAM_API_KEY": "dg-key",
+            "GEMINI_API_KEY": "gm-key",
+        },
+        attempt_number=1,
+        simulator_provider_secret_values={
+            "SIMULATOR_LIVEKIT_URL": "wss://platform-livekit.example",
+            "SIMULATOR_LIVEKIT_API_KEY": "platform-livekit-key",
+            "SIMULATOR_LIVEKIT_API_SECRET": "platform-livekit-secret",
+            "SIMULATOR_DEEPGRAM_API_KEY": "dg-key",
+            "SIMULATOR_GEMINI_API_KEY": "gm-key",
+        },
+    )
+
+    class FakeAdapter:
+        async def upload_artifact(self, *_args, **_kwargs):
+            return "art-1"
+
+    def _failed_report(code: str, message: str) -> SimulationReport:
+        now = datetime.now(timezone.utc)
+        persona = SimPersona(persona={"name": "customer"}, situation="s", outcome="o")
+        return SimulationReport(
+            run_id="sim-run-1",
+            spec_hash="hash",
+            status=RunStatus.FAILED,
+            started_at=now,
+            ended_at=now + timedelta(seconds=5),
+            test_cases=[
+                SimulationTestCaseResult(
+                    test_case_id="tc-1",
+                    status=CaseStatus.FAILED,
+                    persona=persona,
+                    result=SimTestCaseResult(
+                        persona=persona,
+                        transcript="user: hi",
+                        messages=[{"role": "user", "content": "hi"}],
+                        metadata={},
+                    ),
+                    failure=SimulationFailure(
+                        stage=FailureStage.RUNNING,
+                        code=code,
+                        message=message,
+                    ),
+                    started_at=now,
+                    ended_at=now + timedelta(seconds=5),
+                )
+            ],
+            artifacts=ArtifactManifest(run_id="sim-run-1"),
+        )
+
+    scenario = SimpleNamespace(scenario_key="search_recipe", scenario_id="sc-1")
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={"livekit_agent_name": "agent-w0"},
+    )
+    runtime._egress_proxy = proxy
+
+    try:
+        # 1. Refused background host + unrelated failure -> original retryable call_failed survives
+        #    with the blocked host only as a note.
+        async def place_unrelated(_spec):
+            proxy.refuse("telemetry.example.com", "CONNECT")
+            return _failed_report("livekit_disconnect", "agent crashed: missing env var")
+
+        runner = call_runner.CallRunnerImpl(
+            FakeAdapter(), context, place_call=place_unrelated
+        )
+        with pytest.raises(CallAborted) as unrelated:
+            asyncio.run(runner.run(scenario, runtime))
+
+        assert unrelated.value.code == "call_failed"
+        assert _is_retryable(unrelated.value.code) is True
+        assert unrelated.value.blocked_hosts == ()
+        assert unrelated.value.blocked_egress_notes == ("telemetry.example.com",)
+        assert str(unrelated.value) == append_egress_blocked_note(
+            "voice_call_not_completed: failed: agent crashed: missing env var",
+            ["telemetry.example.com"],
+            stage=HarnessStage.RUNNING,
+        )
+
+        # 2. Next trial clears earlier proxy refusal before dialing: hostless TLS EOF does not
+        #    blame telemetry.example.com from trial 1.
+        async def place_hostless_tls(_spec):
+            return _failed_report("livekit_disconnect", "RequestError('tls handshake eof')")
+
+        runner_cleared = call_runner.CallRunnerImpl(
+            FakeAdapter(), context, place_call=place_hostless_tls
+        )
+        with pytest.raises(CallAborted) as cleared_trial:
+            asyncio.run(runner_cleared.run(scenario, runtime))
+
+        assert cleared_trial.value.code == "call_failed"
+        assert cleared_trial.value.blocked_hosts == ()
+        assert cleared_trial.value.blocked_egress_notes == ()
+
+        # 3. Proxy refusal during the call + network error -> confirmed egress_blocked.
+        async def place_confirmed(_spec):
+            proxy.refuse("html.duckduckgo.com", "CONNECT")
+            return _failed_report("livekit_disconnect", "RequestError('tls handshake eof')")
+
+        runner_confirmed = call_runner.CallRunnerImpl(
+            FakeAdapter(), context, place_call=place_confirmed
+        )
+        with pytest.raises(CallAborted) as confirmed:
+            asyncio.run(runner_confirmed.run(scenario, runtime))
+
+        assert confirmed.value.code == EGRESS_BLOCKED
+        assert confirmed.value.blocked_hosts == ("html.duckduckgo.com",)
+        assert str(confirmed.value) == egress_blocked_message(
+            ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
+        )
+    finally:
+        proxy.close()
 
 
 def test_hosted_scheduler_emits_non_retryable_agent_receipt_for_egress_blocked() -> None:
@@ -1038,154 +1797,328 @@ def test_hosted_scheduler_emits_non_retryable_agent_receipt_for_egress_blocked()
     assert wire["failure"]["domain"] == FailureDomain.AGENT.value
 
 
-def test_hosted_entrypoint_surfaces_egress_blocked_when_provision_fails(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from fi.alk.harness.job import HarnessJob
+def test_hosted_scheduler_retries_unrelated_failure_with_egress_note() -> None:
+    proxy = EgressProxy(list(_BASE_ALLOWLIST), log=None)
+    proxy.refuse("stale.example.com", "CONNECT")
 
-    source = tmp_path / "source"
-    source.mkdir()
-    output = tmp_path / "artifacts"
-    output.mkdir()
-    job_path = tmp_path / "job.json"
-    job = HarnessJob(
-        job_id="job-1",
-        run_id="run-1",
-        execution="hosted",
-        source={
-            "kind": "github",
-            "visibility": "public",
-            "repository": "acme/agent",
-            "commit_sha": "a" * 40,
-        },
-        runtime={"isolation": "dedicated_vm"},
-        agent={"connector": "auto"},
-        metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)},
-    )
-    job_path.write_text(job.model_dump_json(), encoding="utf-8")
+    class FakePool:
+        effective_size = 1
+        fenced = None
 
-    terminal_events: list[dict] = []
+        async def lease(self, **_kwargs):
+            return 0, SimpleNamespace(world_index=0, _egress_proxy=proxy)
 
-    class FakeAdapter:
-        is_fenced = False
-        terminal_undelivered = False
-
-        def configure_artifacts(self, *_args):
+        def call_file(self, _world_index):
             return None
 
-        def set_certification_metadata(self, *_args):
+        async def release(self, _world_index, **_kwargs):
             return None
 
-        def stage_changed(self, *_args):
+        async def mark_unhealthy(self, *_args, **_kwargs):
             return None
 
-        async def aflush_events(self):
+    class FakeWorldFactory:
+        async def create(self, _runtime, **_kwargs):
+            return SimpleNamespace(read_only=lambda: SimpleNamespace())
+
+    class RetriedUnrelatedRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_blocked_at_start: list[tuple[str, ...]] = []
+
+        async def run(self, _scenario, runtime, **_kwargs):
+            self.calls += 1
+            self.seen_blocked_at_start.append(runtime._egress_proxy.blocked_hosts())
+            proxy.refuse("telemetry.example.com", "CONNECT")
+            raise CallAborted(
+                append_egress_blocked_note(
+                    "transient upstream 503",
+                    ["telemetry.example.com"],
+                    stage=HarnessStage.RUNNING,
+                ),
+                code="call_failed",
+                blocked_egress_notes=("telemetry.example.com",),
+            )
+
+    receipts = []
+    retries = []
+
+    class FakeOutbound:
+        async def scenario_started(self, **_kwargs):
+            return None
+
+        async def scenario_retried(self, **kwargs):
+            retries.append(kwargs)
+
+        async def world_unhealthy(self, **_kwargs):
             return None
 
         async def log(self, **_kwargs):
             return None
 
-        async def ensure_terminal_artifacts(self, **_kwargs):
-            return None
+        async def receipt(self, receipt):
+            receipts.append(receipt)
 
-        async def emit_terminal(self, **kwargs):
-            terminal_events.append(kwargs)
+    scenario = SimpleNamespace(
+        scenario_key="search_recipe",
+        scenario_id="sc-1",
+        setup=lambda _world: None,
+        ready=lambda _world: True,
+        sub_goals=(),
+        requires_tool_evidence=False,
+    )
+    runner = RetriedUnrelatedRunner()
+    scheduler = HostedScheduler(
+        pool=FakePool(),
+        world_factory=FakeWorldFactory(),
+        call_runner=runner,
+        outbound=FakeOutbound(),
+        job_seed=1,
+    )
+    try:
+        asyncio.run(scheduler.run([scenario]))
+    finally:
+        proxy.close()
 
-        async def flush_terminal(self, **_kwargs):
-            return None
+    assert runner.seen_blocked_at_start == [(), ()]
+    assert runner.calls == 2
+    assert len(retries) == 1
+    assert len(receipts) == 1
+    receipt = receipts[0]
+    assert receipt.status == "errored"
+    assert receipt.failure is not None
+    assert receipt.failure.code == "call_failed"
+    assert receipt.failure.domain == FailureDomain.INFRASTRUCTURE.value
+    assert receipt.failure.details == {"blocked_egress_notes": ["telemetry.example.com"]}
+    assert receipt.failure.message == append_egress_blocked_note(
+        "transient upstream 503",
+        ["telemetry.example.com"],
+        stage=HarnessStage.RUNNING,
+    )
 
-        def arm_flush_window(self):
-            return None
 
-        def best_effort_deadline(self):
-            return None
-
-        def deadline(self):
-            return 0.0
-
-        async def drain(self, **_kwargs):
-            return False
-
-    class FakeProvider:
-        async def provision(self, *_args, **_kwargs):
-            raise ProcessRuntimeError(
-                "spawn",
-                "spawn_failed",
-                'agent exited 1; last output: RequestError("error sending request for url '
-                '(https://html.duckduckgo.com/html/): tls handshake eof")',
-                process="agent",
-                domain=FailureDomain.AGENT,
-            )
-
-        async def close(self, **_kwargs):
-            return None
-
-        def blocked_egress_hosts(self):
-            return ()
-
-    class FakeBundleSource:
-        def load(self, *_args, **_kwargs):
-            bundle_dir = tmp_path / "bundle"
-            bundle_dir.mkdir(exist_ok=True)
-            manifest = SimpleNamespace(
-                digest="sha256:" + "a" * 64,
-                metadata={},
-                runtime=SimpleNamespace(kind=None, evidence_seam=None),
-                provenance=SimpleNamespace(source_digest="sha256:" + "b" * 64),
-            )
-            return manifest, bundle_dir
-
+def test_hosted_entrypoint_confirms_proxy_block_notes_text_only_and_preserves_unrelated_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
     from datetime import datetime, timedelta, timezone
 
-    from fi.alk.harness.outbound import CAPABILITIES_SCHEMA_VERSION, HostedCapabilities, HostedEndpoints
-
-    caps = HostedCapabilities(
-        schema_version=CAPABILITIES_SCHEMA_VERSION,
-        job_id="job-1",
-        attempt_id="att-1",
-        attempt_number=1,
-        fence="fence-1",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-        token="tok-1",
-        endpoints=HostedEndpoints(
-            events="https://platform.example.test/events/",
-            results="https://platform.example.test/results/",
-            artifacts="https://platform.example.test/artifacts/",
-            scenarios="https://platform.example.test/scenarios/",
-        ),
-    )
-    deps = hosted_entrypoint.HostedEntrypointDeps(
-        load_capabilities=lambda: caps,
-        build_transport=lambda: SimpleNamespace(
-            request=lambda *_a, **_k: SimpleNamespace(status_code=200, body=b"{}")
-        ),
-        build_provider=lambda *_a, **_k: FakeProvider(),
-        bundle_source=FakeBundleSource(),
-        secrets_path=tmp_path / "missing-secrets.json",
-        simulator_secrets_path=tmp_path / "missing-simulator-secrets.json",
-        cancel_path=tmp_path / "cancel",
-        install_sigterm_handler=lambda _state: (lambda: None),
-    )
-    monkeypatch.setattr(hosted_entrypoint, "OutboundAdapter", lambda *_a, **_k: FakeAdapter())
-    monkeypatch.setattr(hosted_entrypoint, "initialize_hosted_compose", lambda *_a: None)
-    monkeypatch.setattr(hosted_entrypoint, "preflight_bundle", lambda *_a, **_k: None)
-    monkeypatch.setattr(hosted_entrypoint, "close_actor_files", lambda *_a: None)
-    monkeypatch.setattr(hosted_entrypoint.observability, "begin", lambda *_a, **_k: None)
-    monkeypatch.setattr(hosted_entrypoint.observability, "end", lambda *_a, **_k: None)
-
-    exit_code = asyncio.run(
-        hosted_entrypoint.run_job(job_path, source, output, deps=deps)
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.outbound import (
+        CAPABILITIES_SCHEMA_VERSION,
+        HostedCapabilities,
+        HostedEndpoints,
     )
 
-    assert exit_code == hosted_entrypoint.EXIT_OK
-    assert len(terminal_events) == 1
-    failure = terminal_events[0]["failure"]
-    assert_platform_reads(failure)
-    assert failure["code"] == EGRESS_BLOCKED
-    assert failure["domain"] == FailureDomain.AGENT.value
-    assert failure["stage"] == HarnessStage.BUILDING_ENVIRONMENT.value
-    assert failure["retryable"] is False
-    assert failure["details"] == {"blocked_hosts": ["html.duckduckgo.com"]}
-    assert failure["message"] == egress_blocked_message(
+    def _run_provision_failure_case(
+        case_dir: Path,
+        *,
+        error: ProcessRuntimeError,
+        proxy_hosts: tuple[str, ...],
+    ) -> dict:
+        source = case_dir / "source"
+        source.mkdir()
+        output = case_dir / "artifacts"
+        output.mkdir()
+        job_path = case_dir / "job.json"
+        job = HarnessJob(
+            job_id="job-1",
+            run_id="run-1",
+            execution="hosted",
+            source={
+                "kind": "github",
+                "visibility": "public",
+                "repository": "acme/agent",
+                "commit_sha": "a" * 40,
+            },
+            runtime={"isolation": "dedicated_vm"},
+            agent={"connector": "auto"},
+            metadata={"egress_allowed_hosts": list(_BASE_ALLOWLIST)},
+        )
+        job_path.write_text(job.model_dump_json(), encoding="utf-8")
+
+        terminal_events: list[dict] = []
+
+        class FakeAdapter:
+            is_fenced = False
+            terminal_undelivered = False
+
+            def configure_artifacts(self, *_args):
+                return None
+
+            def set_certification_metadata(self, *_args):
+                return None
+
+            def stage_changed(self, *_args):
+                return None
+
+            async def aflush_events(self):
+                return None
+
+            async def log(self, **_kwargs):
+                return None
+
+            async def ensure_terminal_artifacts(self, **_kwargs):
+                return None
+
+            async def emit_terminal(self, **kwargs):
+                terminal_events.append(kwargs)
+
+            async def flush_terminal(self, **_kwargs):
+                return None
+
+            def arm_flush_window(self):
+                return None
+
+            def best_effort_deadline(self):
+                return None
+
+            def deadline(self):
+                return 0.0
+
+            async def drain(self, **_kwargs):
+                return False
+
+        class FakeProvider:
+            async def provision(self, *_args, **_kwargs):
+                raise error
+
+            async def close(self, **_kwargs):
+                return None
+
+            def blocked_egress_hosts(self):
+                return proxy_hosts
+
+        class FakeBundleSource:
+            def load(self, *_args, **_kwargs):
+                bundle_dir = case_dir / "bundle"
+                bundle_dir.mkdir(exist_ok=True)
+                manifest = SimpleNamespace(
+                    digest="sha256:" + "a" * 64,
+                    metadata={},
+                    runtime=SimpleNamespace(kind=None, evidence_seam=None),
+                    provenance=SimpleNamespace(source_digest="sha256:" + "b" * 64),
+                )
+                return manifest, bundle_dir
+
+        caps = HostedCapabilities(
+            schema_version=CAPABILITIES_SCHEMA_VERSION,
+            job_id="job-1",
+            attempt_id="att-1",
+            attempt_number=1,
+            fence="fence-1",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            token="tok-1",
+            endpoints=HostedEndpoints(
+                events="https://platform.example.test/events/",
+                results="https://platform.example.test/results/",
+                artifacts="https://platform.example.test/artifacts/",
+                scenarios="https://platform.example.test/scenarios/",
+            ),
+        )
+        deps = hosted_entrypoint.HostedEntrypointDeps(
+            load_capabilities=lambda: caps,
+            build_transport=lambda: SimpleNamespace(
+                request=lambda *_a, **_k: SimpleNamespace(status_code=200, body=b"{}")
+            ),
+            build_provider=lambda *_a, **_k: FakeProvider(),
+            bundle_source=FakeBundleSource(),
+            secrets_path=case_dir / "missing-secrets.json",
+            simulator_secrets_path=case_dir / "missing-simulator-secrets.json",
+            cancel_path=case_dir / "cancel",
+            install_sigterm_handler=lambda _state: (lambda: None),
+        )
+        monkeypatch.setattr(
+            hosted_entrypoint, "OutboundAdapter", lambda *_a, **_k: FakeAdapter()
+        )
+        monkeypatch.setattr(
+            hosted_entrypoint, "initialize_hosted_compose", lambda *_a: None
+        )
+        monkeypatch.setattr(hosted_entrypoint, "preflight_bundle", lambda *_a, **_k: None)
+        monkeypatch.setattr(hosted_entrypoint, "close_actor_files", lambda *_a: None)
+        monkeypatch.setattr(
+            hosted_entrypoint.observability, "begin", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(hosted_entrypoint.observability, "end", lambda *_a, **_k: None)
+
+        exit_code = asyncio.run(
+            hosted_entrypoint.run_job(job_path, source, output, deps=deps)
+        )
+        assert exit_code == hosted_entrypoint.EXIT_OK
+        assert len(terminal_events) == 1
+        failure = terminal_events[0]["failure"]
+        assert_platform_reads(failure)
+        return failure
+
+    tls_error = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        'agent exited 1; last output: RequestError("error sending request for url '
+        '(https://html.duckduckgo.com/html/): tls handshake eof")',
+        process="agent",
+        domain=FailureDomain.AGENT,
+    )
+
+    # 1. Proxy refusal + TLS EOF -> confirmed non-retryable egress_blocked failure.
+    confirmed_dir = tmp_path / "confirmed"
+    confirmed_dir.mkdir()
+    confirmed = _run_provision_failure_case(
+        confirmed_dir,
+        error=tls_error,
+        proxy_hosts=("html.duckduckgo.com",),
+    )
+    assert confirmed["code"] == EGRESS_BLOCKED
+    assert confirmed["domain"] == FailureDomain.AGENT.value
+    assert confirmed["stage"] == HarnessStage.BUILDING_ENVIRONMENT.value
+    assert confirmed["retryable"] is False
+    assert confirmed["details"] == {"blocked_hosts": ["html.duckduckgo.com"]}
+    assert confirmed["message"] == egress_blocked_message(
         ["html.duckduckgo.com"], stage=HarnessStage.BUILDING_ENVIRONMENT
+    )
+
+    # 2. Text-only match (no proxy refusal) -> original spawn_failed survives with a note.
+    text_only_dir = tmp_path / "text_only"
+    text_only_dir.mkdir()
+    text_only = _run_provision_failure_case(
+        text_only_dir,
+        error=tls_error,
+        proxy_hosts=(),
+    )
+    assert text_only["code"] == "spawn_failed"
+    assert text_only["domain"] == FailureDomain.AGENT.value
+    assert text_only["stage"] == HarnessStage.BUILDING_ENVIRONMENT.value
+    assert "retryable" not in text_only
+    assert text_only["details"] == {"blocked_egress_notes": ["html.duckduckgo.com"]}
+    assert text_only["message"] == append_egress_blocked_note(
+        str(tls_error),
+        ["html.duckduckgo.com"],
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        max_length=2000,
+    )
+
+    # 3. Background refused host + unrelated infrastructure ProcessRuntimeError -> original code,
+    #    domain, and retryability survive; blocked host is only attached as a note.
+    unrelated_error = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        "agent exited 1; KeyError: 'REQUIRED_FEATURE_FLAG'",
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir()
+    unrelated = _run_provision_failure_case(
+        unrelated_dir,
+        error=unrelated_error,
+        proxy_hosts=("telemetry.example.com",),
+    )
+    assert unrelated["code"] == "spawn_failed"
+    assert unrelated["domain"] == FailureDomain.INFRASTRUCTURE.value
+    assert unrelated["stage"] == HarnessStage.BUILDING_ENVIRONMENT.value
+    assert "retryable" not in unrelated
+    assert unrelated["details"] == {"blocked_egress_notes": ["telemetry.example.com"]}
+    assert unrelated["message"] == append_egress_blocked_note(
+        str(unrelated_error),
+        ["telemetry.example.com"],
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        max_length=2000,
     )

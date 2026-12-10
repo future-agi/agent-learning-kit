@@ -48,6 +48,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from . import observability
+from .egress_failure import (
+    EGRESS_BLOCKED,
+    append_egress_blocked_note,
+    clear_runtime_proxy_blocked_hosts,
+)
 from .job import FailureDomain, HarnessStage
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT
@@ -594,6 +599,8 @@ class CallOutcome:
     # Official per-trial benchmark verdict computed inside the trusted E2B controller
     # after the agent finishes (omitted when None / non-benchmark runs).
     benchmark_verdict: dict[str, Any] | None = None
+    # Advisory blocked outbound host(s) observed during the trial without confirming egress_blocked.
+    blocked_egress_notes: tuple[str, ...] = ()
 
 
 class CallAborted(RuntimeError):
@@ -613,12 +620,14 @@ class CallAborted(RuntimeError):
         marker: str | None = None,
         code: str = "call_failed",
         blocked_hosts: tuple[str, ...] = (),
+        blocked_egress_notes: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message)
         self.partial = partial
         self.marker = marker
         self.code = code
         self.blocked_hosts = tuple(blocked_hosts)
+        self.blocked_egress_notes = tuple(blocked_egress_notes)
 
 
 USER_CANCELED = "user_canceled"
@@ -3654,6 +3663,7 @@ class HostedScheduler:
                 ):
                     desktop_browser.begin_agent_window()
 
+            clear_runtime_proxy_blocked_hosts(runtime)
             # Its own task, so a stop cuts the call and not the scenario's sealing below.
             sealed = asyncio.Event()
             call_task = asyncio.create_task(
@@ -3692,6 +3702,11 @@ class HostedScheduler:
             except CallAborted as exc:
                 call = self._call_summary(exc.partial)
                 code = _call_aborted_code(exc)
+                details: dict[str, Any] | None = None
+                if code == EGRESS_BLOCKED and exc.blocked_hosts:
+                    details = {"blocked_hosts": list(exc.blocked_hosts)}
+                elif exc.blocked_egress_notes:
+                    details = {"blocked_egress_notes": list(exc.blocked_egress_notes)}
                 # C3 §4.5 step 3: select the receipt code from the CallAborted's structured marker.
                 # Ack-exhaustion -> `voice_dispatch_unacknowledged` (infrastructure, retried once on a
                 # fresh world like `call_failed`); everything else stays the byte-unchanged
@@ -3700,7 +3715,7 @@ class HostedScheduler:
                     scenario,
                     world_index,
                     attempt,
-                    _failure(code, str(exc)),
+                    _failure(code, str(exc), details=details),
                     sub_goals=_unjudged(scenario.sub_goals),
                     call=call,
                     retry=False if code in _NOT_RUN_AGAIN else None,
@@ -3813,11 +3828,26 @@ class HostedScheduler:
             # harness itself wrote was read in full (`evidence_collected`): then no call is a
             # result, and the scenario is graded. A scenario that needs no tool call still stops
             # here when capture failed: a call nothing recorded can hold what its claim forbids.
-            failure = _failure(
-                "evidence_missing",
+            evidence_message = (
                 "tool capture failed for this scenario's call"
                 if call_outcome.tool_capture_failed
-                else "no tool calls were captured for this scenario's call",
+                else "no tool calls were captured for this scenario's call"
+            )
+            evidence_details: dict[str, Any] | None = None
+            if call_outcome.blocked_egress_notes:
+                evidence_message = append_egress_blocked_note(
+                    evidence_message,
+                    call_outcome.blocked_egress_notes,
+                    stage=HarnessStage.RUNNING,
+                    max_length=_MESSAGE_LIMIT,
+                )
+                evidence_details = {
+                    "blocked_egress_notes": list(call_outcome.blocked_egress_notes)
+                }
+            failure = _failure(
+                "evidence_missing",
+                evidence_message,
+                details=evidence_details,
             )
             return _Retry(
                 failure,
@@ -4325,13 +4355,26 @@ class HostedScheduler:
             ),
         )
         if not decision.graded:
+            ungraded_message = decision.failure_detail or ""
+            ungraded_details: dict[str, Any] | None = None
+            if call_outcome.blocked_egress_notes:
+                ungraded_message = append_egress_blocked_note(
+                    ungraded_message,
+                    call_outcome.blocked_egress_notes,
+                    stage=HarnessStage.RUNNING,
+                    max_length=_MESSAGE_LIMIT,
+                )
+                ungraded_details = {
+                    "blocked_egress_notes": list(call_outcome.blocked_egress_notes)
+                }
             return self._fault(
                 scenario,
                 world_index,
                 attempt,
                 _failure(
                     decision.failure_code or "judge_undecided",
-                    decision.failure_detail or "",
+                    ungraded_message,
+                    details=ungraded_details,
                 ),
                 sub_goals=tuple(sub_goal_results),
                 call=self._call_summary(call_outcome),
