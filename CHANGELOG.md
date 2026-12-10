@@ -22,6 +22,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   `.ts`, `.cts`, `.mts`, `.tsx`) no longer fail bundle authoring with `langgraph_graph_invalid`, and
   `langgraphjs dev` / `@langchain/langgraph-cli dev` commands are now recognized as LangGraph dev servers
   and served through the threads and runs API.
+- The LangGraph HTTP adapter (`fi.alk.harness.langgraph_http_adapter`) now passes a fresh `context={}` to
+  `GRAPH.ainvoke()` on each turn when a compiled LangGraph graph declares a dataclass or Pydantic `BaseModel`
+  `context_schema` and accepts `context`, so those graphs receive their schema defaults instead of
+  `runtime.context=None`, while leaving other schemas (such as `TypedDict` or non-class annotations like
+  `Optional[dict]`) untouched.
 - In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
   handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
   the still-running world processes instead of colliding on their ports. Template-database resets
