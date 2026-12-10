@@ -47,12 +47,27 @@ and the disagreement is worth mentioning.
 Every rule a tool enforces counts, wherever it lives: a guard in a helper it calls, a check in
 whatever it calls on, a constraint or default in the data, the files or the environment it acts on.
 Scenario writers know the agent only from this contract, so a rule it leaves out fails a correct
-agent later. Find the tools and the prompt yourself. When the source is small enough to trace
-every tool to the bottom yourself, do that. When it is not, brief `agent_reader` sub-agents in one
-message, at most eight, each given several closely related tools and where they are defined; they
-trace every call to the bottom and report with file and line, and you write each tool's entry from
-what they report. Either way, before `submit_contract`, brief one reader with your draft's tools and
-rules to check against the source, and correct everything it finds.
+agent later.
+
+Read efficiently:
+
+- Use the pre-indexed file list instead of broad `Glob` sweeps, and never `Read` lockfiles
+  (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`), generated
+  bundles, or unrelated UI styling files.
+- Batch independent `Read` calls in parallel in a single turn (for example: entry point, agent
+  definition, tools, prompts, and dependency manifest together) instead of reading one file per
+  turn.
+- **Small repositories (roughly 30 or fewer source files):** Read the relevant files directly
+  yourself in 1-3 parallel batches, trace every tool to the bottom yourself, double-check your
+  draft against the code you read, and call `submit_contract`. Do **not** spawn `agent_reader`
+  sub-agents for small repositories — each sub-agent starts a cold context and spends shared call
+  budget on files you already have.
+- **Large repositories (more than ~30 source files or deeply layered tool chains):** Brief
+  `agent_reader` sub-agents in one parallel message, at most four at once, each given several
+  closely related tools and where they are defined; they trace every call to the bottom and report
+  with file and line, and you write each tool's entry from what they report. Before
+  `submit_contract`, brief at most one `agent_reader` with your draft's tools and rules to check
+  against the source if call budget allows, and correct everything it finds.
 
 Find, in roughly this order:
 
@@ -548,10 +563,12 @@ ten judgements per call and buys little over four.
 Call `submit_contract` with the whole contract as one flat object. It is validated when you call
 it; if anything is wrong you get the full list back and you fix it and call again.
 
-Before you submit, have your draft checked. With a repository, brief one `agent_reader` with every
-tool, rule and caller fact in your draft and ask it to list each place the source disagrees, then
-correct them; otherwise open the source again for every tool you listed and confirm the name, the
-arguments and the types are exactly as written there. A contract that is structurally valid and
+Before you submit, verify your draft against the source. For a small repository you read directly,
+confirm every tool name, argument name, type, constraint, and line range against the files you
+already read, and call `submit_contract` directly without spawning an `agent_reader`. For a large
+repository where `agent_reader` sub-agents traced parts of the codebase, brief one `agent_reader`
+with every tool, rule and caller fact in your draft and ask it to list each place the source
+disagrees (if call budget remains), then correct them. A contract that is structurally valid and
 factually wrong passes every automatic check and fails everything after.
 
 Then say briefly what this agent is, what it can do, and anything you were unsure about.
