@@ -183,6 +183,8 @@ def _write_runtime_evidence(
     world_isolation,
     chat_ingress,
     native_observation: bool = False,
+    source_invariants_warnings: tuple[str, ...] = (),
+    source_invariants_skipped: bool = False,
 ) -> None:
     """Seal facts which would otherwise disappear with the validation sandbox."""
 
@@ -241,6 +243,18 @@ def _write_runtime_evidence(
             limitations.append(
                 "No runtime SQL business tables were available for source invariants; "
                 "private application state is not certified by this check"
+            )
+        elif source_invariants_warnings:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                f"Pre-existing source-data invariant violations ({len(source_invariants_warnings)}) "
+                "were recorded as warnings during candidate agent certification"
+            )
+        elif source_invariants_skipped:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                "No saved source-data invariants applied to this candidate agent version; "
+                "source invariants were not re-authored during certify-only"
             )
     one_world_at_a_time = (
         world_isolation is CheckStatus.NOT_APPLICABLE
@@ -1568,6 +1582,8 @@ async def validate_once(
     secrets_path=Path("/run/futureagi/secrets.json"),
     local_runtime: bool = False,
     reuse_invariants_only: bool = False,
+    warn_on_source_invariants: bool = False,
+    invariant_warnings: list[str] | None = None,
     review=None,
     readiness_only: bool = False,
 ) -> ValidationOutcome:
@@ -1911,7 +1927,17 @@ async def validate_once(
 
             baseline_state_digest: str | None = None
             cleared: list = []
+            collected_invariant_warnings: list[str] = []
+            warned_scenario_ids: set[int] = set()
             input_files_updated = False
+
+            def record_invariant_warning(detail: str) -> str:
+                redacted = outbound.redact_outbound_text(
+                    detail, extra_secret_values=secret_values
+                )
+                if redacted not in collected_invariant_warnings:
+                    collected_invariant_warnings.append(redacted)
+                return redacted
 
             # A failure under an in-place reset is re-checked once against a full restart.
             in_place = os.environ.get("ALK_VALIDATION_RESET_IN_PLACE", "1") != "0"
@@ -2029,13 +2055,21 @@ async def validate_once(
                             )
                         except Exception as exc:
                             detail = f"{scenario.scenario_key}: source data: {exc}"
-                            raise RuntimeValidationError(
-                                phase,
-                                detail,
-                                diagnostics=_invariants_violated(detail)
-                                if reuse_invariants_only and isinstance(exc, ValueError)
-                                else (),
-                            ) from exc
+                            if warn_on_source_invariants and isinstance(exc, ValueError):
+                                warned_scenario_ids.add(id(scenario))
+                                redacted = record_invariant_warning(detail)
+                                print(
+                                    f"runtime validation: warning: {redacted}",
+                                    flush=True,
+                                )
+                            else:
+                                raise RuntimeValidationError(
+                                    phase,
+                                    detail,
+                                    diagnostics=_invariants_violated(detail)
+                                    if reuse_invariants_only and isinstance(exc, ValueError)
+                                    else (),
+                                ) from exc
                     if name == "ready":
                         verdict = _classify_ready(result.value)
                         if verdict.broken or not verdict.held:
@@ -2250,6 +2284,7 @@ async def validate_once(
                 baseline.read_only(),
                 endpoints=runtime.endpoints,
                 reuse_only=reuse_invariants_only,
+                allow_empty_on_reuse=warn_on_source_invariants,
             )
             # Review probes may have effects; none belongs in the test baseline.
             await provider.reset(runtime, work_directory=work)
@@ -2257,11 +2292,16 @@ async def validate_once(
             try:
                 await check_invariants(baseline.read_only(), invariants)
             except ValueError as exc:
-                if not reuse_invariants_only:
+                if warn_on_source_invariants:
+                    detail = f"baseline: {exc}"
+                    redacted = record_invariant_warning(detail)
+                    print(f"runtime validation: warning: {redacted}", flush=True)
+                elif not reuse_invariants_only:
                     raise
-                raise RuntimeValidationError(
-                    phase, str(exc), diagnostics=_invariants_violated(str(exc))
-                ) from exc
+                else:
+                    raise RuntimeValidationError(
+                        phase, str(exc), diagnostics=_invariants_violated(str(exc))
+                    ) from exc
             if generic:
                 from .action_certification import certify_actions
 
@@ -2329,7 +2369,11 @@ async def validate_once(
                 await check_setups(invariants, pending)
             finally:
                 if generic:
-                    passed.update(key_of[id(item)] for item in cleared)
+                    passed.update(
+                        key_of[id(item)]
+                        for item in cleared
+                        if id(item) not in warned_scenario_ids
+                    )
                     passed_path.write_text(
                         json.dumps(sorted(passed)) + "\n", encoding="utf-8"
                     )
@@ -2420,6 +2464,10 @@ async def validate_once(
                     reset_equivalence=CheckStatus.PASSED,
                     world_isolation=world_isolation,
                     chat_ingress=chat_ingress,
+                    source_invariants_warnings=tuple(collected_invariant_warnings),
+                    source_invariants_skipped=bool(
+                        warn_on_source_invariants and not invariants
+                    ),
                 )
                 # Freeze the exact bytes that passed the real runtime checks.  Recompiling from
                 # the authoring archive in the execution sandbox can otherwise drift on inputs
@@ -2436,6 +2484,10 @@ async def validate_once(
                         severity="soft",
                         soft_problems=surface_soft_problems,
                     )
+            if invariant_warnings is not None:
+                for warning in sorted(collected_invariant_warnings):
+                    if warning not in invariant_warnings:
+                        invariant_warnings.append(warning)
             drivable: dict[str, str | None] | None = None
             if generic:
                 from .tool_certification import drivable_tools
