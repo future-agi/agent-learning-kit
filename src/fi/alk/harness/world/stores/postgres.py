@@ -842,8 +842,7 @@ class PostgresStore(ContainerStore):
                                     )
                             except Exception as reopen_exc:  # noqa: BLE001
                                 logger.warning(
-                                    "failed to reopen connections on %s after snapshot: %s",
-                                    source_db,
+                                    "failed to reopen connections on source database after snapshot: %s",
                                     type(reopen_exc).__name__,
                                 )
 
