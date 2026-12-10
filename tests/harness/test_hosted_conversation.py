@@ -1643,6 +1643,24 @@ def test_a_line_too_deep_to_copy_keeps_its_message_and_loses_only_the_deep_paylo
     assert result == before_result
 
 
+def test_a_line_too_deep_to_clean_elsewhere_still_cleans_the_text_it_keeps():
+    """Deep in a field other than a tool's input or result: the line keeps its scalars, and a
+    credential in one of them is cleaned as it would be on any other line."""
+    from fi.alk.harness.hosted_conversation import _clean_entry_or_payload
+
+    raw = build_transcript("/work", (2, 1, 318))
+    line = json.loads(json.dumps({one.get("uuid"): one for one in raw}[UUIDS["u3"]]))
+    line["message"]["content"] = [{"type": "tool_result", "content": _nested(5000)}]
+    line["cwd"] = "https://bot:hunter2pass@api.example.com/work"
+
+    cleaned = _clean_entry_or_payload(line)
+
+    assert cleaned["uuid"] == UUIDS["u3"]
+    assert cleaned["message"] == "[redacted]"
+    assert "hunter2pass" not in cleaned["cwd"]
+    assert "api.example.com" in cleaned["cwd"]
+
+
 def test_a_batch_with_nothing_left_to_mirror_is_not_posted():
     only_replay = [
         {"type": "api-request", "id": "r", "sessionId": SESSION_ID},
