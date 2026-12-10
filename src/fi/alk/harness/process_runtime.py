@@ -5613,9 +5613,7 @@ class SpawnContext:
     policy_endpoint: tuple[str, str] | tuple[str, str, str] | None = field(
         default=None, repr=False
     )
-    policy_episode_path_routing: bool = False
     policy_model: str | None = None
-    policy_attempt_id: str | None = None
     policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
     # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
     # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
@@ -8790,7 +8788,7 @@ def _read_policy_endpoint_config(work_directory: Path) -> Any:
         ).policy_endpoint
     except ValidationError as exc:
         raise _policy_unusable(
-            "job.json metadata.policy_endpoint is not {base_url, url_mode?, model?, attempt_id?, platform_attempt?}"
+            "job.json metadata.policy_endpoint is not {base_url, url_mode?, model?, rl_attempt?}"
         ) from exc
 
 
@@ -8825,29 +8823,6 @@ def _read_policy_model(work_directory: Path) -> str | None:
     except ProcessRuntimeError:
         return None
     return endpoint.model if endpoint is not None else None
-
-
-def _read_policy_attempt_id(work_directory: Path) -> str | None:
-    try:
-        endpoint = _read_policy_endpoint_config(work_directory)
-    except ProcessRuntimeError:
-        return None
-    if endpoint is None:
-        return None
-    if endpoint.attempt_id:
-        return endpoint.attempt_id
-    if endpoint.platform_attempt is not None:
-        return str(endpoint.platform_attempt)
-    return None
-
-
-def _read_policy_episode_path_routing(work_directory: Path) -> bool:
-    """Whether `job.json` `metadata.policy_endpoint.episode_path_routing` is enabled for this run."""
-    try:
-        endpoint = _read_policy_endpoint_config(work_directory)
-    except ProcessRuntimeError:
-        return False
-    return bool(endpoint.episode_path_routing) if endpoint is not None else False
 
 
 def _policy_unusable(reason: str) -> ProcessRuntimeError:
@@ -8892,9 +8867,6 @@ def _policy_environment(
                 base_url,
                 key,
                 simulation_call_file(context.work_directory, world_index),
-                episode_path_routing=bool(
-                    getattr(context, "policy_episode_path_routing", False)
-                ),
                 url_mode=url_mode,
                 served_model=getattr(context, "policy_model", None),
             )
@@ -9711,11 +9683,7 @@ class ProcessRuntimeProvider:
                 policy_endpoint=_read_policy_endpoint(
                     work_directory, self._secret_values, self._secret_purposes
                 ),
-                policy_episode_path_routing=_read_policy_episode_path_routing(
-                    work_directory
-                ),
                 policy_model=_read_policy_model(work_directory),
-                policy_attempt_id=_read_policy_attempt_id(work_directory),
                 browser_allowed_sites=browser_sites,
                 simulated_sites=simulated_sites,
                 surface_config=surface_cfg,
@@ -11114,11 +11082,7 @@ class ProcessRuntimeProvider:
     def policy_attempt_id(self) -> str | None:
         if self._context is None or self._context.policy_endpoint is None:
             return None
-        return (
-            self._context.policy_attempt_id
-            or getattr(self, "_provider_attempt_id", None)
-            or None
-        )
+        return getattr(self, "_provider_attempt_id", None) or None
 
     async def close(self, *, work_directory: Path) -> None:
         import asyncio

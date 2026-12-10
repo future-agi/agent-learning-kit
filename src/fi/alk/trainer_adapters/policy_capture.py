@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import secrets
 import threading
 import time
 from collections import Counter, defaultdict, deque
@@ -15,26 +16,25 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from .. import trainer as sdk
-
-EPISODE_HEADER = "X-FI-Episode-Id"
-ATTEMPT_HEADER = "X-FI-Attempt-Number"
-ATTEMPT_ID_HEADER = "X-FI-Attempt-Id"
-CALL_SEQ_HEADER = "X-FI-Call-Seq"
-ORIGINAL_MODEL_HEADER = "X-FI-Original-Model"
-
-_PREFIX = "/v1"
-_MAX_REQUEST_BYTES = 32 * 1024 * 1024
-_MAX_CHUNK_LINE = 65537
-_HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
-_PATH_MODE_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)(/v1(?:/.*)?)$")
-_ATTEMPT_ID_RE = re.compile(r"^[1-9]\d*(?:\.[1-9]\d*)?$")
-_MODEL_REWRITE_PATHS = frozenset(
-    {
-        "/v1/chat/completions",
-        "/v1/completions",
-        "/v1/responses",
-    }
+from ..harness.policy_relay import (
+    ATTEMPT_HEADER,
+    ATTEMPT_ID_HEADER,
+    CALL_SEQ_HEADER,
+    EPISODE_HEADER,
+    ORIGINAL_MODEL_HEADER,
+    _ATTEMPT_ID_RE,
+    _DROPPED_RESPONSE as _DROPPED_RESPONSE_HEADERS,
+    _MAX_REQUEST_BYTES,
+    _MODEL_REWRITE_PATHS,
+    _PREFIX,
+    RequestBodyError,
+    filter_request_headers,
+    read_request_body,
+    rewrite_model_payload,
+    stream_upstream_response,
 )
+
+_PATH_MODE_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)(/v1(?:/.*)?)$")
 _TERMINAL_RUN_STATES = frozenset(
     {"completed", "complete", "failed", "cancelled", "canceled", "stopped", "error"}
 )
@@ -42,6 +42,7 @@ _TERMINAL_RUN_STATES = frozenset(
 _DROPPED_REQUEST_HEADERS = frozenset(
     {
         "host",
+        "authorization",
         "content-length",
         "transfer-encoding",
         "connection",
@@ -53,9 +54,6 @@ _DROPPED_REQUEST_HEADERS = frozenset(
         "proxy-authorization",
     }
 )
-_DROPPED_RESPONSE_HEADERS = frozenset(
-    {"content-length", "transfer-encoding", "connection", "keep-alive"}
-)
 
 
 class _BadRequest(Exception):
@@ -63,94 +61,6 @@ class _BadRequest(Exception):
         super().__init__(message)
         self.code = code
         self.status = status
-
-
-def _read_chunked_body(rfile: Any, *, max_bytes: int) -> bytes:
-    """Decode an HTTP/1.1 chunked request body up to ``max_bytes``."""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        line = rfile.readline(_MAX_CHUNK_LINE)
-        if not line or not line.endswith(b"\n"):
-            raise _BadRequest("invalid_body", "malformed chunk size line")
-        size_part = line.rstrip(b"\r\n").split(b";", 1)[0].strip()
-        if not _HEX_SIZE.fullmatch(size_part):
-            raise _BadRequest("invalid_body", "invalid chunk size")
-        chunk_size = int(size_part, 16)
-        if chunk_size == 0:
-            while True:
-                trailer = rfile.readline(_MAX_CHUNK_LINE)
-                if not trailer or not trailer.endswith(b"\n"):
-                    raise _BadRequest("invalid_body", "malformed chunk trailer")
-                if trailer in (b"\r\n", b"\n"):
-                    break
-            break
-        if total + chunk_size > max_bytes:
-            raise _BadRequest(
-                "payload_too_large",
-                f"request body exceeds {max_bytes} bytes",
-                status=413,
-            )
-        data = rfile.read(chunk_size)
-        if len(data) != chunk_size:
-            raise _BadRequest("invalid_body", "incomplete chunk data")
-        terminator = rfile.readline(3)
-        if terminator not in (b"\r\n", b"\n"):
-            raise _BadRequest("invalid_body", "missing chunk terminator")
-        chunks.append(data)
-        total += chunk_size
-    return b"".join(chunks)
-
-
-def _read_request_body(headers: Any, rfile: Any, *, max_bytes: int) -> bytes:
-    """Read either chunked or Content-Length-framed request body."""
-    transfer_encodings = [
-        token.strip().lower()
-        for header_value in (headers.get_all("transfer-encoding") or [])
-        for token in header_value.split(",")
-        if token.strip()
-    ]
-    if transfer_encodings:
-        if transfer_encodings != ["chunked"]:
-            raise _BadRequest(
-                "unsupported_transfer_encoding",
-                "only chunked transfer-encoding is supported",
-            )
-        return _read_chunked_body(rfile, max_bytes=max_bytes)
-
-    lengths = headers.get_all("content-length") or []
-    if len({value.strip() for value in lengths}) > 1:
-        raise _BadRequest(
-            "invalid_content_length", "conflicting content-length headers"
-        )
-    if lengths:
-        try:
-            size = int(lengths[0].strip())
-        except ValueError as exc:
-            raise _BadRequest(
-                "invalid_content_length",
-                "content-length must be a non-negative integer",
-            ) from exc
-        if size < 0:
-            raise _BadRequest(
-                "invalid_content_length",
-                "content-length must be a non-negative integer",
-            )
-        if size > max_bytes:
-            raise _BadRequest(
-                "payload_too_large",
-                f"request body exceeds {max_bytes} bytes",
-                status=413,
-            )
-    else:
-        size = 0
-    body = rfile.read(size) if size else b""
-    if len(body) != size:
-        raise _BadRequest(
-            "incomplete_body",
-            "request body ended before content-length bytes",
-        )
-    return body
 
 
 def _parse_route(raw_path: str, headers: Any) -> tuple[str, str, str]:
@@ -311,6 +221,7 @@ class PolicyCaptureProxy:
         served_model: str | None = None,
         log_path: str | Path | None = None,
         api_key: str | None = None,
+        inbound_api_key: str | None = None,
         public_url: str | None = None,
         timeout: float = 60.0,
         max_request_bytes: int = _MAX_REQUEST_BYTES,
@@ -323,6 +234,8 @@ class PolicyCaptureProxy:
             raise ValueError("max_request_bytes must be positive")
         if max_records < 1:
             raise ValueError("max_records must be positive")
+        if inbound_api_key is not None and not inbound_api_key:
+            raise ValueError("inbound_api_key must be non-empty when provided")
         if public_url is not None:
             pub = urlsplit(public_url.rstrip("/"))
             if pub.scheme != "https" or not pub.hostname:
@@ -334,6 +247,9 @@ class PolicyCaptureProxy:
         self._served_model = served_model
         self._log_path = Path(log_path) if log_path is not None else None
         self._api_key = api_key
+        self._inbound_api_key = (
+            inbound_api_key if inbound_api_key is not None else secrets.token_urlsafe(32)
+        )
         self._timeout = timeout
         self._max_request_bytes = max_request_bytes
         self._max_records = max_records
@@ -344,6 +260,11 @@ class PolicyCaptureProxy:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.start()
+
+    @property
+    def inbound_api_key(self) -> str:
+        """Bearer token required on inbound requests to this proxy."""
+        return self._inbound_api_key
 
     @property
     def public_url(self) -> str | None:
@@ -489,22 +410,28 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
             self.close_connection = True
 
         def _forward_post(self) -> None:
+            if not secrets.compare_digest(
+                self.headers.get("authorization", ""),
+                f"Bearer {proxy._inbound_api_key}",
+            ):
+                self._send_error_json(
+                    401, "unauthorized", "missing or invalid bearer token"
+                )
+                return
             try:
                 episode_id, attempt_id, subpath = _parse_route(self.path, self.headers)
-                raw_body = _read_request_body(
+                raw_body = read_request_body(
                     self.headers, self.rfile, max_bytes=proxy._max_request_bytes
                 )
-            except _BadRequest as exc:
+            except (_BadRequest, RequestBodyError) as exc:
                 self._send_error_json(exc.status, exc.code, str(exc))
                 return
 
             subpath_no_query = subpath.split("?", 1)[0]
             is_completion_endpoint = subpath_no_query in _MODEL_REWRITE_PATHS
-            headers = {
-                key: value
-                for key, value in self.headers.items()
-                if key.lower() not in _DROPPED_REQUEST_HEADERS
-            }
+            headers = filter_request_headers(
+                self.headers, dropped=_DROPPED_REQUEST_HEADERS
+            )
             original_model: str | None = None
             payload: dict[str, Any] | None = None
             if is_completion_endpoint:
@@ -521,12 +448,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     )
                     return
                 payload = parsed_payload
-                if proxy._served_model is not None:
-                    raw_model = payload.get("model")
-                    if isinstance(raw_model, str) and raw_model:
-                        original_model = raw_model
-                        headers[ORIGINAL_MODEL_HEADER] = raw_model
-                    payload["model"] = proxy._served_model
+                original_model = rewrite_model_payload(
+                    payload, proxy._served_model, headers
+                )
                 payload["logprobs"] = True
                 payload["return_token_ids"] = True
                 payload.setdefault("return_tokens_as_token_ids", True)
@@ -559,50 +483,75 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     headers=headers,
                 )
                 answer = upstream.getresponse()
-                resp_bytes = answer.read()
-                resp_headers = answer.getheaders()
-                resp_status = answer.status
-                resp_reason = answer.reason
             except (OSError, http.client.HTTPException) as exc:
+                upstream.close()
                 self._send_error_json(
                     502,
                     "upstream_unreachable",
                     f"upstream policy server error: {exc}",
                 )
                 return
+
+            try:
+                resp_status = answer.status
+                resp_reason = answer.reason
+                resp_headers = answer.getheaders()
+                content_type = (answer.getheader("Content-Type") or "").lower()
+                is_streaming = (
+                    (payload is not None and bool(payload.get("stream")))
+                    or content_type.startswith("text/event-stream")
+                )
+                if (
+                    is_completion_endpoint
+                    and 200 <= resp_status < 300
+                    and payload is not None
+                    and not is_streaming
+                ):
+                    resp_bytes = answer.read()
+                    try:
+                        resp_json = json.loads(resp_bytes.decode("utf-8"))
+                        if not isinstance(resp_json, Mapping):
+                            raise ValueError("upstream response JSON must be an object")
+                        proxy._record(
+                            episode_id,
+                            attempt_id,
+                            resp_json,
+                            payload,
+                            call_seq=call_seq,
+                            original_model=original_model,
+                        )
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                        self._send_error_json(
+                            502,
+                            "invalid_upstream_response",
+                            f"failed to extract token IDs/logprobs: {exc}",
+                        )
+                        return
+
+                    self.send_response(resp_status, resp_reason)
+                    for key, value in resp_headers:
+                        if key.lower() not in _DROPPED_RESPONSE_HEADERS:
+                            self.send_header(key, value)
+                    self.send_header("content-length", str(len(resp_bytes)))
+                    self.send_header("connection", "close")
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
+                    self.close_connection = True
+                else:
+                    try:
+                        stream_upstream_response(self, answer)
+                    except OSError:
+                        return
+                    finally:
+                        self.close_connection = True
+            except (OSError, http.client.HTTPException) as exc:
+                self._send_error_json(
+                    502,
+                    "upstream_unreachable",
+                    f"upstream policy server error: {exc}",
+                )
             finally:
                 upstream.close()
-
-            if is_completion_endpoint and 200 <= resp_status < 300 and payload is not None:
-                try:
-                    resp_json = json.loads(resp_bytes.decode("utf-8"))
-                    if not isinstance(resp_json, Mapping):
-                        raise ValueError("upstream response JSON must be an object")
-                    proxy._record(
-                        episode_id,
-                        attempt_id,
-                        resp_json,
-                        payload,
-                        call_seq=call_seq,
-                        original_model=original_model,
-                    )
-                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                    self._send_error_json(
-                        502,
-                        "invalid_upstream_response",
-                        f"failed to extract token IDs/logprobs: {exc}",
-                    )
-                    return
-
-            self.send_response(resp_status, resp_reason)
-            for key, value in resp_headers:
-                if key.lower() not in _DROPPED_RESPONSE_HEADERS:
-                    self.send_header(key, value)
-            self.send_header("content-length", str(len(resp_bytes)))
-            self.send_header("connection", "close")
-            self.end_headers()
-            self.wfile.write(resp_bytes)
-            self.close_connection = True
 
         do_POST = _forward_post  # noqa: N815 - BaseHTTPRequestHandler API
 
@@ -921,7 +870,7 @@ def make_path_b_rollout_func(
     *,
     proxy: PolicyCaptureProxy | None = None,
     policy_base_url: str | None = None,
-    policy_api_key: str = "fi-path-b",
+    policy_api_key: str | None = None,
     url_mode: str = "path",
     trials: int = 1,
     poll_interval: float = 2.0,
@@ -948,6 +897,15 @@ def make_path_b_rollout_func(
             "the proxy's loopback http://127.0.0.1 URL cannot be used for /runs"
         )
     effective_policy_url = _validate_public_https_url(raw_policy_url)
+    effective_policy_api_key = (
+        policy_api_key
+        if policy_api_key is not None
+        else (proxy.inbound_api_key if proxy is not None else None)
+    )
+    if not effective_policy_api_key:
+        raise ValueError(
+            "policy_api_key must be provided when proxy is None"
+        )
     options = dict(sdk_options or {})
 
     def rollout_func(
@@ -979,7 +937,7 @@ def make_path_b_rollout_func(
                 environment,
                 policy={
                     "base_url": effective_policy_url,
-                    "api_key": policy_api_key,
+                    "api_key": effective_policy_api_key,
                     "url_mode": url_mode,
                 },
                 tasks=unique_tasks,
@@ -989,7 +947,7 @@ def make_path_b_rollout_func(
             run = sdk.start_run(
                 environment,
                 policy_base_url=effective_policy_url,
-                policy_api_key=policy_api_key,
+                policy_api_key=effective_policy_api_key,
                 policy_url_mode=url_mode,
                 tasks=unique_tasks,
                 trials=effective_trials,

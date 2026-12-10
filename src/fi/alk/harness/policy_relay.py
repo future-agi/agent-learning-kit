@@ -231,12 +231,21 @@ _DROPPED_RESPONSE = frozenset(
 )
 
 
-class _BadChunkedBody(Exception):
-    pass
+class RequestBodyError(Exception):
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
 
 
-class _PayloadTooLarge(Exception):
-    pass
+class _BadChunkedBody(RequestBodyError):
+    def __init__(self, message: str) -> None:
+        super().__init__("invalid_body", message, status=400)
+
+
+class _PayloadTooLarge(RequestBodyError):
+    def __init__(self, message: str) -> None:
+        super().__init__("payload_too_large", message, status=413)
 
 
 def _read_chunked_body(rfile, *, max_bytes: int) -> bytes:
@@ -270,6 +279,104 @@ def _read_chunked_body(rfile, *, max_bytes: int) -> bytes:
         chunks.append(data)
         total += chunk_size
     return b"".join(chunks)
+
+
+def read_request_body(headers, rfile, *, max_bytes: int) -> bytes:
+    """Read either a chunked or Content-Length-framed HTTP request body."""
+    transfer_encodings = [
+        token.strip().lower()
+        for header_value in (headers.get_all("transfer-encoding") or [])
+        for token in header_value.split(",")
+        if token.strip()
+    ]
+    if transfer_encodings:
+        if transfer_encodings != ["chunked"]:
+            raise RequestBodyError(
+                "unsupported_transfer_encoding",
+                "only chunked transfer-encoding is supported",
+            )
+        return _read_chunked_body(rfile, max_bytes=max_bytes)
+
+    lengths = headers.get_all("content-length") or []
+    if len({value.strip() for value in lengths}) > 1:
+        raise RequestBodyError(
+            "invalid_content_length",
+            "conflicting content-length headers",
+        )
+    if lengths:
+        try:
+            size = int(lengths[0].strip())
+        except ValueError as exc:
+            raise RequestBodyError(
+                "invalid_content_length",
+                "content-length must be a non-negative integer",
+            ) from exc
+        if size < 0:
+            raise RequestBodyError(
+                "invalid_content_length",
+                "content-length must be a non-negative integer",
+            )
+        if size > max_bytes:
+            raise RequestBodyError(
+                "payload_too_large",
+                f"request body exceeds {max_bytes} bytes",
+                status=413,
+            )
+    else:
+        size = 0
+    body = rfile.read(size) if size else b""
+    if len(body) != size:
+        raise RequestBodyError(
+            "incomplete_body",
+            "request body ended before content-length bytes",
+        )
+    return body
+
+
+def filter_request_headers(
+    headers, *, dropped: frozenset[str] = _DROPPED_REQUEST
+) -> dict[str, str]:
+    """Copy request headers excluding hop-by-hop and stripped headers."""
+    return {
+        key: value
+        for key, value in headers.items()
+        if key.lower() not in dropped
+    }
+
+
+def rewrite_model_payload(
+    payload: dict[str, object],
+    served_model: str | None,
+    headers: dict[str, str],
+) -> str | None:
+    """Rewrite ``payload['model']`` to ``served_model`` if configured, preserving the
+    original model in ``headers[ORIGINAL_MODEL_HEADER]`` and returning it."""
+    if served_model is None:
+        return None
+    raw_model = payload.get("model")
+    original_model = raw_model if isinstance(raw_model, str) and raw_model else None
+    if original_model is not None:
+        headers[ORIGINAL_MODEL_HEADER] = original_model
+    payload["model"] = served_model
+    return original_model
+
+
+def stream_upstream_response(
+    handler: BaseHTTPRequestHandler,
+    answer: http.client.HTTPResponse,
+    *,
+    piece_size: int = _PIECE,
+) -> None:
+    """Forward ``answer`` status, filtered headers, and body chunks to ``handler``."""
+    handler.send_response(answer.status, answer.reason)
+    for key, value in answer.getheaders():
+        if key.lower() not in _DROPPED_RESPONSE:
+            handler.send_header(key, value)
+    handler.send_header("connection", "close")
+    handler.end_headers()
+    while piece := answer.read1(piece_size):
+        handler.wfile.write(piece)
+        handler.wfile.flush()
 
 
 class PolicyRelay:
@@ -443,79 +550,15 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             episode, attempt_id = pair
-            transfer_encodings = [
-                token.strip().lower()
-                for header_value in (self.headers.get_all("transfer-encoding") or [])
-                for token in header_value.split(",")
-                if token.strip()
-            ]
-            if transfer_encodings:
-                if transfer_encodings != ["chunked"]:
-                    self._refuse(
-                        400,
-                        "unsupported_transfer_encoding",
-                        "only chunked transfer-encoding is supported",
-                    )
-                    return
-                try:
-                    body = _read_chunked_body(
-                        self.rfile, max_bytes=relay._max_request_bytes
-                    )
-                except _PayloadTooLarge as exc:
-                    self._refuse(413, "payload_too_large", str(exc))
-                    return
-                except _BadChunkedBody as exc:
-                    self._refuse(400, "invalid_body", str(exc))
-                    return
-            else:
-                lengths = self.headers.get_all("content-length") or []
-                if len({value.strip() for value in lengths}) > 1:
-                    self._refuse(
-                        400,
-                        "invalid_content_length",
-                        "conflicting content-length headers",
-                    )
-                    return
-                if lengths:
-                    try:
-                        size = int(lengths[0].strip())
-                    except ValueError:
-                        self._refuse(
-                            400,
-                            "invalid_content_length",
-                            "content-length must be a non-negative integer",
-                        )
-                        return
-                    if size < 0:
-                        self._refuse(
-                            400,
-                            "invalid_content_length",
-                            "content-length must be a non-negative integer",
-                        )
-                        return
-                    if size > relay._max_request_bytes:
-                        self._refuse(
-                            413,
-                            "payload_too_large",
-                            f"request body exceeds {relay._max_request_bytes} bytes",
-                        )
-                        return
-                else:
-                    size = 0
-                body = self.rfile.read(size) if size else b""
-                if len(body) != size:
-                    self._refuse(
-                        400,
-                        "incomplete_body",
-                        "request body ended before content-length bytes",
-                    )
-                    return
+            try:
+                body = read_request_body(
+                    self.headers, self.rfile, max_bytes=relay._max_request_bytes
+                )
+            except RequestBodyError as exc:
+                self._refuse(exc.status, exc.code, str(exc))
+                return
             seq = relay.next_sequence(episode, attempt_id)
-            headers = {
-                key: value
-                for key, value in self.headers.items()
-                if key.lower() not in _DROPPED_REQUEST
-            }
+            headers = filter_request_headers(self.headers)
             subpath_no_query = path.split("?", 1)[0]
             if relay._served_model is not None and subpath_no_query in _MODEL_REWRITE_PATHS and body:
                 try:
@@ -523,10 +566,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     payload = None
                 if isinstance(payload, dict):
-                    original_model = payload.get("model")
-                    if isinstance(original_model, str) and original_model:
-                        headers[ORIGINAL_MODEL_HEADER] = original_model
-                    payload["model"] = relay._served_model
+                    rewrite_model_payload(payload, relay._served_model, headers)
                     body = json.dumps(payload).encode("utf-8")
             headers["Authorization"] = f"Bearer {relay._api_key}"
             headers[EPISODE_HEADER] = episode
@@ -572,16 +612,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             if 200 <= answer.status < 300:
                 relay.count(episode, attempt_id)
             try:
-                self.send_response(answer.status, answer.reason)
-                for key, value in answer.getheaders():
-                    if key.lower() not in _DROPPED_RESPONSE:
-                        self.send_header(key, value)
-                self.send_header("connection", "close")
-                self.end_headers()
-                # Piece by piece as the trainer sends them, so a streamed answer streams.
-                while piece := answer.read1(_PIECE):
-                    self.wfile.write(piece)
-                    self.wfile.flush()
+                stream_upstream_response(self, answer)
             except OSError:
                 return
             finally:

@@ -751,43 +751,6 @@ def test_episode_path_routing_rewrites_upstream_url_with_episode_and_attempt(
         relay.close()
 
 
-def test_episode_path_routing_is_wired_from_job_metadata(
-    tmp_path: Path, trainer
-) -> None:
-    _job(
-        tmp_path,
-        {
-            "policy_endpoint": {
-                "base_url": "https://trainer.example/v1",
-                "episode_path_routing": True,
-            }
-        },
-    )
-    assert pr._read_policy_episode_path_routing(tmp_path) is True
-
-    call_file = pr.simulation_call_file(tmp_path, 0)
-    call_file.parent.mkdir(parents=True)
-    call_file.write_text("ep-wired\n3")
-    context = SimpleNamespace(
-        policy_endpoint=(trainer.url, TRAINER_KEY),
-        policy_episode_path_routing=pr._read_policy_episode_path_routing(tmp_path),
-        policy_relays={},
-        work_directory=tmp_path,
-    )
-    try:
-        pr._policy_environment(context, 0)
-        conn, ans = _post(context.policy_relays[0], {"messages": []})
-        ans.read()
-        conn.close()
-        assert ans.status == 200
-        assert (
-            trainer.seen[-1]["path"] == "/trainer/policy/ep-wired/3/v1/chat/completions"
-        )
-    finally:
-        for one in context.policy_relays.values():
-            one.close()
-
-
 def test_policy_relay_url_mode_path_and_header(trainer, call_file: Path) -> None:
     call_file.write_text("ep-99/sub\n2\n", encoding="utf-8")
 

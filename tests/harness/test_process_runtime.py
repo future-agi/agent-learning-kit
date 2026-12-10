@@ -12902,7 +12902,7 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
             one.close()
 
 
-def test_policy_endpoint_wires_model_and_attempt_id_from_job_metadata(
+def test_policy_endpoint_wires_model_from_job_metadata(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "job.json").write_text(
@@ -12913,7 +12913,7 @@ def test_policy_endpoint_wires_model_and_attempt_id_from_job_metadata(
                         "base_url": "https://trainer.example/v1",
                         "url_mode": "path",
                         "model": "Qwen/Qwen2.5-3B-Instruct",
-                        "attempt_id": "infra-42",
+                        "rl_attempt": 2,
                     }
                 }
             }
@@ -12921,7 +12921,27 @@ def test_policy_endpoint_wires_model_and_attempt_id_from_job_metadata(
         encoding="utf-8",
     )
     assert pr._read_policy_model(tmp_path) == "Qwen/Qwen2.5-3B-Instruct"
-    assert pr._read_policy_attempt_id(tmp_path) == "infra-42"
+
+    for dropped_field, value in (
+        ("episode_path_routing", True),
+        ("attempt_id", "infra-42"),
+        ("platform_attempt", 1),
+    ):
+        (tmp_path / "job.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "policy_endpoint": {
+                            "base_url": "https://trainer.example/v1",
+                            dropped_field: value,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(pr.ProcessRuntimeError):
+            pr._read_policy_endpoint_config(tmp_path)
 
 
 def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(

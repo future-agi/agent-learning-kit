@@ -381,11 +381,8 @@ class PolicyEndpoint(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     base_url: str = Field(min_length=1)
-    episode_path_routing: bool = False
     url_mode: Literal["header", "path"] = "header"
     model: str | None = None
-    attempt_id: str | None = None
-    platform_attempt: int | None = Field(default=None, ge=1)
     rl_attempt: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")

@@ -320,7 +320,7 @@ def path_b_rollout_func(
     proxy: PolicyCaptureProxy | None = None,
     *,
     policy_base_url: str | None = None,
-    policy_api_key: str = "fi-path-b",
+    policy_api_key: str | None = None,
     url_mode: str = "path",
     trials: int = 1,
     poll_interval: float = 2.0,

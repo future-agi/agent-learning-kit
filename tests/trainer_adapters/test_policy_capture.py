@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fi.alk import trainer as sdk
 from fi.alk.trainer_adapters.policy_capture import (
     ATTEMPT_HEADER,
@@ -151,6 +153,7 @@ def test_policy_capture_proxy_rewrites_model_injects_logprobs_and_records_tokens
                 "/v1/chat/completions",
                 {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
                 headers={
+                    "Authorization": f"Bearer {proxy.inbound_api_key}",
                     EPISODE_HEADER: "ep-1",
                     ATTEMPT_HEADER: "2",
                     CALL_SEQ_HEADER: "1",
@@ -166,6 +169,7 @@ def test_policy_capture_proxy_rewrites_model_injects_logprobs_and_records_tokens
                     "model": "claude-3-5-sonnet",
                     "messages": [{"role": "user", "content": "path"}],
                 },
+                headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
             )
             assert status_path == 200
 
@@ -343,6 +347,7 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
                         "messages": [{"role": "user", "content": "t1"}],
                     },
                     headers={
+                        "Authorization": f"Bearer {proxy.inbound_api_key}",
                         EPISODE_HEADER: "ep-r1",
                         ATTEMPT_HEADER: "1",
                         CALL_SEQ_HEADER: "1",
@@ -389,6 +394,78 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
                 "env_mask": [[1, 1], []],
                 "rewards": [1.0, None],
             }
+    finally:
+        vllm.shutdown()
+        vllm.server_close()
+
+
+def test_policy_capture_proxy_enforces_inbound_bearer_auth() -> None:
+    vllm, _seen, vllm_url = _start_fake_vllm()
+    try:
+        with PolicyCaptureProxy(vllm_url) as proxy:
+            assert proxy.inbound_api_key
+            assert proxy.inbound_api_key != "fi-path-b"
+
+            unauth_status, _ = _post(
+                proxy.url,
+                "/v1/chat/completions",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                headers={EPISODE_HEADER: "ep-auth"},
+            )
+            assert unauth_status == 401
+
+            bad_status, _ = _post(
+                proxy.url,
+                "/v1/chat/completions",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                headers={
+                    "Authorization": "Bearer fi-path-b",
+                    EPISODE_HEADER: "ep-auth",
+                },
+            )
+            assert bad_status == 401
+
+            ok_status, _ = _post(
+                proxy.url,
+                "/v1/chat/completions",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                headers={
+                    "Authorization": f"Bearer {proxy.inbound_api_key}",
+                    EPISODE_HEADER: "ep-auth",
+                },
+            )
+            assert ok_status == 200
+
+            with pytest.raises(ValueError, match="policy_api_key"):
+                make_path_b_rollout_func(
+                    "retail@base",
+                    proxy=None,
+                    policy_base_url="https://tunnel.example/v1",
+                )
+    finally:
+        vllm.shutdown()
+        vllm.server_close()
+
+
+def test_policy_capture_proxy_streams_sse_responses_without_502() -> None:
+    vllm, _seen, vllm_url = _start_fake_vllm()
+    try:
+        with PolicyCaptureProxy(vllm_url) as proxy:
+            status, body = _post(
+                proxy.url,
+                "/v1/chat/completions",
+                {
+                    "model": "gpt-4o",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+                headers={
+                    "Authorization": f"Bearer {proxy.inbound_api_key}",
+                    EPISODE_HEADER: "ep-stream",
+                },
+            )
+            assert status == 200
+            assert b"data: [DONE]" in body
     finally:
         vllm.shutdown()
         vllm.server_close()

@@ -144,7 +144,10 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
             proxy.base_url,
             "/v1/chat/completions",
             {"model": "qwen-7b", "messages": [{"role": "user", "content": "hi"}]},
-            headers={EPISODE_HEADER: "ep-1/sub"},
+            headers={
+                "Authorization": f"Bearer {proxy.inbound_api_key}",
+                EPISODE_HEADER: "ep-1/sub",
+            },
         )
         assert status == 200
         assert resp["choices"][0]["message"]["content"] == "hi!"
@@ -154,6 +157,7 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
             proxy.base_url,
             "/fi/ep-1%2Fsub/2/v1/chat/completions",
             {"model": "qwen-7b", "messages": [{"role": "user", "content": "again"}]},
+            headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
         )
         assert status2 == 200
 
@@ -162,7 +166,11 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
             proxy.base_url,
             "/v1/chat/completions",
             {"model": "qwen-7b", "messages": [{"role": "user", "content": "third"}]},
-            headers={EPISODE_HEADER: "ep-1/sub", ATTEMPT_HEADER: "2"},
+            headers={
+                "Authorization": f"Bearer {proxy.inbound_api_key}",
+                EPISODE_HEADER: "ep-1/sub",
+                ATTEMPT_HEADER: "2",
+            },
         )
         assert status3 == 200
 
@@ -204,7 +212,10 @@ def test_proxy_completions_fallback_and_length_mismatch() -> None:
                 proxy.base_url,
                 "/v1/completions",
                 {"model": "qwen-base", "prompt": "hello"},
-                headers={EPISODE_HEADER: "ep-cmpl"},
+                headers={
+                    "Authorization": f"Bearer {proxy.inbound_api_key}",
+                    EPISODE_HEADER: "ep-cmpl",
+                },
             )
             assert status == 200
             assert srv.seen[-1]["path"] == "/v1/completions"
@@ -225,7 +236,10 @@ def test_proxy_completions_fallback_and_length_mismatch() -> None:
                 proxy.base_url,
                 "/v1/chat/completions",
                 {"model": "qwen-7b", "messages": []},
-                headers={EPISODE_HEADER: "ep-bad"},
+                headers={
+                    "Authorization": f"Bearer {proxy.inbound_api_key}",
+                    EPISODE_HEADER: "ep-bad",
+                },
             )
             assert status == 502
             assert err["error"]["code"] == "invalid_upstream_response"
@@ -243,7 +257,7 @@ def test_end_to_end_policy_relay_path_mode_through_capture_proxy(
 
     with PolicyCaptureProxy(mock_vllm.url) as proxy:
         relay = PolicyRelay(
-            proxy.path_url, "relay-token", call_file, timeout=5, url_mode="path"
+            proxy.path_url, proxy.inbound_api_key, call_file, timeout=5, url_mode="path"
         )
         try:
             env = relay.environment()
@@ -282,16 +296,19 @@ def test_join_path_b_rollouts_filters_ungraded_and_isolates_attempts(
             proxy.base_url,
             "/fi/ep-a/1/v1/chat/completions",
             {"model": "m", "messages": []},
+            headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
         )
         _post_json(
             proxy.base_url,
             "/fi/ep-a/2/v1/chat/completions",
             {"model": "m", "messages": []},
+            headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
         )
         _post_json(
             proxy.base_url,
             "/fi/ep-ungraded/1/v1/chat/completions",
             {"model": "m", "messages": []},
+            headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
         )
 
         episodes = [
@@ -420,6 +437,7 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
                 proxy.base_url,
                 "/fi/ep-run-1/1/v1/chat/completions",
                 {"model": "qwen-7b", "messages": [{"role": "user", "content": "go"}]},
+                headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
             )
             return {"run_id": "run-123", "state": "running"}
 
@@ -458,7 +476,7 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
         "environment": "retail@retail_base",
         "policy": {
             "base_url": expected_path_url,
-            "api_key": "fi-path-b",
+            "api_key": proxy.inbound_api_key,
             "url_mode": "path",
         },
         "tasks": ["task-1"],
@@ -495,6 +513,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
                     self.proxy.base_url,
                     "/fi/ep-sdk-1/1/v1/chat/completions",
                     {"model": "qwen-7b", "messages": []},
+                    headers={"Authorization": f"Bearer {self.proxy.inbound_api_key}"},
                 )
                 return 201, {"run_id": "run-sdk-1", "state": "queued"}
             if method == "GET" and url.endswith("/runs/run-sdk-1/episodes"):
@@ -535,7 +554,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
     assert transport.requests[0][1] == "https://rl.example/simulate/api/rl/v1/runs"
     assert transport.requests[0][2]["policy"] == {
         "base_url": expected_url,
-        "api_key": "fi-path-b",
+        "api_key": proxy.inbound_api_key,
         "url_mode": "header",
     }
     assert (
@@ -567,6 +586,7 @@ def test_path_b_rollout_requires_https_and_bounds_records(
                 proxy.base_url,
                 f"/fi/ep-cap-{idx}/2.1/v1/chat/completions",
                 {"model": "qwen-7b", "messages": []},
+                headers={"Authorization": f"Bearer {proxy.inbound_api_key}"},
             )
         assert len(proxy.records()) == 2
         assert proxy.records()[0]["attempt_id"] == "2.1"
