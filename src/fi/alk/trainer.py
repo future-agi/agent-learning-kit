@@ -1130,6 +1130,55 @@ def tasks(
     return list((body or {}).get("tasks") or [])
 
 
+_MAX_LABEL_CHARS = 128
+
+
+def _validate_label_str(name: str, value: str) -> str:
+    """Validate a training_run or checkpoint label (1..128 non-empty chars)."""
+    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_LABEL_CHARS:
+        raise ValueError(f"{name} must be a non-empty string of at most {_MAX_LABEL_CHARS} characters")
+    return value
+
+
+def _validate_round(value: int) -> int:
+    """Validate a training round (non-negative integer, rejecting bool)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("round must be a non-negative integer")
+    return value
+
+
+def _label_headers(
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
+) -> dict[str, str]:
+    """Validate optional attempt labels and return their HTTP headers."""
+    out: dict[str, str] = {}
+    if training_run is not None:
+        out["X-FI-Training-Run"] = _validate_label_str("training_run", training_run)
+    if round is not None:
+        out["X-FI-Round"] = str(_validate_round(round))
+    if checkpoint is not None:
+        out["X-FI-Checkpoint"] = _validate_label_str("checkpoint", checkpoint)
+    return out
+
+
+def _label_fields(
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
+) -> dict[str, Any]:
+    """Validate optional attempt labels and return their JSON body fields."""
+    out: dict[str, Any] = {}
+    if training_run is not None:
+        out["training_run"] = _validate_label_str("training_run", training_run)
+    if round is not None:
+        out["round"] = _validate_round(round)
+    if checkpoint is not None:
+        out["checkpoint"] = _validate_label_str("checkpoint", checkpoint)
+    return out
+
+
 @contextmanager
 def episode(
     environment: str,
@@ -1137,6 +1186,9 @@ def episode(
     split: str = "train",
     index: int | None = None,
     task: str | None = None,
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -1170,7 +1222,11 @@ def episode(
 
     base = _root(base_url)
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.
-    headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
+    headers = {
+        **_headers(api_key, secret_key),
+        "X-Deployment": environment,
+        **_label_headers(training_run, round, checkpoint),
+    }
     # A transport made here is closed here, however the episode ends; one passed in belongs to the caller.
     owned = (
         RequestsTransport(create_timeout=create_timeout) if transport is None else None
@@ -1296,6 +1352,9 @@ def start_run(
     policy_api_key: str,
     tasks: list[str] | None = None,
     trials: int = 1,
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     idempotency_key: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
@@ -1313,12 +1372,58 @@ def start_run(
         "env_name": environment,
         "trials": trials,
         "policy": {"base_url": policy_base_url, "api_key": policy_api_key},
+        **_label_fields(training_run, round, checkpoint),
     }
     if tasks is not None:
         body["task_specs"] = list(tasks)
     client = _Patient(transport or RequestsTransport())
     status, answer = client.request(
         "POST", f"{base}/runs", headers=headers, json_body=body
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
+
+
+def finish_training_run(
+    environment: str,
+    training_run: str,
+    *,
+    checkpoint: str | None = None,
+    policy_base_url: str | None = None,
+    policy_api_key: str | None = None,
+    policy_model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """Mark a labelled training run finished, optionally starting a held-out evaluation on ``checkpoint``."""
+    _validate_label_str("training_run", training_run)
+    if checkpoint is not None:
+        _validate_label_str("checkpoint", checkpoint)
+    policy_parts = (policy_base_url, policy_api_key, policy_model)
+    if any(p is not None for p in policy_parts) and not all(
+        isinstance(p, str) and p.strip() for p in policy_parts
+    ):
+        raise ValueError(
+            "give all three of policy_base_url, policy_api_key, and policy_model, or none"
+        )
+    body: dict[str, Any] = {
+        "env_name": environment,
+        "training_run": training_run,
+    }
+    if checkpoint is not None:
+        body["checkpoint"] = checkpoint
+    if all(p is not None for p in policy_parts):
+        body["policy"] = {
+            "base_url": policy_base_url,
+            "api_key": policy_api_key,
+            "model": policy_model,
+        }
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "POST", f"{base}/training_runs/finish", headers=_headers(api_key, secret_key), json_body=body
     )
     Episode._raise_for(status, answer)
     return dict(answer or {})

@@ -692,3 +692,35 @@ def test_the_speech_tool_is_renamed_as_its_provider_name() -> None:
     listing = ors_adapter.tools_response(tools, "openai", speech_tool="crm.say to")
     names = {tool["function"]["name"] for tool in listing["tools"]}
     assert listing["speech_tool"]["name"] in names and listing["speech_tool"]["name"] != "crm.say to"
+
+
+def test_episode_log_returns_door_rows_and_terminal_call_omits_reasons() -> None:
+    class _FakeLog:
+        def rows(self) -> list[dict[str, Any]]:
+            return [{"tool": "refund", "ok": True, "outcome": "committed"}]
+
+    class _DoorWithLog:
+        log = _FakeLog()
+        sub_goal_reasons = {"rule_a": "wrong amount"}
+
+    class _ReleasesWithLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithLog()
+            return opened
+
+    client = _client(_ReleasesWithLog(Decision(status=Status.FAILED, sub_goals={"rule_a": False})))
+    assert client.get("/episode_log").status_code == 400
+    assert client.get("/episode_log", headers={"X-Session-ID": "missing"}).status_code == 404
+
+    sid = _open(client)
+    finished = _finish(client, sid)
+    observations = finished["output"]["metadata"]["futureagi_grading"]["observations"]
+    assert "sub_goal_reasons" not in observations
+
+    log_resp = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert log_resp.status_code == 200
+    assert log_resp.json() == {
+        "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
+        "sub_goal_reasons": {"rule_a": "wrong amount"},
+    }

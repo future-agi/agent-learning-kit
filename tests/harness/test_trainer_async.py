@@ -873,3 +873,36 @@ def test_stream_transport_errors_sync_and_async(monkeypatch) -> None:
         assert drop_reason(async_conn.value) == "transport_error"
 
     asyncio.run(check_async())
+
+
+def test_async_episode_sends_label_headers() -> None:
+    class _HeaderService(Service):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_headers: list[tuple[str, dict[str, str]]] = []
+
+        def stream(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None):
+            self.stream_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+    inner = _HeaderService()
+    fake = AsyncService(inner)
+
+    async def go() -> None:
+        async with async_episode(
+            ENV,
+            index=0,
+            training_run="async-run",
+            round=7,
+            checkpoint="step-7",
+            transport=fake,
+            keepalive_seconds=None,
+            **KEYS,
+        ) as ep:
+            await ep.finish()
+
+    _run(go())
+    create_session = [hdrs for url, hdrs in inner.stream_headers if url.endswith("/create_session")][0]
+    assert create_session["X-FI-Training-Run"] == "async-run"
+    assert create_session["X-FI-Round"] == "7"
+    assert create_session["X-FI-Checkpoint"] == "step-7"

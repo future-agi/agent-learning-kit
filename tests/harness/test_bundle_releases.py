@@ -820,3 +820,85 @@ def test_bundle_releases_wires_step_limit(built):
 
     assert default_step_limit(10) == 60
     assert default_step_limit(2) == 25
+
+
+def test_sub_goal_reasons_train_only_sanitized_and_never_in_call(built):
+    """Failure sentences are sanitized, kept on train split for /episode_log, and absent from test split & /call."""
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from fi.alk.harness.bundle_releases import sanitize_code_reason
+    from fi.alk.harness.ors_routes import ors_router
+
+    sanitized = sanitize_code_reason(
+        "order 'ORD-1041' expected 42 != 99",
+        [{"tool": "cancel_order", "arguments": {"order_id": "ORD-1041", "amount": 42}}],
+    )
+    assert "ORD-1041" not in sanitized
+    assert "42" not in sanitized
+    assert "99" not in sanitized
+    assert "[redacted]" in sanitized
+
+    class _FalseJudge:
+        async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
+            return False, "judge noted wrong item"
+
+    releases = BundleReleases(
+        [(built / "environment", built / "suite")],
+        customer=_scripted(),
+        judge=_FalseJudge(),
+    )
+    app = FastAPI()
+    app.include_router(ors_router(releases))
+    client = TestClient(app)
+
+    def _open_and_finish(task_spec: str) -> tuple[str, dict]:
+        sid = ""
+        for line in client.post("/create_session").text.splitlines():
+            if line.startswith("data: ") and not sid:
+                sid = line[6:].strip()
+        assert sid
+        assert (
+            client.post(
+                "/create",
+                headers={"X-Session-ID": sid},
+                json={"env_name": ENV, "task_spec": task_spec},
+            ).status_code
+            == 200
+        )
+        raw = client.post(
+            f"/{ENV}/call",
+            headers={"X-Session-ID": sid},
+            json={"name": "end_conversation", "input": {}},
+        ).text
+        event = ""
+        chunks: list[str] = []
+        for line in raw.splitlines():
+            if line.startswith("event: "):
+                event = line[7:].strip()
+            elif line.startswith("data: ") and event in ("chunk", "end"):
+                chunks.append(line[6:])
+        return sid, json.loads("".join(chunks))
+
+    # Train episode: /call omits sub_goal_reasons, /episode_log includes sanitized reasons.
+    train_tasks = client.post(f"/{ENV}/tasks", json={"split": "train"}).json()["tasks"]
+    assert train_tasks
+    sid_train, call_body = _open_and_finish(train_tasks[0])
+    obs_train = call_body["output"]["metadata"]["futureagi_grading"]["observations"]
+    assert "sub_goal_reasons" not in obs_train
+    log_train = client.get("/episode_log", headers={"X-Session-ID": sid_train}).json()
+    assert "rows" in log_train
+    assert "sub_goal_reasons" in log_train
+    assert log_train["sub_goal_reasons"]
+
+    # Test episode: /call and /episode_log both omit sub_goal_reasons.
+    test_tasks = client.post(f"/{ENV}/tasks", json={"split": "test"}).json()["tasks"]
+    if test_tasks:
+        sid_test, call_test = _open_and_finish(test_tasks[0])
+        obs_test = call_test["output"]["metadata"]["futureagi_grading"]["observations"]
+        assert "sub_goal_reasons" not in obs_test
+        log_test = client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
+        assert "rows" in log_test
+        assert "sub_goal_reasons" not in log_test

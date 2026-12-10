@@ -201,6 +201,15 @@ def ors_router(
         except OrsError as exc:
             raise _refuse(exc) from exc
 
+    @router.get("/episode_log")
+    async def episode_log(
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        try:
+            return ors_adapter.episode_log(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
     @router.post("/create")
     def create(  # sync: opening restores a world and waits on the customer, so it runs off the event loop
         body: _CreateBody,

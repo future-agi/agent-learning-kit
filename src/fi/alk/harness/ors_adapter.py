@@ -533,6 +533,23 @@ def ping(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"status": "ok"}
 
 
+def episode_log(store: SessionStore, sid: str | None) -> dict[str, Any]:
+    """`/episode_log`: the current episode's action-log rows (and train-only failure reasons), before `/delete`."""
+    if not sid:
+        raise OrsError(400, "missing X-Session-ID header")
+    session = store.get(sid)
+    if session is None or session.deleted or session.episode is None or session.idle(store.idle_seconds):
+        raise OrsError(404, "Active environment not found")
+    door = getattr(session.episode, "door", None)
+    log = getattr(door, "log", None)
+    rows = list(log.rows()) if log is not None and hasattr(log, "rows") else []
+    out: dict[str, Any] = {"rows": rows}
+    reasons = getattr(door, "sub_goal_reasons", None)
+    if isinstance(reasons, Mapping):
+        out["sub_goal_reasons"] = dict(reasons)
+    return out
+
+
 def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
     """`/delete`. Tears the episode down. Quietly 200 for a session it does not know.
 
