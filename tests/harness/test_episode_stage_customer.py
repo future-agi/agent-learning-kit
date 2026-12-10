@@ -302,3 +302,32 @@ def test_the_customers_tokens_are_the_stages_and_zero_when_it_counts_none() -> N
     stage.simulator_tokens = (40, 12)
     assert StageCustomer(stage, INSTRUCTION).simulator_tokens == (40, 12)
     assert StageCustomer(_Stage("Hi."), INSTRUCTION).simulator_tokens == (0, 0)
+
+
+def test_stage_customer_reply_routes_through_spoke_and_raises_actor_model_failed() -> None:
+    """P1-4: StageCustomer.reply() catches turn.error and provider error text via _spoke()."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+
+    class _ErrTurnStage(_Stage):
+        async def say(self, message: str):
+            if self.heard:
+                return SimpleNamespace(text="", error="403 Forbidden")
+            return await super().say(message)
+
+    person1 = StageCustomer(_ErrTurnStage("Hi."), INSTRUCTION)
+    try:
+        assert person1.opening() == "Hi."
+        with pytest.raises(ActorModelFailed, match="403 Forbidden"):
+            person1.reply("How can I help?")
+    finally:
+        person1.close()
+
+    person2 = StageCustomer(
+        _Stage("Hi.", "API Error (403): Credit balance is too low"), INSTRUCTION
+    )
+    try:
+        assert person2.opening() == "Hi."
+        with pytest.raises(ActorModelFailed, match="provider error text"):
+            person2.reply("How can I help?")
+    finally:
+        person2.close()
