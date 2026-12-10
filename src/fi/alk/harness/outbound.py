@@ -2750,7 +2750,14 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
 
 
 _LATER_CALL_FIELDS = frozenset(
-    {"stop_reason", "target_metrics", "duplicate_commits", "policy_calls", "reward_definition", "mode"}
+    {
+        "stop_reason",
+        "target_metrics",
+        "duplicate_commits",
+        "policy_calls",
+        "reward_definition",
+        "mode",
+    }
 )
 
 
@@ -3064,6 +3071,7 @@ class ArtifactKind(str, Enum):
     VISUAL_TIMELINE = "visual_timeline"
     SCREENSHOT = "screenshot"
     CUA_GUARDS = "cua_guards"
+    RLDS_TRAJECTORY = "rlds_trajectory"
     TRANSCRIPT = "transcript"
     TOOL_TRACE = "tool_trace"
     # The world's records at a trial's end, with its action log: kept so a fixed check can grade the trial again.
@@ -3257,6 +3265,7 @@ _DEFAULT_ARTIFACT_CONTENT_TYPES: dict[ArtifactKind, str] = {
     ArtifactKind.RECORDING_VIDEO: "video/webm",
     ArtifactKind.VISUAL_TIMELINE: "application/json",
     ArtifactKind.CUA_GUARDS: "application/json",
+    ArtifactKind.RLDS_TRAJECTORY: "application/jsonl",
     ArtifactKind.SCREENSHOT: "image/png",
     ArtifactKind.TRANSCRIPT: "application/json",
     ArtifactKind.RESULT: "application/json",

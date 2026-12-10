@@ -218,6 +218,22 @@ def test_a_contract_without_a_model_saves_and_builds_as_before(tmp_path):
     assert document["model"] is None
 
 
+def test_submit_refuses_a_native_runtime_that_names_a_dockerfile(tmp_path):
+    contract = json.loads((FIXTURES / "chat_source.json").read_text(encoding="utf-8"))["contract"]
+    contract["runtime"] = {
+        **contract["runtime"],
+        "execution": "native",
+        "compose_file": "",
+        "service": "",
+        "command": ["python", "agent.py"],
+        "dockerfile": "Dockerfile",
+    }
+    result = accept_contract(contract, tmp_path / "out")
+    assert result.get("is_error")
+    assert "native cannot select a Dockerfile" in json.dumps(result)
+    assert not (tmp_path / "out" / "contract.json").exists()
+
+
 # No source: nothing to check the model against
 
 
@@ -9384,3 +9400,61 @@ def test_the_definition_the_reading_is_shown_leaves_out_the_prompt_check(
     monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
     briefed = _provider_import_briefing()
     assert "Take bookings." in briefed and PROMPT_CHECK not in briefed
+
+
+@pytest.mark.parametrize("url_path", ["", "/mcp", "/api/v1/mcp/"])
+def test_runtime_tool_service_accepts_valid_url_path(url_path):
+    from fi.alk.harness.contract import RuntimeToolService
+
+    svc = RuntimeToolService(
+        command=["python", "-m", "mcp_server.server"],
+        port=8001,
+        url_environment="MCP_SERVER_URL",
+        url_path=url_path,
+    )
+    assert svc.url_path == url_path
+    dumped = svc.model_dump(mode="json")
+    if url_path == "":
+        assert "url_path" not in dumped
+    else:
+        assert dumped["url_path"] == url_path
+
+
+def test_runtime_tool_service_url_path_schema_exposes_pattern_and_max_length():
+    from fi.alk.harness.contract import RuntimeToolService
+
+    schema = RuntimeToolService.model_json_schema()["properties"]["url_path"]
+    assert schema["maxLength"] == 256
+    assert schema["pattern"] == r"^((/[A-Za-z0-9._~-]+)+/?)?$"
+
+
+@pytest.mark.parametrize(
+    ("bad_path", "expected_match"),
+    [
+        ("mcp", None),
+        ("/", None),
+        ("//mcp", None),
+        ("/a/../b", "runtime_tool_service_url_path_invalid"),
+        ("/./mcp", "runtime_tool_service_url_path_invalid"),
+        ("/mcp?x=1", None),
+        ("/mcp#f", None),
+        ("/m cp", None),
+        ("/%2e%2e", None),
+        ("/{{WORLD_DATABASE_URL}}", None),
+        ("/w/tok", "runtime_tool_service_url_path_invalid"),
+        ("/w", "runtime_tool_service_url_path_invalid"),
+        ("/" + "a" * 256, None),
+    ],
+)
+def test_runtime_tool_service_rejects_invalid_url_path(bad_path, expected_match):
+    from pydantic import ValidationError
+
+    from fi.alk.harness.contract import RuntimeToolService
+
+    with pytest.raises(ValidationError, match=expected_match):
+        RuntimeToolService(
+            command=["python", "-m", "mcp_server.server"],
+            port=8001,
+            url_environment="MCP_SERVER_URL",
+            url_path=bad_path,
+        )
