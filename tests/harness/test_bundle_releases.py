@@ -841,6 +841,15 @@ def test_sub_goal_reasons_train_only_sanitized_and_never_in_call(built):
     assert "99" not in sanitized
     assert "[redacted]" in sanitized
 
+    # Single-pass token-bounded redaction must not corrupt "order" or "[redacted]".
+    bounded = sanitize_code_reason(
+        "order 'ORD-1041' failed: expected: 42, expected=42, total > 10",
+        [{"tool": "cancel_order", "arguments": {"code": "red", "flag": "or", "order_id": "ORD-1041"}}],
+    )
+    assert bounded.startswith('order "[redacted]" failed:')
+    assert "42" not in bounded and "10" not in bounded
+    assert "[redacted]" in bounded and "[[redacted]" not in bounded
+
     class _FalseJudge:
         async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
             return False, "judge noted wrong item"

@@ -264,10 +264,10 @@ def grade_trial(episode: Episode, judge: Judge, joint_judge: Judge | None = None
 
 _QUOTED_LITERAL = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*')""")
 _EXPECTED_COMPARISON = re.compile(
-    r"\b(expected|wanted|should be)\s+([^\s,;]+)",
+    r"\b(expected|wanted|should be)(\s*[:=]\s*|\s+)([^\s,;]+)",
     re.IGNORECASE,
 )
-_OP_COMPARISON = re.compile(r"(==|!=|>=|<=)\s*([^\s,;]+)")
+_OP_COMPARISON = re.compile(r"(==|!=|>=|<=|(?<!-)>|<)(\s*)([^\s,;]+)")
 
 
 def _reference_scalars(value: Any) -> list[str]:
@@ -305,12 +305,17 @@ def sanitize_code_reason(
     cleaned = reason.strip()
     if not cleaned:
         return ""
-    for literal in _reference_scalars(reference):
-        if literal in cleaned:
-            cleaned = cleaned.replace(literal, "[redacted]")
+    literals = _reference_scalars(reference)
+    if literals:
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9_])(?:"
+            + "|".join(re.escape(literal) for literal in literals)
+            + r")(?![A-Za-z0-9_])"
+        )
+        cleaned = pattern.sub("[redacted]", cleaned)
     cleaned = _QUOTED_LITERAL.sub('"[redacted]"', cleaned)
-    cleaned = _EXPECTED_COMPARISON.sub(r"\1 [redacted]", cleaned)
-    cleaned = _OP_COMPARISON.sub(r"\1 [redacted]", cleaned)
+    cleaned = _EXPECTED_COMPARISON.sub(r"\1\2[redacted]", cleaned)
+    cleaned = _OP_COMPARISON.sub(r"\1\2[redacted]", cleaned)
     return cleaned
 
 
