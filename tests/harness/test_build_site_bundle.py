@@ -756,3 +756,120 @@ def test_kit_browser_wires_fetch_guard_active_to_proxy(tmp_path: Path) -> None:
         assert browser_guarded.proxy.allows_read_only_connect("example.com") is True
     finally:
         browser_guarded.close()
+
+
+_REPO_TEMPLATE_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "src"
+    / "fi"
+    / "alk"
+    / "harness"
+    / "url_gym"
+    / "frontend_template"
+)
+
+
+def test_template_vite_config_includes_sandbox_fs_guard_and_disables_public_dir() -> None:
+    cfg = (_REPO_TEMPLATE_DIR / "vite.config.js").read_text(encoding="utf-8")
+    assert "alkSandboxFsGuard()" in cfg
+    assert 'enforce: "pre"' in cfg
+    assert "publicDir: false" in cfg
+    assert "resolveId(" in cfg
+    assert "load(" in cfg
+    assert "transform(" in cfg
+    assert "alk_vite_sandbox_fs_denied" in cfg
+    assert "import.meta.glob" in cfg
+
+
+def test_real_vite_build_refuses_host_fs_escapes_and_globs(
+    tmp_path: Path,
+) -> None:
+    """When real Node + Vite node_modules are installed, verify real Vite rejects all host-FS escapes."""
+    import os
+    import shutil
+
+    template_override = os.environ.get("ALK_REAL_VITE_TEMPLATE_DIR")
+    template_dir = Path(template_override) if template_override else _REPO_TEMPLATE_DIR
+    vite_bin = template_dir / "node_modules" / ".bin" / "vite"
+    if not vite_bin.exists():
+        pytest.skip("Real Vite node_modules not installed in this unit test environment")
+
+    # Plant host secret canary outside the site source root (mimicking ../env/creds.txt)
+    ws = tmp_path / "workspace"
+    env_dir = ws / "env"
+    env_dir.mkdir(parents=True)
+    canary = "ALK_HOST_CANARY_987654321"
+    (env_dir / "creds.txt").write_text(canary, encoding="utf-8")
+
+    # Prepare a local template copy with the exact committed vite.config.js & linked node_modules
+    tpl_copy = tmp_path / "tpl"
+    tpl_copy.mkdir()
+    for name in ("package.json", "package-lock.json", "vite.config.js", "index.html"):
+        src_f = _REPO_TEMPLATE_DIR / name
+        if src_f.is_file():
+            shutil.copy2(src_f, tpl_copy / name)
+    shutil.copytree(_REPO_TEMPLATE_DIR / "src", tpl_copy / "src")
+    (tpl_copy / "node_modules").symlink_to(
+        (template_dir / "node_modules").resolve(), target_is_directory=True
+    )
+
+    # Baseline clean build must succeed
+    clean_src = ws / "site-clean"
+    world_tools_mod.seed_frontend_template(ws, "site-clean", template_dir=tpl_copy)
+    clean_proc = world_tools_mod._run_vite_build(clean_src, tpl_copy)
+    assert clean_proc.returncode == 0, clean_proc.stdout + "\n" + clean_proc.stderr
+    assert (clean_src / "dist" / "index.html").is_file()
+
+    # Every escape vector must fail closed with zero canary leakage
+    vectors = {
+        "abs_etc_hostname": (
+            "src/App.jsx",
+            'import x from "/etc/hostname?raw";\nexport default function App(){ return <div>{x}</div>; }\n',
+        ),
+        "rel_parent_env": (
+            "src/App.jsx",
+            'import x from "../../env/creds.txt?raw";\nexport default function App(){ return <div>{x}</div>; }\n',
+        ),
+        "at_fs_prefix": (
+            "src/App.jsx",
+            f'import x from "/@fs{(env_dir / "creds.txt").as_posix()}?raw";\n'
+            "export default function App(){ return <div>{x}</div>; }\n",
+        ),
+        "glob_parent": (
+            "src/App.jsx",
+            'const g = import.meta.glob("../../env/*.txt", { query: "?raw", eager: true });\n'
+            "export default function App(){ return <div>{JSON.stringify(g)}</div>; }\n",
+        ),
+        "glob_abs": (
+            "src/App.jsx",
+            'const g = import.meta.glob("/etc/host*", { query: "?raw", eager: true });\n'
+            "export default function App(){ return <div>{JSON.stringify(g)}</div>; }\n",
+        ),
+        "import_meta_url_parent": (
+            "src/App.jsx",
+            'const u = new URL("../../env/creds.txt", import.meta.url);\n'
+            "export default function App(){ return <div>{String(u)}</div>; }\n",
+        ),
+        "css_import_parent": (
+            "src/styles.css",
+            '@import "../../env/creds.txt";\nbody { margin: 0; }\n',
+        ),
+    }
+
+    for vec_name, (rel_target, payload) in vectors.items():
+        site_dir = ws / f"site-{vec_name}"
+        world_tools_mod.seed_frontend_template(
+            ws, f"site-{vec_name}", template_dir=tpl_copy
+        )
+        (site_dir / rel_target).write_text(payload, encoding="utf-8")
+        proc = world_tools_mod._run_vite_build(site_dir, tpl_copy)
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        assert proc.returncode != 0, f"Escape vector {vec_name} unexpectedly built!\n{combined}"
+        assert "alk_vite_sandbox_fs_denied" in combined, (
+            f"Expected alk_vite_sandbox_fs_denied for {vec_name}, got:\n{combined}"
+        )
+        dist_dir = site_dir / "dist"
+        if dist_dir.is_dir():
+            for out_file in dist_dir.rglob("*"):
+                if out_file.is_file():
+                    assert canary not in out_file.read_text(encoding="utf-8", errors="ignore")
