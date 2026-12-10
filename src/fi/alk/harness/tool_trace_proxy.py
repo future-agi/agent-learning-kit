@@ -4,6 +4,7 @@ The HTTP surface of the world's door (`world_door.py`): every rule lives in the 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -93,6 +94,10 @@ _FAULTS_CONNECTION = None
 _FAULTS_LOCK = threading.Lock()
 # The version of the faults row last read: the runner rewrites it at every trial's start, so a new version is a new trial.
 _FAULTS_TRIAL = None
+# Psycopg exception base class names checked across an exception's MRO so psycopg stays out of top-level imports:
+# any OperationalError or InterfaceError (including AdminShutdown, CrashShutdown, CannotConnectNow, dropped sockets,
+# and closed handles) drops the cached handle and retries once on a fresh connection.
+_RECONNECT_ERRORS = frozenset({"OperationalError", "InterfaceError"})
 
 
 def _trial_row(column: str, *, strict: bool = False) -> tuple | None:
@@ -102,20 +107,33 @@ def _trial_row(column: str, *, strict: bool = False) -> tuple | None:
     if not DATABASE_URL:
         return None
     with _FAULTS_LOCK:
-        try:
-            if _FAULTS_CONNECTION is None or _FAULTS_CONNECTION.closed:
-                import psycopg
+        for retried in (False, True):
+            reused = _FAULTS_CONNECTION is not None and not _FAULTS_CONNECTION.closed
+            try:
+                if not reused:
+                    import psycopg
 
-                _FAULTS_CONNECTION = psycopg.connect(
-                    DATABASE_URL, autocommit=True, connect_timeout=5, options=pinned_options()
-                )
-            return _FAULTS_CONNECTION.execute(
-                f"SELECT {column} FROM public._alk_trial_faults WHERE id = 1"  # noqa: S608 - a fixed column name
-            ).fetchone()
-        except Exception as exc:  # noqa: BLE001 - no table or column: nothing was ever set this trial
-            if strict and type(exc).__name__ not in {"UndefinedTable", "UndefinedColumn"}:
-                raise
-            return None
+                    _FAULTS_CONNECTION = psycopg.connect(
+                        DATABASE_URL, autocommit=True, connect_timeout=5, options=pinned_options()
+                    )
+                return _FAULTS_CONNECTION.execute(
+                    f"SELECT {column} FROM public._alk_trial_faults WHERE id = 1"  # noqa: S608 - a fixed column name
+                ).fetchone()
+            except Exception as exc:  # noqa: BLE001 - no table or column: nothing was ever set this trial
+                if _RECONNECT_ERRORS & {cls.__name__ for cls in type(exc).__mro__}:
+                    # `closed` stays False until psycopg reads the server's termination (e.g. AdminShutdown after a
+                    # world reset): drop and close the handle on any OperationalError/InterfaceError so we reconnect
+                    # once on a reused handle and never leave a dead handle cached for the next call.
+                    dead, _FAULTS_CONNECTION = _FAULTS_CONNECTION, None
+                    with contextlib.suppress(Exception):
+                        if dead is not None:
+                            dead.close()
+                    if reused and not retried:
+                        continue
+                if strict and type(exc).__name__ not in {"UndefinedTable", "UndefinedColumn"}:
+                    raise
+                return None
+    return None
 
 
 def _trial_faults() -> list[dict]:

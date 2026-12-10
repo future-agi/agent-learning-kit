@@ -52,7 +52,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
-from urllib.parse import quote as urlquote, urlsplit
+from urllib.parse import quote as urlquote, unquote as urlunquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
@@ -83,6 +83,7 @@ from .world_roles import (
     PG_CATALOG_PLANTS,
     STORE_ROLE_PREFIX,
     WORLD_ROLE_PREFIX,
+    WORLD_DATABASE_PARTS,
     WORLD_DOOR_DATABASE_URL,
     WORLD_READER_DATABASE_URL,
     door_role_name,
@@ -1178,6 +1179,36 @@ def build_endpoints(
     return endpoints
 
 
+def world_database_parts(url: str) -> dict[str, str]:
+    """Derive the five split PostgreSQL connection parts from a single world URL.
+
+    Uses ``unquote`` (not ``unquote_plus``) because ``+`` is literal in userinfo, strips IPv6
+    brackets via ``urlsplit().hostname``, defaults an omitted port to ``"5432"``, and fails
+    closed on missing host/user/password/database or an invalid port.
+    """
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ProcessRuntimeError(
+            "render",
+            "internal_invalid_database_url",
+            "world database URL has an invalid port or host",
+        ) from exc
+    host = parsed.hostname or ""
+    user = urlunquote(parsed.username or "")
+    password = urlunquote(parsed.password or "")
+    db_name = urlunquote(parsed.path.lstrip("/"))
+    if not host or not user or not password or not db_name or "/" in db_name:
+        raise ProcessRuntimeError(
+            "render",
+            "internal_invalid_database_url",
+            "world database URL is missing required connection parts",
+        )
+    values = (host, str(port or 5432), db_name, user, password)
+    return dict(zip(WORLD_DATABASE_PARTS, values, strict=True))
+
+
 def configuration_addresses_from_endpoints(
     endpoints: dict[str, RuntimeEndpoint],
 ) -> dict[str, str]:
@@ -1190,6 +1221,8 @@ def configuration_addresses_from_endpoints(
     }
     for endpoint in endpoints.values():
         if endpoint.configuration_name == _WORLD_DATABASE_URL:
+            if endpoint.protocol == "postgres":
+                addresses.update(world_database_parts(addresses[_WORLD_DATABASE_URL]))
             addresses[WORLD_DOOR_DATABASE_URL] = (
                 endpoint.door_address or endpoint.tool_address or endpoint.address
             )
@@ -3823,6 +3856,11 @@ def spawn_source_process(
         ) from exc
     from .runtime_files import materialize_config_resources
 
+    world_parts = {
+        name: configuration_addresses[name]
+        for name in WORLD_DATABASE_PARTS
+        if name in configuration_addresses
+    }
     # Match process_preflight: only declared target-provider secrets may enter
     # runtime config files, never platform observability-export secrets injected
     # for the mark hook.
@@ -3847,6 +3885,7 @@ def spawn_source_process(
             process.directories,
             config_secrets,
             authoritative_endpoints,
+            world_parts=world_parts,
             protected_names=configuration_addresses,
         )
         if resolved_user is not None and (process.config_files or process.directories):
@@ -4001,6 +4040,16 @@ def spawn_source_process(
         output_redactions.update(local_auth_values)
     if site_key and process.user is ProcessUser.SVC_TOOLS:
         output_redactions["SITE_KEY"] = site_key
+    world_password = world_parts.get("WORLD_DATABASE_PASSWORD")
+    if world_password and (
+        any("{{WORLD_DATABASE_PASSWORD}}" in value for value in process.environment.values())
+        or any(
+            value == "{{WORLD_DATABASE_PASSWORD}}"
+            for resource in process.config_files.values()
+            for value in resource.values.values()
+        )
+    ):
+        output_redactions["WORLD_DATABASE_PASSWORD"] = world_password
     port = port_plan.port_for(process.name, world_index)
     if runner is default_process_runner:
         # A real process binds this port: a holder another pass left behind would make it exit

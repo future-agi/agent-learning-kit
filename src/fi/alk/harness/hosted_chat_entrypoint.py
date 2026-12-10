@@ -1157,14 +1157,21 @@ class HostedChatRuntime:
 
     async def _open_for_designing(self) -> Stage:
         from . import spend
+        from .container_image.hosted import load_hosted_container_image
         from .design.hosted import OUTPUT, design_job, wait_for_design
         from .design.session import open_for_designing
 
         # The platform reads this ledger before the sandbox is deleted and bills it as authoring.
         spend.journal_to(self.workspace / "cost.json")
         # A resumed design file predates validation for this launch.
-        attempt_id = design_job(self.job).attempt_id
+        job_spec = design_job(self.job)
+        attempt_id = job_spec.attempt_id
         await wait_for_design(self.workspace, attempt_id)
+        container_image = (
+            load_hosted_container_image(self.workspace, job_spec.container_image)
+            if job_spec.container_image is not None
+            else None
+        )
         if self._view_proof is None:
             from .design.proof import ViewProof
 
@@ -1179,6 +1186,7 @@ class HostedChatRuntime:
             attempt_id=attempt_id,
             before_validation=self._checkpoint_design_validation,
             validation_update=self._design_validation_update,
+            container_image=container_image,
             hosted_prompt=(
                 "\n\n## Hosted conversation behavior\n"
                 "Reply directly to the person in this conversation. Never describe work as done "
