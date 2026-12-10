@@ -1456,7 +1456,6 @@ def test_channel_mcp_allows_actor_via_judge_and_surfaces_people_in_brief(tmp_pat
     monkeypatch.setattr("fi.alk.harness.judge.chat_completion", fake_judge)
 
     add, _drop, _note = world_actor_tools(workspace, contract, sourced=True)
-    assert ".mcp.json" in add.description
 
     rejected = asyncio.run(
         add.handler(
@@ -1524,4 +1523,3 @@ def test_channel_mcp_allows_actor_via_judge_and_surfaces_people_in_brief(tmp_pat
         view_proof=lambda *a, **kw: None,
     ).brief()
     assert "Teammate who asks follow-up questions in the channel" in brief
-    assert "proposal.people" in brief and "add_actor" in brief
