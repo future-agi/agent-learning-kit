@@ -2771,7 +2771,8 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
-        if not bound and not stdio_tools:
+        has_passthrough = stdio is not None and stdio.passthrough
+        if not bound and not stdio_tools and not has_passthrough:
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "none of the agent's tools runs in its own process, so none can be routed to the world",
@@ -2824,8 +2825,9 @@ def _code_agent_process(
             framework = str(code_agent.get("framework") or "").strip()
             if framework:
                 environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
-        # Every stdio server in the file is swapped, including one none of the declared tools is
-        # on (a third-party server, say): it lists nothing and answers every call as not served,
+        # Every stdio server in the file is swapped: one with named tools lists only those; a
+        # passthrough (`*`) server for a zero-tool dynamic-discovery agent forwards the world's
+        # tools; any other third-party server lists nothing and answers every call as not served,
         # so the agent never starts a real server in the world.
         if stdio is not None:
             environment[STDIO_PLAN_ENV] = stdio.as_environment()

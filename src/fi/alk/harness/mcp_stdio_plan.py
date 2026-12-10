@@ -58,6 +58,10 @@ class StdioPlan:
             for world in tools.values()
         }
 
+    @property
+    def passthrough(self) -> bool:
+        return any(tools == "*" for tools in self.servers.values())
+
     def as_environment(self) -> str:
         return json.dumps({"config": self.config, "servers": self.servers}, sort_keys=True)
 
@@ -391,10 +395,6 @@ def plan_stdio_servers(
         if len(entries) == 1 and len(stdio) == 1:
             [only] = stdio
             servers[only][tool] = tool
-            continue
-        owner = next((name for name in by_length if tool.startswith(f"{name}_")), None)
-        if owner is not None:
-            servers[owner][tool] = tool
     return StdioPlan(config=config_path, servers=servers, moved=frozenset(moved & set(door)))
 
 
