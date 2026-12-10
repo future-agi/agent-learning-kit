@@ -1681,6 +1681,11 @@ class Runtime(BaseModel):
 
 
 def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
+    if runtime and runtime.command:
+        from .framework_servers import adk_cli_chat_problem
+
+        if problem := adk_cli_chat_problem(list(runtime.command)):
+            return problem
     interface = runtime.interface if runtime else None
     if interface and (
         interface.kind == "http"

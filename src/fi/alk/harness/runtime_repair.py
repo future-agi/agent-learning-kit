@@ -1773,8 +1773,10 @@ def _command_behavior(command):
     return result
 
 
-def _validate_ingress_command(root, runtime, evidence_files):
+def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | None = None):
     import tomllib
+
+    from .framework_servers import adk_server_evidenced
 
     command = _strip_runner_prefix(list(runtime.command))
     if not command:
@@ -1870,6 +1872,17 @@ def _validate_ingress_command(root, runtime, evidence_files):
     else:
         valid = script(command[0])
     if valid:
+        return
+    evidence_text = (
+        declared
+        if declared is not None
+        else "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+            if path.stat().st_size <= 1_000_000
+        )
+    )
+    if adk_server_evidenced(root, command, runtime.workdir, evidence_text):
         return
     for path in evidence_files:
         if path.stat().st_size > 1_000_000:
@@ -2126,6 +2139,7 @@ def _validate_ingress_repair(
     evidence_files,
     *,
     available_secret_aliases: frozenset[str] = frozenset(),
+    declared: str | None = None,
 ):
     from .contract import _runtime_template_names
 
@@ -2165,7 +2179,7 @@ def _validate_ingress_repair(
     if (root / runtime.workdir).resolve() != (root / original.workdir).resolve():
         raise ValueError("runtime_repair_ingress_component_changed")
     if runtime.command != original.command:
-        _validate_ingress_command(root, runtime, evidence_files)
+        _validate_ingress_command(root, runtime, evidence_files, declared=declared)
     before, after = original.interface, runtime.interface
     if (
         before is None
@@ -2616,12 +2630,19 @@ def validate_runtime_plan_patch(
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
         raise ValueError("runtime_repair_base_contract_hash_mismatch")
-    from .framework_servers import langgraph_config_problem
+    from .framework_servers import (
+        adk_cli_chat_problem,
+        adk_server_evidenced,
+        langgraph_config_problem,
+    )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
     problem = langgraph_config_problem(root, patch.runtime.model_dump())
     if problem:
         raise ValueError(f"runtime_repair_langgraph_config_invalid: {problem}")
+    if contract.modality == "chat" and patch.runtime.command:
+        if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
+            raise ValueError(adk_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
@@ -2635,6 +2656,15 @@ def validate_runtime_plan_patch(
         # traceback or build error that goes back to the model.
         raise ValueError("runtime_repair_runtime_names_kept_out_file")
 
+    declared = (
+        "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+        )
+        if (ingress_repair or patch.runtime.command)
+        else ""
+    )
+
     if ingress_repair:
         if not evidence_files or len(evidence_files) != len(patch.evidence_paths):
             raise ValueError("runtime_repair_ingress_source_evidence_required")
@@ -2644,6 +2674,7 @@ def validate_runtime_plan_patch(
             patch.runtime,
             evidence_files,
             available_secret_aliases=available_secret_aliases,
+            declared=declared,
         )
 
     if patch.runtime_dependencies is not None:
@@ -3031,32 +3062,39 @@ def validate_runtime_plan_patch(
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
-        declared = "\n".join(
-            path.read_text(encoding="utf-8", errors="replace")[:100_000]
-            for path in evidence_files
-        )
-        if command_changed and launcher not in _SAFE_RUNTIME_LAUNCHERS and not _whole_word(
-            runtime.command[0], declared
+        if (
+            command_changed
+            and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
+            and not _whole_word(runtime.command[0], declared)
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
         if command_changed and launcher in _LAUNCHERS_OF_A_PROGRAM:
             # A safe launcher doesn't vouch for the program it runs (uv run script -c ...).
             verb = _runner_verb(runtime.command, 0)
             if verb is not None and runtime.command[verb].casefold() in {"run", "exec"}:
-                program = None
-                arguments = iter(runtime.command[verb + 1:])
-                for token in arguments:
+                program_index: int | None = None
+                idx = verb + 1
+                while idx < len(runtime.command):
+                    token = runtime.command[idx]
                     if token in _PROGRAM_VALUE_OPTIONS:
-                        next(arguments, None)
+                        idx += 2
                     elif token == "--":
-                        continue
+                        idx += 1
                     elif not token.startswith("-"):
-                        program = token
+                        program_index = idx
                         break
+                    else:
+                        idx += 1
+                program = runtime.command[program_index] if program_index is not None else None
+                program_argv = (
+                    list(runtime.command[program_index:]) if program_index is not None else []
+                )
                 name = Path(program).name.casefold() if program else ""
                 if program and not (
                     _PYTHON_NAME.fullmatch(name)
                     or _SCRIPT_NAME.fullmatch(name)
+                    or adk_server_evidenced(root, program_argv, runtime.workdir, declared)
                     or (
                         program.endswith(_SOURCE_SUFFIXES)
                         and ((workdir / program).is_file() or (root / program).is_file())
