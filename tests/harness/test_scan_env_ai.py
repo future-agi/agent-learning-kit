@@ -987,7 +987,7 @@ def test_a_turn_with_no_bill_marks_the_cost_incomplete(
 
     assert outcome == EnvAiOutcome({}, complete=False)
     if steps[0][0] == "raise":
-        assert any(record.exc_info for record in caplog.records)
+        assert any("Traceback" in (record.exc_text or "") for record in caplog.records)
 
 
 def test_a_session_that_does_not_open_is_logged_with_its_trace(
@@ -1007,7 +1007,7 @@ def test_a_session_that_does_not_open_is_logged_with_its_trace(
         )
 
     assert outcome == EnvAiOutcome({}, complete=False)
-    assert any(record.exc_info for record in caplog.records)
+    assert any("Traceback" in (record.exc_text or "") for record in caplog.records)
 
 
 def test_a_forbidden_model_stops_the_batches_after_it(
