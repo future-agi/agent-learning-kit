@@ -48,11 +48,9 @@ from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
 
 if TYPE_CHECKING:
+    from .diagnostics import UnsupportedTargetRefusal
     from .job import FailureCause
-    from .runtime_repair import (
-        UnsupportedChatIngressRefusal,
-        UnsupportedVoiceTransportRefusal,
-    )
+    from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
     from .world_ir import WorldIR
 
@@ -560,14 +558,15 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
     from .provider_import import PROVIDER_HTTP_STATUS
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
     detail = str(error)
     normalized = detail.casefold()
-    if "unsupported_voice_transport:" in normalized:
+    if f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}:" in normalized:
         return HarnessDiagnostic.create(
             stage=HarnessStage.CONNECTING_AGENT,
             component="voice_transport",
-            code="unsupported_voice_transport",
+            code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
             message=detail,
         )
     lifecycle_failure = "provider_lifecycle/" in normalized
@@ -1283,11 +1282,11 @@ def _unsupported_chat_ingress_error(
 
 
 def _unsupported_voice_transport_error(
-    refusal: UnsupportedVoiceTransportRefusal,
+    refusal: UnsupportedTargetRefusal,
 ) -> RuntimeValidationError:
     from .diagnostics import HarnessDiagnostic
-    from .job import HarnessStage
-    from .runtime_repair import UNSUPPORTED_VOICE_TRANSPORT_CODE
+    from .job import FailureCause, HarnessStage
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
     diagnostic = HarnessDiagnostic.create(
         stage=HarnessStage.CONNECTING_AGENT,
@@ -1300,6 +1299,7 @@ def _unsupported_voice_transport_error(
         "environment",
         f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
         diagnostics=(diagnostic,),
+        cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
     )
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
@@ -1683,10 +1683,8 @@ async def validate_once(
         )
         (authoring / "runtime-validation.json").unlink(missing_ok=True)
         if not external_provider and (authoring / "contract.json").is_file():
-            from .runtime_repair import (
-                detect_unsupported_chat_ingress,
-                detect_unsupported_voice_transport,
-            )
+            from .runtime_repair import detect_unsupported_chat_ingress
+            from .voice_transport import detect_unsupported_voice_transport
 
             try:
                 saved_contract = AgentContract.model_validate_json(
@@ -1704,11 +1702,16 @@ async def validate_once(
                 )
                 if unsupported_refusal is not None:
                     raise _unsupported_chat_ingress_error(unsupported_refusal)
+                # Primary hosted refusal site: runs before author_bundle_v2, compose compilation,
+                # resolve_environment_plan, and any container provisioning (covering --await-harness,
+                # --certify-only, and full validate_and_repair builds).
+                agent_conn = getattr(job, "agent", None)
+                job_source = getattr(job, "source", None)
                 voice_refusal = detect_unsupported_voice_transport(
                     source,
                     saved_contract,
-                    connector=str(job.agent.connector or "auto"),
-                    subfolder=job.source.subfolder,
+                    connector=str(getattr(agent_conn, "connector", None) or "auto"),
+                    subfolder=getattr(job_source, "subfolder", None),
                 )
                 if voice_refusal is not None:
                     raise _unsupported_voice_transport_error(voice_refusal)

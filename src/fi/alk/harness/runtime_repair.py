@@ -13,11 +13,11 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, NamedTuple
+from typing import Literal, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
@@ -39,6 +39,8 @@ from .diagnostics import (
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     HarnessDiagnostic,
+    UnsupportedTargetRefusal,
+    normalize_portable_evidence,
 )
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
@@ -74,7 +76,6 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
 _PACKAGE_RUNNERS = {"npx"}
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
 UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
-UNSUPPORTED_VOICE_TRANSPORT_CODE = "unsupported_voice_transport"
 _HTTP_SERVER_IMPORTS = frozenset(
     {
         "fastapi",
@@ -162,14 +163,7 @@ def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path
     return agent_root, callable_folder
 
 
-def _normalize_portable_evidence(values: tuple[str, ...]) -> tuple[str, ...]:
-    normalized = []
-    for value in values:
-        path = Path(str(value).strip())
-        if not str(path) or path.is_absolute() or ".." in path.parts:
-            raise ValueError("runtime_repair_evidence_path_must_be_relative")
-        normalized.append(path.as_posix())
-    return tuple(dict.fromkeys(normalized))
+_normalize_portable_evidence = normalize_portable_evidence
 
 
 def _resolve_evidence_files(
@@ -221,34 +215,8 @@ class RuntimePlanPatch(BaseModel):
         return _normalize_portable_evidence(values)
 
 
-class UnsupportedChatIngressRefusal(BaseModel):
+class UnsupportedChatIngressRefusal(UnsupportedTargetRefusal):
     """Evidence-backed refusal proving a repository has no supported noninteractive chat ingress."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
-    reason: str = Field(min_length=1, max_length=1000)
-
-    @field_validator("evidence_paths")
-    @classmethod
-    def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return _normalize_portable_evidence(values)
-
-
-class UnsupportedVoiceTransportRefusal(BaseModel):
-    """Evidence-backed refusal proving a voice repository does not use a supported LiveKit Agents worker."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    evidence_paths: tuple[str, ...] = Field(default=(), max_length=32)
-    reason: str = Field(min_length=1, max_length=1000)
-
-    @field_validator("evidence_paths")
-    @classmethod
-    def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        if not values:
-            return ()
-        return _normalize_portable_evidence(values)
 
 
 class _RuntimeSubmission(BaseModel):
@@ -3795,264 +3763,6 @@ def detect_unsupported_chat_ingress(
             "terminal input in a loop) with no supported HTTP, callable, LangGraph, or "
             "noninteractive CLI chat ingress."
         ),
-    )
-
-
-_VOICE_TRANSPORT_SCAN_SKIP = frozenset(
-    {
-        ".git",
-        ".venv",
-        "venv",
-        "env",
-        "tests",
-        "test",
-        "node_modules",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".next",
-        "dist",
-        "build",
-    }
-)
-_VOICE_GUIDANCE = (
-    "Hosted repository voice builds currently require a LiveKit Agents worker "
-    "(livekit.agents), or submit an external voice agent with connector=vapi or connector=retell."
-)
-
-
-def _scan_voice_transport_signals(
-    root: Path, agent_root: Path
-) -> tuple[set[str], list[str]]:
-    """Scan Python imports and package.json deps inside ``agent_root`` for non-LiveKit voice transports."""
-    imports: set[str] = set()
-    evidence: list[str] = []
-    seen_evidence: set[str] = set()
-    files_read = 0
-    max_files = 256
-    max_bytes = 256 * 1024
-
-    def _safe_rel(path: Path) -> str | None:
-        try:
-            rel = path.resolve().relative_to(root).as_posix()
-        except ValueError:
-            return None
-        if not rel or secret_text(rel):
-            return None
-        return rel
-
-    def _add_evidence(rel: str) -> None:
-        if rel not in seen_evidence and len(evidence) < 16:
-            seen_evidence.add(rel)
-            evidence.append(rel)
-
-    for dirpath, dirnames, filenames in os.walk(agent_root, followlinks=False):
-        current = Path(dirpath)
-        dirnames[:] = [
-            d
-            for d in sorted(dirnames)
-            if d not in _VOICE_TRANSPORT_SCAN_SKIP
-            and not d.endswith(".dist-info")
-            and not (current / d).is_symlink()
-        ]
-        for fname in sorted(filenames):
-            if files_read >= max_files:
-                break
-            fpath = current / fname
-            if fpath.is_symlink():
-                continue
-            rel = _safe_rel(fpath)
-            if rel is None:
-                continue
-            if fname.endswith(".py"):
-                files_read += 1
-                try:
-                    raw = fpath.read_bytes()
-                except OSError:
-                    continue
-                if len(raw) > max_bytes:
-                    continue
-                try:
-                    tree = ast.parse(raw.decode("utf-8", errors="ignore"))
-                except SyntaxError:
-                    continue
-                file_matched = False
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            imports.add(alias.name)
-                            if alias.name == "daily" or alias.name.startswith(
-                                ("pipecat", "daily.", "vocode", "bolna", "livekit")
-                            ):
-                                file_matched = True
-                    elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                        imports.add(node.module)
-                        for alias in node.names:
-                            imports.add(f"{node.module}.{alias.name}")
-                        if node.module == "daily" or node.module.startswith(
-                            ("pipecat", "daily.", "vocode", "bolna", "livekit", "agents.realtime")
-                        ):
-                            file_matched = True
-                if file_matched:
-                    _add_evidence(rel)
-            elif fname == "package.json":
-                files_read += 1
-                try:
-                    pkg = json.loads(fpath.read_text(encoding="utf-8"))
-                except (OSError, ValueError, UnicodeError):
-                    continue
-                if isinstance(pkg, dict):
-                    deps: set[str] = set()
-                    for section in ("dependencies", "devDependencies", "optionalDependencies"):
-                        sec = pkg.get(section)
-                        if isinstance(sec, dict):
-                            deps.update(str(k) for k in sec)
-                    if "@openai/agents-realtime" in deps or "@pipecat-ai/client-js" in deps:
-                        imports.update(deps)
-                        _add_evidence(rel)
-    return imports, evidence
-
-
-def detect_unsupported_voice_transport(
-    source_root: Path,
-    contract: AgentContract | Mapping[str, Any] | None,
-    *,
-    connector: str = "auto",
-    subfolder: str | None = None,
-) -> UnsupportedVoiceTransportRefusal | None:
-    """Refuse auto-connector voice repositories that use a non-LiveKit voice transport.
-
-    Explicit connectors (``livekit``, ``vapi``, ``retell``, ``phone``) are never refused here.
-    Repositories that import ``livekit.agents`` (LiveKit Agents workers) are allowed.
-    """
-    if (connector or "auto").strip().lower() != "auto":
-        return None
-    if contract is None:
-        return None
-    if isinstance(contract, AgentContract):
-        modality = (contract.modality or "").strip().lower()
-        runtime_workdir = contract.runtime.workdir if contract.runtime is not None else None
-        runtime_subfolder = (
-            contract.runtime.source_subfolder if contract.runtime is not None else None
-        )
-    elif isinstance(contract, Mapping):
-        modality = str(contract.get("modality") or "").strip().lower()
-        raw_rt = contract.get("runtime")
-        runtime_workdir = str(raw_rt.get("workdir") or "") if isinstance(raw_rt, Mapping) else None
-        runtime_subfolder = (
-            str(raw_rt.get("source_subfolder") or "") if isinstance(raw_rt, Mapping) else None
-        )
-    else:
-        return None
-    if modality != "voice":
-        return None
-
-    root = source_root.resolve()
-    if not root.is_dir():
-        return None
-
-    # Narrow to the agent's scope (subfolder / runtime.source_subfolder / runtime.workdir) safely.
-    agent_root = root
-    for candidate_rel in (subfolder, runtime_subfolder, runtime_workdir):
-        rel = (candidate_rel or "").strip().strip("/")
-        if not rel or rel == ".":
-            continue
-        rel_path = Path(rel)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            continue
-        cur = agent_root
-        safe = True
-        for part in rel_path.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                safe = False
-                break
-        if safe and cur.is_dir() and cur.resolve().is_relative_to(root):
-            agent_root = cur.resolve()
-            break
-
-    from .framework_detection import folder_findings
-
-    findings = folder_findings(agent_root, repo_root=root)
-    detected_frameworks = {f.framework for f in findings.findings}
-    if "livekit" in detected_frameworks:
-        return None
-
-    imports, evidence = _scan_voice_transport_signals(root, agent_root)
-    # If the folder imports livekit.agents directly, allow it even if framework_detection hit a limit.
-    if any(
-        imp == "livekit.agents" or imp.startswith("livekit.agents.") for imp in imports
-    ):
-        return None
-
-    def _has_module(prefixes: tuple[str, ...]) -> bool:
-        return any(
-            imp == p or imp.startswith(p + ".") for imp in imports for p in prefixes
-        )
-
-    def _has_symbol(symbols: tuple[str, ...]) -> bool:
-        return any(
-            imp == s or imp.endswith("." + s) for imp in imports for s in symbols
-        )
-
-    label: str | None = None
-    if (
-        "pipecat" in detected_frameworks
-        or _has_module(("pipecat",))
-        or "@pipecat-ai/client-js" in imports
-    ):
-        if _has_module(("pipecat.transports.smallwebrtc",)) or _has_symbol(
-            ("SmallWebRTCTransport", "SmallWebRTCRequestHandler")
-        ):
-            label = "Pipecat SmallWebRTC voice transport"
-        elif _has_module(
-            ("pipecat.transports.services.livekit", "pipecat.transports.livekit")
-        ) or _has_symbol(("LiveKitTransport",)):
-            label = (
-                "Pipecat LiveKitTransport (joins rooms directly by token rather than "
-                "registering as a LiveKit Agents worker)"
-            )
-        elif _has_module(
-            ("pipecat.transports.services.daily", "pipecat.transports.daily")
-        ) or _has_symbol(("DailyTransport",)):
-            label = "Pipecat Daily voice transport"
-        elif _has_module(
-            ("pipecat.transports.network.fastapi_websocket", "pipecat.transports.websocket")
-        ) or _has_symbol(("FastAPIWebsocketTransport", "WebsocketServerTransport")):
-            label = "Pipecat WebSocket voice transport"
-        else:
-            label = "Pipecat voice pipeline without a LiveKit Agents worker entrypoint"
-    elif _has_module(("daily",)) or _has_symbol(("DailyTransport",)):
-        label = "Daily voice transport"
-    elif _has_module(("vocode",)):
-        label = "Vocode voice transport"
-    elif _has_module(("bolna",)):
-        label = "Bolna voice transport"
-    elif (
-        _has_module(("agents.realtime",))
-        or _has_symbol(("RealtimeAgent",))
-        or "@openai/agents-realtime" in imports
-    ):
-        label = "OpenAI Realtime WebRTC/WebSocket voice transport"
-
-    if label is None:
-        return None
-
-    for finding in findings.findings:
-        if finding.framework == "pipecat" and finding.file:
-            candidate = (agent_root / finding.file).resolve()
-            if candidate.is_relative_to(root):
-                rel = candidate.relative_to(root).as_posix()
-                if not secret_text(rel) and rel not in evidence and len(evidence) < 16:
-                    evidence.append(rel)
-
-    if not evidence:
-        return None
-
-    return UnsupportedVoiceTransportRefusal(
-        evidence_paths=tuple(evidence),
-        reason=f"{label} is not supported for hosted auto-connector voice builds. {_VOICE_GUIDANCE}",
     )
 
 
