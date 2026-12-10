@@ -48,6 +48,7 @@ from .models import (
     build_completed_stages,
     build_failed_stages,
     default_not_read_items,
+    validate_inspect_image_ref,
     validate_inspect_runtime,
     validate_pinned_image_ref,
     validate_runtime,
@@ -942,6 +943,148 @@ def _rebase_image_path(export_dir: Path, image_path: str) -> str:
             stages=build_failed_stages("inspect_schema", detail),
         )
     return str(export_dir / normalized.lstrip("/"))
+
+
+def _strip_oci_tag(ref_without_digest: str) -> str:
+    """Remove an optional ``:tag`` suffix without stripping a registry ``host:port``."""
+    last_slash = ref_without_digest.rfind("/")
+    last_colon = ref_without_digest.rfind(":")
+    if last_colon > last_slash:
+        return ref_without_digest[:last_colon]
+    return ref_without_digest
+
+
+def _normalize_docker_repo(ref_without_digest: str) -> str:
+    """Normalize an OCI repo name so Docker Hub short names match ``RepoDigests``."""
+    repo = _strip_oci_tag(ref_without_digest)
+    if "/" not in repo:
+        return f"docker.io/library/{repo}"
+    first, rest = repo.split("/", 1)
+    if "." not in first and ":" not in first and first != "localhost":
+        return f"docker.io/{repo}"
+    if first in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        if "/" not in rest:
+            return f"docker.io/library/{rest}"
+        return f"docker.io/{rest}"
+    return repo
+
+
+def resolve_image_digest(
+    image_ref: str,
+    *,
+    registry_auth: RegistryAuth | None = None,
+    pull: bool = True,
+    timeout_seconds: float | None = None,
+) -> str:
+    """Pull an unpinned OCI tag and resolve it to an immutable ``<repo>@sha256:...`` ref."""
+    validated_ref = validate_inspect_image_ref(image_ref)
+    if "@" in validated_ref:
+        return validate_pinned_image_ref(validated_ref)
+
+    effective_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else derive_container_limits().timeout_seconds
+    )
+    inspect_timeout = min(effective_timeout, 30.0)
+    default_stage: InspectionStageId = (
+        "resolve_digest" if registry_auth is None else "verify_access"
+    )
+
+    def _pull_and_inspect(env: Mapping[str, str] | None = None) -> str:
+        if pull:
+            pull_rc, pull_out, pull_err, _resolved_platform = (
+                _docker_pull_with_platform_fallback(
+                    validated_ref,
+                    timeout_seconds=effective_timeout,
+                    env=env,
+                    stage=default_stage,
+                    registry_auth=registry_auth,
+                )
+            )
+            if pull_rc != 0:
+                raw_detail = (pull_err or pull_out or "").strip()
+                code, stage = _classify_registry_failure(
+                    raw_detail, default_stage=default_stage
+                )
+                detail = f"docker pull failed ({pull_rc}): {raw_detail}"
+                raise ContainerImageError(
+                    code,
+                    detail,
+                    failed_stage=stage,
+                    stages=build_failed_stages(stage, detail),
+                )
+
+        rc, stdout, stderr = _run_capped_subprocess(
+            ["docker", "image", "inspect", validated_ref],
+            timeout_seconds=inspect_timeout,
+            max_stdout_bytes=_DEFAULT_MAX_OUTPUT_BYTES,
+            label="docker image inspect",
+            env=env,
+            stage="resolve_digest",
+            registry_auth=registry_auth,
+        )
+        if rc != 0:
+            raw_detail = (stderr or stdout or "").strip()
+            code, stage = _classify_registry_failure(
+                raw_detail, default_stage="resolve_digest"
+            )
+            detail = f"docker image inspect failed ({rc}): {raw_detail}"
+            raise ContainerImageError(
+                code,
+                detail,
+                failed_stage=stage,
+                stages=build_failed_stages(stage, detail),
+            )
+        try:
+            inspected = json.loads(stdout)
+        except (ValueError, RecursionError) as exc:
+            detail = f"docker image inspect returned invalid JSON: {exc}"
+            raise ContainerImageError(
+                "image_probe_failed",
+                detail,
+                failed_stage="resolve_digest",
+                stages=build_failed_stages("resolve_digest", detail),
+            ) from exc
+        if (
+            not isinstance(inspected, list)
+            or len(inspected) != 1
+            or not isinstance(inspected[0], dict)
+        ):
+            detail = "docker image inspect returned unexpected payload shape"
+            raise ContainerImageError(
+                "image_probe_failed",
+                detail,
+                failed_stage="resolve_digest",
+                stages=build_failed_stages("resolve_digest", detail),
+            )
+
+        expected_repo = _normalize_docker_repo(validated_ref)
+        repo_digests = inspected[0].get("RepoDigests") or []
+        for entry in repo_digests:
+            if not isinstance(entry, str) or "@" not in entry:
+                continue
+            entry_repo, entry_digest = entry.split("@", 1)
+            if _normalize_docker_repo(entry_repo) == expected_repo:
+                return validate_pinned_image_ref(f"{entry_repo}@{entry_digest}")
+
+        detail = (
+            f"resolved RepoDigests {repo_digests!r} do not match repository "
+            f"for {validated_ref!r}"
+        )
+        raise ContainerImageError(
+            "image_digest_mismatch",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+
+    if registry_auth is None:
+        return _pull_and_inspect()
+
+    with _ephemeral_docker_config(validated_ref, registry_auth) as cfg_dir:
+        auth_env = {**os.environ, "DOCKER_CONFIG": str(cfg_dir)}
+        return _pull_and_inspect(env=auth_env)
 
 
 def verify_docker_image_digest(
@@ -1939,8 +2082,8 @@ def inspect_container_image(
     cpus: float | None = None,
     pids_limit: int | None = None,
 ) -> ContainerImageInspection:
-    """Validate and inspect a pinned container image into a canonical ``SourceModel``."""
-    validated_ref = validate_pinned_image_ref(image_ref)
+    """Validate and inspect a container image (pinning tags to digest) into a canonical ``SourceModel``."""
+    validated_input_ref = validate_inspect_image_ref(image_ref)
     requested_runtime = validate_inspect_runtime(runtime)
     runtime_arg: str | ContainerRuntime = (
         requested_runtime if requested_runtime is not None else AUTO_RUNTIME
@@ -1950,17 +2093,42 @@ def inspect_container_image(
         resolved_auth = registry_auth
     else:
         resolved_auth = RegistryAuth.model_validate(dict(registry_auth))
-    probe_runner = runner or DockerImageProbeRunner(
-        db_path=db_path,
-        ddl_path=ddl_path,
-        openapi_path=openapi_path,
-        mcp_tools_path=mcp_tools_path,
-        registry_auth=resolved_auth,
-        timeout_seconds=timeout_seconds,
-        memory_mb=memory_mb,
-        cpus=cpus,
-        pids_limit=pids_limit,
-    )
+
+    original_tag_ref: str | None = None
+    if "@" not in validated_input_ref:
+        if runner is not None and not isinstance(runner, DockerImageProbeRunner):
+            validate_pinned_image_ref(validated_input_ref)
+        resolve_pull = runner.pull if isinstance(runner, DockerImageProbeRunner) else True
+        resolve_timeout = (
+            runner.timeout_seconds
+            if isinstance(runner, DockerImageProbeRunner)
+            else timeout_seconds
+        )
+        validated_ref = resolve_image_digest(
+            validated_input_ref,
+            registry_auth=resolved_auth,
+            pull=resolve_pull,
+            timeout_seconds=resolve_timeout,
+        )
+        original_tag_ref = validated_input_ref
+    else:
+        validated_ref = validate_pinned_image_ref(validated_input_ref)
+
+    if runner is not None:
+        probe_runner: ImageProbeRunner = runner
+    else:
+        probe_runner = DockerImageProbeRunner(
+            db_path=db_path,
+            ddl_path=ddl_path,
+            openapi_path=openapi_path,
+            mcp_tools_path=mcp_tools_path,
+            registry_auth=resolved_auth,
+            pull=original_tag_ref is None,
+            timeout_seconds=timeout_seconds,
+            memory_mb=memory_mb,
+            cpus=cpus,
+            pids_limit=pids_limit,
+        )
     output = probe_runner.probe(validated_ref, runtime_arg)
     resolved_runtime, detect_detail = _resolve_and_verify_runtime(
         requested_runtime, output
@@ -2004,9 +2172,14 @@ def inspect_container_image(
         actions=tuple(actions),
     )
     personal_data = detect_personal_data(source_model.tables)
+    resolve_detail = (
+        f"resolved {original_tag_ref} \u2192 {pinned_digest}"
+        if original_tag_ref is not None
+        else (output.resolved_image_digest or pinned_digest)
+    )
     stages = build_completed_stages(
         {
-            "resolve_digest": output.resolved_image_digest or pinned_digest,
+            "resolve_digest": resolve_detail,
             "verify_access": (
                 "registry credentials verified"
                 if registry_auth is not None

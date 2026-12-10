@@ -1900,7 +1900,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_image.add_argument(
         "--image",
         required=True,
-        help="pinned container image reference (<registry/repo>@sha256:<64 hex>)",
+        help="container image reference (<registry/repo>@sha256:<64 hex> or tagged ref pinned during inspect)",
     )
     inspect_image.add_argument(
         "--runtime",
