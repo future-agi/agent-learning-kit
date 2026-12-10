@@ -349,3 +349,104 @@ def test_a_planted_secret_must_be_a_marked_placeholder(tmp_path):
     assert "secret" not in " ".join(validate_scenario(placeholder, catalogue, {}))
     setup.write_text(placeholder.setup_code)
     inspect_public_file(setup)
+
+
+def test_chat_persona_omits_accent_from_schema_and_accepts_no_accent_while_spoken_requires_it(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import persona_guides
+    from fi.alk.harness.catalogue import save_catalogue
+
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    monkeypatch.setattr(
+        persona_guides,
+        "vocabulary",
+        lambda: {"accent": ["American", "Australian", "Indian", "Canadian", "Neutral"]},
+    )
+
+    def _build_server(modality: str, subdir: str):
+        root = tmp_path / subdir
+        root.mkdir()
+        contract = _environment(root).model_copy(update={"modality": modality})
+        save_catalogue(
+            Catalogue(
+                sub_goals=[
+                    SubGoal(
+                        name="refund_checked",
+                        what="the agent checks the refund status",
+                        judged="judge it",
+                    )
+                ]
+            ),
+            root,
+        )
+        server, _ = scenario_tools(contract, root, root, wanted=5)
+        return next(one for one in server.tools if one.name == "submit_scenario")
+
+    def _persona(caller: str, accent: str | None = None) -> dict[str, object]:
+        base: dict[str, object] = {
+            "name": caller,
+            "gender": "female",
+            "age_group": "25-34",
+            "location": "Bengaluru",
+            "personality": "calm",
+            "communication_style": "direct",
+            "initial_message": "Can you help me check my refund status?",
+            "languages": ["English"],
+        }
+        if accent is not None:
+            base["accent"] = accent
+        return base
+
+    def _payload(name: str, persona: dict[str, object]) -> dict[str, object]:
+        return {
+            "name": name,
+            "instruction": "Check the caller's refund status.",
+            "tests": "Verify the agent checks the caller's refund status.",
+            "fixture": {"origin": "seed"},
+            "persona": persona,
+            "solution": [{"tool": "issue_refund", "arguments": {"order_id": "1043"}}],
+            "sub_goals": ["refund_checked"],
+        }
+
+    # Chat schema leaves accent out of properties and required; omitted or empty accent passes.
+    chat_tool = _build_server("chat", "chat")
+    chat_persona_schema = chat_tool.input_schema["properties"]["persona"]
+    assert "accent" not in chat_persona_schema["properties"]
+    assert "accent" not in chat_persona_schema["required"]
+
+    for idx, (caller, accent) in enumerate(
+        (
+            ("Asha Nair", None),
+            ("Rohan Mehta", ""),
+        )
+    ):
+        reply = asyncio.run(
+            chat_tool.handler(_payload(f"chat_case_{idx}", _persona(caller, accent)))
+        )
+        assert not reply.get("is_error"), reply["content"][0]["text"]
+
+    # Spoken schema keeps accent enum and required; missing/empty/invalid accent is refused.
+    voice_tool = _build_server("voice", "voice")
+    voice_persona_schema = voice_tool.input_schema["properties"]["persona"]
+    assert "accent" in voice_persona_schema["properties"]
+    assert "enum" in voice_persona_schema["properties"]["accent"]
+    assert "accent" in voice_persona_schema["required"]
+
+    for idx, (caller, accent) in enumerate(
+        (
+            ("Meera Joshi", None),
+            ("Vikram Patel", ""),
+            ("Arjun Iyer", "Martian"),
+        )
+    ):
+        reply = asyncio.run(
+            voice_tool.handler(_payload(f"voice_bad_{idx}", _persona(caller, accent)))
+        )
+        assert reply.get("is_error"), f"expected refusal for spoken accent={accent!r}"
+        assert "accent" in reply["content"][0]["text"].lower()
+
+    good = asyncio.run(
+        voice_tool.handler(_payload("voice_good", _persona("Kiran Rao", "Indian")))
+    )
+    assert not good.get("is_error"), good["content"][0]["text"]

@@ -6285,7 +6285,18 @@ def test_adk_source_toolbox_is_hosted_against_world_database(tmp_path: Path) -> 
     assert definition["tools"]["get-ticket"]["statement"].endswith("$1;")
 
 
-def test_explicit_adk_command_keeps_one_shot_adapter(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "command,expected_subcommand",
+    [
+        (["uv", "run", "adk", "run", "app"], "run"),
+        (["adk", "run", "llm_auditor"], "run"),
+        ([".venv/bin/adk", "eval", "app"], "eval"),
+        (["python", "-m", "google.adk.cli", "run", "app"], "run"),
+    ],
+)
+def test_an_adk_run_command_is_refused_with_the_server_to_use(
+    tmp_path: Path, command: list[str], expected_subcommand: str
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "pyproject.toml").write_text(
@@ -6294,23 +6305,63 @@ def test_explicit_adk_command_keeps_one_shot_adapter(tmp_path: Path) -> None:
     authoring = _authoring(tmp_path)
     _write_chat_contract(
         authoring,
-        command=["uv", "run", "adk", "run", "app"],
+        command=command,
         interface={"kind": "command", "protocol": "fi.alk"},
     )
     with sqlite3.connect(authoring / "world.sqlite") as database:
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
 
     output = tmp_path / "bundle"
-    manifest = author_bundle_v2(
-        source=source,
-        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
-        authoring=authoring,
-        output=output,
-    )
+    with pytest.raises(BundleAuthorError) as exc_info:
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+            authoring=authoring,
+            output=output,
+        )
+    msg = str(exc_info.value)
+    assert "adk-interactive-cli-unsupported" in msg
+    assert f"adk {expected_subcommand}" in msg
+    assert "adk api_server" in msg
+    assert "adk web" in msg
 
-    agent = next(process for process in manifest.processes if process.name == "agent")
-    assert "ThreadingHTTPServer" in agent.run_command[-1]
-    assert "ALK_SUBPROCESS_COMMAND" in agent.environment
+
+def test_adk_cli_chat_problem_ignores_servers_and_lookalikes() -> None:
+    from fi.alk.harness.framework_servers import _is_adk_web_command, adk_cli_chat_problem
+
+    assert adk_cli_chat_problem(["adk", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["uv", "run", "adk", "web", "--port", "8000"]) is None
+    assert adk_cli_chat_problem(["python", "-m", "google.adk.cli", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["python", "-mgoogle.adk.cli", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["python", "run.py"]) is None
+    assert adk_cli_chat_problem(["myapp", "run", "adk"]) is None
+    assert adk_cli_chat_problem(["myadk", "run", "app"]) is None
+    assert adk_cli_chat_problem(["adk", "--help"]) is None
+    assert _is_adk_web_command(["uvx", "--from", "google-adk", "adk", "web"]) is True
+    assert _is_adk_web_command(["opentelemetry-instrument", "adk", "api_server"]) is True
+    assert _is_adk_web_command(["python", "-mgoogle.adk.cli", "api_server"]) is True
+
+    # Wrapper parity: every wrapper accepted for ADK servers is also refused for run/eval.
+    for command in (
+        ["uvx", "--from", "google-adk", "adk", "run", "app"],
+        ["opentelemetry-instrument", "adk", "run", "app"],
+        ["dotenv", "run", "--", "adk", "run", "app"],
+        ["uv", "tool", "run", "adk", "run", "app"],
+        ["pipx", "run", "--spec", "google-adk", "adk", "run", "app"],
+        ["env", "-u", "FOO", "adk", "run", "app"],
+        ["python", "-X", "dev", "-m", "google.adk.cli", "run", "app"],
+        ["python", "-mgoogle.adk.cli", "run", "app"],
+    ):
+        problem = adk_cli_chat_problem(command)
+        assert problem is not None, command
+        assert "adk-interactive-cli-unsupported" in problem
+        assert "stdin EOF" in problem
+
+    eval_problem = adk_cli_chat_problem(["uvx", "--from", "google-adk", "adk", "eval", "app"])
+    assert eval_problem is not None
+    assert "adk-interactive-cli-unsupported" in eval_problem
+    assert "batch evaluation" in eval_problem
+    assert "stdin EOF" not in eval_problem
 
 
 def test_adk_web_command_repairs_stale_http_interface(tmp_path: Path) -> None:
@@ -14751,3 +14802,148 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
             ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
             list(ba._PNPM_INSTALL),
         ]
+
+
+@pytest.mark.parametrize(
+    ("health_path_entry", "expected_path"),
+    [
+        ({"health_path": ""}, None),
+        ({}, None),
+        ({"health_path": "   "}, None),
+        ({"health_path": "/health"}, "/health"),
+        ({"health_path": "healthz"}, "/healthz"),
+        ({"health_path": "/"}, "/"),
+    ],
+)
+def test_native_http_agent_respects_optional_health_path(
+    tmp_path: Path,
+    health_path_entry: dict[str, str],
+    expected_path: str | None,
+) -> None:
+    """TH-14692: an HTTP agent without a declared GET readiness path must emit path=None
+    (TCP readiness) instead of silently synthesizing GET /health."""
+    (tmp_path / "server.py").write_text("import os\nport = int(os.environ['PORT'])\n")
+    (tmp_path / "requirements.txt").write_text("\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "server.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+                **health_path_entry,
+            },
+        },
+    )
+    probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert probe.path == expected_path
+
+
+def test_langgraph_graph_adapter_retains_health_readiness_probe(tmp_path: Path) -> None:
+    """ALK's own LangGraph HTTP adapter serves GET /health and must retain path='/health'
+    even though the graph contract leaves interface.health_path empty."""
+    (tmp_path / "graph.py").write_text("graph = object()\n")
+    (tmp_path / "langgraph.json").write_text(json.dumps({"graphs": {"agent": "./graph.py:graph"}}))
+    (tmp_path / "requirements.txt").write_text("\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="callable",
+        contract_runtime={
+            "language": "python",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "path": "",
+                "health_path": "",
+                "include_tools": False,
+            },
+        },
+    )
+    probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert probe.path == "/health"
+
+
+def test_compose_http_agent_without_health_path_emits_tcp_readiness_probe(
+    tmp_path: Path,
+) -> None:
+    """Compose-compiled declared control service with empty health_path emits path=None,
+    while auxiliary tools-api keeps its default /health probe."""
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent" / "server.py").write_text("print('post only')\n")
+    (tmp_path / "agent" / "requirements.txt").write_text("\n")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "agent.py").write_text("print('tools')\n")
+    (tmp_path / "tools" / "requirements.txt").write_text("\n")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build: ./agent\n"
+        "    command: ['python', 'server.py']\n"
+        "    ports: ['8080:8080']\n"
+        "    depends_on: [tools-api]\n"
+        "  tools-api:\n"
+        "    build: ./tools\n"
+        "    command: ['python', 'agent.py']\n"
+        "    ports: ['8081:8081']\n",
+        encoding="utf-8",
+    )
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "compose",
+            "compose_file": "docker-compose.yml",
+            "service": "agent",
+            "command": ["python", "server.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "health_path": "",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+            },
+        },
+    )
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"
+
+
+def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() -> None:
+    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    runtime = {
+        "language": "python", "execution": "native", "command": ["python", "agent.py"],
+        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
+                      "path": "/v1/chat/completions", "health_path": ""},
+    }
+    entrypoints = [
+        {"tool": "get_order", "mode": "service", "service": "tools-api", "endpoint": "orders/get", "method": "POST"},
+    ]
+
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="http", contract_runtime=runtime, tool_entrypoints=entrypoints,
+    )
+
+    assert plan.packaging == "compose"
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"
