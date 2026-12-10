@@ -337,6 +337,11 @@ class RepairController:
                 runtime_repairable = all(
                     diagnostic.code
                     in {"process_dependency_timeout", "tool_endpoint_unreachable"}
+                    or (
+                        diagnostic.code == "chat_ingress_timeout"
+                        and diagnostic.component == "chat_ingress"
+                        and diagnostic.stage is HarnessStage.CONNECTING_AGENT
+                    )
                     for diagnostic in infrastructure
                 )
                 if runtime_repairable and (

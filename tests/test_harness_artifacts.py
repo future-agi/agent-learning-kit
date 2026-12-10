@@ -69,7 +69,9 @@ def test_rejects_missing_transcript_and_incomplete_scenario_set(tmp_path):
         seal_artifacts(tmp_path, run_id="run-1", expected_scenarios=2)
 
 
-@pytest.mark.parametrize("ended", ["finished", "gave-up", "ran-out-of-turns"])
+@pytest.mark.parametrize(
+    "ended", ["finished", "gave-up", "ran-out-of-turns", "simulator-failed"]
+)
 def test_accepts_every_terminal_chat_outcome_without_changing_its_grade(
     tmp_path, ended
 ):

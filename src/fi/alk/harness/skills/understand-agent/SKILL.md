@@ -69,7 +69,13 @@ Find, in roughly this order:
    tell its calls apart. Every worker tool is also in `tools`. When the app runs a worker as a
    service of its own (its own process, which the coordinator reaches over the network), set
    `process` to the name of that process in the environment; leave it empty for a worker that runs
-   inside the app's one process.
+   inside the app's one process. Also record each worker's own prompt lines in `prompt_from` (or
+   `instructions` if built dynamically), its `parent` worker `id` when nested under another worker,
+   and `transitions` naming downstream workers it hands off to. Keep the root coordinator in
+   `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
+   handoff or crew members with no separate coordinator prompt, put each member in `workers` with
+   its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
+   repeated slice with its `worker_id`).
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
@@ -140,7 +146,8 @@ Find, in roughly this order:
    told them and graded against them, and its prompt is where most of them live. Prompts are
    often kept away from the main agent file, so search the whole source for a long instructions
    string before concluding there are none. Name where the whole prompt is written in
-   `system_prompt_from`, every part it is assembled from: it is copied into the contract as written,
+   `system_prompt_from`, every part it is assembled from (giving each part a short `label` when
+   the prompt is a multi-step chain): it is copied into the contract as written,
    and every later stage decides what the agent should do from it. If the prompt is built or
    fetched at run time and has no lines to name, quote it in `system_prompt_excerpt`; the save
    asks once whether lines can be named. A quote is word for word from the prompt, a sentence or
@@ -171,6 +178,19 @@ Find, in roughly this order:
      Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
      (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
      record how it is reached (its endpoint, its runtime) exactly as for chat.
+
+   **When the agent uses a browser or desktop, fill `surface`.** List every site the agent operates
+   on (simulated by default under `.test`, or `mode: "live"` only for an explicit public allowlisted
+   host), any desktop apps it uses, and any `collateral_kinds` (download, upload, workspace_file,
+   auth). Leave `surface` out for voice and chat agents. Example:
+   ```json
+   "surface": {
+     "sites": [{"name": "portal", "purpose": "Order admin portal", "host": "portal.acme.test",
+                "mode": "simulated", "key_flows": ["approve_order", "refund_order"]}],
+     "desktop_apps": [],
+     "collateral_kinds": ["upload", "download"]
+   }
+   ```
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 
