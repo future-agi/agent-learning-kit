@@ -667,9 +667,14 @@ def _clean_entry_or_payload(entry: dict[str, Any]) -> dict[str, Any]:
     try:
         return _clean_entry(entry)
     except RecursionError:
-        # Deep somewhere else: keep the line's scalars, which carry its uuid and pointers.
+        # Deep somewhere else: keep the line's scalars, which carry its uuid and pointers, with
+        # its text cleaned as on any other line.
         return {
-            name: value if value is None or isinstance(value, (str, int, float, bool)) else _GONE
+            name: redact_strings(value)
+            if isinstance(value, str)
+            else value
+            if value is None or isinstance(value, (int, float, bool))
+            else _GONE
             for name, value in entry.items()
         }
 
