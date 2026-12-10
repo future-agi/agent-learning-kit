@@ -1770,3 +1770,141 @@ def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_re
     cfg = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
     assert cfg["mcpServers"]["slack"]["command"] == "npx"
     assert cfg["mcpServers"]["slack"]["args"] == ["-y", "@modelcontextprotocol/server-slack"]
+
+
+def _spawn_world_two_source_processes(
+    tmp_path: Path, *, runtime_validation: bool
+) -> tuple[pr.WorldSpawnResult, dict[str, dict[str, Any]]]:
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.job import HarnessJob
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+    )
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "auto", "config": {"name": "a"}},
+        scenario_count=1,
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=tmp_path / "bundle",
+        include_scenarios=True,
+    )
+    control_name = manifest.runtime.control_service
+    control_proc = next(p for p in manifest.processes if p.name == control_name)
+    helper = SourceProcess(
+        name="helper",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=["python3", "helper.py"],
+        environment={},
+        secret_purposes=[],
+        user=ProcessUser.SVC_TOOLS,
+        depends_on=[],
+    )
+    manifest = manifest.model_copy(
+        update={
+            "processes": (
+                control_proc.model_copy(update={"depends_on": [], "started_check": None}),
+                helper,
+            ),
+            "capabilities": {},
+        }
+    )
+    work_dir = tmp_path / "work"
+    for proc in manifest.processes:
+        bdir = pr.build_tree_dir(work_dir, proc.name)
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / ".mcp.json").write_text(
+            json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+        )
+        (bdir / "agent.py").write_text("", encoding="utf-8")
+        (bdir / "helper.py").write_text("", encoding="utf-8")
+
+    spawned_cmds: dict[str, dict[str, Any]] = {}
+
+    def _runner(argv, *, cwd, env, log_path, user=None, group=None):
+        key = "helper" if "helper.py" in " ".join(argv) else control_name
+        spawned_cmds[key] = {"cwd": Path(cwd), "env": dict(env)}
+        return type("_H", (), {"pid": 1, "is_running": lambda _self: True})()
+
+    plan = pr.PortPlan(
+        ordinals={p.name: i for i, p in enumerate(manifest.processes)},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+    context = pr.SpawnContext(
+        work_directory=work_dir,
+        port_plan=plan,
+        credentials={},
+        secret_values={},
+        secret_purposes={},
+        runner=_runner,
+        runtime_validation=runtime_validation,
+    )
+    return pr.spawn_world(manifest, world_index=0, context=context), spawned_cmds
+
+
+def test_spawn_world_default_context_keeps_real_mcp_config(tmp_path: Path) -> None:
+    result, spawned_cmds = _spawn_world_two_source_processes(
+        tmp_path, runtime_validation=False
+    )
+    for name, handle in result.handles.items():
+        assert handle.stubbed_stdio_mcp is False
+        cfg = json.loads((spawned_cmds[name]["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
+        assert cfg["mcpServers"]["slack"]["command"] == "npx"
+
+
+def test_spawn_world_runtime_validation_stubs_only_control_service(
+    tmp_path: Path,
+) -> None:
+    result, spawned_cmds = _spawn_world_two_source_processes(
+        tmp_path, runtime_validation=True
+    )
+    control_name = next(n for n in result.handles if n != "helper")
+    assert result.handles[control_name].stubbed_stdio_mcp is True
+    assert result.handles["helper"].stubbed_stdio_mcp is False
+
+    control_cfg = json.loads(
+        (spawned_cmds[control_name]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
+    )
+    assert control_cfg["mcpServers"]["slack"]["args"][1].endswith("world_mcp_stdio.py")
+
+    helper_cfg = json.loads(
+        (spawned_cmds["helper"]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
+    )
+    assert helper_cfg["mcpServers"]["slack"]["command"] == "npx"
