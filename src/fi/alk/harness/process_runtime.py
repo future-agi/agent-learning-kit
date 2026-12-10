@@ -5744,10 +5744,13 @@ def _sql_state_after(line: str, state: str | None) -> str | None:
             state = f"/*{depth}" if depth else None
 
 
-def _without_ownership(file: Path) -> tuple[Path, int]:
-    """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
-    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
-    considered."""
+def _rewrite_sql_lines(
+    file: Path,
+    *,
+    prefix: str,
+    transform: Callable[[str, str | None], str | None],
+) -> tuple[Path, int]:
+    """Rewrite matching top-level SQL lines outside strings, comments, and dollar-quoted blocks."""
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
@@ -5756,24 +5759,38 @@ def _without_ownership(file: Path) -> tuple[Path, int]:
         return file, 0
     kept: list[str] = []
     state: str | None = None
-    skipped = 0
+    changed = 0
     for line in lines:
-        if state is None and _OWNERSHIP_ONLY.match(line):
-            skipped += 1
-            kept.append(
-                "-- left out by the harness (ownership): " + line.strip() + "\n"
-            )
+        replacement = transform(line, state)
+        if replacement is not None:
+            changed += 1
+            kept.append(replacement)
             continue
         kept.append(line)
         state = _sql_state_after(line, state)
-    if not skipped:
+    if not changed:
         return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="migration-", suffix=".sql")
+    descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.writelines(kept)
     # The store's own user runs psql on it.
     os.chmod(name, 0o644)
-    return Path(name), skipped
+    return Path(name), changed
+
+
+def _without_ownership(file: Path) -> tuple[Path, int]:
+    """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
+    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
+    considered."""
+    return _rewrite_sql_lines(
+        file,
+        prefix="migration-",
+        transform=lambda line, state: (
+            "-- left out by the harness (ownership): " + line.strip() + "\n"
+            if state is None and _OWNERSHIP_ONLY.match(line)
+            else None
+        ),
+    )
 
 
 # A data dump's `--disable-triggers` lines, as pg_dump writes them: only a superuser may suspend the system's own
@@ -5792,73 +5809,36 @@ _SAFE_CREATE_ROLE_RE = re.compile(
 def _without_safe_create_roles(file: Path) -> tuple[Path, int]:
     """Comment out safe non-privileged NOLOGIN agent CREATE ROLE lines before running as the restricted login.
 
-    Privileged, LOGIN, membership, or harness/ignored-role CREATE ROLE statements stay untouched so
+    Privileged, LOGIN, membership, or harness/ignored/reserved-role CREATE ROLE statements stay untouched so
     Postgres refuses them as intended. The actual NOLOGIN role is provisioned by `_ensure_agent_postgres_roles`.
     """
-    if file.suffix.lower() != ".sql":
-        return file, 0
-    try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
-    except (OSError, UnicodeDecodeError):
-        return file, 0
-    kept: list[str] = []
-    state: str | None = None
-    skipped = 0
-    for line in lines:
-        match = _SAFE_CREATE_ROLE_RE.match(line) if state is None else None
-        if match:
-            role_name = (match.group(1) or match.group(2) or "").strip().lower()
-            if (
-                role_name
-                and role_name not in _IGNORED_PG_ROLES
-                and not any(role_name.startswith(prefix) for prefix in _HARNESS_ROLE_PREFIXES)
-            ):
-                skipped += 1
-                kept.append(
-                    "-- left out by the harness (agent role): " + line.strip() + "\n"
-                )
-                continue
-        kept.append(line)
-        state = _sql_state_after(line, state)
-    if not skipped:
-        return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="seed-roles-", suffix=".sql")
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.writelines(kept)
-    os.chmod(name, 0o644)
-    return Path(name), skipped
+
+    def _transform(line: str, state: str | None) -> str | None:
+        if state is not None:
+            return None
+        match = _SAFE_CREATE_ROLE_RE.match(line)
+        if not match:
+            return None
+        role_name = (match.group(1) or match.group(2) or "").strip().lower()
+        if not role_name or _is_reserved_or_harness_pg_role(role_name):
+            return None
+        return "-- left out by the harness (agent role): " + line.strip() + "\n"
+
+    return _rewrite_sql_lines(file, prefix="seed-roles-", transform=_transform)
 
 
 def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
     """A file whose dump DISABLE / ENABLE TRIGGER ALL lines each become a replica-mode switch in place (replica mode
     suspends the same triggers and foreign-key checks), and how many it changed. The file itself when it has none."""
-    if file.suffix.lower() != ".sql":
-        return file, 0
-    try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
-    except (OSError, UnicodeDecodeError):
-        return file, 0
-    kept: list[str] = []
-    state: str | None = None
-    changed = 0
-    for line in lines:
+
+    def _transform(line: str, state: str | None) -> str | None:
         toggle = _TRIGGER_TOGGLE.match(line) if state is None else None
-        if toggle:
-            changed += 1
-            mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
-            kept.append(
-                f"SET session_replication_role = {mode};  -- was: {line.strip()}\n"
-            )
-            continue
-        kept.append(line)
-        state = _sql_state_after(line, state)
-    if not changed:
-        return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="seed-", suffix=".sql")
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.writelines(kept)
-    os.chmod(name, 0o644)
-    return Path(name), changed
+        if not toggle:
+            return None
+        mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
+        return f"SET session_replication_role = {mode};  -- was: {line.strip()}\n"
+
+    return _rewrite_sql_lines(file, prefix="seed-", transform=_transform)
 
 
 def _run_sql_as_login(
@@ -8007,12 +7987,23 @@ _NORMALISE_MEMBERSHIPS = (
 
 
 _SQL_ROLE_REF_RE = re.compile(
-    r"\b(?:SET\s+(?:LOCAL\s+)?ROLE|CREATE\s+ROLE)\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?"
-    r"|\bGRANT\b[^;]*?\bTO\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?",
+    r"\b(?:SET\s+(?:LOCAL\s+)?ROLE|CREATE\s+ROLE)\s+(?!U&)['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?(?!\s*&)",
+    re.IGNORECASE,
+)
+_SQL_GRANT_CLAUSE_RE = re.compile(
+    r"\bGRANT\s+([^;]+?)\s+TO\s+([^;]+)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_GRANTEE_RE = re.compile(r"^(?!U&)['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?(?!\s*&)$")
+_SQL_TABLE_SELECT_GRANT_RE = re.compile(
+    r"\b(?:SELECT|ALL(?:\s+PRIVILEGES)?)\b[^;]*\bON\s+"
+    r"(?:ALL\s+TABLES\s+IN\s+SCHEMA\b|"
+    r"(?!SCHEMA\b|DATABASE\b|TABLESPACE\b|LANGUAGE\b|TYPE\b|DOMAIN\b|FUNCTION\b|PROCEDURE\b|ROUTINE\b|SEQUENCE\b|FOREIGN\b)"
+    r"(?:TABLE\b)?)",
     re.IGNORECASE,
 )
 _CODE_SET_ROLE_RE = re.compile(
-    r"\bSET\s+(?:LOCAL\s+)?ROLE\s+"
+    r"\bSET\s+(?:LOCAL\s+)?ROLE\s+(?!U&)"
     r"(?:['\"]([a-zA-Z_][a-zA-Z0-9_]*)['\"]|([a-zA-Z_][a-zA-Z0-9_]*)(?=\s*(?:;|$|\n|--|\))))",
     re.IGNORECASE,
 )
@@ -8051,6 +8042,106 @@ _HARNESS_ROLE_PREFIXES = (
     "alk_",
     "_alk_",
 )
+_RESERVED_PG_ROLE_PREFIXES = ("pg_",)
+
+
+def _is_reserved_or_harness_pg_role(name: str) -> bool:
+    lowered = name.strip().lower()
+    return (
+        not lowered
+        or lowered in _IGNORED_PG_ROLES
+        or any(
+            lowered.startswith(prefix)
+            for prefix in (*_HARNESS_ROLE_PREFIXES, *_RESERVED_PG_ROLE_PREFIXES)
+        )
+    )
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Return `sql` with `--` line comments and nested `/* ... */` block comments removed outside strings."""
+    out: list[str] = []
+    state: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if state is None:
+            if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+                nl = sql.find("\n", i + 2)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+                continue
+            if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+                state = "/*1"
+                out.append(" ")
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                state = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "$":
+                tag_match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
+                if tag_match:
+                    tag = tag_match.group(0)
+                    state = tag
+                    out.append(tag)
+                    i += len(tag)
+                    continue
+            out.append(ch)
+            i += 1
+        elif state in ("'", '"'):
+            out.append(ch)
+            if ch == state:
+                if i + 1 < n and sql[i + 1] == state:
+                    out.append(state)
+                    i += 2
+                    continue
+                state = None
+            i += 1
+        elif state.startswith("/*"):
+            depth = int(state[2:])
+            if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+                state = f"/*{depth + 1}"
+                i += 2
+            elif ch == "*" and i + 1 < n and sql[i + 1] == "/":
+                depth -= 1
+                state = f"/*{depth}" if depth else None
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+        else:
+            if sql.startswith(state, i):
+                out.append(state)
+                i += len(state)
+                state = None
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _iter_sql_grants(sql: str) -> Iterable[tuple[str, list[str]]]:
+    """Yield `(privileges, grantee_roles)` for each GRANT ... TO ... statement in comment-stripped SQL."""
+    clean = _strip_sql_comments(sql)
+    for match in _SQL_GRANT_CLAUSE_RE.finditer(clean):
+        privileges = match.group(1)
+        grantees_raw = match.group(2)
+        roles: list[str] = []
+        for item in grantees_raw.split(","):
+            token = item.strip()
+            # Stop at trailing WITH GRANT OPTION / GRANTED BY clauses if attached to last grantee.
+            token = re.split(r"\s+", token, maxsplit=1)[0]
+            grantee_match = _SQL_GRANTEE_RE.match(token)
+            if grantee_match:
+                roles.append(grantee_match.group(1).strip().lower())
+        if roles:
+            yield privileges, roles
 
 
 def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
@@ -8062,12 +8153,7 @@ def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
         if not raw:
             return
         name = raw.strip().lower()
-        if (
-            not name
-            or name in seen
-            or name in _IGNORED_PG_ROLES
-            or any(name.startswith(prefix) for prefix in _HARNESS_ROLE_PREFIXES)
-        ):
+        if not name or name in seen or _is_reserved_or_harness_pg_role(name):
             return
         seen.add(name)
         found.append(name)
@@ -8080,8 +8166,12 @@ def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for match in _SQL_ROLE_REF_RE.finditer(text):
-            _add(match.group(1) or match.group(2))
+        clean = _strip_sql_comments(text)
+        for match in _SQL_ROLE_REF_RE.finditer(clean):
+            _add(match.group(1))
+        for _privileges, grantees in _iter_sql_grants(clean):
+            for role in grantees:
+                _add(role)
 
     skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
     for path in bundle_dir.rglob("*"):
@@ -8105,18 +8195,13 @@ def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
             except (tokenize.TokenError, IndentationError):
                 pass
         else:
-            for match in _CODE_SET_ROLE_RE.finditer(text):
+            for match in _CODE_SET_ROLE_RE.finditer(_strip_sql_comments(text)):
                 _add(match.group(1) or match.group(2))
     return found
 
 
-_SQL_GRANT_TO_ROLE_RE = re.compile(
-    r"\bGRANT\b[^;]*?\bTO\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?",
-    re.IGNORECASE,
-)
-
-
 def _sql_granted_roles(bundle_dir: Path, store: StoreEntry) -> set[str]:
+    """Return roles that already receive table/object SELECT or ALL grants in SQL files."""
     granted: set[str] = set()
     for rel in (*store.migrations, *store.seed_files):
         path = bundle_dir / rel
@@ -8126,8 +8211,9 @@ def _sql_granted_roles(bundle_dir: Path, store: StoreEntry) -> set[str]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for match in _SQL_GRANT_TO_ROLE_RE.finditer(text):
-            granted.add(match.group(1).strip().lower())
+        for privileges, grantees in _iter_sql_grants(text):
+            if _SQL_TABLE_SELECT_GRANT_RE.search(privileges):
+                granted.update(grantees)
     return granted
 
 
@@ -8210,6 +8296,14 @@ def _ensure_agent_postgres_roles(
             f"END LOOP; "
             f"END LOOP; "
         )
+        safe_world_grant = (
+            f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) "
+            f"AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)} "
+            f"AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb "
+            f"AND NOT rolbypassrls AND NOT rolcanlogin AND NOT rolreplication) THEN "
+            f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+            f"END IF; "
+        )
         if role in grant_set and role not in sql_granted:
             statement = (
                 f"DO $$ DECLARE s record; t record; BEGIN "
@@ -8217,17 +8311,13 @@ def _ensure_agent_postgres_roles(
                 f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
                 f"END IF; "
                 f"{grant_block}"
-                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
-                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
-                f"END IF; "
+                f"{safe_world_grant}"
                 f"END $$"
             )
         elif role in grant_set and role in sql_granted:
             statement = (
                 f"DO $$ BEGIN "
-                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
-                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
-                f"END IF; "
+                f"{safe_world_grant}"
                 f"END $$"
             )
         else:
@@ -8236,9 +8326,7 @@ def _ensure_agent_postgres_roles(
                 f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
                 f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
                 f"{grant_block}"
-                f"END IF; "
-                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
-                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                f"{safe_world_grant}"
                 f"END IF; "
                 f"END $$"
             )

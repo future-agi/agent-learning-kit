@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from fi.alk.harness import process_runtime
 
 
@@ -61,7 +63,8 @@ def test_ensure_agent_postgres_roles_creates_nologin_and_grants_non_alk_tables(
 
     statements = "\n".join(executed)
     assert 'CREATE ROLE "analyst_ro" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION' in statements
-    assert f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{process_runtime.WORLD_ROLE_GROUP}') THEN GRANT \"analyst_ro\" TO \"{process_runtime.WORLD_ROLE_GROUP}\"" in statements
+    assert f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{process_runtime.WORLD_ROLE_GROUP}')" in statements
+    assert f'GRANT "analyst_ro" TO "{process_runtime.WORLD_ROLE_GROUP}"' in statements
     assert "GRANT USAGE ON SCHEMA %I TO %I" in statements
     assert "GRANT SELECT ON TABLE %I.%I TO %I" in statements
     assert "\\_alk\\_%" in statements
@@ -185,3 +188,167 @@ def test_seed_store_safely_precreates_safe_agent_role_and_strips_create_role_in_
     )
     # Explicit SQL grants in source-schema.sql mean post-seed does not overwrite with ALL TABLES grants.
     assert not any("GRANT SELECT ON TABLE %I.%I TO %I" in stmt for stmt in sql_calls)
+
+
+_ADVERSARIAL_SQL_ROLE_CASES: list[tuple[str, int]] = [
+    # 1. Privileged attributes (7)
+    ("CREATE ROLE evil SUPERUSER;", 0),
+    ("CREATE ROLE evil CREATEROLE;", 0),
+    ("CREATE ROLE evil CREATEDB;", 0),
+    ("CREATE ROLE evil BYPASSRLS;", 0),
+    ("CREATE ROLE evil REPLICATION;", 0),
+    ("CREATE ROLE evil NOLOGIN SUPERUSER;", 0),
+    ("CREATE ROLE evil WITH NOLOGIN SUPERUSER;", 0),
+    # 2. LOGIN / PASSWORD (5)
+    ("CREATE ROLE evil LOGIN;", 0),
+    ("CREATE ROLE evil WITH LOGIN;", 0),
+    ("CREATE ROLE evil LOGIN PASSWORD 'secret';", 0),
+    ("CREATE ROLE evil NOLOGIN LOGIN;", 0),
+    ("CREATE ROLE evil PASSWORD 'secret';", 0),
+    # 3. Membership escalation (3)
+    ("CREATE ROLE evil IN ROLE postgres;", 0),
+    ("CREATE ROLE evil ROLE _alk_door_1;", 0),
+    ("CREATE ROLE evil ADMIN postgres;", 0),
+    # 4. Harness / reserved role names (7)
+    ("CREATE ROLE _alk_door_1 NOLOGIN;", 0),
+    ("CREATE ROLE alk_foo NOLOGIN;", 0),
+    ("CREATE ROLE alk_world_1 NOLOGIN;", 0),
+    ("CREATE ROLE postgres NOLOGIN;", 0),
+    ("CREATE ROLE pg_read_all_data NOLOGIN;", 0),
+    ("CREATE ROLE pg_signal_backend NOLOGIN;", 0),
+    ("CREATE ROLE pg_foo NOLOGIN;", 0),
+    # 5. GRANTs (4)
+    ("GRANT SELECT ON t TO PUBLIC;", 0),
+    ("GRANT SELECT ON t TO _alk_door_1;", 0),
+    ("GRANT _alk_door_1 TO analyst_ro;", 0),
+    ("GRANT postgres TO analyst_ro;", 0),
+    # 6. ALTER ROLE / ALTER USER / SET ROLE (4)
+    ("ALTER ROLE analyst_ro SUPERUSER;", 0),
+    ("ALTER USER analyst_ro WITH SUPERUSER;", 0),
+    ("SET ROLE postgres;", 0),
+    ("SET LOCAL ROLE _alk_door_1;", 0),
+    # 7. Parser edge cases: -- line comments (3)
+    ("-- CREATE ROLE analyst_ro NOLOGIN;", 0),
+    ("CREATE ROLE analyst_ro NOLOGIN; -- safe", 1),
+    ("CREATE ROLE evil SUPERUSER; -- NOLOGIN", 0),
+    # 7. Parser edge cases: /* ... */ block comments (6)
+    ("/* CREATE ROLE analyst_ro NOLOGIN; */", 0),
+    ("/* multi\nCREATE ROLE analyst_ro NOLOGIN;\nline */", 0),
+    ("/* outer /* inner */ CREATE ROLE analyst_ro NOLOGIN; */", 0),
+    ("CREATE ROLE /* SUPERUSER */ analyst_ro NOLOGIN;", 0),
+    ("/* prefix */ CREATE ROLE analyst_ro NOLOGIN;", 0),
+    ("CREATE ROLE analyst_ro NOLOGIN; /* suffix */", 0),
+    # 7. Parser edge cases: quoted identifiers (7)
+    ('CREATE ROLE "analyst_ro";', 1),
+    ('CREATE ROLE "evil""role";', 0),
+    ('CREATE ROLE "evil-role";', 0),
+    ('CREATE ROLE "CREATE ROLE";', 0),
+    ('CREATE ROLE "postgres";', 0),
+    ('CREATE ROLE "_alk_door_1";', 0),
+    ('CREATE ROLE "pg_read_all_data" NOLOGIN;', 0),
+    # 7. Parser edge cases: dollar-quoted and single-quoted strings (3)
+    ("DO $$ BEGIN\nCREATE ROLE analyst_ro NOLOGIN;\nEND $$;", 0),
+    ("DO $tag$ BEGIN\nCREATE ROLE analyst_ro NOLOGIN;\nEND $tag$;", 0),
+    ("SELECT '\nCREATE ROLE analyst_ro NOLOGIN;\n';", 0),
+    # 7. Parser edge cases: multi-statement lines (2)
+    ("CREATE ROLE a_role NOLOGIN; CREATE ROLE b_role SUPERUSER;", 0),
+    ("CREATE ROLE a_role NOLOGIN; ALTER ROLE a_role SUPERUSER;", 0),
+    # 7. Parser edge cases: case variations, tabs/spaces, multiline (3)
+    ("Create Role Analyst_Ro With NoLogin NoSuperuser;", 1),
+    ("\t cReAtE\t rOlE\t analyst_ro\t nOlOgIn\t ;", 1),
+    ("CREATE ROLE analyst_ro\nNOLOGIN;", 0),
+    # 7. Parser edge cases: CREATE USER / CREATE GROUP (3)
+    ("CREATE USER analyst_ro;", 0),
+    ("CREATE GROUP analyst_ro;", 0),
+    ("CREATE USER analyst_ro NOLOGIN;", 0),
+]
+
+
+@pytest.mark.parametrize(("sql_text", "expected_skipped"), _ADVERSARIAL_SQL_ROLE_CASES)
+def test_without_safe_create_roles_adversarial_matrix(
+    tmp_path: Path, sql_text: str, expected_skipped: int
+) -> None:
+    assert len(_ADVERSARIAL_SQL_ROLE_CASES) == 57
+    sql_path = tmp_path / "case.sql"
+    sql_path.write_text(sql_text + "\n", encoding="utf-8")
+    _out_path, skipped = process_runtime._without_safe_create_roles(sql_path)
+    assert skipped == expected_skipped
+
+
+def test_sql_role_scanning_ignores_comments_and_pg_prefix_and_handles_multi_grantees(
+    tmp_path: Path,
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "seed").mkdir(parents=True)
+    (bundle_dir / "seed" / "schema.sql").write_text(
+        "-- GRANT SELECT ON orders TO commented_line_role;\n"
+        "/* outer /* nested */ GRANT SELECT ON orders TO commented_block_role; */\n"
+        'CREATE ROLE "pg_read_all_data" NOLOGIN;\n'
+        "CREATE ROLE pg_signal_backend NOLOGIN;\n"
+        "GRANT USAGE ON SCHEMA public TO schema_only_role;\n"
+        "GRANT ALL PRIVILEGES ON SCHEMA public TO schema_all_role;\n"
+        "GRANT SELECT ON orders TO role_a, role_b;\n"
+        'SET ROLE U&"pg_read_all_data";\n'
+        'CREATE ROLE U&"pg_read_all_data";\n',
+        encoding="utf-8",
+    )
+    store = SimpleNamespace(migrations=("seed/schema.sql",), seed_files=())
+
+    assert process_runtime._agent_postgres_roles(bundle_dir, store) == [
+        "schema_only_role",
+        "schema_all_role",
+        "role_a",
+        "role_b",
+    ]
+    assert process_runtime._sql_granted_roles(bundle_dir, store) == {"role_a", "role_b"}
+
+    # Schema-only USAGE / ALL PRIVILEGES ON SCHEMA must NOT suppress table SELECT fallback.
+    executed: list[str] = []
+
+    def fake_sql(*args, **kwargs):
+        stmt = kwargs.get("statement") or kwargs.get("sql") or (args[1] if len(args) > 1 else "")
+        executed.append(str(stmt))
+        return ""
+
+    process_runtime._ensure_agent_postgres_roles(
+        port=5432,
+        credentials=SimpleNamespace(username="admin", password="pw"),
+        baseline_db="world",
+        bundle_dir=bundle_dir,
+        store=store,
+        sql_runner=fake_sql,
+        process_name="world-db",
+        grant_roles={"schema_only_role", "schema_all_role", "role_a", "role_b"},
+    )
+    by_role = {
+        role: stmt
+        for role, stmt in zip(
+            ["schema_only_role", "schema_all_role", "role_a", "role_b"],
+            executed,
+            strict=True,
+        )
+    }
+    assert "GRANT SELECT ON TABLE %I.%I TO %I" in by_role["schema_only_role"]
+    assert "GRANT SELECT ON TABLE %I.%I TO %I" in by_role["schema_all_role"]
+    assert "GRANT SELECT ON TABLE %I.%I TO %I" not in by_role["role_a"]
+    assert "GRANT SELECT ON TABLE %I.%I TO %I" not in by_role["role_b"]
+
+    # Pre-existing role (not in grant_roles): WORLD_ROLE_GROUP grant must stay inside IF NOT EXISTS
+    # and enforce non-privileged NOLOGIN attributes.
+    executed.clear()
+    process_runtime._ensure_agent_postgres_roles(
+        port=5432,
+        credentials=SimpleNamespace(username="admin", password="pw"),
+        baseline_db="world",
+        bundle_dir=bundle_dir,
+        store=store,
+        sql_runner=fake_sql,
+        process_name="world-db",
+        grant_roles=(),
+    )
+    stmt = executed[0]
+    not_exists_idx = stmt.index("IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'schema_only_role')")
+    world_grant_idx = stmt.index(f'GRANT "schema_only_role" TO "{process_runtime.WORLD_ROLE_GROUP}"')
+    outer_end_if_idx = stmt.rindex("END IF;")
+    assert not_exists_idx < world_grant_idx < outer_end_if_idx
+    assert "AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT rolcanlogin AND NOT rolreplication" in stmt
