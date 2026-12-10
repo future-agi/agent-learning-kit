@@ -2901,6 +2901,28 @@ class ServeRequest(BaseModel):
     desktop_environment: dict[str, Any] | bool | None = None
 
 
+def _lock_owner_only(path: Path) -> None:
+    """Force a staged bundle tree to owner-only modes (0o700 dirs, 0o600 files) without following symlinks."""
+    if path.is_symlink() or not path.exists():
+        return
+    if path.is_dir():
+        path.chmod(0o700)
+        for root_dir, dirs, files in os.walk(path, followlinks=False):
+            root_path = Path(root_dir)
+            for name in dirs:
+                sub = root_path / name
+                if not sub.is_symlink():
+                    sub.chmod(0o700)
+            for name in files:
+                item = root_path / name
+                if not item.is_symlink():
+                    mode = item.stat(follow_symlinks=False).st_mode
+                    item.chmod(0o700 if (mode & 0o100) else 0o600)
+    else:
+        mode = path.stat(follow_symlinks=False).st_mode
+        path.chmod(0o700 if (mode & 0o100) else 0o600)
+
+
 class _ServedReleases:
     """The trainer protocol over whatever `/rl/serve` loaded: nothing until then, one after.
 
@@ -3048,7 +3070,7 @@ class _ServedReleases:
 
         from .episode_customer import StageCustomer
         from .joint_judge import judge_sub_goals_jointly
-        from .lane_releases import LaneReleases, provision_lanes, redact
+        from .lane_releases import BUNDLE, LaneReleases, provision_lanes, redact
         from .process_runtime import ProcessRuntimeError
         from .releases import ReleaseError
 
@@ -3058,10 +3080,17 @@ class _ServedReleases:
                 "source_missing",
                 "a built environment needs the agent's source in source/",
             )
+        # Runtime children execute as svc-* users and must traverse sandbox_root to reach
+        # their chowned trees under rl-lanes-*; lock staged bundles owner-only first so
+        # opening sandbox_root to 0o711 (traverse-only) never exposes held-out cases.
+        _lock_owner_only(sandbox_root / "bundle")
+        if bundle != sandbox_root:
+            _lock_owner_only(bundle)
+        else:
+            for name in (BUNDLE, "environment", "suite", "source"):
+                _lock_owner_only(bundle / name)
+        sandbox_root.chmod(0o711)
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))
-        # Runtime children execute as svc-* users and must traverse this controller-owned parent;
-        # secrets.json below keeps mode 0o600 and is unlinked before any process starts.
-        work.chmod(0o755)
         # Passed only when given, so a request without secrets starts lanes exactly as before.
         secrets = {
             alias: (one.purpose.value, one.value.get_secret_value())

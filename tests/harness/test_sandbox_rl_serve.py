@@ -465,23 +465,61 @@ def test_health_reports_isolation_mode(sandbox_root, monkeypatch):
     assert tc.get("/health").json()["isolation"] == "per_user"
 
 
-def test_rl_lanes_work_directory_is_traversable_by_runtime_children(staged_built, monkeypatch):
-    """`rl-lanes-*` must be 0o755 (not mkdtemp's 0o700) so svc-* children can traverse it."""
+def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, monkeypatch):
+    """`sandbox_root` and `rl-lanes-*` must be 0o711 for svc-* traversal, with staged `bundle/` locked owner-only."""
+    import os
+    import shutil
     import stat
 
-    from fi.alk.harness import lane_releases
+    import lane_fixture
+    from fi.alk.harness import lane_releases, privilege, process_runtime
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
 
-    root, built = staged_built
+    sandbox = tmp_path / "rl-sandbox"
+    sandbox.mkdir()
+    built = lane_fixture.build(sandbox / "authoring")
+
+    # Simulate E2B staging: sandbox_root starts at 0o700 and sandbox_root/bundle has loose 0o755/0o644 modes.
+    bundle_dir = sandbox / "bundle"
+    shutil.copytree(built.bundle, bundle_dir)
+    held_out = bundle_dir / "held_out.json"
+    held_out.write_text('{"secret": true}', encoding="utf-8")
+    bundle_dir.chmod(0o755)
+    for root_dir, dirs, files in os.walk(bundle_dir):
+        for name in dirs:
+            (Path(root_dir) / name).chmod(0o755)
+        for name in files:
+            (Path(root_dir) / name).chmod(0o644)
+    sandbox.chmod(0o700)
+
     seen: dict = {}
 
-    async def provision(bundle_root, source, work, *, instances):
-        seen["work"] = work
-        seen["mode"] = stat.S_IMODE(work.stat().st_mode)
-        return _lanes(built)
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
 
-    monkeypatch.setattr(lane_releases, "provision_lanes", provision)
+        async def provision(self, manifest, *, source, bundle_dir, work_directory, instances):
+            process_runtime._open_for_declared_users(work_directory, instances)
+            seen["work"] = work_directory
+            endpoint = RuntimeEndpoint(capability="tool_proxy", protocol="http", address="http://127.0.0.1:9")
+            return [
+                EnvironmentRuntime(
+                    runtime_id="lane-0",
+                    world_index=0,
+                    bundle_digest="sha256:" + "0" * 64,
+                    state=RuntimeState.READY,
+                    endpoints={"tool_proxy": endpoint, "tools_api": endpoint},
+                )
+            ]
+
+        async def close(self, *, work_directory):
+            pass
+
+    monkeypatch.setattr(lane_releases, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(lane_releases, "hosted_user_resolution", lambda: {})
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
     monkeypatch.setenv("ALK_SANDBOX_TOKEN", TOKEN)
-    client = TestClient(create_app(root=root, serve_rl=True))
+    client = TestClient(create_app(root=sandbox, serve_rl=True))
 
     served = client.post(
         "/rl/serve",
@@ -489,6 +527,19 @@ def test_rl_lanes_work_directory_is_traversable_by_runtime_children(staged_built
         headers=AUTH,
     )
     assert served.status_code == 200, served.text
-    assert seen["work"].name.startswith("rl-lanes-")
-    assert seen["mode"] == 0o755
-    assert (seen["mode"] & 0o002) == 0, "must not be world-writable"
+
+    work = seen["work"]
+    assert work.name.startswith("rl-lanes-")
+    for ancestor in (work, sandbox):
+        mode = stat.S_IMODE(ancestor.stat().st_mode)
+        assert mode == 0o711, f"{ancestor} mode {oct(mode)} != 0o711"
+        assert (mode & 0o001) != 0 and (mode & 0o004) == 0 and (mode & 0o002) == 0
+
+    assert stat.S_IMODE(bundle_dir.stat().st_mode) == 0o700
+    for root_dir, dirs, files in os.walk(bundle_dir):
+        for name in dirs:
+            mode = stat.S_IMODE((Path(root_dir) / name).stat().st_mode)
+            assert mode == 0o700 and (mode & 0o077) == 0
+        for name in files:
+            mode = stat.S_IMODE((Path(root_dir) / name).stat().st_mode)
+            assert mode == 0o600 and (mode & 0o077) == 0
