@@ -394,7 +394,7 @@ def test_release_gate_allows_zero_tool_passthrough_and_refuses_unbound_prefix_to
     source_prefix.mkdir()
     (source_prefix / "requirements.txt").write_text("mcp\n", encoding="utf-8")
     (source_prefix / "agent.py").write_text(
-        "def slack_post_message(text): pass\n", encoding="utf-8"
+        "def remember(x): pass\ndef slack_post_message(text): pass\n", encoding="utf-8"
     )
     (source_prefix / ".mcp.json").write_text(
         json.dumps(
@@ -411,8 +411,18 @@ def test_release_gate_allows_zero_tool_passthrough_and_refuses_unbound_prefix_to
         _code_agent_process(
             source_prefix,
             job,
-            {"runtime": runtime, "tool_entrypoints": []},
-            ["slack_post_message"],
+            {
+                "runtime": runtime,
+                "tool_entrypoints": [
+                    {
+                        "mode": "import",
+                        "tool": "remember",
+                        "module": "agent",
+                        "callable": "remember",
+                    }
+                ],
+            },
+            ["remember", "slack_post_message"],
         )
     assert refused.value.code == "compose_agent_tools_unbound"
     assert "slack_post_message" in refused.value.detail
