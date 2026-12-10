@@ -345,7 +345,7 @@ def _decision_parts(
         trial.sub_goal_reasons = None
         return decision, parts
     # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
-    if getattr(trial, "user_built", False) and str(trial.provenance.get("split") or "") == TRAIN:
+    if trial.user_built and str(trial.provenance.get("split") or "") == TRAIN:
         reasons: dict[str, str] = {}
         for result in task_results(results):
             if result.held is not False:
@@ -467,6 +467,7 @@ class BundleReleases(Served):
         # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
         self._joint_judge = joint_judge
         self._customer = customer
+        # False for sealed/ready-made bundles; set by explicit user-built bundle callers/tests (hosted user-built uses LaneReleases).
         self._user_built = bool(user_built)
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
