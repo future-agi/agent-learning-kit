@@ -1351,6 +1351,46 @@ def _contract_tool_argument_names(contract: Any) -> set[str]:
     return names
 
 
+def _singular_nouns(word: str) -> set[str]:
+    """Candidate singular forms of a table name for matching `<table_singular>_id`."""
+    cleaned = str(word).strip().lower()
+    if not cleaned:
+        return set()
+    forms = {cleaned}
+    if cleaned.endswith("ies") and len(cleaned) > 3:
+        forms.add(cleaned[:-3] + "y")
+    if cleaned.endswith(("ses", "xes", "zes", "ches", "shes")) and len(cleaned) > 3:
+        forms.add(cleaned[:-2])
+    if cleaned.endswith("s") and not cleaned.endswith("ss") and len(cleaned) > 1:
+        forms.add(cleaned[:-1])
+    return forms
+
+
+def _table_pin_rank(
+    table: str,
+    columns: Mapping[str, Any],
+    argument_names: set[str],
+) -> int | None:
+    """0 for a specific id/table-pk match, 1 for a generic `id` match, None otherwise."""
+    if not argument_names:
+        return None
+    generic_match = False
+    for col in columns:
+        col_lower = str(col).strip().lower()
+        if col_lower != "id" and _id_column(col, argument_names):
+            return 0
+        if col_lower == "id":
+            if any(
+                same_id(f"{noun}_id", arg)
+                for noun in _singular_nouns(table)
+                for arg in argument_names
+            ):
+                return 0
+            if _id_column(col, argument_names):
+                generic_match = True
+    return 1 if generic_match else None
+
+
 def _slice_records_for_deal(
     records: dict[str, dict[str, list[str]]],
     deal_index: int,
@@ -1362,15 +1402,17 @@ def _slice_records_for_deal(
     if not records:
         return records
     tables = list(records.keys())
-    pinned = (
+    ranked = (
         [
-            table
+            (rank, table)
             for table in tables
-            if any(_id_column(col, argument_names) for col in records[table])
+            if (rank := _table_pin_rank(table, records[table], argument_names))
+            is not None
         ]
         if argument_names
         else []
     )
+    pinned = [table for _, table in sorted(ranked, key=lambda item: item[0])][:4]
     if pinned:
         pinned_set = set(pinned)
         core, rest = pinned, [table for table in tables if table not in pinned_set]
@@ -7946,7 +7988,7 @@ _READ_TOOL_PREFIXES = (
 
 
 def _classified_tools(contract: Any) -> set[str]:
-    """The agent's tools whose read/write effect is declared by `contract.tool_entrypoints` (effect or method)."""
+    """The agent's tools whose read/write effect is explicitly declared by `contract.tool_entrypoints`."""
     if not contract:
         return set()
     listed = (
@@ -7959,9 +8001,6 @@ def _classified_tools(contract: Any) -> set[str]:
         for one in (listed or [])
         if str(
             (one.get("effect") if isinstance(one, dict) else one.effect) or ""
-        ).strip()
-        or str(
-            (one.get("method") if isinstance(one, dict) else one.method) or ""
         ).strip()
     ]
     return (
