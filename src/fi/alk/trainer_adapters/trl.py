@@ -837,7 +837,9 @@ def _generate_single_turn_resilient(
     prompt_ids_list: list[list[int]],
     *,
     allow_all_fail: bool = False,
-) -> tuple[list[list[int] | None], list[list[float] | None] | None, dict[int, Exception]]:
+) -> tuple[
+    list[list[int] | None], list[list[float] | None] | None, dict[int, Exception]
+]:
     """Run batched generation, falling back to per-prompt retry on generation or HTTP errors."""
     try:
         gen_ids, gen_logprobs, _ = trainer._generate_single_turn(
@@ -1160,10 +1162,12 @@ def make_rollout_func(
                         prompt_ids[idx] + completion_ids[idx] + suffix_by_idx[idx]
                         for idx in surviving
                     ]
-                    post_ids, post_logprobs, post_errors = _generate_single_turn_resilient(
-                        trainer,
-                        next_prompt_ids,
-                        allow_all_fail=len(surviving) < len(active_idxs),
+                    post_ids, post_logprobs, post_errors = (
+                        _generate_single_turn_resilient(
+                            trainer,
+                            next_prompt_ids,
+                            allow_all_fail=len(surviving) < len(active_idxs),
+                        )
                     )
                     for pos, idx in enumerate(surviving):
                         if pos in post_errors:
@@ -1181,7 +1185,8 @@ def make_rollout_func(
                         post_seq = list(raw_post_seq)
                         post_lp = (
                             list(post_logprobs[pos])
-                            if post_logprobs is not None and post_logprobs[pos] is not None
+                            if post_logprobs is not None
+                            and post_logprobs[pos] is not None
                             else None
                         )
                         if max_completion_length is not None:
@@ -1314,7 +1319,9 @@ class WeightSyncCallback(_TrainerCallback):
         token_lps = (choices[0].get("logprobs") or {}).get("token_logprobs") or []
         return float(sum(float(lp) for lp in token_lps if lp is not None))
 
-    def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+    def on_train_begin(
+        self, args: Any, state: Any, control: Any, **kwargs: Any
+    ) -> None:
         self.base_text = self.probe_greedy()
         lp1 = self.probe_logprob_sum()
         lp2 = self.probe_logprob_sum()
@@ -1389,7 +1396,11 @@ class ZeroStdStopCallback(_TrainerCallback):
         logs: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        if not logs or "frac_reward_zero_std" not in logs or logs["frac_reward_zero_std"] is None:
+        if (
+            not logs
+            or "frac_reward_zero_std" not in logs
+            or logs["frac_reward_zero_std"] is None
+        ):
             return
         step = int(getattr(state, "global_step", 0) or 0)
         if step < self.warmup_steps:
@@ -1552,7 +1563,9 @@ def _get_grpo_trainer_class() -> type:
             if (
                 train_args is not None
                 and getattr(train_args, "use_vllm", False)
-                and float(getattr(train_args, "vllm_gpu_memory_utilization", 0.0) or 0.0)
+                and float(
+                    getattr(train_args, "vllm_gpu_memory_utilization", 0.0) or 0.0
+                )
                 > 0.85
             ):
                 warnings.warn(
@@ -1560,7 +1573,9 @@ def _get_grpo_trainer_class() -> type:
                     "leaves little GPU headroom for weight updates; use <= 0.8",
                     stacklevel=2,
                 )
-            if zero_std_stop_rounds and _accepts_kwarg(BaseGRPOTrainer.__init__, "callbacks"):
+            if zero_std_stop_rounds and _accepts_kwarg(
+                BaseGRPOTrainer.__init__, "callbacks"
+            ):
                 callbacks = list(kwargs.get("callbacks") or [])
                 if not any(isinstance(cb, ZeroStdStopCallback) for cb in callbacks):
                     callbacks.append(
@@ -1631,9 +1646,7 @@ def _get_grpo_trainer_class() -> type:
             ):
                 self.chat_template = get_training_chat_template(processing)
 
-        def _generate_and_score_completions(
-            self, inputs: list[dict[str, Any]]
-        ) -> Any:
+        def _generate_and_score_completions(self, inputs: list[dict[str, Any]]) -> Any:
             self._alk_batch_inputs = inputs
             try:
                 return super()._generate_and_score_completions(inputs)
