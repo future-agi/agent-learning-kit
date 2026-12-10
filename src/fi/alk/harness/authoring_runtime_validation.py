@@ -48,6 +48,7 @@ from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
 
 if TYPE_CHECKING:
+    from .diagnostics import UnsupportedTargetRefusal
     from .job import FailureCause
     from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
@@ -557,9 +558,17 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
     from .provider_import import PROVIDER_HTTP_STATUS
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
     detail = str(error)
     normalized = detail.casefold()
+    if f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}:" in normalized:
+        return HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="voice_transport",
+            code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+            message=detail,
+        )
     lifecycle_failure = "provider_lifecycle/" in normalized
     import_failure = "provider_import/" in normalized
     status: int | None = None
@@ -665,20 +674,6 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
             "command not found",
         )
     )
-
-
-def _provider_owns_tool_execution(job) -> bool:
-    from .authoring_entrypoint import PROVIDER_MANAGED_CONNECTORS
-    from .job import ProviderExecutionMode
-
-    agent = getattr(job, "agent", None)
-    return str(
-        getattr(agent, "connector", "")
-    ).lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
-        ProviderExecutionMode.CONNECT_ONLY,
-        ProviderExecutionMode.ENVIRONMENT_BACKED,
-        ProviderExecutionMode.PROVIDER_IMPORT,
-    }
 
 
 def _repair_guidance(diagnostics) -> str:
@@ -1270,6 +1265,49 @@ def _unsupported_chat_ingress_error(
         diagnostics=(diagnostic,),
         cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
     )
+
+
+def unsupported_voice_transport_error(
+    refusal: UnsupportedTargetRefusal,
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureCause, HarnessStage
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="voice_transport",
+        code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+        message=refusal.reason,
+        evidence_refs=refusal.evidence_paths,
+    )
+    return RuntimeValidationError(
+        "environment",
+        f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
+        diagnostics=(diagnostic,),
+        cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
+    )
+
+
+def check_unsupported_voice_transport(
+    source: Path,
+    contract: AgentContract,
+    job: Any,
+) -> RuntimeValidationError | None:
+    """Return a non-retryable refusal error when an auto-voice repo uses a non-LiveKit transport."""
+    from .voice_transport import detect_unsupported_voice_transport
+
+    agent_conn = getattr(job, "agent", None)
+    job_source = getattr(job, "source", None)
+    refusal = detect_unsupported_voice_transport(
+        source,
+        contract,
+        connector=str(getattr(agent_conn, "connector", None) or "auto"),
+        subfolder=getattr(job_source, "subfolder", None),
+    )
+    if refusal is None:
+        return None
+    return unsupported_voice_transport_error(refusal)
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
@@ -1593,12 +1631,12 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind
+    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import ToolAvailability, certify_tool_inventory, javascript_runtime
+    from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
     if not local_runtime:
@@ -1623,7 +1661,7 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = _provider_owns_tool_execution(job)
+    provider_owned_tools = provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -1670,6 +1708,14 @@ async def validate_once(
                 )
                 if unsupported_refusal is not None:
                     raise _unsupported_chat_ingress_error(unsupported_refusal)
+                # Primary hosted refusal site: runs before author_bundle_v2, compose compilation,
+                # resolve_environment_plan, and any container provisioning (covering --await-harness,
+                # --certify-only, and full validate_and_repair builds).
+                voice_error = check_unsupported_voice_transport(
+                    source, saved_contract, job
+                )
+                if voice_error is not None:
+                    raise voice_error
 
     # The real execution consumes its credential file. Validation gets a private copy,
     # with the same purpose map, so it cannot destroy the execution handoff.
@@ -1799,28 +1845,16 @@ async def validate_once(
             world_isolation = None
             if generic:
                 from .action_certification import certify_actions
-                from .bundle_author_v2 import _runtime_component
-                from .source_folder import contract_folder
 
                 contract = AgentContract.model_validate_json(
                     (bundle / "contract.json").read_text(encoding="utf-8")
                 )
-                folder = contract_folder(contract)
+
                 tool_report = certify_tool_inventory(
                     contract,
                     bundle,
                     external_provider=provider_owned_tools,
-                    # What the agent's install can import: its folder, or the project above
-                    # it, shared code included. A tool outside that is not this agent's.
-                    source=(
-                        _runtime_component(
-                            source.resolve(),
-                            folder,
-                            python_project=not javascript_runtime(contract),
-                        )
-                        if folder
-                        else source
-                    ),
+                    source=certification_source(contract, source),
                 )
                 rejected = {
                     item.tool: item.reason
@@ -3354,7 +3388,7 @@ async def validate_and_repair(
     deadline_at: float | None = None,
 ) -> ValidationRepairOutcome:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
-    the build is stopped, when known: handing held cases back never runs into it."""
+    the build is stopped, when known: repair rounds and held-case rewrites stop before running into it."""
     token = _SOURCE_MASKS.set({})
     try:
         return await _validate_and_repair(
@@ -3593,6 +3627,36 @@ async def _validate_and_repair(
             else:
                 artifacts.write_repair_history(repair_controller.history)
 
+        def deadline_headroom(
+            attempt_seconds: float, *, extra_seconds: float = 0.0
+        ) -> float | None:
+            if deadline_at is None:
+                return None
+            from .prove_suite import DEADLINE_MARGIN_SECONDS
+
+            return (
+                deadline_at
+                - _wall_clock()
+                - extra_seconds
+                - attempt_seconds
+                - DEADLINE_MARGIN_SECONDS
+            )
+
+        def seal_soft_outcome(
+            exc: RuntimeValidationError,
+        ) -> ValidationRepairOutcome | None:
+            if readiness_only or not _is_soft_only_error(exc):
+                return None
+            return _seal_soft_cua_outcome(
+                job=job,
+                authoring=authoring,
+                source=source,
+                exc=exc,
+                attempts=len(repair_controller.history.decisions),
+                generic=True,
+                repair_history=repair_controller.history,
+            )
+
         budgets = repair_controller.budgets
         candidate_repairs = (
             budgets.compiler_candidates
@@ -3657,16 +3721,31 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if decision.action is RepairAction.REJECT:
-                    if not readiness_only and _is_soft_only_error(exc):
-                        return _seal_soft_cua_outcome(
-                            job=job,
-                            authoring=authoring,
-                            source=source,
-                            exc=exc,
-                            attempts=len(repair_controller.history.decisions),
-                            generic=True,
-                            repair_history=repair_controller.history,
-                        )
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
+                    raise
+                attempt_seconds = max(0.0, _held_clock() - validation_started)
+                # For PATCH_* actions, typical model repair-session time is covered by
+                # DEADLINE_MARGIN_SECONDS; RETRY_INFRASTRUCTURE also reserves its explicit backoff.
+                needed = (
+                    decision.retry_after_seconds or 0.0
+                    if decision.action is RepairAction.RETRY_INFRASTRUCTURE
+                    else 0.0
+                )
+                headroom = deadline_headroom(attempt_seconds, extra_seconds=needed)
+                if headroom is not None and headroom <= 0:
+                    print(
+                        "runtime validation: build deadline headroom exhausted; stopping repair loop",
+                        flush=True,
+                    )
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=candidate_hash,
+                        outcome=RepairOutcome.FAILED,
+                    )
+                    write_history()
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise
                 if decision.action is RepairAction.RETRY_INFRASTRUCTURE:
                     await sleeper(decision.retry_after_seconds or 0)
@@ -3739,16 +3818,8 @@ async def _validate_and_repair(
                         outcome=RepairOutcome.FAILED,
                     )
                     write_history()
-                    if not readiness_only and _is_soft_only_error(exc):
-                        return _seal_soft_cua_outcome(
-                            job=job,
-                            authoring=authoring,
-                            source=source,
-                            exc=exc,
-                            attempts=len(repair_controller.history.decisions),
-                            generic=True,
-                            repair_history=repair_controller.history,
-                        )
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise exc from None
                 if repair_phase == "environment":
                     from .repair_patch import (
@@ -3912,16 +3983,8 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if status:
-                    if not readiness_only and _is_soft_only_error(exc):
-                        return _seal_soft_cua_outcome(
-                            job=job,
-                            authoring=authoring,
-                            source=source,
-                            exc=exc,
-                            attempts=len(repair_controller.history.decisions),
-                            generic=True,
-                            repair_history=repair_controller.history,
-                        )
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise
                 candidate_hash = after_hash
             else:
@@ -3930,17 +3993,10 @@ async def _validate_and_repair(
                 round_started = _held_clock()
                 held_since = round_started if held_since is None else held_since
                 left = budgets.held_case_seconds - (round_started - held_since)
-                if deadline_at is not None:
-                    from .prove_suite import DEADLINE_MARGIN_SECONDS
-
+                headroom = deadline_headroom(last_validation)
+                if headroom is not None:
                     # Never past the build's own deadline: one more validation and the sealing after it still fit.
-                    left = min(
-                        left,
-                        deadline_at
-                        - _wall_clock()
-                        - last_validation
-                        - DEADLINE_MARGIN_SECONDS,
-                    )
+                    left = min(left, headroom)
                 held, tally = (
                     read_held(authoring, budget=left)
                     if not readiness_only

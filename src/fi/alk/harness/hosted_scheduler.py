@@ -754,6 +754,8 @@ class CallSummary:
     duplicate_commits: int = 0
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
     policy_calls: int | None = None
+    policy_attempted_calls: int | None = None
+    attempt_id: str | None = None
     mode: str | None = None
 
 
@@ -924,6 +926,8 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     # retirement (C3 §7 decision 2).
     "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
     "target_agent_failed": FailureDomain.AGENT,
+    "policy_bypassed": FailureDomain.AGENT,
+    "trainer_policy_unreachable": FailureDomain.TRAINER,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
     "target_auth_failed": FailureDomain.AGENT,
@@ -1567,10 +1571,31 @@ class WorldPool:
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
-    def policy_calls(self, episode: str) -> int | None:
+    def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
         """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
         counter = getattr(self._provisioner, "policy_calls", None)
-        return counter(episode) if counter is not None else None
+        if counter is None:
+            return None
+        if attempt is not None:
+            try:
+                return counter(episode, attempt)
+            except TypeError:
+                pass
+        return counter(episode)
+
+    def policy_attempted_calls(
+        self, episode: str, attempt: int | str | None = None
+    ) -> int | None:
+        """RL path B: upstream call attempts forwarded by the relay for `episode`; None when not supported."""
+        counter = getattr(self._provisioner, "policy_attempted_calls", None)
+        if counter is None:
+            return None
+        if attempt is not None:
+            try:
+                return counter(episode, attempt)
+            except TypeError:
+                pass
+        return counter(episode)
 
     def last_reset_ms(self, world_index: int) -> int | None:
         """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
@@ -2370,14 +2395,24 @@ def _skipped_receipt(scenario: Scenario) -> ResultReceipt:
     )
 
 
-def _write_call_file(path: Path, call_execution_id: str | None) -> Path | None:
+def _write_call_file(
+    path: Path, call_execution_id: str | None, attempt: int | str = 1
+) -> Path | None:
     _remove_call_file(path)
     if not call_execution_id:
         return None
+    if isinstance(attempt, int):
+        if attempt < 1:
+            raise ValueError(f"attempt must be >= 1, got {attempt}")
+        attempt_text = str(attempt)
+    else:
+        attempt_text = str(attempt).strip()
+        if not attempt_text:
+            raise ValueError("attempt must be non-empty")
     staged = path.with_name(f".{path.name}.tmp")
     try:
         staged.unlink(missing_ok=True)
-        staged.write_text(call_execution_id, encoding="utf-8")
+        staged.write_text(f"{call_execution_id}\n{attempt_text}", encoding="utf-8")
         staged.chmod(0o444)
         os.replace(staged, path)
     except OSError as exc:
@@ -2475,6 +2510,14 @@ def _takes_keyword(fn: Any, keyword: str) -> bool:
     )
 
 
+def _resolve_rl_attempt(rl_attempt: int | None) -> int | None:
+    if rl_attempt is None:
+        return None
+    if isinstance(rl_attempt, bool) or not isinstance(rl_attempt, int) or rl_attempt < 1:
+        raise ValueError(f"rl_attempt must be a positive integer, got {rl_attempt!r}")
+    return rl_attempt
+
+
 class HostedScheduler:
     """Drains a job's scenario list across a `WorldPool`, one asyncio task per scenario — lease()
     blocking when the pool is saturated is what caps concurrency at W, so nothing here re-derives
@@ -2502,7 +2545,9 @@ class HostedScheduler:
         benchmark_agent_driver: Callable[..., Any] | None = None,
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
+        rl_attempt: int | None = None,
     ) -> None:
+        self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
         self._simulated_sites = (
             [dict(item) for item in simulated_sites]
@@ -3204,7 +3249,20 @@ class HostedScheduler:
             episode = getattr(scenario, "call_execution_id", None)
             # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
-            call_file = _write_call_file(self._pool.call_file(world_index), episode)
+            attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
+            policy_attempted_before = (
+                attempted_fn(episode) if (episode and attempted_fn is not None) else None
+            )
+            attempt_id: str | None = (
+                f"{self._rl_attempt}.{attempt}"
+                if self._rl_attempt is not None
+                else None
+            )
+            call_file = _write_call_file(
+                self._pool.call_file(world_index),
+                episode,
+                attempt=attempt_id if attempt_id is not None else attempt,
+            )
             try:
                 try:
                     world = await self._world_factory.create(runtime, rng=rng)
@@ -3233,7 +3291,11 @@ class HostedScheduler:
             finally:
                 _remove_call_file(call_file)
             outcome = self._with_policy_calls(
-                outcome, episode, policy_calls_before or 0
+                outcome,
+                episode,
+                policy_calls_before or 0,
+                attempted_before=policy_attempted_before or 0,
+                attempt_id=attempt_id,
             )
             pending_visual_recorder = context.visual_recorder
             context.visual_recorder = None
@@ -4360,7 +4422,13 @@ class HostedScheduler:
         )
 
     def _with_policy_calls(
-        self, outcome: ResultReceipt | _Retry, episode: str | None, before: int
+        self,
+        outcome: ResultReceipt | _Retry,
+        episode: str | None,
+        before: int,
+        *,
+        attempted_before: int = 0,
+        attempt_id: str | None = None,
     ) -> ResultReceipt | _Retry:
         """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
         if (
@@ -4372,7 +4440,52 @@ class HostedScheduler:
         calls = self._pool.policy_calls(episode)
         if calls is None:
             return outcome
-        return replace(outcome, call=replace(outcome.call, policy_calls=calls - before))
+        attempt_calls = calls - before
+        attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
+        attempted_total = (
+            attempted_fn(episode) if attempted_fn is not None else None
+        )
+        attempt_attempted = (
+            (attempted_total - attempted_before)
+            if attempted_total is not None
+            else attempt_calls
+        )
+        resolved_attempt_id = attempt_id or (
+            f"{self._rl_attempt}.{outcome.scenario_attempt}"
+            if self._rl_attempt is not None
+            else None
+        )
+        updated_call = replace(
+            outcome.call,
+            policy_calls=attempt_calls,
+            policy_attempted_calls=attempt_attempted,
+            attempt_id=resolved_attempt_id,
+        )
+        if outcome.failure is None:
+            if attempt_calls == 0 and attempt_attempted > 0:
+                return replace(
+                    outcome,
+                    status="errored",
+                    evaluations=(),
+                    call=updated_call,
+                    failure=_failure(
+                        "trainer_policy_unreachable",
+                        "Agent called the policy relay, but the trainer's policy endpoint returned no 2xx responses.",
+                    ),
+                )
+            if attempt_attempted == 0 and outcome.call.turns > 0:
+                return replace(
+                    outcome,
+                    status="errored",
+                    evaluations=(),
+                    call=updated_call,
+                    failure=_failure(
+                        "policy_bypassed",
+                        "Agent replied in policy mode with 0 calls to the policy relay; "
+                        "configure the agent's OpenAI-compatible client to use OPENAI_BASE_URL and OPENAI_API_KEY.",
+                    ),
+                )
+        return replace(outcome, call=updated_call)
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:
