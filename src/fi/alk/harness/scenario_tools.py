@@ -1297,28 +1297,35 @@ def deal_brief(
     records: dict[str, dict[str, list[str]]] | None = None,
 ) -> str:
     """What one writer is dealt, sized by its own share and never by the suite, plus bounded readable record ids."""
-    lines = [
-        f"Deal {deal}: write {sum(share.values())} scenarios, passing deal={deal!r} on every submit_scenario. "
-        "These cells of the plan are yours, with how many in each; the other axes are spread across your "
-        "cases as the brief says:",
-        *(
-            "  - "
-            + (
-                ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell))
-                or "any cell"
-            )
-            + f" x{n}"
-            for cell, n in sorted(share.items())
-        ),
-    ]
-    if records:
-        lines.append(
-            "Readable record ids in the world (use only these for reference steps; do not invent ids):"
-        )
-        for table, cols in sorted(records.items()):
-            for col, ids in sorted(cols.items()):
-                lines.append(f"  - {table}.{col}: {', '.join(ids)}")
-    return "\n".join(lines)
+    extra = (
+        [
+            "Readable record ids in the world (use only these for reference steps; do not invent ids):",
+            *(
+                f"  - {table}.{col}: {', '.join(ids)}"
+                for table, cols in sorted((records or {}).items())
+                for col, ids in sorted(cols.items())
+            ),
+        ]
+        if records
+        else []
+    )
+    return "\n".join(
+        [
+            f"Deal {deal}: write {sum(share.values())} scenarios, passing deal={deal!r} on every submit_scenario. "
+            "These cells of the plan are yours, with how many in each; the other axes are spread across your "
+            "cases as the brief says:",
+            *(
+                "  - "
+                + (
+                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell))
+                    or "any cell"
+                )
+                + f" x{n}"
+                for cell, n in sorted(share.items())
+            ),
+            *extra,
+        ]
+    )
 
 
 # How many caller names a summary shows; submit_scenario refuses any repeat whether shown or not.
@@ -7709,8 +7716,7 @@ def world_summary_tables(world_root: Path) -> list[str]:
 def world_record_ids(
     world_root: Path, *, limit_per_column: int | None = 20
 ) -> dict[str, dict[str, list[str]]]:
-    """Bounded readable record ids per table and id-like column from the world's starting data;
-    empty when the world is native_runtime or unreadable."""
+    """Bounded readable record ids per table and id-like column; empty when native_runtime or unreadable."""
     if native_runtime(world_root):
         return {}
     try:
@@ -7718,30 +7724,16 @@ def world_record_ids(
     except Exception:  # noqa: BLE001 - unreadable world returns empty
         return {}
     out: dict[str, dict[str, list[str]]] = {}
-    for table in sorted(rows or {}):
-        listed = [
-            row
-            for row in (rows.get(table) if isinstance(rows.get(table), list) else [])
-            if isinstance(row, dict)
-        ]
+    for table, raw in sorted((rows or {}).items()):
+        listed = [r for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict)]
         cols: dict[str, list[str]] = {}
-        for column in sorted(
-            {str(k) for row in listed for k in row if _AN_ID_ARGUMENT.search(str(k))}
-        ):
-            seen: list[str] = []
-            seen_set: set[str] = set()
-            for row in listed:
-                val = row.get(column)
-                if val is None or isinstance(val, bool):
-                    continue
-                s = str(val).strip()
-                if s and s not in seen_set:
-                    seen_set.add(s)
-                    seen.append(s)
-            if seen:
-                cols[column] = (
-                    seen[:limit_per_column] if limit_per_column is not None else seen
-                )
+        for col in sorted({str(k) for r in listed for k in r if _AN_ID_ARGUMENT.search(str(k))}):
+            ids = list(dict.fromkeys(
+                str(r[col]).strip() for r in listed
+                if r.get(col) is not None and not isinstance(r[col], bool) and str(r[col]).strip()
+            ))
+            if ids:
+                cols[col] = ids[:limit_per_column] if limit_per_column is not None else ids
         if cols:
             out[table] = cols
     return out
@@ -7749,8 +7741,6 @@ def world_record_ids(
 
 def _invented_record_id(candidate: Scenario, world_root: Path) -> str:
     """Why a reference step names a record id the readable world does not hold, or ""."""
-    if native_runtime(world_root):
-        return ""
     by_table = world_record_ids(world_root, limit_per_column=None)
     if not by_table:
         return ""
@@ -7758,15 +7748,15 @@ def _invented_record_id(candidate: Scenario, world_root: Path) -> str:
     for argument, value in _record_args(candidate):
         if setup_code and value in setup_code:
             continue
-        matching: list[str] = []
-        for cols in by_table.values():
-            for col, ids in cols.items():
-                if same_id(col, argument):
-                    matching.extend(ids)
-        if not matching:
-            continue
-        if not any(same_id(one, value) for one in matching):
-            shown = ", ".join(sorted(dict.fromkeys(matching))[:20])
+        matching = [
+            oid
+            for cols in by_table.values()
+            for col, ids in cols.items()
+            if same_id(col, argument)
+            for oid in ids
+        ]
+        if matching and not any(same_id(one, value) for one in matching):
+            shown = ", ".join(list(dict.fromkeys(matching))[:20])
             return (
                 f"Reference step uses {argument}={value!r}, which is not in the world's readable records. "
                 f"Use one of the readable ids: {shown}"

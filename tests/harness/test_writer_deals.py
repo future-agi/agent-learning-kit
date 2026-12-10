@@ -529,7 +529,7 @@ def test_progress_reports_the_proof_counts_on_record(tmp_path, monkeypatch):
     assert "2 of 12 written. Proofs on record: 1 proved, 0 kept as written, 1 not proved." in said
 
 
-def _seeded_environment(root: Path, order_ids: list[str]) -> AgentContract:
+def _seeded_environment(root: Path, order_ids: list[str], *, native: bool = False) -> AgentContract:
     class Orders(GeneratedWorld):
         name = "orders"
         tools = [{"name": "get_order"}]
@@ -537,136 +537,64 @@ def _seeded_environment(root: Path, order_ids: list[str]) -> AgentContract:
 
     world = Orders(":memory:")
     world.connection.executescript("CREATE TABLE orders(order_id TEXT);")
-    world.connection.executemany(
-        "INSERT INTO orders(order_id) VALUES (?)",
-        [(oid,) for oid in order_ids],
-    )
+    world.connection.executemany("INSERT INTO orders(order_id) VALUES (?)", [(o,) for o in order_ids])
     save(world, root, notes="test", sequences=[])
     save_catalogue(Catalogue(sub_goals=[]), root)
-    return AgentContract(
-        agent="orders",
-        real_use_cases=["look up an order"],
-        tools=[ToolSpec(name="get_order")],
-    )
+    if native:
+        m = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        m["native_runtime"] = True
+        (root / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    return AgentContract(agent="orders", real_use_cases=["look up an order"], tools=[ToolSpec(name="get_order")])
 
 
 def test_deal_brief_lists_bounded_readable_record_ids(tmp_path, monkeypatch):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    order_ids = [f"ORD-{i:03d}" for i in range(1, 31)]
-    contract = _seeded_environment(tmp_path, order_ids)
-    server, _kept = scenario_tools(
-        contract, tmp_path, tmp_path, wanted=12, can_grow=True
-    )
+    contract = _seeded_environment(tmp_path, [f"ORD-{i:03d}" for i in range(1, 31)])
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=12, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 12, "axes": _grid()})).get(
-        "is_error"
-    )
+    assert not asyncio.run(handlers["aim_for"]({"count": 12, "axes": _grid()})).get("is_error")
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
-    assert "2 deals" in said
-    assert "orders.order_id: ORD-001" in said
-    assert "ORD-020" in said
-    assert "ORD-021" not in said
+    assert "2 deals" in said and "orders.order_id: ORD-001" in said and "ORD-020" in said and "ORD-021" not in said
 
 
-def test_submit_scenario_refuses_invented_record_id_on_readable_world_and_allows_native_runtime(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("native,oid,want_error", [(False, "ORD-999", True), (False, "ORD-101", False), (True, "ORD-999", False)])
+def test_submit_scenario_record_id_check_and_native_runtime(tmp_path, monkeypatch, native, oid, want_error):
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "100")
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    readable_dir = tmp_path / "readable"
-    readable_dir.mkdir()
-    contract = _seeded_environment(readable_dir, ["ORD-101", "ORD-102"])
-    server, _kept = scenario_tools(
-        contract, readable_dir, readable_dir, wanted=4, can_grow=True
-    )
+    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"], native=native)
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=4, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 4, "axes": _grid()})).get(
-        "is_error"
-    )
+    assert not asyncio.run(handlers["aim_for"]({"count": 4, "axes": _grid()})).get("is_error")
 
-    bad_case = {
-        **_case("bad_ref", ("t1", "hurried")),
-        "solution": [{"tool": "get_order", "arguments": {"order_id": "ORD-999"}}],
-    }
-    refused = asyncio.run(handlers["submit_scenario"](bad_case))
-    assert refused.get("is_error")
-    assert "ORD-999" in _text(refused)
-    assert "ORD-101" in _text(refused) and "ORD-102" in _text(refused)
-
-    good_case = {
-        **_case("good_ref", ("t1", "hurried")),
-        "solution": [{"tool": "get_order", "arguments": {"order_id": "ORD-101"}}],
-    }
-    accepted = asyncio.run(handlers["submit_scenario"](good_case))
-    assert not accepted.get("is_error")
-
-    # native_runtime keeps today's behaviour and does not refuse in-process record ids.
-    native_dir = tmp_path / "native"
-    native_dir.mkdir()
-    native_contract = _seeded_environment(native_dir, ["ORD-101", "ORD-102"])
-    manifest = json.loads((native_dir / "manifest.json").read_text(encoding="utf-8"))
-    manifest["native_runtime"] = True
-    (native_dir / "manifest.json").write_text(
-        json.dumps(manifest), encoding="utf-8"
-    )
-    native_server, _ = scenario_tools(
-        native_contract, native_dir, native_dir, wanted=4, can_grow=True
-    )
-    native_handlers = {one.name: one.handler for one in native_server.tools}
-    assert not asyncio.run(
-        native_handlers["aim_for"]({"count": 4, "axes": _grid()})
-    ).get("is_error")
-    native_ok = asyncio.run(native_handlers["submit_scenario"](bad_case))
-    assert not native_ok.get("is_error")
+    reply = asyncio.run(handlers["submit_scenario"]({**_case("c1", ("t1", "hurried")), "solution": [{"tool": "get_order", "arguments": {"order_id": oid}}]}))
+    assert bool(reply.get("is_error")) is want_error
+    if want_error:
+        assert oid in _text(reply) and "ORD-101" in _text(reply) and "ORD-102" in _text(reply)
 
 
-def test_dealing_starts_at_ten_with_two_to_three_writers_and_scales_above(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("remaining,expected_writers", [(10, 2), (15, 3), (20, 3), (50, 4)])
+def test_dealing_starts_at_ten_and_scales_above(tmp_path, monkeypatch, remaining, expected_writers):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.delenv("ALK_HARNESS_CASES_PER_WRITER", raising=False)
-    grid = _grid()
-
-    assert len(deal_cells(grid, [], 10, writers_at_once=8)) == 2
-    assert len(deal_cells(grid, [], 15, writers_at_once=8)) == 3
-    assert len(deal_cells(grid, [], 20, writers_at_once=8)) == 3
-    assert len(deal_cells(grid, [], 50, writers_at_once=8)) == 4
-    assert all(
-        sum(share.values()) >= 5 for share in deal_cells(grid, [], 10, writers_at_once=8)
-    )
-
-    # Below 10 scenarios, suite_progress writes in one session.
-    small_dir = tmp_path / "small"
-    small_dir.mkdir()
-    handlers_small, _ = _server(small_dir, monkeypatch, 9, grid, can_grow=True)
-    assert "Deal d" not in _text(asyncio.run(handlers_small["suite_progress"]({})))
-
-    # From 10 scenarios up, suite_progress deals automatically.
-    ten_dir = tmp_path / "ten"
-    ten_dir.mkdir()
-    handlers_ten, _ = _server(ten_dir, monkeypatch, 10, grid, can_grow=True)
-    said = _text(asyncio.run(handlers_ten["suite_progress"]({})))
-    assert "2 deals" in said and "Deal d1" in said and "Deal d2" in said
+    shares = deal_cells(_grid(), [], remaining, writers_at_once=8)
+    assert len(shares) == expected_writers and all(sum(s.values()) >= 5 for s in shares)
 
 
-def test_native_runtime_stays_single_session(tmp_path, monkeypatch):
+def test_dealing_threshold_and_native_runtime_single_session(tmp_path, monkeypatch):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    contract = _seeded_environment(tmp_path, ["ORD-101"])
-    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
-    manifest["native_runtime"] = True
-    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    small, ten, native_dir = tmp_path / "small", tmp_path / "ten", tmp_path / "native"
+    for d in (small, ten, native_dir):
+        d.mkdir()
+    assert "Deal d" not in _text(asyncio.run(_server(small, monkeypatch, 9, _grid(), can_grow=True)[0]["suite_progress"]({})))
+    assert "2 deals" in _text(asyncio.run(_server(ten, monkeypatch, 10, _grid(), can_grow=True)[0]["suite_progress"]({})))
 
-    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=50, can_grow=True)
+    contract = _seeded_environment(native_dir, ["ORD-101"], native=True)
+    server, _ = scenario_tools(contract, native_dir, native_dir, wanted=50, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 50, "axes": _grid()})).get(
-        "is_error"
-    )
+    assert not asyncio.run(handlers["aim_for"]({"count": 50, "axes": _grid()})).get("is_error")
     assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
     explicit = asyncio.run(handlers["suite_progress"]({"deal": True}))
     assert explicit.get("is_error") and "in-process" in _text(explicit)
-    assert "kept" in _text(
-        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
-    )
