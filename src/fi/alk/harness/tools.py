@@ -215,6 +215,20 @@ def unwrapped(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def requires_tool_entrypoints(
+    *,
+    require_setup_contract: bool,
+    provider_owned_tools: bool,
+    source_root: Path | None,
+) -> bool:
+    """Whether declared tools must carry tool_entrypoints (shared by submit_contract and declare_tool)."""
+    return bool(
+        require_setup_contract
+        and not provider_owned_tools
+        and source_root is not None
+    )
+
+
 def module_problems(entries: list[Any]) -> list[str]:
     """Return dotted-identifier errors for rooted tool entrypoints whose module looks like a path."""
     problems: list[str] = []
@@ -793,9 +807,11 @@ def _checked_against_source(
             ):
                 problems.append(callable_problem)
     if (
-        require_setup_contract
-        and not provider_owned_tools
-        and source_root is not None
+        requires_tool_entrypoints(
+            require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
+            source_root=source_root,
+        )
         and not subfolder_failed
     ):
         from .tool_certification import unseamed_tool_problems

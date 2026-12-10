@@ -1387,21 +1387,13 @@ class HostedChatRuntime:
         from .builder import environment_brief, open_builder
         from .job import HarnessJob
         from .nudge import ENVIRONMENT
-        from .understand import reading_settings
+        from .understand import job_requires_tool_entrypoints
 
         try:
             parsed_job = HarnessJob.model_validate(self.job)
         except Exception:  # noqa: BLE001
             parsed_job = None
-        settings = reading_settings(parsed_job)
         source_root = self.source if self.source.is_dir() else None
-        metadata = self.job.get("metadata") if isinstance(self.job, dict) else {}
-        profile = self._provider_profile(parsed_job) if parsed_job is not None else None
-        if parsed_job is not None and agent_source_kind(parsed_job, profile) == "provider":
-            source_kind = "provider"
-        else:
-            raw_kind = str((metadata or {}).get("source_kind") or "repo")
-            source_kind = raw_kind if raw_kind in {"repo", "spec"} else "repo"
         # A rebuild's servers share one catalogue, so a retired sub-goal stays retired.
         catalogue = load_catalogue(self.workspace) if self._nudge is not None else None
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
@@ -1423,12 +1415,7 @@ class HostedChatRuntime:
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
             progress_factory=self._make_progress_bridge,
-            require_tool_entrypoints=(
-                source_root is not None
-                and source_kind == "repo"
-                and bool(settings["require_setup_contract"])
-                and not bool(settings["provider_owned_tools"])
-            ),
+            require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)

@@ -40,7 +40,7 @@ from .scenario_tools import (
 from .source_folder import contract_folder
 from .scenarios import writer_worker
 from .session import Stage
-from .tools import schema
+from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
 from .progress import (
     AsyncProgressBridge,
@@ -412,7 +412,14 @@ def suite_server(
             "where the agent runs, or its world is described in a form only a new build changes."
         )
 
-    from .tools import TOOL_ENTRY_SCHEMA
+    declare_tool_entry_schema: dict[str, Any] = {
+        **TOOL_ENTRY_SCHEMA,
+        "properties": {
+            key: value
+            for key, value in TOOL_ENTRY_SCHEMA["properties"].items()
+            if key != "tool"
+        },
+    }
 
     @tool(
         "declare_tool",
@@ -446,7 +453,7 @@ def suite_server(
                     "description": "Each field the tool hands back, with its type and unit: "
                     "<an id field> -> string; <an amount field> -> integer, <its minor unit and currency>.",
                 },
-                "tool_entrypoint": TOOL_ENTRY_SCHEMA,
+                "tool_entrypoint": declare_tool_entry_schema,
                 "evidence_file": str,
                 "evidence_quote": str,
                 "why": str,
@@ -457,13 +464,15 @@ def suite_server(
     async def declare_tool(args: dict[str, Any]) -> dict[str, Any]:
         from contextlib import suppress
 
+        from pydantic import ValidationError
+
         from .amend import _persist
         from .backends.files import secret_text
         from .contract import AmendmentRecord, ToolEntry, ToolSpec, validate_contract
         from .runtime_selection import PathLookupsSpent, path_lookup_budget
         from .source_folder import agent_scope, in_agent_scope
         from .tool_certification import unseamed_tool_problems
-        from .tools import _modules_as_the_process_imports_them, module_problems
+        from .tools import _modules_as_the_process_imports_them
 
         if contract is None:
             return _err("there is no contract loaded to add a tool to")
@@ -523,19 +532,22 @@ def suite_server(
             cleaned_entry["tool"] = name
             try:
                 entry = ToolEntry.model_validate(cleaned_entry)
-            except Exception as invalid:  # noqa: BLE001
+            except ValidationError as invalid:
                 return _err(f"invalid tool_entrypoint: {invalid}")
             if bad := module_problems([entry]):
                 return _err("; ".join(bad))
             if folder:
-                with suppress(PathLookupsSpent), path_lookup_budget():
-                    if rooted := _modules_as_the_process_imports_them(
-                        [entry],
-                        source_root,
-                        contract.runtime.workdir if contract.runtime else "",
-                        folder,
-                    ):
-                        entry = rooted[0]
+                try:
+                    with path_lookup_budget():
+                        if rooted := _modules_as_the_process_imports_them(
+                            [entry],
+                            source_root,
+                            contract.runtime.workdir if contract.runtime else "",
+                            folder,
+                        ):
+                            entry = rooted[0]
+                except PathLookupsSpent as spent:
+                    return _err(str(spent))
             entries.append(entry)
         if require_tool_entrypoints:
             with suppress(PathLookupsSpent), path_lookup_budget():
@@ -546,10 +558,13 @@ def suite_server(
                     }
                 )
                 if seam_problems := unseamed_tool_problems(candidate, source_root):
-                    return _err(
-                        "; ".join(seam_problems)
-                        + " Pass that entry as declare_tool's tool_entrypoint."
-                    )
+                    formatted = [
+                        f"{msg} Pass that entry as declare_tool's tool_entrypoint."
+                        if ":no-entrypoint" in msg
+                        else msg
+                        for msg in seam_problems
+                    ]
+                    return _err("; ".join(formatted))
         old_entries = contract.tool_entrypoints
         contract.tools.append(spec)
         contract.tool_entrypoints = entries
