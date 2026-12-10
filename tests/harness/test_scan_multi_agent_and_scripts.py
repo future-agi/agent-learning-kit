@@ -595,3 +595,207 @@ def test_scan_ai_refuses_test_and_setup_paths(tmp_path: Path) -> None:
     )
     assert kept == (("src", "src/agent.py"),)
     assert refused == 2
+
+
+LIVEKIT_AGENT = (
+    "from livekit.agents import Agent, AgentSession, WorkerOptions, cli\n"
+    "class Assistant(Agent):\n"
+    "    def __init__(self):\n"
+    "        super().__init__(instructions='You help callers.')\n"
+    "async def entrypoint(ctx):\n"
+    "    session = AgentSession()\n"
+    "    await session.start(agent=Assistant(), room=ctx.room)\n"
+    "if __name__ == '__main__':\n"
+    "    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))\n"
+)
+LIVE_CALL_SIM = (
+    "import asyncio\n"
+    "from livekit.agents import AgentSession\n"
+    "from agent import Assistant\n"
+    "async def main():\n"
+    "    async with AgentSession() as session:\n"
+    "        await session.start(Assistant())\n"
+    "        await session.run(user_input='hello')\n"
+    "asyncio.run(main())\n"
+)
+
+
+@pytest.mark.parametrize("folder", ["scripts", "evals", "bin", "notebooks"])
+def test_a_helper_that_runs_the_agent_from_a_non_agent_folder_is_not_a_second_agent(
+    tmp_path: Path, folder: str
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "requirements.txt": "livekit-agents\n",
+            "agent.py": LIVEKIT_AGENT,
+            f"{folder}/run_live_call_sim.py": LIVE_CALL_SIM,
+        },
+    )
+
+    result = _walk(repo)
+
+    assert _entries(result) == ["agent.py"]
+    assert result.agents[0].builds == ("livekit",)
+
+
+def test_an_agent_only_inside_a_scripts_folder_is_never_a_candidate(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "requirements.txt": "livekit-agents\n",
+            "scripts/voice_agent.py": LIVEKIT_AGENT,
+        },
+    )
+
+    result = _walk(repo)
+
+    assert result.agents == ()
+    assert not result.candidate_outside_side
+    kept, refused, _ = scan_ai._checked_pairs(
+        str(repo.resolve()),
+        ("./",),
+        [{"folder": "scripts", "entry": "scripts/voice_agent.py"}],
+    )
+    assert (kept, refused) == ((), 1)
+
+
+def test_an_examples_folder_stays_a_side_fallback(tmp_path: Path) -> None:
+    repo = _write(tmp_path, {"examples/voice_agent.py": LIVEKIT_AGENT})
+
+    [agent] = _walk(repo).agents
+
+    assert (agent.entry, agent.side) == ("examples/voice_agent.py", True)
+
+
+OPENAI_AGENTS_SDK_AGENT = (
+    "from agents import Agent, Runner\n"
+    "a = Agent(name='x', instructions='hi')\n"
+    "def run(q):\n"
+    "    return Runner.run_sync(a, q)\n"
+)
+
+
+def test_an_agents_folder_without_init_does_not_hide_the_openai_agents_sdk(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "requirements.txt": "openai-agents\n",
+            "agents/support/agent.py": OPENAI_AGENTS_SDK_AGENT,
+            "agents/billing/agent.py": OPENAI_AGENTS_SDK_AGENT,
+        },
+    )
+
+    result = _walk(repo)
+
+    assert _entries(result) == ["agents/billing/agent.py", "agents/support/agent.py"]
+    assert all(agent.builds == ("openai_agents",) for agent in result.agents)
+
+
+def test_an_agents_package_still_hides_the_openai_agents_sdk(tmp_path: Path) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "requirements.txt": "openai-agents\n",
+            "agents/__init__.py": "",
+            "agents/support/agent.py": OPENAI_AGENTS_SDK_AGENT,
+            "agents/billing/agent.py": OPENAI_AGENTS_SDK_AGENT,
+        },
+    )
+
+    assert _walk(repo).agents == ()
+
+
+TOOL_LOOP_AGENT = (
+    "from openai import OpenAI\n"
+    "client = OpenAI()\n"
+    "SYSTEM = 'You are a helpful agent'\n"
+    "def run():\n"
+    "    messages = [{'role': 'system', 'content': SYSTEM}]\n"
+    "    while True:\n"
+    "        r = client.chat.completions.create(\n"
+    "            model='gpt-4o', messages=messages, tools=[{'type': 'function'}]\n"
+    "        )\n"
+    "        for call in r.choices[0].message.tool_calls or []:\n"
+    "            messages.append({'role': 'tool', 'content': 'x'})\n"
+    "run()\n"
+)
+
+
+def test_an_expression_too_deep_to_walk_does_not_hide_the_agent(tmp_path: Path) -> None:
+    chain = " + ".join(["1"] * 1500)
+    repo = _write(tmp_path, {"agent.py": TOOL_LOOP_AGENT + f"X = {chain}\n"})
+
+    result = _walk(repo)
+
+    assert _entries(result) == ["agent.py"]
+    assert result.unread_files == 0
+
+
+ARGPARSE_AGENT = (
+    "import argparse\n"
+    "from openai import OpenAI\n"
+    "client = OpenAI()\n"
+    "SYSTEM = 'You are a support agent'\n"
+    "def respond(history):\n"
+    "    return client.chat.completions.create(\n"
+    "        model='gpt-4o', messages=[{'role': 'system', 'content': SYSTEM}] + history\n"
+    "    )\n"
+    "if __name__ == '__main__':\n"
+    "    p = argparse.ArgumentParser()\n"
+    "    p.add_argument('--q')\n"
+    "    a = p.parse_args()\n"
+    "    print(respond([{'role': 'user', 'content': a.q}]))\n"
+)
+SERVES_AGENT = (
+    "from agent import respond\n"
+    "from fastapi import FastAPI\n"
+    "app = FastAPI()\n"
+    "@app.post('/chat')\n"
+    "def chat(m: dict):\n"
+    "    return respond(m['history'])\n"
+)
+
+
+def test_an_agent_with_a_command_line_main_that_a_server_imports_is_listed(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "requirements.txt": "openai\n",
+            "agent.py": ARGPARSE_AGENT,
+            "server.py": SERVES_AGENT,
+        },
+    )
+
+    assert _entries(_walk(repo)) == ["agent.py"]
+
+
+def test_a_command_line_script_nothing_imports_is_still_rejected(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path, {"requirements.txt": "openai\n", "agent.py": ARGPARSE_AGENT}
+    )
+
+    assert _walk(repo).agents == ()
+
+
+def test_a_command_line_script_only_a_test_imports_is_still_rejected(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "requirements.txt": "openai\n",
+            "agent.py": ARGPARSE_AGENT,
+            "tests/test_agent.py": "from agent import respond\n",
+        },
+    )
+
+    assert _walk(repo).agents == ()

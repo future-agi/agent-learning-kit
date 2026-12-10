@@ -341,6 +341,24 @@ def test_none_when_nothing_looks_like_an_agent(tmp_path, ai) -> None:
     assert len(ai.calls) == 1
 
 
+def test_an_agent_only_in_a_scripts_folder_scans_to_none(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "requirements.txt": "livekit-agents\n",
+            "scripts/voice_agent.py": (
+                "from livekit.agents import Agent, AgentSession\n"
+                "session = AgentSession()\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    document = _agents(tmp_path / "out")
+    assert (document["status"], document["agents"]) == ("none", [])
+
+
 def test_the_walk_limit_before_any_agent_is_an_error(tmp_path, monkeypatch, ai) -> None:
     source = _write(tmp_path / "source", {"app/main.py": PLAIN})
     monkeypatch.setattr(

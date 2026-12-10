@@ -1,22 +1,26 @@
-"""Asks a lightweight model which environment variable names are strictly required for each
-discovered agent.
+"""Asks a lightweight model about the environment variable names the walk's code rules leave
+unclear for each discovered agent.
 
 Runs only when the agent scan found at least one agent (`status == "found"`), skipping any agent
-whose required env names were already returned by `find_agents`. Pre-packs the entry file and
-secret-safe env/config snippets from each agent's folder so most classifications finish in 1-2
-turns, while still offering the scan's bounded read-only file tools if an agent delegates its
-config to another module.
+whose required env names were already returned by `find_agents` and any agent with no unclear
+name. Each agent's unclear names go out with the lines that read them (file, line number and a few
+lines either side), gathered from anywhere in the agent's folder, so one turn with no file tools
+decides them. The model can only add names to what the code rules already require.
 
-Any timeout, model error, or missing answer degrades gracefully to `{}` so found agents are never
-lost or retried at extra cost.
+Any timeout, model error, or missing answer degrades gracefully to `{}`, which leaves the
+rule-required names, so found agents are never lost or retried at extra cost.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import logging
+import math
 import os
+import posixpath
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,7 +29,7 @@ from typing import Any
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
 from .backends.files import secret_path
 from .config import chosen_model, load_skill
-from .credentials import _OS_ENVIRONMENT
+from .outbound import redact_outbound_text
 from .reading_entry import MaskSecrets
 from .scan_ai import (
     _SECRET_NAMES,
@@ -35,17 +39,13 @@ from .scan_ai import (
     OPEN_SECONDS,
     SPEND_WAIT_SECONDS,
     _in_skipped_folder,
-    rooted_file_tools,
 )
 from .scan_document import Row
 from .scan_walk import (
-    _ENV_NAME,
-    _ENV_NAME_MAX,
     _TEMPLATES,
     ENV_NAMES_KEPT,
-    _is_reserved_env,
     _is_side_path,
-    _template_names,
+    sanitize_required_env_names,
 )
 from .session import Stage, Turn
 
@@ -55,18 +55,19 @@ logger.addFilter(MaskSecrets())
 STAGE_NAME = "classify_env"
 ENV_AI_ENV = "ALK_SCAN_ENV_AI_MAX_SECONDS"
 ENV_MODEL_ENV = "ALK_SCAN_ENV_MODEL"
-ENV_AI_SECONDS = 45.0
+ENV_AI_SECONDS = 90.0
 ENV_AI_MIN_LEFT = 15.0
-MAX_TURNS = 8
+MAX_TURNS = 2
 IDLE_SECONDS = 30.0
 BATCH_SIZE = 10
 
-_MAX_ENTRY_LINES = 160
-_MAX_ENTRY_CHARS = 8_000
-_MAX_EXTRA_FILES = 6
-_MAX_EXTRA_FILE_CHARS = 3_000
+_CONTEXT_LINES = 3
+_PLACES_PER_NAME = 3
+_HITS_PER_FILE = 200
+_MAX_LINE_CHARS = 300
 _MAX_PROMPT_CHARS = 32_000
 _MAX_SNIPPET_FILE_BYTES = 131_072
+_MAX_LISTED_FILES = 500
 _CODE_SUFFIXES = (
     ".py",
     ".ts",
@@ -80,36 +81,6 @@ _CODE_SUFFIXES = (
     ".yaml",
     ".yml",
     ".toml",
-    ".json",
-)
-_CONFIG_FILENAMES = frozenset(
-    {
-        "pyproject.toml",
-        "requirements.txt",
-        "package.json",
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        "compose.yml",
-        "compose.yaml",
-        "langgraph.json",
-        "root_agent.yaml",
-    }
-)
-# File-based credential aliases are collected through a separate file upload control, never as
-# text env vars.
-_CREDENTIAL_FILE_ENVS = frozenset(
-    {
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_APPLICATION_CREDENTIALS_JSON",
-    }
-)
-_SNIPPET_SIGNAL = re.compile(
-    r"(?:environ|getenv|process\.env|BaseSettings|pydantic_settings|SettingsConfigDict|"
-    r"Field\(|alias=|env_prefix|api_key|ChatOpenAI|ChatAnthropic|ChatGoogle|init_chat_model|"
-    r"OpenAI\(|AsyncOpenAI\(|Anthropic\(|AsyncAnthropic\(|genai\.Client|litellm|"
-    r"livekit|pipecat|deepgram|elevenlabs|cartesia|vapi|retell|tavily|"
-    r"LlmAgent|AgentSession|Agent\(|Crew\(|StateGraph|create_agent|create_deep_agent|"
-    r"AssistantAgent|ChatCompletionAgent|CodeAgent|RequirementAgent|dspy\.|\$\{[A-Z_])"
 )
 _BAD_SUBMIT = (
     'Give {"agents": [{"entry": ..., "required_env_names": [...]}]} matching the listed entries.'
@@ -154,36 +125,7 @@ class _EnvStage(Stage):
                     )
 
 
-def sanitize_required_env_names(raw: Any) -> tuple[str, ...]:
-    """Keep only valid, non-reserved, non-OS, non-credential-file environment variable names."""
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        name = item.strip()
-        if (
-            not name
-            or len(name) > _ENV_NAME_MAX
-            or _ENV_NAME.fullmatch(name) is None
-            or _is_reserved_env(name)
-            or name in _OS_ENVIRONMENT
-            or name in _CREDENTIAL_FILE_ENVS
-            or name in seen
-        ):
-            continue
-        seen.add(name)
-        cleaned.append(name)
-        if len(cleaned) >= ENV_NAMES_KEPT:
-            break
-    return tuple(cleaned)
-
-
 def _is_hidden_secret(path: str) -> bool:
-    import fnmatch
-
     parts = path.split("/")
     if secret_path(path):
         return True
@@ -195,7 +137,7 @@ def _is_hidden_secret(path: str) -> bool:
 
 
 def _read_safe_text(root: Path, rel: str, *, max_bytes: int = _MAX_SNIPPET_FILE_BYTES) -> str | None:
-    if _is_hidden_secret(rel):
+    if posixpath.basename(rel) in _TEMPLATES or _is_hidden_secret(rel):
         return None
     parts = rel.split("/")
     if _in_skipped_folder(parts[:-1]):
@@ -211,58 +153,42 @@ def _read_safe_text(root: Path, rel: str, *, max_bytes: int = _MAX_SNIPPET_FILE_
         with open(full, "rb") as handle:
             data = handle.read(max_bytes + 1)
     except OSError:
+        logger.info("classify_env: a file could not be read", exc_info=True)
         return None
     if b"\x00" in data[:4096]:
         return None
     return data[:max_bytes].decode("utf-8", errors="replace")
 
 
-def _extract_signal_lines(text: str, *, max_chars: int) -> str:
-    lines = text.splitlines()
-    picked: list[int] = []
-    seen: set[int] = set()
-    for idx, line in enumerate(lines):
-        if _SNIPPET_SIGNAL.search(line):
-            for near in range(max(0, idx - 1), min(len(lines), idx + 3)):
-                if near not in seen:
-                    seen.add(near)
-                    picked.append(near)
-    if not picked:
-        return ""
-    picked.sort()
-    out: list[str] = []
-    size = 0
-    for idx in picked:
-        rendered = f"{idx + 1}: {lines[idx][:300]}"
-        if size + len(rendered) + 1 > max_chars:
-            break
-        out.append(rendered)
-        size += len(rendered) + 1
-    return "\n".join(out)
+@dataclass
+class _PromptFiles:
+    source: Path
+    names: frozenset[str] = frozenset()
+    deadline: float = math.inf
+    listings: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    hits: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
+    lines: dict[str, list[str]] = field(default_factory=dict)
 
+    def out_of_time(self) -> bool:
+        return time.monotonic() > self.deadline
 
-def _agent_context(source: Path, row: Row) -> str:
-    candidate = row.candidate
-    fw = row.framework.get("label") or row.framework.get("name") or "unknown"
-    blocks = [
-        f"### Agent: `{candidate.entry}`",
-        f"- subfolder: `{candidate.subfolder}`",
-        f"- framework: `{fw}`",
-        f"- scanned env_names: {', '.join(candidate.env_names) or '(none)'}",
-    ]
-    entry_text = _read_safe_text(source, candidate.entry)
-    if entry_text:
-        head = "\n".join(entry_text.splitlines()[:_MAX_ENTRY_LINES])[:_MAX_ENTRY_CHARS]
-        blocks.append(f"#### Entry excerpt (`{candidate.entry}`)\n```\n{head}\n```")
+    def listing(self, subfolder: str) -> tuple[str, ...]:
+        cached = self.listings.get(subfolder)
+        if cached is None:
+            cached = self._list(subfolder)
+            self.listings[subfolder] = cached
+        return cached
 
-    search_root = source / candidate.subfolder if candidate.subfolder else source
-    extra_added = 0
-    template_keys: set[str] = set()
-    if search_root.is_dir():
+    def _list(self, subfolder: str) -> tuple[str, ...]:
+        search_root = self.source / subfolder if subfolder else self.source
+        files: list[str] = []
+        seen = 0
+        if not search_root.is_dir():
+            return ()
         for dirpath, dirnames, filenames in os.walk(search_root, followlinks=False):
             dirnames.sort()
             filenames.sort()
-            rel_dir = os.path.relpath(dirpath, source)
+            rel_dir = os.path.relpath(dirpath, self.source)
             rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
             dirnames[:] = [
                 d
@@ -271,57 +197,115 @@ def _agent_context(source: Path, row: Row) -> str:
                 and not d.startswith(".")
                 and not _is_side_path(f"{rel_dir}/{d}" if rel_dir else d)
             ]
+            seen += len(filenames)
             for name in filenames:
                 rel = f"{rel_dir}/{name}" if rel_dir else name
-                if rel == candidate.entry:
-                    continue
-                if name in _TEMPLATES:
-                    try:
-                        with open(Path(dirpath, name), "rb") as handle:
-                            template_keys |= _template_names(handle.read(_MAX_SNIPPET_FILE_BYTES))
-                    except OSError:
-                        pass
-                    continue
-                if extra_added >= _MAX_EXTRA_FILES:
-                    continue
-                if _is_side_path(rel):
-                    continue
-                if not (name in _CONFIG_FILENAMES or name.endswith(_CODE_SUFFIXES)):
-                    continue
-                text = _read_safe_text(source, rel)
-                if not text:
-                    continue
-                if name in ("pyproject.toml", "requirements.txt", "package.json", "langgraph.json", "root_agent.yaml"):
-                    snippet = "\n".join(text.splitlines()[:60])[:_MAX_EXTRA_FILE_CHARS]
-                else:
-                    snippet = _extract_signal_lines(text, max_chars=_MAX_EXTRA_FILE_CHARS)
-                if snippet:
-                    blocks.append(f"#### File snippet (`{rel}`)\n```\n{snippet}\n```")
-                    extra_added += 1
-    if template_keys:
-        clean_tpl = sorted(
-            k for k in template_keys if not _is_reserved_env(k) and k not in _OS_ENVIRONMENT
-        )
-        if clean_tpl:
-            blocks.append(f"- template key names (names only, no values): {', '.join(clean_tpl[:50])}")
+                if not _is_side_path(rel) and name.endswith(_CODE_SUFFIXES):
+                    files.append(rel)
+            if seen >= _MAX_LISTED_FILES or self.out_of_time():
+                break
+        return tuple(files)
+
+    def text_lines(self, rel: str) -> list[str]:
+        cached = self.lines.get(rel)
+        if cached is None:
+            text = _read_safe_text(self.source, rel)
+            cached = text.splitlines() if text else []
+            self.lines[rel] = cached
+        return cached
+
+    def file_hits(self, rel: str) -> tuple[tuple[str, int], ...]:
+        cached = self.hits.get(rel)
+        if cached is not None:
+            return cached
+        found: list[tuple[str, int]] = []
+        if self.names:
+            pattern = re.compile(
+                r"(?<![A-Za-z0-9_])("
+                + "|".join(map(re.escape, sorted(self.names)))
+                + r")(?![A-Za-z0-9_])"
+            )
+            for number, line in enumerate(self.text_lines(rel), start=1):
+                for match in pattern.finditer(line):
+                    if len(found) < _HITS_PER_FILE:
+                        found.append((match.group(1), number))
+        cached = tuple(found)
+        self.hits[rel] = cached
+        if not cached:
+            self.lines.pop(rel, None)
+        return cached
+
+
+def _places(files: _PromptFiles, row: Row) -> dict[str, list[tuple[str, int]]]:
+    candidate = row.candidate
+    places: dict[str, list[tuple[str, int]]] = {name: [] for name in candidate.unclear_env}
+    for name, kind, path, line in candidate.env_reads:
+        if kind == "unclear" and path and line > 0:
+            places[name].append((path, line))
+    for rel in files.listing(candidate.subfolder):
+        if files.out_of_time() or all(
+            len(spots) >= _PLACES_PER_NAME for spots in places.values()
+        ):
+            break
+        for name, number in files.file_hits(rel):
+            spots = places.get(name)
+            if spots is not None and len(spots) < _PLACES_PER_NAME and (rel, number) not in spots:
+                spots.append((rel, number))
+    return places
+
+
+def _excerpt(files: _PromptFiles, rel: str, line: int) -> str:
+    lines = files.text_lines(rel)
+    if not lines or line > len(lines):
+        return ""
+    first = max(1, line - _CONTEXT_LINES)
+    last = min(len(lines), line + _CONTEXT_LINES)
+    shown = [
+        f"{'>' if number == line else ' '}{number}: {lines[number - 1][:_MAX_LINE_CHARS]}"
+        for number in range(first, last + 1)
+    ]
+    return redact_outbound_text("\n".join(shown))
+
+
+def _agent_context(source: Path, row: Row, files: _PromptFiles | None = None) -> str:
+    candidate = row.candidate
+    unclear = candidate.unclear_env
+    files = files if files is not None else _PromptFiles(source, frozenset(unclear))
+    fw = row.framework.get("label") or row.framework.get("name") or "unknown"
+    blocks = [
+        f"### Agent: `{candidate.entry}`",
+        f"- subfolder: `{candidate.subfolder}`",
+        f"- framework: `{fw}`",
+        f"- already required by the code rules: {', '.join(candidate.required_env) or '(none)'}",
+        f"- names to classify: {', '.join(unclear)}",
+    ]
+    for name, spots in _places(files, row).items():
+        blocks.append(f"#### `{name}`")
+        for rel, line in spots:
+            excerpt = _excerpt(files, rel, line)
+            if excerpt:
+                blocks.append(f"`{rel}:{line}`\n```\n{excerpt}\n```")
     return "\n".join(blocks)
 
 
-def _build_prompt(source: Path, rows: Sequence[Row]) -> str:
+def _build_prompt(
+    source: Path, rows: Sequence[Row], *, deadline: float = math.inf
+) -> str:
     header = (
-        "Classify the strictly required environment variable names for each agent below, "
+        "Decide which of the listed names each agent strictly requires, "
         "then call mcp__scan_env__submit_required_envs once.\n\n"
     )
+    names = frozenset(name for row in rows for name in row.candidate.unclear_env)
+    files = _PromptFiles(source, names, deadline)
     parts = [header]
     total = len(header)
     for row in rows:
-        chunk = _agent_context(source, row) + "\n\n"
+        chunk = _agent_context(source, row, files) + "\n\n"
         if total + len(chunk) > _MAX_PROMPT_CHARS and len(parts) > 1:
-            # Keep at least the metadata line for remaining agents in the batch so none is omitted.
             minimal = (
                 f"### Agent: `{row.candidate.entry}`\n"
                 f"- subfolder: `{row.candidate.subfolder}`\n"
-                f"- scanned env_names: {', '.join(row.candidate.env_names) or '(none)'}\n\n"
+                f"- names to classify: {', '.join(row.candidate.unclear_env)}\n\n"
             )
             parts.append(minimal)
             total += len(minimal)
@@ -331,7 +315,7 @@ def _build_prompt(source: Path, rows: Sequence[Row]) -> str:
     return "".join(parts)
 
 
-def _submit_server(allowed_entries: frozenset[str], answer: _EnvAnswer) -> ToolServer:
+def _submit_server(allowed: dict[str, frozenset[str]], answer: _EnvAnswer) -> ToolServer:
     async def submit_required_envs(arguments: dict[str, Any]) -> dict[str, Any]:
         if answer.called:
             return {"content": [{"type": "text", "text": _SUBMIT_AFTER_SUBMIT}]}
@@ -343,9 +327,13 @@ def _submit_server(allowed_entries: frozenset[str], answer: _EnvAnswer) -> ToolS
             if not isinstance(item, dict):
                 continue
             entry = item.get("entry")
-            if not isinstance(entry, str) or entry not in allowed_entries:
+            if not isinstance(entry, str) or entry not in allowed:
                 continue
-            collected[entry] = sanitize_required_env_names(item.get("required_env_names"))
+            collected[entry] = tuple(
+                name
+                for name in sanitize_required_env_names(item.get("required_env_names"))
+                if name in allowed[entry]
+            )
         answer.called = True
         answer.required_by_entry = collected
         return {
@@ -363,7 +351,7 @@ def _submit_server(allowed_entries: frozenset[str], answer: _EnvAnswer) -> ToolS
             ToolSpec(
                 name="submit_required_envs",
                 description=(
-                    "Submit the strictly required environment variable names for each listed agent."
+                    "Submit, for each listed agent, the listed names it strictly requires."
                 ),
                 input_schema={
                     "type": "object",
@@ -421,16 +409,14 @@ async def _classify_batch(
     *,
     seconds: float,
     on_turn_end: Callable[[], None],
+    deadline: float = math.inf,
 ) -> EnvAiOutcome:
-    allowed = frozenset(row.candidate.entry for row in rows)
+    allowed = {row.candidate.entry: frozenset(row.candidate.unclear_env) for row in rows}
     answer = _EnvAnswer()
-    prompt = _build_prompt(source, rows)
+    prompt = _build_prompt(source, rows, deadline=deadline)
     spec = SessionSpec(
         system_prompt=load_skill("classify-env"),
-        servers={
-            "scan_files": rooted_file_tools(source, finished=answer.finished),
-            "scan_env": _submit_server(allowed, answer),
-        },
+        servers={"scan_env": _submit_server(allowed, answer)},
         builtins=(),
         cwd=str(source),
         max_turns=MAX_TURNS,
@@ -447,7 +433,7 @@ async def _classify_batch(
             await asyncio.wait_for(stage.__aenter__(), OPEN_SECONDS)
         except Exception as exc:
             logger.warning(
-                "classify_env: session did not open (%s); falling back to empty required_env_names",
+                "classify_env: session did not open (%s); falling back to the rule-required names",
                 type(exc).__name__,
             )
             return EnvAiOutcome({}, complete=True)
@@ -470,7 +456,7 @@ async def _classify_batch(
     finally:
         await _leave(stage)
 
-    complete = (bool(stage.done) or not stopped) and not stopped
+    complete = not stopped
     logger.info(
         "classify_env: classified=%d/%d complete=%s",
         len(answer.required_by_entry),
@@ -487,16 +473,26 @@ async def classify_required_envs(
     seconds: float,
     on_turn_end: Callable[[], None],
 ) -> EnvAiOutcome:
-    """Classify strictly required env var names for ``rows`` in bounded batches."""
+    """Classify the unclear env var names of ``rows`` in bounded batches."""
+    rows = [row for row in rows if row.candidate.unclear_env]
     if not rows or seconds <= 0:
         return EnvAiOutcome({}, complete=True)
+    deadline = time.monotonic() + seconds
     combined: dict[str, tuple[str, ...]] = {}
     complete = True
     batches = [rows[i : i + BATCH_SIZE] for i in range(0, len(rows), BATCH_SIZE)]
     per_batch = seconds / len(batches)
     for batch in batches:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            complete = False
+            break
         outcome = await _classify_batch(
-            source, batch, seconds=per_batch, on_turn_end=on_turn_end
+            source,
+            batch,
+            seconds=min(per_batch, left),
+            on_turn_end=on_turn_end,
+            deadline=deadline,
         )
         combined.update(outcome.required_by_entry)
         if not outcome.complete:

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .scan_walk import ENV_NAMES_KEPT, _is_reserved_env, fits_path_rule
+from .scan_walk import ENV_NAMES_KEPT, fits_path_rule, sanitize_required_env_names
 
 if TYPE_CHECKING:
     from .job import HarnessJob
@@ -335,44 +335,17 @@ def _evidence(row: Row, shares: bool) -> list[str]:
     return list(dict.fromkeys(ordered))[:EVIDENCE_KEPT]
 
 
-def _clean_required_env_names(names: Sequence[str]) -> list[str]:
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for raw in names:
-        if not isinstance(raw, str):
-            continue
-        name = raw.strip()
-        if (
-            not name
-            or len(name) > 128
-            or not _ENV_NAME_PATTERN.fullmatch(name)
-            or _is_reserved_env(name)
-            or name in seen
-        ):
-            continue
-        seen.add(name)
-        cleaned.append(name)
-        if len(cleaned) >= ENV_NAMES_KEPT:
-            break
-    return cleaned
-
-
 def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
     candidate = row.candidate
     framework = row.framework
-    required = _clean_required_env_names(row.required_env_names)
-    base_env = list(candidate.env_names[:ENV_NAMES_KEPT])
-    if required:
-        # Ensure `required_env_names ⊆ env_names` while keeping required names inside the cap.
-        merged_env = list(dict.fromkeys([*base_env, *required]))
-        if len(merged_env) > ENV_NAMES_KEPT:
-            req_set = set(required)
-            extras = [n for n in base_env if n not in req_set]
-            merged_env = [*required, *extras][:ENV_NAMES_KEPT]
-        env_set = set(merged_env)
-        required = [n for n in required if n in env_set]
-    else:
-        merged_env = base_env
+    required = sanitize_required_env_names(
+        [*candidate.required_env, *row.required_env_names]
+    )
+    merged_env = list(
+        dict.fromkeys([*candidate.env_names[:ENV_NAMES_KEPT], *required])
+    )[:ENV_NAMES_KEPT]
+    kept_env = set(merged_env)
+    required = tuple(name for name in required if name in kept_env)
     return {
         "name": name,
         "subfolder": candidate.subfolder,
@@ -381,7 +354,7 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "confidence": _confidence(row, shares),
         "evidence": _evidence(row, shares),
         "env_names": merged_env,
-        "required_env_names": required,
+        "required_env_names": list(required),
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
     }
 
@@ -627,6 +600,14 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             longest=128,
             pattern=_ENV_NAME_PATTERN,
         )
+        env_names = agent.get("env_names")
+        required = agent["required_env_names"]
+        if (
+            isinstance(env_names, list)
+            and isinstance(required, list)
+            and any(name not in env_names for name in required)
+        ):
+            problems.append(f"{where}.required_env_names.not_in_env_names")
     if "estimates" in agent:
         estimates = agent["estimates"]
         problems += _keys_problems(estimates, f"{where}.estimates", _ESTIMATE_KEYS)

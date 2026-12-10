@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from fi.alk.harness import agent_scan, scan_ai, session, spend
+from fi.alk.harness import agent_scan, scan_ai, scan_env_ai, session, spend
 from fi.alk.harness.backends import Call, ModelReply, Say, StageDone, ToolReturned
 from fi.alk.harness.job import HarnessJob
 from fi.alk.harness.scan_ai import AiOutcome
@@ -106,7 +108,12 @@ def _write(root: Path, files: dict[str, str]) -> Path:
     return root
 
 
-def _row(entry: str, subfolder: str = "", env_names: tuple[str, ...] = ("OPENAI_API_KEY",)) -> Row:
+def _row(
+    entry: str,
+    subfolder: str = "",
+    env_names: tuple[str, ...] = ("OPENAI_API_KEY",),
+    reads: tuple[tuple[str, str, str, int], ...] = (),
+) -> Row:
     return Row(
         candidate=Candidate(
             entry=entry,
@@ -120,6 +127,7 @@ def _row(entry: str, subfolder: str = "", env_names: tuple[str, ...] = ("OPENAI_
             tools=1,
             prompt_files=0,
             evidence=(("builds langgraph", entry, 1),),
+            env_reads=reads,
         ),
         framework={"name": "langgraph", "version": None, "label": None},
         finished=True,
@@ -163,12 +171,15 @@ def test_build_prompt_is_secret_safe_and_never_includes_env_values(tmp_path: Pat
             "support/.env": "ANTHROPIC_API_KEY=sk-live-secret-value-never-leak\n",
             "support/.env.example": "ANTHROPIC_API_KEY=example-placeholder-value\nSUPPORT_DB_URL=postgres://x\n",
             "support/credentials.json": '{"private_key": "super-secret-json"}\n',
-            "support/secret_manager.py": "SECRET = 'hidden-secret-file'\n",
+            "support/secret_manager.py": "SECRET = 'hidden-secret-file' or ANTHROPIC_API_KEY\n",
         },
     )
-    prompt = _build_prompt(repo, [_row("support/agent.py", "support", ("ANTHROPIC_API_KEY",))])
-    assert "ANTHROPIC_API_KEY" in prompt
-    assert "SUPPORT_DB_URL" in prompt
+    reads = (("ANTHROPIC_API_KEY", "unclear", "support/agent.py", 3),)
+    prompt = _build_prompt(
+        repo, [_row("support/agent.py", "support", ("ANTHROPIC_API_KEY",), reads)]
+    )
+    assert "`support/agent.py:3`" in prompt
+    assert ">3: key = os.environ['ANTHROPIC_API_KEY']" in prompt
     assert "sk-live-secret-value-never-leak" not in prompt
     assert "example-placeholder-value" not in prompt
     assert "super-secret-json" not in prompt
@@ -196,6 +207,7 @@ def test_classify_required_envs_submits_and_sanitizes_results(
                         "required_env_names": [
                             "OPENAI_API_KEY",
                             "SUPPORT_DB_URL",
+                            "LOG_LEVEL",
                             "FI_API_KEY",
                             "SIMULATOR_KEY",
                             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -221,7 +233,24 @@ def test_classify_required_envs_submits_and_sanitizes_results(
     outcome = asyncio.run(
         classify_required_envs(
             repo,
-            [_row("support/agent.py", "support"), _row("billing/agent.py", "billing")],
+            [
+                _row(
+                    "support/agent.py",
+                    "support",
+                    ("OPENAI_API_KEY", "SUPPORT_DB_URL", "LOG_LEVEL"),
+                    (
+                        ("OPENAI_API_KEY", "unclear", "support/agent.py", 1),
+                        ("SUPPORT_DB_URL", "unclear", "support/agent.py", 3),
+                        ("LOG_LEVEL", "optional", "support/agent.py", 1),
+                    ),
+                ),
+                _row(
+                    "billing/agent.py",
+                    "billing",
+                    ("ANTHROPIC_API_KEY",),
+                    (("ANTHROPIC_API_KEY", "unclear", "billing/agent.py", 1),),
+                ),
+            ],
             seconds=20.0,
             on_turn_end=lambda: turns.append(1),
         )
@@ -234,6 +263,8 @@ def test_classify_required_envs_submits_and_sanitizes_results(
     }
     assert turns == [1]
     assert backend.specs[0].model == "gemini-2.5-flash-lite"
+    assert list(backend.specs[0].servers) == ["scan_env"]
+    assert backend.specs[0].max_turns == scan_env_ai.MAX_TURNS <= 2
 
 
 def test_classify_required_envs_degrades_gracefully_when_session_fails(
@@ -244,9 +275,15 @@ def test_classify_required_envs_degrades_gracefully_when_session_fails(
     monkeypatch.setattr(session, "resolve", lambda *a, **k: backend)
 
     outcome = asyncio.run(
-        classify_required_envs(repo, [_row("agent.py")], seconds=10.0, on_turn_end=lambda: None)
+        classify_required_envs(
+            repo,
+            [_row("agent.py", reads=(("KEY", "unclear", "agent.py", 1),))],
+            seconds=10.0,
+            on_turn_end=lambda: None,
+        )
     )
     assert outcome == EnvAiOutcome({}, complete=True)
+    assert len(backend.specs) == 1
 
 
 def test_scan_ai_submit_agents_captures_required_env_names(
@@ -374,5 +411,356 @@ def test_agent_scan_reuses_find_agents_required_envs_without_second_llm_call(
     assert env_calls == []
     doc = json.loads((out / "agents.json").read_text(encoding="utf-8"))
     assert doc["status"] == "found"
-    assert doc["agents"][0]["required_env_names"] == ["OPENAI_API_KEY", "SLACK_BOT_TOKEN"]
-    assert set(doc["agents"][0]["required_env_names"]).issubset(set(doc["agents"][0]["env_names"]))
+    assert doc["agents"][0]["required_env_names"] == [
+        "OPENAI_API_KEY",
+        "SLACK_BOT_TOKEN",
+    ]
+    assert set(doc["agents"][0]["required_env_names"]).issubset(
+        set(doc["agents"][0]["env_names"])
+    )
+
+
+HARDCODED_KEY = "sk-proj-HARDCODEDsecretvalue1234567890abcdef"
+
+
+def test_build_prompt_masks_keys_written_into_the_entry_and_its_neighbours(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "agent.py": (
+                "from langgraph.graph import StateGraph\n"
+                f'client = OpenAI(api_key="{HARDCODED_KEY}")\n'
+                "StateGraph(dict)\n"
+            ),
+            "settings.py": f'api_key = "{HARDCODED_KEY}"\nmodel = os.getenv("MODEL_NAME")\n',
+        },
+    )
+
+    prompt = _build_prompt(
+        repo, [_row("agent.py", reads=(("MODEL_NAME", "unclear", "settings.py", 2),))]
+    )
+
+    assert "settings.py" in prompt
+    assert HARDCODED_KEY not in prompt
+
+
+def test_a_template_that_links_outside_the_source_or_to_the_real_env_is_not_read(
+    tmp_path: Path,
+) -> None:
+    outside_repo = _write(
+        tmp_path / "outside", {"agent.py": "import os\nos.environ['X']\n"}
+    )
+    notes = tmp_path / "outside_notes.txt"
+    notes.write_text("LEAKED_OUTSIDE_NAME=hunter2\n")
+    os.symlink(notes, outside_repo / ".env.example")
+    env_repo = _write(
+        tmp_path / "env",
+        {
+            "agent.py": "import os\nos.environ['X']\n",
+            ".env": "REAL_ENV_ONLY_NAME=sk-live-123\n",
+        },
+    )
+    os.symlink(env_repo / ".env", env_repo / ".env.example")
+
+    reads = (("X", "unclear", "agent.py", 2),)
+    outside_prompt = _build_prompt(outside_repo, [_row("agent.py", reads=reads)])
+    env_prompt = _build_prompt(env_repo, [_row("agent.py", reads=reads)])
+
+    assert "LEAKED_OUTSIDE_NAME" not in outside_prompt
+    assert "REAL_ENV_ONLY_NAME" not in env_prompt
+    assert "sk-live-123" not in env_prompt
+
+
+def test_build_prompt_lists_the_files_once_and_stops_at_its_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for folder in range(400):
+        for number in range(10):
+            _write(tmp_path, {f"pkg/d{folder:04d}/f{number}.txt": "x"})
+    _write(tmp_path, {"agent.py": "import os\nos.environ['OPENAI_API_KEY']\n"})
+    walks: list[int] = []
+    listed: list[int] = []
+    real_walk = os.walk
+
+    def counting_walk(*args, **kwargs):
+        walks.append(1)
+        for dirpath, dirnames, filenames in real_walk(*args, **kwargs):
+            listed.append(len(filenames))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(scan_env_ai.os, "walk", counting_walk)
+
+    reads = (("OPENAI_API_KEY", "unclear", "agent.py", 2),)
+    _build_prompt(tmp_path, [_row("agent.py", reads=reads) for _ in range(10)])
+
+    assert len(walks) == 1
+    assert sum(listed) < scan_env_ai._MAX_LISTED_FILES + 20
+
+
+def test_build_prompt_shows_each_unclear_name_at_most_three_times(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": "from langgraph.graph import StateGraph\nStateGraph(dict)\n",
+            **{f"mod{number}.py": "import os\nos.getenv('SHARED_KEY')\n" for number in range(10)},
+        },
+    )
+
+    prompt = _build_prompt(
+        tmp_path, [_row("agent.py", reads=(("SHARED_KEY", "unclear", "mod0.py", 2),))]
+    )
+
+    assert prompt.count(">2: os.getenv('SHARED_KEY')") == scan_env_ai._PLACES_PER_NAME
+    assert "`mod0.py:2`" in prompt
+
+
+def test_build_prompt_searches_no_file_once_the_clock_is_spent(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": "from langgraph.graph import StateGraph\nStateGraph(dict)\n",
+            "mod.py": "import os\nos.getenv('KEY')\n",
+        },
+    )
+
+    prompt = _build_prompt(
+        tmp_path,
+        [_row("agent.py", reads=(("KEY", "unclear", "", 0),))],
+        deadline=time.monotonic() - 1,
+    )
+
+    assert "mod.py" not in prompt
+    assert "### Agent: `agent.py`" in prompt
+    assert "#### `KEY`" in prompt
+
+
+class _HungStage:
+    opened = 0
+
+    def __init__(self, spec, *, name, on_turn_end):
+        pass
+
+    async def __aenter__(self):
+        type(self).opened += 1
+        await asyncio.sleep(0.2)
+        return self
+
+    async def say(self, prompt):
+        await asyncio.sleep(3600)
+
+    async def interrupt_response(self):
+        await asyncio.sleep(3600)
+
+    async def __aexit__(self, *exc):
+        await asyncio.sleep(3600)
+
+
+def test_no_batch_starts_once_the_whole_budget_is_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scan_env_ai, "OPEN_SECONDS", 0.3)
+    monkeypatch.setattr(scan_env_ai, "INTERRUPT_SECONDS", 0.1)
+    monkeypatch.setattr(scan_env_ai, "SPEND_WAIT_SECONDS", 0.6)
+    monkeypatch.setattr(scan_env_ai, "CANCEL_SECONDS", 0.05)
+    monkeypatch.setattr(scan_env_ai, "EXIT_SECONDS", 0.1)
+    monkeypatch.setattr(_HungStage, "opened", 0)
+    monkeypatch.setattr(scan_env_ai, "_EnvStage", _HungStage)
+    _write(tmp_path, {"a.py": "x = 1\n"})
+
+    outcome = asyncio.run(
+        classify_required_envs(
+            tmp_path,
+            [
+                _row(f"a{number}.py", reads=(("KEY", "unclear", "a.py", 1),))
+                for number in range(50)
+            ],
+            seconds=0.5,
+            on_turn_end=lambda: None,
+        )
+    )
+
+    assert _HungStage.opened == 1
+    assert outcome == EnvAiOutcome({}, complete=False)
+
+
+def test_every_required_env_cleaner_drops_os_and_credential_file_names(
+    tmp_path: Path,
+) -> None:
+    names = ["GOOGLE_APPLICATION_CREDENTIALS", "PATH", "FI_API_KEY", "OPENAI_API_KEY"]
+    _write(tmp_path, {"app/agent.py": "x = 1\n"})
+
+    from_model = scan_ai._required_envs_for_kept(
+        str(tmp_path),
+        ("./",),
+        [{"entry": "app/agent.py", "required_env_names": names}],
+        (("app", "app/agent.py"),),
+    )
+    row = Row(
+        candidate=_row("app/agent.py", "app", env_names=("OPENAI_API_KEY",)).candidate,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+        required_env_names=tuple(names),
+    )
+    body, _ = finish(
+        rows=[row], root_name="app", commit_sha="a" * 40, truncated=False, error=None
+    )
+
+    assert sanitize_required_env_names(names) == ("OPENAI_API_KEY",)
+    assert from_model == {"app/agent.py": ("OPENAI_API_KEY",)}
+    assert json.loads(body)["agents"][0]["required_env_names"] == ["OPENAI_API_KEY"]
+
+
+def test_no_model_is_asked_when_no_agent_has_an_unclear_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeBackend(FINISHED)
+    monkeypatch.setattr(session, "resolve", lambda *a, **k: backend)
+    reads = (
+        ("DB_URL", "required", "agent.py", 3),
+        ("PORT", "optional", "agent.py", 4),
+    )
+
+    outcome = asyncio.run(
+        classify_required_envs(
+            tmp_path,
+            [_row("agent.py", env_names=("DB_URL", "PORT"), reads=reads)],
+            seconds=20.0,
+            on_turn_end=lambda: None,
+        )
+    )
+
+    assert outcome == EnvAiOutcome({}, complete=True)
+    assert backend.specs == []
+
+
+def test_the_prompt_sends_only_unclear_names_with_their_lines_past_the_entry_head(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/agent.py": "from langgraph.graph import StateGraph\n"
+            + "x = 1\n" * 300
+            + "token = os.getenv('TOOL_TOKEN')\n",
+            "app/tools.py": "import os\n\n\nTOKEN = os.environ.get('TOOL_TOKEN')\n",
+        },
+    )
+    reads = (
+        ("DB_URL", "required", "app/agent.py", 2),
+        ("PORT", "optional", "app/agent.py", 3),
+        ("TOOL_TOKEN", "unclear", "app/agent.py", 302),
+    )
+
+    prompt = _build_prompt(
+        tmp_path, [_row("app/agent.py", "app", ("DB_URL", "PORT", "TOOL_TOKEN"), reads)]
+    )
+
+    assert "- names to classify: TOOL_TOKEN\n" in prompt
+    assert "- already required by the code rules: DB_URL\n" in prompt
+    assert "PORT" not in prompt
+    assert "`app/agent.py:302`" in prompt
+    assert ">302: token = os.getenv('TOOL_TOKEN')" in prompt
+    assert " 299: x = 1" in prompt
+    assert "`app/tools.py:4`" in prompt
+    assert ">4: TOKEN = os.environ.get('TOOL_TOKEN')" in prompt
+
+
+def _scan_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], fake_env: Any
+) -> dict[str, Any]:
+    repo = _write(tmp_path / "src", files)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    class _Checker:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def check(self, source, subfolder, *, deadline, clock=None):
+            return FolderWord({"name": "langgraph", "version": None, "label": None}, finished=True)
+
+    async def _no_find(*a, **k):
+        raise AssertionError("the walk found the agent; no find step runs")
+
+    monkeypatch.setattr(agent_scan, "FolderChecker", lambda: _Checker())
+    monkeypatch.setattr(agent_scan, "run_ai_step", _no_find)
+    monkeypatch.setattr(agent_scan, "classify_required_envs", fake_env)
+    job = HarnessJob.model_validate(
+        {
+            "schema_version": "futureagi.harness-job.v1",
+            "job_id": "job",
+            "run_id": "run",
+            "execution": "hosted",
+            "source": {
+                "kind": "github",
+                "visibility": "public",
+                "repository": "acme/agent",
+                "commit_sha": "a" * 40,
+            },
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": "auto"},
+        }
+    )
+    assert asyncio.run(agent_scan._work(job, repo, out)) == 0
+    document = json.loads((out / "agents.json").read_text(encoding="utf-8"))
+    assert wire_problems(document) == []
+    return document
+
+
+RULE_AND_UNCLEAR = {
+    "agent.py": "import os\n"
+    "from langgraph.graph import StateGraph\n"
+    "DB_URL = os.environ['DB_URL']\n"
+    "MAYBE = os.getenv('MAYBE_KEY')\n"
+    "PORT = os.getenv('PORT', '8080')\n"
+    "StateGraph(dict)\n",
+}
+
+
+def test_a_model_that_times_out_leaves_the_rule_required_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[tuple[str, ...]] = []
+
+    async def _timed_out(source, rows, *, seconds, on_turn_end):
+        asked.extend(row.candidate.unclear_env for row in rows)
+        return EnvAiOutcome({}, complete=False)
+
+    document = _scan_document(tmp_path, monkeypatch, RULE_AND_UNCLEAR, _timed_out)
+
+    [agent] = document["agents"]
+    assert asked == [("MAYBE_KEY",)]
+    assert agent["required_env_names"] == ["DB_URL"]
+    assert set(agent["env_names"]) == {"DB_URL", "MAYBE_KEY", "PORT"}
+
+
+def test_the_model_adds_to_the_rule_required_names_and_never_drops_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _answer(source, rows, *, seconds, on_turn_end):
+        return EnvAiOutcome({"agent.py": ("MAYBE_KEY",)}, complete=True)
+
+    document = _scan_document(tmp_path, monkeypatch, RULE_AND_UNCLEAR, _answer)
+
+    assert document["agents"][0]["required_env_names"] == ["DB_URL", "MAYBE_KEY"]
+
+
+def test_an_agent_with_no_unclear_name_skips_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _never(source, rows, *, seconds, on_turn_end):
+        raise AssertionError("no unclear name, so no model call")
+
+    files = {
+        "agent.py": "import os\nfrom langgraph.graph import StateGraph\n"
+        "os.environ['DB_URL']\nos.getenv('PORT', '1')\nStateGraph(dict)\n"
+    }
+    document = _scan_document(tmp_path, monkeypatch, files, _never)
+
+    assert document["agents"][0]["required_env_names"] == ["DB_URL"]

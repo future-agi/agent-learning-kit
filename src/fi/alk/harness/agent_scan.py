@@ -407,9 +407,11 @@ async def _enrich_required_envs(
 ) -> None:
     """Attach LLM-classified `required_env_names` to discovered rows.
 
-    Rows already classified during `find_agents` reuse those names directly without a second call.
-    Remaining rows are classified in bounded batches; any timeout or failure degrades cleanly to
-    empty `required_env_names` so discovered agents are never lost.
+    The walk's code rules already decide most names; the answer file always keeps the names they
+    require (`_wire_row`), so the model can only add to them. Rows already classified during
+    `find_agents` reuse those names directly without a second call. Remaining rows with names the
+    rules left unclear are classified in bounded batches; any timeout or failure leaves only the
+    rule-required names, so discovered agents are never lost.
     """
     provided = ai_required_envs or {}
 
@@ -427,13 +429,17 @@ async def _enrich_required_envs(
 
     if scan.upload:
         chosen, _ = _one_row(scan.walk_rows, scan.ai_rows)
-        pending = [row for row in chosen if row.candidate.entry not in provided]
+        pending = [
+            row
+            for row in chosen
+            if row.candidate.entry not in provided and row.candidate.unclear_env
+        ]
     else:
         seen: set[str] = set()
         pending = []
         for row in (*scan.walk_rows, *scan.ai_rows):
             entry = row.candidate.entry
-            if entry in seen or entry in provided:
+            if entry in seen or entry in provided or not row.candidate.unclear_env:
                 continue
             seen.add(entry)
             pending.append(row)

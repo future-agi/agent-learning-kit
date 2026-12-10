@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +14,7 @@ import pytest
 
 from fi.alk.harness import scan_document as sd
 from fi.alk.harness.scan_document import (
+    ENV_NAMES_KEPT,
     Row,
     ScanResultInvalid,
     choose_rows,
@@ -43,6 +44,7 @@ class _Candidate:
     tools: int = 2
     prompt_files: int = 1
     evidence: tuple[tuple[str, str, int], ...] = ()
+    required_env: tuple[str, ...] = ()
 
 
 def _framework(name: str = "langgraph", label: str | None = None) -> dict[str, Any]:
@@ -617,3 +619,39 @@ def test_a_chat_model_row_is_low_with_its_own_sentence() -> None:
     assert sd._sentence("model no such!", "app.py", 1) == (
         "Calls a chat model through an agent framework in app.py, line 1."
     )
+
+
+def test_env_names_past_the_cap_keep_the_names_the_code_reads_first() -> None:
+    code = tuple(f"CODE_{number:02d}" for number in range(ENV_NAMES_KEPT))
+    row = replace(
+        _row("main.py", env_names=code),
+        required_env_names=("CODE_03", "EXTRA_A", "EXTRA_B"),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["env_names"] == list(code)
+    assert agent["required_env_names"] == ["CODE_03"]
+
+
+def test_env_names_under_the_cap_add_the_models_extra_picks_after_the_code_names() -> (
+    None
+):
+    row = replace(
+        _row("main.py", env_names=("LOG_LEVEL", "OPENAI_API_KEY")),
+        required_env_names=("EXTRA_A", "OPENAI_API_KEY"),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["env_names"] == ["LOG_LEVEL", "OPENAI_API_KEY", "EXTRA_A"]
+    assert agent["required_env_names"] == ["EXTRA_A", "OPENAI_API_KEY"]
+
+
+def test_required_env_names_outside_env_names_are_refused() -> None:
+    document, _, _ = _finish([_row("main.py")])
+    document["agents"][0].update(env_names=["A_KEY"], required_env_names=["OTHER_KEY"])
+
+    assert wire_problems(document) == ["agents[0].required_env_names.not_in_env_names"]

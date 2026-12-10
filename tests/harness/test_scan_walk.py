@@ -513,14 +513,14 @@ def test_a_weak_candidate_does_not_swallow_a_strong_one(tmp_path: Path) -> None:
             "app/pyproject.toml": "",
             "app/graph.py": GRAPH + "from llm import ask\n",
             "app/llm.py": CLIENT,
-            "evaluation/pyproject.toml": "",
-            "evaluation/run.py": CLIENT + "from app.graph import graph\n",
+            "reporter/pyproject.toml": "",
+            "reporter/run.py": CLIENT + "from app.graph import graph\n",
         },
     )
 
     result = _walk(tmp_path)
 
-    assert sorted(_entries(result)) == ["app/graph.py", "evaluation/run.py"]
+    assert sorted(_entries(result)) == ["app/graph.py", "reporter/run.py"]
 
 
 def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None:
@@ -528,7 +528,7 @@ def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None
         tmp_path,
         {
             "app/graph.py": GRAPH,
-            "evals/run.py": GRAPH + "from app.graph import graph\n",
+            "examples/run.py": GRAPH + "from app.graph import graph\n",
         },
     )
 
@@ -536,7 +536,7 @@ def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None
 
     assert [(agent.entry, agent.side) for agent in result.agents] == [
         ("app/graph.py", False),
-        ("evals/run.py", True),
+        ("examples/run.py", True),
     ]
     assert result.candidate_outside_side
 
@@ -595,7 +595,7 @@ def test_the_project_folder_rule(tmp_path: Path) -> None:
     one = tmp_path / "one"
     _write(
         one,
-        {"pyproject.toml": "", "app/graph.py": GRAPH, "scripts/run.py": GRAPH},
+        {"pyproject.toml": "", "app/graph.py": GRAPH, "examples/run.py": GRAPH},
     )
     two = tmp_path / "two"
     _write(
@@ -615,7 +615,7 @@ def test_the_project_folder_rule(tmp_path: Path) -> None:
 
     assert {agent.entry: agent.subfolder for agent in first.agents} == {
         "app/graph.py": "",
-        "scripts/run.py": "scripts",
+        "examples/run.py": "examples",
     }
     assert ("project pyproject.toml", "pyproject.toml", 0) in _agent(
         first, "app/graph.py"
@@ -765,14 +765,14 @@ def test_an_upload_keeps_one_agent_at_the_root_counted_for_the_root(
     _write(
         side_only,
         {
-            "scripts/run.py": CLIENT + "import os\nos.getenv('SIDE_KEY')\n",
+            "examples/run.py": CLIENT + "import os\nos.getenv('SIDE_KEY')\n",
             "main.py": "import os\nos.getenv('MAIN_KEY')\n",
         },
     )
 
     [side] = _walk(side_only, upload=True).agents
 
-    assert (side.entry, side.subfolder, side.side) == ("scripts/run.py", "", True)
+    assert (side.entry, side.subfolder, side.side) == ("examples/run.py", "", True)
     assert side.env_names == ("MAIN_KEY", "SIDE_KEY", "OPENAI_API_KEY")
 
 
@@ -3865,3 +3865,165 @@ def test_the_async_deep_agents_reference_scans_as_one_parent(
     result = _walk(tmp_path)
     assert _entries(result) == ["graphs/python/src/agent.py"]
     assert result.agents[0].subfolder == "graphs/python"
+
+
+def _kinds(candidate: Candidate) -> dict[str, str]:
+    return {name: kind for name, kind, _, _ in candidate.env_reads}
+
+
+def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\n"
+            "def create_model(env=None):\n"
+            "    env = dict(os.environ if env is None else env)\n"
+            "    return env.get('LIVE_MODEL'), env.get('AGENT_FAKE_MODEL', '')\n",
+            "settings.py": "import os\n"
+            "from typing import Any\n"
+            "def live_settings(env: Any = os.environ):\n"
+            "    return (env.get('AGENTCC_MODEL') or '').strip(), env['GATEWAY_URL']\n"
+            "COPY = os.environ.copy()\n"
+            "COPY.get('COPIED_FLAG', '0')\n",
+            "other.py": "def build(env):\n    return env.get('NOT_THE_ENVIRONMENT')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert set(agent.env_names) == {
+        "AGENTCC_MODEL",
+        "AGENT_FAKE_MODEL",
+        "COPIED_FLAG",
+        "GATEWAY_URL",
+        "LIVE_MODEL",
+    }
+    assert _kinds(agent) == {
+        "AGENTCC_MODEL": "optional",
+        "AGENT_FAKE_MODEL": "optional",
+        "COPIED_FLAG": "optional",
+        "GATEWAY_URL": "required",
+        "LIVE_MODEL": "unclear",
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("x = os.environ['KEY']\n", "required"),
+        ("x = os.getenv('KEY', 'fallback')\n", "optional"),
+        ("x = os.environ.get('KEY') or 'fallback'\n", "optional"),
+        ("x = os.environ.get('KEY') == '1'\n", "optional"),
+        ("x = os.getenv('KEY')\n", "unclear"),
+        ("x = os.getenv('KEY')\nif not x:\n    raise SystemExit('set KEY')\n", "required"),
+        ("x = os.getenv('KEY')\nassert x\n", "required"),
+        ("if os.getenv('KEY') is None:\n    sys.exit(1)\n", "required"),
+        ("client = Client(api_key=os.environ.get('KEY'))\n", "required"),
+        ("client = Client(token=os.getenv('KEY'))\n", "required"),
+        ("client = Client(model=os.getenv('KEY'))\n", "unclear"),
+        ("if mode:\n    x = os.environ['KEY']\n", "unclear"),
+        ("try:\n    x = os.environ['KEY']\nexcept KeyError:\n    x = None\n", "optional"),
+        (
+            "def f(fake):\n    if fake:\n        return None\n"
+            "    return Client(api_key=os.getenv('KEY'))\n",
+            "unclear",
+        ),
+        ("os.environ['KEY'] = 'set-by-the-code'\n", "optional"),
+    ],
+)
+def test_each_read_kind_is_decided_from_the_code(
+    tmp_path: Path, code: str, kind: str
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os, sys\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"KEY": kind}
+    assert agent.required_env == (("KEY",) if kind == "required" else ())
+    assert agent.unclear_env == (("KEY",) if kind == "unclear" else ())
+
+
+def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\n"
+            "def data_dir():\n"
+            "    if os.environ.get('HR_DATA_DIR'):\n"
+            "        return os.environ['HR_DATA_DIR']\n"
+            "    return 'data'\n"
+            "HOST = '0.0.0.0' if os.environ.get('HOST') is None else os.environ['HOST']\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"HOST": "optional", "HR_DATA_DIR": "optional"}
+    assert agent.required_env == ()
+
+
+def test_keys_an_sdk_reads_for_itself_are_required_unless_vertex_mode_drops_them(
+    tmp_path: Path,
+) -> None:
+    livekit = tmp_path / "livekit"
+    _write(
+        livekit,
+        {
+            "agent.py": "import os\n"
+            "from livekit.agents import Agent, AgentSession, WorkerOptions, cli\n"
+            "from livekit.plugins import anthropic\n"
+            "async def entrypoint(ctx):\n"
+            "    session = AgentSession(\n"
+            "        llm=anthropic.LLM(model=os.environ.get('ANTHROPIC_MODEL', 'm'),\n"
+            "                          api_key=os.environ.get('ANTHROPIC_API_KEY')),\n"
+            "    )\n"
+            "    await session.start(room=ctx.room, agent=Agent(instructions='hi'))\n"
+            "cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))\n",
+        },
+    )
+    vertex = tmp_path / "vertex"
+    _write(
+        vertex,
+        {
+            "bot.py": "import os\nfrom google import genai\n"
+            "os.getenv('GOOGLE_GENAI_USE_VERTEXAI', 'true')\ngenai.Client()\n",
+        },
+    )
+
+    [voice] = _walk(livekit).agents
+    [google] = _walk(vertex).agents
+
+    assert set(voice.required_env) == {
+        "ANTHROPIC_API_KEY",
+        "LIVEKIT_API_KEY",
+        "LIVEKIT_API_SECRET",
+        "LIVEKIT_URL",
+    }
+    assert _kinds(voice)["ANTHROPIC_MODEL"] == "optional"
+    assert google.required_env == ()
+
+
+def test_script_reads_with_a_fallback_are_optional_and_asserted_ones_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const a = process.env.GATEWAY_KEY!;\n"
+            "const b = process.env.PORT ?? '8080';\n"
+            "const c = process.env.MODEL_NAME;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "GATEWAY_KEY": ("required", 1),
+        "MODEL_NAME": ("unclear", 3),
+        "PORT": ("optional", 2),
+    }

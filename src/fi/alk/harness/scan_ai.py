@@ -30,16 +30,13 @@ from typing import Any, Literal
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
 from .backends.files import SECRET_REFUSAL, above_secrets, secret_path
 from .config import chosen_model, load_skill
-from .credentials import _OS_ENVIRONMENT
 from .framework_detection import _ALWAYS_SKIPPED, _TOP_ONLY_SKIPS
 from .reading_entry import MaskSecrets
 from .scan_walk import (
-    _ENV_NAME,
-    _ENV_NAME_MAX,
     ENV_NAMES_KEPT,
     _is_never_agent_path,
-    _is_reserved_env,
     fits_path_rule,
+    sanitize_required_env_names,
 )
 from .session import Stage, StageIdleTimeout, Turn
 
@@ -899,40 +896,6 @@ def _uncarried_entry(root: str, prefixes: tuple[str, ...], item: Any) -> str | N
     return entry
 
 
-_CREDENTIAL_FILE_ENVS = frozenset(
-    {
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_APPLICATION_CREDENTIALS_JSON",
-    }
-)
-
-
-def _clean_required_envs(raw: Any) -> tuple[str, ...] | None:
-    if not isinstance(raw, list):
-        return None
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        name = item.strip()
-        if (
-            not name
-            or len(name) > _ENV_NAME_MAX
-            or _ENV_NAME.fullmatch(name) is None
-            or _is_reserved_env(name)
-            or name in _OS_ENVIRONMENT
-            or name in _CREDENTIAL_FILE_ENVS
-            or name in seen
-        ):
-            continue
-        seen.add(name)
-        cleaned.append(name)
-        if len(cleaned) >= ENV_NAMES_KEPT:
-            break
-    return tuple(cleaned)
-
-
 def _required_envs_for_kept(
     root: str,
     prefixes: tuple[str, ...],
@@ -949,9 +912,9 @@ def _required_envs_for_kept(
             continue
         entry = _stripped(raw_entry, prefixes)
         if entry in kept_entries and entry not in required_envs:
-            cleaned = _clean_required_envs(item.get("required_env_names"))
-            if cleaned is not None:
-                required_envs[entry] = cleaned
+            raw = item.get("required_env_names")
+            if isinstance(raw, list):
+                required_envs[entry] = sanitize_required_env_names(raw)
     return required_envs
 
 

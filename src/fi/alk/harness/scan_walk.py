@@ -94,6 +94,14 @@ _HAZARD_ENTRIES = 200_000
 _HAZARD_PATH_BYTES = 67_108_864
 # The most setting names a row keeps: all the answer file writes.
 ENV_NAMES_KEPT = 50
+# File-based credential aliases are collected through a separate file upload control, never as
+# text env vars.
+_CREDENTIAL_FILE_ENVS = frozenset(
+    {
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+    }
+)
 # No file system the scan runs on has a path this long, so no file can match.
 _MODULE_PATH_MAX = 4_096
 
@@ -281,7 +289,27 @@ _GOOGLE_KEYS = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
 _FRAMEWORK_KEYS = {
     "openai_agents": ("OPENAI_API_KEY",),
     "claude_agent_sdk": ("ANTHROPIC_API_KEY",),
+    "livekit": _CONNECTOR_REQUIREMENTS["livekit"],
 }
+EnvKind = Literal["required", "optional", "unclear"]
+_KIND_RANK: dict[str, int] = {"optional": 0, "unclear": 1, "required": 2}
+_SECRET_ARGUMENTS = frozenset(
+    {
+        "api_key",
+        "api_secret",
+        "api_token",
+        "access_token",
+        "auth_token",
+        "client_secret",
+        "password",
+        "secret",
+        "secret_key",
+        "token",
+    }
+)
+_EXIT_CALLS = frozenset({"sys.exit", "exit", "quit", "os._exit"})
+_MISSING_ERRORS = frozenset({"KeyError", "LookupError", "Exception", "BaseException"})
+_SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _PROVIDER_MODULES = (
     ("openai",),
     ("anthropic",),
@@ -369,7 +397,6 @@ _NON_AGENT_FILES = frozenset(
         "conftest.py",
     }
 )
-_AI_MANIFEST_NAMES = frozenset({"langgraph.json", "root_agent.yaml", "mcp.json"})
 _MCP_MODULES = frozenset({"mcp", "fastmcp", "langchain_mcp_adapters"})
 _MCP_CALLS = frozenset(
     {
@@ -589,6 +616,8 @@ _PROCESS_ENV = re.compile(
     r"(?<![\w$.])process\.env(?:\.([A-Za-z_$][\w$]*)"
     r"|\[\s*(?:\"([^\"\\\r\n]*)\"|'([^'\\\r\n]*)')\s*\])"
 )
+_SCRIPT_FALLBACK = re.compile(r"\s*(?:\?\?|\|\||\?\.)")
+_SCRIPT_ASSERTED = re.compile(r"!(?!=)")
 
 
 @dataclass(frozen=True)
@@ -604,6 +633,15 @@ class Candidate:
     tools: int
     prompt_files: int
     evidence: tuple[tuple[str, str, int], ...]
+    env_reads: tuple[tuple[str, EnvKind, str, int], ...] = ()
+
+    @property
+    def required_env(self) -> tuple[str, ...]:
+        return tuple(name for name, kind, _, _ in self.env_reads if kind == "required")
+
+    @property
+    def unclear_env(self) -> tuple[str, ...]:
+        return tuple(name for name, kind, _, _ in self.env_reads if kind == "unclear")
 
 
 @dataclass(frozen=True)
@@ -623,9 +661,6 @@ class WalkResult:
     upload_others: int
     # Of `upload_others`, those inside side folders.
     upload_others_side: int
-    # Non-side AI/LLM signal (ambiguous candidate, framework/MCP import, raw LLM endpoint,
-    # agent manifest, notebook, or TS/JS script) worth letting the AI step judge.
-    ai_signal_outside_side: bool = False
 
 
 @dataclass(frozen=True)
@@ -670,6 +705,16 @@ class _Facts:
     ast: _AstSignals = _NO_AST
     raw_llm_hint: bool = False
     only_openai_agents: bool = False
+    env_reads: tuple[tuple[str, EnvKind, int], ...] = ()
+    key_line: int = 0
+
+
+@dataclass(frozen=True)
+class _Owned:
+    names: list[str]
+    tools: int
+    keys: dict[str, tuple[str, int]]
+    reads: dict[str, tuple[EnvKind, str, int]]
 
 
 @dataclass(frozen=True)
@@ -802,6 +847,16 @@ def _held_facts(path: str, facts: _Facts) -> int:
             size += _INT
     for names in (facts.env, facts.tools, facts.keys, facts.graph_refs):
         size += _tuple(len(names)) + sum(_text(name) for name in names)
+    size += _tuple(len(facts.env_reads))
+    for name, kind, line in facts.env_reads:
+        size += (
+            _tuple(3)
+            + _text(name)
+            + _text(kind)
+            + (_INT if line > _SMALL_INT else 0)
+        )
+    if facts.key_line > _SMALL_INT:
+        size += _INT
     for pairs in (facts.builds, facts.models, facts.clients):
         size += _tuple(len(pairs))
         for name, line in pairs:
@@ -909,6 +964,39 @@ def _is_reserved_env(name: str) -> bool:
     return name in _RESERVED_ENV_NAMES or name.startswith(_RESERVED_ENV_PREFIXES)
 
 
+def _keep_read(
+    reads: dict[str, tuple[EnvKind, int]], name: str, kind: EnvKind, line: int
+) -> None:
+    held = reads.get(name)
+    if held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]:
+        reads[name] = (kind, line)
+
+
+def _is_unasked_env(name: str) -> bool:
+    return (
+        _is_reserved_env(name)
+        or name in _OS_ENVIRONMENT
+        or name in _CREDENTIAL_FILE_ENVS
+    )
+
+
+def sanitize_required_env_names(raw: object) -> tuple[str, ...]:
+    """Keep only valid, non-reserved, non-OS, non-credential-file environment variable names."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not _good_env_name(name) or _is_unasked_env(name) or name in cleaned:
+            continue
+        cleaned.append(name)
+        if len(cleaned) >= ENV_NAMES_KEPT:
+            break
+    return tuple(cleaned)
+
+
 def _join(*parts: str) -> str:
     return "/".join(part for part in parts if part)
 
@@ -934,9 +1022,10 @@ def _is_test_path(path: str) -> bool:
 
 
 def _is_never_agent_path(path: str) -> bool:
-    """Test files, test folders, and build/packaging files that are never runnable agents."""
+    """Test files, build/packaging files, and any file under a test, script, eval, notebook,
+    benchmark, docs or vendored folder: never runnable agents."""
     parts = path.split("/")
-    if any(part.lower() in _TEST_FOLDERS for part in parts[:-1]):
+    if any(part.lower() in _NON_AGENT_FOLDERS for part in parts[:-1]):
         return True
     name = parts[-1]
     lowered = name.lower()
@@ -1045,7 +1134,7 @@ class _OwnReader:
         self.imports: dict[tuple[int, tuple[str, ...]], None] = {}
         self.provider = False
         self.clients: dict[str, int] = {}
-        self.env: set[str] = set()
+        self.env: dict[str, tuple[EnvKind, int]] = {}
         self.tools: set[str] = set()
         self.keys: set[str] = set()
         self._depth = 0
@@ -1300,9 +1389,10 @@ class _OwnReader:
                 and _good_env_name(name)
                 and name not in _OS_ENVIRONMENT
                 and not _is_reserved_env(name)
-                and len(self.env) < _NAMES_PER_FILE
+                and (name in self.env or len(self.env) < _NAMES_PER_FILE)
             ):
-                self.env.add(name)
+                kind: EnvKind = "optional" if after.string == "," else "unclear"
+                _keep_read(self.env, name, kind, literal.start[0])
         return after
 
     def _plain_import(
@@ -1645,7 +1735,10 @@ def _inspect_python_ast(
                 loop_flags=loop_flags,
             )
 
-    walk(tree)
+    try:
+        walk(tree)
+    except RecursionError:
+        return _NO_AST
     has_server_or_chat_ui = (has_server_import and has_server_signal) or has_interactive_input
     is_cli_script = (
         has_cli_signal
@@ -1672,6 +1765,370 @@ def _inspect_python_ast(
         is_cli_script=is_cli_script,
         only_factory_client=only_factory_client,
     )
+
+
+_TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
+_BRANCHES = (ast.ExceptHandler, ast.For, ast.AsyncFor, ast.comprehension, ast.match_case)
+
+
+def _dotted(node: ast.AST) -> str:
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute) and len(parts) < _MAX_PARTS:
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _literal(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _mentions(node: ast.AST, name: str) -> bool:
+    return any(_literal(part) == name for part in ast.walk(node))
+
+
+def _stops(body: list[ast.stmt]) -> bool:
+    return any(
+        isinstance(statement, ast.Raise)
+        or (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and _dotted(statement.value.func) in _EXIT_CALLS
+        )
+        for statement in body
+    )
+
+
+def _missing_test(test: ast.AST, variable: str) -> bool:
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return isinstance(test.operand, ast.Name) and test.operand.id == variable
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == variable
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], (ast.Is, ast.Eq))
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value in (None, "")
+    )
+
+
+def _catches_missing(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(_dotted(error) in _MISSING_ERRORS for error in caught)
+
+
+class _EnvReads:
+    """The setting names one parsed Python file reads, through `os.environ`, `os.getenv` or a
+    name bound to the environment, each with its read kind and the line that decides it. A
+    direct `os.environ` or `os.getenv` read counts only for a name the token pass took, so
+    both passes agree on which literals are names."""
+
+    def __init__(self, tree: ast.Module, taken: Iterable[str]) -> None:
+        names = frozenset(taken)
+        self.parents: dict[ast.AST, ast.AST] = {}
+        self.from_os: dict[str, str] = {}
+        self.bindings: dict[tuple[ast.AST, str], bool] = {}
+        self.first_return: dict[ast.AST, int] = {}
+        self.found: dict[str, tuple[EnvKind, int]] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                self.parents[child] = node
+            if isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+                for alias in node.names:
+                    if alias.name in ("environ", "getenv"):
+                        self.from_os[alias.asname or alias.name] = alias.name
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                self._bind_parameters(node)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    self._bind(target, node.value)
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                self._bind(node.target, node.value)
+        for node in ast.walk(tree):
+            read = self._read(node)
+            if read is None:
+                continue
+            name, subscript, default, direct = read
+            if (
+                (direct and name not in names)
+                or not _good_env_name(name)
+                or name in _OS_ENVIRONMENT
+                or _is_reserved_env(name)
+                or (name not in self.found and len(self.found) >= _NAMES_PER_FILE)
+            ):
+                continue
+            kind = self._kind(node, name, subscript=subscript, default=default)
+            _keep_read(self.found, name, kind, getattr(node, "lineno", 0))
+
+    def _scope(self, node: ast.AST) -> ast.AST | None:
+        current = self.parents.get(node)
+        while current is not None and not isinstance(current, _SCOPES):
+            current = self.parents.get(current)
+        return current
+
+    def _bind(self, target: ast.AST, value: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            key = (self._scope(target), target.id)
+            self.bindings[key] = self.bindings.get(key, False) or self._environ(value)
+
+    def _bind_parameters(
+        self, function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
+    ) -> None:
+        args = function.args
+        positional = [*args.posonlyargs, *args.args]
+        defaults: list[ast.expr | None] = [None] * (len(positional) - len(args.defaults))
+        defaults += args.defaults
+        for arg, default in [*zip(positional, defaults), *zip(args.kwonlyargs, args.kw_defaults)]:
+            key = (function, arg.arg)
+            self.bindings[key] = self.bindings.get(key, False) or (
+                default is not None and self._environ(default)
+            )
+        for extra in (args.vararg, args.kwarg):
+            if extra is not None:
+                self.bindings.setdefault((function, extra.arg), False)
+
+    def _environ(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute):
+            return _dotted(node) == "os.environ"
+        if isinstance(node, ast.Name):
+            return self.from_os.get(node.id) == "environ"
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "dict":
+                return len(node.args) == 1 and not node.keywords and self._environ(node.args[0])
+            if isinstance(func, ast.Attribute) and func.attr == "copy":
+                return not node.args and not node.keywords and self._environ(func.value)
+            return False
+        if isinstance(node, ast.IfExp):
+            return self._environ(node.body) or self._environ(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            return any(self._environ(value) for value in node.values)
+        if isinstance(node, ast.Dict):
+            return any(
+                key is None and self._environ(value)
+                for key, value in zip(node.keys, node.values)
+            )
+        return False
+
+    def _aliased(self, node: ast.AST) -> bool:
+        if self._environ(node):
+            return True
+        if not isinstance(node, ast.Name):
+            return False
+        scope = self._scope(node)
+        while scope is not None:
+            bound = self.bindings.get((scope, node.id))
+            if bound is not None:
+                return bound
+            scope = self._scope(scope)
+        return False
+
+    def _read(self, node: ast.AST) -> tuple[str, bool, bool, bool] | None:
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            name = _literal(node.slice)
+            if name is not None and self._aliased(node.value):
+                return name, True, False, _dotted(node.value) == "os.environ"
+            return None
+        if not isinstance(node, ast.Call) or not node.args:
+            return None
+        name = _literal(node.args[0])
+        if name is None:
+            return None
+        func = node.func
+        getenv = _dotted(func) == "os.getenv" or (
+            isinstance(func, ast.Name) and self.from_os.get(func.id) == "getenv"
+        )
+        if getenv or (
+            isinstance(func, ast.Attribute) and func.attr == "get" and self._aliased(func.value)
+        ):
+            default = len(node.args) > 1 or any(kw.arg == "default" for kw in node.keywords)
+            direct = _dotted(func) == "os.getenv" or (
+                isinstance(func, ast.Attribute) and _dotted(func.value) == "os.environ"
+            )
+            return name, False, default, direct
+        return None
+
+    def _kind(self, node: ast.AST, name: str, *, subscript: bool, default: bool) -> EnvKind:
+        if subscript:
+            state = self._condition(node, name)
+            if state == "guarded":
+                return "optional"
+            return "unclear" if state == "conditional" else "required"
+        if default:
+            return "optional"
+        parent = self.parents.get(node)
+        if isinstance(parent, ast.BoolOp) and parent.values[-1] is not node:
+            return "optional"
+        if self._missing_check(node, parent):
+            check, holder = parent, self.parents.get(parent)
+            while isinstance(holder, ast.BoolOp) and isinstance(holder.op, ast.Or):
+                check, holder = holder, self.parents.get(holder)
+            if isinstance(holder, ast.If) and holder.test is check and _stops(holder.body):
+                return self._when_reached(holder)
+        top, above = node, parent
+        while isinstance(above, (ast.BoolOp, ast.UnaryOp, ast.Compare)):
+            top, above = above, self.parents.get(above)
+        if isinstance(above, ast.Assert) and above.test is top:
+            return self._when_reached(above)
+        if isinstance(parent, ast.Compare) or (
+            isinstance(above, (ast.If, ast.IfExp, ast.While)) and above.test is top
+        ):
+            return "optional"
+        if isinstance(above, ast.comprehension) and any(test is top for test in above.ifs):
+            return "optional"
+        if isinstance(parent, ast.keyword) and parent.arg in _SECRET_ARGUMENTS:
+            return self._when_reached(parent)
+        if (
+            isinstance(parent, (ast.Assign, ast.AnnAssign))
+            and parent.value is node
+            and self._checked_next(parent)
+        ):
+            return self._when_reached(parent)
+        return "unclear"
+
+    @staticmethod
+    def _missing_check(node: ast.AST, parent: ast.AST | None) -> bool:
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            return True
+        return (
+            isinstance(parent, ast.Compare)
+            and parent.left is node
+            and len(parent.ops) == 1
+            and isinstance(parent.ops[0], (ast.Is, ast.Eq))
+            and isinstance(parent.comparators[0], ast.Constant)
+            and parent.comparators[0].value in (None, "")
+        )
+
+    def _checked_next(self, statement: ast.Assign | ast.AnnAssign) -> bool:
+        if isinstance(statement, ast.Assign):
+            if len(statement.targets) != 1:
+                return False
+            target = statement.targets[0]
+        else:
+            target = statement.target
+        if not isinstance(target, ast.Name):
+            return False
+        following = self._next_statement(statement)
+        if isinstance(following, ast.Assert):
+            test = following.test
+            return (isinstance(test, ast.Name) and test.id == target.id) or (
+                isinstance(test, ast.Compare)
+                and isinstance(test.left, ast.Name)
+                and test.left.id == target.id
+            )
+        return (
+            isinstance(following, ast.If)
+            and _stops(following.body)
+            and _missing_test(following.test, target.id)
+        )
+
+    def _next_statement(self, statement: ast.stmt) -> ast.AST | None:
+        holder = self.parents.get(statement)
+        for field_name in ("body", "orelse", "finalbody"):
+            block = getattr(holder, field_name, None)
+            if not isinstance(block, list):
+                continue
+            for at, item in enumerate(block):
+                if item is statement:
+                    return block[at + 1] if at + 1 < len(block) else None
+        return None
+
+    def _when_reached(self, node: ast.AST) -> EnvKind:
+        return "required" if self._condition(node, None) == "plain" else "unclear"
+
+    def _condition(self, node: ast.AST, name: str | None) -> str:
+        conditional = False
+        current = node
+        parent = self.parents.get(current)
+        while parent is not None and not isinstance(parent, _SCOPES):
+            if isinstance(parent, (ast.If, ast.IfExp, ast.While)):
+                if current is not parent.test:
+                    if name is not None and _mentions(parent.test, name):
+                        return "guarded"
+                    conditional = True
+            elif isinstance(parent, ast.BoolOp):
+                at = next(i for i, value in enumerate(parent.values) if value is current)
+                if at:
+                    if name is not None and any(
+                        _mentions(value, name) for value in parent.values[:at]
+                    ):
+                        return "guarded"
+                    conditional = True
+            elif isinstance(parent, _TRIES):
+                if parent.handlers and any(item is current for item in parent.body):
+                    if name is not None and any(map(_catches_missing, parent.handlers)):
+                        return "guarded"
+                    conditional = True
+            elif isinstance(parent, _BRANCHES):
+                if current is not getattr(parent, "iter", None) and current is not getattr(
+                    parent, "target", None
+                ):
+                    conditional = True
+            current, parent = parent, self.parents.get(parent)
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            at = next((i for i, item in enumerate(parent.body) if item is current), -1)
+            if at > self._first_return(parent):
+                conditional = True
+        return "conditional" if conditional else "plain"
+
+    def _first_return(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+        cached = self.first_return.get(function)
+        if cached is not None:
+            return cached
+        found = len(function.body)
+        for at, statement in enumerate(function.body):
+            pending: list[ast.AST] = [statement]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, ast.Return):
+                    found = at
+                    break
+                if not isinstance(item, (*_SCOPES, ast.ClassDef)):
+                    pending.extend(ast.iter_child_nodes(item))
+            if found == at:
+                break
+        self.first_return[function] = found
+        return found
+
+
+def _python_env_reads(
+    data: bytes, taken: Iterable[str] = ()
+) -> dict[str, tuple[EnvKind, int]] | None:
+    """None when the file isn't parsed, so the token pass's reads stand."""
+    if b"environ" not in data and b"getenv" not in data:
+        return {}
+    if len(data) > _MAX_AST_BYTES:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(data)
+        return _EnvReads(tree, taken).found
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _file_env_reads(
+    token_reads: dict[str, tuple[EnvKind, int]], parsed: dict[str, tuple[EnvKind, int]] | None
+) -> dict[str, tuple[EnvKind, int]]:
+    if parsed is None:
+        return dict(token_reads)
+    reads: dict[str, tuple[EnvKind, int]] = {
+        name: ("optional", line) for name, (_, line) in token_reads.items()
+    }
+    for name, read in parsed.items():
+        if name in reads or len(reads) < _NAMES_PER_FILE:
+            reads[name] = read
+    return reads
 
 
 def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
@@ -1738,6 +2195,10 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
     only_openai_agents = bool(scan.found) and all(
         framework == "openai_agents" for framework, _ in scan.found
     )
+    reads = _file_env_reads(own.env, _python_env_reads(data, own.env))
+    key_line = (
+        min((line for _, line in (*builds, *clients, *models)), default=0) if keys else 0
+    )
     return _Facts(
         builds=tuple(builds),
         models=tuple(models),
@@ -1745,7 +2206,9 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         openai_agents=openai_agents,
         provider=own.provider,
         clients=clients,
-        env=tuple(sorted(own.env)),
+        env=tuple(sorted(reads)),
+        env_reads=tuple((name, kind, line) for name, (kind, line) in sorted(reads.items())),
+        key_line=key_line,
         tools=tuple(sorted(own.tools)),
         keys=tuple(sorted(keys)),
         imports=tuple(own.imports),
@@ -1869,18 +2332,28 @@ def _template_names(data: bytes) -> set[str]:
     return names
 
 
-def _script_names(data: bytes) -> set[str]:
-    names: set[str] = set()
-    for match in _PROCESS_ENV.finditer(data.decode("utf-8")):
+def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
+    reads: dict[str, tuple[EnvKind, int]] = {}
+    text = data.decode("utf-8")
+    counted = 0
+    line = 1
+    for match in _PROCESS_ENV.finditer(text):
+        line += text.count("\n", counted, match.start())
+        counted = match.start()
         name = next(group for group in match.groups() if group is not None)
         if (
             _good_env_name(name)
             and name not in _OS_ENVIRONMENT
             and not _is_reserved_env(name)
-            and len(names) < _NAMES_PER_FILE
+            and (name in reads or len(reads) < _NAMES_PER_FILE)
         ):
-            names.add(name)
-    return names
+            kind: EnvKind = "unclear"
+            if _SCRIPT_FALLBACK.match(text, match.end()):
+                kind = "optional"
+            elif _SCRIPT_ASSERTED.match(text, match.end()):
+                kind = "required"
+            _keep_read(reads, name, kind, line)
+    return reads
 
 
 def _is_project_pyproject(data: bytes) -> bool:
@@ -1980,6 +2453,7 @@ def _sign(
     graph_files: dict[str, str],
     *,
     shadowed_openai: bool = False,
+    imported: bool = False,
 ) -> Sign | None:
     if _is_never_agent_path(path):
         return None
@@ -1990,11 +2464,12 @@ def _sign(
     ast_sig = facts.ast
     if ast_sig.has_non_agent_api and not ast_sig.has_chat_call:
         return None
-    if ast_sig.is_cli_script:
+    if ast_sig.is_cli_script and not imported:
         return None
     is_one_shot_chat = (
         not facts.models
         and ast_sig.has_chat_call
+        and not (imported and ast_sig.has_system_prompt)
         and not (
             ast_sig.has_tools_or_mcp
             or ast_sig.has_agent_loop
@@ -2212,6 +2687,7 @@ class _Walk:
         self.graphs: dict[str, str] = {}
         self.graph_by_id: dict[tuple[str, str], str] = {}
         self.templates: dict[str, set[str]] = {}
+        self.template_files: dict[str, str] = {}
         self.prompt_paths: list[str] = []
         self.unread = 0
         # Unread files whose reader raised a kind not foreseen (a kit fault, not the file's).
@@ -2226,7 +2702,6 @@ class _Walk:
         self.stopped: Literal["", "limit", "clock", "memory"] = ""
         self.source_outside_side = False
         self.script_outside_side = False
-        self.ai_manifest_outside_side = False
         self.projects = _Projects(self.top, _PROJECT_FILES, self.reader.charge)
         self.shadowed = _ShadowedNames(self.top, self.projects, self.reader.charge)
         # Cached per project folder: whether a local `agents/` or `agents.py` shadows openai-agents.
@@ -2237,7 +2712,7 @@ class _Walk:
         self.package_dirs: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {}
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
-        self._owned_by: dict[str, tuple[list[str], int, tuple[str, ...]]] = {}
+        self._owned_by: dict[str, _Owned] = {}
 
     def run(self) -> None:
         # The customer's own code first, then side folders, so tests and examples can't use
@@ -2265,8 +2740,6 @@ class _Walk:
             self.source_outside_side = True
         if (_is_written_script(path) or name == "root_agent.yaml") and outside_side:
             self.script_outside_side = True
-        if outside_side and (name in _AI_MANIFEST_NAMES or name.endswith(".ipynb")):
-            self.ai_manifest_outside_side = True
         if (
             "prompt" in path.lower()
             and len(self.prompt_paths) < _MAX_PROMPT_PATHS
@@ -2294,7 +2767,7 @@ class _Walk:
             elif name == _LANGGRAPH:
                 self._keep_graphs(path, self._graph_targets(folder, data))
             else:
-                self._keep_template(folder, _template_names(data))
+                self._keep_template(folder, name, _template_names(data))
         except _CapReached:
             self.stopped = "limit"
         except _FILE_ERRORS:
@@ -2357,12 +2830,13 @@ class _Walk:
         except (*_FILE_ERRORS, ImportError) as error:
             logger.info("agent walk: package-dir not read, error=%s", type(error).__name__)
 
-    def _keep_template(self, folder: str, names: set[str]) -> None:
+    def _keep_template(self, folder: str, name: str, names: set[str]) -> None:
         size = _held_names(names)
         if folder not in self.templates:
-            size += _ENTRY + _text(folder) + _block(_SET)
+            size += 2 * _ENTRY + _text(folder) + _block(_SET) + _text(_join(folder, name))
         self.reader.charge(size)
         self.templates.setdefault(folder, set()).update(names)
+        self.template_files.setdefault(folder, _join(folder, name))
 
     @staticmethod
     def _graph_targets(folder: str, data: bytes) -> list[tuple[str, str]]:
@@ -2714,10 +3188,12 @@ class _Walk:
         return project if sharing.get(project, 0) == 1 else folder
 
     def _openai_agents_shadowed(self, path: str) -> bool:
-        """Mirror ``framework_detection._agents_rule``: when a local ``agents/`` folder or
-        ``agents.py`` sits at the repo root, the file's project (or its ``src/``), or the
-        file's own directory, ``from agents import ...`` targets local code rather than the
-        ``openai-agents`` SDK. Unrelated sibling folders never shadow each other."""
+        """Mirror ``framework_detection._agents_rule``: when a local ``agents/`` package (one
+        with ``__init__.py``) or ``agents.py`` sits at the repo root, the file's project (or its
+        ``src/``), or the file's own directory, ``from agents import ...`` targets local code
+        rather than the ``openai-agents`` SDK. An ``agents/`` folder without ``__init__.py`` is
+        only a namespace portion, which an installed SDK outranks. Unrelated sibling folders
+        never shadow each other."""
         folder = posixpath.dirname(path)
         project = self._project_of(path)
         key = f"{project}\0{folder}"
@@ -2731,41 +3207,12 @@ class _Walk:
         if folder and folder != project:
             bases.append(os.path.join(self.top, folder))
         shadowed = any(
-            os.path.lexists(os.path.join(base, "agents"))
+            os.path.lexists(os.path.join(base, "agents", "__init__.py"))
             or os.path.lexists(os.path.join(base, "agents.py"))
             for base in bases
         )
         self._openai_shadowed[key] = shadowed
         return shadowed
-
-    def _has_python_ai_signal(self) -> bool:
-        for path, facts in self.facts.items():
-            if _is_side_path(path) or _is_never_agent_path(path):
-                continue
-            ast_sig = facts.ast
-            if (ast_sig.has_non_agent_api and not ast_sig.has_chat_call) or ast_sig.is_cli_script:
-                continue
-            shadowed = facts.only_openai_agents and self._openai_agents_shadowed(path)
-            has_framework = (
-                facts.found_any
-                and not shadowed
-                and (
-                    ast_sig.has_chat_call
-                    or ast_sig.has_agent_loop
-                    or ast_sig.has_server_or_chat_ui
-                    or ast_sig.has_tools_or_mcp
-                    or facts.delegates
-                )
-            )
-            has_invokes = bool(facts.invokes) and not shadowed
-            if (
-                has_framework
-                or has_invokes
-                or facts.raw_llm_hint
-                or ast_sig.has_tools_or_mcp
-            ):
-                return True
-        return False
 
     def candidate(
         self, agent: _Agent, listed: list[_Agent], *, upload: bool
@@ -2779,7 +3226,10 @@ class _Walk:
                 for other in listed
                 if other.subfolder != subfolder and _under(other.subfolder, subfolder)
             ]
-        names, tools, keys = self._owned(subfolder, deeper)
+        owned = self._owned(subfolder, deeper)
+        names, tools = owned.names, owned.tools
+        keys = dict(owned.keys)
+        reads = dict(owned.reads)
         facts = self.facts.get(agent.entry)
         shadowed_openai = (
             self._openai_agents_shadowed(agent.entry)
@@ -2794,8 +3244,14 @@ class _Walk:
             # The entry is always its own row's, even where the folder rule leaves it out.
             names = _first_names((names, facts.env))
             tools += len(facts.tools)
-            keys = tuple(sorted({*keys, *facts.keys}))
-        templates = self.templates.get(subfolder, set()) | self.templates.get("", set())
+            _keep_file_reads(reads, agent.entry, facts, names)
+            for key in facts.keys:
+                keys.setdefault(key, (agent.entry, facts.key_line))
+        templates: dict[str, str] = {}
+        for folder in dict.fromkeys((subfolder, "")):
+            for name in sorted(self.templates.get(folder, ())):
+                templates.setdefault(name, self.template_files[folder])
+        env_names = _env_names(names, set(templates), keys)
         project_file = self.projects.file_in(subfolder)
         effective_builds = (
             _effective_builds(facts, shadowed_openai=shadowed_openai)
@@ -2822,7 +3278,8 @@ class _Walk:
                 hazards=self.hazards,
             ),
             partial=False,
-            env_names=_env_names(names, templates, keys),
+            env_names=env_names,
+            env_reads=_row_env_reads(env_names, reads, keys, templates),
             tools=tools,
             prompt_files=_prompt_count(self.prompt_paths, subfolder),
             evidence=_evidence(
@@ -2839,9 +3296,7 @@ class _Walk:
             ),
         )
 
-    def _owned(
-        self, subfolder: str, deeper: list[str]
-    ) -> tuple[list[str], int, tuple[str, ...]]:
+    def _owned(self, subfolder: str, deeper: list[str]) -> _Owned:
         """The first setting names, the distinct tool names' count and the keys clients read for
         themselves, of the kept files a row at ``subfolder`` owns: under it, under none of the
         ``deeper`` listed folders, and not in a side folder below it. Rows of one folder share
@@ -2854,7 +3309,8 @@ class _Walk:
         start, end = _range(paths, subfolder)
         names: list[str] = []
         tools: set[str] = set()
-        keys: set[str] = set()
+        keys: dict[str, tuple[str, int]] = {}
+        reads: dict[str, tuple[EnvKind, str, int]] = {}
         at = start
         checked = 0
         for skip_start, skip_end in [*sorted(_range(paths, folder) for folder in deeper), (end, end)]:
@@ -2868,16 +3324,43 @@ class _Walk:
                     facts = self.facts[path]
                     if facts.env:
                         names = _first_names((names, facts.env))
+                        _keep_file_reads(reads, path, facts, names)
                     if len(tools) < _TOOLS_COUNTED:
                         tools.update(facts.tools)
-                    keys.update(facts.keys)
+                    for key in facts.keys:
+                        keys.setdefault(key, (path, facts.key_line))
             at = max(at, skip_end)
-        owned = (names, min(len(tools), _TOOLS_COUNTED), tuple(sorted(keys)))
+        owned = _Owned(names, min(len(tools), _TOOLS_COUNTED), keys, reads)
         self._owned_by[subfolder] = owned
         return owned
 
+    def _imported_in_project(self) -> frozenset[str]:
+        rescuable = {
+            path
+            for path, facts in self.facts.items()
+            if (
+                facts.ast.is_cli_script
+                or (facts.ast.has_chat_call and facts.ast.has_system_prompt)
+            )
+            and not _is_never_agent_path(path)
+        }
+        if not rescuable:
+            return frozenset()
+        imported: set[str] = set()
+        for checked, importer in enumerate(self.facts, start=1):
+            if not checked % 4_096:
+                self._in_time()
+            if _is_never_agent_path(importer):
+                continue
+            project = self._project_of(importer)
+            for target in self._imported(importer):
+                if target in rescuable and self._project_of(target) == project:
+                    imported.add(target)
+        return frozenset(imported)
+
     def result(self, *, upload: bool) -> WalkResult:
         signs: dict[str, Sign] = {}
+        imported = self._imported_in_project()
         for path, facts in self.facts.items():
             sign = _sign(
                 path,
@@ -2886,6 +3369,7 @@ class _Walk:
                 shadowed_openai=(
                     self._openai_agents_shadowed(path) if facts.openai_agents else False
                 ),
+                imported=path in imported,
             )
             if sign is not None:
                 signs[path] = sign
@@ -2907,12 +3391,6 @@ class _Walk:
         for agent in listed:
             self._in_time()
             rows.append(self.candidate(agent, listed, upload=upload))
-        ai_signal = (
-            self.script_outside_side
-            or self.ai_manifest_outside_side
-            or bool(outside)
-            or self._has_python_ai_signal()
-        )
         return WalkResult(
             agents=tuple(rows),
             more_than_fifty=not upload and len(agents) > _MAX_AGENTS,
@@ -2927,7 +3405,6 @@ class _Walk:
             upload_others_side=sum(agent.side for agent in agents[len(listed) :])
             if upload
             else 0,
-            ai_signal_outside_side=ai_signal,
         )
 
 
@@ -2973,11 +3450,58 @@ def _env_names(
     clean_code = [name for name in code if not _is_reserved_env(name)]
     if len(clean_code) >= ENV_NAMES_KEPT:
         return tuple(clean_code[:ENV_NAMES_KEPT])
-    keys = set(implied)
-    if _VERTEX_FLAGS & (templates | set(clean_code)):
-        keys -= _GOOGLE_KEYS
+    keys = _implied_keys(clean_code, templates, implied)
     sdk = {name for name in ((templates | keys) & _SDK_SETTINGS) if not _is_reserved_env(name)}
     return (*clean_code, *sorted(sdk - set(clean_code)))[:ENV_NAMES_KEPT]
+
+
+def _implied_keys(
+    code: Iterable[str], templates: set[str], implied: Iterable[str]
+) -> set[str]:
+    keys = set(implied)
+    if _VERTEX_FLAGS & (templates | set(code)):
+        keys -= _GOOGLE_KEYS
+    return keys
+
+
+def _keep_file_reads(
+    reads: dict[str, tuple[EnvKind, str, int]],
+    path: str,
+    facts: _Facts,
+    kept: list[str],
+) -> None:
+    """Folds one file's reads into a row's, for the names ``kept`` holds: a name past them is
+    never kept again (`_first_names`), so its reads are let go."""
+    names = set(kept)
+    for name, kind, line in facts.env_reads:
+        held = reads.get(name)
+        if name in names and (held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]):
+            reads[name] = (kind, path, line)
+    for name in [name for name in reads if name not in names]:
+        del reads[name]
+
+
+def _row_env_reads(
+    env_names: Iterable[str],
+    reads: dict[str, tuple[EnvKind, str, int]],
+    implied: dict[str, tuple[str, int]],
+    templates: dict[str, str],
+) -> tuple[tuple[str, EnvKind, str, int], ...]:
+    """Each of a row's names with its read kind and where that was decided. A key a client or
+    framework reads for itself, when the code passes none, is required; a name only a template
+    lists is optional."""
+    names = list(env_names)
+    keys = _implied_keys(names, set(templates), implied)
+    rows: list[tuple[str, EnvKind, str, int]] = []
+    for name in names:
+        read = reads.get(name)
+        if name in keys and (read is None or read[0] != "required"):
+            rows.append((name, "required", *implied[name]))
+        elif read is not None:
+            rows.append((name, *read))
+        else:
+            rows.append((name, "optional", templates.get(name, ""), 0))
+    return tuple(rows)
 
 
 def _tool_count(groups: Iterable[tuple[str, ...]]) -> int:
@@ -3154,8 +3678,8 @@ class _Description:
         self.clock = clock
         self.projects = _Projects(top, _PROJECT_FILES)
         self.facts: dict[str, _Facts] = {}
-        self.script_env: set[str] = set()
-        self.templates: set[str] = set()
+        self.script_env: dict[str, tuple[str, EnvKind, int]] = {}
+        self.templates: dict[str, str] = {}
         self.prompt_files = 0
         self.reader = _CappedReader(files=_DESCRIBE_FILES, total_bytes=_DESCRIBE_BYTES)
         # A cap or the clock: the reading stops here.
@@ -3181,7 +3705,8 @@ class _Description:
                     return
                 if data is not None:
                     try:
-                        self.templates |= _template_names(data)
+                        for found in sorted(_template_names(data)):
+                            self.templates.setdefault(found, _join(folder, name))
                     except _FILE_ERRORS:
                         # Its names are missing, so the row's settings are short.
                         self.short = True
@@ -3228,7 +3753,10 @@ class _Description:
                     data, self.shadowed.for_folder(folder)
                 )
             else:
-                self.script_env |= _script_names(data)
+                for found, (kind, line) in _script_reads(data).items():
+                    held = self.script_env.get(found)
+                    if held is None or _KIND_RANK[kind] > _KIND_RANK[held[1]]:
+                        self.script_env[found] = (path, kind, line)
         except _FILE_ERRORS:
             # Its facts are missing, so the row's counts are short.
             self.short = True
@@ -3290,9 +3818,20 @@ def describe_entry(
         logger.warning("agent description stopped", exc_info=True)
         reading.partial = True
     facts = reading.facts.get(entry)
-    code = sorted(
-        {name for found in reading.facts.values() for name in found.env} | reading.script_env
-    )
+    reads: dict[str, tuple[EnvKind, str, int]] = {
+        name: (kind, path, line) for name, (path, kind, line) in reading.script_env.items()
+    }
+    keys: dict[str, tuple[str, int]] = {}
+    for path in sorted(reading.facts):
+        found = reading.facts[path]
+        for name, kind, line in found.env_reads:
+            held = reads.get(name)
+            if held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]:
+                reads[name] = (kind, path, line)
+        for key in found.keys:
+            keys.setdefault(key, (path, found.key_line))
+    code = sorted(reads)
+    env_names = _env_names(code, set(reading.templates), keys)
     project_file = projects.file_in(subfolder)
     partial = reading.partial or reading.short
     if not partial:
@@ -3309,11 +3848,8 @@ def describe_entry(
             source, subfolder, deadline=deadline, clock=clock, hazards=hazards
         ),
         partial=partial,
-        env_names=_env_names(
-            code,
-            reading.templates,
-            {key for found in reading.facts.values() for key in found.keys},
-        ),
+        env_names=env_names,
+        env_reads=_row_env_reads(env_names, reads, keys, reading.templates),
         tools=_tool_count(found.tools for found in reading.facts.values()),
         prompt_files=reading.prompt_files,
         evidence=_evidence(
