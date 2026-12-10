@@ -241,6 +241,36 @@ def test_source_model_accepts_fingerprint_from_before_identity_columns() -> None
     )
 
 
+def test_source_model_accepts_fingerprint_from_before_schema_manifest_complete() -> None:
+    payload = inspect_sqlite(_database(), source_digest=SOURCE_DIGEST).model_dump(
+        mode="json"
+    )
+    payload.pop("schema_manifest_complete")
+    payload["fingerprint"] = _source_model_fingerprint(
+        {key: value for key, value in payload.items() if key != "fingerprint"}
+    )
+
+    loaded = SourceModel.model_validate(payload)
+
+    assert loaded.schema_manifest_complete is False
+
+
+def test_source_model_fingerprint_covers_schema_manifest_complete_and_preserves_it() -> None:
+    legacy = SourceModel.create(source_digest=SOURCE_DIGEST, engine="sqlite")
+    manifested = SourceModel.create(
+        source_digest=SOURCE_DIGEST,
+        engine="sqlite",
+        schema_manifest_complete=True,
+    )
+
+    assert legacy.fingerprint != manifested.fingerprint
+    assert manifested.without_harness_tables().schema_manifest_complete is True
+    tampered = manifested.model_dump()
+    tampered["schema_manifest_complete"] = False
+    with pytest.raises(ValidationError, match="source_model_fingerprint_mismatch"):
+        SourceModel.model_validate(tampered)
+
+
 def test_source_evidence_is_digest_only_and_portable() -> None:
     evidence = SourceEvidence(
         path="migrations/001.sql", digest=SOURCE_DIGEST, kind="migration"
