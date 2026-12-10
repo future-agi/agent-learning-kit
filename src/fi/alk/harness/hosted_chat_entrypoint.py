@@ -950,6 +950,7 @@ class HostedChatRuntime:
         self.transcript_store = PlatformSessionStore(client)
         self.stopping = asyncio.Event()
         self._from_platform = False
+        self._land_on_turn_complete = False
         self._turn_acknowledged_through = 0
         self._tool_names: dict[str, str] = {}
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
@@ -1881,6 +1882,14 @@ class HostedChatRuntime:
                     "Nothing is saved by hand while the environment is being built: finish_build checks, seals "
                     "and saves it. Call finish_build when the build is complete."
                 )
+            if getattr(self, "_land_on_turn_complete", False):
+                return text(
+                    {
+                        "applied": True,
+                        "deferred_to_turn_end": True,
+                        "message": "Kept in this workspace; the platform takes these scenarios when this turn finishes.",
+                    }
+                )
             result = await self._save_changes(force=bool(args.get("force")))
             return text(result, error=not result.get("applied"))
 
@@ -2219,6 +2228,10 @@ class HostedChatRuntime:
     def _closing_status(self, overview: Mapping[str, Any] | None = None) -> str:
         """The code-written status line for the end of this reply, or "" before the environment has a suite. With the
         platform's `overview`, the counts and whether the page holds Unsaved changes are its own."""
+        if getattr(self, "_land_on_turn_complete", False):
+            # Variations written in this turn land privately with the platform at turn_completed,
+            # never under the environment's Unsaved changes; omit the environment status line.
+            return ""
         kept = self._suite_here()
         if kept is None:
             return ""
@@ -2438,6 +2451,10 @@ class HostedChatRuntime:
             return "", False
         if self._control_only():
             # While building, the build's own sealing publishes; there is nothing to save yet.
+            return "", False
+        if getattr(self, "_land_on_turn_complete", False):
+            # The platform lands this turn's checkpoint at turn_completed; publishing here would
+            # run a redundant reseal and collide with a 409 right before the final checkpoint.
             return "", False
         if self._environment_fingerprint() == self._published_fingerprint():
             return "", False
@@ -3288,7 +3305,24 @@ class HostedChatRuntime:
             return
         # The build and its check are sent by the platform; nobody is there to answer during them.
         self._from_platform = bool(payload.get("from_platform"))
+        self._land_on_turn_complete = bool(payload.get("land_on_turn_complete"))
+        if self._land_on_turn_complete:
+            # Variations live only in this turn's checkpoint until the platform lands them; exit
+            # once the turn ends so a follow-up turn starts from a fresh workspace instead of
+            # seeing unpublished files on disk.
+            self._restart_after_turn = True
+        try:
+            await self._run_command(
+                sequence=sequence, message_id=message_id, payload=payload
+            )
+        finally:
+            self._land_on_turn_complete = False
+            if getattr(self, "_restart_after_turn", False):
+                self.stopping.set()
 
+    async def _run_command(
+        self, *, sequence: int, message_id: str, payload: dict[str, Any]
+    ) -> None:
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
         if state == "completed":
@@ -3593,8 +3627,6 @@ class HostedChatRuntime:
             payload=ending,
             acknowledge_through=self._turn_acknowledged_through,
         )
-        if self._restart_after_turn:
-            self.stopping.set()
 
     def _progress_mark(self) -> tuple[str, str | None] | None:
         """Published workspace bytes (and workbench state when adapting), or None if a file moved mid-read."""
@@ -3813,8 +3845,12 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={"tool": tool, "label": event.detail.get("label")},
                     )
-                    if tool in _WRITING_TOOLS or not isinstance(
-                        self.conversation, BuilderConversation
+                    if (
+                        tool in _WRITING_TOOLS
+                        or not isinstance(self.conversation, BuilderConversation)
+                    ) and not (
+                        getattr(self, "_land_on_turn_complete", False)
+                        and tool == "submit_scenario"
                     ):
                         checkpoint = await self._checkpoint()
                         await self.client.emit(
