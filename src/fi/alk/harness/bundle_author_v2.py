@@ -3929,7 +3929,11 @@ def _with_worker_channels(
     allow-list and deadline. Attributed, not isolated: a worker can still read the shared address or another channel."""
     if not any(process.name == "tool-proxy" for process in plan.processes):
         return plan
-    workers = AgentContract.model_validate(contract_body or {}).workers
+    contract = AgentContract.model_validate(contract_body or {})
+    workers = contract.workers
+    tool_service = (
+        contract.runtime.tool_service if contract.runtime is not None else None
+    )
     separate = [
         one for one in workers if one.binding == "separate" and one.address_env.strip()
     ]
@@ -3946,8 +3950,14 @@ def _with_worker_channels(
         return plan
 
     def channel(one: Any) -> dict[str, str]:
+        suffix = (
+            tool_service.url_path
+            if tool_service is not None
+            and one.address_env == tool_service.url_environment
+            else ""
+        )
         return {
-            one.address_env: f"{{{{TOOLS_API_URL}}}}/w/{{{{WORKER_CHANNEL_{one.id}}}}}"
+            one.address_env: f"{{{{TOOLS_API_URL}}}}/w/{{{{WORKER_CHANNEL_{one.id}}}}}{suffix}"
         }
 
     shared = {key: value for one in channelled for key, value in channel(one).items()}
@@ -6283,7 +6293,9 @@ def resolve_environment_plan(
                     update={
                         "environment": {
                             **candidate.environment,
-                            runtime_model.tool_service.url_environment: "{{TOOLS_API_URL}}",
+                            runtime_model.tool_service.url_environment: (
+                                "{{TOOLS_API_URL}}" + runtime_model.tool_service.url_path
+                            ),
                         }
                     }
                 )

@@ -8753,6 +8753,31 @@ def test_native_runtime_starts_the_tools_server_the_source_ships_behind_the_tool
     assert tools.environment["FI_TOOLS_PORT"] == "{{PORT_tools-api}}"
 
 
+def test_native_runtime_tool_service_preserves_declared_url_path(tmp_path: Path) -> None:
+    source = _tools_server_source(tmp_path / "source")
+    runtime = {
+        **_NATIVE_HTTP_RUNTIME,
+        "tool_service": {
+            "command": ["python", "tools_server.py", "--port", "8090"],
+            "port": 8090,
+            "url_environment": "MCP_SERVER_URL",
+            "url_path": "/mcp",
+        },
+    }
+
+    plan = resolve_environment_plan(
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+    )
+
+    by_name = {process.name: process for process in plan.processes}
+    assert by_name["agent"].environment["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/mcp"
+    assert by_name["tool-proxy"].environment["UPSTREAM_URL"] == "{{TOOLS_UPSTREAM_URL}}"
+
+
 def test_native_runtime_without_a_tools_server_plans_only_the_agent(tmp_path: Path) -> None:
     source = _tools_server_source(tmp_path / "source")
 
@@ -8912,6 +8937,40 @@ def test_a_worker_served_by_its_own_process_reads_its_channel_there(tmp_path):
     assert "WORKER_CHANNEL_refund" in wired["refund-worker"]["REFUND_API_URL"]
     # Another worker's channel never reaches it.
     assert "LOOKUP_API_URL" not in wired["refund-worker"]
+
+
+def test_a_separate_worker_on_the_tool_service_env_keeps_declared_url_path():
+    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
+
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {"MCP_SERVER_URL": "{{TOOLS_API_URL}}/mcp"}, "depends_on": []}
+    )
+    worker = agent.model_copy(update={"name": "mcp-worker", "environment": {"PORT": "8081"}})
+    plan = EnvironmentPlanV2(
+        packaging="process",
+        control_service="agent",
+        processes=(agent, worker, _tool_proxy_process().model_copy(update={"depends_on": []})),
+        capabilities={},
+        readiness=(),
+    )
+    contract = {
+        "runtime": {
+            "tool_service": {
+                "command": ["python", "-m", "mcp_server.server"],
+                "port": 8001,
+                "url_environment": "MCP_SERVER_URL",
+                "url_path": "/mcp",
+            }
+        },
+        "workers": [
+            {"id": "mcp_client", "binding": "separate", "address_env": "MCP_SERVER_URL", "process": "mcp-worker"},
+            {"id": "other", "binding": "separate", "address_env": "OTHER_API_URL"},
+        ],
+    }
+    wired = {p.name: p.environment for p in _with_worker_channels(plan, contract).processes}
+    assert wired["agent"]["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
+    assert wired["mcp-worker"]["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
+    assert wired["agent"]["OTHER_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_other}}"
 
 
 def test_workers_sharing_an_address_or_with_an_id_no_channel_can_carry_get_no_channel(tmp_path):
@@ -11651,19 +11710,23 @@ def test_the_database_address_an_agent_gets_by_how_its_compose_file_sets_it(
     assert reaches({"DATABASE_URL": "saved"}) == saved
 
 
+@pytest.mark.parametrize("url_path", ["", "/mcp"], ids=["origin", "with_path"])
 @pytest.mark.parametrize("values", [{}, {"LEDGER_URL": "https://ledger.example.com"}], ids=["unsaved", "saved"])
 def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_saved(
-    tmp_path: Path, values: dict[str, str]
+    tmp_path: Path, values: dict[str, str], url_path: str
 ) -> None:
     import test_process_runtime as spawning
 
+    tool_service: dict[str, object] = {
+        "command": ["python", "tools_server.py", "--port", "8090"],
+        "port": 8090,
+        "url_environment": "LEDGER_URL",
+    }
+    if url_path:
+        tool_service["url_path"] = url_path
     runtime = {
         **_NATIVE_HTTP_RUNTIME,
-        "tool_service": {
-            "command": ["python", "tools_server.py", "--port", "8090"],
-            "port": 8090,
-            "url_environment": "LEDGER_URL",
-        },
+        "tool_service": tool_service,
     }
     plan = resolve_environment_plan(
         _tools_server_source(tmp_path / "source"),
@@ -11676,7 +11739,7 @@ def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_s
 
     got = spawning._spawned_environment(agent, tmp_path, values)
 
-    assert got["LEDGER_URL"] == "http://localhost:15101"
+    assert got["LEDGER_URL"] == f"http://localhost:15101{url_path}"
 
 
 _ALEMBIC_INIT_REVISION = (
