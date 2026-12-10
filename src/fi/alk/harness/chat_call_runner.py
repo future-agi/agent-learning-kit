@@ -2105,13 +2105,16 @@ class HostedChatCallRunner:
             )
         if door is not None:
             # A call of the agent's that ran without the door recording it leaves the trial's evidence incomplete.
-            # An action log that could not be read is missing evidence, never an empty log.
+            # An action log that could not be read is missing evidence, never an empty log. Only compare the agent's
+            # in-process calls against the action log when this bundle actually runs a world door or tool proxy; a
+            # bundle sealed before the door existed has neither endpoint (`sealed_without_door`).
+            held_tools = (
+                in_process_tools(_bundle_contract(self._context.bundle_dir), runtime.endpoints)
+                if proxied
+                else {}
+            )
             said += evidence_notices(
-                trial_log,
-                transcript.calls,
-                in_process_tools(
-                    _bundle_contract(self._context.bundle_dir), runtime.endpoints
-                ),
+                trial_log, transcript.calls, held_tools
             ) + ([dict(DUPLICATES_UNREADABLE)] if trial_log is None else [])
         # A separate worker that reached the world on the shared address: said, and held from its own checks.
         said += channel_bypass_notices(transcript.calls, self._context.bundle_dir)

@@ -19,7 +19,11 @@ from fi.simulate.agent.wrappers.http import (
 )
 
 from .chat_transport import create_chat_wrapper
-from .diagnostics import HarnessDiagnostic
+from .diagnostics import (
+    PROVIDER_CREDENTIALS_MISSING,
+    PROVIDER_UNCONFIGURED,
+    HarnessDiagnostic,
+)
 from .egress_failure import (
     EGRESS_BLOCKED,
     analyze_blocked_egress,
@@ -77,6 +81,14 @@ def _failure_code(trace):
         return "chat_ingress_configuration_invalid"
     if status in {401, 403}:
         return "credential_missing"
+    body = f"{trace.get('error') or ''}\n{trace.get('response_excerpt') or ''}"
+    if (
+        status in {502, 503, 504}
+        and stage != "tool_events"
+        and not trace.get("network_error")
+        and (PROVIDER_CREDENTIALS_MISSING.search(body) or PROVIDER_UNCONFIGURED.search(body))
+    ):
+        return "chat_ingress_failed"
     if (
         stage != "tool_events"
         and not trace.get("network_error")

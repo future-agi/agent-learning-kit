@@ -179,9 +179,7 @@ def test_offline_npx_command_and_node_env_offline_flag(tmp_path: Path) -> None:
     )
     agent = next(proc for proc in plan.processes if proc.name == "agent")
     assert json.loads(agent.environment["ALK_SUBPROCESS_COMMAND"]) == [
-        "npx",
-        "--no-install",
-        "tsx",
+        "./node_modules/.bin/tsx",
         "cli.ts",
     ]
     assert agent.environment["npm_config_offline"] == "true"
