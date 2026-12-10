@@ -2065,6 +2065,7 @@ def test_chat_probe_runs_against_a_restarted_agent_after_setup_check(
     from fi.alk.harness.diagnostics import HarnessDiagnostic
     from fi.alk.harness.job import HarnessStage
 
+    monkeypatch.setenv("ALK_VALIDATION_RESET_IN_PLACE", "1")
     state: dict[str, object] = {"pool_dead": False, "events": []}
 
     def on_reset(*args, keep_processes=False, **kwargs):
@@ -2136,6 +2137,7 @@ def test_chat_workflow_probe_retry_restarts_the_agent_once_per_candidate(
     from fi.alk.harness.diagnostics import HarnessDiagnostic
     from fi.alk.harness.job import HarnessStage
 
+    monkeypatch.setenv("ALK_VALIDATION_RESET_IN_PLACE", "1")
     state: dict[str, object] = {"pool_dead": False, "events": [], "probed": []}
 
     def on_reset(*args, keep_processes=False, **kwargs):
@@ -2173,6 +2175,9 @@ def test_chat_workflow_probe_retry_restarts_the_agent_once_per_candidate(
                 ),
             )
 
+    async def unexpected_ingress_probe(**kwargs):
+        raise AssertionError("ingress probe not expected")
+
     async def uncovered_tools(**kwargs):
         if state["pool_dead"]:
             raise RuntimeValidationError("runtime", "AdminShutdown")
@@ -2192,7 +2197,7 @@ def test_chat_workflow_probe_retry_restarts_the_agent_once_per_candidate(
         monkeypatch,
         scenarios=scenarios,
         workflow_probe=workflow_probe,
-        ingress_probe=uncovered_tools,
+        ingress_probe=unexpected_ingress_probe,
         uncovered_tools=uncovered_tools,
     )
 
@@ -2217,6 +2222,182 @@ def test_chat_workflow_probe_retry_restarts_the_agent_once_per_candidate(
     p1 = events.index(("probe", "s1"))
     between = events[p0 + 1 : p1]
     assert between == [("reset", False)]
+
+
+def test_chat_ingress_probe_fails_fast_when_full_restart_leaves_runtime_unhealthy(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.process_runtime import RuntimeState
+
+    monkeypatch.setenv("ALK_VALIDATION_RESET_IN_PLACE", "1")
+    called = []
+
+    def on_reset(rt, *args, keep_processes=False, **kwargs):
+        rt.state = RuntimeState.UNHEALTHY
+
+    async def unexpected_probe(**kwargs):
+        called.append(kwargs)
+        raise AssertionError("probe should not run when restarted runtime is unhealthy")
+
+    scenarios = [
+        SimpleNamespace(
+            scenario_key="s0",
+            scenario_id="id-0",
+            source_scenario_key=None,
+            requires_tool_evidence=False,
+            setup=lambda world: None,
+            ready=lambda world: True,
+        )
+    ]
+    _stub_chat_validation(
+        monkeypatch,
+        scenarios=scenarios,
+        workflow_probe=unexpected_probe,
+        ingress_probe=unexpected_probe,
+        uncovered_tools=unexpected_probe,
+    )
+
+    with pytest.raises(
+        RuntimeValidationError, match="s0: agent did not become healthy after restart"
+    ) as exc_info:
+        _validate_with_stubs(
+            tmp_path,
+            monkeypatch,
+            modality="chat",
+            runtime=SimpleNamespace(
+                interface=SimpleNamespace(kind="http", include_tools=False),
+                source_subfolder=None,
+                workdir=None,
+            ),
+            endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8000")},
+            scenarios=scenarios,
+            allow_db_clones=False,
+            on_reset=on_reset,
+        )
+
+    assert not called
+    assert exc_info.value.phase == "runtime"
+    assert [d.code for d in exc_info.value.diagnostics] == ["process_dependency_timeout"]
+
+
+def test_chat_workflow_probe_retries_candidate_after_unhealthy_restart(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.process_runtime import RuntimeState
+
+    monkeypatch.setenv("ALK_VALIDATION_RESET_IN_PLACE", "1")
+    resets = {"count": 0}
+    probed: list[str] = []
+
+    def on_reset(rt, *args, keep_processes=False, **kwargs):
+        resets["count"] += 1
+        rt.state = (
+            RuntimeState.UNHEALTHY if resets["count"] == 1 else RuntimeState.READY
+        )
+
+    async def workflow_probe(**kwargs):
+        probed.append(kwargs["scenario"].scenario_key)
+
+    async def unexpected_ingress_probe(**kwargs):
+        raise AssertionError("ingress probe not expected")
+
+    async def uncovered_tools(**kwargs):
+        return None
+
+    scenarios = [
+        SimpleNamespace(
+            scenario_key=f"s{i}",
+            scenario_id=f"id-{i}",
+            source_scenario_key=None,
+            requires_tool_evidence=True,
+            setup=lambda world: None,
+            ready=lambda world: True,
+        )
+        for i in range(3)
+    ]
+    _stub_chat_validation(
+        monkeypatch,
+        scenarios=scenarios,
+        workflow_probe=workflow_probe,
+        ingress_probe=unexpected_ingress_probe,
+        uncovered_tools=uncovered_tools,
+    )
+
+    _validate_with_stubs(
+        tmp_path,
+        monkeypatch,
+        modality="chat",
+        runtime=SimpleNamespace(
+            interface=SimpleNamespace(kind="http", include_tools=False),
+            source_subfolder=None,
+            workdir=None,
+        ),
+        endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8000")},
+        scenarios=scenarios,
+        allow_db_clones=False,
+        on_reset=on_reset,
+    )
+
+    assert probed == ["s1"]
+
+
+def test_chat_workflow_probe_raises_when_every_candidate_restart_is_unhealthy(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.process_runtime import RuntimeState
+
+    monkeypatch.setenv("ALK_VALIDATION_RESET_IN_PLACE", "1")
+    resets = {"count": 0}
+
+    def on_reset(rt, *args, keep_processes=False, **kwargs):
+        resets["count"] += 1
+        rt.state = RuntimeState.UNHEALTHY
+
+    async def unexpected_probe(**kwargs):
+        raise AssertionError("probe should not run when restarted runtime is unhealthy")
+
+    scenarios = [
+        SimpleNamespace(
+            scenario_key=f"s{i}",
+            scenario_id=f"id-{i}",
+            source_scenario_key=None,
+            requires_tool_evidence=True,
+            setup=lambda world: None,
+            ready=lambda world: True,
+        )
+        for i in range(3)
+    ]
+    _stub_chat_validation(
+        monkeypatch,
+        scenarios=scenarios,
+        workflow_probe=unexpected_probe,
+        ingress_probe=unexpected_probe,
+        uncovered_tools=unexpected_probe,
+    )
+
+    with pytest.raises(
+        RuntimeValidationError, match="s2: agent did not become healthy after restart"
+    ) as exc_info:
+        _validate_with_stubs(
+            tmp_path,
+            monkeypatch,
+            modality="chat",
+            runtime=SimpleNamespace(
+                interface=SimpleNamespace(kind="http", include_tools=False),
+                source_subfolder=None,
+                workdir=None,
+            ),
+            endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8000")},
+            scenarios=scenarios,
+            allow_db_clones=False,
+            on_reset=on_reset,
+        )
+
+    assert resets["count"] == 3
+    assert exc_info.value.phase == "runtime"
+    assert [d.code for d in exc_info.value.diagnostics] == ["process_dependency_timeout"]
 
 
 @pytest.mark.parametrize(
