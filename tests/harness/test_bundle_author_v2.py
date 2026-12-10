@@ -4977,6 +4977,58 @@ def test_http_workspace_requires_native_command_before_selecting_internal_agent(
     ).is_file()
 
 
+def test_runtime_config_and_directory_outside_process_source_include_path_context(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    backend = repo / "backend"
+    backend.mkdir(parents=True)
+    (backend / "pyproject.toml").write_text("[project]\nname='svc'\nversion='1'\n")
+    (backend / "uv.lock").write_text("version = 1\n")
+    (backend / "app.py").write_text("app = object()\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / "state").symlink_to(outside)
+
+    base_runtime = {
+        "workdir": "backend",
+        "command": ["uv", "run", "--no-sync", "uvicorn", "app:app"],
+        "interface": {"kind": "http", "port": 8001, "health_path": "/health"},
+    }
+
+    with pytest.raises(
+        BundleAuthorError,
+        match=r"^runtime_config_outside_process_source: \.env is outside process working_directory backend",
+    ) as cfg_exc:
+        resolve_environment_plan(
+            repo,
+            _job(connector="auto"),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                **base_runtime,
+                "config_files": {".env": {"format": "dotenv", "values": {"FOO": "bar"}}},
+            },
+        )
+    assert str(cfg_exc.value).split(":", 1)[0] == "runtime_config_outside_process_source"
+
+    with pytest.raises(
+        BundleAuthorError,
+        match=r"^runtime_directory_outside_process_source: state is outside process working_directory backend",
+    ) as dir_exc:
+        resolve_environment_plan(
+            repo,
+            _job(connector="auto"),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                **base_runtime,
+                "directories": ["state"],
+            },
+        )
+    assert str(dir_exc.value).split(":", 1)[0] == "runtime_directory_outside_process_source"
+
+
 def test_declared_compose_runtime_keeps_transitive_dependencies(tmp_path: Path) -> None:
     (tmp_path / "Dockerfile").write_text(
         'FROM python:3.12\nCMD ["python", "main.py"]\n'

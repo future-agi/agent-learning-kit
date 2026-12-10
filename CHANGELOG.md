@@ -11,6 +11,12 @@ All notable release changes for Agent Learning Kit are tracked here.
   `npm`/`pnpm`/`yarn`/`npx` commands, and refuse unsafe configurations (symlinked, `..`, or absolute Node workdirs,
   `.yarnrc.yml` plugins or env-file injection, `.env.yarn`, pnpm `configDependencies`, and pnpm Node-version
   switching via `.npmrc`, `pnpm-workspace.yaml`, or `executionEnv.nodeVersion`).
+- Provider-selector runtime repair (`fi.alk.harness.runtime_repair._workdir_config_paths`) now scopes generated
+  dotenv `config_files` (`.env`, `.alk-runtime.env`) under `runtime.workdir` (failing closed on unsafe, symlinked,
+  or escaping workdirs) so subfolder repositories pass environment-plan validation.
+- `resolve_environment_plan` (`fi.alk.harness.bundle_author_v2`) now includes the offending path and expected
+  `process.working_directory` in `runtime_config_outside_process_source` and
+  `runtime_directory_outside_process_source` errors while preserving the exact error-code prefix.
 - Path A RL episodes now enforce `step_limit` (`max(25, scenario.max_turns * 6)`) in both `BundleReleases` and
   `LaneReleases`, and `LaneReleases` now enforces `turn_limit` (`max(1, scenario.max_turns)`) when serving a customer
   so built-environment conversations end at `max_turns` like sealed releases. Calling a tool on the `step_limit`-th

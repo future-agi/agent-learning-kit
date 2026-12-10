@@ -6343,7 +6343,9 @@ def resolve_environment_plan(
                 relative = Path(path).relative_to(process.working_directory).as_posix()
             except ValueError as exc:
                 raise BundleAuthorError(
-                    "runtime_config_outside_process_source"
+                    f"runtime_config_outside_process_source: {path} is outside process "
+                    f"working_directory {process.working_directory!s}; declare config_files "
+                    "paths under runtime.workdir"
                 ) from exc
             for key, alias in resource.secret_aliases.items():
                 if (
@@ -6369,7 +6371,9 @@ def resolve_environment_plan(
                     needs_root_widening = True
                 else:
                     raise BundleAuthorError(
-                        "runtime_directory_outside_process_source"
+                        f"runtime_directory_outside_process_source: {path} is outside process "
+                        f"working_directory {process.working_directory!s}; declare directories "
+                        "paths under runtime.workdir"
                     ) from exc
         if needs_root_widening:
             old_wd = process.working_directory
@@ -6397,7 +6401,9 @@ def resolve_environment_plan(
                 )
             except ValueError as exc:
                 raise BundleAuthorError(
-                    "runtime_directory_outside_process_source"
+                    f"runtime_directory_outside_process_source: {path} is outside process "
+                    f"working_directory {process.working_directory!s}; declare directories "
+                    "paths under runtime.workdir"
                 ) from exc
         process = process.model_copy(
             update={

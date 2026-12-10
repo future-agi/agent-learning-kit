@@ -16,7 +16,7 @@ import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
@@ -906,6 +906,33 @@ def _provider_selectors(path: Path, text: str) -> list[_ProviderSelector]:
     return selectors
 
 
+def _workdir_config_paths(root: Path, runtime: Runtime) -> tuple[str, ...]:
+    """Selector dotenv candidate paths inside runtime.workdir; () when workdir is unsafe."""
+    raw = (runtime.workdir or "").strip()
+    if any(ch in raw for ch in ("\\", "$", "\x00")):
+        return ()
+    trimmed = raw.strip("/")
+    rel = PurePosixPath(trimmed) if trimmed else PurePosixPath(".")
+    if (
+        raw.startswith("/")
+        or ".." in rel.parts
+        or any(part in {".git", ".aws", ".ssh"} for part in rel.parts)
+    ):
+        return ()
+    rel_s = "" if str(rel) == "." else rel.as_posix()
+    if rel_s:
+        resolved_root = root.resolve()
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return ()
+        resolved_dir = cur.resolve()
+        if not resolved_dir.is_relative_to(resolved_root) or not resolved_dir.is_dir():
+            return ()
+    return tuple(f"{rel_s}/{name}" if rel_s else name for name in (".env", ".alk-runtime.env"))
+
+
 def _selector_config_path(
     root: Path, runtime: Runtime, name: str, provider: str, aliases: frozenset[str]
 ) -> str | None:
@@ -927,7 +954,7 @@ def _selector_config_path(
         if runtime.config_files[existing_path].values.get(name) == provider:
             return None
         return existing_path
-    for candidate in (".env", ".alk-runtime.env"):
+    for candidate in _workdir_config_paths(root, runtime):
         if candidate in runtime.config_files or not os.path.lexists(root / candidate):
             return candidate
     return None
@@ -978,7 +1005,10 @@ def _scan_provider_sources(
     workdir_rel = (runtime.workdir or "").strip().strip("/")
     scan_root = agent_root
     if workdir_rel:
-        candidate_workdir = (root / workdir_rel).resolve()
+        try:
+            candidate_workdir = (root / workdir_rel).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
         if candidate_workdir.is_relative_to(agent_root) and candidate_workdir.is_dir():
             scan_root = candidate_workdir
     if not scan_root.is_relative_to(root) or not scan_root.is_dir():
@@ -1231,6 +1261,8 @@ def _source_backed_provider_selector_update(
     runtime: Runtime,
     evidence_files: list[Path],
     available_secret_aliases: frozenset[str] = frozenset(),
+    *,
+    root: Path,
 ) -> bool:
     if (
         original is None
@@ -1239,11 +1271,12 @@ def _source_backed_provider_selector_update(
         or not original.config_files.keys() <= runtime.config_files.keys()
     ):
         return False
+    allowed_new_paths = set(_workdir_config_paths(root, runtime))
     changes: list[tuple[str, str]] = []
     for path, resource in runtime.config_files.items():
         previous = original.config_files.get(path)
         if previous is None:
-            if path not in {".env", ".alk-runtime.env"} or resource.secret_aliases:
+            if path not in allowed_new_paths or resource.secret_aliases:
                 return False
             before = {}
         else:
@@ -2578,7 +2611,11 @@ def validate_runtime_plan_patch(
     provider_selector_repair = (
         allowed_diagnostic_codes == {"chat_tool_evidence_unverified"}
         and _source_backed_provider_selector_update(
-            contract.runtime, runtime, evidence_files, available_secret_aliases
+            contract.runtime,
+            runtime,
+            evidence_files,
+            available_secret_aliases,
+            root=root,
         )
     )
     from .contract import _runtime_template_names
