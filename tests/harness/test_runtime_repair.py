@@ -5312,35 +5312,79 @@ def test_runtime_repair_refuses_adk_run_and_accepts_adk_api_server(tmp_path) -> 
             allow_ingress_repair=True,
         )
 
-    # Patching to `adk api_server` with HTTP interface is accepted when ADK app evidence is cited.
-    good_patch = RuntimePlanPatch(
-        mode="chat_ingress",
-        base_contract_hash=base_hash,
-        runtime=contract.runtime.model_copy(
-            update={
-                "command": ["uv", "run", "adk", "api_server", "."],
-                "interface": RuntimeInterface(
-                    kind="http",
-                    protocol="fi.alk",
-                    port=8000,
-                    path="/run",
-                ),
-            }
-        ),
-        evidence_paths=("pyproject.toml", "llm_auditor/agent.py"),
-        diagnostic_codes=("chat_ingress_failed",),
-        summary="Switch to Google ADK api_server.",
-    )
-    repaired = validate_runtime_plan_patch(
-        tmp_path,
-        contract,
-        good_patch,
-        allowed_diagnostic_codes={"chat_ingress_failed"},
-        allow_ingress_repair=True,
-    )
-    assert repaired.runtime.command == ["uv", "run", "adk", "api_server", "."]
-    assert repaired.runtime.interface is not None
-    assert repaired.runtime.interface.kind == "http"
+    # Patching to `adk api_server` (via runner, directly, or via `python -m google.adk.cli`)
+    # with HTTP interface is accepted when ADK app evidence is cited.
+    for command in (
+        ["uv", "run", "adk", "api_server", "."],
+        ["adk", "api_server", "."],
+        ["python", "-m", "google.adk.cli", "api_server", "."],
+        ["python", "-X", "dev", "-m", "google.adk.cli", "api_server", "."],
+        ["python", "-Wignore::DeprecationWarning", "-m", "google.adk.cli", "api_server", "."],
+    ):
+        good_patch = RuntimePlanPatch(
+            mode="chat_ingress",
+            base_contract_hash=base_hash,
+            runtime=contract.runtime.model_copy(
+                update={
+                    "command": command,
+                    "interface": RuntimeInterface(
+                        kind="http",
+                        protocol="fi.alk",
+                        port=8000,
+                        path="/run",
+                    ),
+                }
+            ),
+            evidence_paths=("pyproject.toml", "llm_auditor/agent.py"),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Switch to Google ADK api_server.",
+        )
+        repaired = validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            good_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+        assert repaired.runtime.command == command
+        assert repaired.runtime.interface is not None
+        assert repaired.runtime.interface.kind == "http"
+
+    # Even inside a valid ADK repo, trailing `adk web` arguments on another program cannot
+    # bypass the ingress entrypoint evidence gate.
+    (tmp_path / "other.py").write_text("print('hi')\n", encoding="utf-8")
+    for sneaky_command in (
+        ["python", "other.py", "adk", "web"],
+        ["uv", "run", "python", "other.py", "adk", "web"],
+        ["uv", "run", "other_bin", "adk", "web"],
+        ["other_bin", "adk", "web"],
+    ):
+        sneaky_patch = RuntimePlanPatch(
+            mode="chat_ingress",
+            base_contract_hash=base_hash,
+            runtime=contract.runtime.model_copy(
+                update={
+                    "command": sneaky_command,
+                    "interface": RuntimeInterface(
+                        kind="http",
+                        protocol="fi.alk",
+                        port=8000,
+                        path="/run",
+                    ),
+                }
+            ),
+            evidence_paths=("pyproject.toml", "llm_auditor/agent.py"),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Smuggle trailing adk web tokens.",
+        )
+        with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+            validate_runtime_plan_patch(
+                tmp_path,
+                contract,
+                sneaky_patch,
+                allowed_diagnostic_codes={"chat_ingress_failed"},
+                allow_ingress_repair=True,
+            )
 
     # A non-ADK repo that merely happens to have `my_agent/agent.py` cannot switch to `python -m google.adk.cli`.
     non_adk = tmp_path / "non_adk"

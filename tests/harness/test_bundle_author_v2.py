@@ -6303,13 +6303,36 @@ def test_adk_cli_chat_problem_ignores_servers_and_lookalikes() -> None:
     assert adk_cli_chat_problem(["adk", "api_server", "."]) is None
     assert adk_cli_chat_problem(["uv", "run", "adk", "web", "--port", "8000"]) is None
     assert adk_cli_chat_problem(["python", "-m", "google.adk.cli", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["python", "-mgoogle.adk.cli", "api_server", "."]) is None
     assert adk_cli_chat_problem(["python", "run.py"]) is None
     assert adk_cli_chat_problem(["myapp", "run", "adk"]) is None
     assert adk_cli_chat_problem(["myadk", "run", "app"]) is None
     assert adk_cli_chat_problem(["adk", "--help"]) is None
-    assert adk_cli_chat_problem(["python", "main.py", "--backend", "adk", "run"]) is None
     assert _is_adk_web_command(["uvx", "--from", "google-adk", "adk", "web"]) is True
     assert _is_adk_web_command(["opentelemetry-instrument", "adk", "api_server"]) is True
+    assert _is_adk_web_command(["python", "-mgoogle.adk.cli", "api_server"]) is True
+
+    # Wrapper parity: every wrapper accepted for ADK servers is also refused for run/eval.
+    for command in (
+        ["uvx", "--from", "google-adk", "adk", "run", "app"],
+        ["opentelemetry-instrument", "adk", "run", "app"],
+        ["dotenv", "run", "--", "adk", "run", "app"],
+        ["uv", "tool", "run", "adk", "run", "app"],
+        ["pipx", "run", "--spec", "google-adk", "adk", "run", "app"],
+        ["env", "-u", "FOO", "adk", "run", "app"],
+        ["python", "-X", "dev", "-m", "google.adk.cli", "run", "app"],
+        ["python", "-mgoogle.adk.cli", "run", "app"],
+    ):
+        problem = adk_cli_chat_problem(command)
+        assert problem is not None, command
+        assert "adk-interactive-cli-unsupported" in problem
+        assert "stdin EOF" in problem
+
+    eval_problem = adk_cli_chat_problem(["uvx", "--from", "google-adk", "adk", "eval", "app"])
+    assert eval_problem is not None
+    assert "adk-interactive-cli-unsupported" in eval_problem
+    assert "batch evaluation" in eval_problem
+    assert "stdin EOF" not in eval_problem
 
 
 def test_adk_web_command_repairs_stale_http_interface(tmp_path: Path) -> None:
