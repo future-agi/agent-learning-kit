@@ -173,6 +173,7 @@ class EnvironmentPlanV2:
     readiness: tuple[ReadinessProbeV2, ...]
     deferred_agent_settings: tuple[str, ...] = ()
     target_runtime_unavailable: str = ""
+    langgraph_postgres_checkpointer: bool = False
 
     def __post_init__(self) -> None:
         names = [process.name for process in self.processes]
@@ -1262,6 +1263,7 @@ def _generic_postgres_seed_artifacts(
     source: Path,
     contract: dict[str, Any],
     prefix: str,
+    suffix: str = "",
     allow_harness_owned_schema: bool = False,
 ) -> tuple[list[str], list[str], list[str]]:
     """Package source schema and semantic rows separately for runtime catalogue inspection."""
@@ -1325,7 +1327,10 @@ def _generic_postgres_seed_artifacts(
             include_rows=False,
         )
     schema_path.write_text(
-        provided_schema.read_text(encoding="utf-8") if schema_sql is None else prefix + schema_sql,
+        # An uploaded bundle's sealed schema already carries its prefix and suffix.
+        provided_schema.read_text(encoding="utf-8")
+        if schema_sql is None
+        else prefix + schema_sql + suffix,
         encoding="utf-8",
     )
     if canonical_world.is_file() and (
@@ -5357,6 +5362,54 @@ def _unwired_environment_message(
     )
 
 
+LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS public.checkpoint_migrations (
+    v INTEGER PRIMARY KEY
+);""",
+    """CREATE TABLE IF NOT EXISTS public.checkpoints (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    type TEXT,
+    checkpoint JSONB NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}',
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+);""",
+    """CREATE TABLE IF NOT EXISTS public.checkpoint_blobs (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL,
+    version TEXT NOT NULL,
+    type TEXT NOT NULL,
+    blob BYTEA,
+    PRIMARY KEY (thread_id, checkpoint_ns, channel, version)
+);""",
+    """CREATE TABLE IF NOT EXISTS public.checkpoint_writes (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    type TEXT,
+    blob BYTEA NOT NULL,
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+);""",
+    "ALTER TABLE public.checkpoint_blobs ALTER COLUMN blob DROP not null;",
+    "SELECT 1;",
+    "CREATE INDEX IF NOT EXISTS checkpoints_thread_id_idx ON public.checkpoints(thread_id);",
+    "CREATE INDEX IF NOT EXISTS checkpoint_blobs_thread_id_idx ON public.checkpoint_blobs(thread_id);",
+    "CREATE INDEX IF NOT EXISTS checkpoint_writes_thread_id_idx ON public.checkpoint_writes(thread_id);",
+    "ALTER TABLE public.checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';",
+)
+LANGGRAPH_CHECKPOINT_DDL = (
+    "\n"
+    + "\n".join(LANGGRAPH_CHECKPOINT_MIGRATIONS)
+    + f"\nINSERT INTO public.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(LANGGRAPH_CHECKPOINT_MIGRATIONS) - 1}) ON CONFLICT DO NOTHING;\n"
+)
+
+
 def resolve_environment_plan(
     source: str | Path,
     job: HarnessJob,
@@ -5380,6 +5433,9 @@ def resolve_environment_plan(
     contract_runtime, agent_root, run_folder = _agent_scope(
         root, subfolder, contract_runtime
     )
+    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
+
+    langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
     connector = job.agent.connector.lower()
     if job.agent.mode is ProviderExecutionMode.ENVIRONMENT_BACKED:
         declaration = load_provider_manifest(
@@ -5770,6 +5826,8 @@ def resolve_environment_plan(
                     environment["ALK_OPENAI_AGENTS_CHAT_COMPLETIONS"] = "1"
                     # Off until the hook has kept the SDK's export local; it then turns it on.
                     _sdk_tracing_off_until_the_hook(environment)
+            if langgraph_postgres_checkpointer:
+                environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
             if is_livekit and service_name == control_name:
                 environment.setdefault(
                     "LIVEKIT_AGENT_NAME",
@@ -6109,6 +6167,8 @@ def resolve_environment_plan(
             # process the hook never reaches (python -I, a shell around it) keeps it off.
             environment["ALK_OPENAI_AGENTS_CHAT_COMPLETIONS"] = "1"
             _sdk_tracing_off_until_the_hook(environment)
+        if langgraph_postgres_checkpointer:
+            environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -6863,6 +6923,7 @@ def resolve_environment_plan(
         processes=tuple(processes),
         capabilities=capabilities,
         readiness=tuple(readiness),
+        langgraph_postgres_checkpointer=langgraph_postgres_checkpointer,
     )
 
 
@@ -7955,6 +8016,9 @@ def author_bundle_v2(
             "INSERT INTO public.harness_seed_sentinel(id) VALUES ('ready') ON CONFLICT DO NOTHING;\n"
             + _action_log_seed(authoring_root)
         )
+        suffix = (
+            LANGGRAPH_CHECKPOINT_DDL if plan.langgraph_postgres_checkpointer else ""
+        )
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         if generic_pipeline:
             migrations, seed_files, adopted_seed = _generic_postgres_seed_artifacts(
@@ -7963,6 +8027,7 @@ def author_bundle_v2(
                 source=source_root,
                 contract=contract_body,
                 prefix=prefix,
+                suffix=suffix,
                 allow_harness_owned_schema=(
                     job.agent.mode
                     in {
@@ -7979,7 +8044,7 @@ def author_bundle_v2(
                 source=source_root,
                 contract=contract_body,
             )
-            seed_path.write_text(prefix + schema, encoding="utf-8")
+            seed_path.write_text(prefix + schema + suffix, encoding="utf-8")
             migrations = ["seed/world.sql"]
             seed_files = []
         store = StoreEntry(
