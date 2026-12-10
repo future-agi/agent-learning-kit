@@ -795,3 +795,82 @@ def test_split_database_candidate_respects_scan_budget(
     patch = _split_database_candidate(tmp_path, contract, guidance)
     assert patch is not None
     assert "z_config.py" in patch.evidence_paths
+
+
+def test_split_database_candidate_scopes_under_safe_workdir_and_rejects_unsafe_workdirs(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    backend = repo / "backend"
+    backend.mkdir(parents=True)
+    (backend / "config.py").write_text(
+        'import os\nhost = os.getenv("POSTGRES_HOST")\n', encoding="utf-8"
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config.py").write_text(
+        'import os\nhost = os.getenv("POSTGRES_HOST")\n', encoding="utf-8"
+    )
+    (repo / "ext_link").symlink_to(outside)
+    (repo / "in_link").symlink_to(backend)
+    nested_real = repo / "real_dir" / "sub"
+    nested_real.mkdir(parents=True)
+    (nested_real / "config.py").write_text(
+        'import os\nhost = os.getenv("POSTGRES_HOST")\n', encoding="utf-8"
+    )
+    (repo / "mid_link").symlink_to(repo / "real_dir")
+    (repo / "plain_file").write_text("not a dir\n", encoding="utf-8")
+    (repo / "x" / ".ssh").mkdir(parents=True)
+
+    guidance = (
+        "<untrusted_current_target_process_logs>\n"
+        'FATAL: password authentication failed for user "postgres"\n'
+        "</untrusted_current_target_process_logs>"
+    )
+
+    def _contract_for(workdir: str) -> AgentContract:
+        return AgentContract.model_validate(
+            {
+                "agent": "demo",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "workdir": workdir,
+                    "command": ["python", "config.py"],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "json_template",
+                        "port": 8000,
+                        "path": "/api/v1/chat",
+                        "health_path": "/health",
+                        "request_template": {"messages": "{{messages}}"},
+                        "response_path": "reply",
+                    },
+                },
+            }
+        )
+
+    patch = _split_database_candidate(repo, _contract_for("backend"), guidance)
+    assert patch is not None
+    assert "backend/.alk-world-database.env" in patch.runtime.config_files
+    assert ".alk-world-database.env" not in patch.runtime.config_files
+
+    for bad_workdir in (
+        "ext_link",
+        "in_link",
+        "mid_link/sub",
+        "../outside",
+        "back\\end",
+        "$HOME",
+        "bad\x00dir",
+        ".git",
+        ".aws",
+        ".ssh",
+        "x/.ssh",
+        "/",
+        "/backend",
+        "plain_file",
+    ):
+        assert _split_database_candidate(repo, _contract_for(bad_workdir), guidance) is None, (
+            f"expected None for unsafe workdir={bad_workdir!r}"
+        )

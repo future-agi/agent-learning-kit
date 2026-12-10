@@ -906,11 +906,11 @@ def _provider_selectors(path: Path, text: str) -> list[_ProviderSelector]:
     return selectors
 
 
-def _workdir_config_paths(root: Path, runtime: Runtime) -> tuple[str, ...]:
-    """Selector dotenv candidate paths inside runtime.workdir; () when workdir is unsafe."""
+def _safe_workdir(root: Path, runtime: Runtime) -> tuple[str, Path] | None:
+    """Validate and resolve runtime.workdir inside root; None when unsafe or missing."""
     raw = (runtime.workdir or "").strip()
     if any(ch in raw for ch in ("\\", "$", "\x00")):
-        return ()
+        return None
     trimmed = raw.strip("/")
     rel = PurePosixPath(trimmed) if trimmed else PurePosixPath(".")
     if (
@@ -918,18 +918,31 @@ def _workdir_config_paths(root: Path, runtime: Runtime) -> tuple[str, ...]:
         or ".." in rel.parts
         or any(part in {".git", ".aws", ".ssh"} for part in rel.parts)
     ):
-        return ()
+        return None
+    resolved_root = root.resolve()
     rel_s = "" if str(rel) == "." else rel.as_posix()
-    if rel_s:
-        resolved_root = root.resolve()
-        cur = root
-        for part in rel.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                return ()
+    if not rel_s:
+        return ("", resolved_root)
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
         resolved_dir = cur.resolve()
-        if not resolved_dir.is_relative_to(resolved_root) or not resolved_dir.is_dir():
-            return ()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not resolved_dir.is_relative_to(resolved_root) or not resolved_dir.is_dir():
+        return None
+    return (rel_s, resolved_dir)
+
+
+def _workdir_config_paths(root: Path, runtime: Runtime) -> tuple[str, ...]:
+    """Selector dotenv candidate paths inside runtime.workdir; () when workdir is unsafe."""
+    safe = _safe_workdir(root, runtime)
+    if safe is None:
+        return ()
+    rel_s, _ = safe
     return tuple(f"{rel_s}/{name}" if rel_s else name for name in (".env", ".alk-runtime.env"))
 
 
@@ -1002,15 +1015,13 @@ def _scan_provider_sources(
 ) -> tuple[list[tuple[Path, str]], list[_ProviderSelector], str | None] | None:
     """Walk the process's source scope for provider selectors and launcher evidence (fail closed at cap)."""
     agent_root, _callable_folder = _chat_ingress_scope(root, runtime)
-    workdir_rel = (runtime.workdir or "").strip().strip("/")
+    safe_workdir = _safe_workdir(root, runtime)
+    if safe_workdir is None:
+        return None
+    workdir_rel, candidate_workdir = safe_workdir
     scan_root = agent_root
-    if workdir_rel:
-        try:
-            candidate_workdir = (root / workdir_rel).resolve()
-        except (OSError, RuntimeError, ValueError):
-            return None
-        if candidate_workdir.is_relative_to(agent_root) and candidate_workdir.is_dir():
-            scan_root = candidate_workdir
+    if workdir_rel and candidate_workdir.is_relative_to(agent_root):
+        scan_root = candidate_workdir
     if not scan_root.is_relative_to(root) or not scan_root.is_dir():
         return None
 
@@ -1546,25 +1557,19 @@ def _split_database_candidate(
     from .contract import RuntimeConfigFile
     from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 
-    marker = "<untrusted_current_target_process_logs>"
-    closing = "</untrusted_current_target_process_logs>"
     runtime = contract.runtime
-    if (
-        runtime is None
-        or runtime.execution == "compose"
-        or runtime.compose_file
-        or marker not in guidance
-        or closing not in guidance
-    ):
+    if runtime is None or runtime.execution == "compose" or runtime.compose_file:
         return None
-    logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
-    if not _SPLIT_POSTGRES_LOG_RE.search(logs):
+    logs = _process_logs(guidance)
+    if logs is None or not _SPLIT_POSTGRES_LOG_RE.search(logs):
         return None
 
     root = source_root.resolve()
-    workdir_rel = (runtime.workdir or "").strip().strip("/")
-    scan_root = (root / workdir_rel).resolve() if workdir_rel else root
-    if not scan_root.is_relative_to(root) or not scan_root.is_dir():
+    safe_workdir = _safe_workdir(root, runtime)
+    if safe_workdir is None:
+        return None
+    workdir_rel, scan_root = safe_workdir
+    if not scan_root.is_dir():
         return None
 
     config_rel = f"{workdir_rel}/.alk-world-database.env" if workdir_rel else ".alk-world-database.env"
