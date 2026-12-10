@@ -637,3 +637,26 @@ def test_the_adapters_reply_text_matches_the_kits_answer_text(adapter_module, va
     from fi.simulate.agent import content
 
     assert adapter_module._reply_text(value) == content.answer_text(value)
+
+
+class _LlamaIndexResponse:
+    """A LlamaIndex ``Response``: its text is in ``response``, and its printed form."""
+
+    response = "Paris"
+
+    def __str__(self):
+        return self.response
+
+
+@pytest.mark.parametrize(
+    "reply, text",
+    [
+        (42, "42"),
+        (2.5, "2.5"),
+        (b"Done.", "Done."),
+        (_LlamaIndexResponse(), "Paris"),
+    ],
+    ids=["an-int", "a-float", "bytes", "a-llamaindex-response"],
+)
+def test_a_number_bytes_or_a_response_field_is_the_reply(adapter_module, reply, text):
+    assert adapter_module._json_body(reply)["content"] == text

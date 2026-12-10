@@ -431,6 +431,7 @@ def _extract_content_blocks(value: Any) -> str:
         return "\n".join(piece for piece in pieces if piece)
     return str(value)
 
+
 # The fields ``_text_of`` reads; ``_readable`` keeps only these.
 _WALKED_TEXT_FIELDS = (
     "type",
@@ -470,7 +471,8 @@ def _object_fields(value: Any) -> dict[str, Any] | None:
 def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
     """``value`` cut down to what ``_text_of`` reads, with nothing it would print whole.
 
-    The same as ``_readable`` in ``fi.simulate.agent.content``. ``_text_of`` ends in
+    Mirrors ``_readable`` in ``fi.simulate.agent.content``, except that a model's or a
+    dataclass's fields are read as they are, not first made plain. ``_text_of`` ends in
     ``str(content)`` for a node with no string ``type`` and no ``content``; such a node
     is replaced by None (no text) here, and fields ``_text_of`` never reads are left
     out.
@@ -548,18 +550,24 @@ _REASONING_KEYS = frozenset(
 def _object_text(value: Any) -> str:
     """The reply in an object that is not a dict.
 
-    A message, a block or a list of them is read by the shared rule; else a ``text``,
-    ``output`` or ``result`` field is. Its printed form is never the reply. An object
-    whose printed form is the default ``<... object at 0x...>`` is a class the
-    entrypoint did not run, and is said so.
+    A number is its digits and bytes are their text. A message, a block or a list of
+    them is read by the shared rule; else a ``text``, ``output``, ``result`` or
+    ``response`` field is (a LlamaIndex ``Response`` keeps its text in ``response``).
+    Any other object's printed form is never the reply. An object whose printed form
+    is the default ``<... object at 0x...>`` is a class the entrypoint did not run, and
+    is said so.
     """
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
     if (
         _is_block_or_message(value)
         or isinstance(value, (list, tuple))
         or hasattr(value, "content")
     ):
         return _reply_text(value)
-    for attr in ("text", "output", "result"):
+    for attr in ("text", "output", "result", "response"):
         candidate = getattr(value, attr, None)
         if isinstance(candidate, (str, list)):
             return _reply_text(candidate)
