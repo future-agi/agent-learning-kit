@@ -751,7 +751,7 @@ def test_a_privileged_service_is_reported_once():
 def test_service_fields_on_the_allowlist_are_accepted():
     _validate_compose_security(
         _svc(
-            image="x",
+            image="job-agent",
             build={"context": "."},
             command=["run"],
             entrypoint=["run"],
@@ -796,7 +796,8 @@ def test_service_fields_on_the_allowlist_are_accepted():
             cpu_rt_runtime="400ms",
             cpu_rt_period="1400us",
             **{"x-anything": {"a": 1}},
-        )
+        ),
+        project="job",
     )
 
 
@@ -2692,7 +2693,7 @@ def test_build_with_no_source_given_refuses_an_absolute_context():
                 "context": ".",
                 "labels": {"a": "b"},
                 "platforms": ["linux/amd64"],
-                "tags": ["x:1"],
+                "tags": ["job-agent:1", "job/agent:1"],
                 "pull": True,
                 "no_cache": True,
                 "shm_size": "1g",
@@ -2742,7 +2743,7 @@ def test_build_inside_the_source_is_accepted(tmp_path, build, secrets):
         return value
 
     _validate_compose_security(
-        _build(tmp_path, fill(build), fill(secrets)), source=tmp_path
+        _build(tmp_path, fill(build), fill(secrets)), source=tmp_path, project="job"
     )
 
 
@@ -3913,10 +3914,13 @@ def test_a_local_cache_folder_holding_a_link_is_refused(tmp_path, key):
         (_svc(deploy={"resources": {"limits": {"pids": -1}}}), "agent: pids_limit"),
         (
             _svc(build={"context": ".", "tags": ["a:b", "redis:7-alpine"]}),
-            "agent: image name the harness runs",
+            "agent: built image name outside the project",
         ),
         *[
-            (_svc(image=image, build="."), "agent: image name the harness runs")
+            (
+                _svc(image=image, build="."),
+                "agent: built image name outside the project",
+            )
             for image in (
                 "docker:27-cli",
                 "redis:7-alpine",
@@ -3941,13 +3945,100 @@ def test_a_setting_that_reaches_past_the_job_is_refused(tmp_path, config, violat
         _svc(ulimits={"nofile": {"soft": 1024, "hard": 65536}, "nproc": 4096}),
         _svc(pids_limit=256),
         _svc(image="redis:7-alpine"),
-        _svc(image="my-agent:latest", build="."),
+        _svc(image="job-agent:latest", build="."),
         _svc(develop={"watch": []}),
     ],
     ids=["ipam", "aliases", "ulimits", "pids", "pulled", "own-image", "develop"],
 )
 def test_the_ordinary_settings_stay_accepted(tmp_path, config):
-    _validate_compose_security(config, str(tmp_path))
+    _validate_compose_security(config, str(tmp_path), project="job")
+
+
+_PROJECT = "fagi-harness-0a1b2c3d"
+
+
+@pytest.mark.parametrize(
+    "service",
+    [
+        {"build": ".", "image": "my-agent:latest"},
+        {"build": ".", "image": "registry.example/team/agent:1"},
+        {"build": {"context": ".", "tags": ["agent:1"]}},
+        {"build": {"context": ".", "tags": f"{_PROJECT}-agent:1"}, "image": "agent"},
+        # The project's name with more after it is another project.
+        {"build": ".", "image": f"{_PROJECT}x-agent"},
+        {"build": ".", "image": f"{_PROJECT}"},
+        {"build": ".", "image": f"docker.io/{_PROJECT}-agent"},
+    ],
+    ids=[
+        "image",
+        "registry",
+        "tag",
+        "string-tags",
+        "longer-project",
+        "bare",
+        "registry-path",
+    ],
+)
+def test_a_built_image_named_outside_the_project_is_refused(tmp_path, service):
+    with pytest.raises(
+        ProvisionError, match="agent: built image name outside the project"
+    ):
+        _validate_compose_security(
+            {"services": {"agent": service}}, str(tmp_path), project=_PROJECT
+        )
+
+
+@pytest.mark.parametrize(
+    "service",
+    [
+        {"build": "."},
+        {"build": ".", "image": f"{_PROJECT}-agent"},
+        {"build": ".", "image": f"{_PROJECT.upper()}-AGENT:Dev"},
+        {"build": ".", "image": f"{_PROJECT}/agent@sha256:{'0' * 64}"},
+        {
+            "build": {
+                "context": ".",
+                "tags": [f"{_PROJECT}-agent:1", f"{_PROJECT}/a/b:2"],
+            }
+        },
+        # Not built: pulling any image name is not this rule's concern.
+        {"image": "my-agent:latest"},
+    ],
+    ids=["unnamed", "image", "case", "digest", "tags", "pulled"],
+)
+def test_a_built_image_named_inside_the_project_is_accepted(tmp_path, service):
+    _validate_compose_security(
+        {"services": {"agent": service}}, str(tmp_path), project=_PROJECT
+    )
+
+
+def test_without_a_project_every_named_build_is_refused(tmp_path):
+    _validate_compose_security({"services": {"agent": {"build": "."}}}, str(tmp_path))
+    with pytest.raises(
+        ProvisionError, match="agent: built image name outside the project"
+    ):
+        _validate_compose_security(
+            {"services": {"agent": {"build": ".", "image": "job-agent"}}}, str(tmp_path)
+        )
+
+
+def test_every_compose_check_is_given_the_project():
+    import ast
+    import inspect
+
+    calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(provisioning)))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "_validate_compose_security"
+    ]
+    assert len(calls) >= 7
+    for call in calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        project = keywords.get("project")
+        assert isinstance(project, ast.Attribute) and project.attr == "project", (
+            call.lineno
+        )
 
 
 def test_every_teardown_is_by_project_name():
