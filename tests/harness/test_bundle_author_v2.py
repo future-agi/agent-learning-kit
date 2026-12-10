@@ -13410,3 +13410,105 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
         ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
         list(ba._PNPM_INSTALL),
     ]
+
+    # 5. Order-independent cycle through an unbuilt package: u(unbuilt) -> b1 -> {w, x}, w -> b1, x(unbuilt) -> w
+    for order_name, b1_deps in (
+        ("w-then-x", {"@x/w": "workspace:*", "@x/x": "workspace:*"}),
+        ("x-then-w", {"@x/x": "workspace:*", "@x/w": "workspace:*"}),
+    ):
+        s5 = tmp_path / f"s5_{order_name}"
+        for rel in ("apps/web/src", "packages/u/src", "packages/b1/dist", "packages/w/dist", "packages/x/src"):
+            (s5 / rel).mkdir(parents=True)
+        (s5 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+        (s5 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+        (s5 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        (s5 / "packages/u/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/u",
+                    "main": "dist/index.js",
+                    "dependencies": {"@x/b1": "workspace:*"},
+                    "scripts": {"build": "tsc"},
+                }
+            )
+        )
+        (s5 / "packages/u/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+        (s5 / "packages/b1/package.json").write_text(
+            json.dumps({"name": "@x/b1", "main": "dist/index.js", "dependencies": b1_deps})
+        )
+        (s5 / "packages/b1/dist/index.js").write_text("export const b1 = 1;\n")
+        (s5 / "packages/w/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/w",
+                    "main": "dist/index.js",
+                    "dependencies": {"@x/b1": "workspace:*"},
+                }
+            )
+        )
+        (s5 / "packages/w/dist/index.js").write_text("export const w = 1;\n")
+        (s5 / "packages/x/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/x",
+                    "main": "dist/index.js",
+                    "dependencies": {"@x/w": "workspace:*"},
+                    "scripts": {"build": "tsc"},
+                }
+            )
+        )
+        (s5 / "packages/x/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+        (s5 / "apps/web/package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@x/web",
+                    "dependencies": {"@x/u": "workspace:*"},
+                    "scripts": {"start": "tsx src/index.ts"},
+                }
+            )
+        )
+        (s5 / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+        a5 = _authoring(tmp_path / f"a5_{order_name}")
+        _write_node_workspace_contract(a5)
+        with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt: cycle"):
+            author_bundle_v2(
+                source=s5, authoring=a5, job=_job(connector="auto"), output=tmp_path / f"b5_{order_name}"
+            )
+
+    # 6. Package with typings + scripts.build (no main/exports and missing typings file) compiles index.js
+    s6 = tmp_path / "s6"
+    (s6 / "apps/web/src").mkdir(parents=True)
+    (s6 / "packages/lib/src").mkdir(parents=True)
+    (s6 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (s6 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (s6 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (s6 / "packages/lib/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/lib",
+                "typings": "index.d.ts",
+                "scripts": {"build": "tsc"},
+            }
+        )
+    )
+    (s6 / "packages/lib/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "."}}))
+    (s6 / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/lib": "workspace:*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        )
+    )
+    (s6 / "apps/web/src/index.ts").write_text("console.log('ok');\n")
+    a6 = _authoring(tmp_path / "a6")
+    _write_node_workspace_contract(a6)
+    res6 = author_bundle_v2(
+        source=s6, authoring=a6, job=_job(connector="auto"), output=tmp_path / "b6"
+    )
+    agent6 = next(p for p in res6.processes if p.name == res6.runtime.control_service)
+    assert agent6.build_commands[-2:] == [
+        [*ba._SOURCE_PROCESS_WRAPPER, "packages/lib", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
+        ["python3", "-I", "-c", ba._NODE_WORKSPACE_DIST_PROBE, "packages/lib/index.js"],
+    ]

@@ -2746,14 +2746,30 @@ def _node_package_entry_targets(
     if has_module:
         raw_targets.append(manifest["module"].strip())
     if not has_exports and not has_main and not has_module:
-        # Types-only (types/typings) and config-only (no scripts.build) workspace packages
-        # intentionally have no runtime JS entrypoint and should not default to index.js.
-        has_types_only = bool(manifest.get("types") or manifest.get("typings"))
+        # Config-only packages (no scripts.build) and packages whose declared types/typings file
+        # already exists on disk have no unbuilt runtime JS entrypoint. If scripts.build is set
+        # and no committed types/typings file is present, fall back to Node's default index.js.
         scripts = manifest.get("scripts")
-        has_build_script = isinstance(scripts, dict) and isinstance(scripts.get("build"), str) and bool(
-            scripts["build"].strip()
+        has_build_script = (
+            isinstance(scripts, dict)
+            and isinstance(scripts.get("build"), str)
+            and bool(scripts["build"].strip())
         )
-        if not has_types_only and has_build_script:
+        raw_types = manifest.get("types") or manifest.get("typings")
+        has_committed_types = False
+        if isinstance(raw_types, str) and raw_types.strip():
+            types_str = raw_types.strip()
+            if "\x00" not in types_str and "\\" not in types_str:
+                types_rel = Path(types_str)
+                if not types_rel.is_absolute() and ".." not in types_rel.parts:
+                    types_cand = pkg_dir / types_rel
+                    if (
+                        not types_cand.is_symlink()
+                        and types_cand.is_file()
+                        and types_cand.resolve().is_relative_to(pkg_dir)
+                    ):
+                        has_committed_types = True
+        if has_build_script and not has_committed_types:
             raw_targets.append("index.js")
 
     targets: list[str] = []
@@ -3386,40 +3402,79 @@ def _node_workspace_compile_plan(
     if not missing_by_rel:
         return [], []
 
-    # Topological sort (dependencies before dependents), refusing any cycle involving an unbuilt package.
-    color: dict[str, int] = {}
-    stack: list[str] = []
-    topo: list[str] = []
-
-    def _dfs(node: str) -> None:
-        state = color.get(node, 0)
-        if state == 1:
-            idx = stack.index(node)
-            if any(n in missing_by_rel for n in stack[idx:]):
-                raise BundleAuthorError(
-                    f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {node}"
-                )
-            return
-        if state == 2:
-            return
-        color[node] = 1
-        stack.append(node)
+    # Order-independent cycle detection and topological ordering via Tarjan's SCC over reachable
+    # local packages (sorted for determinism regardless of package.json key order).
+    # First check if any unbuilt package reaches member_rel (forming a cycle through member).
+    for node in sorted(reachable_local):
         for dep in graph.get(node, []):
-            if dep == member_rel:
-                if node in missing_by_rel:
-                    raise BundleAuthorError(
-                        f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {member_rel}"
-                    )
-                continue
-            _dfs(dep)
-        stack.pop()
-        color[node] = 2
-        if node in missing_by_rel:
-            topo.append(node)
+            if dep == member_rel and node in missing_by_rel:
+                raise BundleAuthorError(
+                    f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {member_rel}"
+                )
 
-    for rel in reachable_local:
-        if rel in missing_by_rel and color.get(rel, 0) == 0:
-            _dfs(rel)
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    sccs: list[list[str]] = []
+
+    def _strongconnect(v: str) -> None:
+        nonlocal index_counter
+        indices[v] = index_counter
+        lowlink[v] = index_counter
+        index_counter += 1
+        tarjan_stack.append(v)
+        on_stack.add(v)
+
+        for w in sorted(graph.get(v, [])):
+            if w == member_rel:
+                continue
+            if w not in indices:
+                _strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+
+        if lowlink[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = tarjan_stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(comp)
+
+    for rel in sorted(reachable_local):
+        if rel not in indices:
+            _strongconnect(rel)
+
+    # Also catch cycles of the form member -> ... -> unbuilt -> ... -> member.
+    reachable_from_unbuilt: set[str] = set()
+    rqueue = list(missing_by_rel)
+    while rqueue:
+        cur = rqueue.pop()
+        for dep in graph.get(cur, []):
+            if dep == member_rel:
+                raise BundleAuthorError(
+                    f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {member_rel}"
+                )
+            if dep not in reachable_from_unbuilt:
+                reachable_from_unbuilt.add(dep)
+                rqueue.append(dep)
+
+    # Tarjan emits SCCs in reverse topological order (dependencies before dependents).
+    topo: list[str] = []
+    for comp in sccs:
+        has_cycle = len(comp) > 1 or (len(comp) == 1 and comp[0] in graph.get(comp[0], []))
+        if has_cycle and any(n in missing_by_rel for n in comp):
+            raise BundleAuthorError(
+                f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {sorted(comp)[0]}"
+            )
+        for node in sorted(comp):
+            if node in missing_by_rel:
+                topo.append(node)
 
     unbuilt: list[tuple[Path, str, dict[str, Any], list[str]]] = [
         (by_rel[rel][0], rel, by_rel[rel][1], missing_by_rel[rel]) for rel in topo
