@@ -4263,6 +4263,461 @@ def test_typed_postgres_seed_persists_the_accepted_source_and_world(
     assert applied and applied[0][1] is compiled
 
 
+def test_canonical_seed_retries_with_legacy_schema_visibility_on_pinned_prefix_conflict(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness import certification
+    from fi.alk.harness.compile import postgres as compiler
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR
+
+    def cart_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest="sha256:" + "d" * 64,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = cart_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = cart_model("nextval('public.cart_items_id_seq'::regclass)")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(pre_pin.model_dump_json())
+    world = WorldIR.create(source_model_fingerprint=pre_pin.fingerprint, tables=())
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    connect_kwargs: list[dict[str, Any]] = []
+    inspect_flags: list[bool] = []
+    applied = []
+
+    def fake_connect(**kwargs: Any):
+        connect_kwargs.append(kwargs)
+        return nullcontext(object())
+
+    def fake_inspect(_conn, *, include_schema_in_search_path: bool = False, **_kwargs):
+        inspect_flags.append(include_schema_in_search_path)
+        return pre_pin if include_schema_in_search_path else post_pin
+
+    monkeypatch.setitem(
+        sys.modules, "psycopg", types.SimpleNamespace(connect=fake_connect)
+    )
+    monkeypatch.setattr(schema, "inspect_postgres", fake_inspect)
+    monkeypatch.setattr(
+        compiler,
+        "apply_postgres",
+        lambda _connection, compiled: applied.append(compiled),
+    )
+
+    artifact_root = tmp_path / "artifacts"
+    pr.apply_postgres_world_ir(
+        seed / "world-ir.json",
+        port=14000,
+        dbname="baseline",
+        credentials=pr.EngineCredentials(username="harness", password="pw"),
+        source_digest=pre_pin.source_digest,
+        artifact_root=artifact_root,
+    )
+
+    assert connect_kwargs[0]["autocommit"] is True
+    assert inspect_flags == [False, True]
+    assert applied[0].source_schema_hash == pre_pin.fingerprint
+    store = certification.GenericHarnessArtifactStore(artifact_root)
+    assert store.read_source_model() == pre_pin
+
+
+def test_canonical_seed_retries_on_fingerprint_mismatch_when_source_model_has_no_tables(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness import certification
+    from fi.alk.harness.compile import postgres as compiler
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR
+
+    digest = "sha256:" + "e" * 64
+    code_only = SourceModel.create(source_digest=digest, engine="none")
+
+    def state_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest=digest,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = state_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = state_model("nextval('public.cart_items_id_seq'::regclass)")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(code_only.model_dump_json())
+    world = WorldIR.create(source_model_fingerprint=pre_pin.fingerprint, tables=())
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    inspect_flags: list[bool] = []
+    applied = []
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+
+    def fake_inspect(_conn, *, include_schema_in_search_path: bool = False, **_kwargs):
+        inspect_flags.append(include_schema_in_search_path)
+        return pre_pin if include_schema_in_search_path else post_pin
+
+    monkeypatch.setattr(schema, "inspect_postgres", fake_inspect)
+    monkeypatch.setattr(
+        compiler,
+        "apply_postgres",
+        lambda _connection, compiled: applied.append(compiled),
+    )
+
+    artifact_root = tmp_path / "artifacts"
+    pr.apply_postgres_world_ir(
+        seed / "world-ir.json",
+        port=14000,
+        dbname="baseline",
+        credentials=pr.EngineCredentials(username="harness", password="pw"),
+        source_digest=digest,
+        artifact_root=artifact_root,
+    )
+
+    assert inspect_flags == [False, True]
+    assert applied[0].source_schema_hash == pre_pin.fingerprint
+    store = certification.GenericHarnessArtifactStore(artifact_root)
+    assert store.read_source_model() == pre_pin
+
+
+def test_sqlite_seed_retries_with_legacy_schema_visibility_on_pinned_prefix_conflict(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from contextlib import nullcontext
+
+    from fi.alk.harness.compile import postgres as compiler
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_import import sqlite as sqlite_import
+    from fi.alk.harness.world_ir import WorldIR
+
+    def cart_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest="sha256:" + "f" * 64,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = cart_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = cart_model("nextval('public.cart_items_id_seq'::regclass)")
+    world_path = tmp_path / "world.sqlite"
+    with sqlite3.connect(world_path):
+        pass
+    (tmp_path / "source-model.json").write_text(pre_pin.model_dump_json())
+
+    inspect_flags: list[bool] = []
+    applied = []
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+
+    def fake_inspect(_conn, *, include_schema_in_search_path: bool = False, **_kwargs):
+        inspect_flags.append(include_schema_in_search_path)
+        return pre_pin if include_schema_in_search_path else post_pin
+
+    monkeypatch.setattr(schema, "inspect_postgres", fake_inspect)
+    monkeypatch.setattr(
+        sqlite_import,
+        "import_sqlite_world",
+        lambda _conn, src, **_k: types.SimpleNamespace(
+            world=WorldIR.create(source_model_fingerprint=src.fingerprint, tables=())
+        ),
+    )
+    monkeypatch.setattr(
+        compiler,
+        "apply_postgres",
+        lambda _connection, compiled: applied.append(compiled),
+    )
+
+    pr.apply_postgres_sqlite_world(
+        world_path,
+        port=14000,
+        dbname="baseline",
+        credentials=pr.EngineCredentials(username="harness", password="pw"),
+        source_digest=pre_pin.source_digest,
+    )
+
+    assert inspect_flags == [False, True]
+    assert applied[0].source_schema_hash == pre_pin.fingerprint
+
+
+def test_canonical_seed_does_not_retry_digest_conflict_and_preserves_drift_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR
+
+    digest = "sha256:" + "a" * 64
+    recorded = SourceModel.create(
+        source_digest=digest,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="cart_items",
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.INTEGER,
+                        native_type="bigint",
+                        nullable=False,
+                        has_default=False,
+                    ),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+    drifted = SourceModel.create(
+        source_digest=digest,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="cart_items",
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.STRING,
+                        native_type="text",
+                        nullable=False,
+                        has_default=False,
+                    ),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(recorded.model_dump_json())
+    world = WorldIR.create(source_model_fingerprint=recorded.fingerprint, tables=())
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+
+    # 1. Digest conflict never retries with schema visibility.
+    digest_flags: list[bool] = []
+    monkeypatch.setattr(
+        schema,
+        "inspect_postgres",
+        lambda _conn, *, source_digest, include_schema_in_search_path=False, **_k: (
+            digest_flags.append(include_schema_in_search_path)
+            or SourceModel.create(source_digest=source_digest, engine="postgres")
+        ),
+    )
+    with pytest.raises(pr.GenericWorldSeedError, match="source_model_digest_conflict"):
+        pr.apply_postgres_world_ir(
+            seed / "world-ir.json",
+            port=14000,
+            dbname="baseline",
+            credentials=pr.EngineCredentials(username="harness", password="pw"),
+            source_digest="b" * 64,
+        )
+    assert digest_flags == [False]
+
+    # 2. Genuine column type drift retries once, still fails closed with Pass 1's conflict.
+    drift_flags: list[bool] = []
+    monkeypatch.setattr(
+        schema,
+        "inspect_postgres",
+        lambda _conn, *, include_schema_in_search_path=False, **_k: (
+            drift_flags.append(include_schema_in_search_path) or drifted
+        ),
+    )
+    with pytest.raises(pr.GenericWorldSeedError, match="source_model_conflict") as exc:
+        pr.apply_postgres_world_ir(
+            seed / "world-ir.json",
+            port=14000,
+            dbname="baseline",
+            credentials=pr.EngineCredentials(username="harness", password="pw"),
+            source_digest=digest,
+        )
+    assert drift_flags == [False, True]
+    assert exc.value.diagnostics[0].location.table == "cart_items"
+
+
+def test_canonical_seed_surfaces_legacy_validation_error_after_fingerprint_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness import certification
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR, WorldRow, WorldTable, WorldValue
+
+    digest = "sha256:" + "1" * 64
+    code_only = SourceModel.create(source_digest=digest, engine="none")
+
+    def state_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest=digest,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = state_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = state_model("nextval('public.cart_items_id_seq'::regclass)")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(code_only.model_dump_json())
+    # Fingerprint matches pre_pin, but a row references a nonexistent column.
+    world = WorldIR.create(
+        source_model_fingerprint=pre_pin.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="cart_items",
+                rows=(
+                    WorldRow(
+                        identity="r1",
+                        values={
+                            "id": WorldValue.present(LogicalType.INTEGER, 1),
+                            "ghost": WorldValue.present(LogicalType.STRING, "x"),
+                        },
+                    ),
+                ),
+            ),
+        ),
+    )
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+    monkeypatch.setattr(
+        schema,
+        "inspect_postgres",
+        lambda _conn, *, include_schema_in_search_path=False, **_k: (
+            pre_pin if include_schema_in_search_path else post_pin
+        ),
+    )
+
+    artifact_root = tmp_path / "artifacts"
+    with pytest.raises(pr.GenericWorldSeedError) as raised:
+        pr.apply_postgres_world_ir(
+            seed / "world-ir.json",
+            port=14000,
+            dbname="baseline",
+            credentials=pr.EngineCredentials(username="harness", password="pw"),
+            source_digest=digest,
+            artifact_root=artifact_root,
+        )
+
+    codes = [item.code for item in raised.value.diagnostics]
+    assert "unknown_column" in codes
+    assert "source_model_fingerprint_mismatch" not in codes
+    store = certification.GenericHarnessArtifactStore(artifact_root)
+    assert store.read_source_model() == pre_pin
+
+
 def test_apply_seed_file_requires_provenance_for_typed_world(tmp_path: Path) -> None:
     world = tmp_path / "world.sqlite"
     world.write_bytes(b"sqlite fixture")
