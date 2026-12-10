@@ -1358,13 +1358,16 @@ class Runtime(BaseModel):
     language: str = Field(
         default="",
         description="Source language. Native process supports Python, Bun or Node. Bun needs "
-        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
-        "and that exact Bun version in the image. Node supports npm (package-lock.json with "
-        "packageManager npm@x.y.z) and pnpm (pnpm-lock.yaml, optionally inside a single "
-        "workspace package selected via runtime.workdir); yarn and bare workspace roots are "
-        "refused. Node installs without lifecycle scripts and runs on the image's Node 22 "
-        "whatever version the source asks for. Node supports node (including node --import tsx), "
-        "npx tsx, and pnpm exec tsx commands; Bun needs a command starting with bun.",
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb, "
+        "that exact Bun version in the image, and a command starting with bun. Node "
+        "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
+        "holds the package's package.json, and either that folder or its workspace root holds "
+        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); packageManager "
+        "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
+        "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
+        "whatever version the source asks for, and supports node (including node --import tsx), "
+        "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
+        "and pnpm exec tsx).",
     )
     version: str = ""
     install: str = Field(
