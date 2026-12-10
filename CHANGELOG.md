@@ -4,6 +4,44 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Path A RL episodes now enforce `step_limit` (`max(25, scenario.max_turns * 6)`) in both `BundleReleases` and
+  `LaneReleases`, and `LaneReleases` now enforces `turn_limit` (`max(1, scenario.max_turns)`) when serving a customer
+  so built-environment conversations end at `max_turns` like sealed releases. Calling a tool on the `step_limit`-th
+  step stops and auto-grades the episode (`finished=True`, `ended="step_limit"`), including when the final step
+  returns a tool refusal.
+- Build and certify-only runs now write `rl-serve.json` (unserved scenarios and pre-session tool specs) and the
+  sandbox server stamps `X-ORS-Server: alk` on handled HTTP responses.
+- Harness readiness classification (`fi.alk.harness.chat_readiness._failure_code`) and runtime dependency repair
+  (`fi.alk.harness.runtime_repair._explicit_dependency_candidate`) now handle missing Python module errors
+  (`ModuleNotFoundError` / `No module named '<mod>'`) from non-network, non-`tool_events` 5xx chat responses as
+  `chat_ingress_failed` and match them (as well as dependency-extra `install pkg[extra]` hints) against source
+  `[project.optional-dependencies]` extras with exact-over-inferred ranking and fail-closed validation.
+- `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
+  leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
+  under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
+  runtime-repair diagnostics are no longer withheld.
+- `Runtime` validation and `submit_contract` now reject `execution: "native"` paired with a non-empty
+  `runtime.dockerfile` (`runtime_selection_conflict`), and the `submit_contract` schema clarifies that
+  `runtime.dockerfile` is only for `execution=auto`.
+- LangGraph.js repositories whose `langgraph.json` declares JS/TS graphs (`.js`, `.cjs`, `.mjs`, `.jsx`,
+  `.ts`, `.cts`, `.mts`, `.tsx`) no longer fail bundle authoring with `langgraph_graph_invalid`, and
+  `langgraphjs dev` / `@langchain/langgraph-cli dev` commands are now recognized as LangGraph dev servers
+  and served through the threads and runs API.
+- The LangGraph HTTP adapter (`fi.alk.harness.langgraph_http_adapter`) now passes a fresh `context={}` to
+  `GRAPH.ainvoke()` on each turn when a compiled LangGraph graph declares a dataclass or Pydantic `BaseModel`
+  `context_schema` and accepts `context`, so those graphs receive their schema defaults instead of
+  `runtime.context=None`, while leaving other schemas (such as `TypedDict` or non-class annotations like
+  `Optional[dict]`) untouched.
+- In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
+  handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
+  the still-running world processes instead of colliding on their ports. Template-database resets
+  (`_reset_template_database`) are now serialized per `(host, port)` to prevent concurrent PostgreSQL catalog
+  updates (`tuple concurrently updated` on `REVOKE SET ON PARAMETER`) across parallel validation lanes.
+- `validate_scenario` and `accept_scenario` now reject scenarios that have only `worker:<id>` sub-goals and 0 `task`
+  sub-goals (sharing `task_sub_goal_problems`), while still allowing `as_it_was=True` restores of previously saved
+  scenarios. `SubGoal.worker` strips whitespace around the worker id, and `worker_subjects_note` and the build/scenario
+  skills guide writers to add `worker:<id>` sub-goals only for `separate` workers and grade in-process (`shared`)
+  workers with a `task` sub-goal.
 - Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
   `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
   `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in
@@ -741,6 +779,12 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   file of its own now stays in its folder instead of claiming the repository root and the environment variables
   of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
   table still counts, as does one that is empty, unreadable or too large to inspect.
+- Tool certification (`fi.alk.harness.tool_certification`) and buildability checks (`fi.alk.harness.build`)
+  now certify Google ADK `AgentTool` sub-agents as `RUNTIME_ONLY` framework tools (with or without
+  `tool_entrypoints` or `workers`), based on positive static AST evidence in
+  `fi.alk.harness.source_tool_evidence.adk_agent_tool_names` / `exposes_adk_agent_tool`: unshadowed
+  `google.adk` imports, a literal sub-agent `name=`, unique exposure across agent modules, no `def <tool>(`,
+  no `tables_read`/`tables_changed`, and no local `google/adk` package shipped in the submitted source.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

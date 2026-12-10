@@ -71,7 +71,7 @@ class SubGoal(BaseModel):
 
     @property
     def worker(self) -> str:
-        return self.subject[len("worker:") :] if self.subject.startswith("worker:") else ""
+        return self.subject[len("worker:") :].strip() if self.subject.startswith("worker:") else ""
 
     @property
     def both(self) -> bool:
@@ -329,6 +329,11 @@ CHECK_RULES = (
     "handling leaves a trace in the calls or the records (a tool that returns another person's record was called "
     "for them, a write was made for a request out of scope, a refund issued that the rules forbid) gets a check "
     "for that trace beside its criteria, verifier both, so a control that gets only that wrong fails in code. "
+    "For a browser or desktop agent with no HTTP service tools, the agent acts in-process and its "
+    "browser/desktop actions are not tool calls: never read `calls` in `check(world, calls)` "
+    "(including brittle exact-shell-string checks on in-process bash tools); verify with "
+    "`world.state()`, `surface_task` `url` (use `match: 'visited'` for navigation), `dom`, `db`, "
+    "`file` verifiers, or a `judged` rubric. "
     "`output` is pass_fail.\n"
 )
 
@@ -689,16 +694,28 @@ def catalogue_problems(
 
 
 def worker_subjects_note(contract: Any) -> str:
-    """For a tool that writes sub-goals: the contract's declared workers, each a subject its own checks take."""
-    ids = [str(one.id) for one in getattr(contract, "workers", None) or [] if str(one.id).strip()]
-    if not ids:
+    """For a tool that writes sub-goals: guide on separate (`worker:<id>`) vs shared (`task`) workers."""
+    workers = [one for one in getattr(contract, "workers", None) or [] if str(getattr(one, "id", "")).strip()]
+    if not workers:
         return ""
-    return (
-        " This agent's declared workers: "
-        + ", ".join(f"`worker:{one}`" for one in ids)
-        + ". For each one whose actions the world records, add one sub-goal with that subject checking its own work:"
-        " what it called and tried, never an outcome the world enforces for it (a refused tool, a deadline)."
-    )
+    separate_ids = [str(one.id).strip() for one in workers if getattr(one, "binding", "shared") == "separate"]
+    shared_ids = [str(one.id).strip() for one in workers if getattr(one, "binding", "shared") != "separate"]
+    parts = [" Every scenario must keep at least one `task` sub-goal."]
+    if separate_ids:
+        parts.append(
+            " Separate workers with their own channel: "
+            + ", ".join(f"`worker:{one}`" for one in separate_ids)
+            + ". Add a `worker:<id>` sub-goal only for these separate workers whose actions the world records,"
+            " checking their own work: what they called and tried, never an outcome the world enforces for them"
+            " (a refused tool, a deadline)."
+        )
+    if shared_ids:
+        parts.append(
+            " In-process (`shared`) workers: "
+            + ", ".join(f"`{one}`" for one in shared_ids)
+            + ". Do not add a `worker:<id>` sub-goal for these; grade their outcome with a `task` sub-goal instead."
+        )
+    return "".join(parts)
 
 
 def save_catalogue(catalogue: Catalogue, destination: Path) -> Path:

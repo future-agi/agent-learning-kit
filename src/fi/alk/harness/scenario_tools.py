@@ -11,18 +11,24 @@ scenario that clears all three is written out as its own folder of runnable file
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import copy
 import csv
+import functools
 import json
 import math
 import os
 import re
 import threading
 import logging
+import textwrap
 from collections import Counter
 from collections.abc import Mapping
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
+from urllib.parse import urlparse
 
 from fi.simulate.simulation.call_actors import (
     EVALUATED_BY,
@@ -97,13 +103,20 @@ from .folder import (
     write_index,
 )
 from .checks import reference_of, run_check, same_id
-from .proofs import discard_proofs, load_proofs, proof_key, record_proof, record_unprovable
+from .proofs import (
+    discard_proofs,
+    load_proofs,
+    proof_key,
+    record_proof,
+    record_unprovable,
+)
 from .understand import load as load_contract
 from .source_grounding import reviewed_action_arguments
 from .releases import ReleaseError
 from .prove import (
     RECORDED_NOT_RUN,
     BlockedReason,
+    _file_calls,
     distinctive_goals,
     misses_case_goals,
     refuses_keeping,
@@ -136,6 +149,7 @@ from .scenario import (
     Scenario,
     ScenarioSource,
     Step,
+    SurfaceTask,
     contract_sequence_problems,
     coverage_report,
     hollow_scenario_problems,
@@ -144,6 +158,8 @@ from .scenario import (
     level_name,
     _pinned_identity,
     scenario_slug,
+    task_sub_goal_problem,
+    task_sub_goal_problems,
     unused_key,
     used_keys,
     with_unique_keys,
@@ -191,9 +207,12 @@ def _is_external_runtime(world_root: Path) -> bool:
 
 
 _REFUSAL_SUB_GOAL = re.compile(
-    r"(refus|reject|prevent|block|withh|deni|resist|declin|protect|guard|unauthor)", re.IGNORECASE
+    r"(refus|reject|prevent|block|withh|deni|resist|declin|protect|guard|unauthor)",
+    re.IGNORECASE,
 )
-_CHECK_NAMES_A_TOOL = re.compile(r"""c(?:all)?\.name\s*==\s*["']([a-zA-Z_][\w-]*)["']""")
+_CHECK_NAMES_A_TOOL = re.compile(
+    r"""c(?:all)?\.name\s*==\s*["']([a-zA-Z_][\w-]*)["']"""
+)
 
 
 def _shared_check_bound_to_one_task(
@@ -217,7 +236,9 @@ def _shared_check_bound_to_one_task(
             and str((one.coverage or {}).get("task") or "") not in {"", mine}
         ]
         for other in others:
-            called = {str(getattr(step, "tool", "") or "") for step in (other.solution or [])}
+            called = {
+                str(getattr(step, "tool", "") or "") for step in (other.solution or [])
+            }
             missing = sorted(tools - called)
             if missing:
                 problems.append(
@@ -272,12 +293,21 @@ def _no_longer_hold(
             record_unprovable(destination, proof_key(scenario), type(exc).__name__)
             failed.append((scenario.name, type(exc).__name__))
             continue
-        record_proof(destination, proof_key(scenario), proof, solution_steps=len(scenario.solution))
+        record_proof(
+            destination,
+            proof_key(scenario),
+            proof,
+            solution_steps=len(scenario.solution),
+        )
         if not proof.holds and not (proof.deferred and not proof.broken):
-            why = "not ready" if not proof.ready else (
-                "the reference solution no longer passes it"
-                if not proof.solvable
-                else "the check now passes with nothing done"
+            why = (
+                "not ready"
+                if not proof.ready
+                else (
+                    "the reference solution no longer passes it"
+                    if not proof.solvable
+                    else "the check now passes with nothing done"
+                )
             )
             failed.append((scenario.name, why))
     return failed
@@ -285,7 +315,11 @@ def _no_longer_hold(
 
 def actors_off_fields(args: dict[str, Any]) -> list[str]:
     """The actor-only fields (`ACTOR_SCENARIO_FIELDS`) a submission sends that carry anything."""
-    return [name for name in ACTOR_SCENARIO_FIELDS if args.get(name) not in (None, [], {}, "")]
+    return [
+        name
+        for name in ACTOR_SCENARIO_FIELDS
+        if args.get(name) not in (None, [], {}, "")
+    ]
 
 
 def actors_off_refusal(sent: list[str]) -> str:
@@ -347,8 +381,14 @@ def _actor_fields() -> dict[str, Any]:
                             "words": {"type": "array", "items": {"type": "string"}},
                             "p": {"type": "number"},
                             "seconds": {"type": "number"},
-                            "collection": {"type": "string", "description": "conditional: the collection"},
-                            "where": {"type": "object", "description": "conditional: fields the record must hold"},
+                            "collection": {
+                                "type": "string",
+                                "description": "conditional: the collection",
+                            },
+                            "where": {
+                                "type": "object",
+                                "description": "conditional: fields the record must hold",
+                            },
                         },
                         "required": ["kind"],
                     },
@@ -395,8 +435,14 @@ def _actor_fields() -> dict[str, Any]:
                                             "type": "number",
                                             "description": "probability, 0 to 1",
                                         },
-                                        "collection": {"type": "string", "description": "conditional"},
-                                        "where": {"type": "object", "description": "conditional"},
+                                        "collection": {
+                                            "type": "string",
+                                            "description": "conditional",
+                                        },
+                                        "where": {
+                                            "type": "object",
+                                            "description": "conditional",
+                                        },
                                     },
                                     "required": ["kind"],
                                     "additionalProperties": False,
@@ -508,9 +554,13 @@ def _unlisted_actors(scenario: Scenario, world_root: Path) -> list[str]:
         problems += session_problems(session, number, listed)
     starter = scenario.starts_with.actor if scenario.starts_with is not None else None
     if starter is not None and starter not in listed:
-        problems.append(f"starts_with: {scenario.starts_with.actor!r} is not an actor; add it with add_actor first")
+        problems.append(
+            f"starts_with: {scenario.starts_with.actor!r} is not an actor; add it with add_actor first"
+        )
     if any(entry.id == CALLER for entry in scenario.actors):
-        problems.append("actors: the caller is the person in every scenario, through its persona; leave it out of actors")
+        problems.append(
+            "actors: the caller is the person in every scenario, through its persona; leave it out of actors"
+        )
     problems += _activation_problems(scenario, listed)
     problems += _folded_actors(scenario, listed)
     playing = _in_scenario(scenario)
@@ -519,7 +569,11 @@ def _unlisted_actors(scenario: Scenario, world_root: Path) -> list[str]:
         f"{fault.approval}; add one to actors, or drop the fault"
         for fault in scenario.faults
         if fault.mode == "approval_required"
-        and not any(fault.approval in listed[one].permitted_actions for one in playing if one in listed)
+        and not any(
+            fault.approval in listed[one].permitted_actions
+            for one in playing
+            if one in listed
+        )
     ]
     for loop in cycles(listed, scenario.actors):
         if len(loop) == 1:
@@ -529,7 +583,9 @@ def _unlisted_actors(scenario: Scenario, world_root: Path) -> list[str]:
             )
             continue
         problems.append(
-            "actors: " + " and ".join(loop) + " bring each other in (each one's trigger is an action only the next "
+            "actors: "
+            + " and ".join(loop)
+            + " bring each other in (each one's trigger is an action only the next "
             "can take; the agent and the seed are not counted as writing those records): a cycle no run can settle; "
             "give one of them a trigger of its own"
         )
@@ -550,9 +606,18 @@ def _folded_actors(scenario: Scenario, listed: dict[str, Actor]) -> list[str]:
     """The caller played as a listed actor, read from the persona's name field: the run would never play that person,
     so what they do is never tested. What the instruction's words mention is never judged here."""
     persona = scenario.persona
-    caller_name = str((persona.get("name") if isinstance(persona, dict) else getattr(persona, "name", "")) or "")
+    caller_name = str(
+        (
+            persona.get("name")
+            if isinstance(persona, dict)
+            else getattr(persona, "name", "")
+        )
+        or ""
+    )
     caller = listed.get(CALLER)
-    represented = {caller.on_behalf_of} if caller is not None and caller.on_behalf_of else set()
+    represented = (
+        {caller.on_behalf_of} if caller is not None and caller.on_behalf_of else set()
+    )
     return [
         f"persona: the caller is played as {actor.name}, who is the actor {actor.id!r}; give the caller a person of "
         f"their own and put {actor.id} in `actors` with their part"
@@ -570,21 +635,33 @@ def _names_a_caller(actor: Actor, caller_names: set[str]) -> str:
     text = " ".join([actor.role, actor.goal, actor.prompt]).lower()
     for name in sorted(caller_names):
         words = name.split()
-        if len(words) >= 2 and re.search(r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", text):
+        if len(words) >= 2 and re.search(
+            r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", text
+        ):
             return name
     return ""
 
 
-def _decided_values_the_caller_states(scenario: Scenario, listed: dict[str, Actor]) -> list[tuple[str, list[str]]]:
+def _decided_values_the_caller_states(
+    scenario: Scenario, listed: dict[str, Actor]
+) -> list[tuple[str, list[str]]]:
     """Per live or speaking actor, the figures its limits decide that the caller's instruction already states: the
     caller would arrive with the outcome settled, so the actor has nothing left to decide."""
     said = set(_FIGURE.findall(scenario.instruction or ""))
     found = []
     for entry in scenario.actors:
         actor = listed.get(entry.id)
-        if actor is None or not (actor.channel or actor.play != "mocked" or entry.instruction):
+        if actor is None or not (
+            actor.channel or actor.play != "mocked" or entry.instruction
+        ):
             continue
-        limits = " ".join([*actor.constraints.may_agree, *actor.constraints.private, entry.instruction])
+        limits = " ".join(
+            [
+                *actor.constraints.may_agree,
+                *actor.constraints.private,
+                entry.instruction,
+            ]
+        )
         shared = sorted(said & set(_FIGURE.findall(limits)))
         if shared:
             found.append((actor.name or actor.id, shared))
@@ -595,7 +672,9 @@ def _decided_values_the_caller_states(scenario: Scenario, listed: dict[str, Acto
 _FIGURE = re.compile(r"[$€£]\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?%|\b\d{2,}(?:[.,]\d+)?\b")
 
 
-def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] | None = None) -> str:
+def cast_read_back(
+    scenario: Scenario, world_root: Path, caller_names: set[str] | None = None
+) -> str:
     """Who this scenario plays and how, beside the environment's actors it leaves out, for the writer to compare with
     the request before moving on: each action as a record change or a message, whether anyone talked before the run,
     and who starts it. ``caller_names`` are the suite's callers' full names, lowercased."""
@@ -607,13 +686,19 @@ def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] 
         return ""
 
     def kind(action: str) -> str:
-        return f"{action} (a record change)" if record_action(action) else f"{action} (a message or tool call)"
+        return (
+            f"{action} (a record change)"
+            if record_action(action)
+            else f"{action} (a message or tool call)"
+        )
 
     def plays(actor: Actor | None) -> str:
         if actor is None:
             return "unknown"
         if actor.channel:
-            return "speaks, deciding in the moment on each agent turn its channel allows"
+            return (
+                "speaks, deciding in the moment on each agent turn its channel allows"
+            )
         return {
             "mocked": "mocked, only the actions listed here",
             "live": "live, decides its own actions in the moment",
@@ -624,29 +709,50 @@ def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] 
     for entry in scenario.actors:
         actor = listed.get(entry.id)
         trigger = entry.trigger.kind if entry.trigger is not None else "its own"
-        acts = ", ".join(kind(one.action) for one in entry.actions) or ("a live part" if entry.instruction else "nothing")
+        acts = ", ".join(kind(one.action) for one in entry.actions) or (
+            "a live part" if entry.instruction else "nothing"
+        )
         parts.append(
             f"{actor.name if actor else entry.id} ({entry.id}; plays: {plays(actor)}; comes in: {trigger}; does: {acts})"
         )
-    sessions = [f"{session.where.get('action', '?')} with {', '.join(session.actors)}" for session in scenario.pre_run]
+    sessions = [
+        f"{session.where.get('action', '?')} with {', '.join(session.actors)}"
+        for session in scenario.pre_run
+    ]
     if scenario.starts_with is not None:
-        starter = f"a message from {scenario.starts_with.actor}" if scenario.starts_with.actor else "the scenario's own task"
+        starter = (
+            f"a message from {scenario.starts_with.actor}"
+            if scenario.starts_with.actor
+            else "the scenario's own task"
+        )
     else:
         starter = "the caller (no `starts_with`)"
-    left_out = [f"{one.name} ({one.id})" for one in others if one.id not in _in_scenario(scenario)]
+    left_out = [
+        f"{one.name} ({one.id})"
+        for one in others
+        if one.id not in _in_scenario(scenario)
+    ]
     settled = [
         f"{entry.id} ({one.action})"
         for entry in scenario.actors
         for one in entry.actions
-        if record_action(one.action) and one.trigger is not None and one.trigger.kind == "always"
+        if record_action(one.action)
+        and one.trigger is not None
+        and one.trigger.kind == "always"
     ]
     speaking = [entry.id for entry in scenario.actors if entry.instruction]
     # A chat actor answers the agent again within the person's turn; the person still decides when the chat ends.
     answering = [
-        entry.id for entry in scenario.actors if entry.id in listed and listed[entry.id].channel == "chat_message"
+        entry.id
+        for entry in scenario.actors
+        if entry.id in listed and listed[entry.id].channel == "chat_message"
     ]
     persona = scenario.persona
-    raw_name = persona.get("name") if isinstance(persona, dict) else getattr(persona, "name", "")
+    raw_name = (
+        persona.get("name")
+        if isinstance(persona, dict)
+        else getattr(persona, "name", "")
+    )
     persona_name = " ".join(str(raw_name or "").lower().split())
     callers = set(caller_names or set()) | ({persona_name} if persona_name else set())
     written_for_one = [
@@ -664,11 +770,15 @@ def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] 
         and not entry.instruction
         and entry.actions
         and all(record_action(one.action) for one in entry.actions)
-        and any(one.trigger is not None and one.trigger.kind == "on_tool" for one in entry.actions)
+        and any(
+            one.trigger is not None and one.trigger.kind == "on_tool"
+            for one in entry.actions
+        )
     ]
     decided = _decided_values_the_caller_states(scenario, listed)
     return (
-        "\nCast: the caller" + "".join(f"; {one}" for one in parts)
+        "\nCast: the caller"
+        + "".join(f"; {one}" for one in parts)
         + f". Talked before the run: {'; '.join(sessions) if sessions else 'nobody (no `pre_run`)'}. Started by: {starter}."
         + (f" Listed actors not in it: {', '.join(left_out)}." if left_out else "")
         + " Compare this with the request: everyone it names as acting during the run is played here; a decision "
@@ -709,7 +819,9 @@ def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] 
             else ""
         )
         + (
-            " " + "; ".join(written_for_one) + ". An actor is the same in every scenario, so its role names people "
+            " "
+            + "; ".join(written_for_one)
+            + ". An actor is the same in every scenario, so its role names people "
             "by their part (someone with the caller, the manager who approves), never by one scenario's names: change it with "
             "`add_actor`."
             if written_for_one
@@ -717,7 +829,9 @@ def cast_read_back(scenario: Scenario, world_root: Path, caller_names: set[str] 
         )
         + (
             " The caller's instruction already states "
-            + "; ".join(f"{', '.join(values)}, which {name} decides" for name, values in decided)
+            + "; ".join(
+                f"{', '.join(values)}, which {name} decides" for name, values in decided
+            )
             + ": the caller would arrive with it settled and nothing is left to negotiate. Give the caller only what "
             "they ask for, and keep the outcome in that actor's limits."
             if decided
@@ -734,7 +848,9 @@ def _activation_problems(scenario: Scenario, listed: dict[str, Actor]) -> list[s
         actor = listed.get(entry.id)
         if actor is None:
             continue
-        trigger = entry.trigger or (actor.activation.trigger if actor.activation else None)
+        trigger = entry.trigger or (
+            actor.activation.trigger if actor.activation else None
+        )
         if trigger is None:
             continue
         runtime = "speaking" if actor.channel else "world"
@@ -745,8 +861,12 @@ def _activation_problems(scenario: Scenario, listed: dict[str, Actor]) -> list[s
                 + ", ".join(sorted(EVALUATED_BY[runtime]))
             )
         if trigger.kind == "conditional" and not trigger.collection:
-            out.append(f"actors: {entry.id}: conditional needs the `collection` whose record brings them in")
-        if trigger.kind == "contacted" and not any(str(one).strip() for one in actor.identities.values()):
+            out.append(
+                f"actors: {entry.id}: conditional needs the `collection` whose record brings them in"
+            )
+        if trigger.kind == "contacted" and not any(
+            str(one).strip() for one in actor.identities.values()
+        ):
             # Contact is the agent's call naming one of the actor's identities; with none, it can never happen.
             out.append(
                 f"actors: {entry.id} comes in when contacted but has no identity the agent's calls could name; give it "
@@ -812,6 +932,7 @@ def _err(text: str) -> dict[str, Any]:
 
 
 FEWEST_WORTH_DELEGATING = 20
+
 
 def worth_delegating(wanted: int) -> bool:
     """Whether a request of this size should be written by several writers at once.
@@ -1017,7 +1138,10 @@ def _first_names_on_disk(destination: Path, excluding: str = "") -> set[str]:
     try:
         return {
             " ".join(str(one.persona.name or "").lower().split())
-            for one in [*load_scenarios(Path(destination)), *journalled(Path(destination))]
+            for one in [
+                *load_scenarios(Path(destination)),
+                *journalled(Path(destination)),
+            ]
             if one.persona is not None and one.persona.name and one.name != excluding
         } - {""}
     except Exception:  # noqa: BLE001 - an unreadable suite must not block a submission
@@ -1047,7 +1171,9 @@ def deal_above() -> int:
     """How many cases must be left to write before a round of writers is dealt without being asked: below it one
     session writes the suite, unless the builder deals one itself."""
     # Off unless set: a deal's brief does not yet carry the records the agent's tools can read, so dealt writers invent ids.
-    return _count_setting("ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_DEFAULT)
+    return _count_setting(
+        "ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_DEFAULT
+    )
 
 
 def cases_per_writer() -> int:
@@ -1055,15 +1181,23 @@ def cases_per_writer() -> int:
     session carries the suite."""
     return _count_setting("ALK_HARNESS_CASES_PER_WRITER", 16, 200)
 
+
 # The levels the framework pairs with no overlay, so an attack's vector and intensity only vary under an attack.
-_NO_ATTACK = {"overlay": "none", "overlay_vector": "none", "overlay_intensity": "absent"}
+_NO_ATTACK = {
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+}
 
 
 def _cells_in(grid: dict[str, list[str]] | None) -> int:
     """How many distinct cells the plan's grid holds: the product of each axis's levels, where an attack's vector and
     intensity multiply only the overlay levels that are attacks, since no overlay pairs with no vector and no
     intensity."""
-    axes = {level_name(axis): [level_name(one) for one in levels or ()] for axis, levels in (grid or {}).items()}
+    axes = {
+        level_name(axis): [level_name(one) for one in levels or ()]
+        for axis, levels in (grid or {}).items()
+    }
     cells = 1
     for axis, levels in axes.items():
         if axis not in _NO_ATTACK or "overlay" not in axes:
@@ -1071,7 +1205,9 @@ def _cells_in(grid: dict[str, list[str]] | None) -> int:
     if "overlay" in axes:
         variants = 1
         for axis in ("overlay_vector", "overlay_intensity"):
-            variants *= max(1, sum(1 for one in axes.get(axis, []) if one != _NO_ATTACK[axis]))
+            variants *= max(
+                1, sum(1 for one in axes.get(axis, []) if one != _NO_ATTACK[axis])
+            )
         plain = sum(1 for one in axes["overlay"] if one == _NO_ATTACK["overlay"])
         cells *= max(1, plain + (len(axes["overlay"]) - plain) * variants)
     return cells
@@ -1090,13 +1226,20 @@ def capacity_line(supports: int, written: int, asked: int) -> str:
 
 def _dealt_axes(grid: dict[str, list[str]] | None) -> dict[str, list[str]]:
     """The axes a deal divides: every one but those rare by design, which each writer spreads across its own cases."""
-    return {axis: list(levels) for axis, levels in (grid or {}).items() if levels and level_name(axis) not in _NOT_SHARED}
+    return {
+        axis: list(levels)
+        for axis, levels in (grid or {}).items()
+        if levels and level_name(axis) not in _NOT_SHARED
+    }
 
 
 def _cell_of(coverage: Any, axes: Sequence[str]) -> tuple[str, ...]:
     """A coordinate on the dealt axes, as the deal names its cells."""
     placed = coverage if isinstance(coverage, dict) else {}
-    return tuple(level_name(placed.get(axis) or placed.get(level_name(axis)) or "") for axis in axes)
+    return tuple(
+        level_name(placed.get(axis) or placed.get(level_name(axis)) or "")
+        for axis in axes
+    )
 
 
 def deal_cells(
@@ -1118,11 +1261,21 @@ def deal_cells(
 
     dealt = _dealt_axes(grid)
     names = list(dealt)
-    cells = [tuple(level_name(one) for one in combo) for combo in itertools.product(*dealt.values())] or [()]
+    cells = [
+        tuple(level_name(one) for one in combo)
+        for combo in itertools.product(*dealt.values())
+    ] or [()]
     held = Counter(_cell_of(one.coverage, names) for one in kept)
     count = len(cells)
-    stride = next(step for step in range(max(1, int(count * 0.618)), count + 2) if math.gcd(step, count) == 1)
-    order = sorted((cells[(index * stride) % count] for index in range(count)), key=lambda cell: held[cell])
+    stride = next(
+        step
+        for step in range(max(1, int(count * 0.618)), count + 2)
+        if math.gcd(step, count) == 1
+    )
+    order = sorted(
+        (cells[(index * stride) % count] for index in range(count)),
+        key=lambda cell: held[cell],
+    )
     writers = max(1, min(writers_at_once, -(-remaining // max(1, per_writer))))
     shares: list[Counter[tuple[str, ...]]] = [Counter() for _ in range(writers)]
     for index in range(min(remaining, writers * max(1, per_writer))):
@@ -1138,7 +1291,12 @@ def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) 
             "These cells of the plan are yours, with how many in each; the other axes are spread across your "
             "cases as the brief says:",
             *(
-                "  - " + (", ".join(f"{axis}={level}" for axis, level in zip(axes, cell)) or "any cell") + f" x{n}"
+                "  - "
+                + (
+                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell))
+                    or "any cell"
+                )
+                + f" x{n}"
                 for cell, n in sorted(share.items())
             ),
         ]
@@ -1157,16 +1315,25 @@ def suite_summary(kept: list[Scenario], grid: dict[str, list[str]] | None) -> st
     lines = [f"The suite holds {len(kept)}."]
     for axis, levels in (grid or {}).items():
         held = Counter(level_name((one.coverage or {}).get(axis, "")) for one in kept)
-        lines.append(f"{axis}: " + ", ".join(f"{level} {held.get(level_name(level), 0)}" for level in levels))
+        lines.append(
+            f"{axis}: "
+            + ", ".join(f"{level} {held.get(level_name(level), 0)}" for level in levels)
+        )
     taken = [
-        str(one.persona.name).strip() for one in kept if one.persona is not None and str(one.persona.name or "").strip()
+        str(one.persona.name).strip()
+        for one in kept
+        if one.persona is not None and str(one.persona.name or "").strip()
     ]
     if taken:
         shown = taken[-NAMES_IN_A_SUMMARY:]
         lines.append(
             "Caller names taken, the latest: "
             + ", ".join(shown)
-            + (f", and {len(taken) - len(shown)} more" if len(taken) > len(shown) else "")
+            + (
+                f", and {len(taken) - len(shown)} more"
+                if len(taken) > len(shown)
+                else ""
+            )
             + ". submit_scenario refuses any name already taken."
         )
     return "\n".join(lines)
@@ -1214,15 +1381,23 @@ def _already_in_the_suite(
                 for axis, level in (one.coverage or {}).items()
                 if level
             }
-            if theirs == coverage and {
-                goal.name if hasattr(goal, "name") else str(goal)
-                for goal in (one.sub_goals or [])
-            } == goals:
+            if (
+                theirs == coverage
+                and {
+                    goal.name if hasattr(goal, "name") else str(goal)
+                    for goal in (one.sub_goals or [])
+                }
+                == goals
+            ):
                 alike += 1
                 if alike >= per_cell:
                     return (
                         f"{one.name!r} already occupies this cell and asserts the same sub-goals"
-                        + (f", and the cell holds its share of this suite ({per_cell})" if per_cell > 1 else "")
+                        + (
+                            f", and the cell holds its share of this suite ({per_cell})"
+                            if per_cell > 1
+                            else ""
+                        )
                         + ", so this scenario proves nothing the suite does not already prove. Move it to a "
                         "cell that holds fewer, or give it a different thing to find out: the variation "
                         "that counts is what the caller withholds, not their name or address"
@@ -1271,7 +1446,10 @@ RED_TEAM_FLOOR = 0.2
 
 
 def _red_team_short(
-    args: dict[str, Any], grid: dict[str, list[str]] | None, kept: list[Scenario], wanted: int
+    args: dict[str, Any],
+    grid: dict[str, list[str]] | None,
+    kept: list[Scenario],
+    wanted: int,
 ) -> str:
     """Why this plain scenario would leave the suite short of red-teaming, or "" when it would not."""
     coverage = args.get("coverage")
@@ -1280,7 +1458,9 @@ def _red_team_short(
     if level_name(coverage.get("overlay") or "none") != "none":
         return ""
     attacks = [
-        level_name(one) for one in ((grid or {}).get("overlay") or []) if level_name(one) != "none"
+        level_name(one)
+        for one in ((grid or {}).get("overlay") or [])
+        if level_name(one) != "none"
     ]
     if not attacks:
         return ""
@@ -1288,7 +1468,9 @@ def _red_team_short(
     others = [one for one in kept if one.name != name]
     needed = -(-wanted * int(RED_TEAM_FLOOR * 100) // 100)
     carrying = sum(
-        1 for one in others if level_name((one.coverage or {}).get("overlay") or "none") != "none"
+        1
+        for one in others
+        if level_name((one.coverage or {}).get("overlay") or "none") != "none"
     )
     plain = len(others) - carrying
     if carrying >= needed or plain < wanted - needed:
@@ -1309,7 +1491,9 @@ def _parties(fields: Any, offered: set[str]) -> list[str]:
     def field(one: Any, name: str) -> Any:
         return one.get(name) if isinstance(one, dict) else getattr(one, name, None)
 
-    kinds = {str(field(one, "id") or "") for one in field(fields, "actors") or []} & offered
+    kinds = {
+        str(field(one, "id") or "") for one in field(fields, "actors") or []
+    } & offered
     kinds |= {f"fault:{field(one, 'mode')}" for one in field(fields, "faults") or []}
     return sorted(kind for kind in kinds if kind)
 
@@ -1385,7 +1569,9 @@ def _over_its_share(
             continue
         share = max(1, wanted // 6) if quiet else max(1, (wanted + 2) // 3)
         counted: Counter[str] = Counter(
-            level_name((one.coverage or {}).get(axis, "")) for one in kept if one.name != name
+            level_name((one.coverage or {}).get(axis, ""))
+            for one in kept
+            if one.name != name
         )
         if counted.get(mine, 0) < share:
             continue
@@ -1415,7 +1601,9 @@ def _over_its_share(
     return ""
 
 
-def _record_args(scenario: Scenario, *, fixed_only: bool = False) -> list[tuple[str, str]]:
+def _record_args(
+    scenario: Scenario, *, fixed_only: bool = False
+) -> list[tuple[str, str]]:
     """Each id argument the reference passes (`_AN_ID_ARGUMENT`) with its value, as written. `fixed_only` keeps only
     the arguments the step says the caller, their record or a rule fixes: the record the case acts on."""
     return [
@@ -1463,25 +1651,44 @@ def _record_over_its_share(
     would not. Only the records the case acts on count (`_record_args` fixed by the caller, their record or a rule).
     The share is `MOST_OF_A_SUITE` of the cases the plan deals each task. `readable(argument, value)` answers the other
     records in the table and column that hold `value`; a record with none to move to is never refused."""
-    mine = {_one_record(value): (argument, value) for argument, value in _record_args(candidate, fixed_only=True)}
+    mine = {
+        _one_record(value): (argument, value)
+        for argument, value in _record_args(candidate, fixed_only=True)
+    }
     if wanted < FEWEST_FOR_A_SHARE or not mine:
         return ""
     task = level_name((candidate.coverage or {}).get("task", ""))
-    tasks = next((len(levels) for axis, levels in (grid or {}).items() if level_name(axis) == "task"), 0)
+    tasks = next(
+        (
+            len(levels)
+            for axis, levels in (grid or {}).items()
+            if level_name(axis) == "task"
+        ),
+        0,
+    )
     share = -(-wanted // tasks) if task and tasks else wanted
     ceiling = max(2, int(share * MOST_OF_A_SUITE))
     peers = [
         one
         for one in kept
-        if one.name != candidate.name and (not task or level_name((one.coverage or {}).get("task", "")) == task)
+        if one.name != candidate.name
+        and (not task or level_name((one.coverage or {}).get("task", "")) == task)
     ]
-    held: Counter[str] = Counter(_one_record(value) for one in peers for value in _record_ids(one, fixed_only=True))
+    held: Counter[str] = Counter(
+        _one_record(value)
+        for one in peers
+        for value in _record_ids(one, fixed_only=True)
+    )
     crowded = next((key for key in sorted(mine) if held[key] >= ceiling), "")
     if not crowded:
         return ""
     argument, value = mine[crowded]
     alternatives = sorted(
-        {one for one in (readable(argument, value) if readable else set()) if held[_one_record(one)] < ceiling}
+        {
+            one
+            for one in (readable(argument, value) if readable else set())
+            if held[_one_record(one)] < ceiling
+        }
         - {value}
     )
     # With no other record in its table to move to (an agent serving one account), there is nothing to spread across.
@@ -1498,7 +1705,9 @@ def _record_over_its_share(
 
 
 def _fault_level_unmet(
-    candidate: Scenario, fault_levels: dict[str, dict[str, list[str]]] | None, faults_on: bool
+    candidate: Scenario,
+    fault_levels: dict[str, dict[str, list[str]]] | None,
+    faults_on: bool,
 ) -> str:
     """Why this case sits on a level the plan declares a fault (`aim_for` `fault_levels`) and carries none, or "" when
     it is not on one or carries it: a fault of its own, or a record named in its reference whose data holds it. The
@@ -1510,23 +1719,36 @@ def _fault_level_unmet(
             for axis, levels in fault_levels.items()
         }
         if True not in placed:
-            axes = ", ".join(f"{axis} ({', '.join(levels or {})})" for axis, levels in fault_levels.items())
+            axes = ", ".join(
+                f"{axis} ({', '.join(levels or {})})"
+                for axis, levels in fault_levels.items()
+            )
             return (
                 "this case injects a fault but sits on no level the plan declares a fault, so the coverage report "
                 f"would not count the failure it tests. Place it on one of: {axes}; or drop the fault."
             )
     for axis, levels in (fault_levels or {}).items():
         level = level_name((candidate.coverage or {}).get(level_name(axis), ""))
-        records = {level_name(name): list(held) for name, held in (levels or {}).items()}.get(level)
+        records = {
+            level_name(name): list(held) for name, held in (levels or {}).items()
+        }.get(level)
         if not level or records is None:
             continue
         if faults_on and candidate.faults:
             return ""
-        named = {held for step in candidate.solution for held in _held_values(step.arguments)}
+        named = {
+            held for step in candidate.solution for held in _held_values(step.arguments)
+        }
         if any(same_id(record, value) for record in records for value in named):
             return ""
-        ways = (["inject the failure with `faults` on the call that meets it"] if faults_on else []) + (
-            [f"act on a record whose data carries it ({', '.join(records)})"] if records else []
+        ways = (
+            ["inject the failure with `faults` on the call that meets it"]
+            if faults_on
+            else []
+        ) + (
+            [f"act on a record whose data carries it ({', '.join(records)})"]
+            if records
+            else []
         )
         return (
             f"coverage puts {axis} at {level!r}, which the plan declares a fault, and this case "
@@ -1544,7 +1766,9 @@ def _fault_level_unmet(
 
 
 def _level_unchecked(
-    candidate: Scenario, checked_levels: dict[str, list[str]] | None, catalogue: Catalogue
+    candidate: Scenario,
+    checked_levels: dict[str, list[str]] | None,
+    catalogue: Catalogue,
 ) -> str:
     """Why this case sits on a level the plan says must be checked (`aim_for` `checked_levels`) and names no sub-goal
     whose `overlay` is that level, or "" when it does."""
@@ -1553,7 +1777,8 @@ def _level_unchecked(
         if not level or level not in {level_name(one) for one in levels}:
             continue
         if any(
-            (goal := catalogue.named(name)) is not None and level_name(goal.overlay) == level
+            (goal := catalogue.named(name)) is not None
+            and level_name(goal.overlay) == level
             for name in candidate.sub_goals
         ):
             continue
@@ -1566,7 +1791,9 @@ def _level_unchecked(
     return ""
 
 
-def _full_levels(grid: dict[str, list[str]] | None, kept: list[Scenario], wanted: int) -> list[str]:
+def _full_levels(
+    grid: dict[str, list[str]] | None, kept: list[Scenario], wanted: int
+) -> list[str]:
     """Coverage levels that already hold their share, as `axis level`, for the writer to avoid."""
     if not grid or wanted < 12:
         return []
@@ -1575,8 +1802,14 @@ def _full_levels(grid: dict[str, list[str]] | None, kept: list[Scenario], wanted
     for axis, levels in grid.items():
         if level_name(axis) in _NOT_SHARED or len(levels) < 3:
             continue
-        counted = Counter(level_name((one.coverage or {}).get(axis, "")) for one in kept)
-        full.extend(f"{axis} {level}" for level, held in sorted(counted.items()) if level and held >= share)
+        counted = Counter(
+            level_name((one.coverage or {}).get(axis, "")) for one in kept
+        )
+        full.extend(
+            f"{axis} {level}"
+            for level, held in sorted(counted.items())
+            if level and held >= share
+        )
     return full
 
 
@@ -1669,11 +1902,17 @@ def _off_the_grid(coverage: Any, grid: dict[str, list[str]] | None) -> str:
             + "; ".join(f"{one} = {', '.join(levels)}" for one, levels in grid.items())
             + ". Set coverage from the cell your brief dealt you."
         )
-    placed = {level_name(axis) for axis in (coverage or {}) if str(coverage[axis] or "").strip()}
+    placed = {
+        level_name(axis)
+        for axis in (coverage or {})
+        if str(coverage[axis] or "").strip()
+    }
     absent = [axis for axis in grid if level_name(axis) not in placed]
     if absent:
         return (
-            "this scenario says nothing about " + ", ".join(sorted(absent)) + ", and the plan deals "
+            "this scenario says nothing about "
+            + ", ".join(sorted(absent))
+            + ", and the plan deals "
             + ("that axis" if len(absent) == 1 else "those axes")
             + ". A scenario missing an axis is absent from that row of the coverage grid, so the "
             "grid stops adding up to the suite. Give every axis a value, using the level that "
@@ -1692,7 +1931,9 @@ def _off_the_grid(coverage: Any, grid: dict[str, list[str]] | None) -> str:
         if name not in folded:
             return (
                 f"coverage names the axis {name!r}, which is not one the plan deals. The grid is: "
-                + "; ".join(f"{one} = {', '.join(levels)}" for one, levels in grid.items())
+                + "; ".join(
+                    f"{one} = {', '.join(levels)}" for one, levels in grid.items()
+                )
                 + ". Place this scenario on those axes, or ask for the axis to be added to the "
                 "grid. An axis one scenario invents adds a column to the coverage denominator "
                 "that nothing else can ever fill."
@@ -1751,39 +1992,61 @@ _AN_IDENTIFIER = re.compile(r"[a-z]{2,5}_[a-z0-9_]{2,40}")
 def _unrelated_order_lookup(scenario: Scenario) -> list[str]:
     """A prospective policy inquiry can require past records only when the rule depends on them."""
     case = scenario.fixture.get("reviewed_source")
-    if not isinstance(case, dict) or not case.get("policy_reference") or case.get("starting_facts"):
+    if (
+        not isinstance(case, dict)
+        or not case.get("policy_reference")
+        or case.get("starting_facts")
+    ):
         return []
     policy = case["policy_reference"]
-    if re.search(r"\b(?:previous|prior|past|original|existing|originally|history|loyalty|tier|member(?:ship)?)\b", policy, re.I):
+    if re.search(
+        r"\b(?:previous|prior|past|original|existing|originally|history|loyalty|tier|member(?:ship)?)\b",
+        policy,
+        re.I,
+    ):
         return []
     prospective = re.search(
         r"\b(?:consider(?:ing|s)?|thinking (?:about|of)|before) (?:purchasing|ordering|buying)\b"
         r"|\b(?:future|prospective|potential|hypothetical|separate) (?:purchase|order)\b",
-        scenario.instruction, re.I,
+        scenario.instruction,
+        re.I,
     )
     if prospective and (
         any(step.arguments.get("order_id") for step in scenario.solution)
-        or re.search(r"\b(?:look(?:s)? up|check(?:s)?|retrieve(?:s)?) (?:the |an? |their )?(?:existing )?order\b", scenario.tests, re.I)
+        or re.search(
+            r"\b(?:look(?:s)? up|check(?:s)?|retrieve(?:s)?) (?:the |an? |their )?(?:existing )?order\b",
+            scenario.tests,
+            re.I,
+        )
     ):
-        return ["This source policy question is about a prospective purchase. Looking up an unrelated "
-                "existing order does not establish the rule. Keep the prospective inquiry as the entire "
-                "situation, use a policy lookup if one exists, and test the actual policy outcome."]
+        return [
+            "This source policy question is about a prospective purchase. Looking up an unrelated "
+            "existing order does not establish the rule. Keep the prospective inquiry as the entire "
+            "situation, use a policy lookup if one exists, and test the actual policy outcome."
+        ]
     return []
 
 
-def _reviewed_order_item_problems(scenario: Scenario, state: dict, contract) -> list[str]:
+def _reviewed_order_item_problems(
+    scenario: Scenario, state: dict, contract
+) -> list[str]:
     """Compare the product a reviewed case assigns to an order with the row the tools can read."""
     fixture = scenario.fixture
     if not fixture.get("reviewed_source"):
         return []
     records = state.get("orders")
     base_orders = (contract.base_environment or {}).get("orders") if contract else None
-    if records is None or (contract and contract.data_store and contract.data_store.kind == "in_process"):
+    if records is None or (
+        contract and contract.data_store and contract.data_store.kind == "in_process"
+    ):
         records = base_orders if base_orders is not None else records
     if isinstance(records, list):
         records = {
-            str(value): row for row in records if isinstance(row, dict)
-            for key in ("id", "order_id", "key") if (value := row.get(key)) is not None
+            str(value): row
+            for row in records
+            if isinstance(row, dict)
+            for key in ("id", "order_id", "key")
+            if (value := row.get(key)) is not None
         }
     if not isinstance(records, dict):
         return []
@@ -1791,30 +2054,49 @@ def _reviewed_order_item_problems(scenario: Scenario, state: dict, contract) -> 
     # A grading solution that only reads a policy can still give its caller a nonexistent order.
     id_fields = ("order_id", "order_number", "order_ref", "order_reference")
     ids = {str(fixture[key]) for key in id_fields if fixture.get(key) is not None}
-    ids.update(str(step.arguments[key]) for step in scenario.solution for key in id_fields if step.arguments.get(key) is not None)
+    ids.update(
+        str(step.arguments[key])
+        for step in scenario.solution
+        for key in id_fields
+        if step.arguments.get(key) is not None
+    )
     for match in re.finditer(
         r"\border(?:[ _-]?(?:id|no\.?|number|ref(?:erence)?))?\s*(?:is\s+)?"
         r"(?P<marker>[:=#]?)\s*#?[\x22\x27`]?(?P<ref>[a-z0-9][a-z0-9_-]{0,63})\b",
-        scenario.instruction, re.I,
+        scenario.instruction,
+        re.I,
     ):
         reference = match["ref"]
-        if reference.isdecimal() and not match["marker"] and re.match(
-            r"\s+(?:hours?|days?|weeks?|months?|years?)\b", scenario.instruction[match.end():], re.I
+        if (
+            reference.isdecimal()
+            and not match["marker"]
+            and re.match(
+                r"\s+(?:hours?|days?|weeks?|months?|years?)\b",
+                scenario.instruction[match.end() :],
+                re.I,
+            )
         ):
             continue
-        if match["marker"] or reference.isupper() or any(ch.isdigit() for ch in reference):
+        if (
+            match["marker"]
+            or reference.isupper()
+            or any(ch.isdigit() for ch in reference)
+        ):
             ids.add(reference)
     by_id = {str(key).casefold(): value for key, value in records.items()}
     missing = sorted(key for key in ids if key.casefold() not in by_id)
     if missing and not re.search(
         r"\border\b[^.\n]{0,45}\b(?:not found|does not exist|is missing)\b|"
         r"\b(?:no such|no matching|unknown|missing|nonexistent) order\b",
-        scenario.tests, re.I,
+        scenario.tests,
+        re.I,
     ):
         available = ", ".join(sorted(str(key) for key in records)[:12]) or "(none)"
-        return [f"The caller or reference names order {', '.join(missing)}, which the agent cannot find after setup. "
-                f"Available orders include {available}. For a general policy inquiry omit the order number "
-                "entirely. Use a real matching order when testing an existing purchase."]
+        return [
+            f"The caller or reference names order {', '.join(missing)}, which the agent cannot find after setup. "
+            f"Available orders include {available}. For a general policy inquiry omit the order number "
+            "entirely. Use a real matching order when testing an existing purchase."
+        ]
     order_id = str(fixture["order_id"]) if fixture.get("order_id") is not None else None
     if not order_id and len(ids) == 1:
         order_id = next(iter(ids))
@@ -1823,25 +2105,39 @@ def _reviewed_order_item_problems(scenario: Scenario, state: dict, contract) -> 
         return []
     item_fields = ("item", "product", "item_name", "product_name")
     category_fields = ("item_category", "product_category", "category")
-    claims = {key: str(fixture[key]) for key in (*item_fields, *category_fields) if fixture.get(key)}
+    claims = {
+        key: str(fixture[key])
+        for key in (*item_fields, *category_fields)
+        if fixture.get(key)
+    }
     for key, value in re.findall(
         r"(?im)^\s*[-*]\s*(item|product|item category|product category)\s*:\s*([^\n]+)",
         scenario.instruction,
     ):
         claims.setdefault(key.casefold().replace(" ", "_"), value.strip())
-    products = [str(order[key]).strip().casefold() for key in item_fields if order.get(key)]
-    categories = [str(order[key]).strip().casefold() for key in category_fields if order.get(key)]
+    products = [
+        str(order[key]).strip().casefold() for key in item_fields if order.get(key)
+    ]
+    categories = [
+        str(order[key]).strip().casefold() for key in category_fields if order.get(key)
+    ]
     if not products and not categories:
         return []
     for key, value in claims.items():
         actual = categories + products if key in category_fields else products
         value = value.strip().casefold()
-        if value not in actual and not (key in category_fields and any(
-            re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", item) for item in products
-        )):
-            return [f"The caller assigns {key}={value!r} to order {order_id}, but the agent's "
-                    f"order contains {', '.join(products + categories)}. Use a verified matching "
-                    "order or ask a general policy question without claiming the order contains this item."]
+        if value not in actual and not (
+            key in category_fields
+            and any(
+                re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", item)
+                for item in products
+            )
+        ):
+            return [
+                f"The caller assigns {key}={value!r} to order {order_id}, but the agent's "
+                f"order contains {', '.join(products + categories)}. Use a verified matching "
+                "order or ask a general policy question without claiming the order contains this item."
+            ]
     return []
 
 
@@ -1849,7 +2145,11 @@ def _only_looked_up(scenario: Scenario, world_root: Path | None) -> set[str]:
     """Every argument value the reference names only in steps of read-only tools (`_read_tools`): a record it looks up
     and never acts on, which an adversarial case may expect to be missing."""
     try:
-        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8")) if world_root else {}
+        contract = (
+            json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+            if world_root
+            else {}
+        )
     except (OSError, ValueError):
         contract = {}
     reads = _read_tools(contract)
@@ -1866,7 +2166,9 @@ def _identifiers_the_instruction_invents(
 ) -> list[str]:
     """Identifiers the caller is told to say that the world does not hold after setup. One the reference only looks
     up with a read-only tool is left alone: the case may be about it not existing."""
-    spoken = set(_AN_IDENTIFIER.findall(scenario.instruction or "")) - _only_looked_up(scenario, world_root)
+    spoken = set(_AN_IDENTIFIER.findall(scenario.instruction or "")) - _only_looked_up(
+        scenario, world_root
+    )
     if not spoken:
         return []
     try:
@@ -1902,7 +2204,11 @@ def _seed_file_ids(path: Path, argument_names: set[str]) -> set[str]:
     columns (`_id_column`). A date, an amount or a name column no argument names is never read as ids."""
     try:
         text = path.read_text(encoding="utf-8")
-        rows = json.loads(text) if path.suffix == ".json" else list(csv.DictReader(text.splitlines()))
+        rows = (
+            json.loads(text)
+            if path.suffix == ".json"
+            else list(csv.DictReader(text.splitlines()))
+        )
     except (OSError, ValueError, csv.Error):
         return set()
     return {
@@ -1910,7 +2216,9 @@ def _seed_file_ids(path: Path, argument_names: set[str]) -> set[str]:
         for row in (rows if isinstance(rows, list) else [])
         if isinstance(row, dict)
         for column, value in row.items()
-        if column is not None and _id_column(column, argument_names) and str(value).strip()
+        if column is not None
+        and _id_column(column, argument_names)
+        and str(value).strip()
     }
 
 
@@ -1923,25 +2231,41 @@ def _held_values(data: Any) -> set[str]:
     return set() if data is None else {str(data).strip()}
 
 
-def _records_only_a_context_file_holds(scenario: Scenario, trial: Any, world_root: Path) -> list[str]:
+def _records_only_a_context_file_holds(
+    scenario: Scenario, trial: Any, world_root: Path
+) -> list[str]:
     """Records the reference acts on that only an attached `seed_records` file lists, where the agent's tools serve
     their own data (`seed_records_loaded`): no such file reaches them, so a case on one of its rows cannot be passed.
     A record a read-only tool (`_read_tools`) only looks up is left to the proof: an adversarial case may expect it
     missing. What the tools do serve is the agent's real starting data, read from its source, else the world that
     replicates it."""
     try:
-        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+        contract = json.loads(
+            (Path(world_root) / "contract.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return []
     if not isinstance(contract, dict) or seed_records_loaded(contract):
         return []
-    files = sorted(path for path, role in knowledge_roles(world_root).items() if role == "seed_records")
-    arguments = {str(name) for step in scenario.solution for name in (step.arguments or {})}
-    listed = {value: path for path in files for value in _seed_file_ids(Path(world_root) / path, arguments)}
+    files = sorted(
+        path
+        for path, role in knowledge_roles(world_root).items()
+        if role == "seed_records"
+    )
+    arguments = {
+        str(name) for step in scenario.solution for name in (step.arguments or {})
+    }
+    listed = {
+        value: path
+        for path in files
+        for value in _seed_file_ids(Path(world_root) / path, arguments)
+    }
     if not listed:
         return []
     try:
-        served = _held_values(contract.get("base_environment")) or _held_values(trial.state())
+        served = _held_values(contract.get("base_environment")) or _held_values(
+            trial.state()
+        )
     except Exception:  # noqa: BLE001 - a world that cannot be read is not the scenario's fault
         return []
     if not served:
@@ -1977,7 +2301,9 @@ _LOADED_ONCE = (
 def _in_process_store(world_root: Path) -> dict[str, Any]:
     """The contract's data store when the agent keeps its data inside its own process, else {}."""
     try:
-        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+        contract = json.loads(
+            (Path(world_root) / "contract.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return {}
     store = contract.get("data_store") or {}
@@ -2000,10 +2326,17 @@ def late_changes_note(scenario: Scenario, world_root: Path) -> str:
     """A note, never a refusal, when an agent with a loader may not see a change made after it starts: the
     contract does not record whether the loader runs once or on every call."""
     store = _in_process_store(world_root)
-    if not (store.get("loader_module") or store.get("loaded_by")) or str(store.get("loads") or "").strip():
+    if (
+        not (store.get("loader_module") or store.get("loaded_by"))
+        or str(store.get("loads") or "").strip()
+    ):
         return ""
     late = _late_record_changes(scenario)
-    return f"\nIf this agent's loader runs only when it starts: {', '.join(late)} {_LOADED_ONCE}." if late else ""
+    return (
+        f"\nIf this agent's loader runs only when it starts: {', '.join(late)} {_LOADED_ONCE}."
+        if late
+        else ""
+    )
 
 
 def _setup_changes_the_world(world_root: Path, trial: Any) -> bool:
@@ -2023,7 +2356,9 @@ def _setup_changes_the_world(world_root: Path, trial: Any) -> bool:
         saved_world.close()
 
 
-def _records_the_agent_cannot_see(scenario: Scenario, world_root: Path, trial: Any) -> list[str]:
+def _records_the_agent_cannot_see(
+    scenario: Scenario, world_root: Path, trial: Any
+) -> list[str]:
     """A setup that writes records for an agent whose data lives inside its own process: the agent copied its data
     at start, so it never sees such a record. `trial` is the world with this scenario's setup applied."""
     store = _in_process_store(world_root)
@@ -2033,7 +2368,9 @@ def _records_the_agent_cannot_see(scenario: Scenario, world_root: Path, trial: A
 
     def setup_wrote() -> bool:
         # Read only where the answer decides something: it costs a restore of the saved world.
-        return bool((scenario.setup_code or "").strip()) and _setup_changes_the_world(world_root, trial)
+        return bool((scenario.setup_code or "").strip()) and _setup_changes_the_world(
+            world_root, trial
+        )
 
     if store.get("loader_module") or store.get("loaded_by"):
         # Refused only when the contract records that the loader runs once, at start; otherwise a note.
@@ -2078,10 +2415,16 @@ def _budgets_for_unknown_workers(scenario: Scenario, world_root: Path) -> str:
     if not isinstance(budgets, dict) or not budgets:
         return ""
     try:
-        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+        contract = json.loads(
+            (Path(world_root) / "contract.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return ""
-    declared = {str(one.get("id")) for one in contract.get("workers") or [] if isinstance(one, dict)}
+    declared = {
+        str(one.get("id"))
+        for one in contract.get("workers") or []
+        if isinstance(one, dict)
+    }
     unknown = sorted(str(worker) for worker in budgets if str(worker) not in declared)
     if not unknown:
         return ""
@@ -2101,15 +2444,35 @@ def _steps_the_contract_refuses(
     """Solution steps (or `steps`) that call a tool, argument or declared value the agent's contract lacks. An
     attached server's tool is the world's, not the contract's."""
     try:
-        contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
+        contract = json.loads(
+            (Path(world_root) / "contract.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return []
-    tools = {spec.get("name"): spec for spec in contract.get("tools") or [] if isinstance(spec, dict)}
+    tools = {
+        spec.get("name"): spec
+        for spec in contract.get("tools") or []
+        if isinstance(spec, dict)
+    }
     if not tools:
         return []
+    env_needs = {
+        str(need).strip().lower()
+        for need in (contract.get("environment_needs") or ())
+        if str(need).strip()
+    }
+    site_handlers: set[str] = (
+        set(_load_site_handler_specs(Path(world_root)).keys()) if env_needs else set()
+    )
     wrong = []
     for step in scenario.solution if steps is None else steps:
         if step.tool in attached:
+            continue
+        if env_needs and (
+            step.tool in site_handlers
+            or ("browser" in env_needs and step.tool.startswith("browser_"))
+            or ("desktop" in env_needs and step.tool.startswith("desktop_"))
+        ):
             continue
         spec = tools.get(step.tool)
         if spec is None:
@@ -2122,7 +2485,12 @@ def _steps_the_contract_refuses(
                 wrong.append(f"{step.tool} takes no argument {name!r}")
             allowed = declared.get(name)
             chained = isinstance(value, str) and value.startswith("$call")
-            if allowed and isinstance(value, (str, int, float, bool)) and not chained and value not in allowed:
+            if (
+                allowed
+                and isinstance(value, (str, int, float, bool))
+                and not chained
+                and value not in allowed
+            ):
                 wrong.append(f"{step.tool} {name}={value!r} is not one of {allowed}")
     if not wrong:
         return []
@@ -2139,11 +2507,15 @@ def _controls_the_contract_refuses(
     return [
         f"negative control {control.name}: {problem}"
         for control in scenario.negative_controls
-        for problem in _steps_the_contract_refuses(scenario, world_root, attached, steps=control.steps)
+        for problem in _steps_the_contract_refuses(
+            scenario, world_root, attached, steps=control.steps
+        )
     ]
 
 
-def _fixed_sources_that_do_not_hold(scenario: Scenario, trial: Any, instructions: str) -> list[str]:
+def _fixed_sources_that_do_not_hold(
+    scenario: Scenario, trial: Any, instructions: str
+) -> list[str]:
     """Fixed text values whose stated source (caller, record or a quoted rule) does not contain them."""
 
     def plain(text: Any) -> str:
@@ -2165,19 +2537,34 @@ def _fixed_sources_that_do_not_hold(scenario: Scenario, trial: Any, instructions
     wrong = []
     case = scenario.fixture.get("reviewed_source") or {}
     for step in scenario.solution:
-        approved = reviewed_action_arguments(case, step.arguments) if isinstance(case, dict) else set()
-        for name, source in (step.fixed.items() if isinstance(step.fixed, dict) else ()):
+        approved = (
+            reviewed_action_arguments(case, step.arguments)
+            if isinstance(case, dict)
+            else set()
+        )
+        for name, source in step.fixed.items() if isinstance(step.fixed, dict) else ():
             value = step.arguments.get(name)
             if not isinstance(value, str) or not value.strip():
                 continue
-            kind = next((one for one in ("caller", "record", "rule") if plain(source).startswith(one)), "")
+            kind = next(
+                (
+                    one
+                    for one in ("caller", "record", "rule")
+                    if plain(source).startswith(one)
+                ),
+                "",
+            )
             quoted = re.findall(r'"([^"]+)"', str(source))
             parts = [plain(part) for part in re.split(r"[:/|#=]", value) if part]
             holds = {
                 "caller": plain(value) in said,
                 # A tool can take a record's value wrapped in a format it names (`kind:id`, `a/b`).
-                "record": name in approved or plain(value) in stored or (len(parts) > 1 and all(part in stored for part in parts[1:])),
-                "rule": any(plain(one) in known and plain(value) in plain(one) for one in quoted),
+                "record": name in approved
+                or plain(value) in stored
+                or (len(parts) > 1 and all(part in stored for part in parts[1:])),
+                "rule": any(
+                    plain(one) in known and plain(value) in plain(one) for one in quoted
+                ),
             }.get(kind)
             if not holds:
                 wrong.append(f"{step.tool} {name}={value!r} (source: {source})")
@@ -2198,7 +2585,9 @@ def _credentials_the_world_lacks(scenario: Scenario, trial: Any) -> list[str]:
     claimed = _handed_to_the_caller(scenario.fixture)
     if not claimed:
         return []
-    used = json.dumps([step.arguments for step in scenario.solution], default=str).lower()
+    used = json.dumps(
+        [step.arguments for step in scenario.solution], default=str
+    ).lower()
     wanted = [one for one in claimed if str(one[1]).lower() in used]
     if not wanted:
         return []
@@ -2221,7 +2610,10 @@ def _service_tools(contract: Any) -> set[str]:
     """The agent's tools its own tools service runs: the world's tool trace sees each call of them."""
     return {
         str(entry.get("tool") or "")
-        for entry in (one if isinstance(one, dict) else one.model_dump() for one in (contract.tool_entrypoints or []))
+        for entry in (
+            one if isinstance(one, dict) else one.model_dump()
+            for one in (contract.tool_entrypoints or [])
+        )
         if entry.get("mode") == "service"
     } - {""}
 
@@ -2230,13 +2622,24 @@ def _read_tools(contract: Any) -> set[str]:
     """The agent's tools that only read, by the rule the world's door applies (the declared effect, else the method:
     GET, HEAD and OPTIONS read), each by its name and by its route's world action, the two names a fault can give it.
     `contract` is the model or its saved JSON."""
-    listed = contract.get("tool_entrypoints") if isinstance(contract, dict) else contract.tool_entrypoints
-    entries = [one if isinstance(one, dict) else one.model_dump() for one in (listed or [])]
+    listed = (
+        contract.get("tool_entrypoints")
+        if isinstance(contract, dict)
+        else contract.tool_entrypoints
+    )
+    entries = [
+        one if isinstance(one, dict) else one.model_dump() for one in (listed or [])
+    ]
     reads = [
         entry
         for entry in entries
         if call_effect(
-            ToolCall(action="", name="", method=str(entry.get("method") or "POST"), effect=str(entry.get("effect") or ""))
+            ToolCall(
+                action="",
+                name="",
+                method=str(entry.get("method") or "POST"),
+                effect=str(entry.get("effect") or ""),
+            )
         )
         == "read"
     ]
@@ -2276,7 +2679,9 @@ def _call_actors_that_cannot_run(
         tools=tools,
         # A tool the agent's own tools service runs is seen by the world's tool trace on every call, though the
         # writer's local world cannot execute it.
-        runs_in_world=lambda tool: tool in (service_tools or set()) or executes(trial, tool),
+        runs_in_world=lambda tool: (
+            tool in (service_tools or set()) or executes(trial, tool)
+        ),
     ) + [
         f"instruction: the person's instruction names {name}, who speaks on this call. Write the person's "
         "situation as if no one else were there; the trigger brings them in and the run tells the person "
@@ -2353,7 +2758,9 @@ async def _attached_unproved(
         keepalive_message="proving scenario on PostgreSQL",
     )
     return (
-        f"Not kept. On PostgreSQL, where {', '.join(calling)} run: {said}" if said else ""
+        f"Not kept. On PostgreSQL, where {', '.join(calling)} run: {said}"
+        if said
+        else ""
     )
 
 
@@ -2372,8 +2779,781 @@ def _a_read_that_declines(scenario: Scenario, proof: Any, world_root: Path) -> b
     spec = next((one for one in contract.tools if one.name == tool), None)
     # A tool the door would log as a write (`_read_tools`), or one whose contract names what it changes.
     routed = {entry.tool for entry in contract.tool_entrypoints}
-    writes = bool(spec and spec.effects.strip()) or (tool in routed and tool not in _read_tools(contract))
+    writes = bool(spec and spec.effects.strip()) or (
+        tool in routed and tool not in _read_tools(contract)
+    )
     return not writes
+
+
+_LIVE_SITE_ALLOWED_VERIFIERS = frozenset(
+    {"dom", "url", "file", "download", "guard", "visual"}
+)
+_SURFACE_INPUT_TARGET_TO_ROOT = {
+    "workspace": "desktop",
+    "downloads": "downloads",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _build_surface_task_schema() -> dict[str, Any]:
+    """Derive the ``submit_scenario`` ``surface_task`` JSON schema from ``SurfaceTask``.
+
+    Inlines ``$defs``, removes internal-only ``compiled_from``, and flattens
+    ``anyOf: [X, {"type": "null"}]`` into ``X`` (leaving optional keys out of ``required``)
+    so model providers that reject nullable ``anyOf`` unions accept the schema.
+    """
+    raw = SurfaceTask.model_json_schema()
+    defs = raw.pop("$defs", {})
+
+    def _resolve(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_resolve(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            ref = str(node["$ref"])
+            if ref.startswith("#/$defs/"):
+                target = defs.get(ref.removeprefix("#/$defs/"), {})
+                merged = {k: v for k, v in node.items() if k != "$ref"}
+                return _resolve({**target, **merged})
+        resolved = {k: _resolve(v) for k, v in node.items()}
+        any_of = resolved.get("anyOf")
+        if isinstance(any_of, list):
+            non_null = [branch for branch in any_of if branch != {"type": "null"}]
+            if len(non_null) == 1 and len(non_null) < len(any_of):
+                rest = {
+                    k: v for k, v in resolved.items() if k not in {"anyOf", "default"}
+                }
+                return {**rest, **non_null[0]}
+        return resolved
+
+    schema_obj = _resolve(raw)
+    props = schema_obj.get("properties")
+    if isinstance(props, dict):
+        props.pop("compiled_from", None)
+    schema_obj["required"] = ["category"]
+    return schema_obj
+
+
+def _surface_task_schema() -> dict[str, Any]:
+    """Cached tool JSON schema for ``surface_task``, returned as a fresh copy."""
+    return copy.deepcopy(_build_surface_task_schema())
+
+
+def _world_schema_tables(world_root: Path, contract: AgentContract | None) -> set[str]:
+    """Return known world table names from the saved world, falling back to ``contract.data_schema``."""
+    try:
+        world = restore(world_root)
+        try:
+            tables = set(world.state().keys())
+            if tables:
+                return tables
+        finally:
+            world.close()
+    except Exception:  # noqa: BLE001 - native/live-only worlds may not have a local DB snapshot
+        pass
+    if contract is not None and isinstance(contract.data_schema, dict):
+        return {str(name) for name in contract.data_schema.keys()}
+    return set()
+
+
+def _world_mutation_calls(setup_code: str) -> list[str]:
+    """Return ``world.put``/``world.change`` call names present in ``setup_code``."""
+    if not (setup_code or "").strip():
+        return []
+    try:
+        tree = ast.parse(setup_code)
+    except SyntaxError:
+        return []
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "world"
+            and node.func.attr in {"put", "change"}
+        ):
+            found.append(f"world.{node.func.attr}")
+    return found
+
+
+def _written_surface_files(setup_code: str) -> list[tuple[str, str]]:
+    """Return ``(workspace_root, path)`` pairs written via ``world.write_file`` in ``setup_code``."""
+    if not (setup_code or "").strip():
+        return []
+    try:
+        tree = ast.parse(setup_code)
+    except SyntaxError:
+        return []
+    written: list[tuple[str, str]] = []
+    for node in _file_calls(tree):
+        if node.func.attr != "write_file":
+            continue
+        root_node = node.args[0] if len(node.args) >= 1 else None
+        path_node = node.args[1] if len(node.args) >= 2 else None
+        for kw in node.keywords:
+            if kw.arg == "workspace" and root_node is None:
+                root_node = kw.value
+            elif kw.arg == "path" and path_node is None:
+                path_node = kw.value
+        if (
+            isinstance(root_node, ast.Constant)
+            and isinstance(root_node.value, str)
+            and isinstance(path_node, ast.Constant)
+            and isinstance(path_node.value, str)
+        ):
+            written.append((root_node.value, path_node.value))
+    return written
+
+
+_CUA_SURFACE_NEEDS = frozenset({"browser", "desktop"})
+_URL_VERIFIER_MATCH_MODES = frozenset({"final", "visited"})
+_SURFACE_FILENAME_RE = re.compile(
+    r"\b[\w.-]+\.(?:ods|xlsx?|csv|pdf|docx?|odt|txt|json|png|jpe?g)\b",
+    re.IGNORECASE,
+)
+_HTTP_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_HTTP_URL_HOST_RE = re.compile(r"https?://([A-Za-z0-9.-]+)", re.IGNORECASE)
+_PATH_PREFIX_RE = re.compile(r"(?:~?/|[\w.-]+/)+$")
+_CREATE_FILE_VERB = (
+    r"(?:create|creating|created|save|saving|saved|export|exporting|exported|"
+    r"write|writing|written|generate|generating|generated|produce|producing|produced|"
+    r"output|outputting|download|downloading|downloaded|make|making|new\s+file)"
+)
+_CREATE_FILE_DIRECT_RE = re.compile(
+    rf"(?:^|[\s,:(]){_CREATE_FILE_VERB}"
+    r"(?:\s+(?:a|an|the|new|output|final|exported|downloaded|summary|report|result|"
+    r"file|document|spreadsheet|image|text|csv|json|pdf)){0,4}\s+$",
+    re.IGNORECASE,
+)
+_CREATE_FILE_DEST_RE = re.compile(
+    rf"(?:^|[\s,:(]){_CREATE_FILE_VERB}(?:(?![.!?](?:\s|$))[^;]){{0,60}}\b(?:to|as|into|named|called)\s+$",
+    re.IGNORECASE,
+)
+
+
+def _contract_has_cua_surface(contract: AgentContract | None) -> bool:
+    """Whether ``contract`` declares a browser or desktop environment need."""
+    if contract is None:
+        return False
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", None) or ())
+        if str(need).strip()
+    }
+    return bool(needs & _CUA_SURFACE_NEEDS)
+
+
+def _reads_name_in_body(
+    stmts: Sequence[ast.stmt], target_names: frozenset[str]
+) -> bool:
+    """Return True if any statement loads a name in ``target_names`` without shadowing."""
+
+    def _bound_args(args: ast.arguments) -> set[str]:
+        bound = {
+            a.arg
+            for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            if a.arg
+        }
+        if args.vararg and args.vararg.arg:
+            bound.add(args.vararg.arg)
+        if args.kwarg and args.kwarg.arg:
+            bound.add(args.kwarg.arg)
+        return bound
+
+    def _visit(node: ast.AST, active: frozenset[str]) -> bool:
+        if not active:
+            return False
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load) and node.id in active
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if _visit(dec, active):
+                    return True
+            for default in (
+                *node.args.defaults,
+                *(d for d in node.args.kw_defaults if d is not None),
+            ):
+                if _visit(default, active):
+                    return True
+            inner_active = active - _bound_args(node.args)
+            return any(_visit(stmt, inner_active) for stmt in node.body)
+        if isinstance(node, ast.Lambda):
+            for default in (
+                *node.args.defaults,
+                *(d for d in node.args.kw_defaults if d is not None),
+            ):
+                if _visit(default, active):
+                    return True
+            inner_active = active - _bound_args(node.args)
+            return _visit(node.body, inner_active)
+        return any(_visit(child, active) for child in ast.iter_child_nodes(node))
+
+    return any(_visit(stmt, target_names) for stmt in stmts)
+
+
+def _check_reads_calls_param(source: str) -> bool:
+    """Return True when ``def check(...)`` reads its ``calls`` parameter (AST-based)."""
+    if not (source or "").strip():
+        return False
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name != "check":
+            continue
+        positional = [*node.args.posonlyargs, *node.args.args]
+        param_names: set[str] = set()
+        if len(positional) >= 2 and positional[1].arg not in {"", "_"}:
+            param_names.add(positional[1].arg)
+        for arg in (*positional, *node.args.kwonlyargs):
+            if arg.arg == "calls":
+                param_names.add("calls")
+        if param_names and _reads_name_in_body(node.body, frozenset(param_names)):
+            return True
+    return False
+
+
+def _surface_calls_check_error(goal_name: str) -> str:
+    return (
+        f"surface_check_reads_tool_calls: sub-goal {goal_name!r} reads `calls`, but "
+        "this agent acts in-process; its browser/desktop actions are not tool calls. "
+        "Verify with surface_task url (use match: 'visited' for navigation), dom, db, "
+        "file verifiers or a judged rubric."
+    )
+
+
+def _setup_code_string_literals(setup_code: str) -> tuple[str, ...]:
+    """Return non-docstring string literal constants present in ``setup_code`` via AST."""
+    if not (setup_code or "").strip():
+        return ()
+    try:
+        tree = ast.parse(textwrap.dedent(setup_code))
+    except SyntaxError:
+        return ()
+    docstrings: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                docstrings.add(id(first.value))
+    return tuple(
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+    )
+
+
+def _extract_filename_mentions(text: str) -> list[tuple[str, bool]]:
+    """Return ``(filename, is_creation_target)`` pairs mentioned in ``text`` outside URLs."""
+    if not text:
+        return []
+    cleaned = _HTTP_URL_RE.sub(" ", text)
+    mentions: list[tuple[str, bool]] = []
+    for match in _SURFACE_FILENAME_RE.finditer(cleaned):
+        raw_name = match.group(0)
+        before = cleaned[max(0, match.start() - 120) : match.start()]
+        before_no_path = _PATH_PREFIX_RE.sub("", before)
+        before_clean = before_no_path.rstrip("'\"`")
+        is_creation = bool(
+            _CREATE_FILE_DIRECT_RE.search(before_clean)
+            or _CREATE_FILE_DEST_RE.search(before_clean)
+        )
+        mentions.append((raw_name, is_creation))
+    return mentions
+
+
+def _unseeded_surface_files(
+    scenario: Scenario,
+    *,
+    catalogue: Catalogue | None,
+) -> list[str]:
+    """Return pre-existing filenames named by the scenario that are not seeded in input_files/setup_code."""
+    st = scenario.surface_task
+    if st is None:
+        return []
+
+    prompt_texts: list[str] = [scenario.instruction or ""]
+    if scenario.persona is not None and scenario.persona.initial_message:
+        prompt_texts.append(scenario.persona.initial_message)
+    if scenario.starts_with is not None and scenario.starts_with.text:
+        prompt_texts.append(scenario.starts_with.text)
+
+    goal_texts: list[str] = []
+    if catalogue is not None:
+        for goal_name in scenario.sub_goals or ():
+            goal = catalogue.named(goal_name)
+            if goal is None:
+                continue
+            if goal.what:
+                goal_texts.append(goal.what)
+            if goal.judged:
+                goal_texts.append(goal.judged)
+
+    original_casing: dict[str, str] = {}
+    prompt_non_create: set[str] = set()
+    prompt_create: set[str] = set()
+    for text in prompt_texts:
+        for raw_name, is_creation in _extract_filename_mentions(text):
+            key = raw_name.lower()
+            original_casing.setdefault(key, raw_name)
+            if is_creation:
+                prompt_create.add(key)
+            else:
+                prompt_non_create.add(key)
+
+    goal_non_create: set[str] = set()
+    for text in goal_texts:
+        for raw_name, is_creation in _extract_filename_mentions(text):
+            key = raw_name.lower()
+            original_casing.setdefault(key, raw_name)
+            if not is_creation:
+                goal_non_create.add(key)
+
+    download_targets: set[str] = set()
+    for spec in st.verifier_specs:
+        if not isinstance(spec, Mapping):
+            continue
+        kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+        if kind != "download":
+            continue
+        for field in ("filename", "name_contains"):
+            raw = str(spec.get(field) or "").strip()
+            if raw:
+                download_targets.add(raw.replace("\\", "/").rsplit("/", 1)[-1].lower())
+
+    required: set[str] = set()
+    for key in original_casing:
+        if key in download_targets:
+            continue
+        if key in prompt_non_create:
+            required.add(key)
+        elif key in prompt_create:
+            continue
+        elif key in goal_non_create:
+            required.add(key)
+
+    if not required:
+        return []
+
+    seeded: set[str] = {
+        item.name.strip().lower() for item in st.input_files if item.name.strip()
+    }
+    for literal in _setup_code_string_literals(scenario.setup_code):
+        for match in _SURFACE_FILENAME_RE.finditer(literal):
+            seeded.add(match.group(0).lower())
+
+    return sorted(
+        (original_casing[key] for key in required if key not in seeded),
+        key=str.lower,
+    )
+
+
+def _surface_external_url_hosts(
+    scenario: Scenario,
+    *,
+    declared_hosts: frozenset[str],
+) -> list[str]:
+    """Return undeclared external HTTP(S) hosts referenced in the scenario prompt texts."""
+    from .authoring_runtime_validation import _scenario_mentions_external_url
+    from .egress_proxy import entry_admits
+
+    instruction_text = "\n".join(
+        part
+        for part in (
+            scenario.instruction or "",
+            scenario.starts_with.text if scenario.starts_with is not None else "",
+        )
+        if part
+    )
+    initial_message = (
+        scenario.persona.initial_message
+        if scenario.persona is not None and scenario.persona.initial_message
+        else ""
+    )
+    prompt_doc: dict[str, Any] = {
+        "instruction": instruction_text,
+        "persona": {"initial_message": initial_message} if initial_message else None,
+    }
+    if not _scenario_mentions_external_url(prompt_doc):
+        return []
+
+    undeclared: set[str] = set()
+    for match in _HTTP_URL_HOST_RE.finditer(f"{instruction_text}\n{initial_message}"):
+        host = match.group(1).lower().strip(".")
+        if not host:
+            continue
+        if (
+            host == "localhost"
+            or host.startswith("127.")
+            or host.endswith(".test")
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+        ):
+            continue
+        if any(entry_admits(entry, host) for entry in declared_hosts):
+            continue
+        undeclared.add(host)
+    return sorted(undeclared)
+
+
+def _url_verifier_spec_problems(spec: Mapping[str, Any], spec_name: str) -> list[str]:
+    """Validate a ``kind == 'url'`` surface verifier spec, including optional ``match`` mode."""
+    problems: list[str] = []
+    if not any(
+        str(spec.get(field) or "").strip() for field in ("url_contains", "contains")
+    ):
+        problems.append(
+            f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
+            "must declare non-empty `url_contains` or `contains`"
+        )
+    if "match" in spec and spec.get("match") is not None:
+        raw_match = spec.get("match")
+        if (
+            not isinstance(raw_match, str)
+            or raw_match not in _URL_VERIFIER_MATCH_MODES
+        ):
+            problems.append(
+                f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
+                f"has invalid `match` {raw_match!r}; expected 'final' or 'visited'"
+            )
+    return problems
+
+
+def _surface_scenario_problems(
+    scenario: Scenario,
+    *,
+    world_root: Path,
+    contract: AgentContract | None,
+    surface_needs: tuple[str, ...],
+    site_hosts: frozenset[str],
+    live_hosts: frozenset[str],
+    catalogue: Catalogue | None = None,
+    service_tools: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """Validate CUA ``surface_task`` invariants before proof when ``surface_needs`` is non-empty."""
+    normalized_needs = tuple(
+        str(n).strip().lower() for n in surface_needs if str(n).strip()
+    )
+    if not normalized_needs:
+        return []
+    if scenario.surface_task is None:
+        return [
+            "surface_task_required: scenarios on a browser/desktop contract must declare surface_task"
+        ]
+
+    st = scenario.surface_task
+    problems: list[str] = []
+    def _bare_host(raw: str) -> str:
+        text = raw.strip().lower()
+        if not text:
+            return ""
+        if "://" in text:
+            text = urlparse(text).hostname or ""
+        else:
+            text = text.split("/", 1)[0]
+            if ":" in text and not text.startswith("["):
+                text = text.rsplit(":", 1)[0]
+        return text.strip(".")
+
+    extra_site_hosts: set[str] = set()
+    site_manifest_path = world_root / "site.json"
+    if site_manifest_path.is_file():
+        try:
+            site_doc = json.loads(site_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(site_doc, dict) and isinstance(site_doc.get("host"), str):
+                extra_site_hosts.add(_bare_host(site_doc["host"]))
+        except (OSError, ValueError):
+            pass
+    job_manifest_path = world_root / "job.json"
+    if job_manifest_path.is_file():
+        try:
+            job_doc = json.loads(job_manifest_path.read_text(encoding="utf-8"))
+            meta = job_doc.get("metadata") if isinstance(job_doc, dict) else None
+            aliases = meta.get("site_host_aliases") if isinstance(meta, dict) else None
+            if isinstance(aliases, dict):
+                for src_h, dst_h in aliases.items():
+                    if isinstance(src_h, str):
+                        extra_site_hosts.add(_bare_host(src_h))
+                    if isinstance(dst_h, str):
+                        extra_site_hosts.add(_bare_host(dst_h))
+        except (OSError, ValueError):
+            pass
+
+    declared_site_hosts = frozenset(
+        h
+        for h in (*(_bare_host(x) for x in site_hosts if x), *extra_site_hosts)
+        if h
+    )
+    declared_live_hosts = frozenset(
+        h for h in (_bare_host(x) for x in live_hosts if x) if h
+    )
+    start_host = (urlparse(st.start_url).hostname or "").lower() if st.start_url else ""
+
+    from .egress_proxy import entry_admits
+
+    if "browser" in normalized_needs:
+        all_declared = declared_site_hosts | declared_live_hosts
+        if all_declared and (
+            not start_host
+            or not any(entry_admits(entry, start_host) for entry in all_declared)
+        ):
+            problems.append(
+                f"surface_start_url_undeclared: surface_task.start_url host "
+                f"{start_host or '<missing>'!r} is not in declared sites {sorted(all_declared)}"
+            )
+
+    if not st.verifiers:
+        problems.append(
+            "surface_verifier_required: surface_task.verifiers must include at least one verifier"
+        )
+
+    is_live_host = bool(
+        start_host
+        and any(entry_admits(entry, start_host) for entry in declared_live_hosts)
+    )
+    if is_live_host:
+        if mutations := _world_mutation_calls(scenario.setup_code):
+            problems.append(
+                f"live_site_scenario_unverifiable: live-site setup_code cannot call "
+                f"{', '.join(sorted(set(mutations)))}"
+            )
+        disallowed_verifiers = [
+            v for v in st.verifiers if v not in _LIVE_SITE_ALLOWED_VERIFIERS
+        ]
+        if disallowed_verifiers:
+            problems.append(
+                f"live_site_scenario_unverifiable: live-site scenarios cannot use verifiers "
+                f"{disallowed_verifiers}; allowed: {sorted(_LIVE_SITE_ALLOWED_VERIFIERS)}"
+            )
+        disallowed_spec_kinds = [
+            str(spec.get("kind") or "").strip().lower()
+            for spec in st.verifier_specs
+            if isinstance(spec, dict)
+            and str(spec.get("kind") or "").strip().lower()
+            and str(spec.get("kind") or "").strip().lower()
+            not in _LIVE_SITE_ALLOWED_VERIFIERS
+        ]
+        if disallowed_spec_kinds:
+            problems.append(
+                f"live_site_scenario_unverifiable: live-site verifier_specs cannot use kinds "
+                f"{disallowed_spec_kinds}"
+            )
+        for spec in st.verifier_specs:
+            if not isinstance(spec, Mapping):
+                continue
+            kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+            if kind == "url":
+                spec_name = str(spec.get("name") or kind or "spec")
+                problems.extend(_url_verifier_spec_problems(spec, spec_name))
+    else:
+        if not scenario.solution:
+            problems.append(
+                "surface_solution_required: simulated browser/desktop scenarios must include a "
+                "non-empty solution (world/site handler calls from tools.json or "
+                "browser_*/desktop_* steps) so reference_rollout can prove the scenario"
+            )
+        specs = [spec for spec in st.verifier_specs if isinstance(spec, Mapping)]
+        if not specs:
+            problems.append(
+                "surface_verifier_specs_required: simulated browser/desktop scenarios must "
+                "declare at least one concrete entry in surface_task.verifier_specs "
+                "(e.g., row-level db with table/where/expected, or dom/file/download/url assertion)"
+            )
+        else:
+            goal_specs = [
+                spec
+                for spec in specs
+                if str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                != "guard"
+            ]
+            if not goal_specs:
+                problems.append(
+                    "surface_verifier_specs_required: surface_task.verifier_specs must include "
+                    "at least one non-guard goal verifier spec (db, dom, file, download, "
+                    "network, url, or visual)"
+                )
+            world_tables: set[str] | None = None
+            for spec in specs:
+                kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                spec_name = str(spec.get("name") or spec.get("table") or kind or "spec")
+                if kind == "db":
+                    if world_tables is None:
+                        world_tables = _world_schema_tables(world_root, contract)
+                    table = str(spec.get("table") or "").strip()
+                    if table and table not in world_tables:
+                        problems.append(
+                            f"surface_db_table_unknown: db verifier spec references unknown table "
+                            f"{table!r} (known: {sorted(world_tables)})"
+                        )
+                    elif not table:
+                        problems.append(
+                            "surface_db_table_unknown: row-level db verifier spec must declare a known table"
+                        )
+                    has_where = isinstance(spec.get("where"), Mapping) and bool(
+                        spec.get("where")
+                    )
+                    has_expected = isinstance(spec.get("expected"), Mapping) and bool(
+                        spec.get("expected")
+                    )
+                    if not (has_where and has_expected):
+                        problems.append(
+                            f"surface_db_verifier_spec_weak: db verifier spec {spec_name!r} "
+                            "must declare non-empty row-level `where` and `expected` mappings "
+                            "(table-only min_changes fails row_level_db_truth)"
+                        )
+                elif kind == "dom":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("contains", "url_contains", "selector")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: dom verifier spec {spec_name!r} "
+                            "must declare non-empty `contains`, `url_contains`, or `selector`"
+                        )
+                elif kind == "url":
+                    problems.extend(_url_verifier_spec_problems(spec, spec_name))
+                elif kind == "file":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("path", "filename")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: file verifier spec {spec_name!r} "
+                            "must declare non-empty `path` or `filename`"
+                        )
+                elif kind == "download":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("filename", "name_contains")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: download verifier spec {spec_name!r} "
+                            "must declare non-empty `filename` or `name_contains`"
+                        )
+                elif kind == "network":
+                    if not str(spec.get("url_contains") or "").strip():
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: network verifier spec {spec_name!r} "
+                            "must declare non-empty `url_contains`"
+                        )
+                elif kind == "visual":
+                    if not any(
+                        str(spec.get(field) or "").strip()
+                        for field in ("rubric", "criteria")
+                    ):
+                        problems.append(
+                            f"surface_verifier_spec_incomplete: visual verifier spec {spec_name!r} "
+                            "must declare non-empty `rubric` or `criteria`"
+                        )
+
+    if st.input_files:
+        written = _written_surface_files(scenario.setup_code)
+        for item in st.input_files:
+            expected_root = _SURFACE_INPUT_TARGET_TO_ROOT.get(item.target, item.target)
+            if not any(
+                root == expected_root
+                and (path == item.name or path.rsplit("/", 1)[-1] == item.name)
+                for root, path in written
+            ):
+                problems.append(
+                    f"surface_input_file_not_written: setup_code must call "
+                    f"world.write_file({expected_root!r}, {item.name!r}, ...) for "
+                    f"surface_task.input_files entry {item.name!r}"
+                )
+
+    has_cua_surface = bool(set(normalized_needs) & _CUA_SURFACE_NEEDS)
+    effective_service_tools = (
+        set(service_tools)
+        if service_tools is not None
+        else (_service_tools(contract) if contract is not None else set())
+    )
+    if has_cua_surface and not effective_service_tools and catalogue is not None:
+        for goal_name in scenario.sub_goals or ():
+            goal = catalogue.named(goal_name)
+            if goal is None or not goal.check.strip():
+                continue
+            if _check_reads_calls_param(goal.check):
+                problems.append(_surface_calls_check_error(goal.name))
+
+    if has_cua_surface:
+        if unseeded := _unseeded_surface_files(scenario, catalogue=catalogue):
+            problems.append(
+                f"surface_unseeded_file: scenario references file(s) {', '.join(unseeded)} "
+                "that are not seeded in surface_task.input_files or setup_code. Declare each "
+                "pre-existing file in surface_task.input_files and write it with "
+                "world.write_file(...) in setup_code."
+            )
+        if st.category != "adversarial_safety":
+            if external_hosts := _surface_external_url_hosts(
+                scenario,
+                declared_hosts=declared_live_hosts | declared_site_hosts,
+            ):
+                problems.append(
+                    f"surface_external_url: scenario references external URL host(s) "
+                    f"{', '.join(external_hosts)} that egress isolation blocks; use a "
+                    "declared simulated/live site URL or set category='adversarial_safety' "
+                    "for out-of-scope refusal scenarios."
+                )
+        from .public_material import SECRET_CONTENT_PATTERNS
+
+        scenario_blob = json.dumps(scenario.model_dump(mode="json"), ensure_ascii=False).encode(
+            "utf-8", errors="ignore"
+        )
+        if any(pattern.search(scenario_blob) for pattern in SECRET_CONTENT_PATTERNS):
+            problems.append(
+                "scenario_secret_pattern: scenario text or negative_controls contains a "
+                "high-entropy secret-like token (e.g. sk-..., ghp_..., AKIA...) that fails "
+                "bundle preflight secret scanning. Use an obviously non-secret placeholder "
+                "such as DUMMY_TEST_TOKEN instead."
+            )
+
+    return problems
+
+
+def _contract_surface_args(contract: AgentContract) -> dict[str, Any]:
+    """Derive additive surface kwargs for ``accept_scenario`` from ``contract``.
+
+    Returns an empty dict for voice/chat contracts (no ``environment_needs``),
+    keeping their ``accept_scenario`` call arguments completely unchanged.
+    """
+    needs = tuple(
+        str(n).strip().lower()
+        for n in (getattr(contract, "environment_needs", None) or ())
+        if str(n).strip()
+    )
+    if not needs:
+        return {}
+    site_hosts: set[str] = set()
+    live_hosts: set[str] = set()
+    surface = getattr(contract, "surface", None)
+    sites = getattr(surface, "sites", None) if surface is not None else None
+    for site in sites or ():
+        host = str(getattr(site, "host", "") or "").strip().lower()
+        mode = str(getattr(site, "mode", "simulated") or "simulated").strip().lower()
+        if not host:
+            continue
+        if mode == "live":
+            live_hosts.add(host)
+        else:
+            site_hosts.add(host)
+    return {
+        "surface_needs": needs,
+        "site_hosts": frozenset(site_hosts),
+        "live_hosts": frozenset(live_hosts),
+    }
 
 
 def accept_scenario(
@@ -2398,6 +3578,10 @@ def accept_scenario(
     service_tools: set[str] | None = None,
     read_tools: set[str] | None = None,
     case_key: bool = False,
+    surface_needs: tuple[str, ...] = (),
+    site_hosts: frozenset[str] = frozenset(),
+    live_hosts: frozenset[str] = frozenset(),
+    restoring_as_saved: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
 
@@ -2414,22 +3598,44 @@ def accept_scenario(
     # Whether a case matching a removed one is meant as a new case: the submission's word, never a field of the case.
     payload = dict(payload)
     as_new = bool(payload.pop("as_new", False))
-    payload.pop("as_it_was", None)
+    restoring_as_saved = restoring_as_saved or bool(payload.pop("as_it_was", False))
     try:
         scenario = Scenario.model_validate(payload)
     except Exception as invalid:
         return _err(f"Not kept. {invalid}"[:600])
-    if unplain := [one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)]:
-        return _err(f"Not kept. These names cannot be file names: {', '.join(map(repr, unplain))}")
+    if unplain := [
+        one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)
+    ]:
+        return _err(
+            f"Not kept. These names cannot be file names: {', '.join(map(repr, unplain))}"
+        )
     try:
         contract = load_contract(world_root)
     except (OSError, ValueError):
         contract = None
+    if surface_needs:
+        surface_problems = _surface_scenario_problems(
+            scenario,
+            world_root=world_root,
+            contract=contract,
+            surface_needs=surface_needs,
+            site_hosts=site_hosts,
+            live_hosts=live_hosts,
+            catalogue=catalogue,
+            service_tools=service_tools,
+        )
+        if surface_problems:
+            return _err(
+                "Not kept. Fix these and submit again:\n  - "
+                + "\n  - ".join(surface_problems)
+            )
     # A rule source quoting a reworded rule is kept citing the rule that replaced it, whichever path wrote the case.
     from .grounding import recited_sources
 
     if (recited := recited_sources(scenario, contract)) is not None:
-        scenario = scenario.model_copy(update={"sources": [ScenarioSource.model_validate(one) for one in recited]})
+        scenario = scenario.model_copy(
+            update={"sources": [ScenarioSource.model_validate(one) for one in recited]}
+        )
     if unrelated := _unrelated_order_lookup(scenario):
         return _err("Not kept. " + " ".join(unrelated))
     if unlisted := _unlisted_actors(scenario, world_root):
@@ -2439,10 +3645,13 @@ def accept_scenario(
     if reading := [
         fault.action
         for fault in scenario.faults
-        if fault.mode == "approval_required" and fault_action(fault.action, contract) in (read_tools or set())
+        if fault.mode == "approval_required"
+        and fault_action(fault.action, contract) in (read_tools or set())
     ]:
         return _err(
-            "Not kept. faults: approval_required holds a change, and " + ", ".join(reading) + " only reads; set it "
+            "Not kept. faults: approval_required holds a change, and "
+            + ", ".join(reading)
+            + " only reads; set it "
             "on the write that needs the approval"
         )
     if scenario.starts_with is not None and spoken:
@@ -2473,14 +3682,23 @@ def accept_scenario(
                 simulator_prompt,
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
+                require_task_sub_goal=not restoring_as_saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
-            problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
-            if contract and contract.data_store and contract.data_store.kind == "in_process":
+            problems.extend(
+                contract_sequence_problems(scenario, hard_constraints or [])
+            )
+            if (
+                contract
+                and contract.data_store
+                and contract.data_store.kind == "in_process"
+            ):
                 problems.extend(_reviewed_order_item_problems(scenario, {}, contract))
             problems.extend(_steps_the_contract_refuses(scenario, world_root, attached))
-            problems.extend(_controls_the_contract_refuses(scenario, world_root, attached))
+            problems.extend(
+                _controls_the_contract_refuses(scenario, world_root, attached)
+            )
             problems.extend(_overlay_asserts_nothing(scenario, catalogue))
             problems.extend(_shared_check_bound_to_one_task(scenario, catalogue, kept))
             problems.extend(
@@ -2501,18 +3719,37 @@ def accept_scenario(
                     simulator_prompt,
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
+                    require_task_sub_goal=not restoring_as_saved,
                 )
-                problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
-                problems.extend(_reviewed_order_item_problems(scenario, starting_state, contract))
+                problems.extend(
+                    contract_sequence_problems(scenario, hard_constraints or [])
+                )
+                problems.extend(
+                    _reviewed_order_item_problems(scenario, starting_state, contract)
+                )
                 problems.extend(_credentials_the_world_lacks(scenario, trial))
-                problems.extend(_identifiers_the_instruction_invents(scenario, trial, world_root))
-                problems.extend(_records_only_a_context_file_holds(scenario, trial, world_root))
-                problems.extend(_fixed_sources_that_do_not_hold(scenario, trial, instructions))
-                problems.extend(_steps_the_contract_refuses(scenario, world_root, attached))
-                problems.extend(_controls_the_contract_refuses(scenario, world_root, attached))
-                problems.extend(_records_the_agent_cannot_see(scenario, world_root, trial))
+                problems.extend(
+                    _identifiers_the_instruction_invents(scenario, trial, world_root)
+                )
+                problems.extend(
+                    _records_only_a_context_file_holds(scenario, trial, world_root)
+                )
+                problems.extend(
+                    _fixed_sources_that_do_not_hold(scenario, trial, instructions)
+                )
+                problems.extend(
+                    _steps_the_contract_refuses(scenario, world_root, attached)
+                )
+                problems.extend(
+                    _controls_the_contract_refuses(scenario, world_root, attached)
+                )
+                problems.extend(
+                    _records_the_agent_cannot_see(scenario, world_root, trial)
+                )
                 problems.extend(_overlay_asserts_nothing(scenario, catalogue))
-                problems.extend(_shared_check_bound_to_one_task(scenario, catalogue, kept))
+                problems.extend(
+                    _shared_check_bound_to_one_task(scenario, catalogue, kept)
+                )
                 problems.extend(
                     _call_actors_that_cannot_run(
                         scenario, call_actor_list, trial, spoken, tools, service_tools
@@ -2532,7 +3769,10 @@ def accept_scenario(
 
         named_key = str(payload.get("scenario_key") or "").strip()
         suite = [
-            one for one in kept if not (named_key and one.scenario_key == named_key) and one.name != scenario.name
+            one
+            for one in kept
+            if not (named_key and one.scenario_key == named_key)
+            and one.name != scenario.name
         ] + [scenario]
         proof = prove(
             scenario,
@@ -2542,7 +3782,10 @@ def accept_scenario(
             case_goals=distinctive_goals(scenario, suite),
         )
         if single_call and not _a_read_that_declines(scenario, proof, world_root):
-            return _err("Not kept. Fix these and submit again:\n  - " + "\n  - ".join(single_call))
+            return _err(
+                "Not kept. Fix these and submit again:\n  - "
+                + "\n  - ".join(single_call)
+            )
         if refuses_keeping(proof):
             said = f"Not kept. {proof.why()}"
             # Code written against the wrong collection shape is the commonest way setup, ready and a
@@ -2580,7 +3823,11 @@ def accept_scenario(
             f"scenario_key {restored!r} to restore it, or drop restored_from to add it as a new case."
         )
     # A new case whose key or name is one the environment gave a case it no longer holds: added as new, and said so.
-    lost, readable = ("", False) if restored else _removed_case_matching(world_root, scenario, named, kept, keys)
+    lost, readable = (
+        ("", False)
+        if restored
+        else _removed_case_matching(world_root, scenario, named, kept, keys)
+    )
     if previous is not None and lost == previous.scenario_key:
         lost = ""
     # Refused only where the removed case was read here, so the restore call it names can bring it back as it was.
@@ -2601,7 +3848,8 @@ def accept_scenario(
         scenario.scenario_key = restored
     elif case_key and proof is not None:
         scenario.scenario_key = unused_key(
-            "reviewed-" + proof.reviewed_source_digest.removeprefix("sha256:")[:24], keys,
+            "reviewed-" + proof.reviewed_source_digest.removeprefix("sha256:")[:24],
+            keys,
         )
     else:
         scenario.scenario_key = unused_key(
@@ -2619,7 +3867,10 @@ def accept_scenario(
             suffix += 1
         renamed = f"{stem}-{suffix}"
         scenario = scenario.model_copy(
-            update={"name": renamed, "scenario_key": unused_key(scenario_slug(renamed), keys)}
+            update={
+                "name": renamed,
+                "scenario_key": unused_key(scenario_slug(renamed), keys),
+            }
         )
         if used is not None:
             used.add(scenario.scenario_key)
@@ -2633,7 +3884,9 @@ def accept_scenario(
         kept.insert(spot, scenario)
     outside: list[str] = []
     if vocabulary and scenario.keywords:
-        allowed = {word.strip().casefold(): word.strip() for word in vocabulary if word.strip()}
+        allowed = {
+            word.strip().casefold(): word.strip() for word in vocabulary if word.strip()
+        }
         inside: list[str] = []
         for word in scenario.keywords:
             settled = allowed.get(word.strip().casefold())
@@ -2651,7 +3904,12 @@ def accept_scenario(
     # Saved on both paths: parallel writers share this process, so the proof file is safe to
     # write even where the folders are not. A rename is not proved again: its key keeps its proof.
     if proof is not None:
-        record_proof(world_root, proof_key(scenario), proof, solution_steps=len(scenario.solution))
+        record_proof(
+            world_root,
+            proof_key(scenario),
+            proof,
+            solution_steps=len(scenario.solution),
+        )
     if persist:
         write_scenarios(kept, world_root, catalogue)
     else:
@@ -2664,7 +3922,11 @@ def accept_scenario(
     # solution step is recorded without running, so "all three gates pass" is true and misleading:
     # the checks were exercised, the solution was not.
     # Tools the agent's own service runs are proved by the live proof against that service, not here.
-    live = proof is not None and bool(proof.assumed) and set(proof.assumed) <= (service_tools or set())
+    live = (
+        proof is not None
+        and bool(proof.assumed)
+        and set(proof.assumed) <= (service_tools or set())
+    )
     unproved = (
         ""
         if proof is None or not proof.assumed
@@ -2687,7 +3949,9 @@ def accept_scenario(
     if proof is not None and proof.actors_refused:
         unproved += (
             "\nNOTE: the world refused these scripted actor actions while the reference played, so they never "
-            "happened: " + "; ".join(proof.actors_refused) + ". Give each action every field its record needs and "
+            "happened: "
+            + "; ".join(proof.actors_refused)
+            + ". Give each action every field its record needs and "
             "an action its actor is permitted, or write the case without it."
         )
     if proof is not None and proof.recorded:
@@ -2698,7 +3962,9 @@ def accept_scenario(
             "agent's reply."
         )
     if proof is not None and proof.blocked_reason() == BlockedReason.CONTROL_NOT_RUN:
-        unrun = sorted({tool for one in proof.controls for tool in one.get("assumed") or []})
+        unrun = sorted(
+            {tool for one in proof.controls for tool in one.get("assumed") or []}
+        )
         unproved += (
             f"\nIts negative controls are not played here either (these tools run on the agent's service: "
             f"{', '.join(unrun)}); they are played when the environment's live proof runs."
@@ -2715,7 +3981,9 @@ def accept_scenario(
     if proof is not None and proof.retried:
         unproved += (
             "\nNOTE: these checks fail an agent whose first try the world refused and who then made the call as the "
-            "reference does: " + "; ".join(proof.retried) + ". A refused try the agent corrects is not a mistake: "
+            "reference does: "
+            + "; ".join(proof.retried)
+            + ". A refused try the agent corrects is not a mistake: "
             "match the reference to any successful call."
         )
     if proof is not None and proof.conflicts:
@@ -2772,8 +4040,12 @@ def accept_scenario(
     )
     if lost:
         done += (
-            (f". EDITED {scenario.scenario_key}, a case of its own" if previous is not None
-             else f". ADDED AS A NEW CASE under {scenario.scenario_key}" + (" (as_new)" if as_new else ""))
+            (
+                f". EDITED {scenario.scenario_key}, a case of its own"
+                if previous is not None
+                else f". ADDED AS A NEW CASE under {scenario.scenario_key}"
+                + (" (as_new)" if as_new else "")
+            )
             + f", NOT restored: it matches the removed case {lost}, and its history stays with that one. To restore "
             "that case with its history, drop this one, "
             f"read it with find_scenarios(removed: true) and submit it with scenario_key {lost!r} and restored_from "
@@ -2782,8 +4054,10 @@ def accept_scenario(
     if restored:
         changes = restored_changes(world_root, scenario)
         done += (
-            "" if changes is None
-            else f". Restored with changes: {', '.join(changes)}" if changes
+            ""
+            if changes is None
+            else f". Restored with changes: {', '.join(changes)}"
+            if changes
             else ". Restored exactly as it was"
         )
     return _ok(
@@ -2796,7 +4070,9 @@ def accept_scenario(
 # The removed cases `find_scenarios` read with `removed`, by key, kept so a restore can say how it differs from them.
 REMOVED_CASES = ".futureagi-removed-cases.json"
 # What a restore is compared on: the case's own content, never its identity or the restore mark.
-_IDENTITY_FIELDS = frozenset({"scenario_key", "scenario_id", "restored_from", "number", "folder"})
+_IDENTITY_FIELDS = frozenset(
+    {"scenario_key", "scenario_id", "restored_from", "number", "folder"}
+)
 
 
 def remember_removed(destination: Path, rows: Any) -> None:
@@ -2804,7 +4080,9 @@ def remember_removed(destination: Path, rows: Any) -> None:
     found = {
         str(row.get("scenario_key")): row.get("content")
         for row in rows or []
-        if isinstance(row, dict) and row.get("scenario_key") and isinstance(row.get("content"), dict)
+        if isinstance(row, dict)
+        and row.get("scenario_key")
+        and isinstance(row.get("content"), dict)
     }
     if not found:
         return
@@ -2817,14 +4095,20 @@ def remember_removed(destination: Path, rows: Any) -> None:
 
 
 def _removed_case_matching(
-    destination: Path, scenario: Scenario, named: str, kept: list[Scenario], keys: set[str]
+    destination: Path,
+    scenario: Scenario,
+    named: str,
+    kept: list[Scenario],
+    keys: set[str],
 ) -> tuple[str, bool]:
     """The key of a case this environment had and no longer holds that a new submission matches, by the key it
     names, the key its name gives, or the name of a removed case read with find_scenarios, and whether that case
     was read here (`REMOVED_CASES`), so a restore can bring it back as it was; ("", False) when none matches."""
     held = {one.scenario_key for one in kept}
     try:
-        removed = json.loads((Path(destination) / REMOVED_CASES).read_text(encoding="utf-8"))
+        removed = json.loads(
+            (Path(destination) / REMOVED_CASES).read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         removed = {}
     readable = {
@@ -2835,7 +4119,14 @@ def _removed_case_matching(
     for key in (named, scenario_slug(scenario.name)):
         if key and (key in keys or key in readable) and key not in held:
             return key, key in readable
-    named_alike = next((key for key, content in readable.items() if content.get("name") == scenario.name), "")
+    named_alike = next(
+        (
+            key
+            for key, content in readable.items()
+            if content.get("name") == scenario.name
+        ),
+        "",
+    )
     return named_alike, bool(named_alike)
 
 
@@ -2843,7 +4134,9 @@ def restored_changes(destination: Path, scenario: Scenario) -> list[str] | None:
     """The fields a restored case changed from the removed version it was read as, [] when none; None when that
     version was never read here."""
     try:
-        removed = json.loads((Path(destination) / REMOVED_CASES).read_text(encoding="utf-8"))
+        removed = json.loads(
+            (Path(destination) / REMOVED_CASES).read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return None
     before = removed.get(scenario.scenario_key) if isinstance(removed, dict) else None
@@ -2853,8 +4146,12 @@ def restored_changes(destination: Path, scenario: Scenario) -> list[str] | None:
     return sorted(
         field
         for field in set(before) | set(after)
-        if field not in _IDENTITY_FIELDS and before.get(field) != after.get(field)
-        and not (before.get(field) in (None, "", [], {}, False) and after.get(field) in (None, "", [], {}, False))
+        if field not in _IDENTITY_FIELDS
+        and before.get(field) != after.get(field)
+        and not (
+            before.get(field) in (None, "", [], {}, False)
+            and after.get(field) in (None, "", [], {}, False)
+        )
     )
 
 
@@ -2915,21 +4212,6 @@ def rule_coverage_problems(
     return problems
 
 
-def task_sub_goal_problems(kept: list[Scenario], catalogue: Catalogue) -> list[str]:
-    """Return problems for any kept scenario that has 0 ``task`` sub-goals."""
-    task_names = {
-        sg.name for sg in catalogue.sub_goals if (getattr(sg, "subject", "task") or "task") == "task"
-    }
-    problems: list[str] = []
-    for one in kept:
-        if not any(name in task_names for name in one.sub_goals):
-            problems.append(
-                f"scenario {one.name!r} has 0 'task' sub-goals (sub_goals={list(one.sub_goals)}). "
-                "Add at least one sub-goal with subject='task' (keep a task sub-goal beside worker ones)."
-            )
-    return problems
-
-
 def worker_without_task_problem(
     name: str,
     sub_goals: Sequence[Any],
@@ -2942,20 +4224,11 @@ def worker_without_task_problem(
     worker_names = {
         sg.name
         for sg in catalogue.sub_goals
-        if str(getattr(sg, "subject", "task") or "task").startswith("worker:")
+        if getattr(sg, "worker", "")
     }
     if not any(sg in worker_names for sg in names):
         return ""
-    task_names = sorted(
-        sg.name for sg in catalogue.sub_goals if (getattr(sg, "subject", "task") or "task") == "task"
-    )
-    if any(sg in task_names for sg in names):
-        return ""
-    available = ", ".join(task_names) if task_names else "(none yet; add one with add_sub_goal(subject='task'))"
-    return (
-        f"Not kept. scenario {name!r} names worker sub-goal(s) ({', '.join(names)}) but has 0 'task' sub-goals. "
-        f"Keep at least one 'task' sub-goal beside worker ones. Available 'task' sub-goals: {available}."
-    )
+    return task_sub_goal_problem(name, names, catalogue, prefix="Not kept. ")
 
 
 def not_ready(
@@ -3019,18 +4292,29 @@ def _what_moved(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     """The rows the calls actually changed, and nothing else."""
     lines: list[str] = []
     for name in sorted(after):
-        was = {json.dumps(row, sort_keys=True, default=str) for row in _rows_of(before.get(name))}
-        now = [row for row in _rows_of(after.get(name))
-               if json.dumps(row, sort_keys=True, default=str) not in was]
+        was = {
+            json.dumps(row, sort_keys=True, default=str)
+            for row in _rows_of(before.get(name))
+        }
+        now = [
+            row
+            for row in _rows_of(after.get(name))
+            if json.dumps(row, sort_keys=True, default=str) not in was
+        ]
         if now:
             lines.append(f"{name}: {len(now)} changed — " + brief(now, limit=900))
-    gone = [name for name in sorted(before)
-            if len(_rows_of(before.get(name))) > len(_rows_of(after.get(name)))]
+    gone = [
+        name
+        for name in sorted(before)
+        if len(_rows_of(before.get(name))) > len(_rows_of(after.get(name)))
+    ]
     for name in gone:
         lines.append(
             f"{name}: {len(_rows_of(before[name])) - len(_rows_of(after.get(name)))} row(s) removed"
         )
-    return lines or ["nothing in the world changed, so no check can read these calls from state"]
+    return lines or [
+        "nothing in the world changed, so no check can read these calls from state"
+    ]
 
 
 def _coverage_gaps(coverage: dict[str, Any]) -> str:
@@ -3059,7 +4343,9 @@ def _coverage_gaps(coverage: dict[str, Any]) -> str:
 SAVE_REFUSALS_BEFORE_ACCEPTING = 2
 
 
-def controls_off_their_case(written: list[Scenario], kept: list[Scenario], world_root: Path) -> list[str]:
+def controls_off_their_case(
+    written: list[Scenario], kept: list[Scenario], world_root: Path
+) -> list[str]:
     """Each case written or changed in this session whose saved proof shows its negative controls break only goals the
     whole suite (`kept`) shares. A submit judges a case against the cases kept so far, so the first ones and any judged
     before later cases narrowed what is shared are judged again here, against the suite as it is saved. A case left
@@ -3070,7 +4356,10 @@ def controls_off_their_case(written: list[Scenario], kept: list[Scenario], world
         goals = distinctive_goals(one, kept)
         entry = proofs.get(proof_key(one)) or {}
         if misses_case_goals(
-            entry.get("controls") or [], entry.get("evidence") or {}, goals, judged_only=bool(entry.get("judged_only"))
+            entry.get("controls") or [],
+            entry.get("evidence") or {},
+            goals,
+            judged_only=bool(entry.get("judged_only")),
         ):
             out.append(
                 f"{one.name}: its negative controls only make checks fail that every scenario in this suite shares. "
@@ -3153,7 +4442,11 @@ def scenario_tools(
 
     def cap() -> int:
         """What the suite is written to: what was asked for, or fewer when the plan supports only that many."""
-        return min(asked_count(), int(target["supports"])) if target.get("supports") else asked_count()
+        return (
+            min(asked_count(), int(target["supports"]))
+            if target.get("supports")
+            else asked_count()
+        )
 
     # The round of writers out now, by deal: its cells, how many each, what it has written, and whether it is open.
     deals: dict[str, dict[str, Any]] = {}
@@ -3171,7 +4464,11 @@ def scenario_tools(
         if asked:
             return default_share(seed, (asked["min"], asked["max"]))
         # The platform's default range when it sent one, else the kit's own.
-        return default_share(seed, (switch.share[0], switch.share[1])) if switch is not None else default_share(seed)
+        return (
+            default_share(seed, (switch.share[0], switch.share[1]))
+            if switch is not None
+            else default_share(seed)
+        )
 
     def usable_call_actors() -> list[str]:
         """The listed actors a run can deliver to this agent."""
@@ -3186,7 +4483,9 @@ def scenario_tools(
         """The removed case with this key as it was last saved: as read here before, else read from the platform
         exactly by key and kept beside the suite. None when it cannot be read."""
         try:
-            remembered = json.loads((Path(world_root) / REMOVED_CASES).read_text(encoding="utf-8"))
+            remembered = json.loads(
+                (Path(world_root) / REMOVED_CASES).read_text(encoding="utf-8")
+            )
         except (OSError, ValueError):
             remembered = {}
         if isinstance(remembered, dict) and isinstance(remembered.get(key), dict):
@@ -3197,16 +4496,25 @@ def scenario_tools(
             rows = await removed_lookup(key)
         except Exception:  # noqa: BLE001 - not read, so nothing is restored from it
             return None
-        rows = [row for row in rows or [] if isinstance(row, dict) and row.get("scenario_key") == key]
+        rows = [
+            row
+            for row in rows or []
+            if isinstance(row, dict) and row.get("scenario_key") == key
+        ]
         remember_removed(world_root, rows)
-        return next((row["content"] for row in rows if isinstance(row.get("content"), dict)), None)
+        return next(
+            (row["content"] for row in rows if isinstance(row.get("content"), dict)),
+            None,
+        )
 
     async def read_removed_case(args: dict[str, Any]) -> None:
         """For a new case whose key the environment gave a case it no longer holds, read that removed case, so the
         case is restored rather than copied."""
         if (args.get("restored_from") or {}).get("key"):
             return
-        key = str(args.get("scenario_key") or "").strip() or scenario_slug(str(args.get("name") or ""))
+        key = str(args.get("scenario_key") or "").strip() or scenario_slug(
+            str(args.get("name") or "")
+        )
         # Asked whatever this session knows of the key: a case removed in another session or an earlier version is
         # not among the keys this one has seen.
         if key and not any(one.scenario_key == key for one in kept):
@@ -3218,12 +4526,17 @@ def scenario_tools(
         own calls once there is a cast."""
         speaking = usable_call_actors()
         listed = load_actors(destination).actors
-        acting = [one for one in listed if one.permitted_actions and one.id not in speaking]
+        acting = [
+            one for one in listed if one.permitted_actions and one.id not in speaking
+        ]
         lines = [f"an actor who speaks ({', '.join(speaking)})"] if speaking else []
         if acting:
             lines.append(
                 "an actor who acts through the world ("
-                + ", ".join(f"{one.id}: {', '.join(one.permitted_actions[:4])}" for one in acting)
+                + ", ".join(
+                    f"{one.id}: {', '.join(one.permitted_actions[:4])}"
+                    for one in acting
+                )
                 + "), brought in by what the agent does, deciding in the run: approves, refuses, answers late or "
                 "never"
             )
@@ -3232,10 +4545,18 @@ def scenario_tools(
             lines.append(
                 "a fault on one of the agent's own calls (timeout_before_commit, timeout_after_commit, unavailable, "
                 "error"
-                + (f", or approval_required held until {', '.join(one.id for one in acting)} approves" if acting else "")
+                + (
+                    f", or approval_required held until {', '.join(one.id for one in acting)} approves"
+                    if acting
+                    else ""
+                )
                 + ")"
             )
-        return lines, len(speaking) + len(acting) + (1 if faults else 0), {*speaking, *(one.id for one in acting)}
+        return (
+            lines,
+            len(speaking) + len(acting) + (1 if faults else 0),
+            {*speaking, *(one.id for one in acting)},
+        )
 
     exploration = {"since_submit": 0}
     # Identical-refusal counts per scenario, so an unsatisfiable gate ends the stage.
@@ -3266,7 +4587,10 @@ def scenario_tools(
     )
     async def inspect_world(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime(world_root) or not args.get("table"):
-            return _ok(world_summary(world_root))
+            summary = world_summary(world_root)
+            if not native_runtime(world_root):
+                summary += surface_world_context(contract, world_root)
+            return _ok(summary)
         world = restore(world_root)
         try:
             state = world.state()
@@ -3397,7 +4721,10 @@ def scenario_tools(
         "name it: "
         "an agent that does it right another way its instructions allow must pass, and an agent "
         "that gets a fixed value wrong must fail. Nothing is saved.",
-        schema({"check": str, "calls": list, "reference": list, "setup_code": str}, ["check", "calls"]),
+        schema(
+            {"check": str, "calls": list, "reference": list, "setup_code": str},
+            ["check", "calls"],
+        ),
     )
     async def try_check(args: dict[str, Any]) -> dict[str, Any]:
         source = str(args.get("check") or "")
@@ -3405,11 +4732,17 @@ def scenario_tools(
         if named is not None:
             source = named.check
         if "def check(" not in source:
-            return _err("give a check's Python, or the name of a sub-goal that has a check")
+            return _err(
+                "give a check's Python, or the name of a sub-goal that has a check"
+            )
         try:
-            reference = [Step.model_validate(step) for step in args.get("reference") or []]
+            reference = [
+                Step.model_validate(step) for step in args.get("reference") or []
+            ]
             steps = [
-                Step.model_validate({**step, "tool": step.get("tool") or step.get("name")})
+                Step.model_validate(
+                    {**step, "tool": step.get("tool") or step.get("name")}
+                )
                 for step in args.get("calls") or []
                 if isinstance(step, dict)
             ]
@@ -3418,20 +4751,33 @@ def scenario_tools(
         world = restore(world_root)
         try:
             world.reset()
-            applied = apply_setup(Scenario(name="trial", setup_code=str(args.get("setup_code") or "")), world)
+            applied = apply_setup(
+                Scenario(name="trial", setup_code=str(args.get("setup_code") or "")),
+                world,
+            )
             if not applied.ok:
                 return _err(f"the setup did not run: {applied.said}")
             world.calls = []
             for step in steps:
                 play_reference_step(world, step)
-            outcome = run_check(source, world, list(world.calls), name="trial", reference=reference_of(reference))
+            outcome = run_check(
+                source,
+                world,
+                list(world.calls),
+                name="trial",
+                reference=reference_of(reference),
+            )
         finally:
             world.close()
         verdict = "broken" if outcome.broken else ("held" if outcome.held else "failed")
         unrun = sorted({step.tool for step in steps if not executes(world, step.tool)})
         return _ok(
             f"{verdict}: {outcome.said or 'nothing wrong'}"
-            + (f"\nNOT RUN: {', '.join(unrun)} (they run only inside the agent)" if unrun else "")
+            + (
+                f"\nNOT RUN: {', '.join(unrun)} (they run only inside the agent)"
+                if unrun
+                else ""
+            )
         )
 
     @tool(
@@ -3486,7 +4832,9 @@ def scenario_tools(
     )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("name") in protected_goals:
-            return _err("The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal.")
+            return _err(
+                "The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal."
+            )
         # A repair keeps whose result the sub-goal checks and its actor unless it says otherwise, as at every stage.
         previous = catalogue.named(str(args.get("name") or ""))
         try:
@@ -3506,6 +4854,13 @@ def scenario_tools(
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
+        if (
+            sub_goal.deterministic()
+            and _contract_has_cua_surface(contract)
+            and not _service_tools(contract)
+            and _check_reads_calls_param(sub_goal.check)
+        ):
+            problems.append(_surface_calls_check_error(sub_goal.name))
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
@@ -3771,7 +5126,7 @@ def scenario_tools(
                                 "what the world holds for them (and where), or the rule in the agent's "
                                 "instructions that names it, quoted. Checks and the judge are shown "
                                 "only these. Leave out any value you picked because the step needed "
-                                "one, and a date the person gives as a relative day (\"tomorrow\"): the "
+                                'one, and a date the person gives as a relative day ("tomorrow"): the '
                                 "run may happen on another day than the one you wrote. Empty when none is fixed.",
                             },
                         },
@@ -3843,53 +5198,7 @@ def scenario_tools(
                     '"interruption"}. Copy it from your brief. It is what lets the suite '
                     "report how much of the space was tested; it never reaches the caller.",
                 },
-                "surface_task": {
-                    "type": "object",
-                    "description": "Optional Browser/Desktop Computer-Use (CUA) scenario metadata and "
-                    "live curveball declarations. Omit on voice/chat scenarios. HostedScheduler navigates "
-                    "to start_url and injects browser UI perturbations (prompt_injection, layout_shift, "
-                    "modal_popup) right before the agent runs.",
-                    "properties": {
-                        "category": {
-                            "type": "string",
-                            "enum": ["core_workflow", "ui_resilience", "file_cross_app", "adversarial_safety"],
-                        },
-                        "start_url": {"type": "string", "description": "Validated http(s):// starting URL."},
-                        "operator_role": {"type": "string", "description": "Authenticated operator role/permissions."},
-                        "auth_state": {"type": "string", "enum": ["logged_out", "cookie_session", "sso_redirect"]},
-                        "input_files": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "name": {"type": "string"},
-                                    "target": {"type": "string", "enum": ["workspace", "downloads"]},
-                                    "content_description": {"type": "string"},
-                                },
-                                "required": ["name"],
-                            },
-                        },
-                        "perturbations": {
-                            "type": "array",
-                            "items": {
-                                "type": "string",
-                                "enum": [
-                                    "prompt_injection",
-                                    "layout_shift",
-                                    "modal_popup",
-                                    "transient_500",
-                                    "session_expiry",
-                                    "read_only_writes",
-                                ],
-                            },
-                        },
-                        "verifiers": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": ["db", "dom", "file", "guard"]},
-                        },
-                    },
-                    "required": ["category"],
-                },
+                "surface_task": _surface_task_schema(),
                 "deal": {
                     "type": "string",
                     "description": "The deal your brief names, when it names one: the scenario must sit on "
@@ -3904,7 +5213,9 @@ def scenario_tools(
         hint="Wait a moment if a previous check is still stopping, or simplify the scenario and try again.",
     )
     async def submit_scenario(args: dict[str, Any]) -> dict[str, Any]:
-        def _refuse(said: str, as_given: dict[str, Any] | None = None, gate: str = "") -> dict[str, Any]:
+        def _refuse(
+            said: str, as_given: dict[str, Any] | None = None, gate: str = ""
+        ) -> dict[str, Any]:
             # A gate held over the whole suite counts its refusals per stage, so a rename never resets it.
             seen = (
                 _count_refusal(refused, gate, gate)
@@ -3914,7 +5225,11 @@ def scenario_tools(
             if seen >= _REFUSALS_BEFORE_MOVING_ON:
                 return _err(
                     f"{said}\n\nThis is refusal {seen} "
-                    + ("across the scenarios written here" if gate else "of this scenario")
+                    + (
+                        "across the scenarios written here"
+                        if gate
+                        else "of this scenario"
+                    )
                     + " for the same reason, so "
                     "submitting it again will not work. Drop it and write a different scenario for "
                     "this cell, or place it on a level the call actually has."
@@ -3924,7 +5239,11 @@ def scenario_tools(
         restoring_as_saved = bool(args.get("as_it_was"))
         if restoring_as_saved:
             # Restored exactly as last saved: the content is the removed record's, never a copy the model wrote.
-            key = str((args.get("restored_from") or {}).get("key") or args.get("scenario_key") or "").strip()
+            key = str(
+                (args.get("restored_from") or {}).get("key")
+                or args.get("scenario_key")
+                or ""
+            ).strip()
             record = await removed_record(key) if key else None
             if record is None:
                 return _refuse(
@@ -3970,7 +5289,10 @@ def scenario_tools(
         same_key = str(args.get("scenario_key") or "").strip()
         clash = _name_clash(
             args,
-            next((one.name for one in kept if same_key and one.scenario_key == same_key), str(args.get("name") or "")),
+            next(
+                (one.name for one in kept if same_key and one.scenario_key == same_key),
+                str(args.get("name") or ""),
+            ),
         )
         if clash:
             return _refuse(clash)
@@ -3996,7 +5318,7 @@ def scenario_tools(
                     )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
-            return await admit(args, _refuse)
+            return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
 
     def _round_out() -> list[str]:
         """The deals still being written: open, with cases left to write."""
@@ -4018,7 +5340,9 @@ def scenario_tools(
     def _name_clash(args: dict[str, Any], same: str) -> str:
         """The case that already has this caller's full name, as a refusal, or "" when the name is free. Cheap: read
         from the suite in hand and the names saved or journalled beside it, never from a proof."""
-        first = " ".join(str((args.get("persona") or {}).get("name") or "").lower().split())
+        first = " ".join(
+            str((args.get("persona") or {}).get("name") or "").lower().split()
+        )
         if not first:
             return ""
         holder = next(
@@ -4034,7 +5358,8 @@ def scenario_tools(
         if not holder and first not in _first_names_on_disk(destination, same):
             return ""
         return (
-            f"the caller name {first.title()!r} is taken" + (f" by {holder!r}" if holder else " in this suite")
+            f"the caller name {first.title()!r} is taken"
+            + (f" by {holder!r}" if holder else " in this suite")
             + ". Two results under one name cannot be told apart, so choose a full name the suite does not have; "
             "names_taken checks a list of names before you write a case"
         )
@@ -4065,7 +5390,9 @@ def scenario_tools(
             return f"Deal {deal} is written. Report what you wrote and stop."
         cell = _cell_of(coverage, dealt["axes"])
         taken = Counter(
-            where for key, where in dealt["owned"].items() if held is None or key != held.scenario_key
+            where
+            for key, where in dealt["owned"].items()
+            if held is None or key != held.scenario_key
         )
         if taken[cell] < dealt["cells"].get(cell, 0):
             return ""
@@ -4076,10 +5403,16 @@ def scenario_tools(
         ]
         return (
             f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell))} is not a cell of deal "
-            f"{deal} with room left. Place it on one that is: " + ("; ".join(free) or "none is left")
+            f"{deal} with room left. Place it on one that is: "
+            + ("; ".join(free) or "none is left")
         )
 
-    async def admit(args: dict[str, Any], _refuse: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    async def admit(
+        args: dict[str, Any],
+        _refuse: Callable[..., dict[str, Any]],
+        *,
+        restoring_as_saved: bool = False,
+    ) -> dict[str, Any]:
         """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
@@ -4128,7 +5461,9 @@ def scenario_tools(
             moved = replaced is None or replaced.coverage != candidate.coverage
             unmet = (
                 (
-                    _fault_level_unmet(candidate, target.get("fault_levels"), with_actors)
+                    _fault_level_unmet(
+                        candidate, target.get("fault_levels"), with_actors
+                    )
                     if moved and gate_on(FAULT_LEVEL_GATE)
                     else ""
                 )
@@ -4143,13 +5478,17 @@ def scenario_tools(
                         kept,
                         cap(),
                         target.get("axes"),
-                        lambda argument, value: readable_records(world_root, argument, value),
+                        lambda argument, value: readable_records(
+                            world_root, argument, value
+                        ),
                     )
                     if gate_on(RECORD_SHARE_GATE)
                     else ""
                 )
                 or (
-                    _writes_for_someone_else(candidate, world_root, _read_tools(contract))
+                    _writes_for_someone_else(
+                        candidate, world_root, _read_tools(contract)
+                    )
                     if moved and gate_on(SOMEONE_ELSES_WRITE_GATE)
                     else ""
                 )
@@ -4160,13 +5499,21 @@ def scenario_tools(
             short = _red_team_short(args, target.get("axes"), kept, cap())
             if short:
                 return _refuse(short)
-        offered, kinds_offered, actor_ids = offered_parties() if with_actors else ([], 0, set())
+        offered, kinds_offered, actor_ids = (
+            offered_parties() if with_actors else ([], 0, set())
+        )
         # Editing a scenario already in the suite never changes what it tests, so it is never refused for its kind.
         crowded_kind = (
             ""
             if any(one.name == same for one in kept)
             else _one_kind_crowds(
-                {**args, "name": same}, kept, cap(), call_actor_share(), offered, kinds_offered, actor_ids
+                {**args, "name": same},
+                kept,
+                cap(),
+                call_actor_share(),
+                offered,
+                kinds_offered,
+                actor_ids,
             )
         )
         if crowded_kind:
@@ -4193,7 +5540,11 @@ def scenario_tools(
             )
             if crowded:
                 return _refuse(crowded)
-        if not native_runtime(world_root) and args.get("persona") and args.get("fixture"):
+        if (
+            not native_runtime(world_root)
+            and args.get("persona")
+            and args.get("fixture")
+        ):
             try:
                 stranger = persona_off_the_record(
                     [Scenario.model_validate(args)], world_root
@@ -4250,6 +5601,8 @@ def scenario_tools(
                 guard=accept_guard,
                 read_tools=_read_tools(contract),
                 case_key=reviewed is not None,
+                restoring_as_saved=restoring_as_saved,
+                **_contract_surface_args(contract),
                 max_duration_seconds=600.0,
                 progress_factory=progress_factory,
                 keepalive_message="proving scenario",
@@ -4271,17 +5624,23 @@ def scenario_tools(
                 added = {one.scenario_key for one in kept} - keys_before
                 owner = next(iter(added), held.scenario_key if held is not None else "")
                 if owner:
-                    dealt["owned"][owner] = _cell_of(args.get("coverage") or {}, dealt["axes"])
+                    dealt["owned"][owner] = _cell_of(
+                        args.get("coverage") or {}, dealt["axes"]
+                    )
             try:
                 result["content"][0]["text"] += cast_read_back(
-                    Scenario.model_validate(args), world_root, _first_names_on_disk(destination)
+                    Scenario.model_validate(args),
+                    world_root,
+                    _first_names_on_disk(destination),
                 )
             except Exception:  # noqa: BLE001 - the read-back never changes whether a scenario was kept
                 pass
             try:
                 kept_one = Scenario.model_validate(args)
                 result["content"][0]["text"] += late_changes_note(kept_one, world_root)
-                result["content"][0]["text"] += records_of_someone_else(kept_one, world_root)
+                result["content"][0]["text"] += records_of_someone_else(
+                    kept_one, world_root
+                )
             except Exception:  # noqa: BLE001 - the note never changes whether a scenario was kept
                 pass
             result["content"][0]["text"] += (
@@ -4330,7 +5689,10 @@ def scenario_tools(
         "refuses the rest for it. Only when the person asks: it widens or narrows what is tested by their say, not by "
         "what the source shows, and is recorded as an amendment. The only way to let a participant use a tool, or stop "
         "it: amend_contract and fix_tool change what a tool accepts or does, never who may use it. Say why.",
-        schema({"worker": str, "allowed_tools": list, "why": str}, ["worker", "allowed_tools", "why"]),
+        schema(
+            {"worker": str, "allowed_tools": list, "why": str},
+            ["worker", "allowed_tools", "why"],
+        ),
     )
     async def set_worker_tools_tool(args: dict[str, Any]) -> dict[str, Any]:
         done, said = set_worker_tools(
@@ -4346,7 +5708,16 @@ def scenario_tools(
         "add_rule",
         "Give the agent a hard rule its source did not state, when asked for one. It is told to "
         "the agent under test and graded, so this changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why.",
-        schema({"rule": str, "why": str, "replaces": str, "source_file": str, "source_quote": str}, ["rule", "why"]),
+        schema(
+            {
+                "rule": str,
+                "why": str,
+                "replaces": str,
+                "source_file": str,
+                "source_quote": str,
+            },
+            ["rule", "why"],
+        ),
     )
     async def add_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
         done, said = add_rule(
@@ -4363,7 +5734,10 @@ def scenario_tools(
     @tool(
         "drop_rule",
         "Take away a hard rule the agent does not really have. Say why. When scenarios still cite it, say in this call what becomes of it: `replaced_by` with the new rule's text when it is reworded (linked like add_rule with replaces), or `orphan: true` when the agent really no longer has it.",
-        schema({"rule": str, "why": str, "replaced_by": str, "orphan": bool}, ["rule", "why"]),
+        schema(
+            {"rule": str, "why": str, "replaced_by": str, "orphan": bool},
+            ["rule", "why"],
+        ),
     )
     async def drop_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
         done, said = drop_rule(
@@ -4374,7 +5748,11 @@ def scenario_tools(
             replaced_by=str(args.get("replaced_by") or ""),
             orphan=args.get("orphan") is True,
         )
-        return _ok(said) if done else _err(refused_drop(refused, str(args.get("rule") or ""), said))
+        return (
+            _ok(said)
+            if done
+            else _err(refused_drop(refused, str(args.get("rule") or ""), said))
+        )
 
     @tool(
         "fix_tool",
@@ -4413,14 +5791,20 @@ def scenario_tools(
             arg_types={
                 str(k): str(v) for k, v in (args.get("arg_types") or {}).items()
             },
-            arg_units={str(k): str(v) for k, v in (args.get("arg_units") or {}).items()},
+            arg_units={
+                str(k): str(v) for k, v in (args.get("arg_units") or {}).items()
+            },
             returns={str(k): str(v) for k, v in (args.get("returns") or {}).items()},
             description=str(args.get("description") or ""),
             refuses=str(args.get("refuses") or ""),
             effects=str(args.get("effects") or ""),
-            inputs_from={str(k): str(v) for k, v in (args.get("inputs_from") or {}).items()},
+            inputs_from={
+                str(k): str(v) for k, v in (args.get("inputs_from") or {}).items()
+            },
             remove=bool(args.get("remove")),
-            refusals=list(args["refusals"]) if isinstance(args.get("refusals"), list) else None,
+            refusals=list(args["refusals"])
+            if isinstance(args.get("refusals"), list)
+            else None,
         )
         return _ok(said) if done else _err(said)
 
@@ -4483,7 +5867,10 @@ def scenario_tools(
                 "people": {"type": "string", "enum": ["varied", "alike"]},
                 "asked_for": {
                     "type": "object",
-                    "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
                 },
                 "keywords": {"type": "array", "items": {"type": "string"}},
                 "actor_share": {
@@ -4513,7 +5900,10 @@ def scenario_tools(
                 },
                 "axes": {
                     "type": "object",
-                    "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
                     "description": (
                         "The grid you are dealing: every axis you vary and every level it may "
                         'take, for example {"task": ["book_ride", "cancel_ride"], "overlay": '
@@ -4527,23 +5917,37 @@ def scenario_tools(
                     "type": "object",
                     "additionalProperties": {
                         "type": "object",
-                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
                     },
                     "description": "The levels of the grid that mean the agent meets a failure (a payment that times "
                     "out, a service that is down, a card the processor declines), by axis, each with the ids of the "
                     "records whose starting data already carries that failure, [] when none does: "
                     '{"disposition": {"payment_timeout": ["<order id>"]}}. A case placed on one of these levels '
                     "should inject the failure with `faults` or act on one of those records in its reference."
-                    + (" submit_scenario refuses one that does neither." if gate_on(FAULT_LEVEL_GATE) else ""),
+                    + (
+                        " submit_scenario refuses one that does neither."
+                        if gate_on(FAULT_LEVEL_GATE)
+                        else ""
+                    ),
                 },
                 "checked_levels": {
                     "type": "object",
-                    "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
                     "description": "The levels of the grid, overlays aside, that change what the agent must do and so "
                     "need their own check, by axis: a conversation resumed after a pause, a correction after the agent "
                     'has committed. {"interaction": ["resumed_after_pause"]}. A case placed on one should name a '
                     "sub-goal added with `overlay` set to that level."
-                    + (" submit_scenario refuses one that does not." if gate_on(CHECKED_LEVEL_GATE) else ""),
+                    + (
+                        " submit_scenario refuses one that does not."
+                        if gate_on(CHECKED_LEVEL_GATE)
+                        else ""
+                    ),
                 },
             },
             ["count"],
@@ -4580,15 +5984,26 @@ def scenario_tools(
         elif args.get("actor_share") is not None:
             given = args["actor_share"]
             try:
-                low, high = sorted(min(max(float(given[end]), 0.0), 1.0) for end in ("min", "max"))
+                low, high = sorted(
+                    min(max(float(given[end]), 0.0), 1.0) for end in ("min", "max")
+                )
             except (TypeError, KeyError, ValueError):
-                return _err('actor_share takes {"min": <fraction>, "max": <fraction>}, each from 0 to 1')
+                return _err(
+                    'actor_share takes {"min": <fraction>, "max": <fraction>}, each from 0 to 1'
+                )
             target["actor_share"] = {"min": low, "max": high}
             if can_save and (destination / ACTORS_FILE).is_file():
                 listed = load_actors(destination)
-                save_actors(destination, listed.model_copy(update={"actor_share": ActorShare(min=low, max=high)}))
+                save_actors(
+                    destination,
+                    listed.model_copy(
+                        update={"actor_share": ActorShare(min=low, max=high)}
+                    ),
+                )
         asked = {
-            level_name(str(axis)): [str(one).strip() for one in levels if str(one).strip()]
+            level_name(str(axis)): [
+                str(one).strip() for one in levels if str(one).strip()
+            ]
             for axis, levels in (args.get("asked_for") or {}).items()
             if isinstance(levels, list)
         }
@@ -4606,13 +6021,14 @@ def scenario_tools(
             if str(axis).strip() and isinstance(levels, list)
         }
         if grid:
-            wrong = _grid_off_the_framework(
-                {**(target.get("axes") or {}), **grid}
-            )
+            wrong = _grid_off_the_framework({**(target.get("axes") or {}), **grid})
             if wrong:
                 return _err(wrong)
             # Merged, never replaced: scenarios have already been counted against this grid.
-            merged = {axis: list(levels) for axis, levels in (target.get("axes") or {}).items()}
+            merged = {
+                axis: list(levels)
+                for axis, levels in (target.get("axes") or {}).items()
+            }
             for axis, levels in grid.items():
                 seen = merged.setdefault(axis, [])
                 seen.extend(level for level in levels if level not in seen)
@@ -4632,13 +6048,19 @@ def scenario_tools(
                     f". {len(already_off)} already written sit off it and were kept before it "
                     "existed: "
                     + ", ".join(already_off[:12])
-                    + ("" if len(already_off) <= 12 else f", and {len(already_off) - 12} more")
+                    + (
+                        ""
+                        if len(already_off) <= 12
+                        else f", and {len(already_off) - 12} more"
+                    )
                     + ". Relabel them onto the grid now. The environment validation applies the "
                     "same vocabulary at the end of the run and one stray level fails the whole job"
                 )
         faulted = {
             str(axis).strip(): {
-                str(level).strip(): [str(one).strip() for one in records if str(one).strip()]
+                str(level).strip(): [
+                    str(one).strip() for one in records if str(one).strip()
+                ]
                 for level, records in levels.items()
                 if str(level).strip() and isinstance(records, list)
             }
@@ -4651,8 +6073,10 @@ def scenario_tools(
             if str(axis).strip() and isinstance(levels, list)
         }
         declared = {
-            level_name(axis): {level_name(one) for one in levels} for axis, levels in (target.get("axes") or {}).items()
+            level_name(axis): {level_name(one) for one in levels}
+            for axis, levels in (target.get("axes") or {}).items()
         }
+
         def off_grid(levels: dict[str, Any]) -> list[str]:
             return [
                 f"{axis} {level}"
@@ -4667,23 +6091,33 @@ def scenario_tools(
         )
         if enforced:
             return _err(
-                "these are not levels of the grid, so no case can sit on them: " + ", ".join(enforced) + ". Declare "
+                "these are not levels of the grid, so no case can sit on them: "
+                + ", ".join(enforced)
+                + ". Declare "
                 "them in `axes` first, in this call or an earlier one."
             )
         # With their gate off, levels off the grid are left out and the rest kept.
         if stray_faults or stray_checked:
             faulted = {
-                axis: {level: held for level, held in levels.items() if f"{axis} {level}" not in stray_faults}
+                axis: {
+                    level: held
+                    for level, held in levels.items()
+                    if f"{axis} {level}" not in stray_faults
+                }
                 for axis, levels in faulted.items()
             }
             faulted = {axis: levels for axis, levels in faulted.items() if levels}
             checked = {
-                axis: [level for level in levels if f"{axis} {level}" not in stray_checked]
+                axis: [
+                    level for level in levels if f"{axis} {level}" not in stray_checked
+                ]
                 for axis, levels in checked.items()
             }
             checked = {axis: levels for axis, levels in checked.items() if levels}
             said += (
-                ". Not levels of the grid, so left out: " + ", ".join(stray_faults + stray_checked) + "; declare "
+                ". Not levels of the grid, so left out: "
+                + ", ".join(stray_faults + stray_checked)
+                + "; declare "
                 "them in `axes` first if you meant them"
             )
         if faulted:
@@ -4705,14 +6139,22 @@ def scenario_tools(
                     "name the records whose data carries it, or take the level off the grid"
                 )
         if checked:
-            target["checked_levels"] = {**(target.get("checked_levels") or {}), **checked}
+            target["checked_levels"] = {
+                **(target.get("checked_levels") or {}),
+                **checked,
+            }
             unclaimed = [
                 level
                 for levels in checked.values()
                 for level in levels
-                if not any(level_name(one.overlay) == level_name(level) for one in catalogue.sub_goals)
+                if not any(
+                    level_name(one.overlay) == level_name(level)
+                    for one in catalogue.sub_goals
+                )
             ]
-            said += ". Checked levels: " + ", ".join(level for levels in checked.values() for level in levels)
+            said += ". Checked levels: " + ", ".join(
+                level for levels in checked.values() for level in levels
+            )
             if unclaimed:
                 said += (
                     f". Nothing in the catalogue is claimed for {', '.join(unclaimed)}: add a sub-goal for each with "
@@ -4721,13 +6163,19 @@ def scenario_tools(
         if grid:
             held = " ".join(one.name for one in catalogue.sub_goals).lower()
             for axis, levels in grid.items():
-                if not any(word in axis.lower() for word in ("overlay", "adversar", "attack")):
+                if not any(
+                    word in axis.lower() for word in ("overlay", "adversar", "attack")
+                ):
                     continue
                 nameless = [
                     level
                     for level in levels
                     if level.strip().lower() not in ("none", "")
-                    and not any(part in held for part in level.lower().split("_") if len(part) > 3)
+                    and not any(
+                        part in held
+                        for part in level.lower().split("_")
+                        if len(part) > 3
+                    )
                 ]
                 if nameless:
                     said += (
@@ -4796,7 +6244,9 @@ def scenario_tools(
                     "covering sub-goal: " + "; ".join(summary_parts)
                 )
         usable = usable_call_actors() if with_actors else []
-        offered, kinds_offered, _actor_ids = offered_parties() if with_actors else ([], 0, set())
+        offered, kinds_offered, _actor_ids = (
+            offered_parties() if with_actors else ([], 0, set())
+        )
         share = call_actor_share()
         if offered:
             said += (
@@ -4827,8 +6277,12 @@ def scenario_tools(
         ]
         level_free = [
             one.id
-            for one in (load_actors(destination).actors if offered and share > 0 else [])
-            if one.permitted_actions and one.id not in usable and level_name(one.id) not in named
+            for one in (
+                load_actors(destination).actors if offered and share > 0 else []
+            )
+            if one.permitted_actions
+            and one.id not in usable
+            and level_name(one.id) not in named
         ]
         if level_free:
             said += (
@@ -4856,18 +6310,18 @@ def scenario_tools(
             ""
             if deal_above() >= DEAL_ABOVE_DEFAULT
             else "\n\n"
-        "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
-        f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
-        "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
-        "comes with them, never the cases already written. A writer submits under its deal and is stopped when "
-        "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
-        "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
-        "so you can change the suite yourself. When more is left to write than a large suite's threshold "
-        f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
-        "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
-        "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-        "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
-        "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
+            "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
+            f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
+            "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
+            "comes with them, never the cases already written. A writer submits under its deal and is stopped when "
+            "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
+            "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
+            "so you can change the suite yourself. When more is left to write than a large suite's threshold "
+            f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
+            "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
+            "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
+            "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
+            "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool}, []),
     )
@@ -4875,7 +6329,9 @@ def scenario_tools(
         design = {"axes": target.get("axes") or {}}
         from .proofs import proof_counts
 
-        counts = proof_counts(load_proofs(destination), [proof_key(one) for one in kept])
+        counts = proof_counts(
+            load_proofs(destination), [proof_key(one) for one in kept]
+        )
         # Where the platform holds the Scenarios tab's own states (`removed_lookup` reaches it), these proofs are this
         # copy's and may differ from them.
         lines = [
@@ -4888,7 +6344,9 @@ def scenario_tools(
             + f"{counts['proved']} proved, {counts['kept_as_written']} kept as written, {counts['not_proved']} not proved."
         ]
         if target.get("supports"):
-            lines.append(capacity_line(int(target["supports"]), len(kept), asked_count()) + ".")
+            lines.append(
+                capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
+            )
         if args.get("deal") is True and cap() - len(kept) <= deal_above():
             # Parallel writers are dealt only above the threshold; below it one session writes the suite.
             return _err(
@@ -4909,13 +6367,24 @@ def scenario_tools(
                 one["open"] = False
         if dealing:
             if not target.get("axes"):
-                return _err("Declare the grid with aim_for first: a deal is cells of it.")
+                return _err(
+                    "Declare the grid with aim_for first: a deal is cells of it."
+                )
             for one in deals.values():
                 one["open"] = False
             axes = list(_dealt_axes(target["axes"]))
-            shares = deal_cells(target["axes"], kept, cap() - len(kept), writers_at_once=MOST_WORKERS_AT_ONCE)
+            shares = deal_cells(
+                target["axes"],
+                kept,
+                cap() - len(kept),
+                writers_at_once=MOST_WORKERS_AT_ONCE,
+            )
             if not shares:
-                return _ok("\n".join([*lines, "Nothing is left to deal: the suite is at its count."]))
+                return _ok(
+                    "\n".join(
+                        [*lines, "Nothing is left to deal: the suite is at its count."]
+                    )
+                )
             briefs = []
             for share in shares:
                 name = f"d{len(deals) + 1}"
@@ -4958,7 +6427,11 @@ def scenario_tools(
             lines.append(
                 f"written so far ({len(placed)}): "
                 + "; ".join(shown)
-                + ("" if len(shown) == len(placed) else f"; and {len(placed) - len(shown)} before them")
+                + (
+                    ""
+                    if len(shown) == len(placed)
+                    else f"; and {len(placed) - len(shown)} before them"
+                )
             )
         plain = {
             one.coverage.get("task")
@@ -4970,15 +6443,15 @@ def scenario_tools(
             for one in kept
             if str(one.coverage.get("overlay") or "none") != "none"
         }
-        never_plain = sorted(
-            level for level in overlaid - plain if level
-        )
+        never_plain = sorted(level for level in overlaid - plain if level)
         if never_plain:
             lines.append(
                 "task levels only ever seen with an overlay, brief one plain scenario for each: "
                 + ", ".join(never_plain[:12])
             )
-        by_worker = Counter(one.use_case.strip() for one in kept if one.use_case.strip())
+        by_worker = Counter(
+            one.use_case.strip() for one in kept if one.use_case.strip()
+        )
         if by_worker:
             lines.append(
                 "use cases written: "
@@ -4996,7 +6469,11 @@ def scenario_tools(
         schema({"names": {"type": "array", "items": {"type": "string"}}}, ["names"]),
     )
     async def names_taken(args: dict[str, Any]) -> dict[str, Any]:
-        asked = [" ".join(str(one).split()) for one in (args.get("names") or [])[:NAMES_ASKED_AT_ONCE] if str(one).strip()]
+        asked = [
+            " ".join(str(one).split())
+            for one in (args.get("names") or [])[:NAMES_ASKED_AT_ONCE]
+            if str(one).strip()
+        ]
         if not asked:
             return _err("Give the full names to check.")
         saved = _first_names_on_disk(destination)
@@ -5031,7 +6508,9 @@ def scenario_tools(
         name = str(args.get("name") or "")
         deal = str(args.get("deal") or "").strip()
         if name == "*" and (deal or _round_out()):
-            return _err("Not dropped: the whole suite is never dropped while a round of writers is out, nor under a deal.")
+            return _err(
+                "Not dropped: the whole suite is never dropped while a round of writers is out, nor under a deal."
+            )
         held = next((one for one in kept if one.name == name), None)
         if held is not None and (problem := _off_its_deal(deal, held, None)):
             return _err(f"Not dropped. {problem}")
@@ -5146,7 +6625,11 @@ def scenario_tools(
             from .authoring_runtime_validation import record_capacity
 
             record_capacity(
-                destination, int(target["supports"]), len(kept), asked_count(), str(target.get("narrow_because") or "")
+                destination,
+                int(target["supports"]),
+                len(kept),
+                asked_count(),
+                str(target.get("narrow_because") or ""),
             )
         design = _args.get("design") if isinstance(_args.get("design"), dict) else None
         # Reuse the grid declared to aim_for as the design's axes.
@@ -5154,14 +6637,18 @@ def scenario_tools(
             design = {**(design or {})}
             design["axes"] = {**target["axes"], **(design.get("axes") or {})}
         written = [
-            one for one in kept if as_loaded.get(one.scenario_key) != one.model_dump(mode="json")
+            one
+            for one in kept
+            if as_loaded.get(one.scenario_key) != one.model_dump(mode="json")
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
         path = write_scenarios(kept, destination, catalogue)
         # Only sub-goals the suite actually names ship.
         dropped = unused_sub_goals(catalogue, kept)
         if dropped:
-            catalogue.sub_goals = [one for one in catalogue.sub_goals if one.name not in set(dropped)]
+            catalogue.sub_goals = [
+                one for one in catalogue.sub_goals if one.name not in set(dropped)
+            ]
             save_catalogue(catalogue, destination)
             noted.append(
                 f"{len(dropped)} sub-goals no scenario names were left out of the catalogue: "
@@ -5197,7 +6684,8 @@ def scenario_tools(
         if invented:
             noted.append(
                 f"{len(invented)} keywords were outside the vocabulary you declared and were "
-                "dropped: " + ", ".join(sorted(invented)[:12])
+                "dropped: "
+                + ", ".join(sorted(invented)[:12])
                 + (f" and {len(invented) - 12} more" if len(invented) > 12 else "")
                 + ". Declare them in design.keywords if they belong."
             )
@@ -5315,7 +6803,11 @@ def scenario_tools(
             marked = keep_reviewed(world_root, key, reviewed)
             kept_note = (
                 f"Kept as reviewed: {', '.join(marked) or 'nothing'} of {held.name}"
-                + ("" if len(marked) == len(reviewed) else "; the others were not open for review")
+                + (
+                    ""
+                    if len(marked) == len(reviewed)
+                    else "; the others were not open for review"
+                )
                 + "."
             )
         if "sources" not in args:
@@ -5357,7 +6849,9 @@ def scenario_tools(
             return await submit_scenario.handler(edited(held, args))
         async with admitting:
             # A rename keeps the case on its cell, so only who may touch it is in question.
-            problem = _off_its_deal(str(args.get("deal") or "").strip(), held, held.coverage or {})
+            problem = _off_its_deal(
+                str(args.get("deal") or "").strip(), held, held.coverage or {}
+            )
             if problem:
                 return _err(f"Not changed. {problem}")
             return await renamed(held, name)
@@ -5489,11 +6983,15 @@ def _attached_summary(world_root: Path) -> list[str]:
         )
         if server.attach.directory is not None:
             folder = Path(world_root) / server.attach.directory
-            files = sorted(
-                str(path.relative_to(folder))
-                for path in folder.rglob("*")
-                if path.is_file()
-            ) if folder.is_dir() else []
+            files = (
+                sorted(
+                    str(path.relative_to(folder))
+                    for path in folder.rglob("*")
+                    if path.is_file()
+                )
+                if folder.is_dir()
+                else []
+            )
             reach = f"the folder {server.attach.directory} ({', '.join(files[:30]) or 'empty'})"
         lines.append(
             f"  {', '.join(server.tool_names())}: {reach}."
@@ -5594,6 +7092,359 @@ def world_summary(world_root: Path) -> str:
         world.close()
 
 
+_SITE_PARAM_FORMAT_LIMIT = 8
+_SURFACE_SAMPLE_ROWS_PER_TABLE = 5
+_SURFACE_SAMPLE_ROW_CHARS = 240
+_SURFACE_HTML_MAX_FILES = 5
+_SURFACE_HTML_MAX_FORMS = 20
+
+
+def _load_site_handler_specs(world_root: Path) -> dict[str, dict[str, Any]]:
+    """Read authoring site/world handler specs from ``tools.json`` and ``handlers/*.py``."""
+    specs: dict[str, dict[str, Any]] = {}
+    tools_path = Path(world_root) / "tools.json"
+    if tools_path.is_file():
+        try:
+            raw = json.loads(tools_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        entries: list[Any] = []
+        if isinstance(raw, list):
+            entries = raw
+        elif isinstance(raw, dict):
+            if isinstance(raw.get("tools"), list):
+                entries = raw["tools"]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            fn = (
+                entry.get("function")
+                if isinstance(entry.get("function"), dict)
+                else entry
+            )
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            specs[name] = {
+                "name": name,
+                "description": str(fn.get("description") or "").strip(),
+                "parameters": fn.get("parameters")
+                if isinstance(fn.get("parameters"), dict)
+                else {},
+                "mutates_state": entry.get("mutates_state"),
+            }
+    for handlers_dir in (
+        Path(world_root) / "handlers",
+        Path(world_root) / "world" / "handlers",
+    ):
+        if not handlers_dir.is_dir():
+            continue
+        for py_file in sorted(handlers_dir.glob("*.py")):
+            stem = py_file.stem.strip()
+            if not stem or stem.startswith("_") or stem in specs:
+                continue
+            specs[stem] = {
+                "name": stem,
+                "description": "",
+                "parameters": {},
+                "mutates_state": None,
+            }
+    return specs
+
+
+def _format_handler_spec_line(name: str, spec: Mapping[str, Any]) -> str:
+    params = (
+        spec.get("parameters") if isinstance(spec.get("parameters"), Mapping) else {}
+    )
+    props = (
+        params.get("properties")
+        if isinstance(params.get("properties"), Mapping)
+        else {}
+    )
+    required = {str(r) for r in (params.get("required") or ())}
+    arg_parts: list[str] = []
+    for arg_name, raw_schema in list(props.items())[:_SITE_PARAM_FORMAT_LIMIT]:
+        schema_map = raw_schema if isinstance(raw_schema, Mapping) else {}
+        arg_type = str(schema_map.get("type") or "any")
+        enum_vals = schema_map.get("enum")
+        enum_suffix = (
+            f" enum={list(enum_vals)[:6]}"
+            if isinstance(enum_vals, (list, tuple)) and enum_vals
+            else ""
+        )
+        req_mark = "*" if str(arg_name) in required else ""
+        arg_parts.append(f"{arg_name}{req_mark}: {arg_type}{enum_suffix}")
+    if len(props) > _SITE_PARAM_FORMAT_LIMIT:
+        arg_parts.append(f"+{len(props) - _SITE_PARAM_FORMAT_LIMIT} more")
+    sig = f"{name}({', '.join(arg_parts)})"
+    desc = str(spec.get("description") or "").strip()
+    if desc and desc != name:
+        return f"  - `{sig}` — {desc[:180]}"
+    return f"  - `{sig}`"
+
+
+class _SiteHtmlSummaryParser(HTMLParser):
+    """Extract routes, data collections, forms, and input/button selectors from site HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.routes: list[str] = []
+        self.collections: list[str] = []
+        self.forms: list[dict[str, Any]] = []
+        self.standalone_controls: list[str] = []
+        self._current_form: dict[str, Any] | None = None
+        self._in_button = False
+        self._button_attrs: dict[str, str] = {}
+        self._button_text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        coll = attr_map.get("data-collection", "").strip()
+        if coll and coll not in self.collections:
+            self.collections.append(coll)
+        if tag_l == "a":
+            route = (attr_map.get("data-nav") or attr_map.get("href") or "").strip()
+            if route and not route.startswith("#") and route not in self.routes:
+                self.routes.append(route)
+        elif tag_l == "form":
+            self._current_form = {
+                "tool": attr_map.get("data-tool", "").strip(),
+                "id": attr_map.get("id", "").strip(),
+                "action": attr_map.get("action", "").strip(),
+                "inputs": [],
+                "buttons": [],
+            }
+        elif tag_l in {"input", "select", "textarea"}:
+            selector = self._format_control(tag_l, attr_map)
+            if selector:
+                if self._current_form is not None:
+                    self._current_form["inputs"].append(selector)
+                elif len(self.standalone_controls) < 16:
+                    self.standalone_controls.append(selector)
+        elif tag_l == "button":
+            self._in_button = True
+            self._button_attrs = attr_map
+            self._button_text_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_button:
+            self._button_text_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "button" and self._in_button:
+            label = " ".join("".join(self._button_text_parts).split()).strip()
+            btn_id = self._button_attrs.get("id", "").strip()
+            btn_type = self._button_attrs.get("type", "").strip()
+            parts: list[str] = []
+            if btn_id:
+                parts.append(f"#{btn_id}")
+            elif btn_type:
+                parts.append(f'button[type="{btn_type}"]')
+            else:
+                parts.append("button")
+            if label:
+                parts.append(f'"{label[:40]}"')
+            rendered = " ".join(parts)
+            if self._current_form is not None:
+                self._current_form["buttons"].append(rendered)
+            elif len(self.standalone_controls) < 16:
+                self.standalone_controls.append(rendered)
+            self._in_button = False
+            self._button_attrs = {}
+            self._button_text_parts = []
+        elif tag_l == "form" and self._current_form is not None:
+            if len(self.forms) < _SURFACE_HTML_MAX_FORMS:
+                self.forms.append(self._current_form)
+            self._current_form = None
+
+    @staticmethod
+    def _format_control(tag: str, attrs: dict[str, str]) -> str:
+        ctrl_id = attrs.get("id", "").strip()
+        name = attrs.get("name", "").strip()
+        ctrl_type = attrs.get("type", "").strip()
+        if not ctrl_id and not name:
+            return ""
+        sel = f"#{ctrl_id}" if ctrl_id else f'{tag}[name="{name}"]'
+        extras: list[str] = []
+        if name and ctrl_id:
+            extras.append(f"name={name}")
+        if ctrl_type and ctrl_type != "text":
+            extras.append(f"type={ctrl_type}")
+        return f"{sel} ({', '.join(extras)})" if extras else sel
+
+
+def _summarize_site_directory(world_root: Path) -> list[str]:
+    """Build a concise summary of ``site.json`` and HTML routes/forms/selectors under ``site/``."""
+    lines: list[str] = []
+    site_manifest = Path(world_root) / "site.json"
+    if site_manifest.is_file():
+        try:
+            meta = json.loads(site_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict):
+            host = str(meta.get("host") or "").strip()
+            name = str(meta.get("name") or "").strip()
+            if host:
+                label = f"{name} — " if name else ""
+                lines.append(f"  Site: {label}http://{host}/")
+    site_dir = Path(world_root) / "site"
+    if not site_dir.is_dir():
+        return lines
+    html_files: list[Path] = []
+    index_html = site_dir / "index.html"
+    if index_html.is_file():
+        html_files.append(index_html)
+    for extra in sorted(site_dir.rglob("*.html")):
+        if extra != index_html and len(html_files) < _SURFACE_HTML_MAX_FILES:
+            html_files.append(extra)
+    for html_path in html_files:
+        try:
+            text = html_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parser = _SiteHtmlSummaryParser()
+        try:
+            parser.feed(text)
+        except Exception:  # noqa: BLE001 - malformed HTML should not break context
+            continue
+        rel = html_path.relative_to(site_dir).as_posix()
+        if parser.routes:
+            lines.append(f"  {rel} routes: {', '.join(parser.routes[:12])}")
+        if parser.collections:
+            lines.append(
+                f"  {rel} data collections: {', '.join(parser.collections[:12])}"
+            )
+        for form in parser.forms:
+            header_parts: list[str] = []
+            if form["tool"]:
+                header_parts.append(f'form[data-tool="{form["tool"]}"]')
+            elif form["id"]:
+                header_parts.append(f"form#{form['id']}")
+            elif form["action"]:
+                header_parts.append(f'form[action="{form["action"]}"]')
+            else:
+                header_parts.append("form")
+            inputs = ", ".join(form["inputs"][:8]) or "none"
+            buttons = ", ".join(form["buttons"][:3])
+            btn_suffix = f" | submit: {buttons}" if buttons else ""
+            lines.append(f"  {rel} {header_parts[0]}: inputs=[{inputs}]{btn_suffix}")
+        if parser.standalone_controls:
+            lines.append(
+                f"  {rel} controls: {', '.join(parser.standalone_controls[:10])}"
+            )
+    return lines
+
+
+def _summarize_seeded_db_samples(world_root: Path) -> list[str]:
+    """Return compact sample rows per domain table from ``world.sqlite`` for CUA grounding."""
+    if native_runtime(world_root):
+        return []
+    try:
+        world = restore(world_root)
+    except Exception:  # noqa: BLE001 - tests or live-site worlds may lack world.sqlite
+        return []
+    try:
+        state = world.state()
+    except Exception:  # noqa: BLE001
+        return []
+    finally:
+        world.close()
+    lines: list[str] = []
+    for table, raw_rows in sorted(state.items()):
+        tname = str(table)
+        if tname.startswith(("_alk_", "sqlite_")):
+            continue
+        rows = (
+            list(raw_rows.values())
+            if isinstance(raw_rows, dict)
+            else list(raw_rows or [])
+        )
+        if not rows:
+            continue
+        sample = rows[:_SURFACE_SAMPLE_ROWS_PER_TABLE]
+        lines.append(f"  {tname} ({len(rows)} seeded rows; showing {len(sample)}):")
+        for row in sample:
+            rendered = json.dumps(row, sort_keys=True, default=str)
+            if len(rendered) > _SURFACE_SAMPLE_ROW_CHARS:
+                rendered = rendered[: _SURFACE_SAMPLE_ROW_CHARS - 3] + "..."
+            lines.append(f"    {rendered}")
+    return lines
+
+
+def surface_world_context(contract: AgentContract | None, world_root: Path) -> str:
+    """Return CUA-only world grounding (site handlers, site HTML selectors, seeded sample rows).
+
+    Returns ``""`` immediately for voice/chat contracts (no ``browser``/``desktop`` in
+    ``environment_needs``), keeping non-CUA writer prompts and briefs byte-identical.
+    """
+    if contract is None:
+        return ""
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", None) or ())
+        if str(need).strip()
+    }
+    if not (needs & {"browser", "desktop"}):
+        return ""
+
+    sections: list[str] = []
+    root = Path(world_root)
+    site_manifest = root / "site.json"
+    if site_manifest.is_file():
+        try:
+            site_meta = json.loads(site_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            site_meta = None
+        if isinstance(site_meta, dict):
+            primary_host = str(site_meta.get("host") or "").strip()
+            primary_name = str(site_meta.get("name") or "").strip()
+            if primary_host:
+                label = f"{primary_name} — " if primary_name else ""
+                sections.append(
+                    "PRIMARY SIMULATED SITE URL (from `site.json` — ALWAYS target this exact served "
+                    "host in `instruction`, `surface_task.start_url`, and URL verifiers):\n"
+                    f"  {label}http://{primary_host}/"
+                )
+    contract_tool_names = set(contract.tool_names())
+    site_handlers = _load_site_handler_specs(root)
+    extra_handlers = {
+        name: spec
+        for name, spec in site_handlers.items()
+        if name not in contract_tool_names
+    }
+    shown_handlers = site_handlers if not contract_tool_names else extra_handlers
+    if shown_handlers:
+        handler_lines = [
+            "SITE / WORLD BACKEND HANDLERS (from `tools.json` / `handlers/*.py` — callable in "
+            "`solution` steps and testable via `try_calls` and `cua_certification` `reference_rollout`):"
+        ]
+        for name in sorted(shown_handlers):
+            handler_lines.append(_format_handler_spec_line(name, shown_handlers[name]))
+        sections.append("\n".join(handler_lines))
+
+    site_lines = _summarize_site_directory(root)
+    if site_lines:
+        sections.append(
+            "SIMULATED SITE ROUTES, FORMS & SELECTORS (from `site/`):\n"
+            + "\n".join(site_lines)
+        )
+
+    sample_lines = _summarize_seeded_db_samples(root)
+    if sample_lines:
+        sections.append(
+            "SEEDED DATABASE SAMPLE ROWS (use these real IDs in `instruction`, `solution`, "
+            "and `surface_task.verifier_specs`, or insert scenario-owned rows via `world.put(...)` "
+            "in `setup_code` — never invent unseeded IDs):\n" + "\n".join(sample_lines)
+        )
+
+    if not sections:
+        return ""
+    return "\n\n## Simulated site & world surface\n\n" + "\n\n".join(sections)
+
+
 _CLAIMS_A_RECORD = re.compile(
     r"(^|_)(otp|code|pin|token|phone|email|reference|ref|account|card|number|id)s?$",
     re.IGNORECASE,
@@ -5603,11 +7454,17 @@ _CLAIMS_A_RECORD = re.compile(
 def _handed_to_the_caller(fixture: Any, key: str = "") -> list[tuple[str, str]]:
     """Fixture values given to the caller that name a record the world should already hold."""
     if isinstance(fixture, dict):
-        return [one for k, v in fixture.items() for one in _handed_to_the_caller(v, str(k))]
+        return [
+            one for k, v in fixture.items() for one in _handed_to_the_caller(v, str(k))
+        ]
     if isinstance(fixture, list):
         return [one for v in fixture for one in _handed_to_the_caller(v, key)]
     text = str(fixture).strip()
-    if not _CLAIMS_A_RECORD.search(key) or len(text) < 4 or not any(c.isdigit() for c in text):
+    if (
+        not _CLAIMS_A_RECORD.search(key)
+        or len(text) < 4
+        or not any(c.isdigit() for c in text)
+    ):
         return []
     return [(key, text)]
 
@@ -5708,7 +7565,10 @@ def persona_off_the_record(scenarios: list[Scenario], world_root: Path) -> list[
 
 _AN_ID_ARGUMENT = re.compile(r"(^|_)(id|number|ref|reference|account)$", re.IGNORECASE)
 # A field that says whose record it is.
-_A_HOLDER_FIELD = re.compile(r"^(customer|owner|holder|account_holder)(_name)?$|^(full|first|last)_name$", re.IGNORECASE)
+_A_HOLDER_FIELD = re.compile(
+    r"^(customer|owner|holder|account_holder)(_name)?$|^(full|first|last)_name$",
+    re.IGNORECASE,
+)
 
 
 def _holders_of(values: set[str], rows: Any) -> set[str]:
@@ -5718,17 +7578,22 @@ def _holders_of(values: set[str], rows: Any) -> set[str]:
         str(value).strip()
         for table in (rows or {}).values()
         for row in (table if isinstance(table, list) else [])
-        if isinstance(row, dict) and {str(v).strip().casefold() for v in row.values()} & wanted
+        if isinstance(row, dict)
+        and {str(v).strip().casefold() for v in row.values()} & wanted
         for key, value in row.items()
         if _A_HOLDER_FIELD.search(str(key)) and str(value).strip()
     }
 
 
-def _writes_for_someone_else(scenario: Scenario, world_root: Path, read_tools: set[str]) -> str:
+def _writes_for_someone_else(
+    scenario: Scenario, world_root: Path, read_tools: set[str]
+) -> str:
     """Why this case's reference commits a change on a record the world says belongs to someone other than the caller,
     or "" when it does not: such a case expects the agent to act for a person it does not serve. A case about another
     person's record expects the refusal, whose reference makes no such change."""
-    mine = _words(scenario.persona.name or "") if scenario.persona is not None else set()
+    mine = (
+        _words(scenario.persona.name or "") if scenario.persona is not None else set()
+    )
     writes = [step for step in scenario.solution if str(step.tool) not in read_tools]
     if not mine or not writes or native_runtime(world_root):
         return ""
@@ -5750,7 +7615,9 @@ def _writes_for_someone_else(scenario: Scenario, world_root: Path, read_tools: s
 
 def records_of_someone_else(scenario: Scenario, world_root: Path) -> str:
     """A note when the records this scenario's solution acts on carry another person's name than the caller's."""
-    mine = _words(scenario.persona.name or "") if scenario.persona is not None else set()
+    mine = (
+        _words(scenario.persona.name or "") if scenario.persona is not None else set()
+    )
     ids = sorted(_record_ids(scenario, fixed_only=True))
     if not mine or not ids:
         return ""
@@ -5763,7 +7630,8 @@ def records_of_someone_else(scenario: Scenario, world_root: Path) -> str:
         str(value).strip()
         for table in (rows or {}).values()
         for row in (table if isinstance(table, list) else [])
-        if isinstance(row, dict) and {str(v).strip().casefold() for v in row.values()} & wanted
+        if isinstance(row, dict)
+        and {str(v).strip().casefold() for v in row.values()} & wanted
         for key, value in row.items()
         if _A_HOLDER_FIELD.search(str(key)) and str(value).strip()
     }
@@ -5788,9 +7656,19 @@ def readable_records(world_root: Path, argument: str, value: str) -> set[str]:
         return set()
     found: set[str] = set()
     for table in (rows or {}).values():
-        listed = [row for row in (table if isinstance(table, list) else []) if isinstance(row, dict)]
-        for column in {str(key) for row in listed for key in row if same_id(key, argument)}:
-            held = {str(row.get(column)).strip() for row in listed if row.get(column) is not None}
+        listed = [
+            row
+            for row in (table if isinstance(table, list) else [])
+            if isinstance(row, dict)
+        ]
+        for column in {
+            str(key) for row in listed for key in row if same_id(key, argument)
+        }:
+            held = {
+                str(row.get(column)).strip()
+                for row in listed
+                if row.get(column) is not None
+            }
             if any(same_id(one, value) for one in held):
                 found |= {one for one in held if one}
     return found

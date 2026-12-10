@@ -2520,7 +2520,12 @@ def _names_action(entry: Mapping[str, Any], action: str) -> bool:
 
 
 # Notices that make a trial unmeasured, never passed or failed on what it lacked.
-UNMEASURED_NOTICES = ("fault_not_applied", "fault_unknown_action", "fault_unreadable")
+UNMEASURED_NOTICES = (
+    "fault_not_applied",
+    "fault_unknown_action",
+    "fault_unreadable",
+    "simulator_failed",
+)
 
 
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
