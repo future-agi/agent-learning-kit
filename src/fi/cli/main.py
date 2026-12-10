@@ -14,6 +14,7 @@ from fi.cli.commands.validate import validate
 from fi.cli.commands.config import config_app
 from fi.cli.commands.view import view
 from fi.cli.commands.export import export
+from fi.cli.commands.ci import ci_app
 
 # Create main app
 app = typer.Typer(
@@ -34,6 +35,7 @@ app.command("validate", help="Validate configuration file")(validate)
 app.command("view", help="View evaluation results from previous runs")(view)
 app.command("export", help="Export evaluation results to file")(export)
 app.add_typer(config_app, name="config", help="Manage CLI configuration")
+app.add_typer(ci_app, name="ci", help="CI/CD commands: gate a pipeline on evaluation results")
 
 
 @app.callback(invoke_without_command=True)
