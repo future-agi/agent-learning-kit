@@ -1739,6 +1739,92 @@ def test_with_one_fixed_user_a_reset_suspends_the_world_s_triggers_and_refuses_o
         assert connection.execute("SELECT count(*) FROM audit.ran_as").fetchone() == (0,)
 
 
+def test_replica_trigger_guard_scopes_all_customer_schemas_and_formats_schema_prefix() -> None:
+    """Unit check (no live Postgres needed): `_TRIGGERS_FIRING_ANYWAY` inspects all customer
+    schemas and `_restore_as_admin` / `_restore_as_role_itself` report custom-schema triggers
+    qualified as `schema.table.trigger` while keeping `public` triggers as `table.trigger`."""
+    from fi.alk.harness.world.stores import Snapshot, StoreError
+    from fi.alk.harness.world.stores.postgres import _TRIGGERS_FIRING_ANYWAY, AttachedPostgresStore
+
+    assert "n.nspname = 'public'" not in _TRIGGERS_FIRING_ANYWAY
+    assert "n.nspname NOT IN ('pg_catalog', 'information_schema')" in _TRIGGERS_FIRING_ANYWAY
+    assert "SELECT n.nspname, c.relname, t.tgname" in _TRIGGERS_FIRING_ANYWAY
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[str, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[str, ...]]:
+            return self._rows
+
+    class _FakeConn:
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> _FakeCursor:
+            if sql == _TRIGGERS_FIRING_ANYWAY:
+                return _FakeCursor(
+                    [("planner_internal", "events", "always_fire"), ("public", "riders", "noted")]
+                )
+            return _FakeCursor([("planner_internal", "events"), ("public", "riders")])
+
+    store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=False)
+    store._admin_connect = lambda: _FakeConn()  # type: ignore[method-assign]
+    store._reset_tables = lambda _c: [("planner_internal", "events"), ("public", "riders")]  # type: ignore[method-assign]
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire, riders\.noted"):
+        store._restore_as_admin(Snapshot())
+
+    role_store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=True)
+    role_store._reader_connect = lambda writable=False: _FakeConn()  # type: ignore[method-assign]
+    role_store._reset_tables = lambda _c: [("planner_internal", "events")]  # type: ignore[method-assign]
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        role_store._restore_as_role_itself(Snapshot())
+
+
+@real_postgres
+def test_custom_schema_always_trigger_refuses_reset(door_worlds, monkeypatch) -> None:
+    """Real Postgres check: an ENABLE ALWAYS trigger on a table in a custom schema refuses
+    reset in both PER_USER and FIXED_USER modes, naming `schema.table.trigger`."""
+    from fi.alk.harness import privilege
+    from fi.alk.harness.world.stores import StoreError
+    from fi.alk.harness.world.stores.postgres import attached_world_store
+
+    superuser, world, _door, _reset = door_worlds(True)
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        connection.execute(
+            "CREATE SCHEMA planner_internal; "
+            "CREATE TABLE planner_internal.events (id serial PRIMARY KEY, note text); "
+            "CREATE FUNCTION planner_internal.noop() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN NEW; END $$; "
+            "CREATE TRIGGER always_fire AFTER INSERT ON planner_internal.events "
+            "FOR EACH ROW EXECUTE FUNCTION planner_internal.noop(); "
+            "ALTER TABLE planner_internal.events ENABLE ALWAYS TRIGGER always_fire; "
+            "GRANT USAGE ON SCHEMA planner_internal TO PUBLIC; "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA planner_internal TO PUBLIC;"
+        )
+
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.FIXED_USER)
+    admin_store = attached_world_store(SimpleNamespace(address=superuser, tool_address=None))
+    admin_snap = admin_store.freeze()
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        admin_store.restore(admin_snap)
+
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER)
+    endpoint = SimpleNamespace(
+        address=superuser,
+        tool_address=world,
+        store_address=door_worlds.store_url,
+        log_address=door_worlds.log_url,
+    )
+    role_store = attached_world_store(endpoint)
+    role_snap = role_store.freeze()
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        role_store.restore(role_snap)
+
+
 @real_postgres
 def test_the_seed_runs_as_the_migrations_login_so_it_cannot_plant_in_pg_catalog(tmp_path: Path):
     """R4-2: the seed used to run as the superuser and could create `pg_catalog.format(text, text)` and add it to

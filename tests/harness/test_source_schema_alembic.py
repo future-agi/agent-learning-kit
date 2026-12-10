@@ -510,7 +510,6 @@ def test_trip_planner_partial_index_dialect_guard_and_rls_loop(tmp_path: Path) -
         "WHERE (status IN ('queued', 'running'));"
     ) in sql
     assert "ROW LEVEL SECURITY" not in sql.upper()
-    assert "REVOKE ALL" not in sql.upper()
     assert "CREATE SCHEMA IF NOT EXISTS planner_internal;" in sql
     assert "REVOKE" not in sql.upper()
 

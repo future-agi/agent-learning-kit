@@ -43,7 +43,10 @@ from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
-from .source_schema.ddl import documented_ddl_statements as _documented_ddl_statements
+from .source_schema.ddl import (
+    documented_ddl_statements as _documented_ddl_statements,
+    safe_schema_name,
+)
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -5412,22 +5415,23 @@ LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = tuple(
 def langgraph_checkpoint_ddl(schema: str = "public") -> str:
     """Pre-seed SQL for ``langgraph-checkpoint-postgres`` in ``schema``.
 
-    For custom schemas, prepends ``CREATE SCHEMA IF NOT EXISTS <schema>`` (executed at build time
-    by the migrator; ``_NO_CREATE_IN_WORLD`` strips ``CREATE`` afterwards so world roles remain
-    DML-only).
+    For custom schemas, prepends ``CREATE SCHEMA IF NOT EXISTS "<schema>"`` (executed at build
+    time by the migrator; ``_NO_CREATE_IN_WORLD`` strips ``CREATE`` afterwards so world roles
+    remain DML-only). ``public`` stays unquoted to preserve byte-identity with
+    ``LANGGRAPH_CHECKPOINT_DDL``; custom names are lowercased and double-quoted for defense in
+    depth against PostgreSQL reserved keywords.
     """
-    from .source_schema.ddl import safe_schema_name
-
     if schema != "public" and not safe_schema_name(schema):
         raise ValueError(f"unsafe_langgraph_checkpoint_schema: {schema!r}")
-    head = "" if schema == "public" else f"\nCREATE SCHEMA IF NOT EXISTS {schema};"
+    target = "public" if schema == "public" else f'"{schema.lower()}"'
+    head = "" if schema == "public" else f"\nCREATE SCHEMA IF NOT EXISTS {target};"
     migrations = "\n".join(
-        stmt.format(schema=schema) for stmt in _LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES
+        stmt.format(schema=target) for stmt in _LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES
     )
     return (
         f"{head}\n"
         + migrations
-        + f"\nINSERT INTO {schema}.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(_LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES) - 1}) ON CONFLICT DO NOTHING;\n"
+        + f"\nINSERT INTO {target}.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(_LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES) - 1}) ON CONFLICT DO NOTHING;\n"
     )
 
 

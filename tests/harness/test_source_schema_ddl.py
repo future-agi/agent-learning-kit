@@ -61,6 +61,10 @@ def test_schema_alter_table_and_create_statements_are_kept(stmt: str) -> None:
         'CREATE SCHEMA "QuotedSchema";',
         "CREATE SCHEMA s CREATE TABLE t (id int);",
         "CREATE SCHEMA authorization;",
+        "CREATE SCHEMA default;",
+        "CREATE SCHEMA user;",
+        "CREATE SCHEMA IF NOT EXISTS select;",
+        "CREATE SCHEMA current_user;",
         "CREATE SCHEMA k\u212aelvin;",
     ],
 )

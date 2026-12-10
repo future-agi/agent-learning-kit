@@ -1129,6 +1129,18 @@ def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path
                 "async def init(conn, env):\n"
                 '    await conn.execute("SET search_path TO planner_internal")\n'
                 '    await conn.execute("SET SESSION search_path = custom_ckpt, public")\n'
+                '    await conn.execute("SET LOCAL search_path TO local_ckpt")\n'
+                '    await conn.execute("SET SEARCH_PATH TO upper_ckpt")\n'
+                '    opts = "-c search_path=opt_ckpt"\n'
+                '    opts2 = "-c statement_timeout=5000 -c search_path=opt_multi,public"\n'
+                '    bad_opts = "-c search_path=app%s"\n'
+                '    bad_opts_default = "-c search_path=default"\n'
+                '    bad_opts_public = "-c search_path=public,ignored_second"\n'
+                '    await conn.execute("SET search_path TO DEFAULT")\n'
+                '    await conn.execute("SET search_path = user")\n'
+                '    await conn.execute("SET search_path TO select")\n'
+                '    await conn.execute("SET search_path TO current_user")\n'
+                '    await conn.execute("SET search_path TO %s")\n'
                 '    await conn.execute(f"SET search_path TO app{env}")\n'
                 '    await conn.execute("SET search_path TO public")\n'
                 '    await conn.execute(\'SET search_path TO "$user", public\')\n'
@@ -1138,4 +1150,11 @@ def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path
             )
         },
     )
-    assert langgraph_checkpoint_schemas(repo) == ("custom_ckpt", "planner_internal")
+    assert langgraph_checkpoint_schemas(repo) == (
+        "custom_ckpt",
+        "local_ckpt",
+        "opt_ckpt",
+        "opt_multi",
+        "planner_internal",
+        "upper_ckpt",
+    )

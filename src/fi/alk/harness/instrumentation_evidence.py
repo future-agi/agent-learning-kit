@@ -13,6 +13,7 @@ from .import_lines import import_lines
 from . import workspace_glob
 from .python_source import EscapeBudget, ParseBudget, parsed_or_syntax_error, read_module
 from .source_folder import is_within
+from .source_schema.ddl import safe_schema_name
 
 _SKIPPED_DIRECTORIES = {
     ".git",
@@ -253,7 +254,11 @@ def _dependencies(manifest: dict[str, Any]) -> set[str]:
 
 
 _SEARCH_PATH_RE = re.compile(
-    r"^\s*SET\s+(?:SESSION\s+)?search_path\s*(?:TO|=)\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:\s*(?:,|;|$))",
+    r"^\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?search_path\s*(?:TO|=)\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:\s*(?:,|;|$))",
+    re.IGNORECASE | re.ASCII,
+)
+_SEARCH_PATH_OPTION_RE = re.compile(
+    r"(?:^|\s|=)-c\s*search_path\s*=\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:,|\s|$)",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -274,16 +279,24 @@ def uses_langgraph_postgres_checkpointer(
 def langgraph_checkpoint_schemas(
     root: Path, reached: Iterable[Path] = ()
 ) -> tuple[str, ...]:
-    """Custom Postgres schemas targeted by literal ``SET [SESSION] search_path TO/= <schema>``
-    SQL statements in the agent's Python source, filtered through ``safe_schema_name``."""
-    from .source_schema.ddl import safe_schema_name
-
+    """Custom Postgres schemas targeted by static ``search_path`` literals in the agent's Python
+    source (``SET [SESSION|LOCAL] search_path TO/= <schema>`` or libpq ``-c search_path=<schema>``),
+    filtered through ``safe_schema_name``."""
+    # Shortcut: scans all Python files in the agent repo for static `search_path` literals rather
+    # than proving dataflow into `AsyncPostgresSaver`. Dynamic/parameterized forms (`%s`, f-strings)
+    # and `set_config('search_path', ...)` are not evaluated, and a non-checkpointer `search_path`
+    # literal (e.g. in Alembic or a helper) will also have inert checkpoint tables pre-seeded.
     found: set[str] = set()
     budget = ParseBudget()
     escapes = EscapeBudget(reader="search_path scan")
 
     def _scan_file(path: Path) -> None:
-        text = read_module(path, needles=(b"search_path",), escapes=escapes, also=(also := []))
+        text = read_module(
+            path,
+            needles=(b"search_path", b"SEARCH_PATH"),
+            escapes=escapes,
+            also=(also := []),
+        )
         if text is None:
             return
         for reading in (text, *also):
@@ -305,10 +318,11 @@ def langgraph_checkpoint_schemas(
                     pending.extend(node.orelse)
                     continue
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if (match := _SEARCH_PATH_RE.match(node.value)) is not None:
-                        raw_schema = match.group(1)
-                        if safe_schema_name(raw_schema):
-                            found.add(raw_schema.lower())
+                    for pattern in (_SEARCH_PATH_RE, _SEARCH_PATH_OPTION_RE):
+                        for match in pattern.finditer(node.value):
+                            raw_schema = match.group(1)
+                            if safe_schema_name(raw_schema):
+                                found.add(raw_schema.lower())
                 else:
                     pending.extend(ast.iter_child_nodes(node))
 
