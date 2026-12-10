@@ -185,6 +185,117 @@ def test_executor_reports_early_failure_without_running_suite(tmp_path, monkeypa
     assert result.failure.code == "generic_runtime_validation_failed"
 
 
+def _setup_await_harness_build(
+    tmp_path,
+    monkeypatch,
+    *,
+    contract_body: str | None,
+    source_kind: str = "local_repository",
+    validate,
+    prove=None,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    if contract_body is not None:
+        (output / "contract.json").write_text(contract_body)
+    (output / "_FINISHED").write_text("ok\n")
+    source_spec = (
+        {"kind": "provider"}
+        if source_kind == "provider"
+        else {"kind": "local_repository", "local_path": str(source)}
+    )
+    job = HarnessJob(
+        job_id="await-readiness",
+        run_id="await-readiness",
+        execution="local",
+        source=source_spec,
+        agent={"connector": "auto"},
+        scenario_count=2,
+        metadata={"generic_harness_v1": True},
+    )
+    job_path = tmp_path / "job.json"
+    job_path.write_text(job.model_dump_json())
+
+    monkeypatch.setattr(authoring_entrypoint, "_await_harness", lambda _: 0)
+    monkeypatch.setattr(authoring_entrypoint, "_review_while_writing", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        authoring_entrypoint,
+        "_prove_scenarios",
+        prove if prove is not None else (lambda *a, **kw: None),
+    )
+    monkeypatch.setattr(
+        authoring_entrypoint, "load_written", lambda _: [object(), object()]
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.authoring_runtime_validation.validate_and_repair", validate
+    )
+    return [
+        str(job_path),
+        "--source",
+        str(source),
+        "--output",
+        str(output),
+        "--await-harness",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("contract_body", "source_kind", "expected"),
+    [
+        (json.dumps({"agent": "example", "modality": "chat"}), "local_repository", ["readiness", "final"]),
+        (json.dumps({"agent": "example", "modality": "voice"}), "local_repository", ["final"]),
+        (json.dumps({"agent": "example", "modality": "chat"}), "provider", ["final"]),
+        (None, "local_repository", ["final"]),
+        ("{", "local_repository", ["final"]),
+    ],
+)
+def test_await_harness_runs_readiness_before_final_validation(
+    tmp_path, monkeypatch, contract_body, source_kind, expected
+):
+    observed = []
+
+    async def validate(candidate, candidate_source, candidate_authoring, **kwargs):
+        observed.append("readiness" if kwargs.get("readiness_only") else "final")
+
+    argv = _setup_await_harness_build(
+        tmp_path,
+        monkeypatch,
+        contract_body=contract_body,
+        source_kind=source_kind,
+        validate=validate,
+    )
+    assert authoring_entrypoint.main(argv, validate_runtime=True) == 0
+    assert observed == expected
+
+
+def test_await_harness_readiness_failure_stops_before_final_validation(
+    tmp_path, monkeypatch
+):
+    observed = []
+
+    async def validate(candidate, candidate_source, candidate_authoring, **kwargs):
+        if kwargs.get("readiness_only"):
+            observed.append("readiness")
+            raise RuntimeValidationError("environment", "bad chat template")
+        observed.append("final")
+
+    def unexpected_prove(*args, **kwargs):
+        observed.append("prove")
+
+    argv = _setup_await_harness_build(
+        tmp_path,
+        monkeypatch,
+        contract_body=json.dumps({"agent": "example", "modality": "chat"}),
+        validate=validate,
+        prove=unexpected_prove,
+    )
+    with pytest.raises(RuntimeValidationError, match="bad chat template"):
+        authoring_entrypoint.main(argv, validate_runtime=True)
+    assert observed == ["readiness"]
+
+
 def test_early_readiness_unsupported_chat_ingress_emits_exit_78_and_propagates_cause(
     tmp_path, monkeypatch
 ):

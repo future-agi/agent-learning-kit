@@ -1699,3 +1699,226 @@ def test_a_fronted_tool_built_by_its_factory_plays_through_the_agent_s_handler_n
     )
 
     assert service_actions(contract) == {"crm.get_deal"}
+
+
+def test_forwarded_filters_allowlisted_headers_and_rejects_control_chars():
+    from fi.alk.harness.world_door import MCP_REQUEST_HEADERS, forwarded
+
+    raw = {
+        "Accept": "application/json, text/event-stream",
+        "MCP-Session-Id": "sess-42",
+        "Mcp-Protocol-Version": "2025-03-26",
+        "Authorization": "Bearer secret",
+        "Cookie": "sid=abc",
+        "Host": "evil.example",
+        "X-ALK-Actor-Identity": "admin",
+    }
+    assert forwarded(raw, MCP_REQUEST_HEADERS) == {
+        "accept": "application/json, text/event-stream",
+        "mcp-session-id": "sess-42",
+        "mcp-protocol-version": "2025-03-26",
+    }
+    for bad in ("a\r\nb", "a\nb", "a\x00b", "a\x7fb", "café", ""):
+        assert forwarded({"mcp-session-id": bad}, MCP_REQUEST_HEADERS) == {}
+
+
+def test_http_executor_forwards_mcp_headers_and_reads_chunked_sse():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.world_door import HttpExecutor
+
+    seen_headers: list[dict[str, str]] = []
+
+    class _McpUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            size = int(self.headers.get("content-length") or 0)
+            self.rfile.read(size)
+            seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+            if self.path == "/mcp-sse":
+                chunk = b'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+                framed = f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Mcp-Session-Id", "sess-123")
+                self.send_header("Set-Cookie", "secret=1")
+                self.end_headers()
+                self.wfile.write(framed)
+                return
+            body = b'{"error":"session expired"}'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Mcp-Session-Id", "expired-9")
+            self.send_header("Set-Cookie", "nope=1")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _McpUpstream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        executor = HttpExecutor(f"http://127.0.0.1:{server.server_port}")
+        ran = executor.run(
+            ToolCall(
+                action="mcp_sse",
+                name="mcp_sse",
+                method="POST",
+                path="/mcp-sse",
+                body=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+                content_type="application/json",
+                headers={
+                    "accept": "application/json, text/event-stream",
+                    "mcp-protocol-version": "2025-03-26",
+                    "content-type": "text/evil",
+                },
+            )
+        )
+        assert ran.status == 200
+        assert ran.content_type == "text/event-stream"
+        assert ran.body == b'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        assert ran.headers == {"mcp-session-id": "sess-123"}
+        assert seen_headers[0]["accept"] == "application/json, text/event-stream"
+        assert seen_headers[0]["mcp-protocol-version"] == "2025-03-26"
+        # Door's own content-type always wins over call.headers.
+        assert seen_headers[0]["content-type"] == "application/json"
+
+        expired = executor.run(
+            ToolCall(
+                action="mcp_expired",
+                name="mcp_expired",
+                method="POST",
+                path="/mcp-expired",
+                body=b"{}",
+                headers={"mcp-session-id": "old"},
+            )
+        )
+        assert expired.status == 404
+        assert expired.headers == {"mcp-session-id": "expired-9"}
+        assert seen_headers[1]["mcp-session-id"] == "old"
+    finally:
+        server.shutdown()
+
+
+def test_tool_trace_proxy_mcp_streamable_http_headers_and_405(monkeypatch):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib import error as url_error
+    from urllib import request as url_request
+
+    from fi.alk.harness import tool_trace_proxy
+    from fi.alk.harness.world_door import HttpExecutor
+
+    seen: list[tuple[str, str, dict[str, str]]] = []
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            size = int(self.headers.get("content-length") or 0)
+            self.rfile.read(size)
+            seen.append(("POST", self.path, {k.lower(): v for k, v in self.headers.items()}))
+            body = b'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Mcp-Session-Id", "mcp-sess-77")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            seen.append(("GET", self.path, {k.lower(): v for k, v in self.headers.items()}))
+            body = b'{"items":[1,2]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    log = MemoryLog()
+    door = WorldDoor(HttpExecutor(f"http://127.0.0.1:{upstream.server_port}"), log, DictRoster({}))
+    monkeypatch.setattr(tool_trace_proxy, "_door", lambda: door)
+    monkeypatch.setattr(tool_trace_proxy, "_channels_given", lambda: False)
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), tool_trace_proxy.Handler)
+    threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{proxy_server.server_port}"
+    try:
+        # 1. POST /mcp forwards Accept & drops credentials, returns Mcp-Session-Id & SSE body.
+        req1 = url_request.Request(
+            f"{base}/mcp",
+            data=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": "Bearer secret",
+                "Cookie": "sid=leak",
+            },
+        )
+        with url_request.urlopen(req1, timeout=5) as resp1:
+            assert resp1.status == 200
+            assert resp1.headers.get("Mcp-Session-Id") == "mcp-sess-77"
+            assert resp1.headers.get("Content-Type") == "text/event-stream"
+            assert b'"jsonrpc":"2.0"' in resp1.read()
+        assert seen[0][2]["accept"] == "application/json, text/event-stream"
+        assert "authorization" not in seen[0][2]
+        assert "cookie" not in seen[0][2]
+
+        # 2. Second POST forwards Mcp-Session-Id upstream.
+        req2 = url_request.Request(
+            f"{base}/mcp",
+            data=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Mcp-Session-Id": "mcp-sess-77",
+            },
+        )
+        with url_request.urlopen(req2, timeout=5) as resp2:
+            assert resp2.status == 200
+        assert seen[1][2]["mcp-session-id"] == "mcp-sess-77"
+
+        # 3. GET /mcp with SSE-only Accept returns 405 immediately without hitting upstream or logging.
+        before_seen = len(seen)
+        before_rows = len(log.rows())
+        t0 = time.monotonic()
+        req_get_sse = url_request.Request(
+            f"{base}/mcp", method="GET", headers={"Accept": "text/event-stream"}
+        )
+        with pytest.raises(url_error.HTTPError) as excinfo:
+            url_request.urlopen(req_get_sse, timeout=5)
+        assert time.monotonic() - t0 < 1.0
+        assert excinfo.value.code == 405
+        assert excinfo.value.headers.get("Allow") == "POST"
+        assert len(seen) == before_seen
+        assert len(log.rows()) == before_rows
+
+        # 4. DELETE /mcp returns 405 without hitting upstream or logging.
+        req_del = url_request.Request(f"{base}/mcp", method="DELETE")
+        with pytest.raises(url_error.HTTPError) as excinfo:
+            url_request.urlopen(req_del, timeout=5)
+        assert excinfo.value.code == 405
+        assert excinfo.value.headers.get("Allow") == "GET, POST"
+        assert len(seen) == before_seen
+        assert len(log.rows()) == before_rows
+
+        # 5. Ordinary REST GET (no Accept, */*, or JSON+SSE) still reaches upstream and is logged.
+        for hdrs in ({}, {"Accept": "*/*"}, {"Accept": "application/json, text/event-stream"}):
+            req_get = url_request.Request(f"{base}/items", method="GET", headers=hdrs)
+            with url_request.urlopen(req_get, timeout=5) as resp:
+                assert resp.status == 200
+        assert len(seen) == before_seen + 3
+        assert len(log.rows()) == before_rows + 3
+    finally:
+        proxy_server.shutdown()
+        upstream.shutdown()
