@@ -516,7 +516,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
                     headers={"Authorization": f"Bearer {self.proxy.inbound_api_key}"},
                 )
                 return 201, {"run_id": "run-sdk-1", "state": "queued"}
-            if method == "GET" and url.endswith("/runs/run-sdk-1/episodes"):
+            if method == "GET" and url.endswith("/runs/run-sdk-1/episodes?limit=500&offset=0"):
                 return 200, {
                     "run_id": "run-sdk-1",
                     "state": "completed",
@@ -559,7 +559,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
     }
     assert (
         transport.requests[1][1]
-        == "https://rl.example/simulate/api/rl/v1/runs/run-sdk-1/episodes"
+        == "https://rl.example/simulate/api/rl/v1/runs/run-sdk-1/episodes?limit=500&offset=0"
     )
     assert batch["rewards"] == [1.0]
     assert batch["completion_ids"] == [[101, 102]]
