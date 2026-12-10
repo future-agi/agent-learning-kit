@@ -4,6 +4,8 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
+  clipped at `max_completion_length` or producing no action never re-run their last turn.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,
   runs rollout phases concurrently inside `SessionGate`, defaults `max_tool_calling_iterations` to 40,
   configures TRL's `add_response_schema` and prefix-preserving chat template lazily inside `make_rollout_func`,
