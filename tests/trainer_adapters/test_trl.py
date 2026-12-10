@@ -1460,6 +1460,7 @@ def test_trl_rollout_func_emits_eval_system_prompt_when_missing() -> None:
             return {"input_ids": [1, len(conversation)]}
 
     class _Trainer:
+        _alk_batch_inputs = [{}]
         processing_class = _Tok()
         _tokenizer = processing_class
         chat_template = None
