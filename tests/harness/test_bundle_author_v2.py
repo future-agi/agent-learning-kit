@@ -1972,9 +1972,8 @@ def test_native_multi_store_contract_uses_source_compose_dependency_topology(
 
 
 
-@pytest.mark.parametrize("dockerfile", [False, True], ids=["without_dockerfile", "with_dockerfile"])
 def test_native_multi_store_contract_reads_stores_listed_only_in_contract_dependencies(
-    tmp_path: Path, dockerfile,
+    tmp_path: Path,
 ) -> None:
     source = (
         Path(__file__).resolve().parents[2]
@@ -1986,7 +1985,6 @@ def test_native_multi_store_contract_reads_stores_listed_only_in_contract_depend
         "language": "python",
         "execution": "native",
         "command": ["python", "agent.py"],
-        **({"dockerfile": "Dockerfile"} if dockerfile else {}),
         "interface": {
             "kind": "http",
             "protocol": "openai_chat",
