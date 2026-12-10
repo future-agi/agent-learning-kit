@@ -1221,11 +1221,15 @@ def _refresh_compose_ports(
     environment.compose_override_file = None
     _write_initial_env_file_override(destination, environment)
     config = _config(environment)
-    _validate_compose_security(config, source=_source_roots(environment))
+    _validate_compose_security(
+        config, source=_source_roots(environment), project=environment.project
+    )
     _write_port_override(destination, environment, config)
     if environment.compose_override_file:
         config = _config(environment)
-        _validate_compose_security(config, source=_source_roots(environment))
+        _validate_compose_security(
+            config, source=_source_roots(environment), project=environment.project
+        )
     return config
 
 
@@ -2526,7 +2530,9 @@ def provision(
             existing, "ps", "--status", "running", "--quiet", check=False, timeout=30
         ):
             config = _config(existing)
-            _validate_compose_security(config, source=_source_roots(existing))
+            _validate_compose_security(
+                config, source=_source_roots(existing), project=existing.project
+            )
             existing.runtime_services = _runtime_services(config, contract)
             existing.services = _started_services(config, existing.runtime_services)
             existing.service_endpoints = _service_endpoints(existing, config)
@@ -2574,11 +2580,15 @@ def provision(
     # half-built stack down. The reuse and replace checks only act on a running environment.
     environment.save(destination)
     config = _config(environment)
-    _validate_compose_security(config, source=_source_roots(environment))
+    _validate_compose_security(
+        config, source=_source_roots(environment), project=environment.project
+    )
     _write_port_override(destination, environment, config)
     if environment.compose_override_file:
         config = _config(environment)
-        _validate_compose_security(config, source=_source_roots(environment))
+        _validate_compose_security(
+            config, source=_source_roots(environment), project=environment.project
+        )
     environment.runtime_services = _runtime_services(config, contract)
     environment.services = _started_services(config, environment.runtime_services)
     if not environment.services and len(environment.runtime_services) != 1:
@@ -2701,7 +2711,9 @@ def reset(destination: str | Path) -> ProvisionedEnvironment:
     # After ``down`` no job container is alive, so nothing can change the files between this
     # check and the ``up`` below. Validate before starting anything.
     config = _config(environment)
-    _validate_compose_security(config, source=_source_roots(environment))
+    _validate_compose_security(
+        config, source=_source_roots(environment), project=environment.project
+    )
     if environment.services:
         _start_managed_services(environment, environment.services, build=False)
     recorded_runtime = [
@@ -3143,7 +3155,9 @@ def start_runtime(
     # change meaning now; validate the file as ``compose run`` will render it, then run that
     # same rendering instead of letting Compose read the files a second time.
     validated = _config(environment, process_overrides=process_overrides)
-    _validate_compose_security(validated, source=_source_roots(environment))
+    _validate_compose_security(
+        validated, source=_source_roots(environment), project=environment.project
+    )
     # The kit's own settings override is added after the check: it only gives the agent's
     # service an ``env_file``, and ``config`` would print the values it holds.
     agent_settings = _agent_settings_override(environment, service)

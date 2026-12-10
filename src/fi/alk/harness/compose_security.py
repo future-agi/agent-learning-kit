@@ -557,33 +557,23 @@ def _writable_mount_violations(
     return found
 
 
-# Image names the harness uses, by repository. A job's build may not take one.
-_HARNESS_IMAGES = frozenset(
-    {
-        "clickhouse/clickhouse-server",
-        "docker",
-        "minio/minio",
-        "mongo",
-        "mysql",
-        "nats",
-        "node",
-        "postgres",
-        "python",
-        "qdrant/qdrant",
-        "rabbitmq",
-        "redis",
-    }
-)
 _MAX_ULIMIT = 1_048_576
 
 
-def _takes_a_harness_image_name(image: Any) -> bool:
+def _named_inside_project(image: Any, project: str | None) -> bool:
+    """Whether a name a build tags stays under the job's own project name.
+
+    The daemon may serve other jobs and the harness's own images, so a built image may only take a
+    name no other project can use: ``<project>-...`` or ``<project>/...``. Without a project, no
+    explicit name is accepted.
+    """
+    if not project:
+        return False
     name = str(image or "").split("@")[0].lower()
     head, _, tail = name.rpartition("/")
-    name = f"{head}/{tail.split(':')[0]}" if head else tail.split(":")[0]
-    for prefix in ("docker.io/", "index.docker.io/", "library/"):
-        name = name.removeprefix(prefix)
-    return name in _HARNESS_IMAGES
+    repository = f"{head}/{tail.split(':')[0]}" if head else tail.split(":")[0]
+    project = project.lower()
+    return repository.startswith((f"{project}-", f"{project}/"))
 
 
 def _ulimits_are_modest(ulimits: Any) -> bool:
@@ -610,7 +600,9 @@ def _is_count(value: Any, ceiling: int | None = None) -> bool:
     return number > 0 and (ceiling is None or number <= ceiling)
 
 
-def _resource_violations(name: str, service: dict[str, Any]) -> list[str]:
+def _resource_violations(
+    name: str, service: dict[str, Any], project: str | None = None
+) -> list[str]:
     """Limits and addresses that would act on the whole host."""
     found = []
     build = service.get("build")
@@ -637,8 +629,8 @@ def _resource_violations(name: str, service: dict[str, Any]) -> list[str]:
     if build is not None:
         tags = (build.get("tags") if isinstance(build, dict) else None) or []
         names = [service.get("image"), *(tags if isinstance(tags, list) else [tags])]
-        if any(_takes_a_harness_image_name(image) for image in names):
-            found.append(f"{name}: image name the harness runs")
+        if any(image and not _named_inside_project(image, project) for image in names):
+            found.append(f"{name}: built image name outside the project")
     return found
 
 
@@ -716,6 +708,7 @@ def _volume_options_are_private(options: Any) -> bool:
 def _validate_compose_security(
     config: dict[str, Any],
     source: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
+    project: str | None = None,
 ) -> None:
     """Reject host-escape primitives before any submitted container is created.
 
@@ -804,7 +797,7 @@ def _validate_compose_security(
         ):
             violations.append(f"{name}: security_opt")
         violations.extend(_deploy_violations(name, service.get("deploy")))
-        violations.extend(_resource_violations(name, service))
+        violations.extend(_resource_violations(name, service, project))
         # Any other logging driver makes the daemon dial out from the host's network namespace
         # (syslog, fluentd, gelf) or send with the daemon's own credentials (awslogs).
         logging = service.get("logging")
