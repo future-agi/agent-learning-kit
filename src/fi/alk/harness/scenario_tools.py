@@ -1320,22 +1320,74 @@ def _bounded_records(
     return out
 
 
+def _contract_tool_argument_names(contract: Any) -> set[str]:
+    """Tool argument names declared on `contract.tools`."""
+    if not contract:
+        return set()
+    listed = (
+        contract.get("tools")
+        if isinstance(contract, dict)
+        else getattr(contract, "tools", None)
+    )
+    names: set[str] = set()
+    for spec in listed or []:
+        raw_args = (
+            spec.get("args") if isinstance(spec, dict) else getattr(spec, "args", None)
+        )
+        raw_types = (
+            spec.get("arg_types")
+            if isinstance(spec, dict)
+            else getattr(spec, "arg_types", None)
+        )
+        for name in raw_args or ():
+            cleaned = str(name).strip()
+            if cleaned:
+                names.add(cleaned)
+        if isinstance(raw_types, Mapping):
+            for name in raw_types:
+                cleaned = str(name).strip()
+                if cleaned:
+                    names.add(cleaned)
+    return names
+
+
 def _slice_records_for_deal(
     records: dict[str, dict[str, list[str]]],
     deal_index: int,
     total_deals: int,
+    *,
+    argument_names: set[str] | None = None,
 ) -> dict[str, dict[str, list[str]]]:
-    """Window each column's ids and rotate overflow tables by `deal_index` while pinning core tables."""
-    if not records or total_deals <= 1 or deal_index <= 0:
+    """Window each column's ids and rotate overflow tables by `deal_index` while pinning structural core tables."""
+    if not records:
         return records
     tables = list(records.keys())
-    if len(tables) > 4:
+    pinned = (
+        [
+            table
+            for table in tables
+            if any(_id_column(col, argument_names) for col in records[table])
+        ]
+        if argument_names
+        else []
+    )
+    if pinned:
+        pinned_set = set(pinned)
+        core, rest = pinned, [table for table in tables if table not in pinned_set]
+    elif len(tables) > 4:
         core, rest = tables[:4], tables[4:]
+    else:
+        core, rest = tables, []
+    if total_deals <= 1 or deal_index <= 0:
+        return {table: records[table] for table in core + rest}
+    if rest:
         t_step = max(1, len(rest) // total_deals)
         t_shift = (deal_index * t_step) % len(rest)
-        tables = core + rest[t_shift:] + rest[:t_shift]
+        ordered = core + rest[t_shift:] + rest[:t_shift]
+    else:
+        ordered = core
     sliced: dict[str, dict[str, list[str]]] = {}
-    for table in tables:
+    for table in ordered:
         sliced_cols: dict[str, list[str]] = {}
         for col, ids in records[table].items():
             if len(ids) <= 1:
@@ -6482,11 +6534,15 @@ def scenario_tools(
                     )
                 )
             briefs = []
+            contract_arg_names = _contract_tool_argument_names(contract)
             for deal_index, share in enumerate(shares):
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 records = _slice_records_for_deal(
-                    full_world_records, deal_index, len(shares)
+                    full_world_records,
+                    deal_index,
+                    len(shares),
+                    argument_names=contract_arg_names,
                 )
                 briefs.append(deal_brief(name, share, axes, records=records))
             return _ok(
@@ -7890,7 +7946,7 @@ _READ_TOOL_PREFIXES = (
 
 
 def _classified_tools(contract: Any) -> set[str]:
-    """The agent's tools whose read/write effect is explicitly declared by `contract.tool_entrypoints`."""
+    """The agent's tools whose read/write effect is declared by `contract.tool_entrypoints` (effect or method)."""
     if not contract:
         return set()
     listed = (
@@ -7903,6 +7959,9 @@ def _classified_tools(contract: Any) -> set[str]:
         for one in (listed or [])
         if str(
             (one.get("effect") if isinstance(one, dict) else one.effect) or ""
+        ).strip()
+        or str(
+            (one.get("method") if isinstance(one, dict) else one.method) or ""
         ).strip()
     ]
     return (

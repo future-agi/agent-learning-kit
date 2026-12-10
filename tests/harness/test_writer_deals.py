@@ -754,36 +754,47 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
 
     class Shop(GeneratedWorld):
         name = "shop"
-        tools = [{"name": "create_order"}, {"name": "add_item"}, {"name": "get_order_post"}]
+        tools = [
+            {"name": "create_order"},
+            {"name": "add_item"},
+            {"name": "get_order_post"},
+            {"name": "check_out_ne"},
+        ]
         handlers = {
             "create_order": (
                 "def handle(args, db):\n"
-                "    db.execute('INSERT INTO orders(order_id) VALUES (?)', (args['order_id'],))\n"
+                "    db.execute('INSERT INTO orders(order_id, status) VALUES (?, ?)', (args['order_id'], 'open'))\n"
                 "    return {'order_id': args['order_id']}\n"
             ),
             "add_item": (
                 "def handle(args, db):\n"
-                "    db.execute('INSERT INTO items(order_id, item) VALUES (?, ?)', (args['order_id'], 'x'))\n"
+                "    db.execute('UPDATE orders SET status = ? WHERE order_id = ?', ('with_item', args['order_id']))\n"
                 "    return {'ok': True}\n"
             ),
             "get_order_post": "def handle(args, db):\n    return {'found': False}\n",
+            "check_out_ne": "def handle(args, db):\n    return {'checked_out': args['order_id']}\n",
         }
 
     world = Shop(":memory:")
     world.connection.executescript(
-        "CREATE TABLE orders(order_id TEXT); INSERT INTO orders(order_id) VALUES ('O-1');"
-        "CREATE TABLE items(order_id TEXT, item TEXT);"
+        "CREATE TABLE orders(order_id TEXT, status TEXT); INSERT INTO orders(order_id, status) VALUES ('O-1', 'open');"
     )
     save(world, tmp_path, notes="test", sequences=[])
     save_catalogue(Catalogue(sub_goals=[]), tmp_path)
     contract = AgentContract(
         agent="shop",
         real_use_cases=["manage orders"],
-        tools=[ToolSpec(name="create_order"), ToolSpec(name="add_item"), ToolSpec(name="get_order_post")],
+        tools=[
+            ToolSpec(name="create_order"),
+            ToolSpec(name="add_item"),
+            ToolSpec(name="get_order_post"),
+            ToolSpec(name="check_out_ne"),
+        ],
         tool_entrypoints=[
             {"tool": "create_order", "method": "POST", "effect": "write", "endpoint": "/orders"},
             {"tool": "add_item", "method": "POST", "effect": "write", "endpoint": "/orders/items"},
-            {"tool": "get_order_post", "method": "POST", "effect": "", "endpoint": "/orders/lookup"},
+            {"tool": "get_order_post", "method": "POST", "effect": "read", "endpoint": "/orders/lookup"},
+            {"tool": "check_out_ne", "method": "POST", "effect": "", "endpoint": "/orders/checkout"},
         ],
     )
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
@@ -806,7 +817,7 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
     )
     assert not b1.get("is_error"), _text(b1)
 
-    # C1: POST lookup with empty declared effect falls back to _READ_TOOL_PREFIXES -> allowed
+    # C1: POST lookup with declared effect="read" -> allowed
     c1 = asyncio.run(
         handlers["submit_scenario"](
             {
@@ -818,6 +829,70 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
         )
     )
     assert not c1.get("is_error"), _text(c1)
+
+    # C3: POST write with empty effect and read-like prefix is classified by method=POST -> refused
+    c3 = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                **_case("c3-post-ne-checkout", cell, "d1"),
+                "solution": [
+                    {"tool": "check_out_ne", "arguments": {"order_id": "ORD-777"}, "fixed": {"order_id": "ORD-777"}},
+                ],
+            }
+        )
+    )
+    assert c3.get("is_error"), _text(c3)
+
+
+def test_deal_briefs_pin_agent_tables_over_alphabetical_filler(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 13)
+
+    class AlphaWorld(GeneratedWorld):
+        name = "alpha"
+        tools = [{"name": "lookup_customer"}, {"name": "cancel_order"}]
+        handlers = {
+            "lookup_customer": "def handle(args, db):\n    return {}\n",
+            "cancel_order": "def handle(args, db):\n    return {}\n",
+        }
+
+    world = AlphaWorld(":memory:")
+    stmts = [
+        *[f"CREATE TABLE a{i:02d}(id TEXT); INSERT INTO a{i:02d}(id) VALUES ('A-{i}');" for i in range(12)],
+        "CREATE TABLE customers(customer_id TEXT);",
+        "INSERT INTO customers(customer_id) VALUES ('C-1');",
+        "CREATE TABLE orders(order_id TEXT);",
+        *[f"INSERT INTO orders(order_id) VALUES ('ORD-{i:03d}');" for i in range(1, 101)],
+    ]
+    world.connection.executescript("\n".join(stmts))
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="alpha",
+        real_use_cases=["manage orders"],
+        tools=[
+            ToolSpec(name="lookup_customer", args=["customer_id"]),
+            ToolSpec(name="cancel_order", args=["order_id"]),
+        ],
+    )
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=200, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get("is_error")
+
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) == 13
+    for section in sections:
+        assert "customers.customer_id: C-1" in section
+        assert "orders.order_id:" in section
+    order_sets = [
+        set(section.split("orders.order_id: ")[1].splitlines()[0].split(", "))
+        for section in sections
+    ]
+    assert order_sets[0] != order_sets[1]
+    assert "a11.id:" in said
 
 
 def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(tmp_path, monkeypatch):
