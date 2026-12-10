@@ -391,6 +391,20 @@ def test_an_upload_gives_one_agent_at_the_root(tmp_path) -> None:
     assert document["commit_sha"] == COMMIT.lower()
 
 
+def test_an_upload_zipped_on_macos_is_not_truncated(tmp_path) -> None:
+    source = _write(tmp_path / "source", {"agent/graph.py": GRAPH})
+    (source / "agent" / "._graph.py").write_bytes(
+        b"\x00\x05\x16\x07\x00\x02\x00\x00\xff\xfe"
+    )
+
+    assert _scan(_job("archive"), source, tmp_path / "upload") == 0
+
+    document = _agents(tmp_path / "upload")
+    assert document["status"] == "found"
+    assert _entries(document) == ["agent/graph.py"]
+    assert document["truncated"] is False
+
+
 def test_an_uploads_ai_row_is_at_the_root(tmp_path, ai) -> None:
     source = _write(tmp_path / "source", {"svc/main.py": PLAIN, "svc/bot.py": PLAIN})
     ai.outcome = _outcome("pairs", [("svc", "svc/main.py"), ("svc", "svc/bot.py")])
