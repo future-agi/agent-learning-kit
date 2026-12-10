@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import http.cookiejar
 import http.cookies
@@ -36,6 +37,11 @@ from fi.simulate.agent.wrapper import (
     SimulationEvent,
 )
 from fi.simulate.agent.wrapper import AgentWrapper
+
+
+def _event_fingerprint(*values: Any) -> bytes:
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).digest()
 
 
 def validate_http_headers(values: Mapping[str, str]) -> dict[str, str]:
@@ -255,7 +261,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 raise ValueError("HTTP setup target secret missing or oversized")
             self._setup_secret_values[name] = value
         self._correlation_id: str | None = None
-        self._observed_event_ids: set[tuple[str, str]] = set()
+        self._observed_events: set[tuple[str, str, bytes]] = set()
         self._response_text = ""
         self._response_status = 0
         self._setup_complete = False
@@ -1641,6 +1647,7 @@ class HTTPAgentWrapper(AgentWrapper):
             raise ValueError("completed tool rows must be a bounded array")
         completed = []
         identities = set()
+        observed = set()
         for item in items:
             if not isinstance(item, Mapping):
                 raise ValueError("completed tool row must be an object")
@@ -1662,11 +1669,8 @@ class HTTPAgentWrapper(AgentWrapper):
                 or key in identities
             ):
                 raise ValueError("invalid or duplicate tool event identity")
-            identity = ("response:" + str(thread_id), key)
             if spec.id_path:
                 identities.add(key)
-            if spec.id_path and identity in self._observed_event_ids:
-                continue
             if (
                 not isinstance(name, str)
                 or not name.strip()
@@ -1676,7 +1680,17 @@ class HTTPAgentWrapper(AgentWrapper):
             ):
                 raise ValueError("invalid completed tool row")
             result_error = _tool_result_error(result, spec.result_error_path)
-            json.dumps([arguments, result], allow_nan=False)
+            if spec.id_path:
+                identity = (
+                    "response:" + str(thread_id),
+                    key,
+                    _event_fingerprint(name, arguments, result, error),
+                )
+                if identity in self._observed_events:
+                    continue
+                observed.add(identity)
+            else:
+                json.dumps([arguments, result], allow_nan=False)
             completed.append(
                 {
                     "name": name,
@@ -1688,10 +1702,9 @@ class HTTPAgentWrapper(AgentWrapper):
                 }
             )
         if spec.id_path:
-            observed = {("response:" + str(thread_id), key) for key in identities}
-            if len(self._observed_event_ids) + len(observed) > 10000:
+            if len(self._observed_events) + len(observed) > 10000:
                 raise ValueError("completed tool evidence exceeds call limit")
-            self._observed_event_ids.update(observed)
+            self._observed_events.update(observed)
         return completed
 
     def _accumulate_tool_events(self, items, actions, observations):
@@ -1821,9 +1834,6 @@ class HTTPAgentWrapper(AgentWrapper):
         completed = []
         identities = set()
         for key, action in actions.items():
-            identity = (correlation, key)
-            if correlation is not None and identity in self._observed_event_ids:
-                continue
             name = _select_response_value(action, spec.name_path)
             arguments = _select_response_value(action, spec.arguments_path)
             if isinstance(arguments, str):
@@ -1856,7 +1866,17 @@ class HTTPAgentWrapper(AgentWrapper):
             result_error = (
                 False if failure else _tool_result_error(result, spec.result_error_path)
             )
-            json.dumps([arguments, result], allow_nan=False)
+            if correlation is not None:
+                identity = (
+                    correlation,
+                    key,
+                    _event_fingerprint(name, arguments, result, error),
+                )
+                if identity in self._observed_events:
+                    continue
+                identities.add(identity)
+            else:
+                json.dumps([arguments, result], allow_nan=False)
             completed.append(
                 {
                     "name": name,
@@ -1867,15 +1887,13 @@ class HTTPAgentWrapper(AgentWrapper):
                     **({"id": str(key)} if key not in (None, "") else {}),
                 }
             )
-            if correlation is not None:
-                identities.add(identity)
-        if len(self._observed_event_ids) + len(identities) > 10000:
+        if len(self._observed_events) + len(identities) > 10000:
             raise _ResponseFailure(
                 "tool_events",
                 self._response_status,
                 "completed tool evidence exceeds call limit",
             )
-        self._observed_event_ids.update(identities)
+        self._observed_events.update(identities)
         self._response_text = ""
         return completed
 
