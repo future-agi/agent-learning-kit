@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
+import inspect
 import json
+import sys
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -122,6 +125,84 @@ def _result_is_error(result: Any) -> bool:
     return bool(getattr(result, "isError", False))
 
 
+def _mcp_http_client(streamable_client: Any, timeout: float) -> Any:
+    """Build an async HTTP client matching the installed mcp transport's HTTP library."""
+    streamable_mods = [
+        mod
+        for mod in (
+            sys.modules.get("mcp.client.streamable_http"),
+            inspect.getmodule(streamable_client),
+        )
+        if mod is not None
+    ]
+    factory = next(
+        (
+            candidate
+            for mod in streamable_mods
+            if callable(candidate := getattr(mod, "create_mcp_http_client", None))
+        ),
+        None,
+    )
+    if factory is None:
+        try:
+            from mcp.shared._httpx_utils import create_mcp_http_client as factory
+        except ImportError:
+            factory = None
+
+    search_mods = [
+        mod
+        for mod in (
+            *streamable_mods,
+            sys.modules.get("mcp.shared._httpx_utils"),
+            inspect.getmodule(factory) if callable(factory) else None,
+        )
+        if mod is not None
+    ]
+    http_mod = next(
+        (
+            candidate
+            for mod in search_mods
+            for attr in ("httpx2", "httpx")
+            if (candidate := getattr(mod, attr, None)) is not None
+        ),
+        None,
+    )
+    timeout_cls = next(
+        (
+            candidate
+            for mod in (http_mod, *search_mods)
+            if mod is not None and callable(candidate := getattr(mod, "Timeout", None))
+        ),
+        None,
+    )
+    timeout_arg: Any = timeout_cls(timeout) if timeout_cls is not None else timeout
+    if callable(factory):
+        return factory(timeout=timeout_arg)
+
+    client_cls = next(
+        (
+            candidate
+            for mod in (http_mod, *search_mods)
+            if mod is not None
+            and callable(candidate := getattr(mod, "AsyncClient", None))
+        ),
+        None,
+    )
+    if client_cls is not None:
+        return client_cls(follow_redirects=True, timeout=timeout_arg)
+
+    for pkg in ("httpx", "httpx2"):
+        try:
+            mod = importlib.import_module(pkg)
+        except ImportError:
+            continue
+        return mod.AsyncClient(follow_redirects=True, timeout=mod.Timeout(timeout))
+
+    raise ImportError(
+        "could not construct an async HTTP client for MCP streamable HTTP tool_timeout"
+    )
+
+
 class McpAgent:
     """The conversation target `converse` drives: one agent, one world, one conversation."""
 
@@ -155,7 +236,23 @@ class McpAgent:
         try:
             client_kwargs: dict[str, Any] = {}
             if self._tool_timeout is not None:
-                client_kwargs["timeout"] = self._tool_timeout
+                params = inspect.signature(streamable_client).parameters
+                if "timeout" in params:
+                    client_kwargs["timeout"] = self._tool_timeout
+                elif "http_client" in params:
+                    http_client = await self._stack.enter_async_context(
+                        _mcp_http_client(streamable_client, self._tool_timeout)
+                    )
+                    client_kwargs["http_client"] = http_client
+                elif any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in params.values()
+                ):
+                    client_kwargs["timeout"] = self._tool_timeout
+                else:
+                    raise TypeError(
+                        "streamable HTTP client accepts neither timeout nor http_client"
+                    )
             streams = await self._stack.enter_async_context(
                 streamable_client(self._url, **client_kwargs)
             )
@@ -174,6 +271,9 @@ class McpAgent:
             raise CallAborted(
                 f"world_mcp_unavailable: {type(exc).__name__}", code="world_unavailable"
             ) from exc
+        except BaseException:
+            await self._stack.aclose()
+            raise
         try:
             self._tools = [
                 {
