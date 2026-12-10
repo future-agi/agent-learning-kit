@@ -1821,6 +1821,7 @@ _NODE_WORKSPACE_DIST_PROBE = (
 )
 _NODE_SHELL_META_RE = re.compile(r"(?:&&|\|\||[;|`><\n\r]|\$\()")
 _NODE_TS_DECL_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+_NODE_TS_OUTPUT_PATH_KEYS = ("outDir", "declarationDir", "tsBuildInfoFile", "outFile", "out")
 _NODE_WORKSPACE_SCAN_SKIP = frozenset(
     {
         "node_modules",
@@ -2031,15 +2032,25 @@ def _is_node_command(command: Sequence[str]) -> bool:
     return _node_command_body(command) is not None
 
 
-def _node_install_step(process: Any) -> str | None:
-    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+def _node_install_step_info(process: Any) -> tuple[str, str] | None:
+    """Return ``(lockfile, install_folder)`` when ``process`` carries an admitted Node install step."""
     if not isinstance(process, SourceProcess):
         return None
     for step in process.build_commands:
         lockfile = _NODE_INSTALLS.get(tuple(step))
         if lockfile is not None:
-            return lockfile
+            return lockfile, "."
+        unwrapped, folder = _unwrapped_start(step)
+        lockfile = _NODE_INSTALLS.get(tuple(unwrapped))
+        if lockfile is not None:
+            return lockfile, folder
     return None
+
+
+def _node_install_step(process: Any) -> str | None:
+    """Lockfile name when ``process`` carries an admitted Node install step, else None."""
+    info = _node_install_step_info(process)
+    return info[0] if info is not None else None
 
 
 def _is_node(language: str, command: Sequence[str]) -> bool:
@@ -2735,7 +2746,15 @@ def _node_package_entry_targets(
     if has_module:
         raw_targets.append(manifest["module"].strip())
     if not has_exports and not has_main and not has_module:
-        raw_targets.append("index.js")
+        # Types-only (types/typings) and config-only (no scripts.build) workspace packages
+        # intentionally have no runtime JS entrypoint and should not default to index.js.
+        has_types_only = bool(manifest.get("types") or manifest.get("typings"))
+        scripts = manifest.get("scripts")
+        has_build_script = isinstance(scripts, dict) and isinstance(scripts.get("build"), str) and bool(
+            scripts["build"].strip()
+        )
+        if not has_types_only and has_build_script:
+            raw_targets.append("index.js")
 
     targets: list[str] = []
     seen: set[str] = set()
@@ -2817,27 +2836,108 @@ def _discover_node_workspace_packages(
     return by_name, by_rel
 
 
+def _resolve_workspace_extends_tsconfig(
+    ext_str: str,
+    workspace_by_name: dict[str, tuple[Path, str, dict[str, Any]]],
+    *,
+    err_prefix: str,
+    rel_posix: str,
+) -> Path | None:
+    """Resolve an ``extends`` specifier pointing to a local workspace package, if any."""
+    parts = ext_str.split("/")
+    if ext_str.startswith("@"):
+        if len(parts) < 2:
+            return None
+        pkg_name = "/".join(parts[:2])
+        sub_parts = parts[2:]
+    else:
+        pkg_name = parts[0]
+        sub_parts = parts[1:]
+    entry = workspace_by_name.get(pkg_name)
+    if entry is None:
+        return None
+    pkg_dir = entry[0]
+    sub_rel = "/".join(sub_parts) if sub_parts else "tsconfig.json"
+    if not sub_rel or "\\" in sub_rel or "\x00" in sub_rel or ".." in Path(sub_rel).parts:
+        raise BundleAuthorError(f"{err_prefix}, and {rel_posix} extends an unsafe workspace path")
+    cand = _node_safe_rel_path(
+        pkg_dir,
+        sub_rel,
+        boundary=pkg_dir,
+        error_code=f"{err_prefix}, and {rel_posix} extends an unsafe workspace path",
+    )
+    if cand.is_dir():
+        cand = cand / "tsconfig.json"
+    elif not cand.is_file() and not sub_rel.endswith(".json"):
+        cand = _node_safe_rel_path(
+            pkg_dir,
+            f"{sub_rel}.json",
+            boundary=pkg_dir,
+            error_code=f"{err_prefix}, and {rel_posix} extends an unsafe workspace path",
+        )
+    return cand
+
+
+def _check_ts_output_path(
+    raw_val: Any,
+    *,
+    base_dir: Path,
+    leaf_dir: Path,
+    ws_root: Path,
+    err_prefix: str,
+    where: str,
+    path_key: str,
+) -> None:
+    if not isinstance(raw_val, str) or not raw_val.strip() or "\x00" in raw_val or "\\" in raw_val:
+        raise BundleAuthorError(f"{err_prefix}, and {where} has invalid {path_key}")
+    stripped = raw_val.strip()
+    if "${configDir}" in stripped:
+        if not stripped.startswith("${configDir}"):
+            raise BundleAuthorError(f"{err_prefix}, and {where} has unsupported {path_key}")
+        tail = stripped.removeprefix("${configDir}").lstrip("/")
+        if "${" in tail:
+            raise BundleAuthorError(f"{err_prefix}, and {where} has unsupported {path_key}")
+        resolved_out = (leaf_dir / tail).resolve() if tail else leaf_dir.resolve()
+    else:
+        if "${" in stripped:
+            raise BundleAuthorError(f"{err_prefix}, and {where} has unsupported {path_key}")
+        out_path = Path(stripped)
+        if out_path.is_absolute():
+            raise BundleAuthorError(
+                f"{err_prefix}, and {where} sets {path_key} outside workspace root"
+            )
+        resolved_out = (base_dir / out_path).resolve()
+    if not resolved_out.is_relative_to(ws_root):
+        raise BundleAuthorError(
+            f"{err_prefix}, and {where} sets {path_key} outside workspace root"
+        )
+
+
 def _validate_tsconfig_chain(
     ws_root: Path,
     tsconfig_path: Path,
     *,
     active: set[Path],
-    cache: dict[Path, dict[str, Any]],
+    cache: dict[tuple[Path, Path], dict[str, Any]],
     required_files: list[str],
     pkg_name: str,
     missing_sample: str,
+    workspace_by_name: dict[str, tuple[Path, str, dict[str, Any]]] | None = None,
+    leaf_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate a tsconfig JSONC file, its local ``extends`` chain, and ``references``."""
+    """Validate a tsconfig JSONC file, its ``extends`` chain (local + workspace), and ``references``."""
     err_prefix = f"runtime_node_workspace_unbuilt: {pkg_name} exports {missing_sample}"
     if tsconfig_path.is_symlink() or not tsconfig_path.is_file():
         raise BundleAuthorError(f"{err_prefix}, and tsconfig is missing or unsafe")
     resolved = tsconfig_path.resolve()
     if not resolved.is_relative_to(ws_root):
         raise BundleAuthorError(f"{err_prefix}, and tsconfig escapes the workspace root")
+    effective_leaf_dir = resolved.parent if leaf_dir is None else leaf_dir
     if resolved in active:
         raise BundleAuthorError(f"{err_prefix}, and tsconfig extends forms a cycle")
-    if resolved in cache:
-        return cache[resolved]
+    cache_key = (resolved, effective_leaf_dir)
+    if cache_key in cache:
+        return cache[cache_key]
 
     rel_posix = resolved.relative_to(ws_root).as_posix()
     if rel_posix not in required_files:
@@ -2866,6 +2966,7 @@ def _validate_tsconfig_chain(
             ext_str = ext.strip()
             if not ext_str:
                 raise BundleAuthorError(f"{err_prefix}, and {rel_posix} has empty extends")
+            cand: Path | None = None
             if ext_str.startswith((".", "/")):
                 if ext_str.startswith("/") or "\\" in ext_str or "\x00" in ext_str:
                     raise BundleAuthorError(
@@ -2874,6 +2975,14 @@ def _validate_tsconfig_chain(
                 cand = resolved.parent / ext_str
                 if not cand.is_file() and not ext_str.endswith(".json"):
                     cand = resolved.parent / f"{ext_str}.json"
+            elif workspace_by_name:
+                cand = _resolve_workspace_extends_tsconfig(
+                    ext_str,
+                    workspace_by_name,
+                    err_prefix=err_prefix,
+                    rel_posix=rel_posix,
+                )
+            if cand is not None:
                 base_opts = _validate_tsconfig_chain(
                     ws_root,
                     cand,
@@ -2882,6 +2991,8 @@ def _validate_tsconfig_chain(
                     required_files=required_files,
                     pkg_name=pkg_name,
                     missing_sample=missing_sample,
+                    workspace_by_name=workspace_by_name,
+                    leaf_dir=effective_leaf_dir,
                 )
                 effective_options.update(base_opts)
 
@@ -2891,28 +3002,17 @@ def _validate_tsconfig_chain(
                 raise BundleAuthorError(
                     f"{err_prefix}, and {rel_posix} has invalid compilerOptions"
                 )
-            for path_key in ("outDir", "declarationDir", "tsBuildInfoFile"):
+            for path_key in _NODE_TS_OUTPUT_PATH_KEYS:
                 if path_key in own_options:
-                    raw_val = own_options[path_key]
-                    if not isinstance(raw_val, str) or not raw_val.strip() or "\x00" in raw_val:
-                        raise BundleAuthorError(
-                            f"{err_prefix}, and {rel_posix} has invalid {path_key}"
-                        )
-                    expanded = raw_val.strip().replace("${configDir}", ".")
-                    if "${" in expanded or "\\" in expanded:
-                        raise BundleAuthorError(
-                            f"{err_prefix}, and {rel_posix} has unsupported {path_key}"
-                        )
-                    out_path = Path(expanded)
-                    if out_path.is_absolute():
-                        raise BundleAuthorError(
-                            f"{err_prefix}, and {rel_posix} sets {path_key} outside workspace root"
-                        )
-                    resolved_out = (resolved.parent / out_path).resolve()
-                    if not resolved_out.is_relative_to(ws_root):
-                        raise BundleAuthorError(
-                            f"{err_prefix}, and {rel_posix} sets {path_key} outside workspace root"
-                        )
+                    _check_ts_output_path(
+                        own_options[path_key],
+                        base_dir=resolved.parent,
+                        leaf_dir=effective_leaf_dir,
+                        ws_root=ws_root,
+                        err_prefix=err_prefix,
+                        where=rel_posix,
+                        path_key=path_key,
+                    )
             effective_options.update(own_options)
 
         if effective_options.get("noEmit") is True:
@@ -2943,9 +3043,11 @@ def _validate_tsconfig_chain(
                     required_files=required_files,
                     pkg_name=pkg_name,
                     missing_sample=missing_sample,
+                    workspace_by_name=workspace_by_name,
+                    leaf_dir=None,
                 )
 
-        cache[resolved] = effective_options
+        cache[cache_key] = effective_options
         return effective_options
     finally:
         active.discard(resolved)
@@ -2958,6 +3060,7 @@ def _validate_tsc_multi_config(
     required_files: list[str],
     pkg_name: str,
     missing_sample: str,
+    workspace_by_name: dict[str, tuple[Path, str, dict[str, Any]]] | None = None,
 ) -> list[Path]:
     """Validate ``tsc-multi.json`` strictly as data (forbidding ``compiler`` and escaping paths)."""
     err_prefix = f"runtime_node_workspace_unbuilt: {pkg_name} exports {missing_sample}"
@@ -2996,24 +3099,17 @@ def _validate_tsc_multi_config(
                 raise BundleAuthorError(
                     f"{err_prefix}, and tsc-multi.json target is not supported"
                 )
-            for path_key in ("outDir", "declarationDir", "tsBuildInfoFile"):
+            for path_key in _NODE_TS_OUTPUT_PATH_KEYS:
                 if path_key in target:
-                    raw_val = target[path_key]
-                    if (
-                        not isinstance(raw_val, str)
-                        or not raw_val.strip()
-                        or "\x00" in raw_val
-                        or "\\" in raw_val
-                        or "${" in raw_val
-                        or Path(raw_val).is_absolute()
-                    ):
-                        raise BundleAuthorError(
-                            f"{err_prefix}, and tsc-multi.json target sets unsafe {path_key}"
-                        )
-                    if not (resolved.parent / raw_val).resolve().is_relative_to(ws_root):
-                        raise BundleAuthorError(
-                            f"{err_prefix}, and tsc-multi.json target sets {path_key} outside workspace root"
-                        )
+                    _check_ts_output_path(
+                        target[path_key],
+                        base_dir=resolved.parent,
+                        leaf_dir=resolved.parent,
+                        ws_root=ws_root,
+                        err_prefix=err_prefix,
+                        where="tsc-multi.json target",
+                        path_key=path_key,
+                    )
     raw_projects = doc.get("projects")
     project_tsconfigs: list[Path] = []
     if raw_projects is not None:
@@ -3022,7 +3118,7 @@ def _validate_tsc_multi_config(
         ):
             raise BundleAuthorError(f"{err_prefix}, and tsc-multi.json has invalid projects")
         active: set[Path] = set()
-        cache: dict[Path, dict[str, Any]] = {}
+        cache: dict[tuple[Path, Path], dict[str, Any]] = {}
         for raw_proj in raw_projects:
             proj_str = raw_proj.strip()
             if any(ch in proj_str for ch in "*?[{"):
@@ -3044,6 +3140,7 @@ def _validate_tsc_multi_config(
                 required_files=required_files,
                 pkg_name=pkg_name,
                 missing_sample=missing_sample,
+                workspace_by_name=workspace_by_name,
             )
             project_tsconfigs.append(tsconfig_path.resolve())
     else:
@@ -3056,6 +3153,7 @@ def _validate_tsc_multi_config(
             required_files=required_files,
             pkg_name=pkg_name,
             missing_sample=missing_sample,
+            workspace_by_name=workspace_by_name,
         )
         project_tsconfigs.append(default_tsconfig.resolve())
 
@@ -3073,6 +3171,7 @@ def _node_admitted_compile(
     pkg_name: str,
     missing_sample: str,
     required_files: list[str],
+    workspace_by_name: dict[str, tuple[Path, str, dict[str, Any]]] | None = None,
 ) -> tuple[str, list[str]]:
     """Admit a safe per-package TypeScript compiler command from ``scripts.build``."""
     unsupported_msg = (
@@ -3096,7 +3195,7 @@ def _node_admitted_compile(
     head = tokens[0]
     rest = tokens[1:]
     active: set[Path] = set()
-    cache: dict[Path, dict[str, Any]] = {}
+    cache: dict[tuple[Path, Path], dict[str, Any]] = {}
 
     def _check_pkg_rel_tsconfig(rel_arg: str) -> None:
         if not rel_arg or rel_arg.startswith("-") or "\\" in rel_arg or "\x00" in rel_arg:
@@ -3119,6 +3218,7 @@ def _node_admitted_compile(
             required_files=required_files,
             pkg_name=pkg_name,
             missing_sample=missing_sample,
+            workspace_by_name=workspace_by_name,
         )
 
     if head == "tsc":
@@ -3131,6 +3231,7 @@ def _node_admitted_compile(
                 required_files=required_files,
                 pkg_name=pkg_name,
                 missing_sample=missing_sample,
+                workspace_by_name=workspace_by_name,
             )
             return ("tsc", [])
         if len(rest) == 2 and rest[0] in ("-p", "--project"):
@@ -3147,6 +3248,7 @@ def _node_admitted_compile(
                     required_files=required_files,
                     pkg_name=pkg_name,
                     missing_sample=missing_sample,
+                    workspace_by_name=workspace_by_name,
                 )
             else:
                 for rel_arg in proj_args:
@@ -3162,6 +3264,7 @@ def _node_admitted_compile(
                 required_files=required_files,
                 pkg_name=pkg_name,
                 missing_sample=missing_sample,
+                workspace_by_name=workspace_by_name,
             )
             return ("tsc-multi", [])
         if (
@@ -3176,6 +3279,7 @@ def _node_admitted_compile(
                 required_files=required_files,
                 pkg_name=pkg_name,
                 missing_sample=missing_sample,
+                workspace_by_name=workspace_by_name,
             )
             return ("tsc-multi", rest)
         raise BundleAuthorError(unsupported_msg)
@@ -3202,7 +3306,7 @@ def _node_workspace_compile_plan(
     def _local_dep_rels(pkg_dir: Path, pkg_rel: str, manifest: dict[str, Any]) -> list[str]:
         deps: list[str] = []
         seen_deps: set[str] = set()
-        for section in ("dependencies", "optionalDependencies", "peerDependencies"):
+        for section in ("dependencies", "optionalDependencies"):
             mapping = manifest.get(section)
             if not isinstance(mapping, dict):
                 continue
@@ -3260,10 +3364,6 @@ def _node_workspace_compile_plan(
         graph[cur_rel] = dep_rels
         for dep_rel in dep_rels:
             if dep_rel == member_rel:
-                if cur_rel != member_rel:
-                    raise BundleAuthorError(
-                        f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {member_rel}"
-                    )
                 continue
             if dep_rel not in visited:
                 visited.add(dep_rel)
@@ -3274,40 +3374,56 @@ def _node_workspace_compile_plan(
     if not reachable_local:
         return [], []
 
-    # Topological sort (dependencies before dependents), detecting cycles.
+    # Identify unbuilt local packages first so benign cycles among already-built packages never fail.
+    missing_by_rel: dict[str, list[str]] = {}
+    for rel in reachable_local:
+        pkg_dir, pkg_manifest = by_rel[rel]
+        targets = _node_package_entry_targets(pkg_dir, source, pkg_manifest)
+        missing = [t for t in targets if not _node_target_exists(pkg_dir, source, t)]
+        if missing:
+            missing_by_rel[rel] = missing
+
+    if not missing_by_rel:
+        return [], []
+
+    # Topological sort (dependencies before dependents), refusing any cycle involving an unbuilt package.
     color: dict[str, int] = {}
+    stack: list[str] = []
     topo: list[str] = []
 
     def _dfs(node: str) -> None:
         state = color.get(node, 0)
         if state == 1:
-            raise BundleAuthorError(
-                f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {node}"
-            )
+            idx = stack.index(node)
+            if any(n in missing_by_rel for n in stack[idx:]):
+                raise BundleAuthorError(
+                    f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {node}"
+                )
+            return
         if state == 2:
             return
         color[node] = 1
+        stack.append(node)
         for dep in graph.get(node, []):
             if dep == member_rel:
+                if node in missing_by_rel:
+                    raise BundleAuthorError(
+                        f"runtime_node_workspace_unbuilt: cycle in local workspace dependencies involving {member_rel}"
+                    )
                 continue
             _dfs(dep)
+        stack.pop()
         color[node] = 2
-        topo.append(node)
+        if node in missing_by_rel:
+            topo.append(node)
 
     for rel in reachable_local:
-        if color.get(rel, 0) == 0:
+        if rel in missing_by_rel and color.get(rel, 0) == 0:
             _dfs(rel)
 
-    unbuilt: list[tuple[Path, str, dict[str, Any], list[str]]] = []
-    for rel in topo:
-        pkg_dir, pkg_manifest = by_rel[rel]
-        targets = _node_package_entry_targets(pkg_dir, source, pkg_manifest)
-        missing = [t for t in targets if not _node_target_exists(pkg_dir, source, t)]
-        if missing:
-            unbuilt.append((pkg_dir, rel, pkg_manifest, missing))
-
-    if not unbuilt:
-        return [], []
+    unbuilt: list[tuple[Path, str, dict[str, Any], list[str]]] = [
+        (by_rel[rel][0], rel, by_rel[rel][1], missing_by_rel[rel]) for rel in topo
+    ]
 
     required_files: list[str] = []
     expected_dist_paths: list[str] = []
@@ -3335,6 +3451,7 @@ def _node_workspace_compile_plan(
             required_files=required_files,
             pkg_name=first_name,
             missing_sample=first_missing,
+            workspace_by_name=by_name,
         )
         matched_projects: list[str] = []
         all_covered = True
@@ -3370,6 +3487,7 @@ def _node_workspace_compile_plan(
             pkg_name=pkg_name,
             missing_sample=missing[0],
             required_files=required_files,
+            workspace_by_name=by_name,
         )
         depth = len(Path(rel).parts)
         steps.append(
@@ -7540,16 +7658,25 @@ def _package_process_sources(
                 f"generated_runtime_component_invalid: {process.working_directory}"
             )
         selected_runtime = runtime if process.name == plan.control_service else None
-        declared_component = (component / process.source_component).resolve()
-        if not declared_component.is_relative_to(component):
-            raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
         root_required: list[str] = []
-        node_lockfile = _node_install_step(process)
+        node_info = _node_install_step_info(process)
+        node_lockfile = node_info[0] if node_info is not None else None
+        node_install_folder = node_info[1] if node_info is not None else "."
+        node_root = (component / node_install_folder).resolve()
+        if not node_root.is_relative_to(component) or not node_root.is_dir():
+            raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
+        declared_component = (node_root / process.source_component).resolve()
+        if not declared_component.is_relative_to(node_root):
+            raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
         prefix = declared_component.relative_to(component)
         if node_lockfile is not None:
             # Node installs need the lockfile and manifest admission checked, plus the entry script
             # and preloads for node/tsx commands (also from a Dockerfile CMD, adapter, or workspace wrapper).
             command, folder = _unwrapped_start(process.run_command)
+            if node_install_folder != ".":
+                if folder != node_install_folder:
+                    raise GeneratedRuntimeError("generated_runtime_context_component_mismatch")
+                command, folder = _unwrapped_start(command)
             adapter_command = False
             if (
                 command[:2] == ["python3", "-c"]
@@ -7583,19 +7710,25 @@ def _package_process_sources(
                 command = shlex.split(
                     command[2]
                 )  # a listen port rewritten by _consumable_source_process
-            member_depth = 0 if prefix == Path(".") else len(prefix.parts)
+            member_rel_path = declared_component.relative_to(node_root)
+            member_depth = 0 if member_rel_path == Path(".") else len(member_rel_path.parts)
             if _is_node_command(command):
                 startup_files = _node_startup_files(declared_component, command)
             elif _is_admitted_node_run_command(command, member_depth=member_depth):
                 startup_files = []
             else:
                 raise GeneratedRuntimeError("generated_runtime_node_command_unparsed")
+            node_prefix = node_root.relative_to(component)
+
+            def _at_node_root(rel_name: str) -> str:
+                return (node_prefix / rel_name).as_posix()
+
             required = ["package.json", *startup_files]
-            root_required = [node_lockfile, "package.json"]
-            pnpm_ws_path = component / "pnpm-workspace.yaml"
+            root_required = [_at_node_root(node_lockfile), _at_node_root("package.json")]
+            pnpm_ws_path = node_root / "pnpm-workspace.yaml"
             if pnpm_ws_path.exists():
-                root_required.append("pnpm-workspace.yaml")
-            ws_manifest = _node_manifest(component / "package.json")
+                root_required.append(_at_node_root("pnpm-workspace.yaml"))
+            ws_manifest = _node_manifest(node_root / "package.json")
             ws_spec_pkg: dict[str, Any] | None = None
             if node_lockfile == "pnpm-lock.yaml" and pnpm_ws_path.is_file():
                 pnpm_ws_doc = _load_node_yaml_mapping(pnpm_ws_path)
@@ -7606,20 +7739,21 @@ def _package_process_sources(
             if ws_spec_pkg is not None:
                 member_manifest = (
                     ws_manifest
-                    if declared_component == component
+                    if declared_component == node_root
                     else _node_manifest(declared_component / "package.json")
                 )
                 _, ws_required = _node_workspace_compile_plan(
-                    component,
-                    component,
+                    node_root,
+                    node_root,
                     ws_manifest,
                     ws_spec_pkg,
                     declared_component,
                     member_manifest,
                 )
                 for req_path in ws_required:
-                    if req_path not in root_required:
-                        root_required.append(req_path)
+                    prefixed = _at_node_root(req_path)
+                    if prefixed not in root_required:
+                        root_required.append(prefixed)
         else:
             if selected_runtime:
                 required = list(selected_runtime.command)
