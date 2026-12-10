@@ -48,7 +48,16 @@ from pydantic import (
 
 from .bindings import AgentTool, ToolBinding, binding_problems
 from .bundle import _safe_relative
-from .bundle_v2 import BundleFileV2, _canonical_json
+from .bundle_v2 import (
+    BundleFileV2,
+    CapabilityProtocol,
+    CapabilityV2,
+    ProcessUser,
+    ReadinessProbeV2,
+    SourceProcess,
+    StartedCheck,
+    _canonical_json,
+)
 from .mcp_stdio_plan import (
     MCP_CONFIG_FILE,
     STDIO_PLAN_ENV,
@@ -213,7 +222,9 @@ def _check_servers(root: Path, tools: Sequence[ToolDefinition]) -> None:
 
 
 _SITE_HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-_SITE_HOST_PATTERN = re.compile(rf"^{_SITE_HOST_LABEL}(?:\.{_SITE_HOST_LABEL})+$", re.ASCII)
+_SITE_HOST_PATTERN = re.compile(
+    rf"^{_SITE_HOST_LABEL}(?:\.{_SITE_HOST_LABEL})+$", re.ASCII
+)
 # RFC 2606 non-resolving TLDs only (never .localhost, which resolves to loopback).
 _RESERVED_SITE_TLDS = frozenset({"test", "example", "invalid"})
 _SITE_BINARY_EXTENSIONS = frozenset(
@@ -399,12 +410,16 @@ def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | N
                         "site_external_reference",
                         f"{rel}: malformed external URL {match.group(0)!r} is forbidden in a simulated site",
                     )
-                _check_site_url_authority(f"{scheme}://{rest}", own_host=own_host, rel=rel)
+                _check_site_url_authority(
+                    f"{scheme}://{rest}", own_host=own_host, rel=rel
+                )
             for match in proto_pattern.finditer(content):
                 target = match.group(1).lstrip("/\\")
                 if not target:
                     continue
-                _check_site_url_authority("http://" + target, own_host=own_host, rel=rel)
+                _check_site_url_authority(
+                    "http://" + target, own_host=own_host, rel=rel
+                )
         for match in _SITE_API_CALL.finditer(text):
             tool_name = match.group(1)
             if tool_name not in known_tools:
@@ -434,7 +449,9 @@ def _site_seed_preview(database: Path) -> list[dict[str, Any]]:
         for table in tables:
             info = connection.execute(f'PRAGMA table_info("{table}")').fetchall()
             columns = [str(col[1]) for col in info]
-            pk_cols = [str(col[1]) for col in sorted(info, key=lambda c: c[5]) if col[5] > 0]
+            pk_cols = [
+                str(col[1]) for col in sorted(info, key=lambda c: c[5]) if col[5] > 0
+            ]
             order = (
                 " ORDER BY " + ", ".join(f'"{col}"' for col in pk_cols)
                 if pk_cols
@@ -2470,9 +2487,95 @@ def _contract(
     ).model_dump(mode="json")
 
 
+@dataclass(frozen=True)
+class SiteRuntime:
+    """Shared site-server and surface workspace runtime block for composed and authored bundles."""
+
+    processes: tuple[SourceProcess, ...]
+    capabilities: dict[str, CapabilityV2]
+    readiness: tuple[ReadinessProbeV2, ...]
+    metadata: dict[str, Any]
+    workspaces: dict[str, str]
+
+
+def site_runtime(
+    site: SiteManifest | None,
+    *,
+    interpreter: str,
+    needs_reader: bool,
+    release_digest: str,
+    surface_needs: Sequence[str] = (),
+) -> SiteRuntime:
+    """Build the canonical site-server process, capability, readiness, metadata, and workspaces."""
+    needs = list(
+        dict.fromkeys(str(one).strip() for one in surface_needs if str(one).strip())
+    )
+    processes: list[SourceProcess] = []
+    capabilities: dict[str, CapabilityV2] = {}
+    readiness: list[ReadinessProbeV2] = []
+    metadata: dict[str, Any] = {}
+    if site is not None:
+        site_env = {
+            "PORT": f"{{{{PORT_{SITE_SERVER}}}}}",
+            "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+            "SITE_KEY": "{{SITE_KEY}}",
+        }
+        if needs_reader:
+            site_env["WORLD_READER_DATABASE_URL"] = "{{WORLD_READER_DATABASE_URL}}"
+        processes = [
+            SourceProcess(
+                name=SITE_SERVER,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=[interpreter, "-m", "fi.alk.harness.site_server"],
+                environment=site_env,
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db"],
+            )
+        ]
+        capabilities = {
+            SITE_CAPABILITY: CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service=SITE_SERVER,
+                container_port=8080,
+                configuration_name="SITE_URL",
+            )
+        }
+        readiness = [
+            ReadinessProbeV2(
+                capability=SITE_CAPABILITY, path="/healthz", timeout_seconds=180
+            )
+        ]
+        metadata[SIMULATED_SITES] = [
+            {
+                "host": site.host.lower(),
+                "name": site.name,
+                "capability": SITE_CAPABILITY,
+                "release": release_digest,
+                "version": site.version,
+            }
+        ]
+    if needs:
+        metadata["environment_needs"] = needs
+    workspaces = (
+        {"desktop": "desktop", "downloads": "downloads"}
+        if (needs or site is not None)
+        else {}
+    )
+    return SiteRuntime(
+        processes=tuple(processes),
+        capabilities=capabilities,
+        readiness=tuple(readiness),
+        metadata=metadata,
+        workspaces=workspaces,
+    )
+
+
 def _copy_site_assets(world_root: Path, server: Path) -> None:
     """Copy a simulated site's static assets and manifest into the bundle's tool-server dir."""
     if (world_root / SITE).is_dir():
+
         def _ignore_stray(directory: str, names: list[str]) -> set[str]:
             base = Path(directory)
             return {
@@ -2524,7 +2627,9 @@ def _code_agent_start(source: Path, control: Any) -> Path | None:
     return start if start.is_relative_to(root) else None
 
 
-def _stdio_server_settings(source: Path, runtime: Mapping[str, Any], language: str) -> set[str]:
+def _stdio_server_settings(
+    source: Path, runtime: Mapping[str, Any], language: str
+) -> set[str]:
     """The required settings that only some stdio server in the source reads (`server_only_environment`). The
     plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
     reading each one is in the `.mcp.json` the world swaps."""
@@ -2604,12 +2709,17 @@ def _code_agent_process(
         except BundleAuthorError as exc:
             raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
         control = next(
-            (process for process in plan.processes if process.name == plan.control_service),
+            (
+                process
+                for process in plan.processes
+                if process.name == plan.control_service
+            ),
             None,
         )
         if control is None:
             raise ReleaseError(
-                "compose_agent_unplanned", "the agent's code has no process that answers it"
+                "compose_agent_unplanned",
+                "the agent's code has no process that answers it",
             )
         return plan, control
 
@@ -2719,7 +2829,9 @@ def _code_agent_process(
         # so the agent never starts a real server in the world.
         if stdio is not None:
             environment[STDIO_PLAN_ENV] = stdio.as_environment()
-            environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
+            environment[WORLD_MCP_URL_ENV] = (
+                f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
+            )
         control = control.model_copy(
             update={
                 "environment": environment,
@@ -2832,6 +2944,7 @@ def _compose_benchmark_bundle(
     *,
     manifest: RunManifestV1,
     binding: AgentBindingV1,
+    binding_path: str | Path,
     job_path: str | Path,
     output: Path,
     source: str | Path | None = None,
@@ -2839,19 +2952,26 @@ def _compose_benchmark_bundle(
     """Verify a sealed public benchmark release pair and compose the v2 bundle for hosted execution."""
     from ..bench._errors import BenchError
     from ..bench.tau_world_sealing import _verify_sealed_release_integrity
+    from .bundle import CapabilityProtocol
     from .bundle_v2 import (
         BUNDLE_V2_MANIFEST,
         BUNDLE_V2_SCHEMA_VERSION,
         BundleProvenanceV2,
         BundleRuntimeV2,
+        CapabilityV2,
         EnvironmentBundleV2,
         EvidenceSeam,
+        ProcessUser,
+        ReadinessProbeV2,
         RuntimeKindV2,
+        SourceProcess,
+        StartedCheck,
         seal_bundle_v2,
     )
     from .job import HarnessJob
     from .provider_import import ProviderImportSpec
     from .provider_lifecycle import ProviderType
+    from .release_tool_server import BINDING_FILE
 
     # 1. Verify environment release (schema, files, digest, executable world checksums)
     env_raw = _read_json(env_root / ENVIRONMENT_MANIFEST, "environment_release_invalid")
@@ -3068,15 +3188,75 @@ def _compose_benchmark_bundle(
     agent_capabilities: dict[str, Any] = {}
     agent_readiness: list[Any] = []
     agent_runtime: Mapping[str, Any] | None = None
+    proxy_processes: list[Any] = []
+    proxy_capabilities: dict[str, Any] = {}
+    proxy_readiness: list[Any] = []
     if code_agent is not None:
+        # Public benchmarks may expose auxiliary world tools (e.g. tau-bench's `think` or
+        # `calculate`) or submit tools (`submit_answer`) that a user's real agent does not
+        # define in-process. Route only the tools present on the agent's own contract/entrypoints;
+        # zero-tool reasoning/coding agents boot directly without a world-door proxy.
+        raw_entrypoints = [
+            entry
+            for entry in (code_agent.get("tool_entrypoints") or ())
+            if isinstance(entry, Mapping) and str(entry.get("tool") or "").strip()
+        ]
+        entrypoint_tool_names = {
+            str(entry["tool"]).strip() for entry in raw_entrypoints
+        }
+        declared_agent_tools = (
+            [t.name for t in binding.agent_tools]
+            if binding.mode is BindingMode.TOOL_ROUTED
+            else [t.name for t in agent_tools if t.name in entrypoint_tool_names]
+        )
+        if not declared_agent_tools and entrypoint_tool_names:
+            declared_agent_tools = sorted(entrypoint_tool_names)
+        zero_tool_agent = not declared_agent_tools
         agent_process, agent_capabilities, agent_readiness = _code_agent_process(
             Path(source),  # type: ignore[arg-type]
             job,
             code_agent,
-            [tool.name for tool in agent_tools],
+            declared_agent_tools,
+            browser_only=zero_tool_agent,
+            depends_on=() if zero_tool_agent else (WORLD_MCP,),
         )
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]
+        if not zero_tool_agent:
+            proxy_processes = [
+                SourceProcess(
+                    name=WORLD_MCP,
+                    working_directory=TOOL_SERVER_DIRECTORY,
+                    source_origin="bundle",
+                    run_command=[
+                        sys.executable,
+                        "-m",
+                        "fi.alk.harness.benchmark_mcp_proxy",
+                    ],
+                    environment={
+                        "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
+                        "ALK_BENCHMARK_PROXY_TARGET_FILE": "{{WORLD_DIR}}/benchmark_world_url.txt",
+                    },
+                    started_check=StartedCheck(port=True, timeout_seconds=60),
+                    user=ProcessUser.SVC_TOOLS,
+                    depends_on=[],
+                )
+            ]
+            proxy_capabilities = {
+                WORLD_MCP_CAPABILITY: CapabilityV2(
+                    protocol=CapabilityProtocol.HTTP,
+                    service=WORLD_MCP,
+                    container_port=8090,
+                    configuration_name=f"{WORLD_MCP_CAPABILITY.upper()}_URL",
+                )
+            }
+            proxy_readiness = [
+                ReadinessProbeV2(
+                    capability=WORLD_MCP_CAPABILITY,
+                    path="/healthz",
+                    timeout_seconds=60,
+                )
+            ]
 
     suite_name = str(suite_raw.get("name") or env_raw.get("name") or "public_benchmark")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -3113,6 +3293,11 @@ def _compose_benchmark_bundle(
             if (suite_root / suite_doc).is_file():
                 shutil.copyfile(suite_root / suite_doc, staging / suite_doc)
 
+        if proxy_processes:
+            proxy_dir = staging / TOOL_SERVER_DIRECTORY
+            proxy_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(binding_path, proxy_dir / BINDING_FILE)
+
         (staging / "contract.json").write_text(
             json.dumps(
                 _contract(suite_name, modality, agent_tools, agent_runtime),
@@ -3123,7 +3308,10 @@ def _compose_benchmark_bundle(
             encoding="utf-8",
         )
 
-        if agent_processes:
+        all_processes = [*proxy_processes, *agent_processes]
+        all_capabilities = {**proxy_capabilities, **agent_capabilities}
+        all_readiness = [*proxy_readiness, *agent_readiness]
+        if all_processes:
             bundle_runtime = BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.TOOL_TRACE,
@@ -3135,16 +3323,19 @@ def _compose_benchmark_bundle(
         adopted = ["scenarios/"]
         if (staging / WORLD).is_dir():
             adopted.append("world/")
+        generated = [BUNDLE_V2_MANIFEST, "contract.json"]
+        if proxy_processes:
+            generated.append(TOOL_SERVER_DIRECTORY)
 
         bundle = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest=_UNSEALED,
             name=suite_name,
             runtime=bundle_runtime,
-            processes=agent_processes,
+            processes=all_processes,
             seed=None,
-            capabilities=agent_capabilities,
-            readiness=agent_readiness,
+            capabilities=all_capabilities,
+            readiness=all_readiness,
             files=list_files(staging, BUNDLE_V2_MANIFEST),
             provenance=BundleProvenanceV2(
                 source_kind="release",
@@ -3152,7 +3343,7 @@ def _compose_benchmark_bundle(
                 generator="fi.alk.harness.releases",
                 generator_version="1",
                 adopted_files=adopted,
-                generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
+                generated_files=generated,
             ),
             metadata={
                 **(
@@ -3271,6 +3462,7 @@ def compose_bundle(
             suite_root,
             manifest=manifest,
             binding=binding,
+            binding_path=binding_path,
             job_path=job_path,
             output=output,
             source=source,
@@ -3384,7 +3576,9 @@ def compose_bundle(
         environment_needs: list[str] = ["browser"]
     else:
         agent_tools = (
-            list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
+            list(binding.agent_tools)
+            if binding.mode is BindingMode.TOOL_ROUTED
+            else tools
         )
         environment_needs = []
     agent_tool_names = sorted(tool.name for tool in agent_tools)
@@ -3424,54 +3618,26 @@ def compose_bundle(
         )
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]
-    site_processes: list[Any] = []
-    site_capabilities: dict[str, Any] = {}
-    site_readiness: list[Any] = []
-    site_metadata: dict[str, Any] = {}
-    if site is not None:
-        site_env = {
-            "PORT": f"{{{{PORT_{SITE_SERVER}}}}}",
-            "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
-            "SITE_KEY": "{{SITE_KEY}}",
-        }
-        if needs_reader:
-            site_env["WORLD_READER_DATABASE_URL"] = "{{WORLD_READER_DATABASE_URL}}"
-        site_processes = [
-            SourceProcess(
-                name=SITE_SERVER,
-                working_directory=TOOL_SERVER_DIRECTORY,
-                source_origin="bundle",
-                run_command=[interpreter, "-m", "fi.alk.harness.site_server"],
-                environment=site_env,
-                started_check=StartedCheck(port=True, timeout_seconds=180),
-                user=ProcessUser.SVC_TOOLS,
-                depends_on=["world-db"],
-            )
-        ]
-        site_capabilities = {
-            SITE_CAPABILITY: CapabilityV2(
-                protocol=CapabilityProtocol.HTTP,
-                service=SITE_SERVER,
-                container_port=8080,
-                configuration_name="SITE_URL",
-            )
-        }
-        site_readiness = [
-            ReadinessProbeV2(
-                capability=SITE_CAPABILITY, path="/healthz", timeout_seconds=180
-            )
-        ]
-        site_metadata = {
-            SIMULATED_SITES: [
-                {
-                    "host": site.host.lower(),
-                    "name": site.name,
-                    "capability": SITE_CAPABILITY,
-                    "release": environments[-1].digest,
-                    "version": site.version,
-                }
-            ]
-        }
+    site_rt = site_runtime(
+        site,
+        interpreter=interpreter,
+        needs_reader=needs_reader,
+        release_digest=environments[-1].digest,
+        surface_needs=environment_needs,
+    )
+    site_processes = list(site_rt.processes)
+    site_capabilities = dict(site_rt.capabilities)
+    site_readiness = list(site_rt.readiness)
+    site_metadata = dict(site_rt.metadata)
+    contract_runtime: dict[str, Any] | None = (
+        dict(agent_runtime) if agent_runtime is not None else None
+    )
+    if site_rt.workspaces:
+        contract_runtime = dict(contract_runtime or {})
+        ws_section = dict(contract_runtime.get("workspaces") or {})
+        for ws_name, ws_path in site_rt.workspaces.items():
+            ws_section.setdefault(ws_name, ws_path)
+        contract_runtime["workspaces"] = ws_section
     tool_server_processes = (
         []
         if browser_only_site
@@ -3507,11 +3673,7 @@ def compose_bundle(
     tool_server_readiness = (
         []
         if browser_only_site
-        else [
-            ReadinessProbeV2(
-                capability=capability, path=health, timeout_seconds=180
-            )
-        ]
+        else [ReadinessProbeV2(capability=capability, path=health, timeout_seconds=180)]
     )
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
@@ -3547,7 +3709,7 @@ def compose_bundle(
                     suite.name,
                     modality,
                     agent_tools,
-                    agent_runtime,
+                    contract_runtime,
                     environment_needs=environment_needs,
                 ),
                 indent=2,
@@ -3650,6 +3812,11 @@ def compose_bundle(
                     }
                 ),
                 **site_metadata,
+                **(
+                    {"surface_workspaces": dict(site_rt.workspaces)}
+                    if site_rt.workspaces
+                    else {}
+                ),
                 "release": {
                     "run_manifest": manifest.digest,
                     "environment": [ref.digest for ref in manifest.environment],

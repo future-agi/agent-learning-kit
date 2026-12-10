@@ -732,3 +732,113 @@ def test_an_episode_without_a_customer_reports_no_usage() -> None:
     session = _new(store)
     create_episode(session, _episode())
     assert "futureagi_usage" not in _result(_terminal(session))["output"]["metadata"]
+
+
+def test_ors_step_limit_auto_grades_on_final_step() -> None:
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-step-ok",
+        prompt="Refund.",
+        door=_Door(),  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=2,
+    )
+    create_episode(session, episode)
+    first = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}))["output"]
+    assert first["finished"] is False
+    second = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}))["output"]
+    assert second["finished"] is True
+    assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
+    assert second["reward"] == 1.0
+
+
+def test_ors_step_limit_grades_even_on_final_tool_refusal() -> None:
+    class _RefuseSecondDoor(_Door):
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 2:
+                return Outcome(outcome="refused", status=403, refusal_code="not_permitted")
+            return self.outcome
+
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-step-refuse",
+        prompt="Refund.",
+        door=_RefuseSecondDoor(),  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=2,
+    )
+    create_episode(session, episode)
+    first = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}))["output"]
+    assert first["finished"] is False
+    second = _result(_call(session, name="refund", arguments={"order_id": "o1"}))["output"]
+    assert second["finished"] is True
+    assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
+    assert second["reward"] == 1.0
+    assert session.finished is True
+
+
+def test_ors_step_limit_door_episode_closed_finishes_and_retries_cleanly() -> None:
+    from fi.alk.harness.episode_driver import EndReason, EpisodeClosed
+
+    class _ClosingDoor(_Door):
+        def __init__(self) -> None:
+            super().__init__()
+            self.episode: Episode | None = None
+
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 2:
+                assert self.episode is not None
+                self.episode._stop(EndReason.STEP_LIMIT)
+                raise EpisodeClosed("episode reached step limit inside door")
+            return self.outcome
+
+    door = _ClosingDoor()
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-door-closed",
+        prompt="Refund.",
+        door=door,  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=2,
+    )
+    door.episode = episode
+    create_episode(session, episode)
+
+    first = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="a1"))["output"]
+    assert first["finished"] is False
+
+    second = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="a2"))["output"]
+    assert second["finished"] is True
+    assert second["metadata"][GRADING_FIELD]["ended"] == "step_limit"
+    assert second["reward"] == 1.0
+    assert session.finished is True
+
+    retried = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="a2"))["output"]
+    assert retried == second
+
+
+def test_ors_customer_done_episode_closed_returns_episode_finished() -> None:
+    from fi.alk.harness.episode_driver import EndReason
+
+    door = _Door()
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-customer-closed",
+        prompt="Refund.",
+        door=door,  # type: ignore[arg-type]
+        catalogue=_Catalogue(),
+        step_limit=4,
+    )
+    create_episode(session, episode)
+    episode._stop(EndReason.CUSTOMER_DONE)
+
+    out = _result(_call(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="a1"))
+    assert out["ok"] is False
+    assert out["reason"] == "episode_finished"
+    assert session.finished is False

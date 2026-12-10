@@ -1389,6 +1389,80 @@ def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annot
     assert built.name == "memorize" and "tool_context" not in str(built)
 
 
+def _minimal_in_process_plan():
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        ManagedProcess,
+        SourceProcess,
+        StartedCheck,
+    )
+    from fi.alk.harness.bundle_v2 import ManagedEngine, ProcessUser
+
+    return EnvironmentPlanV2(
+        packaging="source",
+        processes=(
+            ManagedProcess(
+                name="world-db",
+                engine=ManagedEngine.POSTGRES,
+                version="16",
+                user=ProcessUser.SVC_DATA,
+            ),
+            SourceProcess(
+                name="agent",
+                working_directory=".",
+                run_command=["python3", "agent.py"],
+                environment={
+                    "ALK_TOOL_TRACE_BINDINGS": json.dumps(
+                        [{"module": "aci", "symbol": "click", "tool": "click"}]
+                    )
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=60),
+                user=ProcessUser.SVC_AGENT,
+                depends_on=["world-db"],
+            ),
+        ),
+        control_service="agent",
+        capabilities={},
+        readiness=(),
+    )
+
+
+def test_desktop_plan_skips_world_door_and_keeps_trace_bindings() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(
+        plan,
+        entrypoints,
+        "python",
+        environment_needs=["desktop"],
+    )
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS not in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" not in agent.environment
+    assert "ALK_WORLD_DOOR_URL" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_plan_without_desktop_need_still_gets_world_door() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(plan, entrypoints, "python")
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
 def test_a_class_bound_as_a_tool_is_left_as_it_is_so_its_classmethods_still_bind(
     tmp_path, monkeypatch
 ) -> None:
