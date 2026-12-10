@@ -1888,3 +1888,274 @@ def test_trl_ensure_tool_chat_template_preserves_existing_response_schema(
             "<|custom_assistant|>",
             None,
         )
+
+
+def test_trl_rollout_func_clipped_rollout_does_not_repeat_last_tool_call() -> None:
+    """Clipped rollout is removed from active_idxs so its last tool call runs once while others continue."""
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, len(conversation)]}
+
+    class _ClipTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 4
+        args = SimpleNamespace(max_tool_calling_iterations=10)
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "t1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "t2"},
+        ]
+
+        def __init__(self) -> None:
+            self.gen_round = 0
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.gen_round += 1
+            if self.gen_round == 1:
+                assert len(prompt_ids) == 2
+                return [[11], [12]], None, None
+            if self.gen_round == 2:
+                assert len(prompt_ids) == 1
+                return [[22]], None, None
+            assert len(prompt_ids) == 1
+            return [[32, 99]], None, None
+
+        def _parse_response(self, _tok, ids, **_kw):
+            tid = ids[0]
+            if tid == 11:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": "ORD-0"},
+                            },
+                        }
+                    ],
+                }
+            if tid == 12:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": "ORD-1"},
+                            },
+                        }
+                    ],
+                }
+            if tid == 22:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": "ORD-1-b"},
+                            },
+                        }
+                    ],
+                }
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {"name": TERMINAL, "arguments": {}},
+                    }
+                ],
+            }
+
+        def _get_tool_suffix_ids(self, msgs):
+            if any("ORD-0" in str(m.get("content", "")) for m in msgs):
+                return [501, 502, 503, 504]
+            return [500]
+
+    class _EchoRefundService(Service):
+        def stream(self, method, url, *, headers, json_body=None):
+            if json_body and json_body.get("name") == "refund":
+                self.calls.append((url, json_body))
+                order_id = json_body.get("input", {}).get("order_id", "")
+                yield "end", json.dumps(ok({"order_id": order_id}, finished=False))
+                return
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _EchoRefundService(reward=1.0)
+    tools = [
+        {
+            "name": "refund",
+            "description": "Refund an order.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    Env = environment_factory(
+        ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS
+    )
+    trainer = _ClipTrainer()
+    with pytest.warns(UserWarning, match="max_completion_length=4"):
+        out = make_rollout_func(Env)(
+            [r["prompt"] for r in trainer._alk_batch_inputs], trainer
+        )
+
+    refund_orders = [
+        body["input"]["order_id"]
+        for _, body in svc.calls
+        if isinstance(body, dict) and body.get("name") == "refund"
+    ]
+    assert refund_orders.count("ORD-0") == 1
+    assert "ORD-1" in refund_orders
+    assert "ORD-1-b" in refund_orders
+    assert out["completion_ids"][0] == [11]
+    assert out["rewards"][1] == 1.0
+    assert Env.gate.active == 0
+
+
+def test_trl_rollout_func_truncated_post_seq_stops_rollout() -> None:
+    """A rollout whose post_seq is truncated at max_completion_length stops and does not execute another turn."""
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, len(conversation)]}
+
+    class _TruncTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 4
+        args = SimpleNamespace(max_tool_calling_iterations=10)
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "t1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "t2"},
+        ]
+
+        def __init__(self) -> None:
+            self.gen_round = 0
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.gen_round += 1
+            if self.gen_round == 1:
+                assert len(prompt_ids) == 2
+                return [[11], [12]], None, None
+            if self.gen_round == 2:
+                assert len(prompt_ids) == 2
+                return [[21, 22, 23], [24]], None, None
+            assert len(prompt_ids) == 1
+            return [[32, 99]], None, None
+
+        def _parse_response(self, _tok, ids, **_kw):
+            tid = ids[0]
+            if tid == 11:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": "ORD-0"},
+                            },
+                        }
+                    ],
+                }
+            if tid == 21:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": "ORD-0-repeat"},
+                            },
+                        }
+                    ],
+                }
+            if tid in (12, 24):
+                order = "ORD-1" if tid == 12 else "ORD-1-b"
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "refund",
+                                "arguments": {"order_id": order},
+                            },
+                        }
+                    ],
+                }
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {"name": TERMINAL, "arguments": {}},
+                    }
+                ],
+            }
+
+        def _get_tool_suffix_ids(self, _msgs):
+            return [500]
+
+    svc = Service(reward=1.0)
+    tools = [
+        {
+            "name": "refund",
+            "description": "Refund an order.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
+        },
+        {"name": TERMINAL, "description": "End.", "input_schema": {}},
+    ]
+    Env = environment_factory(
+        ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS
+    )
+    trainer = _TruncTrainer()
+    with pytest.warns(UserWarning, match="max_completion_length=4"):
+        out = make_rollout_func(Env)(
+            [r["prompt"] for r in trainer._alk_batch_inputs], trainer
+        )
+
+    refund_orders = [
+        body["input"]["order_id"]
+        for _, body in svc.calls
+        if isinstance(body, dict) and body.get("name") == "refund"
+    ]
+    assert refund_orders.count("ORD-0") == 1
+    assert "ORD-0-repeat" not in refund_orders
+    assert len(out["completion_ids"][0]) == 4
+    assert out["rewards"][1] == 1.0
+    assert Env.gate.active == 0
