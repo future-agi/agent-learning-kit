@@ -1085,6 +1085,25 @@ def test_submit_scenario_record_id_check_and_native_runtime(
         assert oid in _text(reply) and "ORD-101" in _text(reply) and "ORD-102" in _text(reply)
 
 
+def test_invented_record_id_gate_allows_undeclared_effect_write_tool(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
+    contract.tool_entrypoints = [
+        {"tool": "cancel_order", "method": "POST", "effect": "", "endpoint": "/orders/cancel"},
+    ]
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    case = {
+        **_case("g16-undeclared-write", deals["d1"][0], "d1"),
+        "solution": [{"tool": "cancel_order", "arguments": {"order_id": "ORD-999"}, "fixed": {"order_id": "test"}}],
+    }
+    reply = asyncio.run(handlers["submit_scenario"](case))
+    assert not reply.get("is_error"), _text(reply)
+
+
 def test_invented_record_id_gate_off_and_world_read_once(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
     monkeypatch.setenv("ALK_INVENTED_RECORD_ID_GATE", "0")
