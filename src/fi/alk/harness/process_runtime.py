@@ -102,6 +102,7 @@ from .egress_proxy import EgressProxy
 from .policy_relay import (
     PolicyRelay,
     UnsupportedPolicySDKError,
+    is_known_model_env_var,
     is_unsupported_policy_sdk_env,
     strip_non_policy_llm_env,
 )
@@ -9970,6 +9971,34 @@ class ProcessRuntimeProvider:
             min(remaining, _PUBLIC_URL_MAX_TTL_SECONDS),
         )
 
+    def _lifecycle_environment(
+        self,
+        world_index: int,
+        required_secrets: Iterable[str],
+        process: SourceProcess | None,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Return ``(required_secret_values, policy_env)`` for a provider lifecycle command."""
+        if self._context is None or self._context.policy_endpoint is None:
+            return (
+                {name: self._secret_values.get(name, "") for name in required_secrets},
+                {},
+            )
+        policy_env = _policy_environment(
+            self._context,
+            world_index,
+            required_secrets,
+            process=process,
+        )
+        secret_values = {
+            name: (
+                policy_env.get(name, "")
+                if is_known_model_env_var(name)
+                else self._secret_values.get(name, "")
+            )
+            for name in required_secrets
+        }
+        return secret_values, policy_env
+
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
@@ -10043,9 +10072,9 @@ class ProcessRuntimeProvider:
             or datetime.fromtimestamp(time.time() + 7200, tz=timezone.utc),
         )
         context_path = lifecycle_directory / "context.json"
-        secret_values = {
-            name: self._secret_values.get(name, "") for name in spec.required_secrets
-        }
+        secret_values, policy_env = self._lifecycle_environment(
+            world_index, spec.required_secrets, process
+        )
         try:
             # Inside the try: the lifecycle user owns its folder and what it holds from the
             # first provision on, and an entry it swapped for a link or a folder is the
@@ -10065,6 +10094,7 @@ class ProcessRuntimeProvider:
                 context=context,
                 required_secret_values=secret_values,
                 output_relative_path=spec.output,
+                extra_environment=policy_env or None,
             )
             uid, gid = self._lifecycle_user(process, lifecycle_directory)
             provision_log_path = lifecycle_directory / "provision.log"
@@ -10321,18 +10351,21 @@ class ProcessRuntimeProvider:
             process = next(
                 entry for entry in self._manifest.processes if entry.name == process_name
             )
+            secret_values, policy_env = self._lifecycle_environment(
+                world_index,
+                spec.required_secrets,
+                process if isinstance(process, SourceProcess) else None,
+            )
             invocation = build_lifecycle_invocation(
                 command=spec.destroy,
                 source_directory=build_tree_dir(self._context.work_directory, process_name),
                 lifecycle_directory=lifecycle_directory,
                 context_path=lifecycle_directory / "context.json",
                 context=context,
-                required_secret_values={
-                    name: self._secret_values.get(name, "")
-                    for name in spec.required_secrets
-                },
+                required_secret_values=secret_values,
                 output_relative_path=spec.output,
                 receipt_path=lifecycle_directory / spec.output,
+                extra_environment=policy_env or None,
             )
             uid, gid = self._lifecycle_user(process, lifecycle_directory)
             returncode = run_lifecycle_invocation(

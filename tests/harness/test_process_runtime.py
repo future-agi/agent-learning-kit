@@ -6450,6 +6450,168 @@ def test_provider_provision_failure_surfaces_redacted_provider_output(
     assert "test-secret-value" not in message
 
 
+def _policy_lifecycle_setup(
+    tmp_path: Path,
+    *,
+    required_secrets: list[str],
+    secrets: dict[str, str],
+    secret_purpose_map: dict[str, str],
+    policy_endpoint_meta: dict[str, Any] | None,
+    lifecycle_run: Callable[..., subprocess.CompletedProcess],
+) -> tuple[Any, Any, Path, Path]:
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_lifecycle": {
+                    "type": "vapi",
+                    "scope": "world",
+                    "process": "agent",
+                    "public_capability": "tools",
+                    "provision": {"command": ["python", "provider.py", "provision"]},
+                    "destroy": {"command": ["python", "provider.py", "destroy"]},
+                    "required_secrets": required_secrets,
+                    "output": "provider-target.json",
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
+    if policy_endpoint_meta is not None:
+        (tmp_path / "job.json").write_text(
+            json.dumps({"metadata": {"policy_endpoint": policy_endpoint_meta}}),
+            encoding="utf-8",
+        )
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(json.dumps(secrets), encoding="utf-8")
+    provider = _sql_spy_provider(
+        secrets_path=secrets_path,
+        secret_purpose_map=secret_purpose_map,
+        sync_run=lifecycle_run,
+        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+    )
+    return provider, manifest, source, bundle_dir
+
+
+def test_provider_lifecycle_uses_policy_relay_for_model_secrets_on_path_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
+    captured_envs: list[tuple[str, dict[str, str]]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] in {"provision", "destroy"}:
+            captured_envs.append((argv[-1], dict(kwargs["env"])))
+        if argv[-1] == "provision":
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-real-key",
+            "OPENAI_API_KEY": "sk-real-openai-key",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "OPENAI_API_KEY": "target_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lifecycle_run,
+    )
+
+    runtimes = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtimes[0].metadata["provider_target_id"] == "asst-test"
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert [cmd for cmd, _ in captured_envs] == ["provision", "destroy"]
+    for _, env in captured_envs:
+        assert env["OPENAI_API_KEY"]
+        assert env["OPENAI_API_KEY"] != "sk-real-openai-key"
+        assert env["OPENAI_API_KEY"] != "sk-trainer-real-key"
+        assert env["OPENAI_BASE_URL"].startswith("http://127.0.0.1:")
+
+
+def test_provider_lifecycle_still_requires_non_model_secrets_on_path_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY"],
+        secrets={"FI_POLICY_API_KEY": "sk-trainer-real-key"},
+        secret_purpose_map={"FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lifecycle_run,
+    )
+
+    with pytest.raises(
+        pr.ProcessRuntimeError, match="provider_required_secrets_missing: VAPI_API_KEY"
+    ):
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+
+def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
+    tmp_path: Path,
+) -> None:
+    captured_envs: list[dict[str, str]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] in {"provision", "destroy"}:
+            captured_envs.append(dict(kwargs["env"]))
+        if argv[-1] == "provision":
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    provider_missing, manifest_missing, source_missing, bundle_missing = (
+        _policy_lifecycle_setup(
+            missing_dir,
+            required_secrets=["OPENAI_API_KEY"],
+            secrets={},
+            secret_purpose_map={},
+            policy_endpoint_meta=None,
+            lifecycle_run=lifecycle_run,
+        )
+    )
+    with pytest.raises(
+        pr.ProcessRuntimeError,
+        match="provider_required_secrets_missing: OPENAI_API_KEY",
+    ):
+        _provision_one(
+            provider_missing, manifest_missing, source_missing, bundle_missing, missing_dir
+        )
+
+    present_dir = tmp_path / "present"
+    present_dir.mkdir()
+    provider_present, manifest_present, source_present, bundle_present = (
+        _policy_lifecycle_setup(
+            present_dir,
+            required_secrets=["OPENAI_API_KEY"],
+            secrets={"OPENAI_API_KEY": "sk-real-openai-key"},
+            secret_purpose_map={"OPENAI_API_KEY": "target_provider"},
+            policy_endpoint_meta=None,
+            lifecycle_run=lifecycle_run,
+        )
+    )
+    _provision_one(
+        provider_present, manifest_present, source_present, bundle_present, present_dir
+    )
+    asyncio.run(provider_present.close(work_directory=present_dir))
+
+    assert captured_envs[0]["OPENAI_API_KEY"] == "sk-real-openai-key"
+    assert "OPENAI_BASE_URL" not in captured_envs[0]
+
+
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
