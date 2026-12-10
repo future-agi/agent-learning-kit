@@ -462,6 +462,7 @@ jobs:
           tests/test_harness_refusals.py
           tests/test_harness_generated_runtime.py
           tests/test_harness_service_environments.py
+          tests/test_harness_compose_real.py
           tests/test_harness_architecture.py
           tests/test_harness_credentials.py
           tests/harness/test_controller_env.py
