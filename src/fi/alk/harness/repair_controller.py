@@ -100,6 +100,9 @@ class RepairBudgets(BaseModel):
     # Rounds of handing held cases back (`ALK_HELD_CASE_ROUNDS`); each round is followed by a full live validation.
     held_case_rounds: int = Field(default_factory=held_case_rounds, ge=0, le=HELD_CASE_MAX_ROUNDS)
     infrastructure_retries_per_candidate: int = Field(default=2, ge=0, le=5)
+    # Max environment/runtime patches allowed for the exact same infrastructure diagnostic
+    # fingerprint set across distinct candidate hashes (alternating sets remain capped by
+    # runtime_patches / environment_patches).
     infrastructure_stagnation_patches: int = Field(default=2, ge=1, le=10)
     infrastructure_initial_backoff_seconds: float = Field(default=1.0, ge=0, le=60)
     infrastructure_max_backoff_seconds: float = Field(default=30.0, ge=0, le=300)

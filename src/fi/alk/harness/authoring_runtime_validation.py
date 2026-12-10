@@ -3288,7 +3288,7 @@ async def validate_and_repair(
     deadline_at: float | None = None,
 ) -> ValidationRepairOutcome:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
-    the build is stopped, when known: handing held cases back never runs into it."""
+    the build is stopped, when known: repair rounds and held-case rewrites stop before running into it."""
     token = _SOURCE_MASKS.set({})
     try:
         return await _validate_and_repair(
@@ -3527,6 +3527,36 @@ async def _validate_and_repair(
             else:
                 artifacts.write_repair_history(repair_controller.history)
 
+        def deadline_headroom(
+            attempt_seconds: float, *, extra_seconds: float = 0.0
+        ) -> float | None:
+            if deadline_at is None:
+                return None
+            from .prove_suite import DEADLINE_MARGIN_SECONDS
+
+            return (
+                deadline_at
+                - _wall_clock()
+                - extra_seconds
+                - attempt_seconds
+                - DEADLINE_MARGIN_SECONDS
+            )
+
+        def seal_soft_outcome(
+            exc: RuntimeValidationError,
+        ) -> ValidationRepairOutcome | None:
+            if readiness_only or not _is_soft_only_error(exc):
+                return None
+            return _seal_soft_cua_outcome(
+                job=job,
+                authoring=authoring,
+                source=source,
+                exc=exc,
+                attempts=len(repair_controller.history.decisions),
+                generic=True,
+                repair_history=repair_controller.history,
+            )
+
         budgets = repair_controller.budgets
         candidate_repairs = (
             budgets.compiler_candidates
@@ -3591,51 +3621,32 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if decision.action is RepairAction.REJECT:
-                    if not readiness_only and _is_soft_only_error(exc):
-                        return _seal_soft_cua_outcome(
-                            job=job,
-                            authoring=authoring,
-                            source=source,
-                            exc=exc,
-                            attempts=len(repair_controller.history.decisions),
-                            generic=True,
-                            repair_history=repair_controller.history,
-                        )
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise
-                if deadline_at is not None:
-                    from .prove_suite import DEADLINE_MARGIN_SECONDS
-
-                    attempt_seconds = max(0.0, _held_clock() - validation_started)
-                    needed = (
-                        decision.retry_after_seconds or 0.0
-                        if decision.action is RepairAction.RETRY_INFRASTRUCTURE
-                        else 0.0
+                attempt_seconds = max(0.0, _held_clock() - validation_started)
+                # For PATCH_* actions, typical model repair-session time is covered by
+                # DEADLINE_MARGIN_SECONDS; RETRY_INFRASTRUCTURE also reserves its explicit backoff.
+                needed = (
+                    decision.retry_after_seconds or 0.0
+                    if decision.action is RepairAction.RETRY_INFRASTRUCTURE
+                    else 0.0
+                )
+                headroom = deadline_headroom(attempt_seconds, extra_seconds=needed)
+                if headroom is not None and headroom <= 0:
+                    print(
+                        "runtime validation: build deadline headroom exhausted; stopping repair loop",
+                        flush=True,
                     )
-                    if (
-                        _wall_clock() + needed + attempt_seconds + DEADLINE_MARGIN_SECONDS
-                        >= deadline_at
-                    ):
-                        print(
-                            "runtime validation: build deadline headroom exhausted; stopping repair loop",
-                            flush=True,
-                        )
-                        repair_controller.record_result(
-                            decision.sequence,
-                            after_candidate_hash=candidate_hash,
-                            outcome=RepairOutcome.FAILED,
-                        )
-                        write_history()
-                        if not readiness_only and _is_soft_only_error(exc):
-                            return _seal_soft_cua_outcome(
-                                job=job,
-                                authoring=authoring,
-                                source=source,
-                                exc=exc,
-                                attempts=len(repair_controller.history.decisions),
-                                generic=True,
-                                repair_history=repair_controller.history,
-                            )
-                        raise
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=candidate_hash,
+                        outcome=RepairOutcome.FAILED,
+                    )
+                    write_history()
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
+                    raise
                 if decision.action is RepairAction.RETRY_INFRASTRUCTURE:
                     await sleeper(decision.retry_after_seconds or 0)
                     repair_controller.record_result(
@@ -3707,16 +3718,8 @@ async def _validate_and_repair(
                         outcome=RepairOutcome.FAILED,
                     )
                     write_history()
-                    if not readiness_only and _is_soft_only_error(exc):
-                        return _seal_soft_cua_outcome(
-                            job=job,
-                            authoring=authoring,
-                            source=source,
-                            exc=exc,
-                            attempts=len(repair_controller.history.decisions),
-                            generic=True,
-                            repair_history=repair_controller.history,
-                        )
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise exc from None
                 if repair_phase == "environment":
                     from .repair_patch import (
@@ -3880,16 +3883,8 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if status:
-                    if not readiness_only and _is_soft_only_error(exc):
-                        return _seal_soft_cua_outcome(
-                            job=job,
-                            authoring=authoring,
-                            source=source,
-                            exc=exc,
-                            attempts=len(repair_controller.history.decisions),
-                            generic=True,
-                            repair_history=repair_controller.history,
-                        )
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise
                 candidate_hash = after_hash
             else:
@@ -3898,17 +3893,10 @@ async def _validate_and_repair(
                 round_started = _held_clock()
                 held_since = round_started if held_since is None else held_since
                 left = budgets.held_case_seconds - (round_started - held_since)
-                if deadline_at is not None:
-                    from .prove_suite import DEADLINE_MARGIN_SECONDS
-
+                headroom = deadline_headroom(last_validation)
+                if headroom is not None:
                     # Never past the build's own deadline: one more validation and the sealing after it still fit.
-                    left = min(
-                        left,
-                        deadline_at
-                        - _wall_clock()
-                        - last_validation
-                        - DEADLINE_MARGIN_SECONDS,
-                    )
+                    left = min(left, headroom)
                 held, tally = (
                     read_held(authoring, budget=left)
                     if not readiness_only

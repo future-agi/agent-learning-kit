@@ -460,13 +460,7 @@ def test_infrastructure_stagnation_caps_identical_failure_across_patched_candida
     assert d4.action is RepairAction.PATCH_ENVIRONMENT
 
 
-def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
-    tmp_path, monkeypatch
-) -> None:
-    """When remaining time before deadline_at cannot fit another attempt + margin, _validate_and_repair
-    must stop cleanly, record RepairOutcome.FAILED in history, and not launch another repair round."""
-    import asyncio
-    import json
+def _setup_deadline_harness(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from fi.alk.harness import authoring_runtime_validation as arv
@@ -481,13 +475,28 @@ def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
     mono = [100.0]
     monkeypatch.setattr(arv, "_wall_clock", lambda: now[0])
     monkeypatch.setattr(arv, "_held_clock", lambda: mono[0])
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    return arv, job, source, authoring, now, mono
 
-    calls = {"validate": 0, "repair": 0}
+
+def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
+    tmp_path, monkeypatch
+) -> None:
+    """When remaining time before deadline_at fits DEADLINE_MARGIN_SECONDS alone but not
+    attempt_seconds + DEADLINE_MARGIN_SECONDS + retry backoff, _validate_and_repair must
+    stop cleanly, record RepairOutcome.FAILED, and skip sleeper/repair."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0, "sleep": 0}
 
     async def fake_validate(job, src, auth):
         calls["validate"] += 1
-        # Validation finishes at deadline - 10s (still strictly before deadline_at, but inside
-        # attempt_seconds + DEADLINE_MARGIN_SECONDS headroom).
+        # Validation takes 90s; leaves DEADLINE_MARGIN_SECONDS + 50s remaining (exceeds
+        # margin + ~1s retry backoff, so only reserving attempt_seconds triggers the stop).
         now[0] = 1090.0
         mono[0] = 190.0
         diag = HarnessDiagnostic.create(
@@ -502,7 +511,9 @@ def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
         calls["repair"] += 1
         return 0
 
-    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    async def fake_sleeper(seconds):
+        calls["sleep"] += 1
+
     with pytest.raises(arv.RuntimeValidationError, match="timed out"):
         asyncio.run(
             arv.validate_and_repair(
@@ -511,13 +522,187 @@ def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
                 authoring,
                 validate=fake_validate,
                 repair=fake_repair,
-                deadline_at=1100.0,
+                sleeper=fake_sleeper,
+                deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 50.0,
             )
         )
-    assert calls["validate"] == 1
-    assert calls["repair"] == 0
-    history_path = authoring / "generic-harness" / "repair-history.json"
-    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert calls == {"validate": 1, "repair": 0, "sleep": 0}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
     assert len(history["decisions"]) == 1
+    assert history["decisions"][0]["action"] == "retry_infrastructure"
     assert len(history["results"]) == 1
     assert history["results"][0]["outcome"] == "failed"
+
+
+def test_validate_and_repair_continues_when_deadline_has_headroom(
+    tmp_path, monkeypatch
+) -> None:
+    """Negative control: when remaining time comfortably exceeds attempt_seconds +
+    DEADLINE_MARGIN_SECONDS + retry backoff, the loop retries and certifies on recovery."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0, "sleep": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        now[0] += 90.0
+        mono[0] += 90.0
+        if calls["validate"] == 1:
+            diag = HarnessDiagnostic.create(
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="runtime",
+                code="process_dependency_timeout",
+                message="timed out once",
+            )
+            raise arv.RuntimeValidationError("runtime", "timed out once", diagnostics=(diag,))
+        return 1
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    async def fake_sleeper(seconds):
+        calls["sleep"] += 1
+
+    asyncio.run(
+        arv.validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=fake_validate,
+            repair=fake_repair,
+            sleeper=fake_sleeper,
+            deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 200.0,
+        )
+    )
+    assert calls == {"validate": 2, "repair": 0, "sleep": 1}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert [d["action"] for d in history["decisions"]] == ["retry_infrastructure", "certify"]
+    assert history["results"][0]["outcome"] == "applied"
+
+
+def test_validate_and_repair_stops_at_deadline_on_patch_environment_decision(
+    tmp_path, monkeypatch
+) -> None:
+    """Deadline headroom check must also stop before a PATCH_ENVIRONMENT repair round (needed == 0)."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        now[0] = 1090.0
+        mono[0] = 190.0
+        diag = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="runtime",
+            code="process_dependency_timeout",
+            message="timed out",
+        )
+        raise arv.RuntimeValidationError("runtime", "timed out", diagnostics=(diag,))
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    controller = RepairController(RepairBudgets(infrastructure_retries_per_candidate=0))
+    with pytest.raises(arv.RuntimeValidationError, match="timed out"):
+        asyncio.run(
+            arv.validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=fake_validate,
+                repair=fake_repair,
+                controller=controller,
+                deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 50.0,
+            )
+        )
+    assert calls == {"validate": 1, "repair": 0}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert len(history["decisions"]) == 1
+    assert history["decisions"][0]["action"] == "patch_environment"
+    assert len(history["results"]) == 1
+    assert history["results"][0]["outcome"] == "failed"
+
+
+def test_validate_and_repair_seals_soft_cua_error_when_deadline_exhausted(
+    tmp_path, monkeypatch
+) -> None:
+    """When deadline headroom runs out on a soft-only CUA error, _validate_and_repair
+    must seal the eval-only outcome instead of raising."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        now[0] = 1090.0
+        mono[0] = 190.0
+        diag = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="runtime",
+            code="process_dependency_timeout",
+            message="soft cua failure",
+        )
+        raise arv.RuntimeValidationError(
+            "runtime",
+            "soft cua failure",
+            diagnostics=(diag,),
+            severity="soft",
+            soft_problems=(
+                arv.RepairProblem(
+                    code="cua_certification_failed:reference_rollout",
+                    detail="reference rollout missed soft gate",
+                    severity="soft",
+                ),
+            ),
+        )
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    controller = RepairController(RepairBudgets(infrastructure_retries_per_candidate=0))
+    outcome = asyncio.run(
+        arv.validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=fake_validate,
+            repair=fake_repair,
+            controller=controller,
+            deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 50.0,
+        )
+    )
+    assert isinstance(outcome, arv.ValidationRepairOutcome)
+    assert calls == {"validate": 1, "repair": 0}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert len(history["decisions"]) == 1
+    assert history["decisions"][0]["action"] == "patch_environment"
+    assert len(history["results"]) == 1
+    assert history["results"][0]["outcome"] == "failed"
+    validation = json.loads((authoring / "runtime-validation.json").read_text(encoding="utf-8"))
+    assert validation["status"] == "passed"
+    assert validation["rl_eligible"] is False
+    assert validation["rl_blocked_reason"] == "cua_certification_failed"
