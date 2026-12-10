@@ -51,13 +51,20 @@ _SYSTEM_FIRST = "-c search_path=pg_catalog,public,pg_temp"
 _WORLD_CODE_PATH = "pg_catalog, public, pg_temp"
 
 
+def _customer_schema_filter(column: str) -> str:
+    return f"{column} NOT IN ('pg_catalog', 'information_schema') AND {column} NOT LIKE 'pg\\_%'"
+
+
+# Every schema of the world's own: a reset puts back every one, not only `public`.
+_CUSTOMER_SCHEMA = _customer_schema_filter("schemaname")
+_CUSTOMER_NS = _customer_schema_filter("n.nspname")
 # A world trigger that fires even with triggers suspended (replica mode): a reset as the harness would run it.
 _TRIGGERS_FIRING_ANYWAY = (
-    "SELECT c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+    "SELECT n.nspname, c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgenabled IN ('A', 'R') "
-    "UNION ALL SELECT c.relname, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class "
-    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND r.ev_enabled IN ('A', 'R')"
+    f"WHERE {_CUSTOMER_NS} AND NOT t.tgisinternal AND t.tgenabled IN ('A', 'R') "
+    "UNION ALL SELECT n.nspname, c.relname, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class "
+    f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_CUSTOMER_NS} AND r.ev_enabled IN ('A', 'R')"
 )
 # Each foreign key between two of the world's tables: (child, parent).
 _FOREIGN_KEYS = (
@@ -65,8 +72,6 @@ _FOREIGN_KEYS = (
     "JOIN pg_class p ON p.oid = k.confrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace "
     "JOIN pg_namespace pn ON pn.oid = p.relnamespace WHERE k.contype = 'f'"
 )
-# Every schema of the world's own: a reset puts back every one, not only `public`.
-_CUSTOMER_SCHEMA = "schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname NOT LIKE 'pg\\_%'"
 
 
 def _as_multiset(rows: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -690,7 +695,9 @@ class PostgresStore(ContainerStore):
             if firing:
                 raise StoreError(
                     "a reset would run the world's own triggers as the harness: "
-                    + ", ".join(sorted(f"{table}.{trigger}" for table, trigger in firing))
+                    + ", ".join(
+                        sorted(f"{_key(schema, table)}.{trigger}" for schema, table, trigger in firing)
+                    )
                     + " are set to fire in replica mode (ENABLE ALWAYS or ENABLE REPLICA)"
                 )
             listed = ", ".join(_ident(schema, table) for schema, table in tables)
@@ -719,7 +726,9 @@ class PostgresStore(ContainerStore):
             if firing:
                 raise StoreError(
                     "a reset would run the world's own triggers: "
-                    + ", ".join(sorted(f"{table}.{trigger}" for table, trigger in firing))
+                    + ", ".join(
+                        sorted(f"{_key(schema, table)}.{trigger}" for schema, table, trigger in firing)
+                    )
                     + " are set to fire in replica mode (ENABLE ALWAYS or ENABLE REPLICA)"
                 )
             parents: dict[tuple[str, str], set[tuple[str, str]]] = {table: set() for table in tables}

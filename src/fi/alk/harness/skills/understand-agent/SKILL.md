@@ -391,7 +391,9 @@ Find, in roughly this order:
      with a literal `command`.
    - **ALK JSON stdin / `ALK_USER_MESSAGE` CLI**: omit `command_input` (defaults to `{"mode": "stdin_json"}`).
    Never use `kind: "command"` for an interactive `input()` REPL, and never embed placeholders
-   inside a flag string (`--file={{input_file}}`) or in `command[0]`.
+   inside a flag string (`--file={{input_file}}`) or in `command[0]`. For Google ADK agents,
+   use `adk api_server` or `adk web` (leaving `runtime.interface` omitted or `kind: "http"`),
+   never `adk run` or `adk eval`.
 
    **A LangGraph app comes first.** Before choosing a command or an HTTP interface, look for a
    `langgraph.json` that names a graph. When the requirements the app installs have no
