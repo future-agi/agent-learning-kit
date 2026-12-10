@@ -463,8 +463,10 @@ def test_infrastructure_stagnation_caps_identical_failure_across_patched_candida
 def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
     tmp_path, monkeypatch
 ) -> None:
-    """When deadline_at has been reached, _validate_and_repair must not launch another repair round."""
+    """When remaining time before deadline_at cannot fit another attempt + margin, _validate_and_repair
+    must stop cleanly, record RepairOutcome.FAILED in history, and not launch another repair round."""
     import asyncio
+    import json
     from types import SimpleNamespace
 
     from fi.alk.harness import authoring_runtime_validation as arv
@@ -476,14 +478,18 @@ def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
     (authoring / "contract.json").write_text('{"modality": "chat"}\n', encoding="utf-8")
 
     now = [1000.0]
+    mono = [100.0]
     monkeypatch.setattr(arv, "_wall_clock", lambda: now[0])
+    monkeypatch.setattr(arv, "_held_clock", lambda: mono[0])
 
     calls = {"validate": 0, "repair": 0}
 
     async def fake_validate(job, src, auth):
         calls["validate"] += 1
-        # Simulate the first validation consuming time past deadline_at
-        now[0] = 1050.0
+        # Validation finishes at deadline - 10s (still strictly before deadline_at, but inside
+        # attempt_seconds + DEADLINE_MARGIN_SECONDS headroom).
+        now[0] = 1090.0
+        mono[0] = 190.0
         diag = HarnessDiagnostic.create(
             stage=HarnessStage.VALIDATING_ENVIRONMENT,
             component="runtime",
@@ -505,8 +511,13 @@ def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
                 authoring,
                 validate=fake_validate,
                 repair=fake_repair,
-                deadline_at=1020.0,
+                deadline_at=1100.0,
             )
         )
     assert calls["validate"] == 1
     assert calls["repair"] == 0
+    history_path = authoring / "generic-harness" / "repair-history.json"
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(history["decisions"]) == 1
+    assert len(history["results"]) == 1
+    assert history["results"][0]["outcome"] == "failed"

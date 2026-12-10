@@ -3603,14 +3603,20 @@ async def _validate_and_repair(
                         )
                     raise
                 if deadline_at is not None:
+                    from .prove_suite import DEADLINE_MARGIN_SECONDS
+
+                    attempt_seconds = max(0.0, _held_clock() - validation_started)
                     needed = (
                         decision.retry_after_seconds or 0.0
                         if decision.action is RepairAction.RETRY_INFRASTRUCTURE
                         else 0.0
                     )
-                    if _wall_clock() + needed >= deadline_at:
+                    if (
+                        _wall_clock() + needed + attempt_seconds + DEADLINE_MARGIN_SECONDS
+                        >= deadline_at
+                    ):
                         print(
-                            "runtime validation: build deadline reached; stopping repair loop",
+                            "runtime validation: build deadline headroom exhausted; stopping repair loop",
                             flush=True,
                         )
                         repair_controller.record_result(
