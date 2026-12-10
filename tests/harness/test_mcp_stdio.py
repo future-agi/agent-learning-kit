@@ -44,9 +44,7 @@ STAND_IN = Path(world_mcp_stdio.__file__)
 class _Tool:
     name: str
     description: str = ""
-    parameters: dict[str, Any] = field(
-        default_factory=lambda: {"type": "object", "properties": {}}
-    )
+    parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
 
 
 @dataclass
@@ -77,9 +75,7 @@ class _World:
             self.verified = True
             outcome = _Outcome("ok", json.dumps({"verified": True}))
         elif name == "lock_card" and not self.verified:
-            outcome = _Outcome(
-                "refused", error="caller_not_verified: verify the caller first"
-            )
+            outcome = _Outcome("refused", error="caller_not_verified: verify the caller first")
         elif name in {"lock_card", "mcp__bank__lookup", "other_server_tool"}:
             outcome = _Outcome("ok", json.dumps({"tool": name, "arguments": arguments}))
         else:
@@ -105,11 +101,7 @@ def world():
 
     state = _World()
     port = _free_port()
-    server = uvicorn.Server(
-        uvicorn.Config(
-            build_app(state), host="127.0.0.1", port=port, log_level="warning"
-        )
-    )
+    server = uvicorn.Server(uvicorn.Config(build_app(state), host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
@@ -122,9 +114,7 @@ def world():
     thread.join(timeout=5)
 
 
-def _stand_in(
-    url: str, tools: dict[str, str], out: io.StringIO | None = None
-) -> world_mcp_stdio.StandIn:
+def _stand_in(url: str, tools: dict[str, str], out: io.StringIO | None = None) -> world_mcp_stdio.StandIn:
     return world_mcp_stdio.StandIn(url, "bank", tools, out or io.StringIO(), timeout=5)
 
 
@@ -187,9 +177,7 @@ def test_the_stand_in_lists_only_its_own_servers_tools_under_the_names_the_agent
 def test_a_message_that_expects_no_answer_writes_nothing(world):
     out = io.StringIO()
     stand_in = _stand_in(world.url, {}, out)
-    stand_in.handle(
-        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    )
+    stand_in.handle(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
     assert out.getvalue() == ""
 
 
@@ -207,9 +195,7 @@ def test_a_world_out_of_reach_is_a_tool_error_and_nothing_else_is_tried():
     assert called["result"]["isError"] is True
     # Only what a real outage would say: no world address, no error text.
     assert called["result"]["content"][0]["text"] == "the service is unavailable"
-    listed = stand_in.answer(
-        {"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}
-    )
+    listed = stand_in.answer({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}})
     assert listed["error"]["message"] == "the service is unavailable"
 
 
@@ -305,9 +291,7 @@ def test_the_stand_in_exits_when_its_input_closes(world):
 def _agent_folder(tmp_path: Path, servers: dict[str, Any]) -> Path:
     folder = tmp_path / "agent"
     folder.mkdir(exist_ok=True)
-    (folder / ".mcp.json").write_text(
-        json.dumps({"mcpServers": servers}), encoding="utf-8"
-    )
+    (folder / ".mcp.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
     return folder
 
 
@@ -375,12 +359,8 @@ def test_no_file_or_no_stdio_server_plans_nothing(tmp_path):
 
 
 def test_a_server_command_names_only_modules_inside_the_agents_folder():
-    assert server_modules({"command": "python3", "args": ["-u", "pkg/server.py"]}) == {
-        "pkg.server"
-    }
-    assert server_modules({"command": "uv", "args": ["run", "-m", "pkg.server"]}) == {
-        "pkg.server"
-    }
+    assert server_modules({"command": "python3", "args": ["-u", "pkg/server.py"]}) == {"pkg.server"}
+    assert server_modules({"command": "uv", "args": ["run", "-m", "pkg.server"]}) == {"pkg.server"}
     assert server_modules({"command": "python", "args": ["/opt/server.py"]}) == set()
     assert server_modules({"command": "python", "args": ["../server.py"]}) == set()
 
@@ -424,16 +404,9 @@ def _stdio_agent_source(tmp_path: Path, servers: dict[str, Any] | None = None) -
     source.mkdir()
     (source / "requirements.txt").write_text("fastapi\nmcp\n", encoding="utf-8")
     (source / "app.py").write_text("", encoding="utf-8")
-    (source / "server.py").write_text(
-        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
-    )
+    (source / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
     (source / ".mcp.json").write_text(
-        json.dumps(
-            {
-                "mcpServers": servers
-                or {"bank": {"command": "python", "args": ["server.py"]}}
-            }
-        ),
+        json.dumps({"mcpServers": servers or {"bank": {"command": "python", "args": ["server.py"]}}}),
         encoding="utf-8",
     )
     return source
@@ -504,12 +477,8 @@ def test_a_stdio_server_serving_none_of_the_tools_is_still_swapped_so_it_never_s
     not start for real in the world, so the plan is carried and it is swapped for a stand-in that serves nothing."""
     from fi.alk.harness.releases import _code_agent_process
 
-    source = _stdio_agent_source(
-        tmp_path, {"search": {"command": "npx", "args": ["-y", "some-search-server"]}}
-    )
-    (source / "tools.py").write_text(
-        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
-    )
+    source = _stdio_agent_source(tmp_path, {"search": {"command": "npx", "args": ["-y", "some-search-server"]}})
+    (source / "tools.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
     code_agent = {
         "runtime": _RUNTIME,
         "tool_entrypoints": [
@@ -536,9 +505,7 @@ def test_an_mcp_file_compose_cant_read_is_refused_even_when_every_tool_is_routed
 
     source = _stdio_agent_source(tmp_path)
     (source / ".mcp.json").write_text("{not json", encoding="utf-8")
-    (source / "tools.py").write_text(
-        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
-    )
+    (source / "tools.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
     code_agent = {
         "runtime": _RUNTIME,
         "tool_entrypoints": [
@@ -556,9 +523,7 @@ def test_an_mcp_file_compose_cant_read_is_refused_even_when_every_tool_is_routed
     assert ".mcp.json is not JSON" in refused.value.detail
 
 
-def _reads_setting(
-    tmp_path: Path, *, agent_reads: bool = False, server_folder: str = "."
-) -> tuple[Path, dict]:
+def _reads_setting(tmp_path: Path, *, agent_reads: bool = False, server_folder: str = ".") -> tuple[Path, dict]:
     """An agent whose stdio server reads BANK_API_URL, which the reading listed as required."""
     source = _stdio_agent_source(tmp_path)
     if server_folder != ".":
@@ -578,9 +543,7 @@ def _reads_setting(
         encoding="utf-8",
     )
     if agent_reads:
-        (source / "app.py").write_text(
-            'import os\nos.getenv("BANK_API_URL")\n', encoding="utf-8"
-        )
+        (source / "app.py").write_text('import os\nos.getenv("BANK_API_URL")\n', encoding="utf-8")
     runtime = {**_RUNTIME, "required_environment": {"agent": ["BANK_API_URL"]}}
     code_agent = {
         "runtime": runtime,
@@ -601,9 +564,7 @@ def test_a_setting_only_the_stdio_server_reads_is_not_asked_of_the_agent(tmp_pat
 
     source, code_agent = _reads_setting(tmp_path)
     process, _, _ = _code_agent_process(source, _job(), code_agent, ["lock_card"])
-    assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {
-        "bank": {"lock_card": "lock_card"}
-    }
+    assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {"bank": {"lock_card": "lock_card"}}
 
 
 def test_a_browser_only_agent_still_needs_its_stdio_servers_setting(tmp_path):
@@ -612,9 +573,7 @@ def test_a_browser_only_agent_still_needs_its_stdio_servers_setting(tmp_path):
 
     source, code_agent = _reads_setting(tmp_path)
     with pytest.raises(ReleaseError) as refused:
-        _code_agent_process(
-            source, _job(), code_agent, [], browser_only=True, depends_on=[SITE_SERVER]
-        )
+        _code_agent_process(source, _job(), code_agent, [], browser_only=True, depends_on=[SITE_SERVER])
     assert refused.value.code == "compose_agent_unplanned"
     assert "target_runtime_configuration_missing" in refused.value.detail
     assert "BANK_API_URL" in refused.value.detail
@@ -639,9 +598,7 @@ def test_a_setting_read_by_a_server_the_agent_does_not_start_is_still_asked_for(
     # The only server reading it is in tools/.mcp.json; the agent starts in the root, which has no file,
     # so that server is never swapped and would run for real.
     source, code_agent = _reads_setting(tmp_path, server_folder="tools")
-    (source / "server.py").write_text(
-        "def lock_card(card_id):\n    pass\n", encoding="utf-8"
-    )
+    (source / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
     code_agent["tool_entrypoints"] = []
     with pytest.raises(ReleaseError) as refused:
         _code_agent_process(source, _job(), code_agent, ["lock_card"])
@@ -765,9 +722,7 @@ _LOADS_THE_SERVER_MODULE = {
         True,
     ),
     "importlib relative literal": (
-        {
-            "app.py": "from importlib import import_module\nimport_module('.server', package='tools')\n"
-        },
+        {"app.py": "from importlib import import_module\nimport_module('.server', package='tools')\n"},
         True,
     ),
     "__import__ literal": ({"app.py": "__import__('tools.server')\n"}, True),
@@ -776,9 +731,7 @@ _LOADS_THE_SERVER_MODULE = {
         True,
     ),
     "file loaded by path": (
-        {
-            "app.py": "import importlib.util\nimportlib.util.spec_from_file_location('m', 'tools/server.py')\n"
-        },
+        {"app.py": "import importlib.util\nimportlib.util.spec_from_file_location('m', 'tools/server.py')\n"},
         True,
     ),
     "code run from a string": ({"app.py": "exec('import tools.server')\n"}, True),
@@ -795,15 +748,11 @@ _LOADS_THE_SERVER_MODULE = {
         False,
     ),
     "a spec found by name and run": (
-        {
-            "app.py": "import importlib.util as u\ns = u.find_spec('tools.server')\nu.module_from_spec(s)\n"
-        },
+        {"app.py": "import importlib.util as u\ns = u.find_spec('tools.server')\nu.module_from_spec(s)\n"},
         True,
     ),
     "import_module fetched with getattr": (
-        {
-            "app.py": "import importlib\ngetattr(importlib, 'import_module')('tools.server')\n"
-        },
+        {"app.py": "import importlib\ngetattr(importlib, 'import_module')('tools.server')\n"},
         True,
     ),
     "a file compose can't parse": ({"legacy.py": "print 'py2'\n"}, True),
@@ -827,9 +776,7 @@ _LOADS_THE_SERVER_MODULE = {
     ),
     "nothing imports it": ({"app.py": "import json\n"}, False),
     "type-checking-only import": (
-        {
-            "app.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from tools.server import lock_card\n"
-        },
+        {"app.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from tools.server import lock_card\n"},
         False,
     ),
     "a module with a longer name": ({"app.py": "import tools.server_utils\n"}, False),
@@ -875,9 +822,7 @@ def test_a_server_module_the_agents_code_loads_in_any_form_keeps_the_door(
     assert plan.servers == {"bank": {"lock_card": "lock_card"}}
     assert plan.moved == (set() if loaded else {"lock_card"})
     # A module the agent's process loads reads its settings there too, so they stay asked for.
-    assert server_only_environment(folder, ["BANK_KEY"]) == (
-        set() if loaded else {"BANK_KEY"}
-    )
+    assert server_only_environment(folder, ["BANK_KEY"]) == (set() if loaded else {"BANK_KEY"})
 
 
 # --- the rewrite at spawn --------------------------------------------------------------------------------------------
@@ -929,9 +874,7 @@ def _spawn(
         run_command=["python3", "app.py"],
         environment={
             STDIO_PLAN_ENV: plan
-            or json.dumps(
-                {"config": ".mcp.json", "servers": {"bank": {"lock_card": "lock_card"}}}
-            ),
+            or json.dumps({"config": ".mcp.json", "servers": {"bank": {"lock_card": "lock_card"}}}),
             WORLD_MCP_URL_ENV: "{{WORLD_MCP_URL}}",
         },
         secret_purposes=[],
@@ -970,9 +913,7 @@ def _spawn(
 def _build(tmp_path: Path) -> tuple[Path, bytes]:
     build_dir = tmp_path / "build" / "agent"
     build_dir.mkdir(parents=True)
-    original = json.dumps(
-        {"mcpServers": {"bank": {"command": "python", "args": ["server.py"]}}}
-    ).encode()
+    original = json.dumps({"mcpServers": {"bank": {"command": "python", "args": ["server.py"]}}}).encode()
     (build_dir / ".mcp.json").write_bytes(original)
     (build_dir / "app.py").write_text("", encoding="utf-8")
     return build_dir, original
@@ -1018,9 +959,7 @@ def test_an_agent_whose_file_cant_be_rewritten_is_not_started(tmp_path):
     ("plan", "address"),
     [("not a plan", "http://127.0.0.1:15001"), (None, "")],
 )
-def test_a_rewrite_the_harness_cant_make_is_its_own_fault_and_the_agent_is_not_started(
-    tmp_path, plan, address
-):
+def test_a_rewrite_the_harness_cant_make_is_its_own_fault_and_the_agent_is_not_started(tmp_path, plan, address):
     build_dir, _ = _build(tmp_path)
     captured: dict[int, Any] = {}
     with pytest.raises(pr.ProcessRuntimeError) as refused:
@@ -1033,9 +972,7 @@ def test_a_rewrite_the_harness_cant_make_is_its_own_fault_and_the_agent_is_not_s
 # --- the whole path, with real processes -----------------------------------------------------------------------------
 
 
-def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls_land_in_the_world(
-    world, tmp_path
-):
+def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls_land_in_the_world(world, tmp_path):
     """The official MCP client starts the real stand-in file as a child process, as an agent would from its
     `.mcp.json`, against the real endpoint app: an allowed call, then one a world rule refuses, in that order."""
     from mcp import ClientSession, StdioServerParameters
@@ -1051,9 +988,7 @@ def test_an_mcp_client_starts_the_stand_in_from_the_rewritten_file_and_its_calls
     entry = config["mcpServers"]["bank"]
 
     async def run() -> tuple[list[str], Any, Any]:
-        parameters = StdioServerParameters(
-            command=entry["command"], args=entry["args"], env=entry["env"]
-        )
+        parameters = StdioServerParameters(command=entry["command"], args=entry["args"], env=entry["env"])
         async with stdio_client(parameters) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -1319,7 +1254,7 @@ def test_stdio_mcp_standin_and_runtime_validation(
 def test_process_without_plan_outside_validation_keeps_real_mcp_config(
     tmp_path: Path,
 ) -> None:
-    """Blocker 1 regression: a process spawned without ALK_MCP_STDIO_PLAN outside validation is never
+    """A process spawned without ALK_MCP_STDIO_PLAN outside validation is never
     rewritten to validation mode and keeps its real `.mcp.json`."""
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 
@@ -1365,7 +1300,7 @@ def test_process_without_plan_outside_validation_keeps_real_mcp_config(
 
 
 def test_multi_server_zero_tool_plan_has_no_passthrough(tmp_path: Path) -> None:
-    """Should-fix 6: passthrough applies only when there is a single stdio server."""
+    """Passthrough applies only when there is a single stdio server."""
     (tmp_path / ".mcp.json").write_text(
         json.dumps(
             {

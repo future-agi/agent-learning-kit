@@ -72,9 +72,7 @@ def read_config(path: Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"{path.name} can't be read: {exc}") from exc
     except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"{path.name} is not JSON: {exc.msg} (line {exc.lineno})"
-        ) from exc
+        raise ValueError(f"{path.name} is not JSON: {exc.msg} (line {exc.lineno})") from exc
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     if not isinstance(servers, dict):
         raise ValueError(f"{path.name} has no mcpServers object")
@@ -107,11 +105,7 @@ def server_modules(entry: Mapping[str, Any]) -> set[str]:
             modules.add(tokens[index + 1])
         elif token.endswith(".py"):
             # `/` and `..` are not identifiers, so a path outside the folder names nothing.
-            parts = [
-                part
-                for part in PurePosixPath(token).with_suffix("").parts
-                if part not in {"", "."}
-            ]
+            parts = [part for part in PurePosixPath(token).with_suffix("").parts if part not in {"", "."}]
             if parts and all(part.isidentifier() for part in parts):
                 modules.add(".".join(parts))
     return modules
@@ -146,22 +140,15 @@ def _absolute(name: str, level: int, package: str | None) -> str | None:
 _IMPORT_CALLS = {"import_module": "package", "__import__": None}
 # Calls that load a file or module compose can't name from the source.
 _FILE_LOADERS = {
-    "spec_from_file_location",
-    "load_source",
-    "run_path",
-    "run_module",
-    "find_spec",
-    "module_from_spec",
-    "exec_module",
+    "spec_from_file_location", "load_source", "run_path", "run_module",
+    "find_spec", "module_from_spec", "exec_module",
 }
 # Built-ins that run code from a string compose can't read. Only the bare built-in counts: `model.eval()` or
 # `df.eval(...)` is a method of the agent's own objects and loads nothing.
 _CODE_RUNNERS = {"exec", "eval"}
 
 
-def _loaded_names(
-    tree: ast.AST, packages: Sequence[str | None]
-) -> tuple[set[str], bool]:
+def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[str], bool]:
     """The modules a file's code imports, each relative import read from each of `packages` (the file's package
     as named from each folder it is found in), and whether it also imports a module compose can't name (a name
     computed at run time, a file loaded by path, code run from a string). Import statements are read by the same
@@ -253,9 +240,7 @@ def server_module_loaded_by_agent(folder: Path, module: str) -> bool:
         return name == module or name.startswith(f"{module}.")
 
     for path in folder.rglob("*.py"):
-        if any(
-            part in _NOT_SOURCE_FOLDERS for part in path.relative_to(folder).parts[:-1]
-        ):
+        if any(part in _NOT_SOURCE_FOLDERS for part in path.relative_to(folder).parts[:-1]):
             continue
         resolved = path.resolve()
         if resolved in own:
@@ -276,16 +261,7 @@ def server_module_loaded_by_agent(folder: Path, module: str) -> bool:
 
 # Folders no process of the agent reads its settings from: version control, installed dependencies, caches.
 _NOT_SOURCE_FOLDERS = _SKIPPED_FOLDERS | {
-    ".git",
-    ".hg",
-    ".svn",
-    ".venv",
-    ".tox",
-    ".nox",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".cache",
+    ".git", ".hg", ".svn", ".venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache",
     "dist-packages",
 }
 # Prose: a README listing a server's settings doesn't read them.
@@ -303,9 +279,7 @@ def _source_files(root: Path) -> Iterable[Path]:
             or path.suffix.lower() in _DOCUMENT_SUFFIXES
         ):
             continue
-        if any(
-            part in _NOT_SOURCE_FOLDERS for part in path.relative_to(root).parts[:-1]
-        ):
+        if any(part in _NOT_SOURCE_FOLDERS for part in path.relative_to(root).parts[:-1]):
             continue
         yield path
 
@@ -330,11 +304,7 @@ def _names_in(path: Path, names: set[str]) -> set[str]:
         return set(names)
     if path.suffix == ".py":
         return _strings_in(decoded, names)
-    return {
-        name
-        for name in names
-        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", decoded)
-    }
+    return {name for name in names if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", decoded)}
 
 
 def _server_module_files(folder: Path, module: str) -> set[Path]:
@@ -360,15 +330,11 @@ def _strings_in(source: str, names: set[str]) -> set[str]:
     return {
         node.value
         for node in ast.walk(tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and node.value in names
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
     }
 
 
-def server_only_environment(
-    folder: Path, names: Iterable[str], *, root: Path | None = None
-) -> set[str]:
+def server_only_environment(folder: Path, names: Iterable[str], *, root: Path | None = None) -> set[str]:
     """Of `names`, the settings only the stdio servers in `folder`'s `.mcp.json` read: named in a server's own module
     or in its entry's `env`, and in no other file under `root` (the folder when not given), whatever its language:
     code, config, an example env file, a start script. In a world every stdio server is the stand-in, so nothing there
@@ -410,10 +376,7 @@ def config_folders(root: Path) -> list[Path]:
         path.parent
         for path in root.rglob(MCP_CONFIG_FILE)
         if path.is_file()
-        and not any(
-            part.startswith(".") or part in _SKIPPED_FOLDERS
-            for part in path.relative_to(root).parts[:-1]
-        )
+        and not any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(root).parts[:-1])
     )
 
 
@@ -473,9 +436,7 @@ def plan_stdio_servers(
                 continue
         module = door.get(tool)
         if module:
-            owner = next(
-                (name for name in sorted(stdio) if module in modules[name]), None
-            )
+            owner = next((name for name in sorted(stdio) if module in modules[name]), None)
             if owner is not None:
                 servers[owner][tool] = tool
                 # The agent may also import the server's module and call the tool in its own
@@ -486,9 +447,7 @@ def plan_stdio_servers(
         if len(entries) == 1 and len(stdio) == 1:
             [only] = stdio
             servers[only][tool] = tool
-    return StdioPlan(
-        config=config_path, servers=servers, moved=frozenset(moved & set(door))
-    )
+    return StdioPlan(config=config_path, servers=servers, moved=frozenset(moved & set(door)))
 
 
 def rewrite_config(

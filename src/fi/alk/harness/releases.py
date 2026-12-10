@@ -2088,9 +2088,7 @@ def seal_suite_release(
 
     splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
     (root / PROOFS).unlink(missing_ok=True)
-    proofs = _prove_all(
-        root, environment_root, policy, profile, loaded, on_progress=on_progress
-    )
+    proofs = _prove_all(root, environment_root, policy, profile, loaded, on_progress=on_progress)
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
     ):

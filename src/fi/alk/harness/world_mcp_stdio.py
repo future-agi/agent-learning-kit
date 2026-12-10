@@ -43,9 +43,7 @@ def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
     with request.urlopen(outgoing, timeout=timeout) as response:
         raw = response.read().decode("utf-8", "replace")
     if raw.lstrip().startswith(("event:", "data:")):
-        raw = "\n".join(
-            line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
-        )
+        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
     if not raw.strip():
         return None
     return json.loads(raw)
@@ -215,9 +213,7 @@ class StandIn:
             worker = threading.Thread(target=self.handle, args=(line,), daemon=True)
             worker.start()
             running = [one for one in running if one.is_alive()] + [worker]
-        deadline = time.monotonic() + (
-            self.timeout + 1 if drain_seconds is None else drain_seconds
-        )
+        deadline = time.monotonic() + (self.timeout + 1 if drain_seconds is None else drain_seconds)
         for worker in running:
             worker.join(max(0.0, deadline - time.monotonic()))
 

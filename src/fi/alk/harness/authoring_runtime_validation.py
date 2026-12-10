@@ -89,9 +89,7 @@ def _scenario_mentions_external_url(document: Mapping[str, Any]) -> bool:
     persona = document.get("persona")
     texts = [
         str(document.get("instruction") or ""),
-        str(persona.get("initial_message") or "")
-        if isinstance(persona, Mapping)
-        else "",
+        str(persona.get("initial_message") or "") if isinstance(persona, Mapping) else "",
     ]
     for match in re.finditer(r"https?://([A-Za-z0-9.-]+)", "\n".join(texts)):
         host = match.group(1).lower()
@@ -588,9 +586,7 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
         if import_match is not None:
             status = int(import_match.group(1))
     elif lifecycle_failure:
-        lifecycle_statuses = [
-            int(s) for s in re.findall(r"http error (\d{3})\b", normalized)
-        ]
+        lifecycle_statuses = [int(s) for s in re.findall(r"http error (\d{3})\b", normalized)]
         status = next(
             (s for s in lifecycle_statuses if 400 <= s < 500 and s not in (408, 429)),
             next(
@@ -1321,8 +1317,6 @@ def check_unsupported_voice_transport(
     if refusal is None:
         return None
     return unsupported_voice_transport_error(refusal)
-
-
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
@@ -1651,11 +1645,7 @@ async def validate_once(
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import (
-        ToolAvailability,
-        certification_source,
-        certify_tool_inventory,
-    )
+    from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
     if not local_runtime:
@@ -2108,9 +2098,7 @@ async def validate_once(
                             )
                         except Exception as exc:
                             detail = f"{scenario.scenario_key}: source data: {exc}"
-                            if warn_on_source_invariants and isinstance(
-                                exc, ValueError
-                            ):
+                            if warn_on_source_invariants and isinstance(exc, ValueError):
                                 warned_scenario_ids.add(id(scenario))
                                 redacted = record_invariant_warning(detail)
                                 print(
@@ -2122,8 +2110,7 @@ async def validate_once(
                                     phase,
                                     detail,
                                     diagnostics=_invariants_violated(detail)
-                                    if reuse_invariants_only
-                                    and isinstance(exc, ValueError)
+                                    if reuse_invariants_only and isinstance(exc, ValueError)
                                     else (),
                                 ) from exc
                     if name == "ready":
@@ -2245,17 +2232,14 @@ async def validate_once(
                                     getattr(d, "code", "")
                                     for d in (exc.diagnostics or ())
                                 }
-                                if (
-                                    not (
-                                        diag_codes
-                                        & {
-                                            "chat_ingress_timeout",
-                                            "chat_ingress_failed",
-                                            "chat_target_failed",
-                                        }
-                                    )
-                                    or candidate is probe_order[-1]
-                                ):
+                                if not (
+                                    diag_codes
+                                    & {
+                                        "chat_ingress_timeout",
+                                        "chat_ingress_failed",
+                                        "chat_target_failed",
+                                    }
+                                ) or candidate is probe_order[-1]:
                                     raise
                                 logger.warning(
                                     "seal chat workflow probe failed on %s (%s); trying next representative scenario",
@@ -3876,9 +3860,7 @@ async def _validate_and_repair(
                             },
                             allow_ingress_repair=readiness_only,
                         )
-                        refusal_error = _unsupported_chat_ingress_error(
-                            validated_refusal
-                        )
+                        refusal_error = _unsupported_chat_ingress_error(validated_refusal)
                         failure_record.record(refusal_error.phase, refusal_error)
                         repair_controller.record_result(
                             decision.sequence,
