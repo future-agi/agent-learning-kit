@@ -42,6 +42,15 @@ All notable release changes for Agent Learning Kit are tracked here.
     closed on unknown, door/reader, embedded, or unresolved `{{WORLD_*}}` tokens in `config_files`.
   - `fi.alk.harness.runtime_repair` adds a kit-made split-PostgreSQL candidate for `localhost:5432`/user
     `postgres` authentication and connection failures.
+- Chat readiness (`fi.alk.harness.chat_readiness._failure_code`) now classifies 502/503/504 responses whose body
+  reports missing local provider credentials (`Unable to locate credentials`, `NoCredentialsError`) or an
+  unconfigured provider (`PROVIDER_UNCONFIGURED`, `PROVIDER_CREDENTIALS_MISSING` in `fi.alk.harness.diagnostics`)
+  as `chat_ingress_failed` instead of `external_service_unavailable` (preserving `external_service_unavailable` for
+  network errors and `tool_events`). Runtime repair (`fi.alk.harness.runtime_repair._provider_selector_candidate`)
+  now discovers Pydantic `BaseSettings` provider fields (failing closed on dynamic or case-sensitive settings and
+  field aliases) via source-scope scanning when tracebacks omit them, selects an unambiguous user-credential-backed
+  provider when the default provider lacks credentials (refusing if credentials were supplied for the default or
+  failing provider), and updates planner-written selector values in place without clobbering user secret aliases.
 - `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
   leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
   under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
