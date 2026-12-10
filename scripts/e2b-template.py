@@ -229,6 +229,13 @@ def _desktop_checks() -> list[tuple[str, str]]:
                 "command -v alk-chromium >/dev/null"
             ),
         ),
+        (
+            "desktop-atspi-dbus",
+            (
+                "command -v dbus-daemon >/dev/null && "
+                "/usr/bin/python3 -c \"import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi\""
+            ),
+        ),
     ]
 
 
@@ -364,6 +371,21 @@ def _sandbox_command(
     return stdout
 
 
+# Exits 0 only when `passwd -S root` printed a status line and it reads locked. As a non-root user `passwd -S root`
+# writes nothing to stdout, so an empty input must fail rather than pass.
+ROOT_LOCK_AWK = '{seen = 1; bad = ($2 != "L" && $2 != "LK")} END {exit (!seen || bad)}'
+
+# Base checks that must run as a user other than svc-control: only root can read root's password status.
+BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
+
+# Every binary Dockerfile.hosted strips setuid from; the certification checks each one.
+SETUID_STRIPPED = ("/bin/su", "/usr/bin/newgrp", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd")
+
+
+def _base_check_user(label: str) -> str:
+    return BASE_CHECK_USERS.get(label, "svc-control")
+
+
 def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> list[tuple[str, str]]:
     checks: list[tuple[str, str]] = [
         (
@@ -384,7 +406,7 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             # this user under fixed_user and must not be able to rewrite it.
             "harness-source-read-only",
             (
-                "python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
+                "/opt/alk-venv/bin/python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
                 "found = w(); print(*found[:20], sep=chr(10)); sys.exit(1 if found else 0)'"
             ),
         ),
@@ -399,9 +421,20 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            "subordinate-id-ranges",
+            '/opt/alk-venv/bin/python -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
+        ),
+        (
+            "root-locked-and-no-su-setuid",
+            (
+                f"passwd -S root | awk '{ROOT_LOCK_AWK}' && "
+                + " && ".join(f"test ! -u {path}" for path in SETUID_STRIPPED)
+            ),
+        ),
+        (
             "alk-import",
             (
-                "python -c 'import fi.alk.harness.hosted_entrypoint, "
+                "/opt/alk-venv/bin/python -c 'import fi.alk.harness.hosted_entrypoint, "
                 "fi.alk.harness.bundle_author_v2'"
             ),
         ),
@@ -691,8 +724,40 @@ def certify_template(
         checks.append("binary-uv")
 
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
-            _sandbox_command(sandbox, command, label=label)
+            _sandbox_command(sandbox, command, label=label, user=_base_check_user(label))
             checks.append(label)
+        _sandbox_command(
+            sandbox,
+            (
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
+                "set_no_new_privs(); "
+                "s = open(\"/proc/self/status\").read(); "
+                "assert next(l.split(\":\", 1)[1].strip() for l in s.splitlines() "
+                "if l.startswith(\"NoNewPrivs:\")) == \"1\"'"
+            ),
+            label="svc-agent-no-new-privs",
+            user="svc-agent",
+        )
+        checks.append("svc-agent-no-new-privs")
+        _sandbox_command(
+            sandbox,
+            (
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.world.handler_host import run_handler; "
+                "from fi.alk.harness.world.runtime import Db, GeneratedWorld; "
+                "w = GeneratedWorld(\":memory:\", kind=\"sqlite\"); "
+                "out = run_handler("
+                "\"def handle(a, d): "
+                "s = open(\\\"/proc/self/status\\\").read(); "
+                "return {\\\"uid\\\": __import__(\\\"os\\\").getuid(), "
+                "\\\"nnp\\\": next((l.split(\\\":\\\", 1)[1].strip() "
+                "for l in s.splitlines() if l.startswith(\\\"NoNewPrivs:\\\")), \\\"\\\")}\", "
+                "\"probe\", {}, Db(w.store), mode=\"namespace\"); "
+                "assert out == {\"uid\": 0, \"nnp\": \"1\"}, out'"
+            ),
+            label="svc-tools-handler-namespace",
+            user="svc-tools",
+        )
+        checks.append("svc-tools-handler-namespace")
         if surface == "desktop":
             for label, command in _desktop_checks():
                 _sandbox_command(sandbox, command, label=label)

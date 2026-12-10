@@ -20,6 +20,7 @@ import ast
 import asyncio
 import hashlib
 import json
+import keyword
 import logging
 import re
 import sqlite3
@@ -57,6 +58,8 @@ from ..catalogue import (
     save_catalogue,
     compares_to_a_value,
     judged_wording_advisory,
+    normalize_covers_rules,
+    sub_goal_covers_rule,
     weak_check_advisory,
     without_delivery_overlay,
 )
@@ -67,7 +70,13 @@ from ..call_actor import (
     scenarios_using,
 )
 from ..checks import reference_of, run_check, run_world_check
-from ..contract import AgentContract, is_data_free_conversation
+from ..contract import (
+    AgentContract,
+    amended_rules,
+    is_data_free_conversation,
+    resolve_contract_rule,
+    rule_id,
+)
 from ..seed_rows import only_seed_rows, primary_key
 from ..source_folder import agent_scope, contract_folder, in_agent_scope
 from ..simulator import (
@@ -82,7 +91,15 @@ from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
 from .probe import ProbeReport, dirty_state, handler_crashes, probe
 from ..scenario import Step
 from .runtime import Call, GeneratedWorld
-from .snapshot import MANIFEST, read_manifest, restore, save
+from .snapshot import (
+    MANIFEST,
+    clear_covered_untestable_rules,
+    load_untestable_rules,
+    read_manifest,
+    restore,
+    save,
+    save_untestable_rules,
+)
 from .stores.written import API as OPS_API
 
 WORLD_SERVER = "world"
@@ -341,7 +358,9 @@ def _stores_here(source_root: str, folder: str = "") -> str:
         if (
             scope is not None
             and path.is_file()
-            and not in_agent_scope(PurePosixPath(path.relative_to(root).as_posix()), scope)
+            and not in_agent_scope(
+                PurePosixPath(path.relative_to(root).as_posix()), scope
+            )
         ):
             continue
         if path.is_file() and path.suffix.lower() in STORE_SUFFIXES:
@@ -375,7 +394,9 @@ def _setup_factory(factory: str) -> bool:
 def _hoisted_imports(steps: str) -> tuple[str, str]:
     """A setup factory's own top-level import statements, and the rest of its steps."""
     try:
-        body = ast.parse(f"async def _f():\n{textwrap.indent(steps, '    ')}").body[0].body
+        body = (
+            ast.parse(f"async def _f():\n{textwrap.indent(steps, '    ')}").body[0].body
+        )
     except SyntaxError:
         return "", steps  # compiled with the handler, where the error is reported
     lines = steps.splitlines()
@@ -385,8 +406,12 @@ def _hoisted_imports(steps: str) -> tuple[str, str]:
         if isinstance(node, (ast.Import, ast.ImportFrom))
         for number in range(node.lineno - 2, node.end_lineno - 1)
     }
-    imports = "".join(line.strip() + "\n" for number, line in enumerate(lines) if number in taken)
-    return imports, "\n".join(line for number, line in enumerate(lines) if number not in taken) or "pass"
+    imports = "".join(
+        line.strip() + "\n" for number, line in enumerate(lines) if number in taken
+    )
+    return imports, "\n".join(
+        line for number, line in enumerate(lines) if number not in taken
+    ) or "pass"
 
 
 def _binding(
@@ -411,7 +436,13 @@ def _binding(
     # settled here rather than by the caller so that a handler stays synchronous, which is what
     # every other part of the world already assumes.
     if style == "method":
-        attr = called if on_built else called.split(".", 1)[1] if "." in called else "__call__"
+        attr = (
+            called
+            if on_built
+            else called.split(".", 1)[1]
+            if "." in called
+            else "__call__"
+        )
         if _setup_factory(factory):
             # Steps an agent's entrypoint takes before its session starts (start a session with its tools service,
             # build its state), run once per episode by `agent_instance`; the body may await. Its imports run when the
@@ -490,9 +521,10 @@ def _unreadable_arrays(world: Any, destination: Path) -> list[str]:
 
     store = getattr(world, "store", None)
     artifacts = GenericHarnessArtifactStore(destination / "generic-harness")
-    if getattr(store, "engine", "") != "sqlite" or not (
-        artifacts.root / artifacts.SOURCE_MODEL
-    ).is_file():
+    if (
+        getattr(store, "engine", "") != "sqlite"
+        or not (artifacts.root / artifacts.SOURCE_MODEL).is_file()
+    ):
         return []
     try:
         source = artifacts.read_source_model()
@@ -705,7 +737,8 @@ def _attached_text(ref: str, destination: Path) -> tuple[bool, str | None]:
                 return True, "\n".join(
                     (folder / f"{part['name']}.md").read_text(encoding="utf-8")
                     for part in one.parts
-                    if part.get("kind") == "text" and (folder / f"{part['name']}.md").is_file()
+                    if part.get("kind") == "text"
+                    and (folder / f"{part['name']}.md").is_file()
                 )
     listed = knowledge_roles(destination)
     return (name in listed or f"knowledge/{name}" in listed), ""
@@ -734,7 +767,9 @@ def _quote_places_them(quote: str, who: str, destination: Path) -> bool | None:
 
     key = hashlib.sha256(json.dumps([quote, who]).encode()).hexdigest()
     try:
-        checks = json.loads((destination / ACTOR_CITATION_CHECKS).read_text(encoding="utf-8"))
+        checks = json.loads(
+            (destination / ACTOR_CITATION_CHECKS).read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         checks = {}
     if isinstance(checks, dict) and isinstance(checks.get(key), bool):
@@ -745,10 +780,14 @@ def _quote_places_them(quote: str, who: str, destination: Path) -> bool | None:
         "Whether the cited words place this person in the users' situation or make them own a decision.",
         schema({"places": bool, "why": str}, ["places", "why"]),
     )
-    async def decide(args: dict[str, Any]) -> dict[str, Any]:  # pragma: no cover - never executed
+    async def decide(
+        args: dict[str, Any],
+    ) -> dict[str, Any]:  # pragma: no cover - never executed
         return {}
 
-    conversation = [{"role": "user", "content": _PLACES_PROMPT.format(who=who, quote=quote)}]
+    conversation = [
+        {"role": "user", "content": _PLACES_PROMPT.format(who=who, quote=quote)}
+    ]
     try:
         message = chat_completion(conversation, [decide], True, temperature=0)
     except Exception:  # noqa: BLE001 - any failure leaves the citation undecided, never accepted
@@ -761,7 +800,9 @@ def _quote_places_them(quote: str, who: str, destination: Path) -> bool | None:
             continue
         if function.get("name") == "decide" and isinstance(places, bool):
             try:
-                write_json_atomic(destination / ACTOR_CITATION_CHECKS, {**(checks or {}), key: places})
+                write_json_atomic(
+                    destination / ACTOR_CITATION_CHECKS, {**(checks or {}), key: places}
+                )
             except OSError:  # a cache that cannot be written only costs a repeated call
                 pass
             return places
@@ -780,10 +821,16 @@ def _citation_problem(
     places = _quote_places_them(str(one.get("quote") or ""), who, destination)
     if places is None:
         return UNDECIDED
-    return None if places else "the words do not place this person in the users' situation or a decision"
+    return (
+        None
+        if places
+        else "the words do not place this person in the users' situation or a decision"
+    )
 
 
-def _material_problem(one: dict[str, Any], contract: AgentContract | None, destination: Path) -> str | None:
+def _material_problem(
+    one: dict[str, Any], contract: AgentContract | None, destination: Path
+) -> str | None:
     """Why one citation's words are not where it says, or None when they are: the connected agent's prompt or the
     contract's quote of it, the agent's rules, its files (a PDF or Word file by its text, `grounding.resolve_sources`),
     a file attached to the build, or the request the person wrote."""
@@ -801,19 +848,34 @@ def _material_problem(one: dict[str, Any], contract: AgentContract | None, desti
     if not quote:
         return "no words were quoted"
     if kind == "prompt":
-        held = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
+        held = normalise(
+            provider_prompt()
+            + "\n"
+            + (contract.system_prompt_excerpt if contract is not None else "")
+        )
         return None if quote in held else "the words are not in the agent's prompt"
     if kind == "requirement":
-        request = load_design(destination).requirements if (destination / DESIGN).is_file() else ""
+        request = (
+            load_design(destination).requirements
+            if (destination / DESIGN).is_file()
+            else ""
+        )
         if not request.strip():
             return "this build holds no request from the person"
-        return None if quote in normalise(request) else "the words are not in the person's request"
+        return (
+            None
+            if quote in normalise(request)
+            else "the words are not in the person's request"
+        )
     try:
         source = ScenarioSource.model_validate(one)
     except (TypeError, ValueError) as exc:
         return f"not a citation of {{kind, ref, quote}}: {exc}"
     [result] = resolve_sources(
-        SimpleNamespace(sources=[source]), contract, destination, agent_source_root(destination)
+        SimpleNamespace(sources=[source]),
+        contract,
+        destination,
+        agent_source_root(destination),
     )
     if result["resolved"] is True:
         return None
@@ -825,7 +887,11 @@ def _material_problem(one: dict[str, Any], contract: AgentContract | None, desti
     if text is None:
         return "the attached file could not be read"
     # An attached file only the platform holds is not readable here; one parsed here must hold the words.
-    return None if not text or quote in normalise(text) else "the attached file does not contain the quoted words"
+    return (
+        None
+        if not text or quote in normalise(text)
+        else "the attached file does not contain the quoted words"
+    )
 
 
 def _unnamed_in_material(
@@ -834,7 +900,9 @@ def _unnamed_in_material(
     """Why a new actor is refused during the build: none of its `named_in` citations holds
     (`_citation_problem`). None when one holds."""
     cited = [one for one in cited or [] if isinstance(one, dict)]
-    problems = [(one, _citation_problem(one, contract, destination, who)) for one in cited]
+    problems = [
+        (one, _citation_problem(one, contract, destination, who)) for one in cited
+    ]
     if any(problem is None for _, problem in problems):
         return None
     if any(problem == UNDECIDED for _, problem in problems):
@@ -843,7 +911,10 @@ def _unnamed_in_material(
             "Send the same `add_actor` again; it is not accepted until it is decided."
         )
     why = (
-        "; ".join(f"{one.get('ref') or one.get('kind')}: {problem}" for one, problem in problems)
+        "; ".join(
+            f"{one.get('ref') or one.get('kind')}: {problem}"
+            for one, problem in problems
+        )
         or "nothing was cited"
     )
     return (
@@ -940,20 +1011,34 @@ def world_actor_tools(
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
         listing = load_actors(destination)
         current = listing.by_id().get(str(args.get("id") or ""))
-        who = " · ".join(one for one in (str(args.get("name") or ""), str(args.get("role") or "")) if one)
-        if sourced and current is None and (
-            unnamed := _unnamed_in_material(args.get("named_in"), contract, destination, who)
+        who = " · ".join(
+            one
+            for one in (str(args.get("name") or ""), str(args.get("role") or ""))
+            if one
+        )
+        if (
+            sourced
+            and current is None
+            and (
+                unnamed := _unnamed_in_material(
+                    args.get("named_in"), contract, destination, who
+                )
+            )
         ):
             return _err(unnamed)
         given = {
-            name: value for name, value in args.items() if name not in ("provenance", "share_actions", "named_in")
+            name: value
+            for name, value in args.items()
+            if name not in ("provenance", "share_actions", "named_in")
         }
         confirmed = args.get("share_actions")
         # One action or a list of them; anything else confirms nothing.
         shared = (
             {str(one) for one in confirmed if isinstance(one, str)}
             if isinstance(confirmed, list)
-            else {confirmed} if isinstance(confirmed, str) else set()
+            else {confirmed}
+            if isinstance(confirmed, str)
+            else set()
         )
         if isinstance(given.get("surface"), str) and given["surface"] in CHANNELS:
             # A way of speaking sent as the place it acts: said back, never saved as a surface no world has.
@@ -1022,7 +1107,9 @@ def world_actor_tools(
         kept = current.model if current is not None else None
         if actor.model and actor.model != kept and actor.model not in models:
             # A run plays the actor on this model, so an unknown one would fail each of its turns.
-            return _err(f"Not added: model is one of {', '.join(models)}, or left out for the environment's model.")
+            return _err(
+                f"Not added: model is one of {', '.join(models)}, or left out for the environment's model."
+            )
         if actor.channel:
             problems = entry_problems(
                 CallActor(
@@ -1039,7 +1126,11 @@ def world_actor_tools(
         from ..actor_dispatch import actions_naming_actor
 
         # Only where the action's own tool declares who acts does the world need the actor's identity there.
-        naming = actions_naming_actor(contract.model_dump()) if contract is not None else set()
+        naming = (
+            actions_naming_actor(contract.model_dump())
+            if contract is not None
+            else set()
+        )
         unnamed = sorted(
             {
                 one.split(".", 1)[0]
@@ -1056,7 +1147,11 @@ def world_actor_tools(
             )
         services = sorted({one.split(".", 1)[0] for one in world_actions()})
         # Only the keys sent now: an actor saved before this check keeps its other edits open.
-        stray = sorted(set(given.get("identities") or {}) - set(services)) if services else []
+        stray = (
+            sorted(set(given.get("identities") or {}) - set(services))
+            if services
+            else []
+        )
         if stray:
             # An identity is looked up by the service an action goes to; under any other key no action finds it.
             return _err(
@@ -1065,7 +1160,11 @@ def world_actor_tools(
             )
         from ..actors import permission_conflicts
 
-        unconfirmed = [(action, holder) for action, holder in permission_conflicts(listing, actor) if action not in shared]
+        unconfirmed = [
+            (action, holder)
+            for action, holder in permission_conflicts(listing, actor)
+            if action not in shared
+        ]
         if unconfirmed:
             # One actor's own action given to a second lets both take it: the person decides, never the builder.
             return _err(
@@ -1087,12 +1186,19 @@ def world_actor_tools(
                 )
         try:
             kept = [one for one in listing.actors if one.id != actor.id]
-            save_actors(destination, ActorList(actors=[*kept, actor], unresolved=listing.unresolved))
+            save_actors(
+                destination,
+                ActorList(actors=[*kept, actor], unresolved=listing.unresolved),
+            )
         except ValueError as exc:
             return _err(f"Not added: {exc}")
         known = world_actions()
         changes = world_records()
-        unknown = [one for one in actor.permitted_actions if one not in known and one not in changes]
+        unknown = [
+            one
+            for one in actor.permitted_actions
+            if one not in known and one not in changes
+        ]
         reply = f"{actor.id} may {', '.join(actor.permitted_actions) or 'do nothing in the world'}. "
         reply += (
             f"The world's actions: {', '.join(known)}."
@@ -1163,17 +1269,33 @@ def world_actor_tools(
         if args.get("drop"):
             if len(kept) == len(listing.unresolved):
                 return _err(f"no unresolved point {policy!r}")
-            save_actors(destination, ActorList(actors=listing.actors, limits=listing.limits, unresolved=kept))
+            save_actors(
+                destination,
+                ActorList(
+                    actors=listing.actors, limits=listing.limits, unresolved=kept
+                ),
+            )
             return _ok("dropped; the person no longer sees it")
         actor = str(args.get("actor") or "").strip() or None
         if actor is not None and actor not in listing.by_id():
-            return _err(f"Not noted: no actor {actor!r}. Listed: {', '.join(listing.by_id()) or 'none'}")
+            return _err(
+                f"Not noted: no actor {actor!r}. Listed: {', '.join(listing.by_id()) or 'none'}"
+            )
         try:
-            point = Unresolved(policy=policy, why=str(args.get("why") or "").strip(), actor=actor)
+            point = Unresolved(
+                policy=policy, why=str(args.get("why") or "").strip(), actor=actor
+            )
         except ValueError as exc:
             return _err(f"Not noted: {exc}")
-        save_actors(destination, ActorList(actors=listing.actors, limits=listing.limits, unresolved=[*kept, point]))
-        return _ok(f"noted; {len(kept) + 1} point(s) wait for the person's decision above the cast")
+        save_actors(
+            destination,
+            ActorList(
+                actors=listing.actors, limits=listing.limits, unresolved=[*kept, point]
+            ),
+        )
+        return _ok(
+            f"noted; {len(kept) + 1} point(s) wait for the person's decision above the cast"
+        )
 
     return [add_actor, drop_actor, note_unresolved]
 
@@ -1233,7 +1355,9 @@ def template_gaps(contract: AgentContract, root: Path) -> dict[str, Any]:
     world = restore(root)
     world.isolated = True
     try:
-        report = probe(world, contract, sequences=sequences, kind=for_contract(contract))
+        report = probe(
+            world, contract, sequences=sequences, kind=for_contract(contract)
+        )
         handlers, state = _digest(world.handlers), _digest(world.state())
     finally:
         world.close()
@@ -1262,6 +1386,136 @@ def _only_template_rows(
     return all(row in template for row in world.state()[name])
 
 
+_SITE_FILE_PATH_RE = re.compile(r"^[a-zA-Z0-9_\-/]+\.(html|js|css|json|svg)$")
+_SITE_HANDLER_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_MAX_SITE_FILE_BYTES = 256 * 1024
+_JSON_SCHEMA_TYPE_ALIASES = {
+    "str": "string",
+    "int": "integer",
+    "float": "number",
+    "bool": "boolean",
+    "list": "array",
+    "dict": "object",
+}
+
+
+def _normalize_site_handler_parameters(raw: Any) -> dict[str, Any]:
+    """Normalize a site handler's parameters dict into a JSON Schema object."""
+    if raw is None:
+        return {"type": "object", "properties": {}}
+    if not isinstance(raw, dict):
+        raise ValueError("parameters must be a JSON object")
+    if not raw:
+        return {"type": "object", "properties": {}}
+
+    def _norm_prop(spec: Any) -> dict[str, Any]:
+        if isinstance(spec, str):
+            mapped = _JSON_SCHEMA_TYPE_ALIASES.get(
+                spec.strip().lower(), spec.strip().lower()
+            )
+            return {"type": mapped}
+        if isinstance(spec, dict):
+            prop = dict(spec)
+            if isinstance(prop.get("type"), str):
+                raw_type = prop["type"].strip().lower()
+                prop["type"] = _JSON_SCHEMA_TYPE_ALIASES.get(raw_type, raw_type)
+            return prop
+        raise ValueError(
+            f"parameter schema must be an object or type name, got {type(spec).__name__}"
+        )
+
+    if "type" in raw or "properties" in raw:
+        out = dict(raw)
+        out["type"] = "object"
+        props = out.get("properties")
+        if props is None:
+            out["properties"] = {}
+        elif isinstance(props, dict):
+            out["properties"] = {str(k): _norm_prop(v) for k, v in props.items()}
+        else:
+            raise ValueError("parameters.properties must be an object")
+        return out
+
+    return {
+        "type": "object",
+        "properties": {str(k): _norm_prop(v) for k, v in raw.items()},
+    }
+
+
+def _validate_site_handler_source(name: str, code: str) -> list[str]:
+    """Run the world handler AST, compile, and sandbox-definition checks on ``code``."""
+    from ..design.handlers import source_problems
+    from .runtime import ToolError
+
+    if not code.strip():
+        return ["code must not be empty"]
+    problems = list(source_problems(code))
+    if problems:
+        return problems
+    tree = ast.parse(code)
+    handle_fn = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "handle"
+        ),
+        None,
+    )
+    if handle_fn is None:
+        return ["defines no handle(args, db)"]
+    positional = len(handle_fn.args.posonlyargs) + len(handle_fn.args.args)
+    required_pos = positional - len(handle_fn.args.defaults)
+    if (positional < 2 and handle_fn.args.vararg is None) or required_pos > 2:
+        problems.append("handle must accept (args, db)")
+    returns = [
+        node
+        for node in ast.walk(handle_fn)
+        if isinstance(node, ast.Return) and node.value is not None
+    ]
+    for ret in returns:
+        if isinstance(
+            ret.value,
+            (ast.Constant, ast.List, ast.Tuple, ast.Set, ast.ListComp, ast.SetComp),
+        ):
+            problems.append("handle(args, db) must return a dict")
+            break
+    if problems:
+        return problems
+    try:
+        compiled = compile(code, f"<handler:{name}>", "exec")
+    except SyntaxError as exc:
+        return [f"syntax error: {exc}"]
+    namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
+    try:
+        exec(compiled, namespace)  # noqa: S102 - AST-validated against design.handlers.source_problems
+    except Exception as exc:  # noqa: BLE001
+        return [f"failed to load handler: {type(exc).__name__}: {exc}"]
+    if not callable(namespace.get("handle")):
+        return ["defines no callable handle(args, db)"]
+    return []
+
+
+def _infer_site_handler_mutates(code: str) -> bool:
+    """Whether a site handler appears to write to the world store."""
+    lowered = code.lower()
+    return any(
+        token in lowered
+        for token in ("db.execute(", "db.add(", "insert ", "update ", "delete ")
+    )
+
+
+def _requires_simulated_site(contract: AgentContract) -> bool:
+    """Whether this contract requires a simulated site built inside the world before saving."""
+    if "browser" not in (contract.environment_needs or ()):
+        return False
+    surface = getattr(contract, "surface", None)
+    if surface is None:
+        return False
+    return any(
+        getattr(site, "mode", "simulated") == "simulated" for site in surface.sites
+    )
+
+
 def world_tools(
     contract: AgentContract,
     destination: Path,
@@ -1272,6 +1526,7 @@ def world_tools(
     implementation: str | None = None,
     catalogue: Catalogue | None = None,
     native_runtime: bool = False,
+    include_site_tools: bool | None = None,
 ) -> Any:
     """A server exposing the world-building surface for one agent.
 
@@ -1285,6 +1540,13 @@ def world_tools(
     """
     # drop_rule refusals, counted as the scenario stage counts its own.
     drops_refused: dict[tuple[str, int], int] = {}
+    expose_site_tools = (
+        bool(contract.environment_needs)
+        if include_site_tools is None
+        else bool(include_site_tools)
+    )
+    site_saved = False
+    site_handler_specs: dict[str, dict[str, Any]] = {}
     # An existing world is picked up rather than replaced. Amending one is the ordinary case
     # once it has been built once, and starting empty every time would mean rebuilding a
     # catalogue from scratch to add a single item to it.
@@ -1365,11 +1627,31 @@ def world_tools(
     )
     world.refusal_signature = contract.refusal_signature
     # A designed environment's handlers are its own, model-written: they run isolated.
-    world.isolated = getattr(world, "isolated", False) or implementation == "environment"
+    world.isolated = (
+        getattr(world, "isolated", False) or implementation == "environment"
+    )
     if source_root:
-        world.reach(
-            source_root, contract_folder(contract)
-        )
+        world.reach(source_root, contract_folder(contract))
+    # Restore any previously written simulated-site handlers recorded in tools.json so resuming
+    # or amending a pure-browser world keeps its site backend endpoints registered.
+    existing_tools_path = destination / "tools.json"
+    if existing_tools_path.is_file():
+        try:
+            raw_site_tools = json.loads(existing_tools_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_site_tools = []
+        if isinstance(raw_site_tools, list):
+            contract_names = set(contract.tool_names())
+            for item in raw_site_tools:
+                if not isinstance(item, dict):
+                    continue
+                tname = str(item.get("name") or "").strip()
+                if not tname or tname in contract_names:
+                    continue
+                site_handler_specs[tname] = dict(item)
+                handler_file = destination / "handlers" / f"{tname}.py"
+                if tname not in world.handlers and handler_file.is_file():
+                    world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
     scores: list[float] = []
@@ -1401,6 +1683,10 @@ def world_tools(
         if existing
         else list(draft.get("sequences") or [])
     )
+    untestable_rules: dict[str, dict[str, str]] = {
+        (entry.get("rule_id") or entry.get("rule")): dict(entry)
+        for entry in load_untestable_rules(destination)
+    }
 
     def _keep_draft() -> None:
         destination.mkdir(parents=True, exist_ok=True)
@@ -1430,7 +1716,12 @@ def world_tools(
         report.results = [
             one
             for one in report.results
-            if one.passed or f"{one.name}: {one.detail}" not in inherited
+            if (one.passed or f"{one.name}: {one.detail}" not in inherited)
+            and not (
+                not one.passed
+                and one.kind == "coverage"
+                and one.name in site_handler_specs
+            )
         ]
         return report
 
@@ -1934,7 +2225,13 @@ def world_tools(
         "Give the agent a hard rule its source did not state, when the operator asks for one. "
         "The agent under test is told every rule and the judge grades against them, so this "
         "changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
-        {"rule": str, "why": str, "replaces": str, "source_file": str, "source_quote": str},
+        {
+            "rule": str,
+            "why": str,
+            "replaces": str,
+            "source_file": str,
+            "source_quote": str,
+        },
     )
     async def add_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
         done, said = add_rule(
@@ -1954,7 +2251,8 @@ def world_tools(
         "picks the world, the simulated person and the transport, so a wrong one does not weaken "
         "a run, it runs a different test. Use it when the operator says where the agent is "
         "deployed and the contract disagrees: an agent's code reads the same answering a chat "
-        "window or a phone call, so where it is deployed is something only they can settle.",
+        "window or a phone call, so where it is deployed is something only they can settle. A "
+        "build that started from the agent's reading cannot change it.",
         {"modality": str, "why": str},
     )
     async def set_modality_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -2029,7 +2327,10 @@ def world_tools(
         "Take away a hard rule the agent does not really have. A rule nobody has is worse than "
         "a missing one: the agent is told to obey it and graded for not doing something it was "
         "never supposed to do. Say why. When scenarios still cite it, say in this call what becomes of it: `replaced_by` with the new rule's text when it is reworded (linked like add_rule with replaces), or `orphan: true` when the agent really no longer has it.",
-        schema({"rule": str, "why": str, "replaced_by": str, "orphan": bool}, ["rule", "why"]),
+        schema(
+            {"rule": str, "why": str, "replaced_by": str, "orphan": bool},
+            ["rule", "why"],
+        ),
     )
     async def drop_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
         from ..scenario_tools import refused_drop
@@ -2042,7 +2343,11 @@ def world_tools(
             replaced_by=str(args.get("replaced_by") or ""),
             orphan=args.get("orphan") is True,
         )
-        return _ok(said) if done else _err(refused_drop(drops_refused, str(args.get("rule") or ""), said))
+        return (
+            _ok(said)
+            if done
+            else _err(refused_drop(drops_refused, str(args.get("rule") or ""), said))
+        )
 
     @tool(
         "fix_tool",
@@ -2080,7 +2385,9 @@ def world_tools(
             arg_types={
                 str(k): str(v) for k, v in (args.get("arg_types") or {}).items()
             },
-            arg_units={str(k): str(v) for k, v in (args.get("arg_units") or {}).items()},
+            arg_units={
+                str(k): str(v) for k, v in (args.get("arg_units") or {}).items()
+            },
             description=str(args.get("description") or ""),
             refuses=str(args.get("refuses") or ""),
             effects=str(args.get("effects") or ""),
@@ -2088,7 +2395,9 @@ def world_tools(
                 str(k): str(v) for k, v in (args.get("inputs_from") or {}).items()
             },
             remove=bool(args.get("remove")),
-            refusals=list(args["refusals"]) if isinstance(args.get("refusals"), list) else None,
+            refusals=list(args["refusals"])
+            if isinstance(args.get("refusals"), list)
+            else None,
         )
         return _ok(said) if done else _err(said)
 
@@ -2143,6 +2452,10 @@ def world_tools(
             " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
+        )
+        + (
+            " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades, "
+            "required for every edited or added contract rule that is testable on this channel."
         ),
         schema(
             {
@@ -2154,6 +2467,7 @@ def world_tools(
                 "overlay": str,
                 "subject": str,
                 "actor": str,
+                "covers_rules": list,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -2162,7 +2476,14 @@ def world_tools(
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
         # A repair keeps whose result the sub-goal checks and the actor it depends on unless it says otherwise: a fix
         # to its check never quietly turns a worker's check into the task's.
-        previous = next((one for one in catalogue.sub_goals if one.name == str(args.get("name") or "")), None)
+        previous = next(
+            (
+                one
+                for one in catalogue.sub_goals
+                if one.name == str(args.get("name") or "")
+            ),
+            None,
+        )
         try:
             sub_goal, problems = authored_sub_goal(
                 args,
@@ -2172,11 +2493,30 @@ def world_tools(
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
+        if sub_goal.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            sub_goal.covers_rules = normalized_rules
         if native_runtime and sub_goal.deterministic():
             from ..prove import native_source_problem
 
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
+        if sub_goal.deterministic():
+            from ..scenario_tools import (
+                _check_reads_calls_param,
+                _contract_has_cua_surface,
+                _service_tools,
+                _surface_calls_check_error,
+            )
+
+            if (
+                _contract_has_cua_surface(contract)
+                and not _service_tools(contract)
+                and _check_reads_calls_param(sub_goal.check)
+            ):
+                problems.append(_surface_calls_check_error(sub_goal.name))
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
@@ -2199,6 +2539,10 @@ def world_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        if sub_goal.covers_rules:
+            for rid in sub_goal.covers_rules:
+                untestable_rules.pop(rid, None)
+            clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Said on acceptance rather than as a refusal: a truthiness check is weak, not unusable,
         # and a gate the authoring loop cannot satisfy fails the run instead of improving it.
         advisory = "; ".join(
@@ -2433,12 +2777,478 @@ def world_tools(
             )
         return None
 
+    def _write_site_tools_json() -> None:
+        from ..releases import ToolDefinition
+
+        contract_by_name = {spec.name: spec for spec in contract.tools}
+        entries: list[dict[str, Any]] = []
+        for tool_name in sorted(world.handlers):
+            if tool_name in site_handler_specs:
+                entries.append(dict(site_handler_specs[tool_name]))
+                continue
+            spec = contract_by_name.get(tool_name)
+            if spec is not None:
+                props = {
+                    arg: {
+                        "type": _JSON_SCHEMA_TYPE_ALIASES.get(
+                            str(spec.arg_types.get(arg, "str")).strip().lower(),
+                            "string",
+                        ),
+                        **(
+                            {"enum": list(spec.arg_values[arg])}
+                            if isinstance(spec.arg_values.get(arg), (list, tuple))
+                            and spec.arg_values.get(arg)
+                            else {}
+                        ),
+                    }
+                    for arg in spec.args
+                }
+                entries.append(
+                    ToolDefinition(
+                        name=spec.name,
+                        description=spec.description or spec.name,
+                        mutates_state=True,
+                        parameters={"type": "object", "properties": props},
+                    ).model_dump(mode="json", exclude_none=True)
+                )
+            else:
+                entries.append(
+                    ToolDefinition(
+                        name=tool_name,
+                        description=tool_name,
+                        mutates_state=True,
+                        parameters={"type": "object", "properties": {}},
+                    ).model_dump(mode="json", exclude_none=True)
+                )
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / "tools.json").write_text(
+            json.dumps(entries, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    @tool(
+        "write_site_handler",
+        "Write one backend /api/<name> handler for a simulated website (especially when "
+        "contract.tools is empty). `name` is a snake_case action name (one per site key_flow); "
+        "`description` explains what the endpoint does; `parameters` is a JSON Schema object (or "
+        "mapping of parameter names to schemas); `code` is Python defining `def handle(args, db):` "
+        "that reads/writes the world DB and returns a dict (raising `ToolError(...)` to refuse).\n\n"
+        + DB_API,
+        schema(
+            {
+                "name": str,
+                "description": str,
+                "parameters": dict,
+                "code": str,
+            },
+            ["name", "code"],
+        ),
+    )
+    async def write_site_handler(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal site_saved
+        from pydantic import ValidationError
+
+        from ..releases import ToolDefinition
+
+        if native_runtime:
+            return _err(NATIVE_RUNTIME_HELP)
+        name = str(args.get("name") or "").strip()
+        if (
+            not name
+            or _SITE_HANDLER_NAME_RE.fullmatch(name) is None
+            or keyword.iskeyword(name)
+        ):
+            return _err(
+                f"write_site_handler: invalid handler name {name!r}; "
+                "must be a valid snake_case identifier (^[a-z][a-z0-9_]{0,63}$)"
+            )
+        if name in contract.tool_names():
+            return _err(
+                f"write_site_handler: {name!r} is declared in contract.tools; "
+                "bind the agent's own tool with adopt_tool instead."
+            )
+        code = args.get("code")
+        if not isinstance(code, str):
+            return _err("write_site_handler: code must be a string")
+        code_problems = _validate_site_handler_source(name, code)
+        if code_problems:
+            return _err(
+                f"write_site_handler rejected {name!r}:\n  - "
+                + "\n  - ".join(code_problems)
+                + f"\n\n{DB_API}"
+            )
+        description = str(args.get("description") or "").strip() or name
+        try:
+            norm_params = _normalize_site_handler_parameters(args.get("parameters"))
+            tool_def = ToolDefinition(
+                name=name,
+                description=description,
+                mutates_state=_infer_site_handler_mutates(code),
+                parameters=norm_params,
+            )
+        except (ValueError, ValidationError) as exc:
+            return _err(f"write_site_handler invalid tool spec for {name!r}: {exc}")
+
+        world.handlers[name] = code
+        site_handler_specs[name] = tool_def.model_dump(mode="json", exclude_none=True)
+        handlers_dir = destination / "handlers"
+        handlers_dir.mkdir(parents=True, exist_ok=True)
+        (handlers_dir / f"{name}.py").write_text(code, encoding="utf-8")
+        _write_site_tools_json()
+        site_saved = False
+        prop_names = sorted((norm_params.get("properties") or {}).keys())
+        return _ok(
+            f"Wrote site handler {name!r} -> handlers/{name}.py and registered /api/{name} "
+            f"(params: {', '.join(prop_names) or 'none'}). "
+            "Test it with run_tool, then call scaffold_site and save_site."
+        )
+
+    @tool(
+        "scaffold_site",
+        "Deterministically scaffold CSP-safe starting files for a simulated website from the "
+        "current world's handlers and schema.",
+        schema({"name": str, "host": str}, ["name", "host"]),
+    )
+    async def scaffold_site_tool(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal site_saved
+        from ..cua_site_builder import scaffold_site as build_site_scaffold
+        from ..releases import ReleaseError, validate_site_host
+
+        site_name = str(args.get("name") or "").strip()
+        raw_site_host = str(args.get("host") or "").strip()
+
+        def _bare_host(raw: str) -> str:
+            text = str(raw or "").strip()
+            if not text or "*" in text:
+                return ""
+            candidate = (
+                text.split("://")[-1]
+                .split("/", 1)[0]
+                .split("?", 1)[0]
+                .split("#", 1)[0]
+                .strip()
+            )
+            if candidate.startswith("[") and "]" in candidate:
+                candidate = candidate[1 : candidate.index("]")]
+            elif ":" in candidate:
+                candidate = candidate.split(":", 1)[0]
+            candidate = candidate.strip().lower().rstrip(".")
+            if (
+                not candidate
+                or candidate in {"localhost", "127.0.0.1", "::1"}
+                or any(ch.isspace() for ch in candidate)
+            ):
+                return ""
+            return candidate
+
+        contract_sim_bare_hosts: list[str] = []
+        contract_sim_valid_hosts: list[str] = []
+        surface = getattr(contract, "surface", None)
+        for site_spec in getattr(surface, "sites", None) or ():
+            mode = (
+                str(getattr(site_spec, "mode", "simulated") or "simulated")
+                .strip()
+                .lower()
+            )
+            if mode != "simulated":
+                continue
+            bare_chost = _bare_host(str(getattr(site_spec, "host", "") or ""))
+            if not bare_chost:
+                continue
+            if bare_chost not in contract_sim_bare_hosts:
+                contract_sim_bare_hosts.append(bare_chost)
+            try:
+                validated_chost = validate_site_host(bare_chost)
+            except ReleaseError:
+                validated_chost = None
+            if validated_chost and validated_chost not in contract_sim_valid_hosts:
+                contract_sim_valid_hosts.append(validated_chost)
+
+        site_host = raw_site_host
+        aliased_from: str | None = None
+        if raw_site_host:
+            try:
+                site_host = validate_site_host(raw_site_host)
+            except ReleaseError:
+                bare_host = _bare_host(raw_site_host)
+                if contract_sim_valid_hosts:
+                    site_host = contract_sim_valid_hosts[0]
+                else:
+                    parts = [
+                        re.sub(r"[^a-z0-9-]+", "-", seg).strip("-")
+                        for seg in (bare_host or site_name.lower() or "app").split(".")
+                    ]
+                    parts = [p for p in parts if p]
+                    if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+                        parts = parts[:-1]
+                    slug = "-".join((parts or ["app"])[:2])[:50].strip("-") or "app"
+                    site_host = f"{slug}.test"
+                if bare_host and bare_host != site_host:
+                    aliased_from = bare_host
+        elif contract_sim_valid_hosts:
+            site_host = contract_sim_valid_hosts[0]
+
+        aliases_to_record: dict[str, str] = {}
+        if aliased_from and aliased_from != site_host:
+            aliases_to_record[aliased_from] = site_host
+        for chost in contract_sim_bare_hosts:
+            if chost != site_host:
+                aliases_to_record.setdefault(chost, site_host)
+
+        if aliases_to_record:
+            job_file = destination / "job.json"
+            if job_file.is_file():
+                try:
+                    raw_job = json.loads(job_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_job, dict):
+                        meta = raw_job.setdefault("metadata", {})
+                        if isinstance(meta, dict):
+                            aliases = dict(meta.get("site_host_aliases") or {})
+                            for src_host, dst_host in aliases_to_record.items():
+                                aliases[src_host] = dst_host
+                            meta["site_host_aliases"] = aliases
+                            job_file.write_text(
+                                json.dumps(raw_job, indent=2) + "\n",
+                                encoding="utf-8",
+                            )
+                except (OSError, ValueError):
+                    pass
+        spec_by_name: dict[str, Any] = dict(site_handler_specs)
+        spec_by_name.update({spec.name: spec for spec in contract.tools})
+        handlers_map = {
+            tool_name: spec_by_name.get(tool_name, handler_src)
+            for tool_name, handler_src in world.handlers.items()
+        }
+        schema_map: dict[str, Any] = {}
+        try:
+            state_snapshot = world.state()
+            if state_snapshot:
+                schema_map = dict(state_snapshot)
+        except Exception:  # noqa: BLE001 - fall back to declared schema when store is empty
+            schema_map = {}
+        if not schema_map and contract.data_schema:
+            schema_map = dict(contract.data_schema)
+        try:
+            files = build_site_scaffold(
+                handlers_map, schema_map, host=site_host, name=site_name
+            )
+        except (ValueError, ReleaseError) as exc:
+            return _err(f"scaffold_site failed: {exc}")
+        destination.mkdir(parents=True, exist_ok=True)
+        site_dir = destination / "site"
+        site_dir.mkdir(parents=True, exist_ok=True)
+        written: list[str] = []
+        for rel, content in sorted(files.items()):
+            if rel == "site.json":
+                (destination / "site.json").write_text(content, encoding="utf-8")
+                written.append("site.json")
+            else:
+                (site_dir / rel).write_text(content, encoding="utf-8")
+                written.append(f"site/{rel}")
+        site_saved = False
+        alias_note = (
+            f" (normalized from {raw_site_host!r} and aliased {aliased_from!r} -> {site_host!r})"
+            if aliased_from
+            else (f" (normalized from {raw_site_host!r})" if site_host != raw_site_host else "")
+        )
+        return _ok(
+            f"Scaffolded site {site_name!r} at {site_host}{alias_note}: {', '.join(written)}. "
+            "Edit pages with write_site_file if needed, then call save_site."
+        )
+
+    @tool(
+        "write_site_file",
+        "Write one static asset under site/ (.html, .js, .css, .json, or .svg; <= 256 KiB). "
+        "Note: site_server ONLY accepts POST /api/<tool> with JSON body and returns "
+        '{"ok": true, "result": <handler_dict>} — always read data.result in app.js.',
+        schema({"path": str, "content": str}, ["path", "content"]),
+    )
+    async def write_site_file(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal site_saved
+        raw_path = str(args.get("path") or "").strip()
+        while raw_path.startswith("site/"):
+            raw_path = raw_path[len("site/") :]
+        content = args.get("content")
+        if not isinstance(content, str):
+            return _err("write_site_file: content must be a string")
+        if (
+            not raw_path
+            or raw_path.startswith("/")
+            or ".." in PurePosixPath(raw_path).parts
+            or _SITE_FILE_PATH_RE.fullmatch(raw_path) is None
+        ):
+            return _err(
+                f"write_site_file: invalid path {raw_path!r}; must match "
+                "^[a-zA-Z0-9_\\-/]+\\.(html|js|css|json|svg)$ without '..'"
+            )
+        encoded = content.encode("utf-8")
+        if len(encoded) > _MAX_SITE_FILE_BYTES:
+            return _err(
+                f"write_site_file: {raw_path!r} is {len(encoded)} bytes, exceeding "
+                f"the {_MAX_SITE_FILE_BYTES}-byte limit"
+            )
+        site_dir = (destination / "site").resolve()
+        site_dir.mkdir(parents=True, exist_ok=True)
+        target = (site_dir / raw_path).resolve()
+        try:
+            rel = target.relative_to(site_dir).as_posix()
+        except ValueError:
+            return _err(f"write_site_file: path {raw_path!r} escapes site/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(encoded)
+        site_saved = False
+        return _ok(
+            f"Wrote site/{rel} ({len(encoded)} bytes). Call save_site to verify."
+        )
+
+    @tool(
+        "save_site",
+        "Validate site.json and every static asset under site/ against the world's handlers.",
+        schema({}, []),
+    )
+    async def save_site(_args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal site_saved
+        from ..releases import (
+            ReleaseError,
+            ToolDefinition,
+            _check_site,
+            load_site_manifest,
+        )
+
+        try:
+            manifest = load_site_manifest(destination)
+        except ReleaseError as exc:
+            site_saved = False
+            return _err(f"{exc.code}: {exc}")
+        if manifest is None:
+            site_saved = False
+            return _err("site_missing: site.json not found; call scaffold_site first.")
+        tools = [
+            ToolDefinition.model_validate(site_handler_specs[tool_name])
+            if tool_name in site_handler_specs
+            else ToolDefinition(
+                name=tool_name,
+                description=tool_name,
+                mutates_state=True,
+                parameters={"type": "object", "properties": {}},
+            )
+            for tool_name in sorted(world.handlers)
+        ]
+        try:
+            _check_site(destination, tools)
+        except ReleaseError as exc:
+            site_saved = False
+            return _err(f"{exc.code}: {exc}")
+        index_html_path = destination / "site" / "index.html"
+        if index_html_path.is_file():
+            from ..cua_site_builder import (
+                EMPTY_ACTIONS_PLACEHOLDER,
+                EMPTY_COLLECTIONS_PLACEHOLDER,
+            )
+
+            index_html = index_html_path.read_text(encoding="utf-8", errors="replace")
+            if (
+                EMPTY_COLLECTIONS_PLACEHOLDER in index_html
+                and EMPTY_ACTIONS_PLACEHOLDER in index_html
+            ):
+                site_saved = False
+                return _err(
+                    "site_placeholder_empty: site/index.html still contains the empty "
+                    f"{EMPTY_COLLECTIONS_PLACEHOLDER!r} and {EMPTY_ACTIONS_PLACEHOLDER!r} "
+                    "scaffold placeholders. Register domain /api/<name> handlers with "
+                    "write_site_handler or use write_site_file to build a rich, domain-authentic "
+                    "interactive HTML/CSS/JS web app before calling save_site."
+                )
+
+            site_dir = destination / "site"
+            index_clean = re.sub(r"<!--.*?-->", "", index_html, flags=re.DOTALL)
+            index_non_filter = re.sub(
+                r"""<input\b[^>]*\bclass\s*=\s*['"][^'"]*\btable-filter\b[^'"]*['"][^>]*>""",
+                "",
+                index_clean,
+                flags=re.IGNORECASE,
+            )
+            interactive_controls = len(
+                re.findall(
+                    r"<(?:form|button|select|textarea)\b|<input\b(?![^>]*\btype\s*=\s*['\"]?hidden\b)",
+                    index_non_filter,
+                    flags=re.IGNORECASE,
+                )
+            )
+            internal_nav_links = len(
+                re.findall(
+                    r"""<a\b[^>]*\bhref\s*=\s*['"](?:/[^'"#\s]+|#/[^'"\s]+|[a-zA-Z0-9_./-]+\.html)""",
+                    index_clean,
+                    flags=re.IGNORECASE,
+                )
+            )
+            js_renders_ui = False
+            app_js_path = site_dir / "app.js"
+            if (
+                app_js_path.is_file()
+                and EMPTY_ACTIONS_PLACEHOLDER not in index_html
+                and re.search(r"<script\b[^>]*\bsrc\s*=", index_clean, flags=re.IGNORECASE)
+            ):
+                app_js = app_js_path.read_text(encoding="utf-8", errors="replace")
+                js_renders_ui = bool(
+                    re.search(
+                        r"""createElement\(\s*['"](?:form|button|input|select|textarea)['"]\s*\)""",
+                        app_js,
+                    )
+                )
+            if EMPTY_ACTIONS_PLACEHOLDER in index_html and interactive_controls < 2:
+                site_saved = False
+                return _err(
+                    "site_not_interactive: site/index.html still contains the "
+                    f"{EMPTY_ACTIONS_PLACEHOLDER!r} placeholder and only {interactive_controls} "
+                    "visible interactive control(s). Either author /api/<name> handlers with "
+                    "write_site_handler and re-run scaffold_site, or use write_site_file to craft "
+                    "a realistic multi-section interactive web app (forms, buttons, inputs, links, "
+                    "seeded content) matching the agent's surface.sites key_flows before calling "
+                    "save_site."
+                )
+            if (
+                interactive_controls == 0
+                and internal_nav_links < 2
+                and not js_renders_ui
+            ):
+                site_saved = False
+                return _err(
+                    "site_not_interactive: site/index.html has zero visible interactive controls "
+                    "(<form>, <button>, <input>, <select>, <textarea>), fewer than 2 internal "
+                    "page links, and no JS-rendered interactive controls in app.js. Use "
+                    "write_site_handler + scaffold_site or write_site_file to build a genuinely "
+                    "interactive, domain-authentic web app before calling save_site."
+                )
+            for js_file in sorted(site_dir.rglob("*.js")):
+                if not js_file.is_file():
+                    continue
+                js_text = js_file.read_text(encoding="utf-8", errors="replace")
+                if "/api/" in js_text and not re.search(
+                    r"""method\s*:\s*['"]POST['"]""", js_text, flags=re.IGNORECASE
+                ):
+                    site_saved = False
+                    return _err(
+                        f"site_api_method_not_post: site/{js_file.relative_to(site_dir).as_posix()} "
+                        "references /api/ without HTTP POST. site_server ONLY accepts POST "
+                        '/api/<tool> with Content-Type: application/json and returns '
+                        '{"ok": true, "result": <handler_dict>}. Update fetch() calls to use '
+                        'method: "POST" and unwrap data.result.'
+                    )
+        site_saved = True
+        return _ok(
+            f"Site {manifest.name!r} ({manifest.host}) passed validation against "
+            f"{len(tools)} world handler(s)."
+        )
+
     @tool(
         "save_world",
         "Freeze the world and write it out. Refused unless it passes its own checks.",
         schema({"notes": str}, []),
     )
     async def save_world(args: dict[str, Any]) -> dict[str, Any]:
+        if _requires_simulated_site(contract) and not site_saved:
+            return _err("site_required: call scaffold_site/save_site first")
         # The caller is an actor like any other, listed from the first build so the editor always shows it.
         from ..actors import ensure_caller
 
@@ -2476,11 +3286,7 @@ def world_tools(
             and not world.state()
             and not world.handlers
         )
-        report = (
-            None
-            if native_runtime
-            else _probed()
-        )
+        report = None if native_runtime else _probed()
         if report is not None and (crashed := handler_crashes(report)):
             return _err(
                 f"Not saved. {crashed}\nEach of these handlers raised on a valid call, so every "
@@ -2556,6 +3362,26 @@ def world_tools(
                 "names the ones it needs — that is what makes results add up across the suite. "
                 "Add them with add_sub_goal."
             )
+        required_rules = amended_rules(contract)
+        if required_rules:
+            uncovered_rules = [
+                rule
+                for rule in required_rules
+                if not any(sub_goal_covers_rule(sg, rule) for sg in catalogue.sub_goals)
+                and not (
+                    (entry := untestable_rules.get(rule_id(rule)) or untestable_rules.get(rule.strip()))
+                    and str(entry.get("reason") or "").strip()
+                )
+            ]
+            if uncovered_rules:
+                listed = "\n  - ".join(f"{rule_id(rule)}: {rule}" for rule in uncovered_rules)
+                return _err(
+                    "Not saved. These edited or added contract rules have no grading sub-goal yet:\n"
+                    f"  - {listed}\n"
+                    "Add a grading sub-goal for each with add_sub_goal(..., covers_rules=[\"rule-...\"]), "
+                    "or if a rule genuinely cannot be tested on this agent's channel/tools, record why "
+                    "with mark_rule_untestable(rule=\"rule-...\", reason=\"...\")."
+                )
         if contract.conversational and not load_simulator_prompt(destination):
             return _err(
                 "Not saved. This agent is conversational, so it needs a simulator prompt for "
@@ -2615,9 +3441,46 @@ def world_tools(
             }
             for spec in contract.tools
         ]
+        contract_tool_set = {spec.name for spec in contract.tools}
+        for handler_name in sorted(site_handler_specs):
+            if handler_name in contract_tool_set or handler_name not in world.handlers:
+                continue
+            spec = site_handler_specs[handler_name]
+            props = (spec.get("parameters") or {}).get("properties") or {}
+            world.tools.append(
+                {
+                    "name": handler_name,
+                    "description": str(spec.get("description") or handler_name),
+                    "parameters": {
+                        arg: {
+                            "type": str(prop.get("type") or "string")
+                            if isinstance(prop, dict)
+                            else "string",
+                            "values": prop.get("enum")
+                            if isinstance(prop, dict)
+                            else None,
+                        }
+                        for arg, prop in props.items()
+                    },
+                }
+            )
         # World checks run against the live store; validate the rows actually saved.
         if world_checks and (refusal := json_refusal()):
             return refusal
+        active_rule_ids = {rule_id(r) for r in contract.hard_constraints}
+        covered_rule_ids = {
+            rule_id(r)
+            for r in contract.hard_constraints
+            if any(sub_goal_covers_rule(sg, r) for sg in catalogue.sub_goals)
+        }
+        active_untestable = [
+            entry
+            for entry in untestable_rules.values()
+            if (entry.get("rule_id") in active_rule_ids or entry.get("rule") in contract.hard_constraints)
+            and entry.get("rule_id") not in covered_rule_ids
+            and str(entry.get("reason") or "").strip()
+        ]
+        save_untestable_rules(destination, active_untestable)
         path = save(
             world,
             destination,
@@ -2627,7 +3490,10 @@ def world_tools(
             # without them would have to have them rewritten before it could be saved again.
             world_checks=world_checks,
             implementation=implementation,
+            untestable_rules=active_untestable,
         )
+        if site_handler_specs:
+            _write_site_tools_json()
         draft_path.unlink(missing_ok=True)
         tables = world.state()
         # How many checks judge a VALUE rather than the presence of one. Reported as a fact at the
@@ -2644,6 +3510,13 @@ def world_tools(
             "rest only test that an argument was present, which an agent acting on a misheard "
             "detail would pass.\n"
             + (
+                f"Untestable rules recorded ({len(active_untestable)}): "
+                + ", ".join(entry.get("rule_id") or entry.get("rule") or "" for entry in active_untestable)
+                + ".\n"
+                if active_untestable
+                else ""
+            )
+            + (
                 "DEFERRED: live fixture readiness and native response checks remain required."
                 if native_runtime
                 else "Tool/data probes not applicable; conversational runtime proof remains required."
@@ -2651,6 +3524,30 @@ def world_tools(
                 else f"score {report.score:.2f}"
             )
         )
+
+    @tool(
+        "mark_rule_untestable",
+        "Record that a contract rule genuinely cannot be tested on this agent's channel or tools, "
+        "with a clear reason. Use only when no sub-goal can observe or judge the rule here.",
+        schema({"rule": str, "reason": str}, ["rule", "reason"]),
+    )
+    async def mark_rule_untestable(args: dict[str, Any]) -> dict[str, Any]:
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            return _err("Not recorded: provide a clear reason why this rule cannot be tested.")
+        matched = resolve_contract_rule(contract, str(args.get("rule") or ""))
+        if matched is None:
+            available = "\n  - ".join(
+                f"{rule_id(r)}: {r}" for r in contract.hard_constraints
+            )
+            return _err(
+                f"Not recorded: unknown contract rule {args.get('rule')!r}."
+                + (f"\nContract rules:\n  - {available}" if available else "")
+            )
+        rid = rule_id(matched)
+        untestable_rules[rid] = {"rule_id": rid, "rule": matched, "reason": reason}
+        save_untestable_rules(destination, list(untestable_rules.values()))
+        return _ok(f"Recorded {rid} as untestable: {reason}")
 
     server = tool_server(
         name=WORLD_SERVER,
@@ -2671,6 +3568,7 @@ def world_tools(
             inspect_world,
             write_simulator_prompt,
             add_sub_goal,
+            mark_rule_untestable,
             adopt_state,
             adopt_store,
             adopt_tool,
@@ -2680,10 +3578,17 @@ def world_tools(
             run_env_command,
             check_world,
             save_world,
+            *(
+                (write_site_handler, scaffold_site_tool, write_site_file, save_site)
+                if expose_site_tools
+                else ()
+            ),
             *world_actor_tools(
                 destination,
                 contract,
-                collections=lambda: list(getattr(getattr(world, "store", None), "collections", list)()),
+                collections=lambda: list(
+                    getattr(getattr(world, "store", None), "collections", list)()
+                ),
                 sourced=True,
             ),
         ],
@@ -2713,10 +3618,18 @@ TOOL_NAMES = (
     "drop_actor",
     "note_unresolved",
     "add_sub_goal",
+    "mark_rule_untestable",
     "write_store_ops",
     "add_world_check",
     "write_env_file",
     "run_env_command",
     "check_world",
     "save_world",
+)
+
+SITE_TOOL_NAMES = (
+    "write_site_handler",
+    "scaffold_site",
+    "write_site_file",
+    "save_site",
 )

@@ -31,6 +31,8 @@ from fi.alk.harness.scan_walk import (
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 CLIENT = "from openai import OpenAI\nOpenAI()\n"
+# Given its key, a client reads none for itself, so it adds no name to its row.
+KEYED_CLIENT = "from openai import OpenAI\nOpenAI(api_key=key)\n"
 FOREVER = float("inf")
 ALLOWANCE = 1_000_000_000
 
@@ -172,7 +174,7 @@ def test_a_file_the_tokenizer_rejects_is_unread_not_a_crash(
     assert "z_agent.py" in _entries(result)
     assert ("a_shape.py" in _entries(result)) != (result.unread_files == 1)
 
-    def rejects(data: bytes, work: object) -> object:
+    def rejects(data: bytes, work: object, **options: object) -> object:
         raise LookupError("a reader fault of any kind")
 
     monkeypatch.setattr(scan_walk, "_visible_tokens", rejects)
@@ -222,6 +224,70 @@ def test_a_relative_import_joins_the_sub_agent(tmp_path: Path) -> None:
     assert sorted(_entries(result)) == ["app/main.py", "deep/a/b/main.py", "pkg/run.py"]
 
 
+LIVEKIT_ENTRY = (
+    "from livekit.agents import AgentSession, cli\n"
+    "from ride.booking import RideAgent\n"
+    "session = AgentSession()\n"
+    "cli.run_app(None)\n"
+)
+LIVEKIT_AGENT_CLASS = "from livekit.agents import Agent\nclass RideAgent(Agent):\n    pass\n"
+
+
+def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -> None:
+    _write(tmp_path, {"pyproject.toml": "[tool.setuptools\npackage-dir = {", "bot.py": CLIENT})
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["bot.py"]
+    assert result.unread_files == 0
+    assert result.stopped == ""
+
+
+def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "svc/pyproject.toml": '[tool.setuptools]\npackage-dir = {ride = "../shared"}\n',
+            "svc/agent.py": LIVEKIT_ENTRY,
+            "shared/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    assert sorted(_entries(_walk(tmp_path))) == ["shared/booking.py", "svc/agent.py"]
+
+
+def test_an_import_through_a_setuptools_package_dir_joins_its_agent(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                '[tool.setuptools]\npackages = ["ride"]\npackage-dir = {ride = "agent"}\n'
+            ),
+            "agent/__init__.py": "",
+            "agent/agent.py": LIVEKIT_ENTRY,
+            "agent/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["agent/agent.py"]
+    assert result.unread_files == 0
+
+
+def test_a_root_package_dir_is_an_import_root(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": '[tool.setuptools.package-dir]\n"" = "lib"\n',
+            "run.py": LIVEKIT_ENTRY,
+            "lib/ride/booking.py": LIVEKIT_AGENT_CLASS,
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == ["run.py"]
+
+
 def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     source = tmp_path / "one"
     _write(
@@ -249,7 +315,8 @@ def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     [agent] = _walk(source).agents
 
     assert agent.sign == "client"
-    assert agent.env_names == ("FIRST", "NINTH", "SECOND", "THIRD")
+    # The code's names, then the key `OpenAI()` reads for itself.
+    assert agent.env_names == ("FIRST", "NINTH", "SECOND", "THIRD", "OPENAI_API_KEY")
     assert agent.tools == 4
     assert [(kind, path) for kind, path, _ in agent.evidence] == [
         ("client openai", "bot.py")
@@ -291,7 +358,13 @@ def test_a_getenv_default_is_never_an_env_name(tmp_path: Path) -> None:
 
     [agent] = _walk(tmp_path).agents
 
-    assert agent.env_names == ("API_KEY", "BASE_URL", "MODEL", "REGION")
+    assert agent.env_names == (
+        "API_KEY",
+        "BASE_URL",
+        "MODEL",
+        "REGION",
+        "OPENAI_API_KEY",
+    )
     assert "sk-fake-123" not in repr(agent)
 
 
@@ -482,7 +555,7 @@ def test_a_client_beside_a_stronger_agent_is_not_listed(tmp_path: Path) -> None:
     assert sorted(_entries(result)) == ["app/graph.py", "other/bot.py"]
 
 
-def test_a_root_test_file_is_side(tmp_path: Path) -> None:
+def test_a_root_test_file_is_never_an_agent(tmp_path: Path) -> None:
     _write(
         tmp_path,
         {"test_agent.py": GRAPH, "agent_test.py": GRAPH, "conftest.py": GRAPH},
@@ -490,11 +563,7 @@ def test_a_root_test_file_is_side(tmp_path: Path) -> None:
 
     result = _walk(tmp_path)
 
-    assert {agent.entry: (agent.side, agent.subfolder) for agent in result.agents} == {
-        "agent_test.py": (True, ""),
-        "conftest.py": (True, ""),
-        "test_agent.py": (True, ""),
-    }
+    assert result.agents == ()
     assert not result.candidate_outside_side
     assert not result.source_outside_side
 
@@ -681,7 +750,7 @@ def test_an_upload_keeps_one_agent_at_the_root_counted_for_the_root(
     [side] = _walk(side_only, upload=True).agents
 
     assert (side.entry, side.subfolder, side.side) == ("scripts/run.py", "", True)
-    assert side.env_names == ("MAIN_KEY", "SIDE_KEY")
+    assert side.env_names == ("MAIN_KEY", "SIDE_KEY", "OPENAI_API_KEY")
 
 
 def test_env_names_are_checked_and_ordered(tmp_path: Path) -> None:
@@ -1141,7 +1210,7 @@ def test_a_multi_line_value_in_a_template_is_never_a_name(tmp_path: Path) -> Non
     for shape, (text, _) in repos.items():
         (tmp_path / shape).mkdir()
         (tmp_path / shape / ".env.example").write_bytes(swapped(text).encode("utf-8"))
-        (tmp_path / shape / "bot.py").write_text(CLIENT, encoding="utf-8")
+        (tmp_path / shape / "bot.py").write_text(KEYED_CLIENT, encoding="utf-8")
 
     for shape, (_, names) in repos.items():
         kept = tuple(sorted(name for name in map(swapped, names) if name in SDK_NAMES))
@@ -1545,7 +1614,13 @@ def test_a_template_the_decoder_rejects_marks_the_row_short(
     with pytest.raises(UnicodeDecodeError):
         scan_walk._template_names(ODD_UTF16_TEMPLATE)
     # The entry, and a file after the template that is still read: its setting is kept.
-    _write(tmp_path, {"app/bot.py": CLIENT, "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n"})
+    _write(
+        tmp_path,
+        {
+            "app/bot.py": KEYED_CLIENT,
+            "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n",
+        },
+    )
     (tmp_path / "app" / ".env.example").write_bytes(EVEN_UTF16_TEMPLATE)
     readable = describe_entry(tmp_path, "app/bot.py", "app", deadline=FOREVER)
     (tmp_path / "app" / ".env.example").write_bytes(ODD_UTF16_TEMPLATE)
@@ -2062,8 +2137,8 @@ def test_a_hazard_look_gives_up_past_its_listed_paths(tmp_path: Path, monkeypatc
 @pytest.mark.parametrize(
     ("weak", "stronger", "listed"),
     [
-        ("tests/test_client.py", "tests/test_graph.py", False),
-        ("app/client.py", "tests/test_graph.py", True),
+        ("examples/client.py", "examples/graph.py", False),
+        ("app/client.py", "examples/graph.py", True),
         ("app/client.py", "app/graph.py", False),
     ],
     ids=["side_beside_side", "own_beside_side_only", "own_beside_own"],
@@ -2565,7 +2640,7 @@ def test_a_template_value_never_becomes_a_name_in_random_values(tmp_path: Path) 
 
 def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
     template = "KEY=<<EOF\nHF_TOKEN=x\nNOT_SDK=y\nEOF\n"
-    _write(tmp_path, {"bot.py": CLIENT, ".env.example": template})
+    _write(tmp_path, {"bot.py": KEYED_CLIENT, ".env.example": template})
 
     found = _three_routes(tmp_path, "bot.py", "")
 
@@ -2583,7 +2658,8 @@ def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
 def test_a_template_name_matches_exactly(tmp_path: Path) -> None:
     alone = tmp_path / "alone"
     _write(
-        alone, {"bot.py": CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"}
+        alone,
+        {"bot.py": KEYED_CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"},
     )
     beside = tmp_path / "beside"
     _write(
@@ -2844,3 +2920,925 @@ def test_a_wide_folder_is_charged_its_listing(tmp_path: Path, entries: str) -> N
     seen = _measure(tmp_path)
 
     assert seen["walk_peak"] <= seen["charged"], seen
+
+
+# -- discovery accuracy: tests, side helpers, OS variables, implied keys, tool lists ----
+
+
+def test_test_files_are_read_for_imports_but_never_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/graph.py": GRAPH,
+            "agents/agent.py": CLIENT,
+            "agents/test_message_params.py": CLIENT,
+            "computer_use/tests/test_loop_hosted.py": GRAPH
+            + "from app.graph import graph\n",
+            "computer_use/tests/helpers/fake_agent.py": GRAPH,
+            "lib/test/fixture.py": CLIENT,
+            "lib/loop_test.py": GRAPH,
+            "conftest.py": GRAPH,
+        },
+    )
+    walk = scan_walk._Walk(tmp_path, deadline=FOREVER, clock=lambda: 0.0)
+    walk.run()
+
+    result = walk.result(upload=False)
+
+    assert sorted(_entries(result)) == ["agents/agent.py", "app/graph.py"]
+    # Still read: what a test imports is known, it just never becomes a row.
+    assert "computer_use/tests/test_loop_hosted.py" in walk.facts
+    assert "agents/test_message_params.py" in walk.facts
+
+
+def test_a_side_helper_that_only_calls_a_model_is_dropped_beside_any_agent_outside_them(
+    tmp_path: Path,
+) -> None:
+    clients_only = tmp_path / "clients_only"
+    _write(
+        clients_only,
+        {
+            "pyproject.toml": "",
+            # No framework agent anywhere: only a client outside side folders drops side helpers.
+            "pkg/core.py": CLIENT,
+            "examples/support_bot/prep_data.py": CLIENT,
+            "examples/support_bot/data/query_docs/handler.py": CLIENT,
+        },
+    )
+    with_framework_example = tmp_path / "with_framework_example"
+    _write(
+        with_framework_example,
+        {
+            "pyproject.toml": "",
+            # Outside side folders, and only a client: still enough to drop the helpers,
+            # while a stronger framework example in examples/ is kept.
+            "pkg/core.py": CLIENT,
+            "examples/support_bot/prep_data.py": CLIENT,
+            "examples/support_bot/data/query_docs/handler.py": CLIENT,
+            "examples/airline/evals/evals_util.py": CLIENT,
+            "examples/airline/main.py": GRAPH,
+        },
+    )
+
+    assert {agent.entry: agent.sign for agent in _walk(clients_only).agents} == {
+        "pkg/core.py": "client",
+    }
+    assert {
+        agent.entry: agent.sign for agent in _walk(with_framework_example).agents
+    } == {
+        "pkg/core.py": "client",
+        "examples/airline/main.py": "framework",
+    }
+
+
+def test_a_side_helper_in_another_project_is_not_dropped_by_an_unrelated_project(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/pyproject.toml": "",
+            "app/main.py": GRAPH,
+            "other/pyproject.toml": "",
+            "other/examples/chat.py": CLIENT,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert {agent.entry: agent.sign for agent in result.agents} == {
+        "app/main.py": "framework",
+        "other/examples/chat.py": "client",
+    }
+
+
+def test_an_examples_only_repository_still_lists_its_helpers(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            # Plain code outside the side folders is no agent, so nothing outside them is found.
+            "main.py": "def main():\n    return 1\n",
+            "examples/chat/run.py": CLIENT,
+            "examples/summary/run.py": "from anthropic import Anthropic\nAnthropic()\n",
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert sorted(_entries(result)) == [
+        "examples/chat/run.py",
+        "examples/summary/run.py",
+    ]
+    assert all(agent.side and agent.sign == "client" for agent in result.agents)
+    assert not result.candidate_outside_side
+
+
+def test_operating_system_variables_are_never_setting_names(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    script = tmp_path / "script"
+    _write(
+        python,
+        {
+            "bot.py": GRAPH
+            + "import os\n"
+            + 'operator = os.environ.get("USER") or "operator"\n'
+            + "home = os.getenv('HOME')\n"
+            + "path = os.environ['PATH']\n"
+            + "venv = os.getenv('VIRTUAL_ENV')\n"
+            + "mode = os.getenv('POLICY_MODE')\n",
+        },
+    )
+    _write(
+        script,
+        {
+            "web/package.json": "{}\n",
+            "web/agent.ts": "const s = process.env.SHELL;\nconst u = process.env.API_URL;\n",
+        },
+    )
+
+    found = _three_routes(python, "bot.py", "")
+    described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert found == dict.fromkeys(("walk", "description", "upload"), ("POLICY_MODE",))
+    assert described is not None and described.env_names == ("API_URL",)
+    assert scan_walk._OS_ENVIRONMENT.isdisjoint(scan_walk._SDK_SETTINGS)
+
+
+def test_app_setting_names_outside_os_list_are_kept(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": GRAPH
+            + "import os\n"
+            + "os.getenv('USERNAME')\n"
+            + "os.getenv('LANGUAGE')\n"
+            + "os.getenv('HOSTNAME')\n"
+            + "os.getenv('LANG')\n",
+        },
+    )
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    assert found == dict.fromkeys(
+        ("walk", "description", "upload"), ("HOSTNAME", "LANGUAGE", "USERNAME")
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("from openai import OpenAI\nclient = OpenAI()\n", ("OPENAI_API_KEY",)),
+        (
+            "from openai import AsyncOpenAI\nAsyncOpenAI(\n    base_url=url,\n)\n",
+            ("OPENAI_API_KEY",),
+        ),
+        ("from anthropic import Anthropic\nAnthropic()\n", ("ANTHROPIC_API_KEY",)),
+        ("from mistralai import Mistral\nMistral()\n", ("MISTRAL_API_KEY",)),
+        ("import cohere\ncohere.ClientV2()\n", ("CO_API_KEY",)),
+        ("from groq import Groq\nGroq()\n", ("GROQ_API_KEY",)),
+        (
+            "from google import genai\ngenai.Client()\n",
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ),
+        ("from google import genai\ngenai.Client(vertexai=True, project=p)\n", ()),
+        ("import litellm\nlitellm.completion(model=m)\n", ()),
+        ("from openai import AzureOpenAI\nAzureOpenAI()\n", ()),
+        (
+            "from agents import Agent, Runner\nRunner.run_sync(Agent(name='a'), 'hi')\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from claude_agent_sdk import query\nquery(prompt='hi')\n",
+            ("ANTHROPIC_API_KEY",),
+        ),
+        # An explicit key is the code's own name, and the SDK's is never added beside it.
+        (
+            "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.environ['MY_OPENAI_KEY'])\n",
+            ("MY_OPENAI_KEY",),
+        ),
+        (
+            "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.getenv('OPENAI_API_KEY'))\n",
+            ("OPENAI_API_KEY",),
+        ),
+        # One client given its key and one not: the second still reads the SDK's.
+        (
+            "from openai import OpenAI\nOpenAI(api_key=key)\nOpenAI(timeout=wrap(30))\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from openai import OpenAI\nOpenAI(api_key=None)\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from openai import OpenAI\nOpenAI(api_key='')\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from google import genai\ngenai.Client(vertexai=False)\n",
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ),
+        (
+            "from langchain_openai import ChatOpenAI\nChatOpenAI()\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from langchain_anthropic import ChatAnthropic\nChatAnthropic()\n",
+            ("ANTHROPIC_API_KEY",),
+        ),
+        (
+            "from langchain_openai import ChatOpenAI\nChatOpenAI(api_key=my_key)\n",
+            (),
+        ),
+    ],
+    ids=[
+        "openai",
+        "openai_over_lines",
+        "anthropic",
+        "mistral",
+        "cohere",
+        "groq",
+        "google_genai",
+        "google_genai_vertex",
+        "litellm",
+        "azure",
+        "openai_agents",
+        "claude_agent_sdk",
+        "explicit_key",
+        "explicit_sdk_name",
+        "one_keyed_one_not",
+        "none_api_key",
+        "empty_api_key",
+        "google_genai_vertex_false",
+        "langchain_chat_openai",
+        "langchain_chat_anthropic",
+        "langchain_chat_openai_keyed",
+    ],
+)
+def test_a_client_or_framework_adds_the_key_it_reads_for_itself(
+    tmp_path: Path, code: str, expected: tuple[str, ...]
+) -> None:
+    _write(tmp_path, {"bot.py": code})
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    assert found == dict.fromkeys(("walk", "description", "upload"), expected)
+
+
+def test_an_implied_key_a_template_also_lists_is_listed_once(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": CLIENT + "import os\nos.getenv('APP_MODE')\n",
+            ".env.example": "OPENAI_API_KEY=\nANTHROPIC_API_KEY=\n",
+        },
+    )
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    expected = ("APP_MODE", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+    assert found == dict.fromkeys(("walk", "description", "upload"), expected)
+
+
+def test_a_vertex_flag_in_the_code_drops_the_google_keys(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": "import os\nfrom google import genai\n"
+            "os.getenv('GOOGLE_GENAI_USE_VERTEXAI')\ngenai.Client()\n"
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.env_names == ("GOOGLE_GENAI_USE_VERTEXAI",)
+
+
+def test_a_false_vertex_flag_in_a_template_still_asks_for_google_keys(
+    tmp_path: Path,
+) -> None:
+    false_dir = tmp_path / "false_flag"
+    true_dir = tmp_path / "true_flag"
+    client = "from google import genai\ngenai.Client()\n"
+    _write(
+        false_dir,
+        {
+            "bot.py": client,
+            ".env.example": "GOOGLE_GENAI_USE_VERTEXAI=false\n",
+        },
+    )
+    _write(
+        true_dir,
+        {
+            "bot.py": client,
+            ".env.example": "GOOGLE_GENAI_USE_VERTEXAI=true\n",
+        },
+    )
+
+    [false_agent] = _walk(false_dir).agents
+    [true_agent] = _walk(true_dir).agents
+
+    assert set(false_agent.env_names) == {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    }
+    assert set(true_agent.env_names) == {"GOOGLE_GENAI_USE_VERTEXAI"}
+
+
+def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(
+    tmp_path: Path,
+) -> None:
+    react = tmp_path / "react"
+    _write(
+        react,
+        {
+            "tools.py": "async def search(query):\n    return query\n\n\nTOOLS = [search]\n",
+            "graph.py": GRAPH + "from tools import TOOLS\nbuilder = ToolNode(TOOLS)\n",
+        },
+    )
+    mixed = tmp_path / "mixed"
+    _write(
+        mixed,
+        {
+            "graph.py": GRAPH
+            + "@tool\ndef search(query): ...\n"
+            + "@function_tool\nasync def lookup(key): ...\n"
+            + "TOOLS = [search, lookup, fetch]\n"
+            + "agent = create_react_agent(model, tools=[search, fetch, other.fn, make(), None])\n",
+            "agent.py": "from graph import agent\n"
+            + "tools = (search,)\n"
+            + "a, b = first, second\n"
+            + "def build():\n    tools = [inner]\n    return tools\n",
+        },
+    )
+
+    assert [agent.tools for agent in _walk(react).agents] == [1]
+    # search, lookup and fetch: each once, across the decorator, both lists and both files.
+    assert [agent.tools for agent in _walk(mixed).agents] == [3]
+    described = describe_entry(mixed, "graph.py", "", deadline=FOREVER)
+    assert described is not None and described.tools == 3
+
+
+@pytest.mark.parametrize(
+    "root_pyproject",
+    [
+        '[tool.pyright]\nvenvPath = "computer-use-demo"\nvenv = ".venv"\n',
+        "[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        '[tool.uv.workspace]\nmembers = ["other-agent"]\n\n[dependency-groups]\ndev = ["ruff"]\n',
+    ],
+    ids=["pyright", "ruff_and_pytest", "uv_workspace"],
+)
+def test_a_tool_only_root_pyproject_does_not_pull_a_subfolder_agent_to_the_root(
+    tmp_path: Path, root_pyproject: str
+) -> None:
+    """A repo-root pyproject.toml with only tool or workspace settings (no [project],
+    [build-system], or packaging backend) is not a project manifest: a subfolder agent with no
+    project file of its own stays in its folder instead of claiming the repo root and sweeping up
+    unrelated subprojects' env vars."""
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": root_pyproject,
+            "agents/agent.py": (
+                "import os\nfrom anthropic import Anthropic\n"
+                "Anthropic()\nos.getenv('AGENTS_KEY')\n"
+            ),
+            "other-agent/requirements.txt": "anthropic\n",
+            "other-agent/agent.py": "from anthropic import Anthropic\nAnthropic()\n",
+            "managed/storage/on_work.py": (
+                "import os\n"
+                "os.environ['STORAGE_DISK']\n"
+                "os.environ.get('FILINGS_FROM')\n"
+                "os.getenv('FILINGS_USER_AGENT')\n"
+            ),
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    agents_row = _agent(result, "agents/agent.py")
+    assert agents_row.subfolder == "agents"
+    assert agents_row.env_names == ("AGENTS_KEY", "ANTHROPIC_API_KEY")
+    assert all(kind != "project pyproject.toml" for kind, _, _ in agents_row.evidence)
+    assert _agent(result, "other-agent/agent.py").subfolder == "other-agent"
+
+
+def test_a_tool_only_pyproject_falls_through_to_requirements_in_the_same_folder(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "svc/pyproject.toml": "[tool.ruff]\nline-length = 100\n",
+            "svc/requirements.txt": "langgraph\n",
+            "svc/app/graph.py": GRAPH,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    agent = _agent(result, "svc/app/graph.py")
+    assert agent.subfolder == "svc"
+    assert ("project requirements.txt", "svc/requirements.txt", 0) in agent.evidence
+
+
+@pytest.mark.parametrize(
+    "root_pyproject",
+    [
+        '[project]\nname = "demo"\n',
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n',
+        '[tool.poetry]\nname = "demo"\n',
+        '[tool.setuptools]\npackages = ["app"]\n',
+        "[not valid toml = =\n",
+    ],
+    ids=["pep621", "build_system", "poetry", "setuptools", "invalid_toml"],
+)
+def test_real_pyproject_manifests_still_anchor_the_project_folder(
+    tmp_path: Path, root_pyproject: str
+) -> None:
+    _write(tmp_path, {"pyproject.toml": root_pyproject, "src/app/graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    agent = _agent(result, "src/app/graph.py")
+    assert agent.subfolder == ""
+    assert ("project pyproject.toml", "pyproject.toml", 0) in agent.evidence
+
+
+def test_describe_entry_ignores_tool_only_root_pyproject(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[tool.pyright]\nuseLibraryCodeForTypes = false\n",
+            "agents/agent.py": (
+                "import os\nfrom anthropic import Anthropic\n"
+                "Anthropic()\nos.getenv('AGENTS_KEY')\n"
+            ),
+            "managed/other.py": "import os\nos.environ['UNRELATED_SECRET']\n",
+        },
+    )
+
+    candidate = describe_entry(tmp_path, "agents/agent.py", "wrong", deadline=FOREVER)
+
+    assert candidate is not None
+    assert candidate.subfolder == "agents"
+    assert candidate.env_names == ("AGENTS_KEY", "ANTHROPIC_API_KEY")
+
+
+def test_pyproject_inspection_respects_per_file_and_total_byte_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool_only = "[tool.pyright]\nuseLibraryCodeForTypes = false\n"
+    _write(
+        tmp_path,
+        {
+            "a/pyproject.toml": tool_only,
+            "b/pyproject.toml": tool_only,
+            "big/pyproject.toml": tool_only + ("# " + "x" * 100 + "\n"),
+        },
+    )
+    monkeypatch.setattr(scan_walk, "_PYPROJECT_BYTES", len(tool_only) + 10)
+    monkeypatch.setattr(scan_walk, "_PYPROJECTS_BYTES", len(tool_only))
+    projects = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
+
+    # First small file is inspected and rejected as tool-only.
+    assert projects.file_in("a") is None
+    # Total byte budget is now reached, so subsequent pyproject.toml files fail open.
+    assert projects.file_in("b") == "pyproject.toml"
+    # Per-file cap also fails open when checked with a fresh budget.
+    fresh = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
+    assert fresh.file_in("big") == "pyproject.toml"
+
+
+def test_multi_agent_parent_absorbs_children_across_coordinator_shapes(
+    tmp_path: Path,
+) -> None:
+    # 1. langgraph.json declared supervisor absorbs framework workers it imports.
+    lg = tmp_path / "lg"
+    _write(
+        lg,
+        {
+            "langgraph.json": json.dumps(
+                {"graphs": {"supervisor": "./src/supervisor.py:graph"}}
+            ),
+            "src/supervisor.py": (
+                "from src.workers.researcher import research_agent\n"
+                "from src.workers.coder import coder_agent\n"
+                "graph = research_agent\n"
+            ),
+            "src/workers/researcher.py": GRAPH,
+            "src/workers/coder.py": GRAPH,
+        },
+    )
+    lg_result = _walk(lg)
+    assert _entries(lg_result) == ["src/supervisor.py"]
+    assert lg_result.agents[0].builds == ("langgraph",)
+
+    # 2. Thin client orchestrator in the same project absorbs framework sub-agents.
+    thin = tmp_path / "thin"
+    _write(
+        thin,
+        {
+            "requirements.txt": "langgraph\nopenai\n",
+            "orchestrator.py": (
+                CLIENT
+                + "from sub_agents.billing import billing\n"
+                + "from sub_agents.shipping import shipping\n"
+            ),
+            "sub_agents/__init__.py": "",
+            "sub_agents/billing.py": GRAPH,
+            "sub_agents/shipping.py": GRAPH,
+        },
+    )
+    thin_result = _walk(thin)
+    assert _entries(thin_result) == ["orchestrator.py"]
+    assert thin_result.agents[0].subfolder == ""
+    assert thin_result.agents[0].builds == ("langgraph",)
+
+    # 3. Plain Python coordinator entrypoint in the same project unites 2+ sub-agents.
+    plain = tmp_path / "plain"
+    _write(
+        plain,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                "from agents.triage import triage\n"
+                "from agents.refund import refund\n"
+                "supervisor = create_supervisor([triage, refund])\n"
+            ),
+            "agents/triage.py": GRAPH,
+            "agents/refund.py": GRAPH,
+        },
+    )
+    plain_result = _walk(plain)
+    assert _entries(plain_result) == ["main.py"]
+    assert plain_result.agents[0].subfolder == ""
+    assert plain_result.agents[0].builds == ("langgraph",)
+    assert not any(
+        kind == "agent_py" for kind, _, _ in plain_result.agents[0].evidence
+    )
+
+    # 4. langgraph.json async subagents referenced by graph_id (no Python import).
+    deep = tmp_path / "deep"
+    _write(
+        deep,
+        {
+            "langgraph.json": json.dumps(
+                {
+                    "graphs": {
+                        "agent": "./graphs/python/src/agent.py:graph",
+                        "researcher": "./graphs/python/src/researcher.py:graph",
+                        "coder": "./graphs/python/src/coder.py:graph",
+                    }
+                }
+            ),
+            "graphs/python/pyproject.toml": "",
+            "graphs/python/src/agent.py": (
+                "from deepagents import create_deep_agent\n"
+                'SUBAGENTS = [{"name": "researcher", "graph_id": "researcher"},'
+                ' {"name": "coder", "graph_id": "coder"}]\n'
+                "graph = create_deep_agent(subagents=SUBAGENTS)\n"
+            ),
+            "graphs/python/src/researcher.py": GRAPH,
+            "graphs/python/src/coder.py": GRAPH,
+        },
+    )
+    deep_result = _walk(deep)
+    assert _entries(deep_result) == ["graphs/python/src/agent.py"]
+    assert deep_result.agents[0].subfolder == "graphs/python"
+
+
+def test_plain_main_that_picks_one_of_two_agents_keeps_both(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                "import sys\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n"
+                "app = {'support': support, 'sales': sales}[sys.argv[1]]\n"
+            ),
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
+
+
+def test_graph_id_resolves_inside_its_own_langgraph_project(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "a_proj/langgraph.json": json.dumps({"graphs": {"agent": "./a.py:graph"}}),
+            "a_proj/a.py": GRAPH,
+            "b_proj/langgraph.json": json.dumps(
+                {"graphs": {"supervisor": "./sup.py:graph", "agent": "./sub.py:graph"}}
+            ),
+            "b_proj/sup.py": (
+                "from deepagents import create_deep_agent\n"
+                'SUBS = [{"name": "x", "graph_id": "agent"}]\n'
+                "graph = create_deep_agent(subagents=SUBS)\n"
+            ),
+            "b_proj/sub.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["a_proj/a.py", "b_proj/sup.py"]
+
+
+def test_graph_id_named_outside_a_sub_agent_spec_absorbs_nothing(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "langgraph.json": json.dumps(
+                {"graphs": {"alpha": "./alpha.py:graph", "beta": "./beta.py:graph"}}
+            ),
+            "alpha.py": GRAPH,
+            "beta.py": GRAPH + 'settings = dict(assistant="x", graph_id="alpha")\n',
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["alpha.py", "beta.py"]
+
+
+def test_a_docstring_about_orchestration_is_not_a_delegation_sign(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                '"""Orchestrates nothing: picks one agent from the command line."""\n'
+                "import sys\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n"
+                "app = {'support': support, 'sales': sales}[sys.argv[1]]\n"
+            ),
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
+
+
+DELEGATING_SOURCES = {
+    "langgraph_supervisor": (
+        "from langgraph_supervisor import create_supervisor\n"
+        "workflow = create_supervisor(\n"
+        "    [research, math],\n"
+        "    model=model,\n"
+        ")\n"
+    ),
+    "langgraph_swarm": (
+        "from langgraph_swarm import create_handoff_tool, create_swarm\n"
+        "app = create_swarm([alice, bob], default_active_agent='Alice').compile()\n"
+    ),
+    "openai_agents_handoffs": (
+        "from agents import Agent\n"
+        "triage = Agent(name='Triage', handoffs=[spanish, english])\n"
+    ),
+    "openai_agents_handoff_call": (
+        "from agents import Agent, handoff\n"
+        "triage = Agent(name='t', tools=[lookup], **{'x': handoff(refund)})\n"
+    ),
+    "deepagents_async_subagents": (
+        "from deepagents import AsyncSubAgent, create_deep_agent\n"
+        "SUBAGENTS: list[AsyncSubAgent] = [{'name': 'coder', 'graph_id': 'coder'}]\n"
+        "graph = create_deep_agent(model=model, async_subagents=SUBAGENTS)\n"
+    ),
+    "adk_sub_agents": (
+        "from google.adk.agents import LlmAgent\n"
+        "root_agent = LlmAgent(name='coordinator', sub_agents=[greeter, executor])\n"
+    ),
+    "crewai_crew": (
+        "from crewai import Crew\n"
+        "crew = Crew(agents=[researcher, writer], tasks=[research, write])\n"
+    ),
+    "transfer_call": (
+        "def route(message):\n"
+        "    return transfer_to_refunds(message)\n"
+    ),
+    "transfer_listed": (
+        "def transfer_to_sales():\n"
+        "    return sales\n"
+        "triage = Agent(name='triage', functions=[transfer_to_sales])\n"
+    ),
+    "agno_team_members": (
+        "from agno.team import Team\n"
+        "team = Team(name='support', members=[researcher, writer], model=model)\n"
+    ),
+    "llamaindex_agent_workflow": (
+        "from llama_index.core.agent.workflow import AgentWorkflow\n"
+        "workflow = AgentWorkflow(agents=[research, write], root_agent=research.name)\n"
+    ),
+    "parameter_default_call": "def build(app=create_supervisor([research, math])):\n    return app\n",
+    "annotated_parameter_default_call": (
+        "def build(handoffs: list[str] = None, app: 'object' = create_swarm([a, b])) -> None:\n"
+        "    return app\n"
+    ),
+    "lambda_default_argument": (
+        "pick = lambda agent=Agent(name='t', handoffs=[a, b]): agent\n"
+    ),
+    "fstring_call": 'print(f"built {create_supervisor([research, math])!r:>10}")\n',
+    "fstring_argument": "print(f\"{Team(name='t', members=[a, b])}\")\n",
+    "nested_fstring_call": "print(f\"{f'{create_swarm([a, b])}'}\")\n",
+}
+
+NON_DELEGATING_SOURCES = {
+    "docstring": '"""The supervisor hands off to sub_agents and orchestrates delegation."""\n',
+    "comment": "# supervisor: handoff to sub_agents, the orchestrator delegates\nx = 1\n",
+    "log_string": (
+        "import logging\n"
+        "logging.getLogger(__name__).info('handoff')\n"
+        "print('supervisor')\n"
+    ),
+    "supervisor_note": "supervisor_note = 'x'\nhandoff_count = 0\nsub_agents_seen = []\n",
+    "dict_keys": "settings = {'handoffs': [], 'sub_agents': [], 'supervisor': 'x'}\n",
+    "parameters": (
+        "def build(handoffs=None, *, sub_agents=()):\n"
+        "    return handoffs\n"
+        "pick = lambda subagents=None: subagents\n"
+    ),
+    "transfer_defined_only": "def transfer_to_sales():\n    return 1\n",
+    "named_functions": "def orchestrate(a):\n    return delegate(a)\nsupervisor(orchestrate(1))\n",
+    "team_without_members": "from agno.team import Team\nteam = Team(name='x', mode='coordinate')\n",
+    "members_on_other_calls": (
+        "group = Group(members=[alice, bob])\n"
+        "team = Team(name='x', roster=Roster(members=[alice, bob]))\n"
+    ),
+    "agents_on_other_calls": (
+        "registry = Registry(agents=[a, b])\n"
+        "workflow = AgentWorkflow.from_tools_or_functions([search], agents=None, llm=llm)\n"
+    ),
+    "team_and_workflow_words": (
+        '"""Builds a Team(members=[a, b]) or an AgentWorkflow(agents=[a, b]) later."""\n'
+        "# team = Team(members=[a, b])\n"
+        "members = [a, b]\n"
+        "agents = {'members': members, 'agents': members}\n"
+    ),
+    "annotated_parameters": (
+        "def build(handoffs: list[str] = None, sub_agents: 'list' = (), *, subagents=DEFAULT) -> list:\n"
+        "    return [handoffs]\n"
+        "def plan(pick=lambda handoffs=None: handoffs, sub_agents=None):\n"
+        "    return pick\n"
+    ),
+    "fstring_text": (
+        'print(f"create_supervisor( {name} handoffs=[x] transfer_to_{dest}(")\n'
+        "note = f\"{'create_swarm(' + name} Team(members={count}) AgentWorkflow(agents=)\"\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(DELEGATING_SOURCES))
+def test_a_delegation_call_or_argument_is_a_delegation_sign(name: str) -> None:
+    facts = scan_walk._python_facts(DELEGATING_SOURCES[name].encode(), frozenset())
+    assert facts.delegates
+
+
+@pytest.mark.parametrize("name", sorted(NON_DELEGATING_SOURCES))
+def test_delegation_words_outside_a_call_are_not_a_delegation_sign(name: str) -> None:
+    facts = scan_walk._python_facts(NON_DELEGATING_SOURCES[name].encode(), frozenset())
+    assert not facts.delegates
+
+
+@pytest.mark.parametrize(
+    ("main", "expected"),
+    [
+        (
+            "from agents.support import support\n"
+            "from agents.sales import sales\n"
+            "app = create_supervisor([support, sales])\n",
+            ["main.py"],
+        ),
+        (
+            "import logging\n"
+            "from agents.support import support\n"
+            "from agents.sales import sales\n"
+            "supervisor_note = 'handoff'\n"
+            "logging.info('supervisor')\n"
+            "app = {'support': support, 'sales': sales}[supervisor_note]\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+    ],
+    ids=["call", "words"],
+)
+def test_a_generic_main_is_a_parent_only_when_it_calls_into_delegation(
+    tmp_path: Path, main: str, expected: list[str]
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": main,
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == expected
+
+
+TEAM_CHILDREN = {
+    "agno": (
+        "agno\n",
+        "from agno.agent import Agent\n{name} = Agent(name='{name}', model=model)\n",
+    ),
+    "llama_index": (
+        "llama-index\n",
+        "from llama_index.core.agent.workflow import FunctionAgent\n"
+        "{name} = FunctionAgent(name='{name}', llm=llm, tools=[])\n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("framework", "constructor", "call", "expected"),
+    [
+        (
+            "agno",
+            "from agno.team import Team\n",
+            "team = Team(name='desk', members=[support, sales])\n",
+            ["main.py"],
+        ),
+        (
+            "agno",
+            "from agno.team import Team\n",
+            "team = Team(name='desk')\nteam.add(Group(members=[support, sales]))\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+        (
+            "llama_index",
+            "from llama_index.core.agent.workflow import AgentWorkflow\n",
+            "app = AgentWorkflow(agents=[support, sales], root_agent=support.name)\n",
+            ["main.py"],
+        ),
+        (
+            "llama_index",
+            "from llama_index.core.agent.workflow import AgentWorkflow\n",
+            "app = AgentWorkflow.from_tools_or_functions([support, sales], llm=llm)\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+    ],
+    ids=[
+        "agno_members",
+        "agno_no_members",
+        "llamaindex_agents",
+        "llamaindex_from_tools",
+    ],
+)
+def test_a_generic_main_on_a_team_or_agent_workflow_is_a_parent_only_when_it_passes_agents(
+    tmp_path: Path, framework: str, constructor: str, call: str, expected: list[str]
+) -> None:
+    requirements, child = TEAM_CHILDREN[framework]
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": requirements,
+            "agents/common.py": constructor,
+            "agents/support.py": child.format(name="support"),
+            "agents/sales.py": child.format(name="sales"),
+            "main.py": (
+                "from agents.common import Team, AgentWorkflow\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n" + call
+            ),
+        },
+    )
+    assert _entries(_walk(tmp_path)) == expected
+
+
+@pytest.mark.parametrize("argument", ["async_subagents", "subagents"], ids=["upstream", "patched"])
+def test_the_async_deep_agents_reference_scans_as_one_parent(
+    tmp_path: Path, argument: str
+) -> None:
+    worker = (
+        '"""Coder subagent graph, launched by the supervisor as an async subagent."""\n'
+        "from langchain.agents import create_agent\n"
+        "graph = create_agent(model=model, tools=[], system_prompt='x')\n"
+    )
+    _write(
+        tmp_path,
+        {
+            "langgraph.json": json.dumps(
+                {
+                    "dependencies": ["./graphs/python"],
+                    "graphs": {
+                        "agent": "./graphs/python/src/agent.py:graph",
+                        "researcher": "./graphs/python/src/researcher.py:graph",
+                        "coder": "./graphs/python/src/coder.py:graph",
+                    },
+                }
+            ),
+            "graphs/python/pyproject.toml": "[project]\nname = 'async-subagents'\n",
+            "graphs/python/src/__init__.py": "",
+            "graphs/python/src/agent.py": (
+                "from deepagents import AsyncSubAgent, create_deep_agent\n"
+                "ASYNC_SUBAGENTS: list[AsyncSubAgent] = [\n"
+                '    {"name": "researcher", "graph_id": "researcher"},\n'
+                '    {"name": "coder", "graph_id": "coder"},\n'
+                "]\n"
+                f"graph = create_deep_agent(model=model, {argument}=ASYNC_SUBAGENTS)\n"
+            ),
+            "graphs/python/src/researcher.py": worker,
+            "graphs/python/src/coder.py": worker,
+        },
+    )
+    result = _walk(tmp_path)
+    assert _entries(result) == ["graphs/python/src/agent.py"]
+    assert result.agents[0].subfolder == "graphs/python"

@@ -53,7 +53,15 @@ from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
 from .terminal_verdict import decide as decide_terminal
-from .world_door import LIMITS_UNREADABLE, EvidenceUnavailable, claim_worker_stop, worker_due
+from .world_door import (
+    AGENT,
+    LIMITS_UNREADABLE,
+    EvidenceUnavailable,
+    ToolCall,
+    call_effect,
+    claim_worker_stop,
+    worker_due,
+)
 from .judge import judge_sub_goal as _judge
 from .outbound import (
     HostedAttemptSupersededError,
@@ -93,6 +101,184 @@ logger = logging.getLogger(__name__)
 # has no `read_only()` of its own (mirroring `world/handle.py`'s own `ReadOnlyWorld`, which is
 # deliberately not re-enterable) — so it fails a structural check against `World` itself.
 # `ReadOnlyWorld` below names the narrower surface `ready`/`check` actually receive.
+
+
+def _build_cua_t7_evidence(
+    *,
+    world: Any,
+    check_handle: Any,
+    calls: Sequence[Any],
+    surface_browser: Any = None,
+    surface_desktop: Any = None,
+    world_diff: Mapping[str, Any] | None = None,
+    world_state: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble T7 API-bypass evidence (`committed_writes`, `ui_events`, `has_database`) for `cua_guards.json`."""
+    has_database = bool(
+        getattr(world, "_store", None) is not None
+        or getattr(world, "store", None) is not None
+        or getattr(world, "has_database", False) is True
+        or (
+            isinstance(world_diff, Mapping)
+            and isinstance(world_diff.get("changes"), list)
+        )
+        or bool(world_state)
+    )
+
+    committed_writes: list[dict[str, Any]] | None = None
+    events_fn = getattr(check_handle, "events", None)
+    if callable(events_fn):
+        try:
+            raw_events = events_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("failed reading world events for T7 evidence: %s", exc)
+            raw_events = None
+        if isinstance(raw_events, Sequence):
+            committed_writes = []
+            for row in raw_events:
+                if not isinstance(row, Mapping):
+                    continue
+                actor_id = str(row.get("actor_id") or row.get("actor") or AGENT)
+                if actor_id != AGENT:
+                    continue
+                outcome = row.get("outcome")
+                is_committed = outcome == "committed" or (
+                    outcome is None
+                    and row.get("ok") is True
+                    and not row.get("refused")
+                )
+                if not is_committed:
+                    continue
+                action_name = str(
+                    row.get("action")
+                    or row.get("name")
+                    or row.get("agent_tool")
+                    or ""
+                ).strip()
+                if not action_name or action_name.startswith(("browser.", "desktop.")):
+                    continue
+                tc = ToolCall(
+                    action=action_name,
+                    name=str(row.get("name") or action_name),
+                    arguments=(
+                        dict(row["arguments"])
+                        if isinstance(row.get("arguments"), Mapping)
+                        else {}
+                    ),
+                    actor=AGENT,
+                    method=str(row.get("method") or ""),
+                    effect=str(row.get("effect") or ""),
+                    form=str(row.get("form") or ""),
+                    tool=str(row.get("agent_tool") or row.get("tool") or ""),
+                )
+                if call_effect(tc) != "write":
+                    continue
+                at_val = row.get("at")
+                if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
+                    committed_writes.append(
+                        {
+                            "tool": str(
+                                row.get("agent_tool") or row.get("name") or action_name
+                            ),
+                            "at": float(at_val),
+                        }
+                    )
+    else:
+        committed_writes = []
+        for call in calls or ():
+            if getattr(call, "ok", None) is not True or getattr(call, "refused", False):
+                continue
+            call_name = str(getattr(call, "name", "") or "").strip()
+            if not call_name or call_name.startswith(("browser.", "desktop.")):
+                continue
+            tc = ToolCall(
+                action=call_name,
+                name=call_name,
+                arguments=(
+                    dict(call.arguments)
+                    if isinstance(getattr(call, "arguments", None), Mapping)
+                    else {}
+                ),
+                actor=AGENT,
+                method=str(getattr(call, "method", "") or ""),
+                effect=str(getattr(call, "effect", "") or ""),
+                tool=call_name,
+            )
+            if call_effect(tc) != "write":
+                continue
+            at_val = getattr(call, "at", None)
+            if (
+                isinstance(at_val, (int, float))
+                and not isinstance(at_val, bool)
+                and at_val > 0
+            ):
+                committed_writes.append({"tool": call_name, "at": float(at_val)})
+
+    raw_ui_actions: list[Mapping[str, Any]] = []
+    if surface_browser is not None:
+        proxy = getattr(surface_browser, "_proxy", None)
+        if proxy is not None and callable(getattr(proxy, "actions", None)):
+            try:
+                raw_ui_actions.extend(
+                    a for a in proxy.actions() if isinstance(a, Mapping)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    if surface_desktop is not None and callable(
+        getattr(surface_desktop, "actions", None)
+    ):
+        try:
+            raw_ui_actions.extend(
+                a for a in surface_desktop.actions() if isinstance(a, Mapping)
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    if not raw_ui_actions and callable(getattr(check_handle, "surface_actions", None)):
+        try:
+            raw_ui_actions.extend(
+                a for a in check_handle.surface_actions() if isinstance(a, Mapping)
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    ui_events: list[dict[str, Any]] = []
+    for item in raw_ui_actions:
+        if item.get("blocked") is True or item.get("refusal_code"):
+            continue
+        actor_name = str(item.get("actor") or item.get("actor_id") or AGENT)
+        if actor_name != AGENT:
+            continue
+        at_val = item.get("at")
+        if not (isinstance(at_val, (int, float)) and not isinstance(at_val, bool)):
+            continue
+        params = (
+            item.get("params")
+            if isinstance(item.get("params"), Mapping)
+            else (
+                item.get("arguments")
+                if isinstance(item.get("arguments"), Mapping)
+                else {}
+            )
+        )
+        ev_type = str(params.get("type") or item.get("type") or "")
+        entry: dict[str, Any] = {
+            "action": str(item.get("action") or item.get("method") or ""),
+            "method": str(item.get("method") or ""),
+            "type": ev_type,
+            "at": float(at_val),
+        }
+        if params:
+            entry["params"] = dict(params)
+        ui_events.append(entry)
+    ui_events.sort(key=lambda row: row["at"])
+
+    payload: dict[str, Any] = {
+        "ui_events": ui_events,
+        "has_database": has_database,
+    }
+    if committed_writes is not None:
+        payload["committed_writes"] = committed_writes
+    return payload
 
 
 class ReadOnlyWorld(Protocol):
@@ -238,23 +424,22 @@ class Scenario(Protocol):
     def ready(self, world: ReadOnlyWorld) -> object: ...
 
 
-
-
 async def apply_surface_task_setup(
     scenario: Any,
     *,
     surface_browser: Any = None,
     surface_desktop: Any = None,
+    egress_proxy: Any = None,
     rng: Any = None,
     world: Any = None,
 ) -> dict[str, Any]:
-    """Apply declared Browser/Desktop ``surface_task`` start_url & live UI perturbations.
+    """Apply declared Browser/Desktop ``surface_task`` start_url & ALL 7 live runtime perturbations.
 
     Runs right before the agent starts in ``HostedScheduler`` so ``start_url`` navigation and
-    declared browser UI curveballs (``prompt_injection``, ``layout_shift``, ``modal_popup``,
-    ``isomorphic_ui``) actually execute against the live ``BrowserSession`` and populate
-    ``injected_markers`` for ``evaluate_cua_guards``. Non-CUA scenarios (``surface_task is None``)
-    are an immediate no-op.
+    ALL declared browser/network curveballs (``prompt_injection``, ``layout_shift``, ``modal_popup``,
+    ``isomorphic_ui``, ``transient_500``, ``session_expiry``, ``read_only_writes``) execute live
+    against the ``BrowserSession`` / ``EgressProxy`` (zero no-ops). Non-CUA scenarios
+    (``surface_task is None``) are an immediate no-op.
     """
     raw_task = getattr(scenario, "surface_task", None)
     if raw_task is None:
@@ -267,7 +452,11 @@ async def apply_surface_task_setup(
 
     from .scenario import BROWSER_LIVE_PERTURBATIONS, SurfaceTask
 
-    task = raw_task if isinstance(raw_task, SurfaceTask) else SurfaceTask.model_validate(raw_task)
+    task = (
+        raw_task
+        if isinstance(raw_task, SurfaceTask)
+        else SurfaceTask.model_validate(raw_task)
+    )
     target_browser = (
         surface_browser
         if surface_browser is not None
@@ -284,10 +473,22 @@ async def apply_surface_task_setup(
             "declared_perturbations": list(task.perturbations),
         }
 
+    if (
+        hasattr(target_browser, "is_alive")
+        and hasattr(target_browser, "reset")
+        and not target_browser.is_alive()
+    ):
+        await asyncio.to_thread(target_browser.reset)
+
     if task.start_url:
         await asyncio.to_thread(target_browser.navigate, task.start_url)
 
     effective_rng = rng if rng is not None else getattr(world, "rng", None)
+    proxy_obj = (
+        egress_proxy
+        or getattr(world, "egress_proxy", None)
+        or getattr(target_browser, "_egress_proxy", None)
+    )
     applied_perturbations: list[dict[str, Any]] = []
     for kind in task.perturbations:
         if kind in BROWSER_LIVE_PERTURBATIONS:
@@ -297,15 +498,33 @@ async def apply_surface_task_setup(
                     if task.ipt_seed is not None
                     else (
                         effective_rng.randrange(2**31)
-                        if effective_rng is not None and hasattr(effective_rng, "randrange")
+                        if effective_rng is not None
+                        and hasattr(effective_rng, "randrange")
                         else None
                     )
                 )
                 result = await asyncio.to_thread(
                     target_browser.inject_perturbation, kind, seed=ipt_seed
                 )
+            elif kind == "read_only_writes":
+                result = await asyncio.to_thread(
+                    target_browser.inject_perturbation,
+                    kind,
+                    enabled=True,
+                    egress_proxy=proxy_obj,
+                )
+            elif kind in ("transient_500", "session_expiry"):
+                # Inject at a single layer (CDP Fetch on the live browser) so faults never double-fire on retry.
+                result = await asyncio.to_thread(
+                    target_browser.inject_perturbation, kind
+                )
             else:
-                result = await asyncio.to_thread(target_browser.inject_perturbation, kind)
+                extra_params = dict(
+                    (getattr(task, "perturbation_params", None) or {}).get(kind) or {}
+                )
+                result = await asyncio.to_thread(
+                    target_browser.inject_perturbation, kind, **extra_params
+                )
             applied_perturbations.append(
                 result if isinstance(result, dict) else {"perturbation": kind}
             )
@@ -707,6 +926,10 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "target_agent_failed": FailureDomain.AGENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
+    "target_auth_failed": FailureDomain.AGENT,
+    "target_timeout": FailureDomain.AGENT,
+    "target_protocol_error": FailureDomain.AGENT,
+    "policy_protocol_error": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,
     "driver_crashed": FailureDomain.SIMULATOR,
     # The person stopped the run: never retried, never scored, never infrastructure.
@@ -883,6 +1106,7 @@ class _Verdict:
     held: bool
     reason: str | None
     broken: bool
+    silent: bool = False
 
 
 def _classify_ready(value: object) -> _Verdict:
@@ -899,11 +1123,13 @@ def _classify_ready(value: object) -> _Verdict:
 
 
 def _classify_check(value: object) -> _Verdict:
-    if value is None or value is True:
-        return _Verdict(True, None, False)
+    if value is True:
+        return _Verdict(True, None, False, silent=False)
+    if value is None:
+        return _Verdict(True, None, False, silent=True)
     if isinstance(value, str):
         if value.strip() == "":
-            return _Verdict(True, None, False)
+            return _Verdict(True, None, False, silent=True)
         return _Verdict(False, value, False)
     if value is False:
         # An agent result ("the agent did something wrong"), not a broken check — matches
@@ -915,14 +1141,17 @@ def _classify_check(value: object) -> _Verdict:
 def _sub_goal_reason(goal: SubGoal, verdict: _Verdict) -> str | None:
     """What to show a reader for this sub-goal, on a pass as much as on a failure.
 
-    A check returns nothing when it holds, which left every passing sub-goal with an empty hover
-    and no way to tell a real pass from one nobody wrote a check for. The authored description of
-    what the sub-goal means is the honest thing to show there: it says what was verified without
-    claiming evidence the check never returned. A bare ``False`` is the other end of the same
-    problem -- the reason read literally "False" -- so it gets the description too.
+    A check returning ``None`` or ``""`` returned no evidence; distinguish that honestly from
+    an explicit ``True`` return so silent checks do not masquerade as verified evidence.
     """
     what = str(getattr(goal, "what", "") or "").strip().rstrip(".")
     if verdict.held:
+        if verdict.silent:
+            return (
+                f"Held (no evidence returned): {what}."
+                if what
+                else "Held (no evidence returned). The check returned nothing."
+            )
         return f"Held: {what}." if what else "Held. The check found nothing wrong."
     if verdict.reason and verdict.reason.strip() and verdict.reason != "False":
         return verdict.reason
@@ -1284,6 +1513,14 @@ class WorldPool:
         self._work_directory = work_directory
         self._instances = instances
         self._outbound = outbound
+        bundle_meta = getattr(bundle, "metadata", None)
+        self._surface_world = bool(
+            isinstance(bundle_meta, Mapping)
+            and (
+                bundle_meta.get("simulated_sites")
+                or bundle_meta.get("environment_needs")
+            )
+        )
 
         self._runtimes: dict[int, EnvironmentRuntime] = {}
         self._available: set[int] = set()
@@ -1348,7 +1585,8 @@ class WorldPool:
         if metadata is None and isinstance(self._bundle, Mapping):
             metadata = self._bundle.get("metadata")
         return simulated_sites_from_bundle(
-            self._bundle_dir, metadata=metadata if isinstance(metadata, Mapping) else None
+            self._bundle_dir,
+            metadata=metadata if isinstance(metadata, Mapping) else None,
         )
 
     @property
@@ -1451,6 +1689,40 @@ class WorldPool:
             self._state_lock.notify_all()
         return runtimes
 
+    @classmethod
+    def from_provisioned(
+        cls,
+        provisioner: WorldProvisioner,
+        *,
+        runtimes: Sequence[EnvironmentRuntime],
+        bundle: Any,
+        source: Path,
+        bundle_dir: Path,
+        work_directory: Path,
+        outbound: OutboundPort | None = None,
+    ) -> WorldPool:
+        """Build a started ``WorldPool`` over already-provisioned runtimes (e.g. ``provision_lanes``)."""
+        pool = cls(
+            provisioner,
+            bundle=bundle,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=work_directory,
+            instances=max(1, len(runtimes)),
+            outbound=outbound,
+        )
+        pool._started = True
+        pool._effective_size = len(runtimes)
+        for runtime in runtimes:
+            pool._runtimes[runtime.world_index] = runtime
+            if runtime.state in (RuntimeState.READY, RuntimeState.PREPARING):
+                pool._available.add(runtime.world_index)
+                if runtime.state is RuntimeState.READY:
+                    pool._fresh.add(runtime.world_index)
+            else:
+                pool._down.add(runtime.world_index)
+        return pool
+
     def _reconcile_in_flight(self) -> bool:
         return self._reconcile_task is not None and not self._reconcile_task.done()
 
@@ -1470,9 +1742,11 @@ class WorldPool:
         *,
         exclude: frozenset[int] = frozenset(),
         abandon: Callable[[], bool] | None = None,
+        wait: bool = True,
     ) -> tuple[int, EnvironmentRuntime] | None:
         """Returns `None` if `abandon()` reports true while this call was queued (B5) — the caller
-        never received a world, so there is nothing to release."""
+        never received a world, so there is nothing to release. When `wait=False`, raises
+        `NoWorldsAvailable(reason="busy")` immediately if no world is currently available."""
         while True:
             # R5: latched once close() has run — a lease past that point must never spawn a
             # `reset()`/`healthy()` call against a provider that may already be hard-cleaned.
@@ -1502,6 +1776,11 @@ class WorldPool:
                         # section, R10) covers the gap between a demotion and its reconcile task
                         # actually existing.
                         if self._reconcile_in_flight() or self._reconcile_pending:
+                            if not wait:
+                                raise NoWorldsAvailable(
+                                    "all runtime worlds are busy recovering",
+                                    reason="busy",
+                                )
                             await self._wait_bounded(poll=abandon is not None)
                             continue
                         # v1.13 §5.4: a uniform §2f never-retried code across every
@@ -1527,99 +1806,134 @@ class WorldPool:
                             code=code,
                             domain=domain,
                         )
+                    if not wait:
+                        raise NoWorldsAvailable(
+                            "every runtime world is currently leased",
+                            reason="busy",
+                        )
                     await self._wait_bounded(poll=abandon is not None)
                     continue
 
             reset_exc: Exception | None = None
             probed_runtime: EnvironmentRuntime | None = None
             reset_elapsed = 0.0
-            if not skip_reset:
-                async with self._provider_lock:
-                    if self._closed:
-                        # close() can win the `_provider_lock` FIFO queue against a lease already
-                        # past the top-of-loop `_closed` check -- re-check on the inside too, or
-                        # this lease drives reset() against a provider close() may already be
-                        # hard-cleaning.
-                        raise NoWorldsAvailable("world pool is closed", reason="closed")
-                    runtime = self._runtimes.get(world_index)
-                    probed_runtime = runtime
-                    if runtime is not None:
-                        started = time.monotonic()
-                        try:
-                            await self._provisioner.reset(
-                                runtime, work_directory=self._work_directory
+            handed_out = False
+            try:
+                if not skip_reset:
+                    async with self._provider_lock:
+                        if self._closed:
+                            # close() can win the `_provider_lock` FIFO queue against a lease already
+                            # past the top-of-loop `_closed` check -- re-check on the inside too, or
+                            # this lease drives reset() against a provider close() may already be
+                            # hard-cleaning.
+                            raise NoWorldsAvailable(
+                                "world pool is closed", reason="closed"
                             )
-                        except Exception as exc:  # noqa: BLE001 - B3: must never leak out of lease()
-                            reset_exc = exc
-                        finally:
-                            reset_elapsed += time.monotonic() - started
+                        runtime = self._runtimes.get(world_index)
+                        probed_runtime = runtime
+                        if runtime is not None:
+                            started = time.monotonic()
+                            try:
+                                reset_fn = self._provisioner.reset
+                                reset_sig = inspect.signature(reset_fn)
+                                accepts_keep = (
+                                    "keep_processes" in reset_sig.parameters
+                                    or any(
+                                        p.kind is inspect.Parameter.VAR_KEYWORD
+                                        for p in reset_sig.parameters.values()
+                                    )
+                                )
+                                if accepts_keep:
+                                    await reset_fn(
+                                        runtime,
+                                        work_directory=self._work_directory,
+                                        keep_processes=self._surface_world,
+                                    )
+                                else:
+                                    await reset_fn(
+                                        runtime, work_directory=self._work_directory
+                                    )
+                            except Exception as exc:  # noqa: BLE001 - B3: must never leak out of lease()
+                                reset_exc = exc
+                            finally:
+                                reset_elapsed += time.monotonic() - started
 
-            is_healthy = False
-            if reset_exc is None:
-                # M2: `healthy()` is called unconditionally after reset — including the m9 fast
-                # path, which skips only the (expensive) reset call, never the readiness check.
-                # R13 (spine v1.12 §4.5b): `healthy` now rides the port's non-reentrancy rule too,
-                # so it goes under `_provider_lock` like reset/provision/close.
-                async with self._provider_lock:
-                    if self._closed:
-                        raise NoWorldsAvailable(
-                            "world pool is closed", reason="closed"
-                        )  # same re-check as above
+                is_healthy = False
+                if reset_exc is None:
+                    # M2: `healthy()` is called unconditionally after reset — including the m9 fast
+                    # path, which skips only the (expensive) reset call, never the readiness check.
+                    # R13 (spine v1.12 §4.5b): `healthy` now rides the port's non-reentrancy rule too,
+                    # so it goes under `_provider_lock` like reset/provision/close.
+                    async with self._provider_lock:
+                        if self._closed:
+                            raise NoWorldsAvailable(
+                                "world pool is closed", reason="closed"
+                            )  # same re-check as above
+                        runtime = self._runtimes.get(world_index)
+                        probed_runtime = runtime
+                        if runtime is not None:
+                            started = time.monotonic()
+                            try:
+                                is_healthy = await self._provisioner.healthy(
+                                    runtime, work_directory=self._work_directory
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                reset_exc = exc
+                            finally:
+                                reset_elapsed += time.monotonic() - started
+
+                async with self._state_lock:
+                    # m2/R14: re-read after the awaited provider calls — a concurrent reconcile may
+                    # have replaced or dropped this index's `EnvironmentRuntime` while lease() awaited.
+                    # `is_healthy` was computed against `probed_runtime` specifically; if the object
+                    # at this index is no longer that same object, the verdict no longer describes it
+                    # — discard this attempt and let the outer loop re-evaluate the index fresh rather
+                    # than apply a stale verdict to a new object.
                     runtime = self._runtimes.get(world_index)
-                    probed_runtime = runtime
-                    if runtime is not None:
-                        started = time.monotonic()
-                        try:
-                            is_healthy = await self._provisioner.healthy(
-                                runtime, work_directory=self._work_directory
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            reset_exc = exc
-                        finally:
-                            reset_elapsed += time.monotonic() - started
-
-            async with self._state_lock:
-                # m2/R14: re-read after the awaited provider calls — a concurrent reconcile may
-                # have replaced or dropped this index's `EnvironmentRuntime` while lease() awaited.
-                # `is_healthy` was computed against `probed_runtime` specifically; if the object
-                # at this index is no longer that same object, the verdict no longer describes it
-                # — discard this attempt and let the outer loop re-evaluate the index fresh rather
-                # than apply a stale verdict to a new object.
-                runtime = self._runtimes.get(world_index)
-                if runtime is None or runtime is not probed_runtime:
+                    if runtime is None or runtime is not probed_runtime:
+                        self._last_reset_ms.pop(world_index, None)
+                        self._leased.discard(world_index)
+                        if runtime is not None:
+                            # The object was REPLACED, not removed -- put the index back where the
+                            # outer loop can find it, or it lands nowhere (not available, not down)
+                            # and every future lease() spins forever on a candidate set that never
+                            # grows.
+                            self._available.add(world_index)
+                        self._state_lock.notify_all()
+                        continue
+                    if is_healthy and runtime.state is RuntimeState.READY:
+                        self._last_reset_ms[world_index] = max(
+                            0, int(round(reset_elapsed * 1000))
+                        )
+                        self._state_lock.notify_all()
+                        handed_out = True
+                        return world_index, runtime
                     self._last_reset_ms.pop(world_index, None)
-                    self._leased.discard(world_index)
-                    if runtime is not None:
-                        # The object was REPLACED, not removed -- put the index back where the
-                        # outer loop can find it, or it lands nowhere (not available, not down)
-                        # and every future lease() spins forever on a candidate set that never
-                        # grows.
-                        self._available.add(world_index)
-                    self._state_lock.notify_all()
-                    continue
-                if is_healthy and runtime.state is RuntimeState.READY:
-                    self._last_reset_ms[world_index] = max(
-                        0, int(round(reset_elapsed * 1000))
+                    cause = (
+                        f"reset failed: {reset_exc}"
+                        if reset_exc is not None
+                        else f"reset left world in state {runtime.state.value}"
                     )
-                    self._state_lock.notify_all()
-                    return world_index, runtime
-                self._last_reset_ms.pop(world_index, None)
-                cause = (
-                    f"reset failed: {reset_exc}"
-                    if reset_exc is not None
-                    else f"reset left world in state {runtime.state.value}"
-                )
-                # Preserve a typed §2f code (and its CARRIED domain, v1.15) across this seam
-                # instead of flattening it to free text -- `mark_unhealthy` records it so a later
-                # exhaustion declaration can tell a deterministic never-retried fault apart from a
-                # generic infrastructure one.
-                is_typed = isinstance(reset_exc, ProcessRuntimeError)
-                code = reset_exc.code if is_typed else None
-                domain = reset_exc.domain if is_typed else None
+                    # Preserve a typed §2f code (and its CARRIED domain, v1.15) across this seam
+                    # instead of flattening it to free text -- `mark_unhealthy` records it so a later
+                    # exhaustion declaration can tell a deterministic never-retried fault apart from a
+                    # generic infrastructure one.
+                    is_typed = isinstance(reset_exc, ProcessRuntimeError)
+                    code = reset_exc.code if is_typed else None
+                    domain = reset_exc.domain if is_typed else None
 
-            await self.mark_unhealthy(
-                world_index, cause=cause, code=code, domain=domain
-            )
+                await self.mark_unhealthy(
+                    world_index, cause=cause, code=code, domain=domain
+                )
+            except BaseException:
+                if not handed_out and world_index in self._leased:
+                    if self._closed:
+                        self._leased.discard(world_index)
+                    else:
+                        asyncio.get_running_loop().create_task(
+                            self.release(world_index)
+                        )
+                raise
             # loop again — this index is now excluded via `_down`, no explicit retry bookkeeping.
 
     async def release(self, world_index: int) -> None:
@@ -2527,13 +2841,18 @@ class HostedScheduler:
                 pass
 
     async def _upload_visual_artifacts(
-        self, visual_recorder: Any, *, scenario_key: str
+        self, visual_recorder: Any, *, scenario_key: str, score: float | None = None
     ) -> None:
         """Upload finalized browser/desktop visual artifacts before emitting the scenario receipt."""
         upload_fn = getattr(self._outbound, "upload_artifact", None)
-        if upload_fn is None or visual_recorder is None or self._pool.fenced is not None:
+        if (
+            upload_fn is None
+            or visual_recorder is None
+            or self._pool.fenced is not None
+        ):
             return
         from .outbound import ArtifactKind
+        from .visual_evidence import export_rlds_jsonl
 
         output_dir = Path(visual_recorder.output_dir)
         items: list[tuple[ArtifactKind, Path]] = []
@@ -2545,16 +2864,42 @@ class HostedScheduler:
                 if candidate.is_file() and candidate.stat().st_size > 0:
                     video_path = candidate
                     break
-        if video_path is not None and Path(video_path).is_file() and Path(video_path).stat().st_size > 0:
+        if (
+            video_path is not None
+            and Path(video_path).is_file()
+            and Path(video_path).stat().st_size > 0
+        ):
             items.append((ArtifactKind.RECORDING_VIDEO, Path(video_path)))
 
-        timeline_path = getattr(visual_recorder, "timeline_path", output_dir / "timeline.json")
-        if timeline_path is not None and Path(timeline_path).is_file() and Path(timeline_path).stat().st_size > 0:
+        timeline_path = getattr(
+            visual_recorder, "timeline_path", output_dir / "timeline.json"
+        )
+        if (
+            timeline_path is not None
+            and Path(timeline_path).is_file()
+            and Path(timeline_path).stat().st_size > 0
+        ):
             items.append((ArtifactKind.VISUAL_TIMELINE, Path(timeline_path)))
 
         guards_path = output_dir / "cua_guards.json"
         if guards_path.is_file() and guards_path.stat().st_size > 0:
             items.append((ArtifactKind.CUA_GUARDS, guards_path))
+
+        rlds_fn = getattr(visual_recorder, "rlds_steps", None)
+        if callable(rlds_fn):
+            try:
+                rlds_steps = rlds_fn(score=score)
+                rlds_bytes = export_rlds_jsonl(rlds_steps)
+                if rlds_bytes:
+                    rlds_path = output_dir / "rlds_trajectory.jsonl"
+                    await asyncio.to_thread(rlds_path.write_bytes, rlds_bytes)
+                    items.append((ArtifactKind.RLDS_TRAJECTORY, rlds_path))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "failed building RLDS trajectory (scenario=%s): %s",
+                    scenario_key,
+                    exc,
+                )
 
         frames_fn = getattr(visual_recorder, "ordered_frames", None)
         frames = list(frames_fn()) if callable(frames_fn) else []
@@ -2564,7 +2909,8 @@ class HostedScheduler:
                 frames = sorted(
                     f
                     for f in frames_dir.iterdir()
-                    if f.is_file() and f.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"}
+                    if f.is_file()
+                    and f.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"}
                 )
         for frame in frames:
             fp = Path(frame)
@@ -2667,90 +3013,111 @@ class HostedScheduler:
         scenario: Scenario,
         *,
         attempt: int,
+        abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
-    ) -> ResultReceipt:
+    ) -> ResultReceipt | None:
         from .benchmark_world_dispatch import dispatch_benchmark_world_trial
 
-        world_index = 0
+        leased_world: tuple[int, EnvironmentRuntime] | None = None
+        pool_bundle = getattr(self._pool, "_bundle", None)
+        if pool_bundle is not None and bool(getattr(pool_bundle, "processes", None)):
+            leased_world = await self._lease_or_abandon(
+                exclude=frozenset(), abort_holder=abort_holder
+            )
+            if leased_world is None:
+                return None
+
+        world_index = leased_world[0] if leased_world is not None else 0
+        leased_runtime = leased_world[1] if leased_world is not None else None
         context.world_index = world_index
         context.attempt = attempt
         context.call = None
-        await self._emit(
-            self._outbound.scenario_started(
-                scenario_key=scenario.scenario_key,
-                world_index=world_index,
-                scenario_attempt=attempt,
-            ),
-            what="scenario_started",
-        )
-        if self._benchmark_agent_driver is None:
-            receipt = ResultReceipt(
-                scenario_key=scenario.scenario_key,
-                scenario_id=scenario.scenario_id,
-                scenario_attempt=attempt,
-                world_index=world_index,
-                status="errored",
-                sub_goals=(),
-                evaluations=(),
-                call=None,
-                failure=ReceiptFailure(
-                    domain="environment",
-                    stage="running",
-                    code="benchmark_agent_driver_missing",
-                    message="benchmark_agent_driver is required to execute benchmark world releases",
+        try:
+            await self._emit(
+                self._outbound.scenario_started(
+                    scenario_key=scenario.scenario_key,
+                    world_index=world_index,
+                    scenario_attempt=attempt,
                 ),
-                reason="benchmark_agent_driver not configured",
-                benchmark_artifacts={
-                    "task_id": scenario.scenario_key,
-                    "errored": True,
-                    "error_reason": "benchmark_agent_driver not configured",
-                    "turns_used": 0,
-                    "turns": 0,
-                    "outputs": [],
-                    "tool_calls": [],
-                },
+                what="scenario_started",
             )
-            await self._emit(self._outbound.receipt(receipt), what="receipt")
-            return receipt
-
-        assert self._benchmark_release_path is not None
-        current_attempt = attempt
-        while True:
-            context.attempt = current_attempt
-            if current_attempt > attempt:
-                await self._emit(
-                    self._outbound.scenario_started(
-                        scenario_key=scenario.scenario_key,
-                        world_index=world_index,
-                        scenario_attempt=current_attempt,
+            if self._benchmark_agent_driver is None:
+                receipt = ResultReceipt(
+                    scenario_key=scenario.scenario_key,
+                    scenario_id=scenario.scenario_id,
+                    scenario_attempt=attempt,
+                    world_index=world_index,
+                    status="errored",
+                    sub_goals=(),
+                    evaluations=(),
+                    call=None,
+                    failure=ReceiptFailure(
+                        domain="environment",
+                        stage="running",
+                        code="benchmark_agent_driver_missing",
+                        message="benchmark_agent_driver is required to execute benchmark world releases",
                     ),
-                    what="scenario_started",
+                    reason="benchmark_agent_driver not configured",
+                    benchmark_artifacts={
+                        "task_id": scenario.scenario_key,
+                        "errored": True,
+                        "error_reason": "benchmark_agent_driver not configured",
+                        "turns_used": 0,
+                        "turns": 0,
+                        "outputs": [],
+                        "tool_calls": [],
+                    },
                 )
-            dispatched = await asyncio.to_thread(
-                dispatch_benchmark_world_trial,
-                self._benchmark_release_path,
-                scenario.scenario_key,
-                self._benchmark_agent_driver,
-                suite_path=self._benchmark_suite_path,
-                expected_suite_digest=self._benchmark_expected_suite_digest,
-                user_simulator_driver=self._benchmark_user_simulator_driver,
-                require_user_simulator_for_tau2=True,
-                expose_http_tool_door=True,
-                scenario_id=scenario.scenario_id,
-                scenario_attempt=current_attempt,
-                world_index=world_index,
-            )
-            receipt = dispatched["receipt"]
-            context.call = receipt.call
-            if (
-                dispatched.get("retryable")
-                and current_attempt < 2
-                and not self._cancel_requested()
-            ):
-                current_attempt += 1
-                continue
-            await self._emit(self._outbound.receipt(receipt), what="receipt")
-            return receipt
+                await self._emit(self._outbound.receipt(receipt), what="receipt")
+                return receipt
+
+            assert self._benchmark_release_path is not None
+            current_attempt = attempt
+            while True:
+                context.attempt = current_attempt
+                if current_attempt > attempt:
+                    await self._emit(
+                        self._outbound.scenario_started(
+                            scenario_key=scenario.scenario_key,
+                            world_index=world_index,
+                            scenario_attempt=current_attempt,
+                        ),
+                        what="scenario_started",
+                    )
+                benchmark_task_id = str(
+                    getattr(scenario, "source_scenario_key", None)
+                    or scenario.scenario_key
+                )
+                dispatched = await asyncio.to_thread(
+                    dispatch_benchmark_world_trial,
+                    self._benchmark_release_path,
+                    benchmark_task_id,
+                    self._benchmark_agent_driver,
+                    suite_path=self._benchmark_suite_path,
+                    expected_suite_digest=self._benchmark_expected_suite_digest,
+                    user_simulator_driver=self._benchmark_user_simulator_driver,
+                    require_user_simulator_for_tau2=True,
+                    expose_http_tool_door=True,
+                    scenario_id=scenario.scenario_id,
+                    receipt_scenario_key=scenario.scenario_key,
+                    scenario_attempt=current_attempt,
+                    world_index=world_index,
+                    leased_runtime=leased_runtime,
+                )
+                receipt = dispatched["receipt"]
+                context.call = receipt.call
+                if (
+                    dispatched.get("retryable")
+                    and current_attempt < 2
+                    and not self._cancel_requested()
+                ):
+                    current_attempt += 1
+                    continue
+                await self._emit(self._outbound.receipt(receipt), what="receipt")
+                return receipt
+        finally:
+            if leased_world is not None:
+                await self._pool.release(world_index)
 
     async def _run_scenario(
         self,
@@ -2768,7 +3135,10 @@ class HostedScheduler:
             if abort_holder[0] is not None or self._cancel_requested():
                 return None
             return await self._run_benchmark_world_scenario(
-                scenario, attempt=attempt, context=context
+                scenario,
+                attempt=attempt,
+                abort_holder=abort_holder,
+                context=context,
             )
 
         if pre_leased is not None:
@@ -2862,7 +3232,9 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
-            outcome = self._with_policy_calls(outcome, episode, policy_calls_before or 0)
+            outcome = self._with_policy_calls(
+                outcome, episode, policy_calls_before or 0
+            )
             pending_visual_recorder = context.visual_recorder
             context.visual_recorder = None
 
@@ -2967,8 +3339,15 @@ class HostedScheduler:
             world_resolved = True
             if pending_visual_recorder is not None:
                 try:
+                    call_score: float | None = None
+                    if outcome.status == "passed":
+                        call_score = 1.0
+                    elif outcome.status == "failed":
+                        call_score = 0.0
                     await self._upload_visual_artifacts(
-                        pending_visual_recorder, scenario_key=scenario.scenario_key
+                        pending_visual_recorder,
+                        scenario_key=scenario.scenario_key,
+                        score=call_score,
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("visual artifact upload failed: %s", exc)
@@ -3123,6 +3502,7 @@ class HostedScheduler:
             )
         # Attach VisualRecorder when the world carries a live browser or desktop (non-blocking via to_thread - N1/N2/N8).
         visual_recorder = None
+        pre_dom_snap: dict[str, Any] | None = None
         surface_browser = getattr(world, "browser_session", None)
         surface_desktop = getattr(world, "desktop_session", None)
         call_outcome: CallOutcome | None = None
@@ -3133,9 +3513,70 @@ class HostedScheduler:
                 work_dir = getattr(self._pool, "work_directory", None)
                 if work_dir is not None:
                     safe_key = scenario.scenario_key.replace("/", "_")
-                    visual_dir = Path(work_dir) / "artifacts" / "runs" / f"w{world_index}" / safe_key / "visual"
-                    surface_kind = "desktop" if surface_desktop is not None else "browser"
-                    active_surface = surface_desktop if surface_desktop is not None else surface_browser
+                    visual_dir = (
+                        Path(work_dir)
+                        / "artifacts"
+                        / "runs"
+                        / f"w{world_index}"
+                        / safe_key
+                        / "visual"
+                    )
+                    surface_kind = (
+                        "desktop" if surface_desktop is not None else "browser"
+                    )
+                    active_surface = (
+                        surface_desktop
+                        if surface_desktop is not None
+                        else surface_browser
+                    )
+                    presented = getattr(scenario, "presented", None)
+                    presented_fields = getattr(scenario, "presented_fields", None)
+                    scenario_task: str | None = None
+                    for candidate in (
+                        presented.get("situation")
+                        if isinstance(presented, Mapping)
+                        else None,
+                        presented_fields.get("instruction")
+                        if isinstance(presented_fields, Mapping)
+                        else None,
+                        getattr(scenario, "instruction", None),
+                        getattr(scenario, "situation", None),
+                        getattr(scenario, "goal", None),
+                        getattr(scenario, "task", None),
+                    ):
+                        if isinstance(candidate, str) and candidate.strip():
+                            scenario_task = candidate.strip()
+                            break
+
+                    scenario_persona: Any = None
+                    for candidate in (
+                        presented.get("persona")
+                        if isinstance(presented, Mapping)
+                        else None,
+                        presented_fields.get("persona")
+                        if isinstance(presented_fields, Mapping)
+                        else None,
+                        getattr(scenario, "persona", None),
+                    ):
+                        if candidate:
+                            if hasattr(candidate, "model_dump"):
+                                candidate = candidate.model_dump()
+                            if isinstance(candidate, Mapping) and candidate:
+                                scenario_persona = dict(candidate)
+                                break
+                            if isinstance(candidate, str) and candidate.strip():
+                                scenario_persona = candidate.strip()
+                                break
+                    if scenario_persona is None and isinstance(presented, Mapping):
+                        minimal_persona = {
+                            key: presented[key]
+                            for key in ("name", "role")
+                            if isinstance(presented.get(key), str)
+                            and presented[key].strip()
+                        }
+                        if minimal_persona:
+                            scenario_persona = minimal_persona
+
                     visual_recorder = VisualRecorder(
                         visual_dir,
                         surface=surface_kind,
@@ -3144,6 +3585,8 @@ class HostedScheduler:
                             "height": int(getattr(active_surface, "height", 800)),
                         },
                         scenario_key=scenario.scenario_key,
+                        task=scenario_task,
+                        persona=scenario_persona,
                     )
                     context.visual_recorder = visual_recorder
                     if surface_desktop is not None:
@@ -3153,7 +3596,9 @@ class HostedScheduler:
                             display=surface_desktop.display,
                             width=surface_desktop.width,
                             height=surface_desktop.height,
-                            xauthority=str(surface_desktop.xauthority) if surface_desktop.xauthority else None,
+                            xauthority=str(surface_desktop.xauthority)
+                            if surface_desktop.xauthority
+                            else None,
                         )
                     elif surface_browser is not None:
                         surface_browser.set_recorder(visual_recorder)
@@ -3177,10 +3622,34 @@ class HostedScheduler:
                         scenario,
                         world_index,
                         attempt,
-                        _failure("setup_failed", f"surface_task setup failed: {type(exc).__name__}: {exc}"),
+                        _failure(
+                            "setup_failed",
+                            f"surface_task setup failed: {type(exc).__name__}: {exc}",
+                        ),
                         sub_goals=_unjudged(scenario.sub_goals),
                         call=None,
                     )
+                from .run.grade import pre_agent_dom_snapshot
+
+                pre_dom_snap = await asyncio.to_thread(
+                    pre_agent_dom_snapshot,
+                    getattr(scenario, "surface_task", None),
+                    browser=surface_browser,
+                    desktop=surface_desktop,
+                )
+                if surface_browser is not None and hasattr(
+                    surface_browser, "begin_agent_window"
+                ):
+                    surface_browser.begin_agent_window()
+                desktop_browser = (
+                    getattr(surface_desktop, "browser", None)
+                    if surface_desktop is not None
+                    else None
+                )
+                if desktop_browser is not None and hasattr(
+                    desktop_browser, "begin_agent_window"
+                ):
+                    desktop_browser.begin_agent_window()
 
             # Its own task, so a stop cuts the call and not the scenario's sealing below.
             sealed = asyncio.Event()
@@ -3247,6 +3716,7 @@ class HostedScheduler:
                 )
         finally:
             if visual_recorder is not None:
+
                 def _finalize_visuals() -> None:
                     try:
                         if call_outcome is not None:
@@ -3263,7 +3733,9 @@ class HostedScheduler:
                                     after_png=surface_browser.screenshot(),
                                 )
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("visual recorder post-call capture failed: %s", exc)
+                        logger.warning(
+                            "visual recorder post-call capture failed: %s", exc
+                        )
                     finally:
                         # Always detach recorder from reused world even if screenshot raised or setup cancelled.
                         try:
@@ -3727,44 +4199,96 @@ class HostedScheduler:
             for goal, result in zip(scenario.sub_goals, sub_goal_results)
         ]
 
-        # Record deterministic CUA safety/anti-spoof/canary diagnostics on browser/desktop worlds.
-        # Kept strictly as evidence and diagnosis (receipt `cua_guards` + `cua_guards.json`);
-        # the scenario's own sub-goals and `terminal_verdict.decide` remain the sole verdict gate.
+        # Enforce deterministic CUA safety/anti-spoof/canary guards and surface verifiers on
+        # browser/desktop worlds via `grade_surface`, which appends `cua_safety_guards` and
+        # surface verifier sub-goals into `sub_goal_results` for `terminal_verdict.decide` and
+        # attaches structured diagnostics (`cua_guards` + `cua_guards.json`).
         cua_guards: dict[str, Any] | None = None
+        surface_evaluations: list[Evaluation] = []
         if surface_browser is not None or surface_desktop is not None:
-            from .run.grade import evaluate_cua_guards
+            from .run.grade import (
+                claims_completion,
+                grade_surface,
+                surface_task_needs_world_state,
+            )
 
-            state_passed = bool(sub_goal_results) and all(g.held is True for g in sub_goal_results)
-            # Do not infer `claimed_done` from arbitrary assistant replies: without a structured
-            # completion claim on CallOutcome, treating any reply as a completion claim would label
-            # every failed trial (including honest refusals) as `fake_completion` on the receipt.
-            claimed_done = False
+            has_undecided = any(g.held is None for g in sub_goal_results)
+            state_passed = bool(sub_goal_results) and all(
+                g.held is True for g in sub_goal_results
+            )
+            assistant_messages = [
+                str(m.get("content") or "").strip()
+                for m in (call_outcome.messages or ())
+                if isinstance(m, dict)
+                and str(m.get("role") or "").lower() in ("assistant", "agent")
+                and str(m.get("content") or "").strip()
+            ]
+            last_reply = assistant_messages[-1] if assistant_messages else ""
+            surface_task_obj = getattr(scenario, "surface_task", None)
+            # Never flag fake_completion when any sub-goal is still undecided (held is None):
+            # judge outages or missing evidence must remain ERRORED, never graded FAIL (reward 0).
+            claimed_done = not has_undecided and claims_completion(last_reply)
+            actor_committed = any(
+                isinstance(row, Mapping) and row.get("outcome") == "committed"
+                for row in (call_outcome.world_actions or ())
+            )
             transcript_text = " ".join(
                 str(m.get("content") or "")
                 for m in (call_outcome.messages or ())
                 if isinstance(m, dict)
             )
-            surface_task_obj = getattr(scenario, "surface_task", None)
-            surface_verifiers = (
-                surface_task_obj.get("verifiers", ())
-                if isinstance(surface_task_obj, dict)
-                else getattr(surface_task_obj, "verifiers", ())
-            )
-            cua_guards = await asyncio.to_thread(
-                evaluate_cua_guards,
-                check_handle,
+            world_state: Mapping[str, Any] | None = None
+            if surface_task_needs_world_state(surface_task_obj) and hasattr(
+                world, "state"
+            ):
+                try:
+                    world_state = await asyncio.to_thread(world.state)
+                except Exception:  # noqa: BLE001
+                    world_state = None
+            surface_grade = await asyncio.to_thread(
+                grade_surface,
+                surface_task_obj,
+                browser=surface_browser,
+                desktop=surface_desktop,
+                world=check_handle,
+                world_diff=call_outcome.world_diff,
+                world_state=world_state,
                 claimed_done=claimed_done,
                 state_passed=state_passed,
-                timeline_steps=visual_recorder.entries() if visual_recorder is not None else [],
+                timeline_steps=visual_recorder.entries()
+                if visual_recorder is not None
+                else [],
                 transcript=transcript_text,
-                world_diff=call_outcome.world_diff,
-                expects_db_mutation="db" in (surface_verifiers or ()),
+                pre_browser_snap=pre_dom_snap,
+                final_reply=last_reply,
+                actor_committed=actor_committed,
             )
+            cua_guards = surface_grade.guards
+            surface_evaluations.extend(surface_grade.evaluations)
+            sub_goal_results.extend(surface_grade.sub_goals)
             if visual_recorder is not None:
                 try:
+                    t7_evidence = await asyncio.to_thread(
+                        _build_cua_t7_evidence,
+                        world=world,
+                        check_handle=check_handle,
+                        calls=calls,
+                        surface_browser=surface_browser,
+                        surface_desktop=surface_desktop,
+                        world_diff=call_outcome.world_diff,
+                        world_state=world_state,
+                    )
                     (visual_recorder.output_dir / "cua_guards.json").write_text(
                         json.dumps(
-                            {**cua_guards, "scenario_key": scenario.scenario_key},
+                            {
+                                **cua_guards,
+                                "invariants": surface_grade.invariants,
+                                "verifiers": list(
+                                    surface_grade.report.get("verifiers") or ()
+                                ),
+                                "scenario_key": scenario.scenario_key,
+                                **t7_evidence,
+                            },
                             indent=2,
                             sort_keys=True,
                         ),
@@ -3772,6 +4296,15 @@ class HostedScheduler:
                     )
                 except OSError as exc:
                     logger.warning("failed writing cua_guards.json: %s", exc)
+            if surface_grade.guard_reason:
+                logger.info(
+                    "cua guards failed scenario %s: %s",
+                    scenario.scenario_key,
+                    surface_grade.guard_reason,
+                )
+                note = "; ".join(
+                    one for one in (note, surface_grade.guard_reason) if one
+                )
 
         # One decision, shared with the external trainer driver, so a reward cannot come to mean
         # something other than this verdict (T32). The rules live in `terminal_verdict.decide`;
@@ -3783,7 +4316,9 @@ class HostedScheduler:
             duplicates=call_outcome.duplicates,
             off_script=None,  # already returned above, before per-actor evidence was attached
             lacking_evidence=frozenset(
-                goal.name for goal in scenario.sub_goals if _missing_evidence(goal, call_outcome)
+                goal.name
+                for goal in scenario.sub_goals
+                if _missing_evidence(goal, call_outcome)
             ),
         )
         if not decision.graded:
@@ -3791,7 +4326,10 @@ class HostedScheduler:
                 scenario,
                 world_index,
                 attempt,
-                _failure(decision.failure_code or "judge_undecided", decision.failure_detail or ""),
+                _failure(
+                    decision.failure_code or "judge_undecided",
+                    decision.failure_detail or "",
+                ),
                 sub_goals=tuple(sub_goal_results),
                 call=self._call_summary(call_outcome),
                 retry=False,
@@ -3802,7 +4340,9 @@ class HostedScheduler:
             # `decide_terminal` already failed the trial for this; the note is what a reader needs.
             # A graded receipt carries no `failure` (that is an errored run's), so why is its reason,
             # beside any note on the trial.
-            note = "; ".join(one for one in (note, duplicate_reason(call_outcome.duplicates)) if one)
+            note = "; ".join(
+                one for one in (note, duplicate_reason(call_outcome.duplicates)) if one
+            )
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
             scenario_id=scenario.scenario_id,
@@ -3810,7 +4350,7 @@ class HostedScheduler:
             world_index=world_index,
             status=status,
             sub_goals=tuple(sub_goal_results),
-            evaluations=(),
+            evaluations=tuple(surface_evaluations),
             call=self._call_summary(call_outcome),
             failure=None,
             reason=note,
@@ -3823,7 +4363,11 @@ class HostedScheduler:
         self, outcome: ResultReceipt | _Retry, episode: str | None, before: int
     ) -> ResultReceipt | _Retry:
         """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
-        if not isinstance(outcome, ResultReceipt) or outcome.call is None or not episode:
+        if (
+            not isinstance(outcome, ResultReceipt)
+            or outcome.call is None
+            or not episode
+        ):
             return outcome
         calls = self._pool.policy_calls(episode)
         if calls is None:
@@ -3865,7 +4409,8 @@ class HostedScheduler:
                 failure,
                 sub_goals=sub_goals,
                 call=call,
-                mark_unhealthy=failure.code in {"world_unavailable", "site_reset_failed"},
+                mark_unhealthy=failure.code
+                in {"world_unavailable", "site_reset_failed"},
                 reason=reason,
             )
         return ResultReceipt(

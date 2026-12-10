@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import socket
 import threading
@@ -860,6 +861,38 @@ def test_ingress_classifies_timeout_type_not_message(
             },
             "chat_ingress_failed",
         ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "chat_ingress_failed",
+        ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 502,
+                "error": "ModuleNotFoundError: No module named 'anthropic'",
+            },
+            "chat_ingress_failed",
+        ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 503,
+                "response_excerpt": "upstream temporarily unavailable",
+            },
+            "external_service_unavailable",
+        ),
+        (
+            {
+                "failure_stage": "tool_events",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "external_service_unavailable",
+        ),
     ],
 )
 def test_ingress_classifies_stream_transport_failures(trace, code):
@@ -880,12 +913,17 @@ def test_internal_readiness_initializes_real_chat_and_requires_reset(tmp_path, p
         interface=interface(setup_requests=[{"path": "/profiles"}]),
     ))
 
+    trace_ticks = itertools.count(1)
+
     class World:
         def read_only(self):
             return self
 
         def state(self):
-            return {"profiles": [{"present": state["profile"]}]}
+            return {
+                "profiles": [{"present": state["profile"]}],
+                "_alk_tool_trace": [{"at": next(trace_ticks)}],
+            }
 
     class Factory:
         async def create(self, *args, **kwargs):
@@ -918,6 +956,63 @@ def test_internal_readiness_initializes_real_chat_and_requires_reset(tmp_path, p
     assert receipt["status"] == ("passed" if reset_mode == "restore" else "failed")
     assert not (authoring / "scenarios").exists()
     assert not (authoring / "runtime-validation.json").exists()
+
+
+@pytest.mark.parametrize("reset_mode", ["error", "leave_mutated"])
+def test_internal_readiness_preserves_probe_error_when_cleanup_reset_fails(
+    tmp_path, monkeypatch, reset_mode
+):
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import _probe_runtime_readiness
+
+    source = tmp_path / "source"
+    source.mkdir()
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(runtime=Runtime(
+        language="python", command=["python", "app.py"],
+        interface=interface(),
+    ))
+    mutated = False
+    reset_calls = 0
+
+    async def fail_probe(**kwargs):
+        nonlocal mutated
+        mutated = True
+        raise RuntimeValidationError("runtime", "probe boom")
+
+    monkeypatch.setattr(chat_readiness, "probe_chat_ingress", fail_probe)
+
+    class World:
+        def read_only(self):
+            return self
+
+        def state(self):
+            return {"profiles": [{"mutated": mutated}]}
+
+    class Factory:
+        async def create(self, *args, **kwargs):
+            return World()
+
+    class Provider:
+        async def reset(self, *args, **kwargs):
+            nonlocal reset_calls
+            reset_calls += 1
+            if reset_mode == "error":
+                raise RuntimeError("cleanup reset failed")
+
+    with pytest.raises(RuntimeValidationError, match="probe boom"):
+        asyncio.run(_probe_runtime_readiness(
+            job=SimpleNamespace(seed=0), source=source, authoring=authoring,
+            manifest=SimpleNamespace(digest="bundle"), contract=contract,
+            provider=Provider(), runtime=SimpleNamespace(
+                endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:9")}
+            ), factory=Factory(), work=tmp_path, values={}, redactions={},
+        ))
+    assert reset_calls == 1
+    receipt = json.loads((authoring / "generic-harness/runtime-readiness.json").read_text())
+    assert receipt["status"] == "failed"
+    assert receipt["reset"] == "failed"
 
 
 def test_internal_readiness_keeps_the_cause_of_an_agent_that_crashes_on_reset(
