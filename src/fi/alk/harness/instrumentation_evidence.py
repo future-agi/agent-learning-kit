@@ -252,7 +252,20 @@ def _dependencies(manifest: dict[str, Any]) -> set[str]:
     return names
 
 
-def _python_imports(root: Path, reached: Iterable[Path] = ()) -> tuple[set[str], bool]:
+def uses_langgraph_postgres_checkpointer(
+    root: Path, reached: Iterable[Path] = ()
+) -> bool:
+    """Whether any non-TYPE_CHECKING Python import references ``langgraph.checkpoint.postgres``."""
+    imported, _ = _python_imports(root, reached=reached, needles=(b"langgraph",))
+    return any(_within(name, "langgraph.checkpoint.postgres") for name in imported)
+
+
+def _python_imports(
+    root: Path,
+    reached: Iterable[Path] = (),
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
+) -> tuple[set[str], bool]:
     """The modules the Python files import, and whether there was any Python file to read."""
     python_read = False
     imported: set[str] = set()
@@ -272,12 +285,12 @@ def _python_imports(root: Path, reached: Iterable[Path] = ()) -> tuple[set[str],
                 # Only a module at the top of the repository sits ahead of the
                 # installed package on the import path.
                 local.add(file_name[: -len(".py")])
-            _read_imports(directory / file_name, budget, escapes, imported)
+            _read_imports(directory / file_name, budget, escapes, imported, needles=needles)
     for path in sorted(reached):
         # The folder's own files were read above.
         if path.suffix == ".py" and not is_within(path, root):
             python_read = True
-            _read_imports(path, budget, escapes, imported)
+            _read_imports(path, budget, escapes, imported, needles=needles)
     return {name for name in imported if name.split(".")[0] not in local}, python_read
 
 
@@ -300,9 +313,14 @@ def _python_folders(root: Path, *, every: bool = False) -> Iterable[tuple[Path, 
 
 
 def _read_imports(
-    path: Path, budget: ParseBudget, escapes: EscapeBudget, imported: set[str]
+    path: Path,
+    budget: ParseBudget,
+    escapes: EscapeBudget,
+    imported: set[str],
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
 ) -> None:
-    text = read_module(path, needles=_NAMES, escapes=escapes, also=(also := []))
+    text = read_module(path, needles=needles, escapes=escapes, also=(also := []))
     if text is None:
         return
     # An import and `python file.py` can read a crafted file two ways: each reading on its own.

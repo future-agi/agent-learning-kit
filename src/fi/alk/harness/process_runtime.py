@@ -3582,6 +3582,7 @@ def spawn_source_process(
             "HARNESS_TOOL_TRACE" in process.environment
             or "FI_WORKER_HEALTH_PORT" in process.environment
             or "ALK_OPENAI_AGENTS_CHAT_COMPLETIONS" in process.environment
+            or "ALK_LANGGRAPH_POSTGRES_SETUP" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
         mark_hook_due = "FI_SIMULATION_EXPORT" in customer_code_environment
@@ -3650,6 +3651,15 @@ def spawn_source_process(
                     .read_bytes()
                 )
                 observer.chmod(0o444)
+        if process.environment.get("ALK_LANGGRAPH_POSTGRES_SETUP") == "1":
+            lg_hook = world_dir / "langgraph_postgres_bootstrap.py"
+            if not lg_hook.exists():
+                lg_hook.write_bytes(
+                    Path(__file__)
+                    .with_name("langgraph_postgres_bootstrap.py")
+                    .read_bytes()
+                )
+                lg_hook.chmod(0o444)
         if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
             # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
             # before world_dir is chowned to svc-tools, so the harness can update it in-place
