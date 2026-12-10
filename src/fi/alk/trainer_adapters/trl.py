@@ -243,6 +243,7 @@ class FutureAgiEnvironment:
     gate: SessionGate
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
+    _tool_name_map: Mapping[str, str] = {}
     _speech_tool: str | None = None
 
     def __init__(self) -> None:
@@ -571,6 +572,7 @@ def environment_factory(
         "_coordinator": _RoundCoordinator(gate),
     }
     tool_names: list[str] = []
+    tool_name_map: dict[str, str] = {}
     used = set(namespace) | _RESERVED | set(dir(FutureAgiEnvironment))
     for spec in tools:
         name = str(spec.get("name") or "")
@@ -581,7 +583,9 @@ def environment_factory(
             used.add(method_name)
             namespace[method_name] = method
             tool_names.append(method_name)
+            tool_name_map[method_name] = name
     namespace["_tool_names"] = tuple(tool_names)
+    namespace["_tool_name_map"] = tool_name_map
     namespace["_speech_tool"] = speech_tool
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
@@ -718,10 +722,13 @@ def _run_rollout_tools(
                 continue
         else:
             arguments = dict(raw_args)
-        if name not in type(env)._tool_names:
-            content = f"error: tool {name} not found"
-        else:
+        tool_name_map = getattr(type(env), "_tool_name_map", {})
+        if name in tool_name_map:
+            content = env._call(tool_name_map[name], arguments)
+        elif name in tool_name_map.values() or name in type(env)._tool_names:
             content = env._call(name, arguments)
+        else:
+            content = f"error: tool {name} not found"
         tool_messages.append({"role": "tool", "name": name, "content": content})
         if env._ended or env.dropped is not None or env._fatal_error is not None:
             break
@@ -731,6 +738,8 @@ def _run_rollout_tools(
 def _generate_single_turn_resilient(
     trainer: Any,
     prompt_ids_list: list[list[int]],
+    *,
+    allow_all_fail: bool = False,
 ) -> tuple[list[list[int] | None], list[list[float] | None] | None, dict[int, Exception]]:
     """Run batched generation, falling back to per-prompt retry on generation or HTTP errors."""
     try:
@@ -752,9 +761,10 @@ def _generate_single_turn_resilient(
     out_lps: list[list[float] | None] = [None] * len(prompt_ids_list)
     saw_lps = False
     errors: dict[int, Exception] = {}
+    attempts = 1 if len(prompt_ids_list) == 1 else 2
     for pos, single_prompt in enumerate(prompt_ids_list):
         last_exc: Exception | None = None
-        for _attempt in range(2):
+        for _attempt in range(attempts):
             try:
                 one_ids, one_lps, _ = trainer._generate_single_turn(
                     [single_prompt],
@@ -772,6 +782,8 @@ def _generate_single_turn_resilient(
                 last_exc = exc
         if last_exc is not None:
             errors[pos] = last_exc
+    if prompt_ids_list and len(errors) == len(prompt_ids_list) and not allow_all_fail:
+        raise errors[0]
     return out_ids, (out_lps if saw_lps else None), errors
 
 
@@ -1021,7 +1033,9 @@ def make_rollout_func(
                         for idx in surviving
                     ]
                     post_ids, post_logprobs, post_errors = _generate_single_turn_resilient(
-                        trainer, next_prompt_ids
+                        trainer,
+                        next_prompt_ids,
+                        allow_all_fail=len(surviving) < len(active_idxs),
                     )
                     for pos, idx in enumerate(surviving):
                         if pos in post_errors:

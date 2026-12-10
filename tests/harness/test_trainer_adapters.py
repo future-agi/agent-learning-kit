@@ -2467,14 +2467,143 @@ def test_trl_rollout_func_drops_failed_generation_per_task_and_grades_rest() -> 
             return [500]
 
     svc = Service(reward=1.0)
-    svc.tools = [
-        {"name": "say", "description": "Speak to user", "input_schema": {"type": "object"}},
+    tools = [
+        {
+            "name": "say",
+            "description": "Speak to user",
+            "input_schema": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]},
+        },
         {"name": TERMINAL, "description": "End", "input_schema": {"type": "object"}},
     ]
-    Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+    Env = environment_factory(ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS)
     rollout = make_rollout_func(Env)
     trainer = _FlakyGenTrainer()
     with pytest.warns(UserWarning, match="rollout 0 dropped on generation error"):
         out = rollout([r["prompt"] for r in trainer._alk_batch_inputs], trainer)
     assert out["rewards"] == [None, 1.0, 1.0]
+    assert Env.gate.active == 0
+
+
+def test_trl_rollout_func_terminal_method_and_non_identifier_tool_name_end_to_end() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, len(conversation)]}
+
+    class _ToolTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        max_tool_calling_iterations = 4
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "t1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "t2"},
+        ]
+
+        def __init__(self, use_terminal_tool: bool) -> None:
+            self._use_terminal_tool = use_terminal_tool
+            self._step = 0
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self._step += 1
+            return [[self._step, 99] for _ in prompt_ids], [[-0.1, -0.2] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, ids, **_kw):
+            if ids[0] == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {"name": "a_b", "arguments": {"x": "ok"}},
+                        }
+                    ],
+                }
+            if ids[0] == 2 and self._use_terminal_tool:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": TERMINAL, "arguments": {}}}
+                    ],
+                }
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    seen_calls: list[str] = []
+
+    class _NonIdentSvc(Service):
+        def stream(self, method, url, *, headers, json_body=None):
+            if url.endswith("/call") and json_body:
+                seen_calls.append(str(json_body.get("name")))
+            yield from super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _NonIdentSvc()
+    tools = [
+        {
+            "name": "a-b",
+            "description": "Hyphen tool",
+            "input_schema": {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            },
+        },
+        {"name": TERMINAL, "description": "End", "input_schema": {"type": "object"}},
+    ]
+    Env = environment_factory(ENV, tools=tools, transport=svc, keepalive_seconds=None, **KEYS)
+    assert hasattr(Env, "a_b")
+    assert hasattr(Env, TERMINAL)
+    rollout = make_rollout_func(Env)
+
+    out_terminal = rollout(
+        [r["prompt"] for r in _ToolTrainer._alk_batch_inputs],
+        _ToolTrainer(use_terminal_tool=True),
+    )
+    out_plain = rollout(
+        [r["prompt"] for r in _ToolTrainer._alk_batch_inputs],
+        _ToolTrainer(use_terminal_tool=False),
+    )
+    assert out_terminal["rewards"] == [1.0, 1.0]
+    assert out_plain["rewards"] == [1.0, 1.0]
+    assert "a-b" in seen_calls
+    assert TERMINAL in seen_calls
+    assert Env.gate.active == 0
+
+
+def test_trl_rollout_func_raises_when_entire_batch_generation_fails() -> None:
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _DownTrainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "t1"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "t2"},
+        ]
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            raise ConnectionError("vLLM server unreachable")
+
+    svc = Service(reward=1.0)
+    Env = environment_factory(ENV, tools=[], transport=svc, keepalive_seconds=None, **KEYS)
+    rollout = make_rollout_func(Env)
+    with pytest.raises(ConnectionError, match="vLLM server unreachable"):
+        rollout([r["prompt"] for r in _DownTrainer._alk_batch_inputs], _DownTrainer())
     assert Env.gate.active == 0
