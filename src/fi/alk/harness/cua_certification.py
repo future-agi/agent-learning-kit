@@ -1405,6 +1405,26 @@ def _discover_mutating_route_for_probe_e(
             if isinstance(chosen_entry.get("args"), Mapping)
             else {}
         )
+        if not ref_args:
+            # Browser-only Hybrid solutions carry no direct tool-call steps; synthesize
+            # probe payload from the scenario's DB verifier `where` + `expected` fields
+            # so Probe E actually triggers a state-mutating write and proves api_bypass catches it.
+            st_probe = _surface_task_of(scenario)
+            v_specs = (
+                st_probe.get("verifier_specs", ())
+                if isinstance(st_probe, Mapping)
+                else (getattr(st_probe, "verifier_specs", ()) or ())
+            )
+            for spec in v_specs or ():
+                if (
+                    isinstance(spec, Mapping)
+                    and str(spec.get("kind") or "").strip().lower() == "db"
+                ):
+                    for bucket in (spec.get("where"), spec.get("expected")):
+                        if isinstance(bucket, Mapping):
+                            for bk, bv in bucket.items():
+                                if not raw_args_map or bk in raw_args_map:
+                                    ref_args.setdefault(str(bk), bv)
 
         # Map path parameter name -> value from reference arguments (or fallback "1")
         path_param_values: dict[str, str] = {}
