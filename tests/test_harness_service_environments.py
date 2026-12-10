@@ -4132,7 +4132,9 @@ def test_references_are_accepted_where_the_runner_shares_the_host_path(
     _validate_compose_security(_with_file_spec("secrets"), (source, compose_folder))
     _validate_compose_security(_with_file_spec("configs"), (source, compose_folder))
 
-    assert calls and all(call[0] == "inspect" and call[-1] == "runner" for call in calls)
+    assert calls and all(
+        call[0] == "inspect" and call[-1] == "runner" for call in calls
+    )
 
 
 def test_the_runner_named_self_is_found_by_its_host_name(monkeypatch, tmp_path):
@@ -4183,7 +4185,9 @@ def _unproven_cases(tmp_path):
         "tmpfs",
     ],
 )
-def test_a_bind_is_refused_where_the_host_path_is_not_shown(monkeypatch, tmp_path, case):
+def test_a_bind_is_refused_where_the_host_path_is_not_shown(
+    monkeypatch, tmp_path, case
+):
     source, compose_folder = _job_folders(tmp_path)
     _runner_mounts(monkeypatch, _unproven_cases(tmp_path)[case])
 
@@ -4305,12 +4309,16 @@ def test_the_managed_store_schema_mount_built_by_the_harness_follows_the_rule(
     source = tmp_path / "job"
     source.mkdir()
     (source / "Dockerfile").write_text("FROM python:3.12-slim\n")
-    (source / "init.sql").write_text("CREATE TABLE canary (id Int32) ENGINE = Memory;\n")
+    (source / "init.sql").write_text(
+        "CREATE TABLE canary (id Int32) ENGINE = Memory;\n"
+    )
     contract = AgentContract(
         agent="schema-canary",
         tools=[ToolSpec(name="chart", args=["metric"])],
         real_use_cases=["answer a question"],
-        dependencies=[Dependency(name="analytics", kind="datastore", engine="clickhouse")],
+        dependencies=[
+            Dependency(name="analytics", kind="datastore", engine="clickhouse")
+        ],
         data_store=DataStore(
             kind="clickhouse",
             configured_by="CLICKHOUSE_URL",
@@ -4323,7 +4331,9 @@ def test_the_managed_store_schema_mount_built_by_the_harness_follows_the_rule(
     target = _managed_compose(source, tmp_path / "session", contract)
     assert target is not None
     volumes = json.loads(target.read_text())["services"]["clickhouse"]["volumes"]
-    assert volumes and volumes[0].startswith(os.path.realpath(source / "init.sql") + ":")
+    assert volumes and volumes[0].startswith(
+        os.path.realpath(source / "init.sql") + ":"
+    )
     stack = {"services": {"clickhouse": {"image": "clickhouse", "volumes": volumes}}}
     root = os.path.realpath(source)
 

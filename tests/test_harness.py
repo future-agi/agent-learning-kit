@@ -13524,7 +13524,8 @@ def test_a_credential_bind_is_written_where_its_folder_is_shown(monkeypatch, tmp
 
     folder = tmp_path.resolve()
     _runner_with_mounts(
-        monkeypatch, [{"Type": "bind", "Source": str(folder), "Destination": str(folder)}]
+        monkeypatch,
+        [{"Type": "bind", "Source": str(folder), "Destination": str(folder)}],
     )
 
     assert provisioning._credential_volume(folder / "key.json", "/run/k") == [
@@ -13627,7 +13628,11 @@ def test_runtime_trace_takes_the_deepest_runner_mount(monkeypatch):
     _runner_with_mounts(
         monkeypatch,
         [
-            {"Type": "volume", "Name": "harness-artifacts", "Destination": "/var/lib/alk-sandbox"},
+            {
+                "Type": "volume",
+                "Name": "harness-artifacts",
+                "Destination": "/var/lib/alk-sandbox",
+            },
             {
                 "Type": "bind",
                 "Source": "/srv/harness-artifacts",
