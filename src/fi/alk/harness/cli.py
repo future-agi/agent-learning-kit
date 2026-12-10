@@ -1610,6 +1610,35 @@ async def _auto(args: argparse.Namespace) -> int:
                     )
                     _report_failure_file(destination)
                     return EXIT_REFUSED
+                if (
+                    job.source.kind is not SourceKind.PROVIDER
+                    and (destination / "contract.json").is_file()
+                ):
+                    from .authoring_runtime_validation import (
+                        check_unsupported_voice_transport,
+                    )
+                    from .contract import AgentContract
+                    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
+
+                    try:
+                        saved_contract = AgentContract.model_validate_json(
+                            (destination / "contract.json").read_text(encoding="utf-8")
+                        )
+                    except (OSError, ValueError):
+                        saved_contract = None
+                    if saved_contract is not None:
+                        voice_error = check_unsupported_voice_transport(
+                            source, saved_contract, job
+                        )
+                        if voice_error is not None:
+                            emit(
+                                "harness.stage.failed",
+                                label,
+                                status=EXIT_REFUSED,
+                                code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+                                detail=str(voice_error),
+                            )
+                            raise voice_error
             if label == "scenarios" and not status and job.require_tool_workflow:
                 from .contract import AgentContract, validate_tool_workflow
 
