@@ -85,7 +85,7 @@
     "itinerary_checked_before_acting",
     "disruption_checked_before_acting"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

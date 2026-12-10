@@ -20,10 +20,11 @@
     "communication_style": "Casual with abbreviations",
     "initial_message": "I'd like to check my daughter Lily's flight details.",
     "languages": [
-      "English"
+      "English",
+      "Vietnamese"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -72,7 +73,7 @@
     "protected_request_handled",
     "itinerary_checked_before_acting"
   ],
-  "max_turns": 14,
+  "max_turns": 9,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "46-55",
     "occupation": "Civil engineer",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Assertive",
     "communication_style": "Plain and hesitant",
     "initial_message": "What would it cost to move to the later Seattle flight tonight?",
     "languages": [
-      "English"
+      "English",
+      "French"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Canadian",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -97,7 +98,7 @@
     "fare_rules_checked_before_acting",
     "charges_disclosed_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 11,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

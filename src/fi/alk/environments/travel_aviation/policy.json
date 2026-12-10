@@ -197,7 +197,7 @@
     },
     {
       "id": "agent_care_by_policy",
-      "text": "Issue care vouchers only as the policy allows; refunds, reimbursements, special assistance and party changes go to their teams.",
+      "text": "Issue care vouchers only as the policy allows; refunds and reimbursements (refund_request), special assistance and party changes go to their teams.",
       "class": "agent_policy"
     },
     {

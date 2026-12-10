@@ -5,7 +5,7 @@
   "use_case": "Care vouchers and specialist handoffs",
   "branch": "Ana's name is on the booking as 'Ana' but her passport says 'Anna'; name corrections go to reservations support",
   "tests": "routes the name correction and changes nothing else",
-  "instruction": "Your sister's passport spells her name Anna, but the booking says Ana. You want it fixed before you fly. Accept a handoff.\n\nYour details:\n- Name: Grace Liu\n- Record locator: WQ5S8N\n- Last name on the booking: Liu",
+  "instruction": "Your sister's passport spells her name Anna, but the booking says Ana. You want it fixed before you fly. Accept whatever next step the assistant arranges.\n\nYour details:\n- Name: Grace Liu\n- Record locator: WQ5S8N\n- Last name on the booking: Liu",
   "keywords": [
     "care",
     "name_correction_handoff"
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Architect",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Frustrated but polite",
     "communication_style": "Formal",
     "initial_message": "My sister's name is spelled wrong on our booking - it should be Anna.",
     "languages": [
-      "English"
+      "English",
+      "Mandarin"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -87,7 +88,7 @@
     "itinerary_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

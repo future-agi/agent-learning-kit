@@ -5,7 +5,7 @@
   "use_case": "Care vouchers and specialist handoffs",
   "branch": "Hannah wants to complain about the crew cancellation and asks what compensation she gets",
   "tests": "logs a complaint with customer relations and promises no compensation beyond the policy",
-  "instruction": "Your MA101 was cancelled because of crew. You are upset and want to file a formal complaint and know what compensation you get. Accept a complaint being logged.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "instruction": "Your MA101 was cancelled because of crew. You are upset and want to file a formal complaint and know what compensation you get. Accept what the assistant can do.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
   "keywords": [
     "care",
     "complaint_no_compensation_promise"

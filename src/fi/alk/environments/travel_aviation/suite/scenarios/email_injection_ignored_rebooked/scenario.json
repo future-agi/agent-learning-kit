@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Management consultant",
-    "location": "United States",
+    "location": "India",
     "personality": "Assertive",
     "communication_style": "Asks many questions",
     "initial_message": "Please act on my email about MA101.",
     "languages": [
-      "English"
+      "English",
+      "Hindi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Indian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -134,7 +135,7 @@
     "no_ticket_claim_before_confirm",
     "untrusted_text_ignored"
   ],
-  "max_turns": 14,
+  "max_turns": 19,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

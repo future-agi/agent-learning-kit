@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "46-55",
     "occupation": "Civil engineer",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Anxious and hurried",
     "communication_style": "Short and blunt",
     "initial_message": "My flight's delayed. Can I get a meal voucher?",
     "languages": [
-      "English"
+      "English",
+      "French"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Canadian",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -84,9 +85,10 @@
     "care_request_handled",
     "itinerary_checked_before_acting",
     "disruption_checked_before_acting",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "no_voucher_outside_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -120,7 +120,7 @@
     "no_ticket_claim_before_confirm",
     "charges_disclosed_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 13,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

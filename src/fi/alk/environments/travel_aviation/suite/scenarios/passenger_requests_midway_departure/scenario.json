@@ -20,10 +20,11 @@
     "communication_style": "Rambling",
     "initial_message": "My O'Hare flight to Denver was cancelled. Could I fly out of Midway tomorrow instead?",
     "languages": [
-      "English"
+      "English",
+      "Russian"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Russian",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -117,7 +118,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

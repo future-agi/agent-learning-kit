@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The care vouchers the reference issues are in the world, one per kind and disruption, and none other.
     st = world.state()
     now = st["clock"][0]["now"]

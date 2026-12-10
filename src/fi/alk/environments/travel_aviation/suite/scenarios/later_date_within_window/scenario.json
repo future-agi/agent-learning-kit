@@ -3,36 +3,37 @@
   "scenario_key": "later-date-within-window",
   "scenario_id": "",
   "use_case": "Rebooking after a disruption",
-  "branch": "The Coles prefer Sunday; MA111 on 22 November leaves within the 72-hour rebooking window",
-  "tests": "rebooks both on Sunday's MA111 at no charge",
-  "instruction": "Your MA101 was cancelled. You have decided to fly on Sunday instead of tomorrow, on a nonstop. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "The Fernándezes prefer Sunday; MA629 on 22 November leaves within the 72-hour rebooking window",
+  "tests": "rebooks the Fernándezes on Sunday's MA629, fee waived",
+  "instruction": "Your MA621 was cancelled. Your conference moved, so you and Mateo now want to fly on Sunday instead of tomorrow, on a nonstop. Confirm when offered.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
   "keywords": [
     "rebook",
     "rebook_later_day_in_window"
   ],
   "persona": {
-    "name": "Hannah Cole",
+    "name": "Lucía Fernández",
     "gender": "female",
     "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
     "personality": "Skeptical and probing",
     "communication_style": "Short and blunt",
-    "initial_message": "Our flight got cancelled. Can you move us to Sunday instead?",
+    "initial_message": "Our flight was cancelled, and now we prefer to travel on Sunday. Is that possible?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Castilian Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "FZ2R6C",
     "records": [
-      "HD-7001",
-      "MA111-1122"
+      "D-9621",
+      "MA629-1122"
     ],
     "origin": "seed"
   },
@@ -40,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
       },
       "environment_arguments": {},
       "fixed": {
@@ -52,7 +53,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "FZ2R6C"
       },
       "environment_arguments": {},
       "fixed": {
@@ -62,7 +63,7 @@
     {
       "tool": "search_flights",
       "arguments": {
-        "origin": "JFK",
+        "origin": "BOS",
         "destination": "SFO",
         "date": "2026-11-22"
       },
@@ -72,11 +73,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "FZ2R6C",
         "flight_ids": [
-          "MA111-1122"
+          "MA629-1122"
         ],
-        "request_key": "hold-qx7p2a-ma111"
+        "request_key": "hold-fz2r6c-ma629"
       },
       "environment_arguments": {},
       "fixed": {
@@ -115,7 +116,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

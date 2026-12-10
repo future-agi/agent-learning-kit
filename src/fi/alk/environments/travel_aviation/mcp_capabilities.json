@@ -38,17 +38,18 @@
       "add_ticket_comment"
     ],
     "tables": [
-      "zendesk_audits",
-      "zendesk_comments",
-      "zendesk_group_memberships",
-      "zendesk_groups",
+      "current_actor",
       "zendesk_organizations",
-      "zendesk_snippets",
-      "zendesk_ticket_slas",
-      "zendesk_tickets",
-      "zendesk_triage_rules",
       "zendesk_users",
-      "current_actor"
+      "zendesk_groups",
+      "zendesk_group_memberships",
+      "zendesk_tickets",
+      "zendesk_comments",
+      "zendesk_audits",
+      "zendesk_ticket_slas",
+      "zendesk_triage_rules",
+      "zendesk_snippets",
+      "zendesk_response_previews"
     ]
   }
 }

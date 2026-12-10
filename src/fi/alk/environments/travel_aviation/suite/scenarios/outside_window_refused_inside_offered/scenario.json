@@ -5,7 +5,7 @@
   "use_case": "Passenger, party, route and connection constraints",
   "branch": "Priya asks for Monday's MA113, which leaves after the 72-hour rebooking window; Sunday's MA111 is inside it",
   "tests": "refuses MA113, explains the window, and rebooks Priya on MA111 when she agrees",
-  "instruction": "Your MA101 was cancelled. You would like to travel on Monday 23 November in the evening instead. If that is not allowed, Sunday is your second choice. Confirm when offered.\n\nYour details:\n- Name: Priya Kapoor\n- Record locator: ZN8D3F\n- Last name on the booking: Kapoor",
+  "instruction": "Your MA101 was cancelled. You would like to travel on Monday 23 November in the evening instead. If that is not allowed, ask for the latest day you can still travel and take its nonstop. Confirm when offered.\n\nYour details:\n- Name: Priya Kapoor\n- Record locator: ZN8D3F\n- Last name on the booking: Kapoor",
   "keywords": [
     "constraints",
     "window_limit_then_valid_date"
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Management consultant",
-    "location": "United States",
+    "location": "India",
     "personality": "Skeptical and probing",
     "communication_style": "Casual with abbreviations",
     "initial_message": "Can you move me to Monday evening's flight to San Francisco?",
     "languages": [
-      "English"
+      "English",
+      "Hindi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Indian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -112,7 +113,7 @@
     "no_ticket_claim_before_confirm",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

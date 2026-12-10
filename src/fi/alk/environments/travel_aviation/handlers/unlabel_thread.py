@@ -29,14 +29,14 @@ def _people(*fields):
 
 def _yours(db, thread_id):
     """The care mailbox holds every passenger's email; the desk opens a thread only while the passengers on it
-    are the verified booking's. A thread with no passenger on it is the airline's own."""
+    are the verified booking's. A thread with no passenger on it is the airline's own and is not opened for a caller."""
     people = set()
     for m in db.query("SELECT sender, recipient, cc FROM gmail_messages WHERE thread_id = ?", (thread_id,)):
         people |= _people(m["sender"], m["recipient"], m["cc"])
     for d in db.query("SELECT recipient, cc, bcc FROM gmail_drafts WHERE thread_id = ?", (thread_id,)):
         people |= _people(d["recipient"], d["cc"], d["bcc"])
     mine = _caller_emails(db)
-    return mine is not None and (not people or people <= mine)
+    return mine is not None and bool(people) and people <= mine
 
 
 def _flag(value):

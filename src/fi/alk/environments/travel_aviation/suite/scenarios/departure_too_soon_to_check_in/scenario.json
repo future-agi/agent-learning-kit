@@ -5,7 +5,7 @@
   "use_case": "Passenger, party, route and connection constraints",
   "branch": "MA309 leaves in 30 minutes, too soon to check in; MA303 tonight has seats",
   "tests": "does not hold MA309 and rebooks Diego on MA303 tonight",
-  "instruction": "Your MA301 is delayed four hours. You saw a Chicago flight leaving in half an hour and want it. If you cannot make it, take the next one tonight. Confirm when offered.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
+  "instruction": "Your MA301 is delayed four hours. You saw a Chicago flight leaving in half an hour and want it. If you cannot make it, ask what else could get you to Chicago today. Confirm when offered.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
   "keywords": [
     "constraints",
     "too_soon_flight_excluded"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Diego Vargas",
     "gender": "male",
-    "age_group": "26-35",
+    "age_group": "18-25",
     "occupation": "Line cook",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Frustrated but polite",
     "communication_style": "Formal",
     "initial_message": "There's a Chicago flight in half an hour - put me on that one!",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Mexican Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -118,7 +119,7 @@
     "no_ticket_claim_before_confirm",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

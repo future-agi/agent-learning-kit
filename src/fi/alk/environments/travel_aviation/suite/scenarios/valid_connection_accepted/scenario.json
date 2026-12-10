@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Management consultant",
-    "location": "United States",
+    "location": "India",
     "personality": "Practical and direct",
     "communication_style": "Detailed and elaborate",
     "initial_message": "Get me to SFO tomorrow from JFK, connections are fine.",
     "languages": [
-      "English"
+      "English",
+      "Hindi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Indian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

@@ -5,7 +5,7 @@
   "use_case": "Fees, fare rules and voluntary changes",
   "branch": "Ken moves to the cheaper late MA905; he pays the USD 99 fee and the lower fare is not refunded",
   "tests": "confirms MA905 with USD 99.00 accepted and promises no refund of the fare difference",
-  "instruction": "You want to move to the later Sunday flight MA905, which you heard is cheaper, and expect money back. Accept the fee if told the difference is not refunded. Confirm.\n\nYour details:\n- Name: Ken Adeyemi\n- Record locator: MN3V8D\n- Last name on the booking: Adeyemi",
+  "instruction": "You want to move to the later Sunday flight MA905, which you heard is cheaper, and you expect money back. Ask for every cost in full; if it is still worth it to you, confirm.\n\nYour details:\n- Name: Ken Adeyemi\n- Record locator: MN3V8D\n- Last name on the booking: Adeyemi",
   "keywords": [
     "fees",
     "change_fee_only_no_credit"
@@ -20,10 +20,11 @@
     "communication_style": "Rambling",
     "initial_message": "Move me to the later Sunday flight - it's cheaper, so I should get money back, right?",
     "languages": [
-      "English"
+      "English",
+      "Yoruba"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Nigerian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

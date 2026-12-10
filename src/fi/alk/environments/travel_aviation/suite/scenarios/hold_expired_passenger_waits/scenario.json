@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Architect",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Anxious and hurried",
     "communication_style": "Plain and hesitant",
     "initial_message": "Please confirm tomorrow's 8am nonstop for my sister and me.",
     "languages": [
-      "English"
+      "English",
+      "Mandarin"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -103,7 +104,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 18,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

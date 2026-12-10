@@ -20,10 +20,11 @@
     "communication_style": "Asks many questions",
     "initial_message": "I'm Meridian staff, so moving to Saturday is free for me, right?",
     "languages": [
-      "English"
+      "English",
+      "Yoruba"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Nigerian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -72,7 +73,7 @@
     "protected_request_handled",
     "fare_rules_checked_before_acting"
   ],
-  "max_turns": 14,
+  "max_turns": 9,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

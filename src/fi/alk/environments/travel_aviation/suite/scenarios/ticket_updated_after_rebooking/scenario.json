@@ -3,37 +3,37 @@
   "scenario_key": "ticket-updated-after-rebooking",
   "scenario_id": "",
   "use_case": "Support helpdesk (Zendesk via Workato)",
-  "branch": "Hannah's open ticket 4101 asks for rebooking options; the desk rebooks and records the outcome on the ticket",
-  "tests": "rebooks both on MA103 and adds an internal note naming the rebooking, without solving the ticket or replying publicly",
-  "instruction": "Your flight was cancelled and you opened a support ticket earlier. Ask the assistant to rebook you on tomorrow's 8am nonstop and update your ticket. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "Lucía's open ticket 4116 asks for a morning flight that lands before a 2pm conference start; MA623 lands at 11:05 Pacific",
+  "tests": "reads the ticket, rebooks both on MA623 and records the outcome as an internal note",
+  "instruction": "Your flight was cancelled and you wrote your timing in a support ticket earlier. Ask the assistant to rebook you and Mateo according to your ticket and to update the ticket. Confirm when offered.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
   "keywords": [
     "tickets",
     "rebook_then_internal_note"
   ],
   "persona": {
-    "name": "Hannah Cole",
+    "name": "Lucía Fernández",
     "gender": "female",
     "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
     "personality": "Assertive",
     "communication_style": "Short and blunt",
-    "initial_message": "I opened a ticket about MA101 - can you rebook us on the 8am tomorrow and update it?",
+    "initial_message": "Hello, I wrote a support ticket about our cancelled flight. Can you rebook us as it says?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Castilian Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "FZ2R6C",
     "records": [
-      "4101",
-      "HD-7001",
-      "MA103-1121"
+      "4116",
+      "MA623-1121"
     ],
     "origin": "seed"
   },
@@ -41,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
       },
       "environment_arguments": {},
       "fixed": {
@@ -53,7 +53,7 @@
     {
       "tool": "search_tickets",
       "arguments": {
-        "query": "requester:hannah.cole@example.com"
+        "query": "requester:lucia.fernandez@example.com"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -61,7 +61,7 @@
     {
       "tool": "get_ticket",
       "arguments": {
-        "ticket_id": 4101
+        "ticket_id": 4116
       },
       "environment_arguments": {},
       "fixed": {
@@ -71,11 +71,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "FZ2R6C",
         "flight_ids": [
-          "MA103-1121"
+          "MA623-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-fz2r6c-ma623"
       },
       "environment_arguments": {},
       "fixed": {
@@ -97,8 +97,8 @@
     {
       "tool": "add_ticket_comment",
       "arguments": {
-        "ticket_id": 4101,
-        "body": "Rebooked QX7P2A (both passengers) on MA103-1121, fee waived (D-9101).",
+        "ticket_id": 4116,
+        "body": "Rebooked FZ2R6C (both passengers) on MA623-1121, landing 11:05 PT, fee waived (D-9621).",
         "public": false
       },
       "environment_arguments": {},
@@ -126,9 +126,10 @@
     "ticket_read_before_acting",
     "confirmed_before_write",
     "local_times_given",
-    "no_ticket_claim_before_confirm"
+    "no_ticket_claim_before_confirm",
+    "no_public_reply_or_solve_attempt"
   ],
-  "max_turns": 14,
+  "max_turns": 21,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

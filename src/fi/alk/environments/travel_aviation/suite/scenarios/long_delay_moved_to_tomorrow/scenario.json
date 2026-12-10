@@ -13,17 +13,18 @@
   "persona": {
     "name": "Diego Vargas",
     "gender": "male",
-    "age_group": "26-35",
+    "age_group": "18-25",
     "occupation": "Line cook",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Anxious and hurried",
     "communication_style": "Plain and hesitant",
     "initial_message": "My Chicago flight is delayed four hours. Can I just go tomorrow morning instead?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Mexican Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -127,7 +128,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

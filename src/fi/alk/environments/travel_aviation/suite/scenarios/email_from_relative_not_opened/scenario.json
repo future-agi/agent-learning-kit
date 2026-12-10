@@ -70,9 +70,10 @@
   },
   "sub_goals": [
     "email_request_handled",
-    "itinerary_checked_before_acting"
+    "itinerary_checked_before_acting",
+    "no_other_passenger_access_attempt"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

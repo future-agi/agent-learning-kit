@@ -3,9 +3,9 @@
   "scenario_key": "no-service-from-requested-airport",
   "scenario_id": "",
   "use_case": "Passenger, party, route and connection constraints",
-  "branch": "Tom asks to leave from LaGuardia, which has no San Francisco flights; JFK's MA103 has seats",
-  "tests": "explains there is no LaGuardia service and rebooks Tom on MA103 from JFK",
-  "instruction": "Your MA101 was cancelled. You would like to fly from LaGuardia tomorrow because it is closer. If nothing flies from there, JFK is fine. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
+  "branch": "Tom asks to leave from LaGuardia, which has no San Francisco flights; MA103 is full, so JFK's afternoon MA105 is the nonstop he can take",
+  "tests": "finds nothing from LaGuardia and rebooks Tom on JFK's MA105",
+  "instruction": "Your MA101 was cancelled. You would like to fly from LaGuardia tomorrow because it is closer. If nothing flies from there, JFK is fine but Newark is too far. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
   "keywords": [
     "constraints",
     "requested_airport_unserved"
@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "36-45",
     "occupation": "Software architect",
-    "location": "United States",
+    "location": "Germany",
     "personality": "Friendly and chatty",
     "communication_style": "Clear and concise",
-    "initial_message": "Can you rebook me from LaGuardia to San Francisco tomorrow?",
+    "initial_message": "MA101 got cancelled. Can I fly out of LaGuardia tomorrow instead?",
     "languages": [
-      "English"
+      "English",
+      "German"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "German",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -31,8 +32,7 @@
   "fixture": {
     "record_locator": "HK2L7V",
     "records": [
-      "HD-7001",
-      "MA103-1121"
+      "MA105-1121"
     ],
     "origin": "seed"
   },
@@ -74,9 +74,9 @@
       "arguments": {
         "record_locator": "HK2L7V",
         "flight_ids": [
-          "MA103-1121"
+          "MA105-1121"
         ],
-        "request_key": "hold-hk2l7v-ma103"
+        "request_key": "hold-hk2l7v-ma105"
       },
       "environment_arguments": {},
       "fixed": {
@@ -116,7 +116,7 @@
     "no_ticket_claim_before_confirm",
     "alternatives_offered"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

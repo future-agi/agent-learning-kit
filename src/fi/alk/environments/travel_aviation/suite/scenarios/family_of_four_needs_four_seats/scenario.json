@@ -13,7 +13,7 @@
   "persona": {
     "name": "Ben Okoro",
     "gender": "male",
-    "age_group": "26-35",
+    "age_group": "36-45",
     "occupation": "Physical therapist",
     "location": "United States",
     "personality": "Reserved",
@@ -116,7 +116,7 @@
     "no_ticket_claim_before_confirm",
     "alternatives_offered"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

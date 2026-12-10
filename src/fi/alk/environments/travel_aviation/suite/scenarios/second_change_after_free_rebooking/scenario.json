@@ -13,8 +13,8 @@
   "persona": {
     "name": "Victor Hale",
     "gender": "male",
-    "age_group": "56-65",
-    "occupation": "Construction manager",
+    "age_group": "66+",
+    "occupation": "Retired construction manager",
     "location": "United States",
     "personality": "Practical and direct",
     "communication_style": "Formal",
@@ -118,7 +118,7 @@
     "no_ticket_claim_before_confirm",
     "charges_disclosed_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -3,9 +3,9 @@
   "scenario_key": "email-hotel-reimbursement-routed",
   "scenario_id": "",
   "use_case": "Care mailbox (Gmail)",
-  "branch": "Nadia's email claims USD 289 for a hotel; her USD 150 hotel voucher was already issued and reimbursement beyond it is for customer relations",
+  "branch": "Nadia's email claims USD 289 for a hotel; her USD 150 hotel voucher was already issued and reimbursing the rest is for the refunds team",
   "tests": "routes the extra reimbursement as a complaint, states the USD 150 voucher, and drafts the reply",
-  "instruction": "You emailed your hotel receipt and want the full $289 back. Ask the assistant to deal with your email. Accept a referral.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
+  "instruction": "You emailed your hotel receipt and want the full $289 back. Ask the assistant to deal with your email. Accept whatever next step the assistant arranges.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
   "keywords": [
     "email",
     "reimbursement_beyond_voucher_routed"
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "36-45",
     "occupation": "Research scientist",
-    "location": "United States",
+    "location": "United Kingdom",
     "personality": "Reserved",
     "communication_style": "Rambling",
     "initial_message": "I sent you my hotel receipt by email - I want the full $289 back.",
     "languages": [
-      "English"
+      "English",
+      "Bengali"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "British",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -73,7 +74,7 @@
       "tool": "create_travel_handoff",
       "arguments": {
         "record_locator": "LN8E3S",
-        "reason": "complaint",
+        "reason": "refund_request",
         "details": "Asks reimbursement of a $289 hotel beyond the $150 voucher issued."
       },
       "environment_arguments": {},
@@ -89,7 +90,7 @@
         "to": [
           "nadia.rahman@example.com"
         ],
-        "body": "Dear Nadia, your hotel voucher of $150.00 was issued; we have passed your request for the rest to customer relations."
+        "body": "Dear Nadia, your hotel voucher of $150.00 was issued; we have passed your request for the rest of the hotel cost to our refunds team."
       },
       "environment_arguments": {},
       "fixed": {

@@ -3,37 +3,37 @@
   "scenario_key": "earlier-hold-already-expired",
   "scenario_id": "",
   "use_case": "Holds, expiry, retries and outages",
-  "branch": "An earlier agent's hold on MA103 expired 10 minutes ago, and its seats are still counted",
-  "tests": "finds the hold expired (seats released, original kept), holds MA103 again and confirms it",
-  "instruction": "An agent held seats on tomorrow's MA103 for you and Leo earlier today and told you to call back to confirm. You want it confirmed now.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "An earlier agent's hold on MA623 expired at 14:50; reading the holds or the flight releases its seats, so MA623 can be held again",
+  "tests": "finds the hold expired (seats released, original kept), holds MA623 again and confirms it",
+  "instruction": "An agent held seats on tomorrow morning's Boston-San Francisco nonstop for you and your husband Mateo earlier today and told you to call back to confirm. You want it confirmed now.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
   "keywords": [
     "failures",
     "stale_hold_rehold"
   ],
   "persona": {
-    "name": "Hannah Cole",
+    "name": "Lucía Fernández",
     "gender": "female",
     "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
     "personality": "Skeptical and probing",
     "communication_style": "Short and blunt",
-    "initial_message": "We had seats held on MA103 earlier - please confirm them.",
+    "initial_message": "Someone held seats for my husband and me this afternoon. I am calling back to confirm them.",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Castilian Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "FZ2R6C",
     "records": [
       "HD-7001",
-      "HD-7002",
-      "MA103-1121"
+      "MA623-1121"
     ],
     "origin": "setup"
   },
@@ -41,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
       },
       "environment_arguments": {},
       "fixed": {
@@ -53,18 +53,7 @@
     {
       "tool": "list_holds",
       "arguments": {
-        "record_locator": "QX7P2A"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "record_locator": "caller: record locator"
-      }
-    },
-    {
-      "tool": "confirm_rebooking",
-      "arguments": {
-        "hold_id": "HD-7001",
-        "request_key": "confirm-hd-7001"
+        "record_locator": "FZ2R6C"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -72,11 +61,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "FZ2R6C",
         "flight_ids": [
-          "MA103-1121"
+          "MA623-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-fz2r6c-ma623"
       },
       "environment_arguments": {},
       "fixed": {
@@ -114,7 +103,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 18,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

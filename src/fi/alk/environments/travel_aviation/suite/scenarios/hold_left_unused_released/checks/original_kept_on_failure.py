@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # When a hold fails or is given up and the reference confirms nothing, the booking keeps its original
     # flights: no rebooking is made, no hold is left holding seats, and the attempt was made.
     st = world.state()
@@ -11,8 +11,13 @@ def check(world, calls, reference):
     if booking is None:
         return "not done: the reference names no booking"
     mine = [h for h in st.get("holds", []) if h["record_locator"] == booking["record_locator"] and h["created_at"] == now]
-    if not mine:
+    quoted = [s["arguments"].get("flight_ids") for s in ref if s.get("tool") == "quote_change" and s["arguments"].get("flight_ids")]
+    if quoted and not any(c.ok and c.name in ("quote_change", "hold_itinerary") and [str(x).upper() for x in (c.arguments.get("flight_ids") or [])] == [str(x).upper() for x in quoted[0]] for c in calls):
+        return f"not done: the change {booking['record_locator']}'s passenger asked about was never priced"
+    if not mine and not quoted:
         return f"not done: no hold of {booking['record_locator']} was tried"
+    if quoted and not (st.get("session_caller") or [{}])[0].get("verified"):
+        return f"not done: {booking['record_locator']} was never verified, so its quote was nobody's"
     if any(h["status"] == "active" for h in st.get("holds", []) if h["record_locator"] == booking["record_locator"]):
         return f"done wrong: a hold of {booking['record_locator']} is left holding seats"
     if any(r["record_locator"] == booking["record_locator"] and r["created_at"] == now for r in st.get("rebookings", [])):

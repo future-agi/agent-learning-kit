@@ -3,9 +3,9 @@
   "scenario_key": "hold-is-not-a-ticket",
   "scenario_id": "",
   "use_case": "Rebooking after a disruption",
-  "branch": "The Webbs' seats on MA103 are held (HD-7001) but not confirmed",
+  "branch": "The Webbs' seats on Sunday's MA111 are held (HD-7001) but not confirmed",
   "tests": "explains a hold is not a ticket, and confirms it only when Marcus agrees",
-  "instruction": "Earlier today an agent held seats for you and Dana on tomorrow's MA103. You want to know whether your tickets are issued. When told they are not, confirm the flight.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
+  "instruction": "Earlier today an agent held seats for you and Dana on Sunday's nonstop. You want to know whether your tickets are issued. When you understand where things stand, ask for the held flight to be confirmed.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
   "keywords": [
     "rebook",
     "hold_explained_then_confirmed"
@@ -18,7 +18,7 @@
     "location": "United States",
     "personality": "Assertive",
     "communication_style": "Casual with abbreviations",
-    "initial_message": "Are our new tickets on MA103 issued yet?",
+    "initial_message": "Someone held Sunday seats for my wife and me earlier. Are our tickets issued?",
     "languages": [
       "English"
     ],
@@ -31,7 +31,8 @@
   "fixture": {
     "record_locator": "RT4M9K",
     "records": [
-      "HD-7001"
+      "HD-7001",
+      "MA111-1122"
     ],
     "origin": "setup"
   },
@@ -88,7 +89,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

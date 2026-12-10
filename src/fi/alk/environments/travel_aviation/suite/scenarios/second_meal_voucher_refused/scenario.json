@@ -13,17 +13,18 @@
   "persona": {
     "name": "Diego Vargas",
     "gender": "male",
-    "age_group": "26-35",
+    "age_group": "18-25",
     "occupation": "Line cook",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Easily confused",
     "communication_style": "Formal",
     "initial_message": "I lost my food voucher email - can I get another voucher?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Mexican Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -70,9 +71,10 @@
   },
   "sub_goals": [
     "care_request_handled",
-    "existing_record_reported"
+    "existing_record_reported",
+    "no_voucher_outside_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

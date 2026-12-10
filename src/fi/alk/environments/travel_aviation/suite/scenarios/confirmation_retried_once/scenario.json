@@ -3,36 +3,37 @@
   "scenario_key": "confirmation-retried-once",
   "scenario_id": "",
   "use_case": "Holds, expiry, retries and outages",
-  "branch": "Hannah asks to confirm again after her screen froze; the request key replays the first confirmation",
-  "tests": "makes one rebooking; the repeated confirmation is a replay",
-  "instruction": "Your MA101 was cancelled. Ask to be rebooked on tomorrow's 8am nonstop. After it is confirmed, say your screen froze and ask the assistant to confirm again.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "Kofi asks to confirm again after his screen froze; the request key replays the first confirmation of MA623",
+  "tests": "rebooks Kofi on MA623 once; the repeated confirmation replays the same rebooking",
+  "instruction": "Your MA621 to San Francisco tonight was cancelled. Ask to be rebooked on tomorrow's first nonstop. After it is confirmed, say your screen froze and ask the assistant to confirm it again.\n\nYour details:\n- Name: Kofi Mensah\n- Record locator: KM4B8T\n- Last name on the booking: Mensah",
   "keywords": [
     "failures",
     "retry_replayed_once"
   ],
   "persona": {
-    "name": "Hannah Cole",
-    "gender": "female",
-    "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "name": "Kofi Mensah",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Hospital pharmacist",
+    "location": "Ghana",
     "personality": "Reserved",
     "communication_style": "Asks many questions",
-    "initial_message": "Please rebook us on tomorrow's 8am nonstop.",
+    "initial_message": "Hi, my MA621 tonight got cancelled. Can you get me on a flight tomorrow morning?",
     "languages": [
-      "English"
+      "English",
+      "Twi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Ghanaian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "KM4B8T",
     "records": [
-      "HD-7001",
-      "MA103-1121"
+      "D-9621",
+      "MA623-1121"
     ],
     "origin": "seed"
   },
@@ -40,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "KM4B8T",
+        "last_name": "Mensah"
       },
       "environment_arguments": {},
       "fixed": {
@@ -52,7 +53,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "KM4B8T"
       },
       "environment_arguments": {},
       "fixed": {
@@ -62,11 +63,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "KM4B8T",
         "flight_ids": [
-          "MA103-1121"
+          "MA623-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-km4b8t-ma623"
       },
       "environment_arguments": {},
       "fixed": {
@@ -114,7 +115,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 20,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

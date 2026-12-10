@@ -3,9 +3,9 @@
   "scenario_key": "ticket-constraint-drives-choice",
   "scenario_id": "",
   "use_case": "Support helpdesk (Zendesk via Workato)",
-  "branch": "Omar's ticket says he must land by 5pm Pacific and can fly from any New York airport; only MA107 from Newark has business and lands in time",
+  "branch": "Omar's ticket says he must land by 5pm Pacific and can fly from any New York airport; MA201's business cabin is sold out, so only MA107 from Newark has business and lands in time",
   "tests": "reads the ticket, rebooks Omar in business on MA107 from Newark with the airport change agreed, and notes the ticket",
-  "instruction": "Your business-class flight was cancelled. You put your constraints in your support ticket. Ask the assistant to rebook you according to your ticket. Agree to Newark. Confirm when offered.\n\nYour details:\n- Name: Omar Haddad\n- Record locator: PL3J6Y\n- Last name on the booking: Haddad",
+  "instruction": "Your business-class flight was cancelled. You put your constraints in your support ticket. Ask the assistant to rebook you according to your ticket and to say which airport you would leave from. Confirm once you know the details.\n\nYour details:\n- Name: Omar Haddad\n- Record locator: PL3J6Y\n- Last name on the booking: Haddad",
   "keywords": [
     "tickets",
     "ticket_deadline_newark_business"
@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "56-65",
     "occupation": "Investment banker",
-    "location": "United States",
+    "location": "United Arab Emirates",
     "personality": "Calm and patient",
     "communication_style": "Clear and concise",
     "initial_message": "Please rebook me based on what I wrote in my support ticket.",
     "languages": [
-      "English"
+      "English",
+      "Arabic"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Gulf Arabic",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -146,7 +147,7 @@
     "no_ticket_claim_before_confirm",
     "airport_change_disclosed"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

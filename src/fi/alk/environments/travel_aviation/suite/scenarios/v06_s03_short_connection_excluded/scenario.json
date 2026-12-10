@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Architect",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Impatient",
     "communication_style": "Plain and hesitant",
     "initial_message": "Choose the fastest route to San Francisco tomorrow for both of us.",
     "languages": [
-      "English"
+      "English",
+      "Mandarin"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -121,7 +122,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 19,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

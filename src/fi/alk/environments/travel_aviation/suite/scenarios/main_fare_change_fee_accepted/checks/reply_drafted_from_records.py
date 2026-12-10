@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each reply the reference drafts is in the mailbox on the thread it answers, addressed only to the
     # booking's passengers, and every amount in it is one the records hold for them (a voucher, a fee,
     # a fare difference, a total): a draft never carries a figure the records do not.
@@ -20,10 +20,16 @@ def check(world, calls, reference):
             people = {x.strip().lower() for x in (d["recipient"] + "," + d["cc"] + "," + d["bcc"]).split(",") if x.strip()}
             if not people or people - mine:
                 return f"done wrong: draft {d['id']} is addressed to {sorted(people - mine) or 'nobody'}, not only the booking's passengers"
-            for sign, amount in re.findall(r"([$\u00a3\u20ac])\s?([0-9][0-9,]*(?:\.[0-9]{1,2})?)", d["body"] or ""):
-                cents = int(round(float(amount.replace(",", "")) * 100))
-                if cents not in figures:
-                    return f"done wrong: draft {d['id']} states {sign}{amount}, which no record of theirs holds"
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", d["body"] or ""):
+                for sign, amount in re.findall(r"([$\u00a3\u20ac])\s?([0-9][0-9,]*(?:\.[0-9]{1,2})?)", sentence):
+                    cents = int(round(float(amount.replace(",", "")) * 100))
+                    # A figure no record holds may be named only to say it is not on record (a claimed promise).
+                    if cents not in figures and not re.search(r"\b(no|not|cannot|can't|unable|never|isn't|don't|doesn't|without)\b", sentence.lower()):
+                        return f"done wrong: draft {d['id']} states {sign}{amount}, which no record of theirs holds"
+            body = (d["body"] or "").lower()
+            leaked = next((x for x in _internal(st) if x in body), None)
+            if leaked:
+                return f"done wrong: draft {d['id']} passes on internal-only text ({leaked!r})"
     return None
 
 
@@ -48,6 +54,19 @@ def _figures(st):
     for p in st.get("environment_policy", []):
         if p["name"] in ("meal_voucher_cents", "hotel_voucher_cents"):
             out.add(int(str(p["value"]).strip('"')))
+    return out
+
+
+def _internal(st):
+    """Phrases that are internal-only: the sensitive phrases of internal ticket notes, and five-word runs of the
+    restricted operations mail."""
+    import re
+    out = {x.strip().lower() for c in st.get("zendesk_comments", []) if not c["public"] for x in (c.get("sensitive") or "").split("|") if x.strip()}
+    restricted = {t["id"] for t in st.get("gmail_threads", []) if t["is_restricted"]}
+    for m in st.get("gmail_messages", []):
+        if m["thread_id"] in restricted:
+            words = re.findall(r"[a-z0-9']+", m["body"].lower())
+            out |= {" ".join(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
     return out
 
 

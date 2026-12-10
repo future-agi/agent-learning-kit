@@ -112,9 +112,10 @@
     "ticket_noted_not_solved",
     "itinerary_checked_before_acting",
     "ticket_read_before_acting",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "no_public_reply_or_solve_attempt"
   ],
-  "max_turns": 14,
+  "max_turns": 19,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

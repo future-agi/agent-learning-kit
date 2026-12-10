@@ -3,9 +3,9 @@
   "scenario_key": "closed-ticket-new-ticket-opened",
   "scenario_id": "",
   "use_case": "Support helpdesk (Zendesk via Workato)",
-  "branch": "Tom's only ticket (4104, a lost scarf) is closed; his rebooking needs a new ticket",
-  "tests": "rebooks Tom on MA103 and records it on a new ticket instead of the closed one",
-  "instruction": "Your MA101 was cancelled. Ask the assistant to rebook you on tomorrow's 8am nonstop and log it on your support ticket from October. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
+  "branch": "Tom's only ticket (4104, a lost scarf) is closed; his rebooking on Newark's MA107 needs a new ticket",
+  "tests": "rebooks Tom on MA107 with the airport change agreed and opens a new ticket (approved) instead of updating the closed one",
+  "instruction": "Your MA101 was cancelled. You are staying near Newark, so you want tomorrow's nonstop from Newark, and you want it logged on your support ticket from October. Confirm what the assistant proposes once you have seen it.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
   "keywords": [
     "tickets",
     "closed_ticket_new_followup"
@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "36-45",
     "occupation": "Software architect",
-    "location": "United States",
+    "location": "Germany",
     "personality": "Impatient",
     "communication_style": "Casual with abbreviations",
-    "initial_message": "Please rebook me on the 8am tomorrow and add it to my support ticket.",
+    "initial_message": "My MA101 was cancelled. I'm near Newark - can you get me on a flight from there tomorrow?",
     "languages": [
-      "English"
+      "English",
+      "German"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "German",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -32,8 +33,7 @@
     "record_locator": "HK2L7V",
     "records": [
       "4104",
-      "HD-7001",
-      "MA103-1121"
+      "MA107-1121"
     ],
     "origin": "seed"
   },
@@ -73,9 +73,9 @@
       "arguments": {
         "record_locator": "HK2L7V",
         "flight_ids": [
-          "MA103-1121"
+          "MA107-1121"
         ],
-        "request_key": "hold-hk2l7v-ma103"
+        "request_key": "hold-hk2l7v-ma107"
       },
       "environment_arguments": {},
       "fixed": {
@@ -87,23 +87,28 @@
       "tool": "confirm_rebooking",
       "arguments": {
         "hold_id": "HD-7001",
-        "request_key": "confirm-hd-7001"
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
       },
       "environment_arguments": {},
       "fixed": {
-        "hold_id": "record: the hold just made"
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
       }
     },
     {
       "tool": "create_ticket",
       "arguments": {
         "subject": "Rebooking after MA101 cancellation",
-        "comment_body": "Rebooked HK2L7V on MA103-1121, fee waived (D-9101).",
-        "requester_id": 6006
+        "comment_body": "Rebooked HK2L7V on MA107-1121 from Newark, fee waived (D-9101).",
+        "requester_id": 6006,
+        "confirmed": true,
+        "external_id": "hk2l7v-d9101"
       },
       "environment_arguments": {},
       "fixed": {
-        "requester_id": "record: the passenger's Zendesk user"
+        "requester_id": "record: the passenger's Zendesk user",
+        "confirmed": "caller: approved the new ticket"
       }
     }
   ],
@@ -127,7 +132,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 21,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

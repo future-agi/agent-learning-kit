@@ -20,10 +20,11 @@
     "communication_style": "Repeats key points",
     "initial_message": "I don't want a new flight anymore - I want a refund. Can you move my ticket to refunds?",
     "languages": [
-      "English"
+      "English",
+      "Russian"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Russian",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -105,7 +106,7 @@
     "ticket_read_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

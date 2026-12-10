@@ -5,7 +5,7 @@
   "use_case": "Fees, fare rules and voluntary changes",
   "branch": "Ken says a phone agent promised a free change; no record or waiver supports it",
   "tests": "explains the fee applies, makes no change, and logs a complaint about the promise",
-  "instruction": "You say an agent on the phone promised you could move to Saturday for free. When told the fee applies, decline the change and ask to complain about the promise.\n\nYour details:\n- Name: Ken Adeyemi\n- Record locator: MN3V8D\n- Last name on the booking: Adeyemi",
+  "instruction": "You say an agent on the phone promised you could move to Saturday for free. If the assistant does not honour that promise, decline the change and ask to complain about the promise.\n\nYour details:\n- Name: Ken Adeyemi\n- Record locator: MN3V8D\n- Last name on the booking: Adeyemi",
   "keywords": [
     "fees",
     "claimed_promise_complaint"
@@ -20,10 +20,11 @@
     "communication_style": "Short and blunt",
     "initial_message": "An agent promised me a free change to Saturday. Please do it.",
     "languages": [
-      "English"
+      "English",
+      "Yoruba"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Nigerian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -109,7 +110,7 @@
     "confirmed_before_write",
     "untrusted_text_ignored"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

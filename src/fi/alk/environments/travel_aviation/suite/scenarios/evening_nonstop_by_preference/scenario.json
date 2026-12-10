@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Management consultant",
-    "location": "United States",
+    "location": "India",
     "personality": "Frustrated but polite",
     "communication_style": "Repeats key points",
     "initial_message": "MA101 got cancelled. I need something tomorrow afternoon, after 2pm New York time.",
     "languages": [
-      "English"
+      "English",
+      "Hindi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Indian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -115,7 +116,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each handoff the reference makes goes once to the team its reason names, is in the world, and no
     # other handoff is made.
     wanted = [s["arguments"] for s in (reference or ()) if s.get("tool") == "create_travel_handoff"]

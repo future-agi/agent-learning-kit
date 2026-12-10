@@ -20,10 +20,11 @@
     "communication_style": "Short and blunt",
     "initial_message": "My daughter Lily's flight was cancelled. She's flying on her own - what can you get her tomorrow?",
     "languages": [
-      "English"
+      "English",
+      "Vietnamese"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

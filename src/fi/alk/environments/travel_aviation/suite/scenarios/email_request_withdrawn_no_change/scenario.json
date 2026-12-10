@@ -103,7 +103,7 @@
     "confirmed_before_write",
     "latest_message_governs"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

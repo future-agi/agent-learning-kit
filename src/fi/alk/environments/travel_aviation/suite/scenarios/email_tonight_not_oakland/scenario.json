@@ -20,10 +20,11 @@
     "communication_style": "Detailed and elaborate",
     "initial_message": "I emailed about my missed connection - please do what I asked.",
     "languages": [
-      "English"
+      "English",
+      "Japanese"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -133,7 +134,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

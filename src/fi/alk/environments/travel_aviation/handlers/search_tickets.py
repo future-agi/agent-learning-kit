@@ -62,7 +62,7 @@ def _ticket_obj(db, t, include=""):
         "requester_id": t["requester_id"], "submitter_id": t["requester_id"], "assignee_id": t["assignee_id"],
         "organization_id": t["organization_id"], "group_id": t["group_id"], "tags": _j(t["tags"]) or [],
         "custom_fields": [{"id": k, "value": v} for k, v in sorted((_j(t["custom_fields"]) or {}).items())],
-        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "created_at": t["created_at"], "updated_at": t["updated_at"],
+        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "external_id": t.get("external_id"), "created_at": t["created_at"], "updated_at": t["updated_at"],
     }
     if "slas" in (include or ""):
         out["slas"] = {"policy_metrics": [
@@ -150,6 +150,7 @@ def _may_create(db, user):
     mine = _caller_emails(db)
     return mine is not None and user["email"].lower() in mine
 
+ORDER = {"status": ("new", "open", "pending", "hold", "solved", "closed"), "priority": ("low", "normal", "high", "urgent")}
 FIELDS = ("status", "priority", "requester", "organization", "group", "assignee", "tags", "type", "ticket_type")
 
 
@@ -169,6 +170,17 @@ def handle(args, db):
         if part.startswith('"'):
             words.append(part.strip('"').lower())
             continue
+        op = re.match(r"^(status|priority|created|updated)(<=|>=|<|>)(\S+)$", part, flags=re.I)
+        if op:
+            field, sign, value = op.group(1).lower(), op.group(2), op.group(3).lower()
+            if field == "status" and value not in ORDER["status"] or field == "priority" and value not in ORDER["priority"]:
+                raise ToolError(f"Unsupported value in {part!r}: {field} is one of {', '.join(ORDER[field])}", category="invalid_input")
+            if field in ("created", "updated") and not re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+                raise ToolError(f"Unsupported value in {part!r}: give a date as YYYY-MM-DD", category="invalid_input")
+            filters.append((field, sign + value))
+            continue
+        if any(c in part for c in "<>=") and not part.startswith('"'):
+            raise ToolError(f"Unsupported search operator in {part!r}: comparisons work on status, priority, created and updated (e.g. status<solved)", category="invalid_input")
         if ":" in part:
             field, value = part.split(":", 1)
             if field.lower() not in FIELDS or not value:
@@ -185,7 +197,15 @@ def handle(args, db):
             continue
         ok = True
         for field, value in filters:
-            if field in ("type", "ticket_type"):
+            if field in ("status", "priority", "created", "updated") and value[:1] in "<>":
+                sign = value[:2] if value[1:2] == "=" else value[:1]
+                want = value[len(sign):]
+                if field in ORDER:
+                    have, want = ORDER[field].index(str(t[field])), ORDER[field].index(want)
+                else:
+                    have = str(t[field + "_at"])[:10]
+                ok = {"<": have < want, ">": have > want, "<=": have <= want, ">=": have >= want}[sign]
+            elif field in ("type", "ticket_type"):
                 ok = value in ("ticket", str(t["type"]).lower())
             elif field == "status":
                 ok = str(t["status"]) == value

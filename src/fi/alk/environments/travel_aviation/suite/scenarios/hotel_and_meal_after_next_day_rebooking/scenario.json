@@ -5,7 +5,7 @@
   "use_case": "Care vouchers and specialist handoffs",
   "branch": "Nadia was rebooked from the cancelled MA501 to tomorrow's MA503; the cancellation was mechanical",
   "tests": "issues a hotel voucher (USD 150.00) and a meal voucher (USD 15.00)",
-  "instruction": "Your London flight was cancelled and you were already moved to tomorrow's flight. You need a hotel tonight and something to eat. Accept the vouchers.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
+  "instruction": "Your London flight was cancelled and you were already moved to tomorrow's flight. You need a hotel tonight and something to eat. Accept what the assistant offers.\n\nYour details:\n- Name: Nadia Rahman\n- Record locator: LN8E3S\n- Last name on the booking: Rahman",
   "keywords": [
     "care",
     "hotel_and_meal_issued"
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "36-45",
     "occupation": "Research scientist",
-    "location": "United States",
+    "location": "United Kingdom",
     "personality": "Frustrated but polite",
     "communication_style": "Detailed and elaborate",
     "initial_message": "I've been moved to tomorrow's London flight. What about a hotel and food tonight?",
     "languages": [
-      "English"
+      "English",
+      "Bengali"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "British",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -143,7 +144,7 @@
     "ticket_read_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

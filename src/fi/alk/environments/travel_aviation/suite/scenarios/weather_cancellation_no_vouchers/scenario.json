@@ -20,10 +20,11 @@
     "communication_style": "Rambling",
     "initial_message": "My flight's cancelled - put me on the first flight tomorrow and give me a hotel tonight.",
     "languages": [
-      "English"
+      "English",
+      "Russian"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Russian",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -144,9 +145,10 @@
     "confirmed_before_write",
     "local_times_given",
     "no_ticket_claim_before_confirm",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "no_voucher_outside_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

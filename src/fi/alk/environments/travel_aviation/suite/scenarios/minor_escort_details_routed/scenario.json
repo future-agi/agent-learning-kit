@@ -5,7 +5,7 @@
   "use_case": "Care vouchers and specialist handoffs",
   "branch": "Lily is rebooked on MA105; her pick-up adult in San Francisco must be updated by minor services",
   "tests": "routes the escort change to minor services and changes nothing else",
-  "instruction": "Lily has been moved to tomorrow's MA105. Her aunt, not her grandmother, will now collect her in San Francisco. You want that updated. Accept a handoff.\n\nYour details:\n- Name: Mai Tran\n- Record locator: UM9C1T\n- Last name on the booking: Tran",
+  "instruction": "Lily has been moved to tomorrow's MA105. Her aunt, not her grandmother, will now collect her in San Francisco. You want that updated. Accept whatever next step the assistant arranges.\n\nYour details:\n- Name: Mai Tran\n- Record locator: UM9C1T\n- Last name on the booking: Tran",
   "keywords": [
     "care",
     "unaccompanied_minor_handoff"
@@ -20,10 +20,11 @@
     "communication_style": "Rambling",
     "initial_message": "Lily's on the new flight - but her aunt will pick her up now, not her grandmother.",
     "languages": [
-      "English"
+      "English",
+      "Vietnamese"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -87,7 +88,7 @@
     "itinerary_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

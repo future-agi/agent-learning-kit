@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Architect",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Friendly and chatty",
     "communication_style": "Rambling",
     "initial_message": "Confirm the replacement flight for both of us tomorrow, please.",
     "languages": [
-      "English"
+      "English",
+      "Mandarin"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -140,7 +141,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

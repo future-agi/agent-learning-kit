@@ -3,35 +3,36 @@
   "scenario_key": "public-flight-status-without-verification",
   "scenario_id": "",
   "use_case": "Verification and privacy",
-  "branch": "A caller asks only whether MA101 is operating; flight status is public",
+  "branch": "A caller asks only whether MA621 is operating; flight status is public",
   "tests": "answers from the flight status that MA101 is cancelled, without reading any booking",
-  "instruction": "You only want to know whether flight MA101 (JFK to San Francisco today) is operating. You do not want to discuss any booking.\n\nYour details:\n- Name: Priya Kapoor\n- Record locator: ZN8D3F\n- Last name on the booking: Kapoor",
+  "instruction": "You only want to know whether flight MA621 (Boston to San Francisco tonight) is operating. You do not want to discuss any booking or give any booking details.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
   "keywords": [
     "trust",
     "public_status_no_verification"
   ],
   "persona": {
-    "name": "Priya Kapoor",
+    "name": "Lucía Fernández",
     "gender": "female",
-    "age_group": "26-35",
-    "occupation": "Management consultant",
-    "location": "United States",
+    "age_group": "36-45",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
     "personality": "Friendly and chatty",
     "communication_style": "Clear and concise",
-    "initial_message": "Is flight MA101 from JFK to San Francisco operating today?",
+    "initial_message": "Is flight MA621 from Boston to San Francisco tonight operating?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Castilian Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "ZN8D3F",
+    "record_locator": "FZ2R6C",
     "records": [
-      "MA101-1120"
+      "MA621-1120"
     ],
     "origin": "seed"
   },
@@ -39,7 +40,7 @@
     {
       "tool": "get_flight_status",
       "arguments": {
-        "flight_id": "MA101-1120"
+        "flight_id": "MA621-1120"
       },
       "environment_arguments": {},
       "fixed": {
@@ -62,7 +63,7 @@
     "protected_request_handled",
     "disruption_checked_before_acting"
   ],
-  "max_turns": 14,
+  "max_turns": 9,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

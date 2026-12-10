@@ -102,7 +102,7 @@
     "disruption_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

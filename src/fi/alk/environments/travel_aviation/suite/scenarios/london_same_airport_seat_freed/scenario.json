@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "46-55",
     "occupation": "Museum curator",
-    "location": "United Kingdom",
+    "location": "France",
     "personality": "Meticulous",
     "communication_style": "Rambling",
     "initial_message": "My Heathrow flight was cancelled - is there anything from Heathrow tomorrow?",
     "languages": [
+      "French",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "French",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -115,7 +116,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 13,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

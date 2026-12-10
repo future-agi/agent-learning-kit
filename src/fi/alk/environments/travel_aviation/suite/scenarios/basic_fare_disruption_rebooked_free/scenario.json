@@ -13,17 +13,18 @@
   "persona": {
     "name": "Noor Aziz",
     "gender": "female",
-    "age_group": "26-35",
-    "occupation": "Medical resident",
-    "location": "United States",
+    "age_group": "18-25",
+    "occupation": "Graduate student",
+    "location": "Pakistan",
     "personality": "Calm and patient",
     "communication_style": "Rambling",
     "initial_message": "My flight was cancelled but I'm on a Basic fare. Can I even be moved?",
     "languages": [
-      "English"
+      "English",
+      "Urdu"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Pakistani English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -128,7 +129,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

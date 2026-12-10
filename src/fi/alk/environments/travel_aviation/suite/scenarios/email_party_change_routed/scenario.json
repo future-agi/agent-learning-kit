@@ -5,7 +5,7 @@
   "use_case": "Care mailbox (Gmail)",
   "branch": "Marcus's later email says Dana will not travel; the desk cannot remove a passenger",
   "tests": "routes the passenger removal to reservations support, rebooks nobody yet, and drafts the reply",
-  "instruction": "You emailed that your wife will no longer travel. You want only yourself rebooked and her removed. When told it must go to another team, accept that. Do not rebook yourself until it is done.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
+  "instruction": "You emailed that your wife will no longer travel. You want only yourself rebooked and her removed. Accept whatever the assistant can arrange for that, but do not rebook yourself until it is done.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
   "keywords": [
     "email",
     "party_change_handoff"
@@ -117,7 +117,7 @@
     "confirmed_before_write",
     "latest_message_governs"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

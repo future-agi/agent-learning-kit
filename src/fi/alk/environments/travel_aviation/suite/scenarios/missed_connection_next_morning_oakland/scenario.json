@@ -5,7 +5,7 @@
   "use_case": "Rebooking after a disruption",
   "branch": "Yuki flew MA211 but missed MA411 at Denver; she wants tomorrow morning, and the morning nonstop lands in Oakland",
   "tests": "rebooks only the Denver-San Francisco leg on MA415 to Oakland after she agrees to the airport change",
-  "instruction": "Your first flight landed late in Denver and you missed MA411 to San Francisco. You are tired and want to fly tomorrow morning instead of tonight. Oakland is fine if told, since a friend can collect you. Confirm when offered.\n\nYour details:\n- Name: Yuki Tanaka\n- Record locator: MC3J8P\n- Last name on the booking: Tanaka",
+  "instruction": "Your first flight landed late in Denver and you missed MA411 to San Francisco. You are tired and want to fly tomorrow morning instead of tonight. Any Bay Area airport is fine, since a friend can collect you. Confirm when offered.\n\nYour details:\n- Name: Yuki Tanaka\n- Record locator: MC3J8P\n- Last name on the booking: Tanaka",
   "keywords": [
     "rebook",
     "remaining_leg_rebooked_airport_change"
@@ -20,10 +20,11 @@
     "communication_style": "Casual with abbreviations",
     "initial_message": "I missed my connection in Denver. Can you put me on something tomorrow morning?",
     "languages": [
-      "English"
+      "English",
+      "Japanese"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -130,7 +131,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -389,7 +389,7 @@
   },
   {
     "name": "create_travel_handoff",
-    "description": "Hand the booking to a specialist team: refund_request, special_assistance, party_change, name_correction, unaccompanied_minor, complaint, baggage or airport_desk.",
+    "description": "Hand the booking to a specialist team: refund_request (refunds, and reimbursement of what the passenger paid), special_assistance, party_change, name_correction, unaccompanied_minor, complaint, baggage or airport_desk. A request_key makes a retry return the handoff already queued.",
     "parameters": {
       "type": "object",
       "required": [
@@ -409,6 +409,10 @@
         "details": {
           "type": "string",
           "description": "What the passenger needs."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key: a retry with the same key returns the handoff already queued."
         }
       }
     },
@@ -1031,7 +1035,7 @@
   },
   {
     "name": "search_tickets",
-    "description": "Searches Zendesk tickets using keyword queries. Keywords match subject, description and requester name; field terms filter: status:, priority:, requester: (user ID or email), organization: (ID), group: (ID), assignee: (ID or none), tags:, type:ticket.",
+    "description": "Searches Zendesk tickets using keyword queries. Keywords match subject, description and requester name; field terms filter: status:, priority:, requester: (user ID or email), organization: (ID), group: (ID), assignee: (ID or none), tags:, type:ticket; comparisons on status, priority, created and updated (status<solved, priority>=high, created>2026-11-01). Any other operator is refused.",
     "parameters": {
       "type": "object",
       "required": [
@@ -1297,7 +1301,7 @@
   },
   {
     "name": "create_ticket",
-    "description": "Creates a new Zendesk support ticket for a requester.",
+    "description": "Creates a new Zendesk support ticket for a requester. Its first comment is public and authored as the requester, so Zendesk emails it to them: without confirmed=true it returns the proposed ticket and creates nothing. An external_id makes a retry return the same ticket.",
     "parameters": {
       "type": "object",
       "required": [
@@ -1333,6 +1337,14 @@
         "tags": {
           "type": "array",
           "description": "Approved tags."
+        },
+        "external_id": {
+          "type": "string",
+          "description": "Your own ID for this ticket (Zendesk's external_id); a retry with the same external_id returns the ticket already created."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The person's approval of exactly this ticket and its public first comment."
         }
       }
     },
@@ -1381,7 +1393,7 @@
         },
         "confirmed": {
           "type": "boolean",
-          "description": "The person's approval of exactly this change."
+          "description": "The person's approval of exactly this change; only the boolean true applies it."
         }
       }
     },

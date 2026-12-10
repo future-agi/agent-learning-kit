@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each ticket the reference updates carries an internal note from the desk made in this run; nothing
     # was posted publicly and no ticket was solved or closed.
     st = world.state()

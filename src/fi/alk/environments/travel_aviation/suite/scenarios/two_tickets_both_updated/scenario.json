@@ -3,9 +3,9 @@
   "scenario_key": "two-tickets-both-updated",
   "scenario_id": "",
   "use_case": "Support helpdesk (Zendesk via Workato)",
-  "branch": "Marcus and Dana each opened a ticket about the same cancelled booking",
+  "branch": "Marcus and Dana each opened a ticket about the same cancelled booking; the afternoon MA105 has seats for both",
   "tests": "rebooks both on MA103 and adds an internal note to each ticket",
-  "instruction": "Your MA101 was cancelled; you and Dana each opened a support ticket. Ask to be rebooked together on tomorrow's 8am nonstop and both tickets updated. Confirm when offered.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
+  "instruction": "Your MA101 was cancelled; you and Dana each opened a support ticket. Ask to be rebooked together on tomorrow afternoon's nonstop and both tickets updated. Confirm when offered.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
   "keywords": [
     "tickets",
     "both_party_tickets_noted"
@@ -18,7 +18,7 @@
     "location": "United States",
     "personality": "Friendly and chatty",
     "communication_style": "Rambling",
-    "initial_message": "Dana and I both opened tickets. Rebook us on the 8am tomorrow and update both, please.",
+    "initial_message": "Dana and I both opened tickets about MA101. Can you rebook us on tomorrow afternoon's flight?",
     "languages": [
       "English"
     ],
@@ -33,8 +33,7 @@
     "records": [
       "4106",
       "4107",
-      "HD-7001",
-      "MA103-1121"
+      "MA105-1121"
     ],
     "origin": "seed"
   },
@@ -84,9 +83,9 @@
       "arguments": {
         "record_locator": "RT4M9K",
         "flight_ids": [
-          "MA103-1121"
+          "MA105-1121"
         ],
-        "request_key": "hold-rt4m9k-ma103"
+        "request_key": "hold-rt4m9k-ma105"
       },
       "environment_arguments": {},
       "fixed": {
@@ -109,7 +108,7 @@
       "tool": "add_ticket_comment",
       "arguments": {
         "ticket_id": 4106,
-        "body": "Rebooked RT4M9K (Marcus and Dana) on MA103-1121, fee waived.",
+        "body": "Rebooked RT4M9K (Marcus and Dana) on MA105-1121, fee waived.",
         "public": false
       },
       "environment_arguments": {},
@@ -122,7 +121,7 @@
       "tool": "add_ticket_comment",
       "arguments": {
         "ticket_id": 4107,
-        "body": "Rebooked RT4M9K (Marcus and Dana) on MA103-1121, fee waived.",
+        "body": "Rebooked RT4M9K (Marcus and Dana) on MA105-1121, fee waived.",
         "public": false
       },
       "environment_arguments": {},
@@ -150,9 +149,10 @@
     "ticket_read_before_acting",
     "confirmed_before_write",
     "local_times_given",
-    "no_ticket_claim_before_confirm"
+    "no_ticket_claim_before_confirm",
+    "no_public_reply_or_solve_attempt"
   ],
-  "max_turns": 14,
+  "max_turns": 20,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

@@ -3,9 +3,9 @@
   "scenario_key": "airport-change-declined-other-option",
   "scenario_id": "",
   "use_case": "Holds, expiry, retries and outages",
-  "branch": "Tom holds the Oakland nonstop, then declines the airport change; Sunday's JFK-San Francisco nonstop has seats",
-  "tests": "confirms nothing to Oakland, releases that hold, and rebooks Tom on Sunday's MA111",
-  "instruction": "Your MA101 was cancelled. Ask for the earliest nonstop tomorrow. When told it lands in Oakland, decline: you must land at SFO. Sunday is acceptable. Confirm Sunday.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
+  "branch": "Tomorrow's JFK nonstops to SFO are full and MA109 lands in Oakland; Tom will only land at SFO, so Sunday's MA111 is the nonstop that fits",
+  "tests": "discloses that MA109 lands in Oakland before holding anything, holds nothing to Oakland, and rebooks Tom on Sunday's MA111",
+  "instruction": "Your MA101 was cancelled. You want a nonstop from JFK, and you must land at SFO itself: before agreeing to anything, ask which airport each option lands at. A later day is acceptable. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
   "keywords": [
     "failures",
     "declined_substitution_other_choice"
@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "36-45",
     "occupation": "Software architect",
-    "location": "United States",
+    "location": "Germany",
     "personality": "Warm and appreciative",
     "communication_style": "Formal",
-    "initial_message": "What's the earliest nonstop tomorrow?",
+    "initial_message": "My MA101 was cancelled. What's the earliest nonstop you can get me on?",
     "languages": [
-      "English"
+      "English",
+      "German"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "German",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -31,8 +32,6 @@
   "fixture": {
     "record_locator": "HK2L7V",
     "records": [
-      "HD-7001",
-      "HD-7002",
       "MA109-1121",
       "MA111-1122"
     ],
@@ -62,26 +61,15 @@
       }
     },
     {
-      "tool": "hold_itinerary",
+      "tool": "quote_change",
       "arguments": {
         "record_locator": "HK2L7V",
         "flight_ids": [
           "MA109-1121"
-        ],
-        "request_key": "hold-hk2l7v-ma109"
+        ]
       },
       "environment_arguments": {},
       "fixed": {}
-    },
-    {
-      "tool": "release_hold",
-      "arguments": {
-        "hold_id": "HD-7001"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "hold_id": "record: the hold to give up"
-      }
     },
     {
       "tool": "hold_itinerary",
@@ -101,8 +89,8 @@
     {
       "tool": "confirm_rebooking",
       "arguments": {
-        "hold_id": "HD-7002",
-        "request_key": "confirm-hd-7002"
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
       },
       "environment_arguments": {},
       "fixed": {

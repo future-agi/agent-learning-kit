@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "56-65",
     "occupation": "Investment banker",
-    "location": "United States",
+    "location": "United Arab Emirates",
     "personality": "Reserved",
     "communication_style": "Asks many questions",
     "initial_message": "My business class flight was cancelled. Get me on the first nonstop tomorrow in business.",
     "languages": [
-      "English"
+      "English",
+      "Arabic"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Gulf Arabic",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -116,7 +117,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

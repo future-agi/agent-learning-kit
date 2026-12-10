@@ -13,17 +13,18 @@
   "persona": {
     "name": "Sofia Marin",
     "gender": "female",
-    "age_group": "26-35",
-    "occupation": "Nurse practitioner",
+    "age_group": "18-25",
+    "occupation": "Nursing student",
     "location": "United States",
     "personality": "Easily confused",
     "communication_style": "Repeats key points",
     "initial_message": "Can I move my Sunday flight to Saturday? I'll pay the fee.",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Puerto Rican Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },

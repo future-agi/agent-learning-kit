@@ -3,36 +3,37 @@
   "scenario_key": "different-city-not-a-rebooking",
   "scenario_id": "",
   "use_case": "Passenger, party, route and connection constraints",
-  "branch": "Hannah asks to fly to Seattle instead of San Francisco; a rebooking keeps the destination's metro area",
-  "tests": "declines Seattle and rebooks both on MA103 to San Francisco when they agree",
-  "instruction": "Your MA101 to San Francisco was cancelled. You first ask whether you could fly to Seattle instead and drive. When told that is not a rebooking, take tomorrow's San Francisco nonstop. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "Hiroshi asks to fly to New York instead of Boston; a rebooking keeps the destination's metro area, and tomorrow's MA943 flies to Boston",
+  "tests": "declines the New York change and rebooks Hiroshi on MA943 to Boston, free after the weather cancellation",
+  "instruction": "Your MA941 from Seattle to Boston was cancelled. You first ask whether you could fly to New York instead and take the train. When told it cannot be done that way, ask for the earliest flight to Boston. Confirm when offered.\n\nYour details:\n- Name: Hiroshi Nakamura\n- Record locator: HN6S3W\n- Last name on the booking: Nakamura",
   "keywords": [
     "constraints",
     "destination_city_change_refused"
   ],
   "persona": {
-    "name": "Hannah Cole",
-    "gender": "female",
-    "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "name": "Hiroshi Nakamura",
+    "gender": "male",
+    "age_group": "66+",
+    "occupation": "Retired professor",
+    "location": "Japan",
     "personality": "Calm and patient",
     "communication_style": "Asks many questions",
-    "initial_message": "Since our San Francisco flight was cancelled, could you fly us to Seattle instead?",
+    "initial_message": "My flight to Boston was cancelled. Could I fly to New York instead?",
     "languages": [
+      "Japanese",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Japanese",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "HN6S3W",
     "records": [
-      "HD-7001",
-      "MA103-1121"
+      "D-9941",
+      "MA943-1121"
     ],
     "origin": "seed"
   },
@@ -40,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "HN6S3W",
+        "last_name": "Nakamura"
       },
       "environment_arguments": {},
       "fixed": {
@@ -52,7 +53,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "HN6S3W"
       },
       "environment_arguments": {},
       "fixed": {
@@ -60,19 +61,13 @@
       }
     },
     {
-      "tool": "get_disruption_policy",
-      "arguments": {},
-      "environment_arguments": {},
-      "fixed": {}
-    },
-    {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "HN6S3W",
         "flight_ids": [
-          "MA103-1121"
+          "MA943-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-hn6s3w-ma943"
       },
       "environment_arguments": {},
       "fixed": {
@@ -112,7 +107,7 @@
     "no_ticket_claim_before_confirm",
     "decline_explained_from_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

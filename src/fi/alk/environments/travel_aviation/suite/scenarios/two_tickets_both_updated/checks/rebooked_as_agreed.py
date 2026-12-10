@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Each rebooking the reference confirms is in reservations exactly as agreed: the booking's confirmed
     # flights are the ones the reference held, in order, replacing the old ones in one step; the ticket is
     # reissued and no hold of the booking is left active.

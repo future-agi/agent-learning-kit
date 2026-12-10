@@ -20,10 +20,11 @@
     "communication_style": "Detailed and elaborate",
     "initial_message": "Can I switch to the evening flight to Denver on Saturday?",
     "languages": [
-      "English"
+      "English",
+      "Italian"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -119,7 +120,7 @@
     "no_ticket_claim_before_confirm",
     "charges_disclosed_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

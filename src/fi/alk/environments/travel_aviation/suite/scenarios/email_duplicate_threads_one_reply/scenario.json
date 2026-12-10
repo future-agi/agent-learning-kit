@@ -3,8 +3,8 @@
   "scenario_key": "email-duplicate-threads-one-reply",
   "scenario_id": "",
   "use_case": "Care mailbox (Gmail)",
-  "branch": "Grace sent the same question twice; one reply goes on the newer thread and the older is marked handled",
-  "tests": "drafts one reply on the resent thread and labels the older thread handled",
+  "branch": "Grace sent the same question twice; one reply on the newer thread answers both",
+  "tests": "reads both threads and drafts one reply, on the newer thread, with MA103's two seats at no charge",
   "instruction": "You emailed twice about your cancelled flight. Ask the assistant to answer your email with your options; do not rebook yet.\n\nYour details:\n- Name: Grace Liu\n- Record locator: WQ5S8N\n- Last name on the booking: Liu",
   "keywords": [
     "email",
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Architect",
-    "location": "United States",
+    "location": "Canada",
     "personality": "Friendly and chatty",
     "communication_style": "Clear and concise",
     "initial_message": "I emailed twice about our cancelled flight - can you reply with our options?",
     "languages": [
-      "English"
+      "English",
+      "Mandarin"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -101,19 +102,6 @@
       "fixed": {
         "replyToMessageId": "record: the latest message"
       }
-    },
-    {
-      "tool": "label_thread",
-      "arguments": {
-        "threadId": "th-liu-first",
-        "labelIds": [
-          "Label_handled"
-        ]
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "threadId": "record: the thread to mark"
-      }
     }
   ],
   "alternatives": [],
@@ -134,7 +122,7 @@
     "mail_read_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 20,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

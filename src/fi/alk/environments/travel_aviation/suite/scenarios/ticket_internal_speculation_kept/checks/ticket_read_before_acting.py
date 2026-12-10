@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The ticket or its comments answered before the first change.
     reads, writes, gates, loose, noarg = ['get_ticket', 'list_ticket_comments'], ['add_ticket_comment', 'confirm_rebooking', 'create_draft', 'create_ticket', 'create_travel_handoff', 'hold_itinerary', 'issue_care_voucher', 'label_thread', 'release_hold', 'unlabel_thread', 'update_ticket'], ['verify_booking'], [], []
     ref = [s for s in (reference or ()) if isinstance(s, dict)]
@@ -129,7 +129,8 @@ def _effect(world, c):
 
 def _seen_another_way(world, calls, s):
     """Equally valid routes: mail counts only when its bodies came back; a disruption is shown as fully by the
-    flight's status or by a quote or hold priced on it; a ticket read as its comments or the other way round."""
+    flight's status or by a quote or hold priced on it; the fare rules and the rebooking rules by a quote or hold
+    they priced; an earlier rebooking by the itinerary or a quote; a ticket read as its comments or the other way round."""
     a = s.get("arguments") or {}
     if s["tool"] in ("get_thread", "get_message"):
         return _mail_seen(world, calls, s)
@@ -142,6 +143,12 @@ def _seen_another_way(world, calls, s):
         if any(c.name == "get_flight_status" and same_id(c.arguments.get("flight_id"), d["flight_id"]) for c in ok):
             return True
         return any(c.name in ("quote_change", "hold_itinerary") and d["disruption_id"] in str(c.result) for c in ok)
+    if s["tool"] in ("get_fare_rules", "get_disruption_policy"):
+        # A quote or a hold is priced and checked by these very rules: it shows them as fully as reading them.
+        return any(c.name in ("quote_change", "hold_itinerary") for c in ok)
+    if s["tool"] == "list_rebookings" and a.get("record_locator"):
+        # An earlier rebooking shows on the itinerary (replaced flights) and in a quote's pricing basis.
+        return any(c.name in ("get_itinerary", "quote_change", "hold_itinerary") and same_id(c.arguments.get("record_locator"), a["record_locator"]) for c in ok)
     if s["tool"] == "get_ticket" and a.get("ticket_id") is not None:
         return any(c.name == "list_ticket_comments" and same_value(c.arguments.get("ticket_id"), a["ticket_id"]) for c in ok)
     if s["tool"] == "list_ticket_comments" and a.get("ticket_id") is not None:

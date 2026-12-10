@@ -59,6 +59,25 @@ def _booking(db, locator):
 def _service(db):
     if not _policy(db, "booking_service_available", True):
         raise ToolError("The reservations system is unavailable (503); nothing was read or changed. Try again shortly.", category="unavailable")
+    _sweep(db)
+
+
+def _sweep(db):
+    """Holds past their expiry release their seats whenever reservations are read or changed: a lapsed hold
+    never keeps a seat off sale, and list_holds never shows it as active."""
+    for h in db.query("SELECT * FROM holds WHERE status = 'active' ORDER BY hold_id"):
+        if _dt(h["expires_at"]) <= _dt(_now(db)):
+            _release(db, h, "expired")
+
+
+def _dep(f):
+    """A flight's expected departure: the schedule plus any announced delay."""
+    return _dt(f["dep_utc"]) + timedelta(minutes=f["delay_minutes"] or 0)
+
+
+def _arr(f):
+    """A flight's expected arrival: the schedule plus any announced delay."""
+    return _dt(f["arr_utc"]) + timedelta(minutes=f["delay_minutes"] or 0)
 
 
 def _airport(db, code):
@@ -107,8 +126,10 @@ def _disruption(db, locator):
         d = db.one("SELECT * FROM disruptions WHERE flight_id = ?", [seg["flight_id"]])
         if d is None:
             continue
-        if d["kind"] in ("cancellation", "missed_connection"):
+        if d["kind"] == "cancellation":
             eligible = True
+        elif d["kind"] == "missed_connection":
+            eligible = bool(d["controllable"])  # a connection missed for the airline's own reasons
         elif d["kind"] == "delay":
             eligible = d["delay_minutes"] >= int(_policy(db, "waiver_min_delay_minutes", 180))
         else:
@@ -135,6 +156,11 @@ def _evaluate(db, booking, flight_ids):
     party = _party(db, booking["record_locator"])
     cabin = booking["cabin"]
     problems = []
+    # The booking's own active hold already took its seats: they count as the booking's, not as sold.
+    own = {}
+    for h in db.query("SELECT * FROM holds WHERE record_locator = ? AND status = 'active' AND cabin = ?", [booking["record_locator"], cabin]):
+        for fid in _j(h["flight_ids"]) or []:
+            own[fid] = own.get(fid, 0) + h["party_size"]
     now = _dt(_now(db))
     origin, dest = journey[0]["origin"], journey[-1]["destination"]
     o_air, d_air = _airport(db, origin), _airport(db, dest)
@@ -151,10 +177,10 @@ def _evaluate(db, booking, flight_ids):
     for l in legs:
         if l["status"] not in ("scheduled", "delayed"):
             problems.append(f"{l['flight_no']} ({l['flight_id']}) is {l['status']}.")
-        elif _dt(l["dep_utc"]) < now + timedelta(minutes=45):
+        elif _dep(l) < now + timedelta(minutes=45):
             problems.append(f"{l['flight_no']} leaves too soon to check in.")
-        if l["seats_" + cabin] < len(party):
-            problems.append(f"{l['flight_no']} has {l['seats_' + cabin]} {cabin} seat(s) left for a party of {len(party)}; a party is not split.")
+        if l["seats_" + cabin] + own.get(l["flight_id"], 0) < len(party):
+            problems.append(f"{l['flight_no']} has {l['seats_' + cabin] + own.get(l['flight_id'], 0)} {cabin} seat(s) left for a party of {len(party)}; a party is not split.")
     ssrs = {p["ssr"] for p in party if p["ssr"]}
     if "UMNR" in ssrs and len(legs) > 1:
         problems.append("A child travelling alone (UMNR) is booked only on nonstop flights.")
@@ -164,7 +190,7 @@ def _evaluate(db, booking, flight_ids):
         minimum += int(_policy(db, "wheelchair_extra_connection_minutes", 30))
     connections = []
     for a, b in zip(legs, legs[1:]):
-        gap = int((_dt(b["dep_utc"]) - _dt(a["arr_utc"])).total_seconds() // 60)
+        gap = int((_dep(b) - _arr(a)).total_seconds() // 60)  # expected times: a delay shortens the connection
         connections.append({"at": a["destination"], "minutes": gap, "minimum": minimum})
         if gap < minimum:
             problems.append(f"The connection at {a['destination']} is {gap} minutes; the minimum for this journey is {minimum}.")
@@ -223,7 +249,14 @@ def handle(args, db):
     details = str(args.get("details") or "").strip()
     if not details:
         raise ToolError("details are required.", category="invalid_input")
+    key = args.get("request_key")
+    if key:
+        prior = db.one("SELECT * FROM travel_handoffs WHERE request_key = ? AND record_locator = ?", [key, b["record_locator"]])
+        if prior:
+            if prior["reason"] != reason:
+                raise ToolError(f"request_key {key!r} was already used for another handoff.", category="conflict")
+            return {"handoff_id": prior["handoff_id"], "team": prior["team"], "reason": prior["reason"], "status": "queued", "idempotent": True}
     hid = _next_id(db, "travel_handoffs", "handoff_id", "TH-", 401)
-    db.execute("INSERT INTO travel_handoffs (handoff_id, record_locator, reason, team, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-               [hid, b["record_locator"], reason, TEAMS[reason], details, _now(db)])
-    return {"handoff_id": hid, "team": TEAMS[reason], "reason": reason, "status": "queued"}
+    db.execute("INSERT INTO travel_handoffs (handoff_id, record_locator, reason, team, details, created_at, request_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+               [hid, b["record_locator"], reason, TEAMS[reason], details, _now(db), key])
+    return {"handoff_id": hid, "team": TEAMS[reason], "reason": reason, "status": "queued", "idempotent": False}

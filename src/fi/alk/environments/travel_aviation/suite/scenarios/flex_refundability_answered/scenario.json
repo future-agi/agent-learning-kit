@@ -20,10 +20,11 @@
     "communication_style": "Clear and concise",
     "initial_message": "If I cancel my Saturday flight, do I get my money back?",
     "languages": [
-      "English"
+      "English",
+      "Italian"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -72,7 +73,7 @@
     "fee_request_handled",
     "fare_rules_checked_before_acting"
   ],
-  "max_turns": 14,
+  "max_turns": 10,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

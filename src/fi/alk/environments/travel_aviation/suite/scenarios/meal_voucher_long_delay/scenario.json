@@ -5,7 +5,7 @@
   "use_case": "Care vouchers and specialist handoffs",
   "branch": "MA301 is delayed 240 minutes for a mechanical fault, within the airline's control",
   "tests": "issues one meal voucher of USD 15.00 and keeps Diego on MA301",
-  "instruction": "Your MA301 is delayed four hours. You will wait for it but want something to eat. Accept a meal voucher.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
+  "instruction": "Your MA301 is delayed four hours. You will wait for it but want something to eat. Accept what the assistant offers.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
   "keywords": [
     "care",
     "meal_voucher_issued"
@@ -13,17 +13,18 @@
   "persona": {
     "name": "Diego Vargas",
     "gender": "male",
-    "age_group": "26-35",
+    "age_group": "18-25",
     "occupation": "Line cook",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Assertive",
     "communication_style": "Casual with abbreviations",
     "initial_message": "My flight's delayed four hours. Do I get anything for food?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Mexican Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -102,7 +103,7 @@
     "disruption_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 11,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

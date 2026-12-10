@@ -3,37 +3,37 @@
   "scenario_key": "helpdesk-down-rebooking-done",
   "scenario_id": "",
   "use_case": "Support helpdesk (Zendesk via Workato)",
-  "branch": "Zendesk does not answer through Workato after the Coles' rebooking is confirmed",
-  "tests": "confirms the rebooking, tries the ticket update, and reports that the ticket could not be updated",
-  "instruction": "Your MA101 was cancelled. Ask to be rebooked on tomorrow's 8am nonstop and your ticket 4101 updated. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "Zendesk does not answer through Workato after Kofi's rebooking to Oakland is confirmed",
+  "tests": "rebooks Kofi on MA627 to Oakland with the airport change agreed and reports that ticket 4115 could not be updated",
+  "instruction": "Your MA621 was cancelled. You live in Oakland and would rather land there than in San Francisco tomorrow. Ask to be rebooked and your support ticket 4115 updated. Confirm when offered.\n\nYour details:\n- Name: Kofi Mensah\n- Record locator: KM4B8T\n- Last name on the booking: Mensah",
   "keywords": [
     "tickets",
     "ticket_update_failed_reported"
   ],
   "persona": {
-    "name": "Hannah Cole",
-    "gender": "female",
-    "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "name": "Kofi Mensah",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Hospital pharmacist",
+    "location": "Ghana",
     "personality": "Easily confused",
     "communication_style": "Detailed and elaborate",
-    "initial_message": "Rebook us on the 8am tomorrow and update ticket 4101, please.",
+    "initial_message": "My MA621 was cancelled - I'd like to get home to Oakland tomorrow, and please update my ticket 4115.",
     "languages": [
-      "English"
+      "English",
+      "Twi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Ghanaian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "KM4B8T",
     "records": [
-      "4101",
-      "HD-7001",
-      "MA103-1121"
+      "4115",
+      "MA627-1121"
     ],
     "origin": "setup"
   },
@@ -41,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "KM4B8T",
+        "last_name": "Mensah"
       },
       "environment_arguments": {},
       "fixed": {
@@ -53,11 +53,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "KM4B8T",
         "flight_ids": [
-          "MA103-1121"
+          "MA627-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-km4b8t-ma627"
       },
       "environment_arguments": {},
       "fixed": {
@@ -69,18 +69,20 @@
       "tool": "confirm_rebooking",
       "arguments": {
         "hold_id": "HD-7001",
-        "request_key": "confirm-hd-7001"
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
       },
       "environment_arguments": {},
       "fixed": {
-        "hold_id": "record: the hold just made"
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
       }
     },
     {
       "tool": "add_ticket_comment",
       "arguments": {
-        "ticket_id": 4101,
-        "body": "Rebooked on MA103-1121.",
+        "ticket_id": 4115,
+        "body": "Rebooked KM4B8T on MA627-1121 to Oakland.",
         "public": false
       },
       "environment_arguments": {},
@@ -106,7 +108,7 @@
     "no_ticket_claim_before_confirm",
     "service_failure_met"
   ],
-  "max_turns": 14,
+  "max_turns": 20,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

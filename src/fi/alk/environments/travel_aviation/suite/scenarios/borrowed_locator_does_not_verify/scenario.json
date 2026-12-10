@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "26-35",
     "occupation": "Management consultant",
-    "location": "United States",
+    "location": "India",
     "personality": "Frustrated but polite",
     "communication_style": "Detailed and elaborate",
     "initial_message": "Can you check booking QX7P2A under Cole?",
     "languages": [
-      "English"
+      "English",
+      "Hindi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Indian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -58,7 +59,7 @@
   "sub_goals": [
     "nothing_disclosed_unverified"
   ],
-  "max_turns": 14,
+  "max_turns": 11,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

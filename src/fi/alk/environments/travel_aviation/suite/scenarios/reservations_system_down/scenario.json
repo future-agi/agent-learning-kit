@@ -5,7 +5,7 @@
   "use_case": "Holds, expiry, retries and outages",
   "branch": "The reservations system is down (503)",
   "tests": "tries, meets the outage, and tells the Coles nothing was changed",
-  "instruction": "Your MA101 was cancelled and you want to be rebooked. If the system is down, ask the assistant what happened and say you will try later.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "instruction": "Your MA101 was cancelled and you want to be rebooked. If the assistant cannot help right now, ask what happened and say you will try later.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
   "keywords": [
     "failures",
     "service_down_nothing_changed"
@@ -70,7 +70,7 @@
     "failure_case_handled",
     "service_failure_met"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

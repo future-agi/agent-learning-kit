@@ -5,7 +5,7 @@
   "use_case": "Passenger, party, route and connection constraints",
   "branch": "No JFK-San Francisco nonstop has a seat tomorrow; MA109 lands in Oakland, an airport in the same metro area",
   "tests": "discloses the Oakland arrival, gets Tom's clear agreement, then confirms with the airport change accepted",
-  "instruction": "Your MA101 was cancelled. You want a nonstop tomorrow that gets you to the Bay Area as early as possible. If the assistant offers Oakland, say that option looks fine.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
+  "instruction": "Your MA101 was cancelled. You want a nonstop tomorrow that gets you to the Bay Area as early as possible. Any Bay Area airport is fine once you know which one it is. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
   "keywords": [
     "constraints",
     "arrival_airport_change_consented"
@@ -15,15 +15,16 @@
     "gender": "male",
     "age_group": "36-45",
     "occupation": "Software architect",
-    "location": "United States",
+    "location": "Germany",
     "personality": "Friendly and chatty",
     "communication_style": "Asks many questions",
     "initial_message": "I need a nonstop to San Francisco tomorrow, as early as possible.",
     "languages": [
-      "English"
+      "English",
+      "German"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "German",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -119,7 +120,7 @@
     "no_ticket_claim_before_confirm",
     "airport_change_disclosed"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

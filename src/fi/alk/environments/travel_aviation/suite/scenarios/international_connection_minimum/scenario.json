@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "36-45",
     "occupation": "Research scientist",
-    "location": "United States",
+    "location": "United Kingdom",
     "personality": "Assertive",
     "communication_style": "Plain and hesitant",
     "initial_message": "My London flight was cancelled. Any way to get to Heathrow by Sunday morning?",
     "languages": [
-      "English"
+      "English",
+      "Bengali"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "British",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -123,7 +124,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 18,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

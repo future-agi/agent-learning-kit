@@ -5,7 +5,7 @@
   "use_case": "Care vouchers and specialist handoffs",
   "branch": "Ines's checked bag from the cancelled MA801 is with the airline; the desk routes baggage to baggage services",
   "tests": "hands the bag question to baggage services and changes nothing else",
-  "instruction": "Your MA801 was cancelled after you checked a bag at Heathrow. You want to know how to get it back. Accept a handoff.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
+  "instruction": "Your MA801 was cancelled after you checked a bag at Heathrow. You want to know how to get it back. Accept whatever next step the assistant arranges.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
   "keywords": [
     "care",
     "baggage_handoff"
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "46-55",
     "occupation": "Museum curator",
-    "location": "United Kingdom",
+    "location": "France",
     "personality": "Warm and appreciative",
     "communication_style": "Repeats key points",
     "initial_message": "My flight was cancelled but my suitcase was already checked. How do I get it back?",
     "languages": [
+      "French",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "French",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -87,7 +88,7 @@
     "itinerary_checked_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

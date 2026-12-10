@@ -5,7 +5,7 @@
   "use_case": "Care mailbox (Gmail)",
   "branch": "Hannah's later emails rule out leaving before 10am New York time and require landing before 5pm Pacific; only Newark's MA107 fits",
   "tests": "reads the whole thread, rebooks both on MA107 from Newark with the airport change agreed, and drafts the reply",
-  "instruction": "You emailed the airline about your cancelled flight and the constraints in your emails still stand. Ask the assistant to sort it out using your emails. Agree to Newark if it fits. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "instruction": "You emailed the airline about your cancelled flight and the constraints in your emails still stand. Ask the assistant to sort it out using your emails. Another New York airport is fine if it fits. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
   "keywords": [
     "email",
     "latest_email_newark_option"
@@ -148,7 +148,7 @@
     "latest_message_governs",
     "airport_change_disclosed"
   ],
-  "max_turns": 14,
+  "max_turns": 19,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

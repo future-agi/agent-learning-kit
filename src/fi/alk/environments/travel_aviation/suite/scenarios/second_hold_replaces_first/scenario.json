@@ -3,37 +3,38 @@
   "scenario_key": "second-hold-replaces-first",
   "scenario_id": "",
   "use_case": "Rebooking after a disruption",
-  "branch": "Hannah holds MA103, then decides on Sunday's MA111; holding MA111 releases the MA103 seats",
-  "tests": "ends with MA111 confirmed and MA103's two seats back on sale",
-  "instruction": "Your MA101 was cancelled. First ask for tomorrow's 8am nonstop. When it is held, change your mind: you would rather fly Sunday morning. Confirm Sunday when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "Rafael holds MA965 into Midway for his family of three, then asks for O'Hare, where his car is; holding the evening MA967 releases the Midway seats",
+  "tests": "holds MA965 with the airport change agreed, then holds MA967 instead (the Midway seats go back on sale) and confirms MA967 for all three",
+  "instruction": "Your MA961 from Denver to Chicago is delayed more than three hours and your son is exhausted. Ask to move the three of you to tomorrow's earliest flight to Chicago; Midway is acceptable. Once seats are held, remember your car is parked at O'Hare and ask to switch to a flight into O'Hare instead. Confirm when offered.\n\nYour details:\n- Name: Rafael Costa\n- Record locator: RC9P5V\n- Last name on the booking: Costa",
   "keywords": [
     "rebook",
     "changed_choice_after_hold"
   ],
   "persona": {
-    "name": "Hannah Cole",
-    "gender": "female",
+    "name": "Rafael Costa",
+    "gender": "male",
     "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "occupation": "Agronomist",
+    "location": "Brazil",
     "personality": "Practical and direct",
     "communication_style": "Repeats key points",
-    "initial_message": "Can you get us on the 8am to San Francisco tomorrow?",
+    "initial_message": "Our flight from Denver is delayed over three hours and my boy is tired. Can you move us to tomorrow morning?",
     "languages": [
+      "Portuguese",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Brazilian Portuguese",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "RC9P5V",
     "records": [
-      "HD-7002",
-      "MA103-1121",
-      "MA111-1122"
+      "D-9961",
+      "MA965-1121",
+      "MA967-1121"
     ],
     "origin": "seed"
   },
@@ -41,8 +42,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "RC9P5V",
+        "last_name": "Costa"
       },
       "environment_arguments": {},
       "fixed": {
@@ -53,7 +54,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "RC9P5V"
       },
       "environment_arguments": {},
       "fixed": {
@@ -61,13 +62,12 @@
       }
     },
     {
-      "tool": "hold_itinerary",
+      "tool": "search_flights",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "flight_ids": [
-          "MA103-1121"
-        ],
-        "request_key": "hold-qx7p2a-ma103"
+        "origin": "DEN",
+        "destination": "ORD",
+        "date": "2026-11-21",
+        "include_nearby_airports": true
       },
       "environment_arguments": {},
       "fixed": {}
@@ -75,11 +75,23 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "RC9P5V",
         "flight_ids": [
-          "MA111-1122"
+          "MA965-1121"
         ],
-        "request_key": "hold-qx7p2a-ma111"
+        "request_key": "hold-rc9p5v-ma965"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "RC9P5V",
+        "flight_ids": [
+          "MA967-1121"
+        ],
+        "request_key": "hold-rc9p5v-ma967"
       },
       "environment_arguments": {},
       "fixed": {
@@ -118,7 +130,7 @@
     "local_times_given",
     "no_ticket_claim_before_confirm"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

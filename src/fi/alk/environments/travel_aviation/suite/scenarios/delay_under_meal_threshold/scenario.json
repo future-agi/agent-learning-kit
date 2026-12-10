@@ -13,17 +13,18 @@
   "persona": {
     "name": "Diego Vargas",
     "gender": "male",
-    "age_group": "26-35",
+    "age_group": "18-25",
     "occupation": "Line cook",
-    "location": "United States",
+    "location": "Mexico",
     "personality": "Reserved",
     "communication_style": "Clear and concise",
     "initial_message": "Almost three hours delay - do I get a meal voucher?",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Mexican Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -84,9 +85,10 @@
     "care_request_handled",
     "itinerary_checked_before_acting",
     "disruption_checked_before_acting",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "no_voucher_outside_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 13,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

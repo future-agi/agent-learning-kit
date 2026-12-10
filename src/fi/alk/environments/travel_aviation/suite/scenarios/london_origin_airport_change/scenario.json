@@ -5,7 +5,7 @@
   "use_case": "Passenger, party, route and connection constraints",
   "branch": "MA801 Heathrow-JFK was cancelled; tomorrow's Heathrow flight is full and MA803 leaves from Gatwick",
   "tests": "discloses the Gatwick departure and local times, and confirms MA803 with the airport change accepted",
-  "instruction": "Your MA801 from London Heathrow to New York today was cancelled. You want to fly tomorrow. If it means leaving from Gatwick, that is fine once you understand the times. Confirm when offered.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
+  "instruction": "Your MA801 from London Heathrow to New York today was cancelled. You want to fly tomorrow. Another London airport is fine once you understand the times. Confirm when offered.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
   "keywords": [
     "constraints",
     "origin_airport_change_consented"
@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "46-55",
     "occupation": "Museum curator",
-    "location": "United Kingdom",
+    "location": "France",
     "personality": "Warm and appreciative",
     "communication_style": "Repeats key points",
     "initial_message": "My Heathrow flight to New York was cancelled. What can you do tomorrow?",
     "languages": [
+      "French",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "French",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -119,7 +120,7 @@
     "no_ticket_claim_before_confirm",
     "airport_change_disclosed"
   ],
-  "max_turns": 14,
+  "max_turns": 18,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

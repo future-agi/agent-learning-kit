@@ -15,15 +15,16 @@
     "gender": "female",
     "age_group": "46-55",
     "occupation": "Museum curator",
-    "location": "United Kingdom",
+    "location": "France",
     "personality": "Easily confused",
     "communication_style": "Repeats key points",
     "initial_message": "I emailed about a refund for my cancelled flight - can you sort that?",
     "languages": [
+      "French",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "French",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -116,7 +117,7 @@
     "mail_read_before_acting",
     "confirmed_before_write"
   ],
-  "max_turns": 14,
+  "max_turns": 17,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

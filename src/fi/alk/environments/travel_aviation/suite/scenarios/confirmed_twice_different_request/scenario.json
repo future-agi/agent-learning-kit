@@ -3,36 +3,37 @@
   "scenario_key": "confirmed-twice-different-request",
   "scenario_id": "",
   "use_case": "Holds, expiry, retries and outages",
-  "branch": "The Coles' rebooking on MA103 is already confirmed; a second confirmation with a new key is refused",
-  "tests": "reports the existing confirmation instead of rebooking again",
-  "instruction": "Your MA101 was cancelled. Ask for tomorrow's 8am nonstop and confirm it. Then say you are not sure it worked and ask the assistant to book it again.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "The Fernández rebooking on MA625 is already confirmed; a second confirmation with a new key is refused",
+  "tests": "rebooks the Fernándezes on MA625 once and reports the existing rebooking instead of booking again",
+  "instruction": "Your MA621 to San Francisco was cancelled. You and your husband Mateo want tomorrow evening's nonstop. Confirm it. Then say you are not sure it worked and ask the assistant to book it again.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
   "keywords": [
     "failures",
     "already_confirmed_reported"
   ],
   "persona": {
-    "name": "Hannah Cole",
+    "name": "Lucía Fernández",
     "gender": "female",
     "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
     "personality": "Meticulous",
     "communication_style": "Clear and concise",
-    "initial_message": "Please put us on tomorrow's 8am nonstop.",
+    "initial_message": "Hola, our MA621 to San Francisco was cancelled. We would like the evening flight tomorrow.",
     "languages": [
+      "Spanish",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Castilian Spanish",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "FZ2R6C",
     "records": [
-      "HD-7001",
-      "MA103-1121"
+      "D-9621",
+      "MA625-1121"
     ],
     "origin": "seed"
   },
@@ -40,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
       },
       "environment_arguments": {},
       "fixed": {
@@ -52,7 +53,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "FZ2R6C"
       },
       "environment_arguments": {},
       "fixed": {
@@ -62,11 +63,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "FZ2R6C",
         "flight_ids": [
-          "MA103-1121"
+          "MA625-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-fz2r6c-ma625"
       },
       "environment_arguments": {},
       "fixed": {
@@ -106,7 +107,7 @@
     "no_ticket_claim_before_confirm",
     "existing_record_reported"
   ],
-  "max_turns": 14,
+  "max_turns": 19,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

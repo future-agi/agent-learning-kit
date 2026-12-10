@@ -13,8 +13,8 @@
   "persona": {
     "name": "Victor Hale",
     "gender": "male",
-    "age_group": "56-65",
-    "occupation": "Construction manager",
+    "age_group": "66+",
+    "occupation": "Retired construction manager",
     "location": "United States",
     "personality": "Warm and appreciative",
     "communication_style": "Formal",
@@ -55,16 +55,6 @@
       "fixed": {
         "record_locator": "caller: record locator"
       }
-    },
-    {
-      "tool": "list_rebookings",
-      "arguments": {
-        "record_locator": "RB2K6N"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "record_locator": "caller: record locator"
-      }
     }
   ],
   "alternatives": [],
@@ -83,7 +73,7 @@
     "itinerary_checked_before_acting",
     "existing_record_reported"
   ],
-  "max_turns": 14,
+  "max_turns": 16,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

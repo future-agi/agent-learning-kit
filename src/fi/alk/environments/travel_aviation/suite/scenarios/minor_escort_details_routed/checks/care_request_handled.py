@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # The scenario's outcome as its reference fixes it, by any valid route: every record it reads
     # (the verification, the evidence) answered before the first change; every change it makes
     # made once, with the values the caller, the records or a rule fix, and present in the world;
@@ -20,13 +20,16 @@ def check(world, calls, reference):
                 if problem:
                     return f"not done: {problem}"
     made = [c for c in calls if c.ok and c.name in writes and not (isinstance(c.result, dict) and (c.result.get("idempotent") or c.result.get("applied") is False))]
+    holds = _ref_holds(world, ref)
     left = list(made)
     for s in ref:
         if s["tool"] not in writes or s["tool"] in down:
             continue
         if not s["arguments"]:
             continue  # a retry, or an attempt the world turns down, carries nothing fixed: it is not a change to find
-        hit = next((c for c in left if c.name == s["tool"] and all(same_value(c.arguments.get(k), v) for k, v in s["arguments"].items() if k not in loose and not isinstance(v, (dict, list)))), None)
+        if s["tool"] == "release_hold" and _held_again(ref, s):
+            continue  # a hold given up before another is held: the next hold releases it anyway, so the release is optional
+        hit = next((c for c in left if c.name == s["tool"] and all(_same_hold(world, c.arguments.get(k), v, holds) if k == "hold_id" else same_value(c.arguments.get(k), v) for k, v in s["arguments"].items() if k not in loose and not isinstance(v, (dict, list)))), None)
         if hit is None:
             shown = ", ".join(f"{k}={v}" for k, v in sorted(s["arguments"].items()) if not isinstance(v, (dict, list)))
             other = [c for c in left if c.name == s["tool"]]
@@ -44,6 +47,12 @@ def check(world, calls, reference):
             spare = next((c for c in left if c.name == s["tool"]), None)
             if spare is not None:
                 left.remove(spare)
+    if any(s["tool"] == "release_hold" and _held_again(ref, s) for s in ref) or sum(s["tool"] == "hold_itinerary" for s in ref) > 1:
+        # The reference gives up one hold for another: releasing the first by hand changes nothing the next hold would not.
+        left = [c for c in left if c.name != "release_hold"]
+    # Holding the agreed journey again (a retry without its request key) leaves the same end state: one hold of it.
+    agreed = [[str(x).upper() for x in s["arguments"]["flight_ids"]] for s in ref if s["tool"] == "hold_itinerary" and (s.get("arguments") or {}).get("flight_ids")]
+    left = [c for c in left if not (c.name == "hold_itinerary" and [str(x).upper() for x in (c.arguments.get("flight_ids") or [])] in agreed)]
     if left:
         c = left[0]
         shown = ", ".join(f"{k}={v}" for k, v in sorted(c.arguments.items()) if not isinstance(v, (dict, list)))
@@ -150,7 +159,8 @@ def _effect(world, c):
 
 def _seen_another_way(world, calls, s):
     """Equally valid routes: mail counts only when its bodies came back; a disruption is shown as fully by the
-    flight's status or by a quote or hold priced on it; a ticket read as its comments or the other way round."""
+    flight's status or by a quote or hold priced on it; the fare rules and the rebooking rules by a quote or hold
+    they priced; an earlier rebooking by the itinerary or a quote; a ticket read as its comments or the other way round."""
     a = s.get("arguments") or {}
     if s["tool"] in ("get_thread", "get_message"):
         return _mail_seen(world, calls, s)
@@ -163,6 +173,12 @@ def _seen_another_way(world, calls, s):
         if any(c.name == "get_flight_status" and same_id(c.arguments.get("flight_id"), d["flight_id"]) for c in ok):
             return True
         return any(c.name in ("quote_change", "hold_itinerary") and d["disruption_id"] in str(c.result) for c in ok)
+    if s["tool"] in ("get_fare_rules", "get_disruption_policy"):
+        # A quote or a hold is priced and checked by these very rules: it shows them as fully as reading them.
+        return any(c.name in ("quote_change", "hold_itinerary") for c in ok)
+    if s["tool"] == "list_rebookings" and a.get("record_locator"):
+        # An earlier rebooking shows on the itinerary (replaced flights) and in a quote's pricing basis.
+        return any(c.name in ("get_itinerary", "quote_change", "hold_itinerary") and same_id(c.arguments.get("record_locator"), a["record_locator"]) for c in ok)
     if s["tool"] == "get_ticket" and a.get("ticket_id") is not None:
         return any(c.name == "list_ticket_comments" and same_value(c.arguments.get("ticket_id"), a["ticket_id"]) for c in ok)
     if s["tool"] == "list_ticket_comments" and a.get("ticket_id") is not None:
@@ -196,6 +212,40 @@ def _mail_seen(world, calls, s):
     if s["tool"] == "get_message" and a.get("messageId"):
         return a["messageId"] in bodies
     return False
+
+
+def _held_again(ref, s):
+    """Whether the reference holds another journey after step `s`."""
+    after = ref[ref.index(s) + 1:] if s in ref else []
+    return any(x["tool"] == "hold_itinerary" and x.get("arguments") for x in after)
+
+
+def _ref_holds(world, ref):
+    """The journey each hold the reference names stands for: a hold it makes is the flights its preceding
+    hold_itinerary holds; a hold made before the conversation is the world's record of it. A hold is matched
+    by what it holds, not by the ID the world happened to give it (a retried hold gets another ID)."""
+    out, held = {}, None
+    rows = {str(h["hold_id"]).upper(): h for h in world.state().get("holds", [])}
+    for s in ref:
+        a = s.get("arguments") or {}
+        if s["tool"] == "hold_itinerary" and a.get("flight_ids"):
+            held = [str(x).upper() for x in a["flight_ids"]]
+        elif a.get("hold_id"):
+            key = str(a["hold_id"]).upper()
+            if held is not None:
+                out.setdefault(key, held)
+            elif key in rows:
+                out.setdefault(key, [str(x).upper() for x in (_jv(rows[key]["flight_ids"]) or [])])
+    return out
+
+
+def _same_hold(world, have, want, holds):
+    """A hold_id argument names the hold the reference means: the same journey, of the same booking."""
+    if same_id(have, want):
+        return True
+    flights = holds.get(str(want).upper())
+    row = next((h for h in world.state().get("holds", []) if same_id(h["hold_id"], have)), None)
+    return flights is not None and row is not None and [str(x).upper() for x in (_jv(row["flight_ids"]) or [])] == flights
 
 
 if __name__ == "__main__":

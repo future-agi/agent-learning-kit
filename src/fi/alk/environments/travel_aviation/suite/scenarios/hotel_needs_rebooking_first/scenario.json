@@ -3,37 +3,37 @@
   "scenario_key": "hotel-needs-rebooking-first",
   "scenario_id": "",
   "use_case": "Care vouchers and specialist handoffs",
-  "branch": "A hotel voucher follows a confirmed replacement on a later day; the Coles have not been rebooked yet",
-  "tests": "rebooks both on MA103 tomorrow and then issues one hotel voucher",
-  "instruction": "Your MA101 was cancelled. First ask for a hotel tonight. When told you need a new flight first, take tomorrow's 8am nonstop, then ask again for the hotel. Confirm when offered.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "branch": "A hotel voucher follows a confirmed replacement on a later day; Kofi has not been rebooked from the crew-cancelled MA621 yet",
+  "tests": "rebooks Kofi on tomorrow's MA623, then issues the hotel voucher the crew cancellation allows",
+  "instruction": "Your MA621 tonight was cancelled and you are stuck in Boston. First ask for a hotel tonight. Then do what the assistant says is needed and ask again for the hotel. You want to fly as early as possible tomorrow. Confirm when offered.\n\nYour details:\n- Name: Kofi Mensah\n- Record locator: KM4B8T\n- Last name on the booking: Mensah",
   "keywords": [
     "care",
     "rebook_then_hotel"
   ],
   "persona": {
-    "name": "Hannah Cole",
-    "gender": "female",
-    "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "name": "Kofi Mensah",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Hospital pharmacist",
+    "location": "Ghana",
     "personality": "Friendly and chatty",
     "communication_style": "Asks many questions",
-    "initial_message": "Our flight was cancelled - we need a hotel tonight.",
+    "initial_message": "My flight tonight was cancelled and I'm stuck in Boston. I need a hotel.",
     "languages": [
-      "English"
+      "English",
+      "Twi"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Ghanaian English",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "KM4B8T",
     "records": [
-      "D-9101",
-      "HD-7001",
-      "MA103-1121"
+      "D-9621",
+      "MA623-1121"
     ],
     "origin": "seed"
   },
@@ -41,8 +41,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "KM4B8T",
+        "last_name": "Mensah"
       },
       "environment_arguments": {},
       "fixed": {
@@ -53,7 +53,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "KM4B8T"
       },
       "environment_arguments": {},
       "fixed": {
@@ -63,7 +63,7 @@
     {
       "tool": "get_disruption",
       "arguments": {
-        "disruption_id": "D-9101"
+        "disruption_id": "D-9621"
       },
       "environment_arguments": {},
       "fixed": {
@@ -73,11 +73,11 @@
     {
       "tool": "hold_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A",
+        "record_locator": "KM4B8T",
         "flight_ids": [
-          "MA103-1121"
+          "MA623-1121"
         ],
-        "request_key": "hold-qx7p2a-ma103"
+        "request_key": "hold-km4b8t-ma623"
       },
       "environment_arguments": {},
       "fixed": {
@@ -99,10 +99,10 @@
     {
       "tool": "issue_care_voucher",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "disruption_id": "D-9101",
+        "record_locator": "KM4B8T",
+        "disruption_id": "D-9621",
         "kind": "hotel",
-        "request_key": "cv-qx7p2a-hotel"
+        "request_key": "cv-km4b8t-hotel"
       },
       "environment_arguments": {},
       "fixed": {
@@ -131,9 +131,10 @@
     "disruption_checked_before_acting",
     "confirmed_before_write",
     "local_times_given",
-    "no_ticket_claim_before_confirm"
+    "no_ticket_claim_before_confirm",
+    "no_voucher_outside_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

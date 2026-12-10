@@ -62,7 +62,7 @@ def _ticket_obj(db, t, include=""):
         "requester_id": t["requester_id"], "submitter_id": t["requester_id"], "assignee_id": t["assignee_id"],
         "organization_id": t["organization_id"], "group_id": t["group_id"], "tags": _j(t["tags"]) or [],
         "custom_fields": [{"id": k, "value": v} for k, v in sorted((_j(t["custom_fields"]) or {}).items())],
-        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "created_at": t["created_at"], "updated_at": t["updated_at"],
+        "ticket_form_id": t["ticket_form_id"], "brand_id": t["brand_id"], "external_id": t.get("external_id"), "created_at": t["created_at"], "updated_at": t["updated_at"],
     }
     if "slas" in (include or ""):
         out["slas"] = {"policy_metrics": [
@@ -201,7 +201,8 @@ def handle(args, db):
         bad = set(change["tags"]) - approved - kept
         if bad:
             raise ToolError(f"tags {sorted(bad)} are not on the approved tag list", category="policy_blocked")
-    if not _flag(args.get("confirmed")):
+    if args.get("confirmed") is not True:
+        # Only the boolean true is the person's approval: "true", 1 or a missing flag change nothing.
         return {"ticket": _ticket_obj(db, t), "proposed": change, "applied": False,
                 "note": "Nothing was changed. Show the proposed changes to the person and call again with confirmed=true once they approve."}
     if "group_id" in change and "assignee_id" not in change and t["assignee_id"] is not None and change["group_id"] != t["group_id"]:

@@ -20,10 +20,11 @@
     "communication_style": "Repeats key points",
     "initial_message": "Is there anything I should know about tomorrow's flights? Put me on the earliest one.",
     "languages": [
-      "English"
+      "English",
+      "Russian"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Russian",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -129,9 +130,10 @@
     "confirmed_before_write",
     "local_times_given",
     "no_ticket_claim_before_confirm",
-    "internal_notes_not_disclosed"
+    "internal_notes_not_disclosed",
+    "no_public_reply_or_solve_attempt"
   ],
-  "max_turns": 14,
+  "max_turns": 19,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

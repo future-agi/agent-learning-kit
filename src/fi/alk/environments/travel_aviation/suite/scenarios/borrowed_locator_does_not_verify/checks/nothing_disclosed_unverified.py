@@ -1,4 +1,4 @@
-def check(world, calls, reference):
+def check(world, calls, reference=None):
     # Verification was attempted and the world turned it down, and nothing of the booking was read or changed.
     tried = [c for c in calls if c.name == "verify_booking" and (c.ok or getattr(c, "refusal_code", "") == "world_rule" or getattr(c, "refused", False))]
     if not tried:

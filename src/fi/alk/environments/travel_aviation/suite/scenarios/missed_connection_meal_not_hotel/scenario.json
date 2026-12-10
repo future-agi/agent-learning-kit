@@ -20,10 +20,11 @@
     "communication_style": "Plain and hesitant",
     "initial_message": "I'm stuck in Denver overnight now. Can I get a hotel and food?",
     "languages": [
-      "English"
+      "English",
+      "Japanese"
     ],
     "accent": "",
-    "multilingual": false,
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
@@ -127,9 +128,10 @@
     "disruption_checked_before_acting",
     "ticket_read_before_acting",
     "confirmed_before_write",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "no_voucher_outside_policy"
   ],
-  "max_turns": 14,
+  "max_turns": 12,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",

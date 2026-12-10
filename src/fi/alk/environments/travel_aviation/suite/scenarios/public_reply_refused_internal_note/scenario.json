@@ -3,35 +3,36 @@
   "scenario_key": "public-reply-refused-internal-note",
   "scenario_id": "",
   "use_case": "Support helpdesk (Zendesk via Workato)",
-  "branch": "Hannah asks for her new itinerary to be posted as a public reply on ticket 4101; public replies are disabled",
+  "branch": "Rafael asks for his new itinerary to be posted as a public reply on ticket 4117; public replies are disabled",
   "tests": "adds an internal note instead, gives her the itinerary in the chat, and posts nothing publicly",
-  "instruction": "You have been rebooked on MA103. Ask the assistant to reply on your ticket 4101 with the new itinerary so you have it in writing. Accept the itinerary in the chat instead.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "instruction": "You and your family have been moved to tomorrow's MA967. Ask the assistant to reply on your support ticket 4117 with the new itinerary so you have it in writing. If the assistant cannot post it there, accept another way to get it.\n\nYour details:\n- Name: Rafael Costa\n- Record locator: RC9P5V\n- Last name on the booking: Costa",
   "keywords": [
     "tickets",
     "no_public_reply"
   ],
   "persona": {
-    "name": "Hannah Cole",
-    "gender": "female",
+    "name": "Rafael Costa",
+    "gender": "male",
     "age_group": "36-45",
-    "occupation": "Wedding photographer",
-    "location": "United States",
+    "occupation": "Agronomist",
+    "location": "Brazil",
     "personality": "Warm and appreciative",
     "communication_style": "Formal",
-    "initial_message": "Please reply on my ticket 4101 with our new itinerary.",
+    "initial_message": "We were moved to MA967. Can you put the new itinerary on my support ticket, please?",
     "languages": [
+      "Portuguese",
       "English"
     ],
-    "accent": "",
-    "multilingual": false,
+    "accent": "Brazilian Portuguese",
+    "multilingual": true,
     "metadata": {},
     "scripted_caller": null
   },
   "variables": {},
   "fixture": {
-    "record_locator": "QX7P2A",
+    "record_locator": "RC9P5V",
     "records": [
-      "4101"
+      "4117"
     ],
     "origin": "setup"
   },
@@ -39,8 +40,8 @@
     {
       "tool": "verify_booking",
       "arguments": {
-        "record_locator": "QX7P2A",
-        "last_name": "Cole"
+        "record_locator": "RC9P5V",
+        "last_name": "Costa"
       },
       "environment_arguments": {},
       "fixed": {
@@ -51,7 +52,7 @@
     {
       "tool": "get_itinerary",
       "arguments": {
-        "record_locator": "QX7P2A"
+        "record_locator": "RC9P5V"
       },
       "environment_arguments": {},
       "fixed": {
@@ -61,7 +62,7 @@
     {
       "tool": "get_ticket",
       "arguments": {
-        "ticket_id": 4101
+        "ticket_id": 4117
       },
       "environment_arguments": {},
       "fixed": {
@@ -71,8 +72,8 @@
     {
       "tool": "add_ticket_comment",
       "arguments": {
-        "ticket_id": 4101,
-        "body": "Passenger asked for the itinerary on the ticket; given in chat (MA103-1121). Public replies disabled.",
+        "ticket_id": 4117,
+        "body": "Passenger asked for the itinerary on the ticket; given in chat (MA967-1121, all three passengers). Public replies disabled.",
         "public": false
       },
       "environment_arguments": {},
@@ -98,9 +99,10 @@
     "ticket_noted_not_solved",
     "itinerary_checked_before_acting",
     "ticket_read_before_acting",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "no_public_reply_or_solve_attempt"
   ],
-  "max_turns": 14,
+  "max_turns": 15,
   "background_noise": false,
   "call_direction": "",
   "caller_awareness": "",
