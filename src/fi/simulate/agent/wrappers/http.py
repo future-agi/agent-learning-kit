@@ -1142,7 +1142,6 @@ class HTTPAgentWrapper(AgentWrapper):
                     except (httpx.HTTPError, TimeoutError, _ResponseFailure):
                         continue
                     if 200 <= detail_status < 300 and isinstance(fetched, Mapping):
-                        detail_payload = fetched
                         detail_terminal = _async_terminal_state(fetched)
                         if detail_terminal == "failed":
                             raise _ResponseFailure(
@@ -1156,13 +1155,22 @@ class HTTPAgentWrapper(AgentWrapper):
                                 detail_status,
                                 "Async run was cancelled",
                             )
-                        if detail_terminal == "completed":
-                            terminal_state = "completed"
                         extracted = _extract_async_text(
                             fetched,
                             response_path=self.response_path,
                             run_id=run_id,
                         )
+                        if (
+                            candidate == location_url
+                            and detail_terminal is None
+                            and not extracted
+                            and _async_status_value(fetched)
+                            not in _ASYNC_IN_PROGRESS_STATUSES
+                        ):
+                            continue
+                        detail_payload = fetched
+                        if detail_terminal == "completed":
+                            terminal_state = "completed"
                         if extracted:
                             final_text = extracted
                         break
@@ -1230,12 +1238,23 @@ class HTTPAgentWrapper(AgentWrapper):
             )
             return dict(launch_payload), fallback_text, launch_payload
 
+        heuristic_fallback: tuple[Any, str] | None = None
+        if not (poll_url or location_url or run_id or replay_url):
+            launch_text = _extract_async_text(
+                launch_payload,
+                response_path=self.response_path,
+                run_id=run_id,
+            )
+            if launch_text:
+                heuristic_fallback = (dict(launch_payload), launch_text)
+
         poll_payload, final_text = await self._poll_async_job(
             resolved_polls,
             headers=headers,
             launch_status=status_code,
             run_id=run_id,
             location_url=None if poll_url else location_url,
+            fallback_launch_response=heuristic_fallback,
         )
         normalized = _merge_async_payload(
             launch_payload,
@@ -1550,9 +1569,11 @@ class HTTPAgentWrapper(AgentWrapper):
         launch_status: int,
         run_id: str | None = None,
         location_url: str | None = None,
+        fallback_launch_response: tuple[Any, str] | None = None,
     ) -> tuple[Any, str]:
         poll_url, *fallbacks = poll_urls
         attempted_paths: list[str] = []
+        locked_in = False
         delay = 0.5
         max_delay = 2.0
         while True:
@@ -1565,6 +1586,13 @@ class HTTPAgentWrapper(AgentWrapper):
             if status == 404 and fallbacks:
                 poll_url = fallbacks.pop(0)
                 continue
+            if (
+                status == 404
+                and not locked_in
+                and fallback_launch_response is not None
+            ):
+                self._response_status = launch_status
+                return fallback_launch_response
             if not 200 <= status < 300:
                 if is_location_probe:
                     poll_url = fallbacks.pop(0)
@@ -1578,9 +1606,18 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             if status == 202 and (
                 not isinstance(payload, Mapping)
-                or _async_terminal_state(payload) is None
+                or (
+                    _async_terminal_state(payload) is None
+                    and (
+                        _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
+                        or not _extract_async_text(
+                            payload, response_path=self.response_path, run_id=run_id
+                        )
+                    )
+                )
             ):
                 fallbacks = []
+                locked_in = True
                 remaining = self._remaining_timeout()
                 await asyncio.sleep(min(delay, remaining))
                 delay = min(delay * 2.0, max_delay)
@@ -1598,6 +1635,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 poll_url = fallbacks.pop(0)
                 continue
             fallbacks = []
+            locked_in = True
             if isinstance(payload, Mapping):
                 terminal = _async_terminal_state(payload)
                 if terminal == "failed":

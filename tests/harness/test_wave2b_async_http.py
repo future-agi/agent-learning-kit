@@ -904,6 +904,36 @@ def test_trips_202_poll_returning_202_empty_body_continues_polling():
         assert state["gets"] == ["/api/trips/t1/status", "/api/trips/t1/status"]
 
 
+def test_trips_202_poll_returning_202_with_output_completes_immediately():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": ({"status_url": "/api/trips/t1/status", "status": "queued"}, {}),
+        }
+        state["trip_gets"] = {
+            "/api/trips/t1/status": [
+                (202, {"output": "Completed inside 202 body."}),
+            ]
+        }
+        response = asyncio.run(_trips_wrapper(base_url, timeout=1.0).call(_input("go")))
+        assert response.content == "Completed inside 202 body."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/api/trips/t1/status"]
+
+
+def test_trips_202_heuristic_singular_id_404_preserves_launch_output():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {"trip_id": "c1", "status": "accepted", "output": "ok"},
+                {},
+            ),
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "ok"
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == ["/api/trips/c1"]
+
+
 def test_trips_202_non_async_launch_check_does_not_mutate_trace():
     with async_agent_server() as (base_url, state):
         state["trip_launches"] = {
@@ -1055,6 +1085,36 @@ def test_trips_202_sse_detail_fallback_tries_each_id():
         assert response.content == "Detail from t1."
         assert response.metadata["external_agent"]["success"] is True
         assert state["gets"] == ["/api/trips/t1/events", "/api/trips/r1", "/api/trips/t1"]
+
+
+def test_trips_202_sse_detail_skips_empty_location_and_tries_derived_ids():
+    with async_agent_server() as (base_url, state):
+        state["trip_launches"] = {
+            "go": (
+                {
+                    "id": "t1",
+                    "run_id": "r1",
+                    "status": "running",
+                    "eventStreamUrl": "/api/trips/t1/events",
+                },
+                {"Location": "/api/trips/t1/empty"},
+            )
+        }
+        state["trip_gets"] = {
+            "/api/trips/t1/empty": [(200, {})],
+            "/api/trips/t1": [
+                (200, {"id": "t1", "status": "completed", "summary": "Detail from t1."}),
+            ],
+        }
+        response = asyncio.run(_trips_wrapper(base_url).call(_input("go")))
+        assert response.content == "Detail from t1."
+        assert response.metadata["external_agent"]["success"] is True
+        assert state["gets"] == [
+            "/api/trips/t1/events",
+            "/api/trips/t1/empty",
+            "/api/trips/r1",
+            "/api/trips/t1",
+        ]
 
 
 def test_trips_202_dedupes_ids_and_ignores_non_scalar():
