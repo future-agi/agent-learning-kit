@@ -127,6 +127,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "confidence": "high",
                 "evidence": ["Builds with LangGraph in services/support/graph.py, line 12."],
                 "env_names": ["OPENAI_API_KEY", "SUPPORT_DB_URL"],
+                "required_env_names": [],
                 "estimates": {"tools": 3, "prompt_files": 1},
             },
             {
@@ -137,13 +138,25 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "confidence": "medium",
                 "evidence": [],
                 "env_names": ["OPENAI_API_KEY"],
+                "required_env_names": [],
                 "estimates": {"tools": 0, "prompt_files": 0},
             },
         ],
         "truncated": False,
         "error": None,
     }
-    assert [list(agent) for agent in document["agents"]] == [list(sd._AGENT_KEYS)] * 2
+    expected_keys = [
+        "name",
+        "subfolder",
+        "entry",
+        "framework",
+        "confidence",
+        "evidence",
+        "env_names",
+        "required_env_names",
+        "estimates",
+    ]
+    assert [list(agent) for agent in document["agents"]] == [expected_keys] * 2
     assert sd._AGENT_KEYS == (
         "name",
         "subfolder",
@@ -154,6 +167,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "estimates",
     )
+    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names",)
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)

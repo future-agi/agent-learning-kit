@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .scan_walk import ENV_NAMES_KEPT, fits_path_rule
+from .scan_walk import ENV_NAMES_KEPT, _is_reserved_env, fits_path_rule
 
 if TYPE_CHECKING:
     from .job import HarnessJob
@@ -78,6 +78,7 @@ _AGENT_KEYS = (
     "env_names",
     "estimates",
 )
+_OPTIONAL_AGENT_KEYS = ("required_env_names",)
 _FRAMEWORK_KEYS = ("name", "version", "label")
 _ESTIMATE_KEYS = ("tools", "prompt_files")
 _ERROR_KEYS = ("code", "message")
@@ -92,6 +93,7 @@ _PATH_ROOM = 120
 _TEMPLATES = {
     "builds": "Builds with {detail} in {where}.",
     "graph": "Its langgraph.json lists a graph: {where}.",
+    "custom_agent": "Runs a tool-calling agent loop with {detail} in {where}.",
     "agent_py": "An agent.py using a framework or a model provider: {where}.",
     # The provider's name follows "for", so no article has to agree with it.
     "client": "Creates a client for {detail} in {where}.",
@@ -116,6 +118,7 @@ _UNNAMED_PATH = "a file in this folder"
 _DETAIL = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 _DETAIL_FALLBACK = {
     "builds": "an agent framework",
+    "custom_agent": "a model provider",
     "client": "a model provider",
     "model": "an agent framework",
 }
@@ -141,6 +144,7 @@ class Row:
     framework: dict[str, Any]
     finished: bool
     found_by_ai: bool
+    required_env_names: tuple[str, ...] = ()
 
 
 class ScanResultInvalid(Exception):
@@ -265,7 +269,7 @@ def _confidence(row: Row, shares: bool) -> str:
     candidate = row.candidate
     name = _framework_name(row)
     if (
-        name in ("unknown", "none")
+        candidate.side
         or row.found_by_ai
         or shares
         or candidate.build_may_stop
@@ -274,6 +278,10 @@ def _confidence(row: Row, shares: bool) -> str:
         # A chat model alone may be one step of something larger, not an agent.
         or candidate.sign == "model"
     ):
+        return "low"
+    if candidate.sign == "custom_agent":
+        return "medium"
+    if name in ("unknown", "none"):
         return "low"
     if name in _NAMED and name in candidate.builds:
         return "high"
@@ -327,9 +335,44 @@ def _evidence(row: Row, shares: bool) -> list[str]:
     return list(dict.fromkeys(ordered))[:EVIDENCE_KEPT]
 
 
+def _clean_required_env_names(names: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        if (
+            not name
+            or len(name) > 128
+            or not _ENV_NAME_PATTERN.fullmatch(name)
+            or _is_reserved_env(name)
+            or name in seen
+        ):
+            continue
+        seen.add(name)
+        cleaned.append(name)
+        if len(cleaned) >= ENV_NAMES_KEPT:
+            break
+    return cleaned
+
+
 def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
     candidate = row.candidate
     framework = row.framework
+    required = _clean_required_env_names(row.required_env_names)
+    base_env = list(candidate.env_names[:ENV_NAMES_KEPT])
+    if required:
+        # Ensure `required_env_names ⊆ env_names` while keeping required names inside the cap.
+        merged_env = list(dict.fromkeys([*base_env, *required]))
+        if len(merged_env) > ENV_NAMES_KEPT:
+            req_set = set(required)
+            extras = [n for n in base_env if n not in req_set]
+            merged_env = [*required, *extras][:ENV_NAMES_KEPT]
+        env_set = set(merged_env)
+        required = [n for n in required if n in env_set]
+    else:
+        merged_env = base_env
     return {
         "name": name,
         "subfolder": candidate.subfolder,
@@ -337,7 +380,8 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "framework": dict(framework) if isinstance(framework, Mapping) else framework,
         "confidence": _confidence(row, shares),
         "evidence": _evidence(row, shares),
-        "env_names": list(candidate.env_names[:ENV_NAMES_KEPT]),
+        "env_names": merged_env,
+        "required_env_names": required,
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
     }
 
@@ -460,11 +504,17 @@ def _at(where: str, key: str) -> str:
     return f"{where}.{key}" if where else key
 
 
-def _keys_problems(value: Any, where: str, keys: tuple[str, ...]) -> list[str]:
+def _keys_problems(
+    value: Any,
+    where: str,
+    keys: tuple[str, ...],
+    *,
+    optional: tuple[str, ...] = (),
+) -> list[str]:
     if not isinstance(value, dict):
         return [_at(where, "not_an_object")]
     problems = [_at(_at(where, key), "missing") for key in keys if key not in value]
-    if set(value) - set(keys):
+    if set(value) - set(keys) - set(optional):
         problems.append(_at(where, "unknown_keys"))
     return problems
 
@@ -539,7 +589,7 @@ def _framework_problems(value: Any, where: str) -> list[str]:
 
 
 def _agent_problems(agent: Any, where: str) -> list[str]:
-    problems = _keys_problems(agent, where, _AGENT_KEYS)
+    problems = _keys_problems(agent, where, _AGENT_KEYS, optional=_OPTIONAL_AGENT_KEYS)
     if not isinstance(agent, dict):
         return problems
     if "name" in agent:
@@ -565,6 +615,14 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
         problems += _texts_problems(
             agent["env_names"],
             f"{where}.env_names",
+            most=200,
+            longest=128,
+            pattern=_ENV_NAME_PATTERN,
+        )
+    if "required_env_names" in agent:
+        problems += _texts_problems(
+            agent["required_env_names"],
+            f"{where}.required_env_names",
             most=200,
             longest=128,
             pattern=_ENV_NAME_PATTERN,

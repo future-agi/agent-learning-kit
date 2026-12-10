@@ -57,7 +57,7 @@ from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
 
-Sign = Literal["framework", "graph", "agent_py", "client", "model"]
+Sign = Literal["framework", "graph", "custom_agent", "agent_py", "client", "model"]
 Hazard = Literal["", "graphs", "agent_py"]
 
 _FILE_BYTES = 1_048_576
@@ -97,9 +97,46 @@ ENV_NAMES_KEPT = 50
 # No file system the scan runs on has a path this long, so no file can match.
 _MODULE_PATH_MAX = 4_096
 
-_STRENGTH = {"framework": 3, "graph": 2, "agent_py": 1, "client": 0, "model": 0}
-# A file that only talks to a model: listed unless a stronger agent shares its project.
+_STRENGTH = {
+    "framework": 4,
+    "graph": 3,
+    "custom_agent": 2,
+    "agent_py": 1,
+    "client": 0,
+    "model": 0,
+}
+# A file that only shows ambiguous model/chat usage: kept only to trigger AI verification
+# when no stronger agent exists in the repository.
 _WEAKEST = frozenset({"client", "model"})
+# Platform-owned and runner-reserved names that must never be surfaced in scan env_names.
+_RESERVED_ENV_NAMES = frozenset(
+    {
+        "DOCKER_HOST",
+        "FI_API_KEY",
+        "FI_BASE_URL",
+        "FI_SECRET_KEY",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_URL",
+        "HOME",
+        "PATH",
+        "PYTHONPATH",
+    }
+)
+_RESERVED_ENV_PREFIXES = ("SIMULATOR_", "ALK_")
+# Bounded AST parse size per file for script-vs-agent classification.
+_MAX_AST_BYTES = 256 * 1024
+# Raw HTTP/API hints for Python files that talk to an LLM without importing a known SDK.
+_RAW_LLM_ENDPOINT_BYTES = (
+    b"api.openai.com",
+    b"api.anthropic.com",
+    b"generativelanguage.googleapis.com",
+    b"/chat/completions",
+    b"/v1/messages",
+    b"/v1/responses",
+    b"openrouter.ai",
+    b"bedrock-runtime",
+)
 _PYPROJECT = "pyproject.toml"
 _PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
 # The largest pyproject.toml inspected to tell a project manifest from a tool-only config
@@ -263,9 +300,200 @@ _OPENERS = frozenset("([{")
 _CLOSERS = frozenset(")]}")
 _SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
 # Test files, and every file in a test folder: read for what they import, never an agent.
-_TEST_FOLDERS = frozenset({"tests", "test"})
+_TEST_FOLDERS = frozenset(
+    {
+        "tests",
+        "test",
+        "__tests__",
+        "unit_tests",
+        "unit_test",
+        "integration_tests",
+        "integration_test",
+        "e2e",
+        "e2e_tests",
+        "e2e_test",
+        "testdata",
+        "test_data",
+        "fixtures",
+        "spec",
+        "specs",
+    }
+)
+# Folders that hold utility scripts, evals, benchmarks, docs, vendored code, or ops tooling:
+# never returned as runnable agents. (examples/samples/demos stay side-folder fallbacks only.)
+_NON_AGENT_FOLDERS = _TEST_FOLDERS | frozenset(
+    {
+        "scripts",
+        "script",
+        "bin",
+        "hack",
+        "ops",
+        "ci",
+        "infra",
+        "deploy",
+        "deployment",
+        "migrations",
+        "migration",
+        "seeds",
+        "seed",
+        "cron",
+        "notebooks",
+        "notebook",
+        "evals",
+        "eval",
+        "evaluations",
+        "evaluation",
+        "benchmarks",
+        "benchmark",
+        "bench",
+        "experiments",
+        "experiment",
+        "docs",
+        "doc",
+        "vendor",
+        "vendored",
+        "third_party",
+        "external",
+        "archive",
+        "archived",
+        "legacy",
+        "deprecated",
+    }
+)
+_NON_AGENT_FILES = frozenset(
+    {
+        "setup.py",
+        "manage.py",
+        "noxfile.py",
+        "fabfile.py",
+        "conftest.py",
+    }
+)
+_AI_MANIFEST_NAMES = frozenset({"langgraph.json", "root_agent.yaml", "mcp.json"})
+_MCP_MODULES = frozenset({"mcp", "fastmcp", "langchain_mcp_adapters"})
+_MCP_CALLS = frozenset(
+    {
+        "ClientSession",
+        "stdio_client",
+        "sse_client",
+        "streamablehttp_client",
+        "MultiServerMCPClient",
+    }
+)
+_SERVER_MODULES = frozenset(
+    {
+        "fastapi",
+        "flask",
+        "starlette",
+        "aiohttp",
+        "tornado",
+        "quart",
+        "sanic",
+        "litestar",
+        "websockets",
+        "socketio",
+        "grpc",
+        "gradio",
+        "streamlit",
+        "chainlit",
+        "a2a",
+        "uvicorn",
+        "hypercorn",
+    }
+)
+_SERVER_SIGNALS = frozenset(
+    {
+        "FastAPI",
+        "APIRouter",
+        "Flask",
+        "Blueprint",
+        "Starlette",
+        "ChatInterface",
+        "on_message",
+        "chat_input",
+        "websocket",
+        "route",
+        "post",
+        "get",
+        "run",
+        "add_api_route",
+        "add_websocket_route",
+    }
+)
+_CLI_MODULES = frozenset({"argparse", "click", "typer", "fire", "optparse"})
+_TOOL_DISPATCH_ATTRS = frozenset({"tool_calls", "function_call", "tool_use", "call_tool"})
+_TOOL_DISPATCH_STRINGS = frozenset(
+    {"tool_calls", "tool_use", "function_call", "tool_call_id", "tool_result"}
+)
+_SYSTEM_PROMPT_KEYWORDS = frozenset({"system", "system_instruction", "instructions"})
+_NON_AGENT_API_CHAINS = (
+    ("embeddings", "create"),
+    ("audio", "transcriptions", "create"),
+    ("audio", "translations", "create"),
+    ("audio", "speech", "create"),
+    ("images", "generate"),
+    ("images", "edit"),
+    ("images", "create_variation"),
+    ("moderations", "create"),
+    ("files", "create"),
+    ("batches", "create"),
+    ("fine_tuning", "jobs", "create"),
+    ("models", "embed_content"),
+    ("models", "count_tokens"),
+    ("messages", "count_tokens"),
+)
+_NON_AGENT_API_METHODS = frozenset(
+    {
+        "embed",
+        "embed_content",
+        "embed_documents",
+        "embed_query",
+        "embedding",
+        "aembedding",
+        "rerank",
+        "count_tokens",
+    }
+)
+_CHAT_API_CHAINS = (
+    ("chat", "completions", "create"),
+    ("chat", "completions", "parse"),
+    ("chat", "completions", "stream"),
+    ("completions", "create"),
+    ("responses", "create"),
+    ("responses", "stream"),
+    ("responses", "parse"),
+    ("messages", "create"),
+    ("messages", "stream"),
+    ("models", "generate_content"),
+    ("models", "generate_content_stream"),
+    ("chats", "create"),
+)
+_CHAT_API_METHODS = frozenset(
+    {
+        "generate_content",
+        "generate_content_stream",
+        "send_message",
+        "send_message_stream",
+        "chat_stream",
+        "completion",
+        "acompletion",
+    }
+)
+_MODEL_INVOKE_METHODS = frozenset({"invoke", "ainvoke", "stream", "astream", "bind_tools"})
 # Subfolders that hold child/sub-agents belonging to a parent coordinator in the same project.
-_SUB_AGENT_FOLDERS = frozenset({"sub_agents", "subagents", "workers", "crews", "sub_crews"})
+_SUB_AGENT_FOLDERS = frozenset(
+    {
+        "sub_agents",
+        "subagents",
+        "workers",
+        "crews",
+        "sub_crews",
+        "specialists",
+        "child_agents",
+        "participants",
+        "members",
+    }
+)
 _DELEGATION_CALLS = frozenset(
     {
         "create_supervisor",
@@ -276,30 +504,71 @@ _DELEGATION_CALLS = frozenset(
         "AgentTool",
         "AsyncSubAgent",
         "CompiledSubAgent",
+        "SequentialAgent",
+        "ParallelAgent",
+        "LoopAgent",
         "Crew",
         "GroupChat",
+        "GroupChatManager",
         "RoundRobinGroupChat",
         "SelectorGroupChat",
         "MagenticOneGroupChat",
+        "GraphFlow",
+        "DiGraphBuilder",
+        "MagenticOne",
         "Swarm",
+        "AgentGroupChat",
+        "MagenticOrchestration",
+        "SequentialOrchestration",
+        "ConcurrentOrchestration",
+        "HandoffOrchestration",
+        "GroupChatOrchestration",
+        "GraphBuilder",
+        "AgentGraph",
+        "HandoffTool",
+        "FlowManager",
     }
 )
-_DELEGATION_ARGUMENTS = frozenset({"handoffs", "sub_agents", "subagents", "async_subagents"})
-_DELEGATION_CALL_ARGUMENTS = {"Team": "members", "AgentWorkflow": "agents"}
+_DELEGATION_ARGUMENTS = frozenset(
+    {"handoffs", "sub_agents", "subagents", "async_subagents", "managed_agents"}
+)
+_DELEGATION_CALL_ARGUMENTS = {
+    "Team": "members",
+    "AgentWorkflow": "agents",
+    "ClaudeAgentOptions": "agents",
+    "AgentGroupChat": "agents",
+    "SequentialOrchestration": "members",
+    "ConcurrentOrchestration": "members",
+    "HandoffOrchestration": "members",
+    "GroupChatOrchestration": "members",
+    "MagenticOrchestration": "members",
+    "RoundRobinGroupChat": "participants",
+    "SelectorGroupChat": "participants",
+    "MagenticOneGroupChat": "participants",
+    "Swarm": "participants",
+    "Graph": "nodes",
+}
 _TRANSFER_PREFIX = "transfer_to_"
-_GENERIC_ENTRY_NAMES = frozenset({"main.py", "app.py", "server.py"})
+_GENERIC_ENTRY_NAMES = frozenset({"main.py", "app.py", "server.py", "run.py"})
 # Plain coordinator/entrypoint filenames that can unite multiple same-project child agents.
 _COORDINATOR_NAMES = frozenset(
     {
         "main.py",
         "app.py",
         "server.py",
+        "run.py",
         "orchestrator.py",
         "supervisor.py",
         "coordinator.py",
         "router.py",
         "workflow.py",
         "flow.py",
+        "team.py",
+        "crew.py",
+        "swarm.py",
+        "graph.py",
+        "pipeline.py",
+        "manager.py",
     }
 )
 _STRING_PREFIXES = frozenset({"", "r", "u"})
@@ -354,6 +623,27 @@ class WalkResult:
     upload_others: int
     # Of `upload_others`, those inside side folders.
     upload_others_side: int
+    # Non-side AI/LLM signal (ambiguous candidate, framework/MCP import, raw LLM endpoint,
+    # agent manifest, notebook, or TS/JS script) worth letting the AI step judge.
+    ai_signal_outside_side: bool = False
+
+
+@dataclass(frozen=True)
+class _AstSignals:
+    """Structural agent-vs-script signals from a bounded AST pass on LLM/agent files."""
+
+    has_chat_call: bool = False
+    has_non_agent_api: bool = False
+    has_agent_loop: bool = False
+    has_tools_or_mcp: bool = False
+    has_tool_dispatch: bool = False
+    has_server_or_chat_ui: bool = False
+    has_system_prompt: bool = False
+    is_cli_script: bool = False
+    only_factory_client: bool = False
+
+
+_NO_AST = _AstSignals()
 
 
 @dataclass(frozen=True)
@@ -376,6 +666,10 @@ class _Facts:
     # `graph_id` references (e.g. DeepAgents AsyncSubAgent specs) to sibling langgraph.json graphs.
     graph_refs: tuple[str, ...] = ()
     delegates: bool = False
+    invokes: tuple[tuple[str, int], ...] = ()
+    ast: _AstSignals = _NO_AST
+    raw_llm_hint: bool = False
+    only_openai_agents: bool = False
 
 
 @dataclass(frozen=True)
@@ -611,6 +905,10 @@ def _good_env_name(name: str) -> bool:
     return len(name) <= _ENV_NAME_MAX and _ENV_NAME.fullmatch(name) is not None
 
 
+def _is_reserved_env(name: str) -> bool:
+    return name in _RESERVED_ENV_NAMES or name.startswith(_RESERVED_ENV_PREFIXES)
+
+
 def _join(*parts: str) -> str:
     return "/".join(part for part in parts if part)
 
@@ -630,7 +928,24 @@ def _is_side_path(path: str) -> bool:
 
 def _is_test_path(path: str) -> bool:
     parts = path.split("/")
-    return any(part in _TEST_FOLDERS for part in parts[:-1]) or _is_test_file(parts[-1])
+    return any(part.lower() in _TEST_FOLDERS for part in parts[:-1]) or _is_test_file(
+        parts[-1]
+    )
+
+
+def _is_never_agent_path(path: str) -> bool:
+    """Test files, test folders, and build/packaging files that are never runnable agents."""
+    parts = path.split("/")
+    if any(part.lower() in _TEST_FOLDERS for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    lowered = name.lower()
+    return (
+        _is_test_file(name)
+        or lowered in _NON_AGENT_FILES
+        or ".test." in lowered
+        or ".spec." in lowered
+    )
 
 
 def _in_sub_agent_folder(path: str) -> bool:
@@ -639,6 +954,8 @@ def _in_sub_agent_folder(path: str) -> bool:
 
 def _is_written_script(path: str) -> bool:
     """A TypeScript or JavaScript file someone wrote, so one an agent may be written in."""
+    if _is_never_agent_path(path):
+        return False
     parts = path.split("/")
     name = parts[-1]
     return (
@@ -982,6 +1299,7 @@ class _OwnReader:
                 name is not None
                 and _good_env_name(name)
                 and name not in _OS_ENVIRONMENT
+                and not _is_reserved_env(name)
                 and len(self.env) < _NAMES_PER_FILE
             ):
                 self.env.add(name)
@@ -1049,6 +1367,313 @@ class _OwnReader:
             self.imports[key] = None
 
 
+def _attr_chain(node: ast.AST) -> tuple[str, ...]:
+    """Dotted attribute names of ``node`` (e.g. ``client.chat.completions.create``)."""
+    parts: list[str] = []
+    current: ast.AST | None = node
+    while isinstance(current, ast.Attribute) and len(parts) < _MAX_PARTS:
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+    parts.reverse()
+    return tuple(parts)
+
+
+def _is_chat_call(
+    node: ast.Call, *, has_provider: bool, has_models: bool
+) -> bool:
+    chain = _attr_chain(node.func)
+    if not chain:
+        return False
+    for suffix in _CHAT_API_CHAINS:
+        if len(chain) >= len(suffix) and chain[-len(suffix) :] == suffix:
+            return True
+    last = chain[-1]
+    if last in ("completion", "acompletion"):
+        return _has_nonempty_kwarg(node, frozenset({"messages"}))
+    if last in _CHAT_API_METHODS:
+        return True
+    if has_provider and isinstance(node.func, ast.Attribute) and node.func.attr == "chat":
+        return True
+    if has_models and isinstance(node.func, ast.Attribute) and node.func.attr in _MODEL_INVOKE_METHODS:
+        return True
+    return False
+
+
+def _is_non_agent_call(node: ast.Call) -> bool:
+    chain = _attr_chain(node.func)
+    if not chain:
+        return False
+    for suffix in _NON_AGENT_API_CHAINS:
+        if len(chain) >= len(suffix) and chain[-len(suffix) :] == suffix:
+            return True
+    return chain[-1] in _NON_AGENT_API_METHODS
+
+
+def _has_nonempty_kwarg(node: ast.Call, names: frozenset[str]) -> bool:
+    for kw in node.keywords:
+        if kw.arg not in names:
+            continue
+        val = kw.value
+        if isinstance(val, ast.Constant) and val.value in (None, False, ""):
+            continue
+        if isinstance(val, (ast.List, ast.Tuple, ast.Set, ast.Dict)) and not (
+            val.keys if isinstance(val, ast.Dict) else val.elts
+        ):
+            continue
+        return True
+    return False
+
+
+def _is_range_loop(node: ast.For) -> bool:
+    return (
+        isinstance(node.iter, ast.Call)
+        and isinstance(node.iter.func, ast.Name)
+        and node.iter.func.id == "range"
+    )
+
+
+def _dict_has_role(node: ast.Dict, roles: frozenset[str]) -> bool:
+    for key, value in zip(node.keys, node.values):
+        if (
+            isinstance(key, ast.Constant)
+            and key.value == "role"
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value.lower() in roles
+        ):
+            return True
+    return False
+
+
+def _inspect_python_ast(
+    data: bytes, *, has_provider: bool, has_models: bool, has_tools: bool
+) -> _AstSignals:
+    """Bounded AST pass distinguishing runnable agents from one-shot / utility scripts."""
+    if len(data) > _MAX_AST_BYTES:
+        return _NO_AST
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(data)
+    except (SyntaxError, ValueError, RecursionError):
+        return _NO_AST
+
+    has_chat_call = False
+    has_non_agent_api = False
+    has_agent_loop = False
+    has_tools_or_mcp = has_tools
+    has_tool_dispatch = False
+    has_server_import = False
+    has_server_signal = False
+    has_interactive_input = False
+    has_system_prompt = False
+    has_cli_signal = False
+    has_top_level_client = False
+    has_nested_client = False
+    client_names = {parts[-1] for parts in _CLIENTS} | {parts[-1] for parts in _MODEL_KEYS}
+
+    def walk(
+        node: ast.AST,
+        *,
+        in_while: bool = False,
+        in_range_for: bool = False,
+        fn_name: str = "",
+        fn_has_chat: list[bool] | None = None,
+        loop_flags: list[bool] | None = None,
+    ) -> None:
+        nonlocal has_chat_call, has_non_agent_api, has_agent_loop
+        nonlocal has_tools_or_mcp, has_tool_dispatch
+        nonlocal has_server_import, has_server_signal, has_interactive_input
+        nonlocal has_system_prompt, has_cli_signal
+        nonlocal has_top_level_client, has_nested_client
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in _MCP_MODULES:
+                    has_tools_or_mcp = True
+                if top in _SERVER_MODULES:
+                    has_server_import = True
+                if top in _CLI_MODULES:
+                    has_cli_signal = True
+            return
+        if isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                top = node.module.split(".", 1)[0]
+                if top in _MCP_MODULES:
+                    has_tools_or_mcp = True
+                if top in _SERVER_MODULES:
+                    has_server_import = True
+                if top in _CLI_MODULES:
+                    has_cli_signal = True
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                chain = _attr_chain(dec.func if isinstance(dec, ast.Call) else dec)
+                if chain and chain[-1] in _SERVER_SIGNALS:
+                    has_server_signal = True
+            local_chat = [False]
+            for child in ast.iter_child_nodes(node):
+                if child in node.decorator_list:
+                    continue
+                walk(
+                    child,
+                    in_while=False,
+                    in_range_for=False,
+                    fn_name=node.name,
+                    fn_has_chat=local_chat,
+                    loop_flags=None,
+                )
+            return
+
+        if isinstance(node, ast.While):
+            # [saw_chat, saw_dispatch, saw_break_or_return, saw_input]
+            flags = [False, False, False, False]
+            for child in ast.iter_child_nodes(node):
+                walk(
+                    child,
+                    in_while=True,
+                    in_range_for=in_range_for,
+                    fn_name=fn_name,
+                    fn_has_chat=fn_has_chat,
+                    loop_flags=flags,
+                )
+            if flags[0] or flags[1]:
+                has_agent_loop = True
+            if flags[0] and flags[3]:
+                has_interactive_input = True
+            if loop_flags is not None:
+                for i in range(4):
+                    loop_flags[i] = loop_flags[i] or flags[i]
+            return
+
+        if isinstance(node, ast.For):
+            is_range = _is_range_loop(node)
+            flags = [False, False, False, False] if is_range else loop_flags
+            for child in ast.iter_child_nodes(node):
+                walk(
+                    child,
+                    in_while=in_while,
+                    in_range_for=in_range_for or is_range,
+                    fn_name=fn_name,
+                    fn_has_chat=fn_has_chat,
+                    loop_flags=flags,
+                )
+            if is_range and flags is not None and flags[0] and (flags[1] or flags[2]):
+                has_agent_loop = True
+            if is_range and flags is not None and loop_flags is not None:
+                for i in range(4):
+                    loop_flags[i] = loop_flags[i] or flags[i]
+            return
+
+        if isinstance(node, (ast.Break, ast.Return)):
+            if loop_flags is not None:
+                loop_flags[2] = True
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _TOOL_DISPATCH_ATTRS:
+                has_tool_dispatch = True
+                if loop_flags is not None:
+                    loop_flags[1] = True
+            elif (
+                node.attr == "argv"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+            ):
+                has_cli_signal = True
+        elif isinstance(node, ast.Dict):
+            if _dict_has_role(node, frozenset({"system", "developer"})):
+                has_system_prompt = True
+            if _dict_has_role(node, frozenset({"tool", "function"})):
+                has_tool_dispatch = True
+                if loop_flags is not None:
+                    loop_flags[1] = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _TOOL_DISPATCH_STRINGS:
+                has_tool_dispatch = True
+                if loop_flags is not None:
+                    loop_flags[1] = True
+        elif isinstance(node, ast.Call):
+            chain = _attr_chain(node.func)
+            last = chain[-1] if chain else ""
+            if last in client_names:
+                if fn_name:
+                    has_nested_client = True
+                else:
+                    has_top_level_client = True
+            if _is_chat_call(node, has_provider=has_provider, has_models=has_models):
+                has_chat_call = True
+                if fn_has_chat is not None:
+                    fn_has_chat[0] = True
+                if loop_flags is not None:
+                    loop_flags[0] = True
+            elif _is_non_agent_call(node):
+                has_non_agent_api = True
+            if last in _MCP_CALLS or last == "bind_tools":
+                has_tools_or_mcp = True
+            if _has_nonempty_kwarg(
+                node, frozenset({"tools", "functions", "tool_choice", "function_call"})
+            ):
+                has_tools_or_mcp = True
+            if _has_nonempty_kwarg(node, _SYSTEM_PROMPT_KEYWORDS) or last == "SystemMessage":
+                has_system_prompt = True
+            if last == "ToolMessage" or last == "call_tool":
+                has_tool_dispatch = True
+                if loop_flags is not None:
+                    loop_flags[1] = True
+            if last in _SERVER_SIGNALS:
+                has_server_signal = True
+            if last == "input" and len(chain) == 1 and loop_flags is not None:
+                loop_flags[3] = True
+            if (
+                fn_name
+                and last == fn_name
+                and fn_has_chat is not None
+                and fn_has_chat[0]
+            ):
+                has_agent_loop = True
+
+        for child in ast.iter_child_nodes(node):
+            walk(
+                child,
+                in_while=in_while,
+                in_range_for=in_range_for,
+                fn_name=fn_name,
+                fn_has_chat=fn_has_chat,
+                loop_flags=loop_flags,
+            )
+
+    walk(tree)
+    has_server_or_chat_ui = (has_server_import and has_server_signal) or has_interactive_input
+    is_cli_script = (
+        has_cli_signal
+        and not has_server_or_chat_ui
+        and not (has_agent_loop and has_tools_or_mcp)
+    )
+    only_factory_client = (
+        has_nested_client
+        and not has_top_level_client
+        and not has_chat_call
+        and not has_tools_or_mcp
+        and not has_agent_loop
+        and not has_tool_dispatch
+        and not has_server_or_chat_ui
+    )
+    return _AstSignals(
+        has_chat_call=has_chat_call,
+        has_non_agent_api=has_non_agent_api,
+        has_agent_loop=has_agent_loop,
+        has_tools_or_mcp=has_tools_or_mcp,
+        has_tool_dispatch=has_tool_dispatch,
+        has_server_or_chat_ui=has_server_or_chat_ui,
+        has_system_prompt=has_system_prompt,
+        is_cli_script=is_cli_script,
+        only_factory_client=only_factory_client,
+    )
+
+
 def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
     """Raises for a file that has to count as unread."""
     if _has_long_line(data):
@@ -1067,6 +1692,11 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         for (framework, strength), line in scan.found.items()
         if strength == "builds"
     )
+    invokes = sorted(
+        (framework, line)
+        for (framework, strength), line in scan.found.items()
+        if strength == "invokes"
+    )
     models = sorted(
         (framework, line)
         for (framework, strength), line in scan.found.items()
@@ -1080,8 +1710,33 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         ),
         default=0,
     )
-    keys = own.keys.union(
+    clients = tuple(sorted(own.clients.items(), key=lambda item: (item[1], item[0])))
+    raw_llm_hint = any(marker in data for marker in _RAW_LLM_ENDPOINT_BYTES)
+    needs_ast = (
+        not builds or all(framework == "openai_agents" for framework, _ in builds)
+    ) and (
+        own.provider
+        or bool(clients)
+        or bool(models)
+        or bool(scan.found)
+        or bool(own.tools)
+        or raw_llm_hint
+    )
+    ast_signals = (
+        _inspect_python_ast(
+            data,
+            has_provider=own.provider,
+            has_models=bool(models),
+            has_tools=bool(own.tools),
+        )
+        if needs_ast
+        else _NO_AST
+    )
+    keys = (own.keys if (own.provider or models) else set()).union(
         *(_FRAMEWORK_KEYS.get(framework, ()) for framework, _ in builds)
+    )
+    only_openai_agents = bool(scan.found) and all(
+        framework == "openai_agents" for framework, _ in scan.found
     )
     return _Facts(
         builds=tuple(builds),
@@ -1089,13 +1744,17 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         found_any=bool(scan.found),
         openai_agents=openai_agents,
         provider=own.provider,
-        clients=tuple(sorted(own.clients.items(), key=lambda item: (item[1], item[0]))),
+        clients=clients,
         env=tuple(sorted(own.env)),
         tools=tuple(sorted(own.tools)),
         keys=tuple(sorted(keys)),
         imports=tuple(own.imports),
         graph_refs=tuple(own.graph_refs) if own.delegates else (),
         delegates=own.delegates,
+        invokes=tuple(invokes),
+        ast=ast_signals,
+        raw_llm_hint=raw_llm_hint,
+        only_openai_agents=only_openai_agents,
     )
 
 
@@ -1217,6 +1876,7 @@ def _script_names(data: bytes) -> set[str]:
         if (
             _good_env_name(name)
             and name not in _OS_ENVIRONMENT
+            and not _is_reserved_env(name)
             and len(names) < _NAMES_PER_FILE
         ):
             names.add(name)
@@ -1306,14 +1966,55 @@ class _Projects:
         return above
 
 
-def _sign(path: str, facts: _Facts, graph_files: dict[str, str]) -> Sign | None:
-    if _is_test_path(path):
+def _effective_builds(
+    facts: _Facts, *, shadowed_openai: bool
+) -> tuple[tuple[str, int], ...]:
+    if not shadowed_openai:
+        return facts.builds
+    return tuple((name, line) for name, line in facts.builds if name != "openai_agents")
+
+
+def _sign(
+    path: str,
+    facts: _Facts,
+    graph_files: dict[str, str],
+    *,
+    shadowed_openai: bool = False,
+) -> Sign | None:
+    if _is_never_agent_path(path):
         return None
-    if facts.builds:
+    if _effective_builds(facts, shadowed_openai=shadowed_openai):
         return "framework"
     if path in graph_files:
         return "graph"
-    if posixpath.basename(path) == "agent.py" and (facts.found_any or facts.provider):
+    ast_sig = facts.ast
+    if ast_sig.has_non_agent_api and not ast_sig.has_chat_call:
+        return None
+    if ast_sig.is_cli_script:
+        return None
+    is_one_shot_chat = (
+        not facts.models
+        and ast_sig.has_chat_call
+        and not (
+            ast_sig.has_tools_or_mcp
+            or ast_sig.has_agent_loop
+            or ast_sig.has_tool_dispatch
+            or ast_sig.has_server_or_chat_ui
+        )
+    )
+    if is_one_shot_chat or (not facts.models and ast_sig.only_factory_client):
+        return None
+    if (
+        not facts.models
+        and ast_sig.has_chat_call
+        and ast_sig.has_tools_or_mcp
+        and (ast_sig.has_agent_loop or ast_sig.has_tool_dispatch)
+    ):
+        return "custom_agent"
+    if posixpath.basename(path) == "agent.py" and (
+        facts.provider
+        or (facts.found_any and not (facts.only_openai_agents and shadowed_openai))
+    ):
         return "agent_py"
     if facts.models:
         return "model"
@@ -1330,24 +2031,36 @@ def _evidence(
     agent_py: bool,
     project: tuple[str, str] | None,
     model: bool = False,
+    custom_agent: bool = False,
+    shadowed_openai: bool = False,
     absorbed_builds: tuple[tuple[str, str, int], ...] = (),
 ) -> tuple[tuple[str, str, int], ...]:
     found: list[tuple[str, str, int]] = []
     if facts is not None:
-        found += [(f"builds {name}", entry, line) for name, line in facts.builds]
+        builds = _effective_builds(facts, shadowed_openai=shadowed_openai)
+        found += [(f"builds {name}", entry, line) for name, line in builds]
     if not found and absorbed_builds:
         found += [(f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]]
     if graph is not None:
         found.append(("graph", graph, 0))
+    if custom_agent and facts is not None:
+        if facts.clients:
+            sdk, line = facts.clients[0]
+            found.append((f"custom_agent {sdk}", entry, line))
+        elif facts.models:
+            name, line = facts.models[0]
+            found.append((f"custom_agent {name}", entry, line))
+        else:
+            found.append(("custom_agent", entry, 0))
     if agent_py:
         found.append(("agent_py", entry, 0))
     if model and facts is not None:
         found += [(f"model {name}", entry, line) for name, line in facts.models]
-    if facts is not None:
+    if facts is not None and not custom_agent:
         found += [(f"client {sdk}", entry, line) for sdk, line in facts.clients]
     if project is not None:
         found.append((f"project {project[1]}", _join(project[0], project[1]), 0))
-    if facts is not None and facts.openai_agents:
+    if facts is not None and facts.openai_agents and not shadowed_openai:
         found.append(("openai_agents_set_aside", entry, facts.openai_agents))
     return tuple(found)
 
@@ -1513,8 +2226,11 @@ class _Walk:
         self.stopped: Literal["", "limit", "clock", "memory"] = ""
         self.source_outside_side = False
         self.script_outside_side = False
+        self.ai_manifest_outside_side = False
         self.projects = _Projects(self.top, _PROJECT_FILES, self.reader.charge)
         self.shadowed = _ShadowedNames(self.top, self.projects, self.reader.charge)
+        # Cached per project folder: whether a local `agents/` or `agents.py` shadows openai-agents.
+        self._openai_shadowed: dict[str, bool] = {}
         # Each kept path, so a resolved import holds the walk's own string, not a copy.
         self._keys: dict[str, str] = {}
         self._edges: dict[str, tuple[str, ...]] = {}
@@ -1544,10 +2260,13 @@ class _Walk:
     def _take(self, directory: str, folder: str, name: str) -> None:
         path = _join(folder, name)
         full = os.path.join(directory, name)
-        if name.endswith(_SOURCE_SUFFIXES) and not _is_side_path(path):
+        outside_side = not _is_side_path(path)
+        if (name.endswith(_SOURCE_SUFFIXES) or name == "root_agent.yaml") and outside_side:
             self.source_outside_side = True
-        if _is_written_script(path) and not _is_side_path(path):
+        if (_is_written_script(path) or name == "root_agent.yaml") and outside_side:
             self.script_outside_side = True
+        if outside_side and (name in _AI_MANIFEST_NAMES or name.endswith(".ipynb")):
+            self.ai_manifest_outside_side = True
         if (
             "prompt" in path.lower()
             and len(self.prompt_paths) < _MAX_PROMPT_PATHS
@@ -1568,7 +2287,10 @@ class _Walk:
             if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
                 return
             if name.endswith(".py"):
-                self._keep_facts(path, _python_facts(data, self.shadowed.for_folder(folder)))
+                self._keep_facts(
+                    path,
+                    _python_facts(data, self.shadowed.for_folder(folder)),
+                )
             elif name == _LANGGRAPH:
                 self._keep_graphs(path, self._graph_targets(folder, data))
             else:
@@ -1664,14 +2386,17 @@ class _Walk:
     def _import_roots(self, folder: str) -> list[tuple[tuple[str, ...], str]]:
         """Where an absolute import from ``folder`` is looked for, nearest first, each with the
         package prefix it stands for: each project at or above it, its setuptools
-        `package-dir` folders, itself and its `src`, then the root's. Worked out from the kept
-        links to the nearest project, not kept itself."""
+        `package-dir` folders, itself and its `src`, then the root's, and finally ``folder``
+        itself (as Python's `sys.path[0]` when a subfolder agent runs without its own project
+        manifest). Worked out from the kept links to the nearest project, not kept itself."""
         roots: list[tuple[tuple[str, ...], str]] = []
         current = self.projects.nearest(folder)
         while current:
             roots += [*self._mapped_roots(current), ((), current), ((), _join(current, "src"))]
             current = self.projects.nearest(posixpath.dirname(current))
         roots += [*self._mapped_roots(""), ((), ""), ((), "src")]
+        if folder and ((), folder) not in roots:
+            roots += [((), folder), ((), _join(folder, "src"))]
         return roots
 
     def _mapped_roots(self, project: str) -> list[tuple[tuple[str, ...], str]]:
@@ -1837,12 +2562,12 @@ class _Walk:
                 if (
                     path in work_signs
                     or posixpath.basename(path) not in _COORDINATOR_NAMES
-                    or _is_test_path(path)
+                    or _is_never_agent_path(path)
                     or is_side(path)
                 ):
                     continue
                 facts = self.facts[path]
-                if not facts.imports:
+                if not facts.imports or facts.ast.is_cli_script:
                     continue
                 proj = project_of(path)
                 if proj not in multi_projects:
@@ -1867,6 +2592,9 @@ class _Walk:
         for node in nodes:
             if work_signs[node] not in ("agent_py", "client", "model") or is_side(node):
                 continue
+            facts = self.facts.get(node)
+            if facts is not None and facts.ast.is_cli_script:
+                continue
             reached = self._reached(node, work_signs)
             if reached:
                 proj = project_of(node)
@@ -1877,10 +2605,15 @@ class _Walk:
                     and _STRENGTH[work_signs[target]] > _STRENGTH[work_signs[node]]
                     and project_of(target) == proj
                 ]
+                # Plain `client`/`model` files (e.g. an eval/judge script comparing 2 agents)
+                # only become a coordinator when they explicitly delegate or coordinate a
+                # dedicated sub-agents folder.
+                delegates = facts is not None and facts.delegates
+                has_sub_agent = any(_in_sub_agent_folder(target) for target in same_strong)
                 if (
                     (work_signs[node] == "agent_py" and len(same_strong) >= 1)
-                    or len(same_strong) >= 2
-                    or any(_in_sub_agent_folder(target) for target in same_strong)
+                    or (len(same_strong) >= 2 and (delegates or has_sub_agent))
+                    or has_sub_agent
                 ):
                     coordinators.add(node)
 
@@ -1934,7 +2667,7 @@ class _Walk:
                 if not is_side(path):
                     stronger_own.add(project)
         outside_projects = {
-            self._project_of(path) for path in signs if not _is_side_path(path)
+            project_of(path) for path in signs if not is_side(path)
         }
         kept = []
         for entry in sorted(entries):
@@ -1980,6 +2713,60 @@ class _Walk:
         # doesn't move this agent's folder.
         return project if sharing.get(project, 0) == 1 else folder
 
+    def _openai_agents_shadowed(self, path: str) -> bool:
+        """Mirror ``framework_detection._agents_rule``: when a local ``agents/`` folder or
+        ``agents.py`` sits at the repo root, the file's project (or its ``src/``), or the
+        file's own directory, ``from agents import ...`` targets local code rather than the
+        ``openai-agents`` SDK. Unrelated sibling folders never shadow each other."""
+        folder = posixpath.dirname(path)
+        project = self._project_of(path)
+        key = f"{project}\0{folder}"
+        cached = self._openai_shadowed.get(key)
+        if cached is not None:
+            return cached
+        bases: list[str] = [self.top, os.path.join(self.top, "src")]
+        if project:
+            bases.append(os.path.join(self.top, project))
+            bases.append(os.path.join(self.top, project, "src"))
+        if folder and folder != project:
+            bases.append(os.path.join(self.top, folder))
+        shadowed = any(
+            os.path.lexists(os.path.join(base, "agents"))
+            or os.path.lexists(os.path.join(base, "agents.py"))
+            for base in bases
+        )
+        self._openai_shadowed[key] = shadowed
+        return shadowed
+
+    def _has_python_ai_signal(self) -> bool:
+        for path, facts in self.facts.items():
+            if _is_side_path(path) or _is_never_agent_path(path):
+                continue
+            ast_sig = facts.ast
+            if (ast_sig.has_non_agent_api and not ast_sig.has_chat_call) or ast_sig.is_cli_script:
+                continue
+            shadowed = facts.only_openai_agents and self._openai_agents_shadowed(path)
+            has_framework = (
+                facts.found_any
+                and not shadowed
+                and (
+                    ast_sig.has_chat_call
+                    or ast_sig.has_agent_loop
+                    or ast_sig.has_server_or_chat_ui
+                    or ast_sig.has_tools_or_mcp
+                    or facts.delegates
+                )
+            )
+            has_invokes = bool(facts.invokes) and not shadowed
+            if (
+                has_framework
+                or has_invokes
+                or facts.raw_llm_hint
+                or ast_sig.has_tools_or_mcp
+            ):
+                return True
+        return False
+
     def candidate(
         self, agent: _Agent, listed: list[_Agent], *, upload: bool
     ) -> Candidate:
@@ -1994,6 +2781,11 @@ class _Walk:
             ]
         names, tools, keys = self._owned(subfolder, deeper)
         facts = self.facts.get(agent.entry)
+        shadowed_openai = (
+            self._openai_agents_shadowed(agent.entry)
+            if facts is not None and facts.openai_agents
+            else False
+        )
         if facts is not None and not (
             _under(agent.entry, subfolder)
             and not any(_under(agent.entry, folder) for folder in deeper)
@@ -2005,6 +2797,11 @@ class _Walk:
             keys = tuple(sorted({*keys, *facts.keys}))
         templates = self.templates.get(subfolder, set()) | self.templates.get("", set())
         project_file = self.projects.file_in(subfolder)
+        effective_builds = (
+            _effective_builds(facts, shadowed_openai=shadowed_openai)
+            if facts is not None
+            else ()
+        )
         return Candidate(
             entry=agent.entry,
             subfolder=subfolder,
@@ -2013,8 +2810,8 @@ class _Walk:
             # entry's path holds every part of it.
             side=agent.side,
             builds=(
-                tuple(name for name, _ in facts.builds)
-                if facts and facts.builds
+                tuple(name for name, _ in effective_builds)
+                if effective_builds
                 else tuple(name for name, _, _ in agent.absorbed_builds)
             ),
             build_may_stop=build_hazard(
@@ -2035,6 +2832,8 @@ class _Walk:
                 agent_py=agent.sign == "agent_py"
                 and posixpath.basename(agent.entry) == "agent.py",
                 model=agent.sign == "model",
+                custom_agent=agent.sign == "custom_agent",
+                shadowed_openai=shadowed_openai,
                 project=(subfolder, project_file) if project_file else None,
                 absorbed_builds=agent.absorbed_builds,
             ),
@@ -2080,7 +2879,14 @@ class _Walk:
     def result(self, *, upload: bool) -> WalkResult:
         signs: dict[str, Sign] = {}
         for path, facts in self.facts.items():
-            sign = _sign(path, facts, self.graphs)
+            sign = _sign(
+                path,
+                facts,
+                self.graphs,
+                shadowed_openai=(
+                    self._openai_agents_shadowed(path) if facts.openai_agents else False
+                ),
+            )
             if sign is not None:
                 signs[path] = sign
         left_out = 0
@@ -2101,6 +2907,12 @@ class _Walk:
         for agent in listed:
             self._in_time()
             rows.append(self.candidate(agent, listed, upload=upload))
+        ai_signal = (
+            self.script_outside_side
+            or self.ai_manifest_outside_side
+            or bool(outside)
+            or self._has_python_ai_signal()
+        )
         return WalkResult(
             agents=tuple(rows),
             more_than_fifty=not upload and len(agents) > _MAX_AGENTS,
@@ -2115,6 +2927,7 @@ class _Walk:
             upload_others_side=sum(agent.side for agent in agents[len(listed) :])
             if upload
             else 0,
+            ai_signal_outside_side=ai_signal,
         )
 
 
@@ -2157,13 +2970,14 @@ def _env_names(
     A template adds only SDK names, because a template is free text that can hold pasted
     values, and a name the code reads is listed from the code. Both the walk and
     `describe_entry` build their rows' names here."""
-    if len(code) >= ENV_NAMES_KEPT:
-        return tuple(code[:ENV_NAMES_KEPT])
+    clean_code = [name for name in code if not _is_reserved_env(name)]
+    if len(clean_code) >= ENV_NAMES_KEPT:
+        return tuple(clean_code[:ENV_NAMES_KEPT])
     keys = set(implied)
-    if _VERTEX_FLAGS & (templates | set(code)):
+    if _VERTEX_FLAGS & (templates | set(clean_code)):
         keys -= _GOOGLE_KEYS
-    sdk = (templates | keys) & _SDK_SETTINGS
-    return (*code, *sorted(sdk - set(code)))[:ENV_NAMES_KEPT]
+    sdk = {name for name in ((templates | keys) & _SDK_SETTINGS) if not _is_reserved_env(name)}
+    return (*clean_code, *sorted(sdk - set(clean_code)))[:ENV_NAMES_KEPT]
 
 
 def _tool_count(groups: Iterable[tuple[str, ...]]) -> int:
@@ -2410,7 +3224,9 @@ class _Description:
             return
         try:
             if name.endswith(".py"):
-                self.facts[path] = _python_facts(data, self.shadowed.for_folder(folder))
+                self.facts[path] = _python_facts(
+                    data, self.shadowed.for_folder(folder)
+                )
             else:
                 self.script_env |= _script_names(data)
         except _FILE_ERRORS:

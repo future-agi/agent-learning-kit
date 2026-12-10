@@ -149,6 +149,8 @@ jobs:
           tests/harness/test_scan_folders.py
           tests/harness/test_scan_document.py
           tests/harness/test_scan_ai.py
+          tests/harness/test_scan_env_ai.py
+          tests/harness/test_scan_multi_agent_and_scripts.py
           tests/harness/test_import_lines.py
           tests/harness/test_import_lines_diff.py
           tests/harness/test_reading_entry.py
@@ -565,6 +567,8 @@ jobs:
           tests/harness/test_scan_folders.py
           tests/harness/test_scan_document.py
           tests/harness/test_scan_ai.py
+          tests/harness/test_scan_env_ai.py
+          tests/harness/test_scan_multi_agent_and_scripts.py
           tests/harness/test_agent_scan.py
           tests/harness/test_authoring_entrypoint_find_agents.py
           tests/harness/test_seed_contract.py

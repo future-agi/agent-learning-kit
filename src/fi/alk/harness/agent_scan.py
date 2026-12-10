@@ -34,6 +34,12 @@ from .reading_entry import (
 )
 from .scan_ai import AiOutcome, run_ai_step
 from .scan_document import Row, ScanResultInvalid, finish, root_name, write_agents_json
+from .scan_env_ai import (
+    ENV_AI_ENV,
+    ENV_AI_MIN_LEFT,
+    ENV_AI_SECONDS,
+    classify_required_envs,
+)
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
 from .scan_walk import _WEAKEST, Candidate, Hazard, WalkResult, describe_entry, walk_repo
 
@@ -390,7 +396,74 @@ def _result(
     )
 
 
-def _after_ai(
+async def _enrich_required_envs(
+    source: Path,
+    output: Path,
+    scan: _Scan,
+    *,
+    ai_required_envs: dict[str, tuple[str, ...]] | None = None,
+    deadline: float,
+    clock: Callable[[], float],
+) -> None:
+    """Attach LLM-classified `required_env_names` to discovered rows.
+
+    Rows already classified during `find_agents` reuse those names directly without a second call.
+    Remaining rows are classified in bounded batches; any timeout or failure degrades cleanly to
+    empty `required_env_names` so discovered agents are never lost.
+    """
+    provided = ai_required_envs or {}
+
+    def _apply(rows: list[Row], mapping: dict[str, tuple[str, ...]]) -> list[Row]:
+        return [
+            replace(row, required_env_names=mapping[row.candidate.entry])
+            if row.candidate.entry in mapping
+            else row
+            for row in rows
+        ]
+
+    if provided:
+        scan.walk_rows = _apply(scan.walk_rows, provided)
+        scan.ai_rows = _apply(scan.ai_rows, provided)
+
+    if scan.upload:
+        chosen, _ = _one_row(scan.walk_rows, scan.ai_rows)
+        pending = [row for row in chosen if row.candidate.entry not in provided]
+    else:
+        seen: set[str] = set()
+        pending = []
+        for row in (*scan.walk_rows, *scan.ai_rows):
+            entry = row.candidate.entry
+            if entry in seen or entry in provided:
+                continue
+            seen.add(entry)
+            pending.append(row)
+
+    if not pending:
+        return
+    remaining = deadline - clock()
+    if remaining < ENV_AI_MIN_LEFT:
+        return
+    budget = min(limit_seconds(ENV_AI_ENV, ENV_AI_SECONDS), remaining - 5.0)
+    if budget <= 0:
+        return
+    try:
+        env_outcome = await classify_required_envs(
+            source,
+            pending,
+            seconds=budget,
+            on_turn_end=lambda: write_reading_cost(output, complete=False),
+        )
+    except Exception:
+        logger.warning("agent scan: required env classification failed", exc_info=True)
+        return
+    if not env_outcome.complete:
+        scan.complete = False
+    if env_outcome.required_by_entry:
+        scan.walk_rows = _apply(scan.walk_rows, env_outcome.required_by_entry)
+        scan.ai_rows = _apply(scan.ai_rows, env_outcome.required_by_entry)
+
+
+async def _after_ai(
     job: HarnessJob,
     source: Path,
     output: Path,
@@ -432,6 +505,14 @@ def _after_ai(
         fresh,
         scan,
         found_by_ai=True,
+        deadline=deadline,
+        clock=clock,
+    )
+    await _enrich_required_envs(
+        source,
+        output,
+        scan,
+        ai_required_envs=outcome.required_envs,
         deadline=deadline,
         clock=clock,
     )
@@ -551,6 +632,13 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             and deadline - clock() >= AI_LEAST_LEFT
         )
         if not asks_the_model:
+            await _enrich_required_envs(
+                source,
+                output,
+                scan,
+                deadline=deadline,
+                clock=clock,
+            )
             return _result(job, output, scan, walk, None)
         scan.models_first = walk.candidate_outside_side
         outcome = await run_ai_step(
@@ -563,7 +651,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             scan.complete = False
         # `_write` has already turned a ScanResultInvalid into its 78, so it never reaches here.
         try:
-            return _after_ai(
+            return await _after_ai(
                 job,
                 source,
                 output,

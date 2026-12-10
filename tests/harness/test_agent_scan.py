@@ -27,6 +27,7 @@ from fi.alk.harness.job import (
 )
 from fi.alk.harness.scan_ai import AiOutcome
 from fi.alk.harness.scan_document import ScanResultInvalid, wire_problems
+from fi.alk.harness.scan_env_ai import EnvAiOutcome
 from fi.alk.harness.scan_folders import ClockRanOut, FolderCheckerBroken, FolderWord
 from fi.alk.harness.scan_walk import Candidate, WalkResult
 
@@ -120,10 +121,29 @@ def checker(monkeypatch) -> FakeChecker:
     return fake
 
 
+class FakeEnvAi:
+    def __init__(self) -> None:
+        self.outcome = EnvAiOutcome({}, complete=True)
+        self.calls: list[dict] = []
+
+    async def __call__(self, source, rows, *, seconds, on_turn_end) -> EnvAiOutcome:
+        self.calls.append(
+            {"source": source, "entries": [r.candidate.entry for r in rows], "seconds": seconds}
+        )
+        return self.outcome
+
+
 @pytest.fixture(autouse=True)
 def ai(monkeypatch) -> FakeAi:
     fake = FakeAi()
     monkeypatch.setattr(agent_scan, "run_ai_step", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def env_ai(monkeypatch) -> FakeEnvAi:
+    fake = FakeEnvAi()
+    monkeypatch.setattr(agent_scan, "classify_required_envs", fake)
     return fake
 
 
