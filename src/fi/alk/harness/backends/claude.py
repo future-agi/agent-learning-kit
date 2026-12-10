@@ -48,6 +48,7 @@ from .base import (
     DELEGATE_TOOL,
     KNOWN_BUILTINS,
     MOST_WORKERS_AT_ONCE,
+    READ_LOOP,
     Call,
     CallBudgetSpent,
     ModelReply,
@@ -404,6 +405,292 @@ def _stop_after_terminal_save(
     options.hooks = hooks
 
 
+_REREAD_COVERED = 0.8
+_REREADS_BEFORE_STOP = 10
+_DEFAULT_READ_LIMIT = 2000  # Claude Code's built-in default Read line limit
+_READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
+
+
+@dataclasses.dataclass
+class _SeenRead:
+    stat: tuple[int, int, int, int, int]
+    total: int
+    spans: list[tuple[int, int]]
+
+
+@dataclasses.dataclass
+class _Rereads:
+    seen: dict[tuple[str, str], _SeenRead] = dataclasses.field(default_factory=dict)
+    streak: dict[str, int] = dataclasses.field(default_factory=dict)
+    pending: dict[str, tuple[str, tuple[int, int, int, int, int]]] = dataclasses.field(
+        default_factory=dict
+    )
+    stopped: str = ""
+
+
+def _read_stat(path: str) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_path(payload: dict[str, Any]) -> str | None:
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    raw = tool_input.get("file_path")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cwd = payload.get("cwd")
+    candidate = raw if os.path.isabs(raw) or not isinstance(cwd, str) or not cwd else os.path.join(cwd, raw)
+    try:
+        return os.path.realpath(candidate)
+    except OSError:
+        return None
+
+
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _covered_lines(spans: list[tuple[int, int]], start: int, end: int) -> int:
+    total = 0
+    for lo, hi in spans:
+        if hi < start:
+            continue
+        if lo > end:
+            break
+        total += min(hi, end) - max(lo, start) + 1
+    return total
+
+
+def _merged_spans(spans: list[tuple[int, int]], start: int, end: int) -> list[tuple[int, int]]:
+    ordered = sorted([*spans, (start, end)])
+    merged: list[tuple[int, int]] = []
+    for lo, hi in ordered:
+        if not merged or lo > merged[-1][1] + 1:
+            merged.append((lo, hi))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+    return merged
+
+
+def _uncovered_gaps(spans: list[tuple[int, int]], start: int, end: int) -> list[tuple[int, int]]:
+    gaps: list[tuple[int, int]] = []
+    cursor = start
+    for lo, hi in spans:
+        if hi < cursor:
+            continue
+        if lo > end:
+            break
+        if lo > cursor:
+            gaps.append((cursor, lo - 1))
+        cursor = max(cursor, hi + 1)
+        if cursor > end:
+            break
+    if cursor <= end:
+        gaps.append((cursor, end))
+    return gaps
+
+
+def _format_spans(spans: list[tuple[int, int]]) -> str:
+    return ", ".join(f"{lo}" if lo == hi else f"{lo}-{hi}" for lo, hi in spans)
+
+
+def _guard_rereads(options: ClaudeAgentOptions) -> _Rereads | None:
+    """Stop models from looping on overlapping/repeated Read calls of unchanged files.
+
+    Tracks delivered line ranges per (agent, canonical file path) and stat fingerprint.
+    Fresh reads, sequential pagination, distinct files, and reads after a file change or a
+    non-read-only tool call are never refused.
+    """
+    from claude_agent_sdk.types import HookMatcher
+
+    tools = getattr(options, "tools", None)
+    if not tools or "Read" not in tools:
+        return None
+    rereads = _Rereads()
+
+    async def before(
+        payload: dict[str, Any], tool_use_id: Any, _context: Any
+    ) -> dict[str, Any]:
+        if str(payload.get("tool_name") or "") != "Read":
+            return {}
+        agent = str(payload.get("agent_id") or "")
+        path = _read_path(payload)
+        stat = _read_stat(path) if path else None
+        if not path or stat is None:
+            return {}
+        key_id = str(tool_use_id or payload.get("tool_use_id") or "")
+        if key_id:
+            rereads.pending[key_id] = (path, stat)
+
+        entry = rereads.seen.get((agent, path))
+        if entry is None or entry.stat != stat:
+            rereads.seen.pop((agent, path), None)
+            rereads.streak[agent] = 0
+            return {}
+
+        tool_input = payload.get("tool_input") or {}
+        raw_offset = tool_input.get("offset")
+        raw_limit = tool_input.get("limit")
+        if raw_offset is None:
+            start = 1
+        elif _is_plain_int(raw_offset):
+            start = max(1, raw_offset)
+        else:
+            # Fail open without resetting streak on unparseable arguments.
+            return {}
+
+        past_eof = start > entry.total
+        if past_eof:
+            end = start
+        elif raw_limit is None:
+            end = min(entry.total, start + _DEFAULT_READ_LIMIT - 1)
+        elif _is_plain_int(raw_limit) and raw_limit > 0:
+            end = min(start + raw_limit - 1, entry.total)
+        else:
+            return {}
+
+        if not past_eof:
+            if end < start:
+                return {}
+            asked = end - start + 1
+            covered = _covered_lines(entry.spans, start, end)
+            if covered < _REREAD_COVERED * asked:
+                rereads.streak[agent] = 0
+                return {}
+
+        if key_id:
+            rereads.pending.pop(key_id, None)
+        count = rereads.streak.get(agent, 0) + 1
+        rereads.streak[agent] = count
+        if past_eof:
+            reason = (
+                f"File {path} only has {entry.total} lines (requested offset {start}), "
+                "and the file has not changed since your earlier Read. Do not Read past end of file. "
+                "Go on to your next step."
+            )
+            last_range = f"offset {start} past EOF ({entry.total} lines)"
+        else:
+            gaps = _uncovered_gaps(entry.spans, start, end)
+            gap_hint = (
+                f" Only lines {_format_spans(gaps)} are new — Read just those if you need them."
+                if gaps
+                else ""
+            )
+            reason = (
+                f"Lines {start}-{end} of {path} are already in your context from an earlier Read, "
+                f"and the file has not changed since. Use that result; do not Read these lines again."
+                f"{gap_hint} Go on to your next step."
+            )
+            last_range = f"lines {start}-{end}"
+
+        if agent:
+            # Sub-agent re-reads are denied without stopping or poisoning the parent session.
+            reason += (
+                f" Re-read {count}: stop re-reading and report your findings to the parent."
+            )
+        else:
+            reason += (
+                f" Re-read {count}/{_REREADS_BEFORE_STOP}: "
+                f"at {_REREADS_BEFORE_STOP} this session is stopped."
+            )
+
+        result: dict[str, Any] = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
+        if not agent and count >= _REREADS_BEFORE_STOP:
+            stop_reason = (
+                f"stopped after {count} consecutive re-reads of lines already in context "
+                f"(last: {path} {last_range}) with no other tool call between"
+            )
+            rereads.stopped = stop_reason
+            result["continue_"] = False
+            result["stopReason"] = stop_reason
+        return result
+
+    async def after(
+        payload: dict[str, Any], tool_use_id: Any, _context: Any
+    ) -> dict[str, Any]:
+        agent = str(payload.get("agent_id") or "")
+        name = str(payload.get("tool_name") or "")
+        if name not in _READ_ONLY_TOOLS:
+            rereads.streak[agent] = 0
+            for seen_key in [k for k in rereads.seen if k[0] == agent]:
+                del rereads.seen[seen_key]
+            return {}
+        if name != "Read":
+            return {}
+
+        key_id = str(tool_use_id or payload.get("tool_use_id") or "")
+        pending = rereads.pending.pop(key_id, None) if key_id else None
+        if pending is None:
+            return {}
+        path, pre_stat = pending
+        post_stat = _read_stat(path)
+        if post_stat is None or post_stat != pre_stat:
+            rereads.seen.pop((agent, path), None)
+            return {}
+
+        response = payload.get("tool_response")
+        if not isinstance(response, dict) or response.get("is_error"):
+            return {}
+        if response.get("type") != "text" or not isinstance(response.get("file"), dict):
+            return {}
+
+        file_info = response["file"]
+        sl = file_info.get("startLine")
+        nl = file_info.get("numLines")
+        tl = file_info.get("totalLines")
+        if not (
+            _is_plain_int(sl)
+            and _is_plain_int(nl)
+            and _is_plain_int(tl)
+            and sl >= 1
+            and nl > 0
+            and tl >= 0
+        ):
+            return {}
+        span_start = sl
+        span_end = sl + nl - 1
+        total = tl
+
+        existing = rereads.seen.get((agent, path))
+        if existing is None or existing.stat != pre_stat:
+            rereads.seen[(agent, path)] = _SeenRead(
+                stat=pre_stat,
+                total=total,
+                spans=[(span_start, span_end)],
+            )
+        else:
+            existing.spans = _merged_spans(existing.spans, span_start, span_end)
+            existing.total = total
+        return {}
+
+    async def on_compact(
+        _payload: dict[str, Any], _tool_use_id: Any, _context: Any
+    ) -> dict[str, Any]:
+        # Compaction summarizes earlier file contents out of context, so cached ranges are stale.
+        rereads.seen.clear()
+        rereads.streak.clear()
+        rereads.pending.clear()
+        return {}
+
+    hooks = dict(options.hooks or {})
+    hooks["PreToolUse"] = [*hooks.get("PreToolUse", []), HookMatcher(hooks=[before])]
+    hooks["PostToolUse"] = [*hooks.get("PostToolUse", []), HookMatcher(hooks=[after])]
+    hooks["PreCompact"] = [*hooks.get("PreCompact", []), HookMatcher(hooks=[on_compact])]
+    options.hooks = hooks
+    return rereads
+
+
 class ClaudeSession:
     """One Claude Code session, translated to the neutral reply vocabulary."""
 
@@ -417,9 +704,11 @@ class ClaudeSession:
         terminal_save_tools: frozenset[str] = TERMINAL_SAVE_TOOLS,
         stopped_by_hook: list[bool] | None = None,
         calls: _CallCount | None = None,
+        rereads: _Rereads | None = None,
     ) -> None:
         self._options = options
         self._calls = calls or _CallCount(0)
+        self._rereads = rereads
         self._reported_model = reported_model
         self._streaming = streaming
         self._interrupt_on_terminal_save = interrupt_on_terminal_save
@@ -460,6 +749,13 @@ class ClaudeSession:
         if self._client is None:
             raise RuntimeError("session is not open")
         self._stopped_by_hook.clear()
+        if self._rereads is not None:
+            if self._rereads.stopped:
+                # Nudging after a read-loop stop keeps the streak so a repeat stops on call 1.
+                self._rereads.stopped = ""
+            else:
+                # Normal new user turn starts with a fresh streak.
+                self._rereads.streak.clear()
         await self._client.query(message)
 
     async def interrupt(self) -> bool:
@@ -509,6 +805,13 @@ class ClaudeSession:
                         # succeeded; do not treat that intentional stop as an incomplete error.
                         reply = dataclasses.replace(
                             reply, outcome="success", is_error=False, errors=[]
+                        )
+                    elif not terminal and self._rereads is not None and self._rereads.stopped:
+                        reply = dataclasses.replace(
+                            reply,
+                            outcome=READ_LOOP,
+                            is_error=True,
+                            errors=[*reply.errors, self._rereads.stopped],
                         )
                     reply = self._with_calls(reply, self._calls.total - calls_before)
                 yield reply
@@ -785,6 +1088,7 @@ class ClaudeBackend:
         reported = spec.model if gateway_wire_model(spec.model) != spec.model else None
         context = spec.conversation
         options = self._options(spec)
+        rereads = _guard_rereads(options)
         calls = _CallCount(spec.call_budget)
         if spec.call_budget > 0:
             _refuse_after_budget(
@@ -802,6 +1106,7 @@ class ClaudeBackend:
             terminal_save_tools=terminal_save_tools,
             stopped_by_hook=stopped_by_hook,
             calls=calls,
+            rereads=rereads,
         )
 
     def _options(self, spec: SessionSpec) -> ClaudeAgentOptions:

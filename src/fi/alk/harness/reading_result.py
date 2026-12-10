@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from .agent_type_check import EXIT_REFUSED
-from .backends import CALL_BUDGET_SPENT, StageDone
+from .backends import CALL_BUDGET_SPENT, READ_LOOP, StageDone
 from .contract import CONTRACT_FILE
 from .failure_file import FAILURE_FILE
 from .framework_detection import detect_framework, named_framework_folder
@@ -50,7 +50,7 @@ _DOCUMENT_LIMIT_BYTES = 1_048_576
 _CONTRACT_LIMIT_BYTES = 5 * 1_048_576
 
 # A model out of turns can't save, so a reminder after one only adds cost.
-_TURN_LIMITS = frozenset({"max_turns", "error_max_turns", CALL_BUDGET_SPENT})
+_TURN_LIMITS = frozenset({"max_turns", "error_max_turns", CALL_BUDGET_SPENT, READ_LOOP})
 # Matched only, never repeated in a message: these are ADK's words, not ours.
 _CALL_LIMIT = re.compile(r"Max number of llm calls limit of `\d+` exceeded")
 # Statuses a retry may get past; any other 4xx would only be refused again.
