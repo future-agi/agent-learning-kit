@@ -401,6 +401,92 @@ def test_widened_requirements_root_preserves_subfolder_context_excludes_on_name_
     assert (staged / "data" / "keep.txt").is_file()
 
 
+def test_uv_workspace_keeps_repository_first_context_excludes_on_name_collision(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _package_process_sources,
+        resolve_environment_plan,
+    )
+    from fi.alk.harness.contract import Runtime
+    from test_bundle_author_v2 import _job
+
+    source = tmp_path / "repo"
+    app = source / "apps" / "chat"
+    app.mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[tool.uv.workspace]\nmembers = ["apps/*"]\n', encoding="utf-8"
+    )
+    (source / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (app / "pyproject.toml").write_text(
+        '[project]\nname = "chat-server"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (app / "server.py").write_text("print('ready')\n", encoding="utf-8")
+    # Colliding path at both repository root (secret fixture) and workspace member:
+    # uv workspaces must preserve repository-root-first precedence.
+    (source / "docs").mkdir()
+    (source / "docs" / "auth.md").write_text("sk-unreviewedFixtureValue1234567890")
+    (app / "docs").mkdir()
+    (app / "docs" / "auth.md").write_text("member public docs\n", encoding="utf-8")
+
+    runtime = Runtime(
+        language="python",
+        execution="native",
+        workdir="apps/chat",
+        command=["python3", "server.py"],
+        context_excludes=["docs/auth.md"],
+    )
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_runtime=runtime.model_dump()
+    )
+    output = tmp_path / "bundle"
+    packaged = _package_process_sources(source, output, plan, runtime)
+    agent = next(p for p in packaged.processes if p.name == packaged.control_service)
+    staged = output / agent.working_directory
+    assert not (staged / "docs" / "auth.md").exists()
+    assert (staged / "apps" / "chat" / "docs" / "auth.md").is_file()
+
+
+def test_missing_nested_include_is_rejected_without_widening(tmp_path: Path) -> None:
+    repo, sub = _write_mcp_agent_repo(tmp_path / "repo", "-r ../../nope.txt\n")
+    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_path_invalid"):
+        python_requirements_root(repo, sub)
+
+
+def test_symlink_followed_by_dotdot_resolves_through_filesystem(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    (outside / "nested").mkdir(parents=True)
+    repo = tmp_path / "repo"
+    sub = repo / "a" / "sub"
+    sub.mkdir(parents=True)
+    (repo / "b" / "dir").mkdir(parents=True)
+    (repo / "b" / "pkg").mkdir(parents=True)
+
+    # In-repo symlink followed by `..` resolves through the symlink target (`repo/b/pkg`).
+    (sub / "ln").symlink_to(repo / "b" / "dir")
+    (sub / "requirements.txt").write_text("-e ./ln/../pkg\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+    # Symlink escaping repo followed by `..` is rejected even if lexical normpath would stay inside.
+    (sub / "ln").unlink()
+    (sub / "ln").symlink_to(outside / "nested")
+    (sub / "requirements.txt").write_text("-e ./ln/../x\n", encoding="utf-8")
+    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_path_invalid"):
+        python_requirements_root(repo, sub)
+
+
+def test_percent_encoding_applies_to_file_uris_not_plain_paths(tmp_path: Path) -> None:
+    repo, sub = _write_mcp_agent_repo(
+        tmp_path / "repo",
+        "mcp-agent @ file://%2e%2e/%2e%2e/%2e%2e/\n",
+    )
+    assert python_requirements_root(repo, sub) == repo.resolve()
+
+    # Plain paths are not URL-decoded: `%2e%2e` is a literal name, not `..`.
+    (sub / "requirements.txt").write_text("-e ./%2e%2e/pkg\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == sub.resolve()
+
+
 def test_plan_python_widens_requirements_context_and_wraps_build_commands(tmp_path: Path) -> None:
     repo, sub = _write_mcp_agent_repo(
         tmp_path / "repo",

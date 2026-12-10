@@ -1755,6 +1755,7 @@ def _plan_python(
         "build_commands": commands,
         "run_command": run,
         "source_component": run_component.as_posix(),
+        "requirements_widened": context != root,
     }
     if env_update is not None:
         updates["environment"] = env_update
@@ -7208,9 +7209,10 @@ def _package_process_sources(
             matches = root.glob(path) if "*" in path else (root / path,)
             return any(match.exists() or match.is_symlink() for match in matches)
 
-        if declared_component != component:
-            # Prefer the declared subfolder when a widened build root shares an excluded
-            # name (e.g. `data` or `src`), falling back to repository-relative excludes.
+        if process.requirements_widened and declared_component != component:
+            # Prefer the declared subfolder when a requirements-widened build root shares an
+            # excluded name (e.g. `data` or `src`), falling back to repository-relative excludes.
+            # Existing uv/Node workspace layouts keep repository-root-first precedence below.
             component_excludes = tuple(
                 path for path in runtime_excludes if exists_from(declared_component, path)
             )

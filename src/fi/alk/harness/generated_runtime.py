@@ -740,16 +740,51 @@ def _walk_requirements_graph(
         visit(root_ref, 0)
 
 
+def _split_requirement_tokens(line: str) -> list[str]:
+    try:
+        return shlex.split(line, posix=False)
+    except ValueError:
+        return line.split()
+
+
+def _match_path_option_flag(
+    parts: list[str], index: int
+) -> tuple[str, str | None, int] | None:
+    """Match a ``-e``/``-r``/``-c``/``-f`` (or long) option at ``parts[index]``."""
+    token = parts[index]
+    for short, long_opt, kind in _PATH_OPTION_FLAGS:
+        if token in {short, long_opt}:
+            value = (
+                _strip_matching_quotes(parts[index + 1])
+                if index + 1 < len(parts)
+                else None
+            )
+            return kind, (value or None), index + 2
+        if token.startswith(f"{long_opt}="):
+            value = _strip_matching_quotes(token.partition("=")[2])
+            return kind, (value or None), index + 1
+        if (
+            token.startswith(short)
+            and not token.startswith("--")
+            and len(token) > len(short)
+        ):
+            raw = (
+                token[len(short) + 1 :]
+                if token.startswith(f"{short}=")
+                else token[len(short) :]
+            )
+            value = _strip_matching_quotes(raw)
+            return kind, (value or None), index + 1
+    return None
+
+
 def _requirement_directives(line: str) -> list[tuple[str, str]]:
     """Extract ``(kind, token)`` path/URL directives from one logical requirements.txt line.
 
     ``kind`` is one of ``"include"`` (``-r``/``-c``), ``"find_links"`` (``-f``), or
     ``"requirement"`` (``-e``, bare local path, ``file:`` URI, or PEP 508 direct URL).
     """
-    try:
-        parts = shlex.split(line, posix=False)
-    except ValueError:
-        parts = line.split()
+    parts = _split_requirement_tokens(line)
     if not parts:
         return []
     head = _strip_matching_quotes(parts[0])
@@ -757,43 +792,13 @@ def _requirement_directives(line: str) -> list[tuple[str, str]]:
         directives: list[tuple[str, str]] = []
         index = 0
         while index < len(parts):
-            token = parts[index]
-            matched = False
-            for short, long_opt, kind in _PATH_OPTION_FLAGS:
-                if token in {short, long_opt}:
-                    if index + 1 < len(parts):
-                        value = _strip_matching_quotes(parts[index + 1])
-                        if value:
-                            directives.append((kind, value))
-                    index += 2
-                    matched = True
-                    break
-                if token.startswith(f"{long_opt}="):
-                    value = _strip_matching_quotes(token.partition("=")[2])
-                    if value:
-                        directives.append((kind, value))
-                    index += 1
-                    matched = True
-                    break
-                if (
-                    token.startswith(short)
-                    and not token.startswith("--")
-                    and len(token) > len(short)
-                ):
-                    raw = (
-                        token[len(short) + 1 :]
-                        if token.startswith(f"{short}=")
-                        else token[len(short) :]
-                    )
-                    value = _strip_matching_quotes(raw)
-                    if value:
-                        directives.append((kind, value))
-                    index += 1
-                    matched = True
-                    break
-            if matched:
+            matched = _match_path_option_flag(parts, index)
+            if matched is not None:
+                kind, value, index = matched
+                if value:
+                    directives.append((kind, value))
                 continue
-            if token in _OTHER_VALUE_OPTIONS:
+            if parts[index] in _OTHER_VALUE_OPTIONS:
                 index += 2
             else:
                 index += 1
@@ -810,6 +815,20 @@ def _requirement_directives(line: str) -> list[tuple[str, str]]:
     return [("requirement", req.url)] if req.url else []
 
 
+def _single_include_directive(line: str) -> str | None:
+    """Return the path when ``line`` is solely a ``-r``/``-c`` include directive."""
+    parts = _split_requirement_tokens(line)
+    if not parts or not parts[0].startswith("-"):
+        return None
+    matched = _match_path_option_flag(parts, 0)
+    if matched is None:
+        return None
+    kind, value, next_index = matched
+    if kind != "include" or not value or next_index != len(parts):
+        return None
+    return value
+
+
 def python_requirements_root(source: Path, component: Path) -> Path:
     """Common ancestor inside ``source`` needed when ``component/requirements.txt`` (or its
     nested ``-r``/``-c`` includes) references parent or sibling paths (e.g. ``-e ../../..``,
@@ -819,11 +838,14 @@ def python_requirements_root(source: Path, component: Path) -> Path:
     to stay strictly inside ``component`` without URLs or editable installs, so only
     ``component/requirements.txt`` and its include graph can require widening.
 
-    Rejects absolute local paths, non-relative ``file://`` host authorities, paths escaping
-    ``source``, oversized requirements files, and symlinks resolving outside ``source``; widens
-    to include resolved in-repo symlink targets so staging succeeds.
-    Returns ``component`` unchanged when no requirement points outside ``component``.
+    Rejects absolute local paths, non-relative ``file://`` host authorities, missing nested
+    ``-r``/``-c`` includes, paths escaping ``source``, oversized requirements files, and
+    symlinks resolving outside ``source``; widens to include resolved in-repo symlink targets
+    so staging succeeds. Returns ``component`` unchanged when no requirement points outside
+    ``component``.
     """
+    # shortcut: widens to the whole common ancestor directory rather than pruning unreferenced
+    # sibling directories; safe because normal staging checks and exclusions still apply.
     source, component = source.resolve(), component.resolve()
     if not component.is_relative_to(source):
         raise GeneratedRuntimeError("generated_runtime_workspace_path_invalid")
@@ -834,7 +856,30 @@ def python_requirements_root(source: Path, component: Path) -> Path:
     root = component
 
     def _validate_target(base: Path, rel: str) -> tuple[Path, Path]:
-        target = Path(os.path.normpath(os.path.join(str(base), rel)))
+        current = base
+        for part in Path(rel).parts:
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                # Resolve symlinked segments before stepping up, matching OS/pip/uv traversal.
+                try:
+                    current = current.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    ) from exc
+                if not current.is_relative_to(source):
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    )
+                current = current.parent
+                if not current.is_relative_to(source):
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    )
+            else:
+                current = current / part
+        target = Path(os.path.normpath(str(current)))
         if not target.is_relative_to(source):
             raise GeneratedRuntimeError(
                 f"generated_runtime_requirements_path_invalid: {rel}"
@@ -864,13 +909,11 @@ def python_requirements_root(source: Path, component: Path) -> Path:
             raise GeneratedRuntimeError(
                 f"generated_runtime_requirements_path_invalid: {req_file.name}"
             ) from exc
-        if not resolved_req.is_relative_to(source):
+        if not resolved_req.is_relative_to(source) or not resolved_req.is_file():
             raise GeneratedRuntimeError(
                 f"generated_runtime_requirements_path_invalid: {req_file.name}"
             )
         _widen(req_file, resolved_req)
-        if not resolved_req.is_file():
-            return None
         return resolved_req, resolved_req
 
     def _handle_line(req_file: Path, _key: Path, line: str) -> list[Path]:
@@ -897,8 +940,7 @@ def python_requirements_root(source: Path, component: Path) -> Path:
             elif _REMOTE_URL_SCHEME.match(bare) or lower.startswith(_VCS_PREFIXES):
                 continue
             else:
-                raw = _TRAILING_EXTRAS.sub("", bare) if kind == "requirement" else bare
-                rel = urllib.parse.unquote(raw)
+                rel = _TRAILING_EXTRAS.sub("", bare) if kind == "requirement" else bare
             rel = rel.replace("\\", "/")
             if (
                 not rel
@@ -913,6 +955,10 @@ def python_requirements_root(source: Path, component: Path) -> Path:
             if kind == "include":
                 # pip and uv resolve nested -r/-c paths relative to the including file.
                 target, resolved = _validate_target(req_file.parent, rel)
+                if not resolved.is_file():
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    )
                 _widen(target, resolved)
                 includes.append(target)
             elif kind == "find_links":
@@ -1242,11 +1288,9 @@ def select_python_requirements(
         return canonical, target
 
     def _handle_line(_ref: Path, canonical: Path, line: str) -> list[Path]:
-        include = re.fullmatch(
-            r"(?:-r\s*|--requirement[ =]|-c\s*|--constraint[ =])([^\s]+)", line
-        )
-        if include:
-            return [canonical.parent / include.group(1)]
+        include = _single_include_directive(line)
+        if include is not None:
+            return [canonical.parent / include]
         hashed = re.fullmatch(
             r"(.+?)(?:\s+--hash(?:=|\s+)(?:sha256:[a-fA-F0-9]{64}"
             r"|sha384:[a-fA-F0-9]{96}|sha512:[a-fA-F0-9]{128}))+",
