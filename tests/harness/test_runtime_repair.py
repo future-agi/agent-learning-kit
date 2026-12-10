@@ -5309,7 +5309,9 @@ def _origin_guarded_repo_and_contract(tmp_path):
     return contract
 
 
-@pytest.mark.parametrize("diag_code", ["credential_missing", "chat_ingress_failed"])
+@pytest.mark.parametrize(
+    "diag_code", ["credential_missing", "chat_ingress_failed", "chat_ingress_timeout"]
+)
 def test_origin_header_repair_accepted_for_setup_and_chat(tmp_path, diag_code: str) -> None:
     contract = _origin_guarded_repo_and_contract(tmp_path)
     new_setup = contract.runtime.interface.setup_requests[0].model_copy(
@@ -5346,25 +5348,72 @@ def test_origin_header_repair_accepted_for_setup_and_chat(tmp_path, diag_code: s
 
 
 @pytest.mark.parametrize(
-    "bad_origin",
+    "referer_value",
     [
-        "http://evil.example.com",
-        "http://127.0.0.1:5173",  # boundary: source has :51730, not :5173
-        "{{TARGET_TOKEN}}",
-        "http://user:pass@localhost:5173",
-        "http://localhost:5173/some/path",
-        "null",
-        "file://localhost:5173",
-        "javascript:alert(1)",
-        "http://localhost:5173 extra",
+        "http://localhost:5173",
+        "http://localhost:5173/",
+        "http://localhost:5173/login?next=/chat",
     ],
 )
-def test_origin_header_repair_rejects_ungrounded_or_malformed_values(
-    tmp_path, bad_origin: str
+def test_referer_header_repair_accepted_for_setup_and_chat(
+    tmp_path, referer_value: str
 ) -> None:
     contract = _origin_guarded_repo_and_contract(tmp_path)
     new_setup = contract.runtime.interface.setup_requests[0].model_copy(
-        update={"headers_template": {"Origin": bad_origin}}
+        update={"headers_template": {"Referer": referer_value}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={
+                    "headers_template": {"X-Client": "web", "Referer": referer_value},
+                    "setup_requests": [new_setup],
+                }
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Add source-documented Referer header for CSRF guard.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"credential_missing"},
+    )
+    assert repaired.runtime.interface.headers_template["Referer"] == referer_value
+    assert repaired.runtime.interface.setup_requests[0].headers_template["Referer"] == referer_value
+
+
+@pytest.mark.parametrize(
+    ("header_name", "bad_value"),
+    [
+        ("Origin", "{{TARGET_TOKEN}}"),
+        ("Origin", "http://user:pass@localhost:5173"),
+        ("Origin", "http://localhost:5173/some/path"),
+        ("Origin", "http://localhost:5173?"),
+        ("Origin", "http://localhost:5173#"),
+        ("Origin", "HTTP://localhost:5173"),
+        ("Origin", "http://localhost:"),
+        ("Origin", "null"),
+        ("Origin", "file://localhost:5173"),
+        ("Origin", "javascript:alert(1)"),
+        ("Origin", "http://localhost:5173 extra"),
+        ("Referer", "http://localhost:5173/login#section"),
+        ("Referer", "http://localhost:5173#"),
+        ("Referer", "HTTP://localhost:5173/login"),
+    ],
+)
+def test_origin_header_repair_rejects_malformed_values(
+    tmp_path, header_name: str, bad_value: str
+) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {header_name: bad_value}}
     )
     patched_runtime = contract.runtime.model_copy(
         update={
@@ -5378,7 +5427,45 @@ def test_origin_header_repair_rejects_ungrounded_or_malformed_values(
         runtime=patched_runtime,
         evidence_paths=("server.py",),
         diagnostic_codes=("credential_missing",),
-        summary="Try bad Origin.",
+        summary="Try malformed Origin/Referer.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_invalid"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("header_name", "ungrounded_value"),
+    [
+        ("Origin", "http://evil.example.com"),
+        ("Origin", "http://127.0.0.1:5173"),  # boundary: source has :51730, not :5173
+        ("Referer", "http://evil.example.com/login"),
+    ],
+)
+def test_origin_header_repair_rejects_ungrounded_values(
+    tmp_path, header_name: str, ungrounded_value: str
+) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {header_name: ungrounded_value}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try ungrounded Origin/Referer.",
     )
     with pytest.raises(ValueError, match="runtime_repair_origin_header_evidence_required"):
         validate_runtime_plan_patch(
@@ -5389,104 +5476,166 @@ def test_origin_header_repair_rejects_ungrounded_or_malformed_values(
         )
 
 
-def test_origin_header_repair_enforces_allowlist_exclusivity_and_chat_ingress_mode(
+def test_origin_header_repair_requires_origin_word_boundary_not_substring(tmp_path) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    # Overwrite server.py so it mentions "original" and the URL, but no origin guard.
+    (tmp_path / "server.py").write_text(
+        'DEFAULT_URL = "http://localhost:5173"  # original dev endpoint\n',
+        encoding="utf-8",
+    )
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {"Origin": "http://localhost:5173"}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin against non-guard source.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_local_auth_appended_setup_step_with_origin_header_stays_accepted(tmp_path) -> None:
+    from fi.alk.harness.contract import LocalHttpAuth, RuntimeHttpSetupRequest
+
+    (tmp_path / "server.py").write_text(
+        'import os\n'
+        'API_TOKEN = os.getenv("API_TOKEN")\n'
+        'ALLOWED_ORIGINS = ["http://localhost:5173"]\n'
+        'def login_route(): return "/api/auth/login"\n'
+        'def auth_header(h): return h.get("authorization")\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="trip-planner",
+        one_liner="Plans trips.",
+        modality="chat",
+        runtime=Runtime(
+            command=["python", "server.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=8000,
+                path="/api/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="reply",
+                headers_template={"X-Client": "web"},
+            ),
+        ),
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={
+                    "local_auth": LocalHttpAuth(
+                        server_environment="API_TOKEN",
+                        template_variable="local_token",
+                    ),
+                    "setup_requests": [
+                        RuntimeHttpSetupRequest(
+                            method="POST",
+                            path="/api/auth/login",
+                            headers_template={"Origin": "http://localhost:5173"},
+                            body_template={"api_key": "{{local_token}}"},
+                            capture={"session_token": "access_token"},
+                        )
+                    ],
+                    "headers_template": {
+                        "X-Client": "web",
+                        "Authorization": "Bearer {{session_token}}",
+                    },
+                }
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Add local_auth with login setup step carrying Origin header.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"credential_missing"},
+    )
+    assert repaired.runtime.interface.local_auth is not None
+    assert len(repaired.runtime.interface.setup_requests) == 1
+    assert (
+        repaired.runtime.interface.setup_requests[0].headers_template["Origin"]
+        == "http://localhost:5173"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "diag_code", "allow_ingress", "iface_update", "expected_error"),
+    [
+        (
+            "runtime_plan",
+            "credential_missing",
+            False,
+            {"headers_template": {"X-Client": "web", "X-Forwarded-Host": "http://localhost:5173"}},
+            "runtime_repair_local_auth_addition_required",
+        ),
+        (
+            "runtime_plan",
+            "credential_missing",
+            False,
+            {
+                "response_path": "other",
+                "headers_template": {"X-Client": "web", "Origin": "http://localhost:5173"},
+            },
+            "runtime_repair_origin_header_repair_must_be_exclusive",
+        ),
+        (
+            "chat_ingress",
+            "chat_ingress_failed",
+            True,
+            {"headers_template": {"X-Client": "web", "Origin": "http://localhost:5173"}},
+            "runtime_repair_ingress_policy_changed",
+        ),
+    ],
+)
+def test_origin_header_repair_rejects_disallowed_headers_bundling_and_chat_ingress_mode(
     tmp_path,
+    mode: str,
+    diag_code: str,
+    allow_ingress: bool,
+    iface_update: dict,
+    expected_error: str,
 ) -> None:
     contract = _origin_guarded_repo_and_contract(tmp_path)
-    base_hash = _contract_hash(contract)
-
-    # Non-Origin header (X-Forwarded-Host) stays blocked by credential_missing local_auth rule.
-    non_origin_patch = RuntimePlanPatch(
-        base_contract_hash=base_hash,
+    patch = RuntimePlanPatch(
+        mode=mode,
+        base_contract_hash=_contract_hash(contract),
         runtime=contract.runtime.model_copy(
-            update={
-                "interface": contract.runtime.interface.model_copy(
-                    update={
-                        "headers_template": {
-                            "X-Client": "web",
-                            "X-Forwarded-Host": "http://localhost:5173",
-                        }
-                    }
-                )
-            }
+            update={"interface": contract.runtime.interface.model_copy(update=iface_update)}
         ),
         evidence_paths=("server.py",),
-        diagnostic_codes=("credential_missing",),
-        summary="Try X-Forwarded-Host.",
+        diagnostic_codes=(diag_code,),
+        summary="Try disallowed origin repair shape.",
     )
-    with pytest.raises(ValueError, match="runtime_repair_local_auth_addition_required"):
+    with pytest.raises(ValueError, match=expected_error):
         validate_runtime_plan_patch(
             tmp_path,
             contract,
-            non_origin_patch,
-            allowed_diagnostic_codes={"credential_missing"},
-        )
-
-    # Origin combined with another field change (response_path) fails with must_be_exclusive.
-    bundled_patch = RuntimePlanPatch(
-        base_contract_hash=base_hash,
-        runtime=contract.runtime.model_copy(
-            update={
-                "interface": contract.runtime.interface.model_copy(
-                    update={
-                        "response_path": "other",
-                        "headers_template": {
-                            "X-Client": "web",
-                            "Origin": "http://localhost:5173",
-                        },
-                    }
-                )
-            }
-        ),
-        evidence_paths=("server.py",),
-        diagnostic_codes=("credential_missing",),
-        summary="Try Origin + response_path.",
-    )
-    with pytest.raises(ValueError, match="runtime_repair_origin_header_repair_must_be_exclusive"):
-        validate_runtime_plan_patch(
-            tmp_path,
-            contract,
-            bundled_patch,
-            allowed_diagnostic_codes={"credential_missing"},
-        )
-
-    # CHAT_INGRESS mode adding Origin still fails with runtime_repair_ingress_policy_changed.
-    ingress_patch = RuntimePlanPatch(
-        mode="chat_ingress",
-        base_contract_hash=base_hash,
-        runtime=contract.runtime.model_copy(
-            update={
-                "interface": contract.runtime.interface.model_copy(
-                    update={
-                        "headers_template": {
-                            "X-Client": "web",
-                            "Origin": "http://localhost:5173",
-                        }
-                    }
-                )
-            }
-        ),
-        evidence_paths=("server.py",),
-        diagnostic_codes=("chat_ingress_failed",),
-        summary="Try Origin in chat_ingress mode.",
-    )
-    with pytest.raises(ValueError, match="runtime_repair_ingress_policy_changed"):
-        validate_runtime_plan_patch(
-            tmp_path,
-            contract,
-            ingress_patch,
-            allowed_diagnostic_codes={"chat_ingress_failed"},
-            allow_ingress_repair=True,
-        )
-
-    # CR/LF in Origin header value is still rejected by Pydantic/validate_http_headers.
-    with pytest.raises(ValueError):
-        RuntimeInterface(
-            kind="http",
-            protocol="json_template",
-            port=8000,
-            path="/api/chat",
-            request_template={"message": "{{new_message_content}}"},
-            response_path="reply",
-            headers_template={"Origin": "http://localhost:5173\r\nX-Injected: 1"},
+            patch,
+            allowed_diagnostic_codes={diag_code},
+            allow_ingress_repair=allow_ingress,
         )

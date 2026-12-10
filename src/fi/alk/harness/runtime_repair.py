@@ -2012,6 +2012,10 @@ _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
     }
 )
 _SOURCE_ORIGIN_HEADERS = frozenset({"origin", "referer"})
+_SOURCE_ORIGIN_HEADER_PATTERNS = {
+    "origin": re.compile(r"(?<![A-Za-z])origins?(?![A-Za-z])", re.I),
+    "referer": re.compile(r"(?<![A-Za-z])referr?er(?![A-Za-z])", re.I),
+}
 
 
 def _source_origin_header_patch(
@@ -2022,14 +2026,13 @@ def _source_origin_header_patch(
     """Validate an exclusive additive static ``Origin`` / ``Referer`` header patch grounded in
     cited source files (for servers whose CORS/CSRF middleware rejects requests lacking a trusted
     local origin). Returns ``False`` when the patch adds no ``Origin``/``Referer`` header."""
-    from .contract import _runtime_template_names
-
     if (
         original is None
         or original.interface is None
         or runtime.interface is None
         or original.interface.kind != "http"
         or runtime.interface.kind != "http"
+        or len(runtime.interface.setup_requests) != len(original.interface.setup_requests)
     ):
         return False
 
@@ -2045,14 +2048,10 @@ def _source_origin_header_patch(
             added.append((k, v))
 
     added_setup_keys: list[list[str]] = []
-    for idx, req in enumerate(new_iface.setup_requests):
-        orig_req_lower = (
-            {k.lower() for k in orig_iface.setup_requests[idx].headers_template}
-            if idx < len(orig_iface.setup_requests)
-            else set()
-        )
+    for orig_req, new_req in zip(orig_iface.setup_requests, new_iface.setup_requests, strict=True):
+        orig_req_lower = {k.lower() for k in orig_req.headers_template}
         req_added: list[str] = []
-        for k, v in req.headers_template.items():
+        for k, v in new_req.headers_template.items():
             if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_req_lower:
                 req_added.append(k)
                 added.append((k, v))
@@ -2080,37 +2079,43 @@ def _source_origin_header_patch(
 
     for header_name, value in added:
         if (
-            not isinstance(value, str)
-            or not value
-            or _runtime_template_names(value)
+            not value
             or "{{" in value
             or "}}" in value
             or "\\" in value
             or any(ch.isspace() for ch in value)
         ):
-            raise ValueError("runtime_repair_origin_header_evidence_required")
+            raise ValueError("runtime_repair_origin_header_invalid")
         parsed = urlsplit(value)
         try:
             _ = parsed.port
         except ValueError as exc:
-            raise ValueError("runtime_repair_origin_header_evidence_required") from exc
+            raise ValueError("runtime_repair_origin_header_invalid") from exc
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.hostname
+            or parsed.netloc.endswith(":")
             or parsed.username is not None
             or parsed.password is not None
         ):
-            raise ValueError("runtime_repair_origin_header_evidence_required")
-        if header_name.lower() == "origin" and (parsed.path or parsed.query or parsed.fragment):
-            raise ValueError("runtime_repair_origin_header_evidence_required")
-        if header_name.lower() == "referer" and parsed.fragment:
-            raise ValueError("runtime_repair_origin_header_evidence_required")
+            raise ValueError("runtime_repair_origin_header_invalid")
         origin_literal = f"{parsed.scheme}://{parsed.netloc}"
+        header_lower = header_name.lower()
+        if header_lower == "origin" and value != origin_literal:
+            raise ValueError("runtime_repair_origin_header_invalid")
+        if header_lower == "referer" and (
+            parsed.fragment
+            or "#" in value
+            or not value.startswith(origin_literal)
+            or (len(value) > len(origin_literal) and value[len(origin_literal)] not in {"/", "?"})
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
         origin_pat = re.compile(
-            r"(?<![A-Za-z])" + re.escape(origin_literal) + r"(?![0-9A-Za-z.:-])"
+            r"(?<![A-Za-z])" + re.escape(origin_literal) + r"(?![0-9A-Za-z.:@-])"
         )
+        header_pat = _SOURCE_ORIGIN_HEADER_PATTERNS[header_lower]
         if not any(origin_pat.search(text) for text in texts) or not any(
-            header_name.lower() in text.lower() for text in texts
+            header_pat.search(text) for text in texts
         ):
             raise ValueError("runtime_repair_origin_header_evidence_required")
     return True
