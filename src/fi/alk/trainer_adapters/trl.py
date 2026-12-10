@@ -13,9 +13,11 @@
 (sandbox boot/``reset()``, multi-turn tool execution, and ``get_reward()`` grading) run concurrently across the
 generation batch within ``SessionGate`` (default 12 live sessions) with zero notebook boilerplate.
 
-If you use ``trl.GRPOTrainer`` directly, pass ``**Env.trainer_kwargs()`` for full 3-phase concurrency; passing only
-``environment_factory=Env`` to ``trl.GRPOTrainer`` still parallelises ``get_reward()`` automatically, while TRL 1.19's
-own ``reset()`` and ``_tool_call_loop()`` remain sequential.
+Use ``fi.alk.trainer_adapters.trl.GRPOTrainer(environment_factory=Env, ...)`` (rather than stock ``trl.GRPOTrainer``)
+for full 3-phase concurrency; passing only ``environment_factory=Env`` to stock ``trl.GRPOTrainer`` still
+parallelises ``get_reward()`` while ``reset()`` and ``_tool_call_loop()`` remain sequential, and
+``Env.trainer_kwargs()`` raises ``TrainerError`` because stock ``trl.GRPOTrainer`` does not populate
+``_alk_batch_inputs``.
 
 An ungraded or lost episode returns ``None``; TRL keeps such a row out of its group's mean and std and gives it no
 advantage (``grpo_trainer.py`` ``unscorable_mask``), as long as no other reward function scores that row. Do not add a
@@ -70,6 +72,7 @@ from .trl_callbacks import (
 from .trl_callbacks import (
     ZeroStdStopCallback as ZeroStdStopCallback,
 )
+from .trl_callbacks import _TrainerCallback
 from .trl_parity import (
     check_completion_length_headroom as check_completion_length_headroom,
 )
@@ -90,6 +93,118 @@ if TYPE_CHECKING:
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPEECH_NAME = re.compile(r"^say_*$")
+
+
+@dataclass(eq=False)
+class _LabelState:
+    """Mutable per-environment label state shared between ``FutureAGILabels`` and opened episodes."""
+
+    training_run: str | None = None
+    round: int | None = None
+    checkpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def set_labels(
+        self,
+        *,
+        training_run: str | None = None,
+        round: int | None = None,  # noqa: A002
+        checkpoint: str | None = None,
+    ) -> None:
+        with self._lock:
+            if training_run is not None:
+                self.training_run = training_run
+            if round is not None:
+                self.round = round
+            if checkpoint is not None:
+                self.checkpoint = checkpoint
+
+    def as_kwargs(self) -> dict[str, Any]:
+        with self._lock:
+            out: dict[str, Any] = {}
+            if self.training_run is not None:
+                out["training_run"] = self.training_run
+            if self.round is not None:
+                out["round"] = self.round
+            if self.checkpoint is not None:
+                out["checkpoint"] = self.checkpoint
+            return out
+
+
+class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
+    """TRL ``TrainerCallback`` that updates ``round`` on each step and ``checkpoint`` on each save."""
+
+    def __init__(
+        self,
+        training_run: str,
+        checkpoint_prefix: str = "step",
+        *,
+        environment: type[FutureAgiEnvironment]
+        | Mapping[str, type[FutureAgiEnvironment]]
+        | None = None,
+    ) -> None:
+        self.training_run = sdk._validate_label_str("training_run", training_run)
+        self.checkpoint_prefix = sdk._validate_label_str(
+            "checkpoint_prefix", checkpoint_prefix
+        )
+        self.round: int | None = None
+        self.checkpoint: str | None = None
+        self._bound: list[_LabelState] = []
+        if environment is not None:
+            self.bind(environment)
+
+    def bind(
+        self,
+        environment: type[FutureAgiEnvironment]
+        | Mapping[str, type[FutureAgiEnvironment]],
+    ) -> None:
+        """Attach environment class(es) created by ``environment_factory`` to receive label updates."""
+        if isinstance(environment, Mapping):
+            for env_cls in environment.values():
+                self.bind(env_cls)
+            return
+        state = getattr(environment, "_label_state", None)
+        if isinstance(state, _LabelState) and state not in self._bound:
+            self._bound.append(state)
+            state.set_labels(
+                training_run=self.training_run,
+                round=self.round,
+                checkpoint=self.checkpoint,
+            )
+
+    def _broadcast(
+        self,
+        *,
+        round: int | None = None,  # noqa: A002
+        checkpoint: str | None = None,
+    ) -> None:
+        for state in self._bound:
+            state.set_labels(
+                training_run=self.training_run,
+                round=round,
+                checkpoint=checkpoint,
+            )
+
+    def on_step_begin(
+        self, args: Any, state: Any, control: Any, **_kwargs: Any
+    ) -> None:
+        step = sdk._validate_round(int(getattr(state, "global_step", 0)))
+        self.round = step
+        self._broadcast(round=step)
+
+    def on_save(
+        self, args: Any, state: Any, control: Any, **_kwargs: Any
+    ) -> None:
+        step = sdk._validate_round(int(getattr(state, "global_step", 0)))
+        ckpt = sdk._validate_label_str(
+            "checkpoint", f"{self.checkpoint_prefix}-{step}"
+        )
+        self.checkpoint = ckpt
+        self._broadcast(checkpoint=ckpt)
+
+
 _JSON_TYPES: Mapping[str, type] = {
     "string": str,
     "integer": int,
@@ -245,9 +360,11 @@ class FutureAgiEnvironment:
 
     environment: str = ""
     split: str = "train"
+    training_run: str | None = None
     sdk_options: Mapping[str, Any] = {}
     reward_fn: RewardFn | None = None
     gate: SessionGate
+    _label_state: _LabelState | None = None
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
     _tool_name_map: Mapping[str, str] = {}
@@ -287,8 +404,18 @@ class FutureAgiEnvironment:
 
     @classmethod
     def trainer_kwargs(cls) -> dict[str, Any]:
-        """Keyword arguments for ``trl.GRPOTrainer(...)`` to enable full 3-phase concurrency."""
-        return {"rollout_func": cls.rollout_func, "reward_funcs": [rollout_reward_func]}
+        """Refuse stock ``trl.GRPOTrainer`` wiring because it does not populate ``_alk_batch_inputs``."""
+        raise sdk.TrainerError(
+            "FutureAgiEnvironment.trainer_kwargs() is not supported with stock trl.GRPOTrainer "
+            "because stock GRPOTrainer does not populate _alk_batch_inputs; use "
+            "fi.alk.trainer_adapters.trl.GRPOTrainer(environment_factory=Env, ...) instead."
+        )
+
+    @classmethod
+    def _episode_labels(cls) -> dict[str, Any]:
+        if cls._label_state is not None:
+            return cls._label_state.as_kwargs()
+        return {"training_run": cls.training_run} if cls.training_run is not None else {}
 
     @classmethod
     def _open_prefetched_episode(cls, opening: Mapping[str, Any]) -> _PrefetchedEpisode:
@@ -300,6 +427,7 @@ class FutureAgiEnvironment:
                     cls.environment,
                     split=cls.split,
                     **opening,
+                    **cls._episode_labels(),
                     **dict(cls.sdk_options),
                 )
             )
@@ -372,6 +500,7 @@ class FutureAgiEnvironment:
                     self.environment,
                     split=self.split,
                     **opening,
+                    **self._episode_labels(),
                     **dict(self.sdk_options),
                 )
             )
@@ -531,6 +660,9 @@ def environment_factory(
     environment: str,
     *,
     split: str = "train",
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
     reward_fn: RewardFn | None = None,
     tools: list[Mapping[str, Any]] | None = None,
@@ -541,6 +673,17 @@ def environment_factory(
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
     """
+    if training_run is not None:
+        training_run = sdk._validate_label_str("training_run", training_run)
+    if round is not None:
+        sdk._validate_round(round)
+    if checkpoint is not None:
+        checkpoint = sdk._validate_label_str("checkpoint", checkpoint)
+    label_state = _LabelState(
+        training_run=training_run,
+        round=round,
+        checkpoint=checkpoint,
+    )
     if tools is None:
         with sdk.episode(
             environment,
@@ -570,6 +713,8 @@ def environment_factory(
     namespace: dict[str, Any] = {
         "environment": environment,
         "split": split,
+        "training_run": training_run,
+        "_label_state": label_state,
         "sdk_options": dict(sdk_options),
         "reward_fn": staticmethod(reward_fn) if reward_fn else None,
         "gate": gate,
@@ -973,14 +1118,15 @@ def make_rollout_func(
             }
 
         batch_inputs = getattr(trainer, "_alk_batch_inputs", None)
+        if batch_inputs is None:
+            raise sdk.TrainerError(
+                "rollout_func requires fi.alk.trainer_adapters.trl.GRPOTrainer "
+                "(trainer._alk_batch_inputs is missing); do not pass rollout_func to stock trl.GRPOTrainer."
+            )
         env_classes: list[type[FutureAgiEnvironment]] = []
         openings: list[dict[str, Any]] = []
         for i in range(n):
-            row = (
-                batch_inputs[i]
-                if batch_inputs is not None and i < len(batch_inputs)
-                else None
-            )
+            row = batch_inputs[i] if i < len(batch_inputs) else None
             if is_multi:
                 env_name = row.get("environment") if isinstance(row, Mapping) else None
                 if env_name not in environment_factory:
@@ -1144,6 +1290,7 @@ def make_rollout_func(
                                 content = tokenizer.decode(
                                     last_turn_ids[idx], skip_special_tokens=True
                                 )
+                            # Matches policy_only eval (rl_test_trials.py): non-empty content without tool_calls routes to speech.
                             speech_text = clean_speech_text(content)
                             if speech_text:
                                 idxs_with_tool.append(idx)
@@ -1343,6 +1490,13 @@ def _get_grpo_trainer_class() -> type:
             **kwargs: Any,
         ) -> None:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
+            if (
+                environment_factory is not None
+                and _is_futureagi_environment(environment_factory)
+            ):
+                for cb in kwargs.get("callbacks") or ():
+                    if isinstance(cb, FutureAGILabels):
+                        cb.bind(environment_factory)
             train_args = kwargs.get("args")
             if (
                 train_args is not None
