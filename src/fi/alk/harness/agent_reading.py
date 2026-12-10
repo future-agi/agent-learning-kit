@@ -35,6 +35,7 @@ from .reading_entry import (
     READING_JOB_INVALID,
     MaskSecrets,
     ReadingMode,
+    _masked,
     limit_seconds,
     reading_failure,
     write_reading_cost,
@@ -49,7 +50,7 @@ from .reading_result import (
     out_of_turns,
     saved_file,
 )
-from .session import Stage, StageIdleTimeout
+from .session import DONE, RESULT, TOOL, Event, Stage, StageIdleTimeout
 from .source_folder import refuse_unusable_folder
 from .sources import resolve as resolve_source
 from .understand import READER, SUBMIT_REMINDER, open_stage, opening, reading_settings
@@ -225,14 +226,102 @@ def _reminder_due(stage: _ReadingStage, output: Path, stopping: asyncio.Event) -
     )
 
 
+class _ReadingProgress:
+    """Concise, secret-masked progress lines emitted while an unattended reading runs."""
+
+    def __init__(self, source_root: Path, output: Path) -> None:
+        self._source_root = source_root
+        self._output = output
+        self._steps = 0
+        self._pending: dict[str, str] = {}
+
+    @staticmethod
+    def _clean_snippet(text: str, limit: int) -> str:
+        # Mask before normalizing and truncating so a secret straddling the cut boundary cannot
+        # survive half-matched.
+        return " ".join(_masked(text).split())[:limit]
+
+    def _relative(self, raw_path: str) -> str:
+        try:
+            return Path(raw_path).resolve().relative_to(self._source_root).as_posix()
+        except (OSError, ValueError):
+            return raw_path
+
+    def _format_target(self, tool: str, detail: dict[str, Any]) -> str:
+        if tool == "mcp__contract__submit_contract":
+            return ""
+        args = detail.get("arguments")
+        if isinstance(args, dict):
+            if tool in ("Agent", "Task"):
+                subagent = self._clean_snippet(str(args.get("subagent_type") or ""), 40)
+                desc = self._clean_snippet(str(args.get("description") or ""), 80)
+                if subagent and desc:
+                    return f"{subagent}: {desc}"
+                return subagent or desc
+            raw_path = args.get("file_path") or args.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                shown = self._clean_snippet(self._relative(raw_path.strip()), 120)
+                pattern = args.get("pattern")
+                if isinstance(pattern, str) and pattern.strip() and tool in ("Glob", "Grep"):
+                    clean_pattern = self._clean_snippet(pattern, 60)
+                    return self._clean_snippet(f"{clean_pattern} in {shown}", 120)
+                return shown
+            pattern = args.get("pattern")
+            if isinstance(pattern, str) and pattern.strip():
+                return self._clean_snippet(pattern, 120)
+        target = str(detail.get("target") or "").strip()
+        if not target:
+            return ""
+        return self._clean_snippet(self._relative(target), 120)
+
+    def __call__(self, event: Event) -> None:
+        if event.kind == TOOL:
+            self._steps += 1
+            call_id = str(event.detail.get("call_id") or "")
+            if call_id:
+                self._pending[call_id] = event.tool
+            label = str(event.detail.get("label") or event.tool or "tool")
+            target = self._format_target(event.tool, event.detail)
+            if target:
+                logger.info("reading step %d: %s (%s)", self._steps, label, target)
+            else:
+                logger.info("reading step %d: %s", self._steps, label)
+            return
+        if event.kind == RESULT:
+            call_id = str(event.detail.get("call_id") or "")
+            tool_name = self._pending.pop(call_id, "")
+            if tool_name == "mcp__contract__submit_contract":
+                if event.detail.get("is_error"):
+                    logger.info("reading: submit_contract validation failed, retrying")
+                else:
+                    saved = saved_file(self._output)
+                    if saved == FAILURE_FILE:
+                        logger.info("reading: agent refused")
+                    elif saved == CONTRACT_FILE:
+                        logger.info("reading: contract saved")
+            return
+        if event.kind == DONE:
+            logger.info(
+                "reading turn finished: outcome=%s turns=%s",
+                event.detail.get("outcome") or "unknown",
+                event.detail.get("turns") or 0,
+            )
+
+
 async def _converse(
-    stage: _ReadingStage, message: str, output: Path, stopping: asyncio.Event
+    stage: _ReadingStage,
+    message: str,
+    output: Path,
+    stopping: asyncio.Event,
+    *,
+    on_event: Any = None,
 ) -> None:
     # The session lives inside this task, so cancelling the task closes it.
     async with stage:
-        await stage.say(message)
+        await stage.say(message, on_event=on_event)
         if _reminder_due(stage, output, stopping):
-            await stage.say(SUBMIT_REMINDER)
+            logger.info("reading: prompting model to submit contract")
+            await stage.say(SUBMIT_REMINDER, on_event=on_event)
 
 
 async def _stop(
@@ -353,6 +442,9 @@ async def _reading(
     # One budget for the whole reading, its readers' calls and the reminder's included.
     opened.spec.call_budget = call_limit_setting()
     opened.spec.workers_at_once = READERS_AT_ONCE
+    # Unattended reading ends as soon as submit_contract saves cleanly, skipping an extra full-
+    # context closing turn.
+    opened.spec.extra_terminal_save_tools = frozenset({"mcp__contract__submit_contract"})
     reader = opened.spec.workers.get(READER)
     if reader is not None:
         reader.max_turns = READER_CALL_LIMIT
@@ -362,10 +454,19 @@ async def _reading(
         backend=backend,
     )
     stopping = asyncio.Event()
+    progress = _ReadingProgress(source.resolve(), output)
+    logger.info(
+        "reading agent %s (source=%s, call_budget=%d)",
+        name,
+        agent_source.kind,
+        opened.spec.call_budget,
+    )
     # The build's opening, the job's guidance included: a generic job's runtime advice changes
     # what the contract records.
     message = opening(agent_source) + guidance_text(job.authoring_guidance())
-    task = asyncio.create_task(_converse(stage, message, output, stopping))
+    task = asyncio.create_task(
+        _converse(stage, message, output, stopping, on_event=progress)
+    )
     reached = asyncio.ensure_future(stage.budget_reached.wait())
     try:
         await asyncio.wait(

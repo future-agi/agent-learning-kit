@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import sys
+import textwrap
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -219,6 +221,7 @@ def accept_contract(
     *,
     source_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
 ) -> dict[str, Any]:
     """The gate itself: validate, and write only if it passes.
@@ -230,6 +233,7 @@ def accept_contract(
         payload,
         source_root=source_root,
         require_setup_contract=require_setup_contract,
+        provider_owned_tools=provider_owned_tools,
         subfolder=subfolder,
     )
     if isinstance(checked, dict):
@@ -243,6 +247,7 @@ def _checked_contract(
     source_root: Path | None,
     require_setup_contract: bool,
     subfolder: str | None,
+    provider_owned_tools: bool = False,
     reached: list[Path] | None = None,
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
@@ -311,6 +316,7 @@ def _checked_contract(
             asked,
             held,
             require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
             instrumentation=instrumentation,
             progress=progress,
         )
@@ -428,6 +434,7 @@ def _checked_against_source(
     held: dict[str, str] | None = None,
     *,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     instrumentation: str | None = None,
     progress: Callable[[str, list[str]], None] | None = None,
 ) -> AgentContract | dict[str, Any]:
@@ -476,7 +483,7 @@ def _checked_against_source(
                     f"{where.path[:200]} {where.start_line}-{where.end_line}"
                     for where in contract.system_prompt_from
                 )
-                mismatch = quote_problem(quote, contract.system_prompt_excerpt, named)
+                mismatch = _quote_matches(quote, contract, named)
                 confirmed = None if mismatch else quote
                 if (
                     mismatch
@@ -488,8 +495,7 @@ def _checked_against_source(
                     and len(own.split()) > 1
                     # A quote some lines already held stands: a short one doesn't replace it.
                     and held.get("prompt-quote-confirmed") != quote
-                    and quote_problem(own, contract.system_prompt_excerpt, named)
-                    is None
+                    and _quote_matches(own, contract, named) is None
                 ):
                     # The call's own short quote is in its lines letter for letter: that is this
                     # call's evidence, and the quote it passed with is the reading's latest now.
@@ -686,6 +692,25 @@ def _checked_against_source(
                 runtime, source_root, subfolder
             ):
                 problems.append(callable_problem)
+    if (
+        require_setup_contract
+        and not provider_owned_tools
+        and source_root is not None
+        and not subfolder_failed
+    ):
+        from .tool_certification import unseamed_tool_problems
+
+        try:
+            with path_lookup_budget():
+                problems.extend(
+                    unseamed_tool_problems(
+                        contract.model_copy(update={"runtime": runtime}),
+                        source_root,
+                    )
+                )
+        except PathLookupsSpent:
+            # Unproven under this budget; runtime certification still enforces it.
+            pass
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
@@ -927,6 +952,140 @@ _LARGEST_PROMPT_FILE = 1024 * 1024
 _LARGEST_PROMPT_READ = 4 * _LARGEST_PROMPT_FILE
 
 
+_JS_TS_SUFFIXES = frozenset(
+    {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+)
+# Explicit JS/TS property, assignment, arrow-function, or return opening a template literal on the
+# first non-blank line. Property keys require balanced quotes (or none) and horizontal whitespace
+# only after `:`/`=`/`return` so prose headings and quoted strings never falsely match.
+_JS_TEMPLATE_PREFIX_OPEN_RE = re.compile(
+    r"^[ \t\r\n]*(?:"
+    r"(?P<prop>(?:(?P<q>['\"])[A-Za-z_$][\w$-]*(?P=q)|[A-Za-z_$][\w$-]*)[ \t]*:[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
+    r"|(?:(?:export[ \t]+)?(?:(?:const|let|var|readonly|private|public|protected|static)[ \t]+)*"
+    r"[A-Za-z_$][\w$.]*(?:[ \t]*:[ \t]*[^=`\n]+?)?[ \t]*=[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
+    r"|(?:return[ \t]+)"
+    r")`"
+)
+_JS_TEMPLATE_CLOSE_RE = re.compile(
+    r"(?P<slashes>\\*)`(?P<tail>(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*)\s*$"
+)
+_JS_TEMPLATE_TRAILING_CLOSE_LINE_RE = re.compile(
+    r"\n[ \t]*`(?!``)(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*\s*$"
+)
+_JS_TEMPLATE_UNESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\(`|\$\{)")
+
+
+def _has_unescaped_backtick_outside_expr(text: str) -> bool:
+    """Return True if an unescaped backtick appears outside JS ``${...}`` interpolations."""
+    index = 0
+    length = len(text)
+    expr_depth = 0
+    while index < length:
+        ch = text[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if expr_depth == 0:
+            if ch == "`":
+                return True
+            if ch == "$" and index + 1 < length and text[index + 1] == "{":
+                expr_depth = 1
+                index += 2
+                continue
+        else:
+            if ch == "{":
+                expr_depth += 1
+            elif ch == "}":
+                expr_depth -= 1
+            elif ch in ("'", '"', "`"):
+                quote = ch
+                index += 1
+                while index < length:
+                    inner = text[index]
+                    if inner == "\\":
+                        index += 2
+                        continue
+                    if inner == quote:
+                        break
+                    index += 1
+        index += 1
+    return False
+
+
+def _strip_js_template_literal(excerpt: str, path: str | Path) -> str:
+    """Strip outer JS/TS template-literal syntax (e.g. ``instructions: `...`,``) from a prompt."""
+    if Path(path).suffix.lower() not in _JS_TS_SUFFIXES or "`" not in excerpt:
+        return excerpt
+    stripped = excerpt
+    opened = False
+    closed = False
+    is_property_only = False
+    close_has_js_tail = False
+    match = _JS_TEMPLATE_PREFIX_OPEN_RE.match(stripped)
+    if match is not None:
+        stripped = stripped[match.end() :]
+        opened = True
+        is_property_only = bool(match.group("prop")) and "=>" not in match.group("prop")
+    else:
+        leading = stripped.lstrip(" \t\r\n")
+        if leading.startswith("`") and not leading.startswith("```"):
+            candidate = leading[1:]
+            close = _JS_TEMPLATE_CLOSE_RE.search(candidate)
+            if close is not None and len(close.group("slashes")) % 2 == 0:
+                inner = candidate[: close.start()] + close.group("slashes")
+                if not _has_unescaped_backtick_outside_expr(inner):
+                    stripped = inner
+                    opened = True
+                    closed = True
+    if opened:
+        if not closed:
+            close = _JS_TEMPLATE_CLOSE_RE.search(stripped)
+            if close is not None and len(close.group("slashes")) % 2 == 0:
+                close_has_js_tail = bool(close.group("tail").strip())
+                stripped = stripped[: close.start()] + close.group("slashes")
+            if _has_unescaped_backtick_outside_expr(stripped):
+                return excerpt
+            if (
+                is_property_only
+                and "\n" not in excerpt
+                and not close_has_js_tail
+                and not any(ch.isspace() for ch in stripped)
+            ):
+                # Avoid mistaking single-line Markdown prose like "Tool: `webSearchTool`" for a
+                # JS object property template literal.
+                return excerpt
+    else:
+        # Handle partial-start slices that begin inside a template literal and end on its closing
+        # delimiter line (e.g. "  `," or "  `.trim(),").
+        close_line = _JS_TEMPLATE_TRAILING_CLOSE_LINE_RE.search(stripped)
+        if close_line is None or _has_unescaped_backtick_outside_expr(
+            stripped[: close_line.start()]
+        ):
+            return excerpt
+        stripped = stripped[: close_line.start()]
+    stripped = _JS_TEMPLATE_UNESCAPE_RE.sub(r"\1\2", stripped)
+    if stripped.startswith("\r\n"):
+        stripped = stripped[2:]
+    elif stripped.startswith("\n"):
+        stripped = stripped[1:]
+    stripped = textwrap.dedent(stripped).rstrip()
+    return stripped if stripped else excerpt
+
+
+def _quote_matches(quote: str, contract: AgentContract, named: str) -> str | None:
+    mismatch = quote_problem(quote, contract.system_prompt_excerpt, named)
+    if mismatch is None:
+        return None
+    for where in contract.system_prompt_from:
+        cleaned = _strip_js_template_literal(quote, where.path)
+        if (
+            cleaned != quote
+            and quote_problem(cleaned, contract.system_prompt_excerpt, named) is None
+        ):
+            return None
+    return mismatch
+
+
 @dataclass
 class _PromptReader:
     root: Path
@@ -987,7 +1146,9 @@ class _PromptReader:
                     f"outside {where.path}, which has {len(lines)} lines"
                 )
                 continue
-            excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
+            excerpt = _strip_js_template_literal(
+                "\n".join(lines[where.start_line - 1 : where.end_line]), where.path
+            )
             self.copied_bytes += utf8_size(excerpt)
             if self.copied_bytes > _LARGEST_PROMPT_FILE:
                 problems.append(
@@ -1201,6 +1362,7 @@ def contract_tools(
     source_root: Path | None = None,
     scan_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
     save_checks: Mode | None = None,
     save_stand_in: str | None = None,
@@ -1295,9 +1457,10 @@ def contract_tools(
         "one flat object. Every field is described in the schema; fill in what the source "
         "supports and leave the rest out.\n\n"
         "It is validated when you call it. If anything is wrong you get the whole list back at "
-        "once, in terms of what to fix, and you submit again. When the agent's source is in front "
-        "of you, submit only after an `agent_reader` has checked your draft against it and you "
-        "have corrected what it found.",
+        "once, in terms of what to fix, and you submit again. For small repositories you read "
+        "directly, verify against the files you read and submit directly; when you delegated parts "
+        "of a large repository to `agent_reader` sub-agents, have one `agent_reader` check your "
+        "draft before submitting.",
         # Nothing required, and that is deliberate. This layer runs before the tool body, so
         # anything it rejects never reaches the code that could have understood it — a contract
         # sent inside a wrapper is complete and correct, and is unwrapped a few lines below, but
@@ -2773,6 +2936,7 @@ def contract_tools(
             checked = await checker.check(
                 payload,
                 require_setup_contract=require_setup_contract,
+                provider_owned_tools=provider_owned_tools,
                 asked=asked_before,
                 held=held,
                 deadline=deadline,

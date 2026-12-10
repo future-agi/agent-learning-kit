@@ -1804,6 +1804,12 @@ class OutboundAdapter:
                 # Zero is the answer that matters: the agent never called the trainer's model.
                 call["policy_calls"] = policy_calls
                 call["reward_definition"] = REWARD_DEFINITION
+            policy_attempted_calls = getattr(receipt.call, "policy_attempted_calls", None)
+            if policy_attempted_calls is not None:
+                call["policy_attempted_calls"] = policy_attempted_calls
+            call_attempt_id = getattr(receipt.call, "attempt_id", None)
+            if call_attempt_id is not None:
+                call["attempt_id"] = call_attempt_id
             mode = getattr(receipt.call, "mode", None)
             if mode:
                 call["mode"] = mode
@@ -3019,6 +3025,7 @@ async def run_job(
                 parallelism=parallelism,
                 secret_refs=secret_purposes,
                 allow_compose=broker_socket is not None,
+                policy_endpoint=bool((job.metadata or {}).get("policy_endpoint")),
             )
         except PreflightError as exc:
             return await _fail(
@@ -3417,6 +3424,16 @@ async def run_job(
             benchmark_user_simulator_driver = build_hosted_tau2_user_simulator_driver(
                 call_runner
             )
+        rl_attempt: int | None = None
+        if isinstance(getattr(job, "metadata", None), dict):
+            raw_pe = job.metadata.get("policy_endpoint")
+            raw_rl_attempt = (
+                raw_pe.get("rl_attempt")
+                if isinstance(raw_pe, dict) and raw_pe.get("rl_attempt") is not None
+                else job.metadata.get("rl_attempt")
+            )
+            if isinstance(raw_rl_attempt, int) and not isinstance(raw_rl_attempt, bool) and raw_rl_attempt >= 1:
+                rl_attempt = raw_rl_attempt
         scheduler = HostedScheduler(
             pool=pool,
             world_factory=world_factory,
@@ -3439,6 +3456,7 @@ async def run_job(
             benchmark_expected_suite_digest=benchmark_expected_suite_digest,
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
+            rl_attempt=rl_attempt,
         )
         result: RunResult = await scheduler.run(scenarios)
 

@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -248,6 +248,18 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     return None
 
 
+def provider_owns_tool_execution(job: Any) -> bool:
+    """Return True when a managed provider connector owns tool execution for ``job``."""
+    agent = getattr(job, "agent", None)
+    return str(
+        getattr(agent, "connector", "") or ""
+    ).strip().lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
+        ProviderExecutionMode.CONNECT_ONLY,
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }
+
+
 class ArtifactLevel(str, Enum):
     METADATA_ONLY = "metadata-only"
     TRACES = "traces"
@@ -387,6 +399,9 @@ class PolicyEndpoint(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     base_url: str = Field(min_length=1)
+    url_mode: Literal["header", "path"] = "header"
+    model: str | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")
     @classmethod
@@ -442,6 +457,7 @@ class HarnessJobMetadata(BaseModel):
     # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
 
 def actors_switch(
@@ -766,6 +782,7 @@ class FailureDomain(str, Enum):
     GRADING = "grading"
     ARTIFACT = "artifact"
     PLATFORM_SYNC = "platform_sync"
+    TRAINER = "trainer"
 
 
 class FailureCause(str, Enum):
@@ -780,6 +797,7 @@ class FailureCause(str, Enum):
     CHAT_TARGET_TIMEOUT = "chat_target_timeout"
     CHAT_TARGET_REFUSED = "chat_target_refused"
     CHAT_INGRESS_UNSUPPORTED = "chat_ingress_unsupported"
+    VOICE_TRANSPORT_UNSUPPORTED = "voice_transport_unsupported"
     # A process the agent depends on, not the agent, was not ready in time. Its name stays out:
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
@@ -910,4 +928,5 @@ __all__ = [
     "SandboxSecurityPolicy",
     "SourceKind",
     "SourceVisibility",
+    "provider_owns_tool_execution",
 ]

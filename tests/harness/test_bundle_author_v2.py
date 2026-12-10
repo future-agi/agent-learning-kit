@@ -11854,7 +11854,7 @@ def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str)
     assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in artifacts[1].sql
 
 
-def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_path: Path) -> None:
+def test_alembic_discovery_respects_subfolder_precedence_for_any_store_kind(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
 
     repo = _write_alembic_repo(tmp_path / "repo")
@@ -11865,8 +11865,12 @@ def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_pat
     )
     assert [a.relative_path for a in sub_artifacts] == ["agents/a/alembic/versions/001_init.py"]
 
-    # SQLite-kind store skips Alembic.
-    assert _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}}) == []
+    # Alembic revisions are dialect-neutral SQLAlchemy DDL compiled to PostgreSQL; adopt
+    # them even when the contract labels the store as SQLite or dual-backend.
+    for store_kind in ("sqlite", "postgresql / sqlite", "SQLite (dev) / PostgreSQL (prod)"):
+        artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": store_kind}})
+        assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
+        assert all(a.is_postgres_ddl for a in artifacts)
 
     # Alembic outranks README fenced SQL; .sql outranks Alembic.
     (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
@@ -11876,6 +11880,184 @@ def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_pat
     (repo / "schema.sql").write_text("CREATE TABLE sql_wins (id INT);\n", encoding="utf-8")
     sql_over_alembic = _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
     assert [a.relative_path for a in sql_over_alembic] == ["schema.sql"]
+    assert not any(a.is_postgres_ddl for a in sql_over_alembic)
+
+
+@pytest.mark.parametrize("store_kind", ["sqlite", "postgresql / sqlite"])
+def test_alembic_preserves_postgres_types_for_sqlite_and_dual_backend_labels(
+    tmp_path: Path, store_kind: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _generic_postgres_seed_artifacts
+
+    repo = tmp_path / "repo"
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_init.py").write_text(
+        """
+revision = "r1"
+down_revision = None
+from alembic import op
+import sqlalchemy as sa
+
+def upgrade():
+    op.create_table(
+        "auth_attempts",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("meta", sa.JSON()),
+        sa.Column("token", sa.Uuid()),
+    )
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("CREATE INDEX IF NOT EXISTS ix_auth_exp ON auth_attempts (expires_at)")
+    if op.get_bind().dialect.name == "sqlite":
+        op.execute("CREATE TABLE sqlite_only_shadow (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+""",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    staging = tmp_path / "staging"
+    (staging / "seed").mkdir(parents=True)
+    authoring.mkdir()
+    with sqlite3.connect(authoring / "world.sqlite") as conn:
+        conn.execute(
+            "CREATE TABLE auth_attempts (id INTEGER PRIMARY KEY, expires_at TEXT, meta TEXT, token TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO auth_attempts VALUES (1, '2026-12-10T00:00:00Z', '{}', '00000000-0000-0000-0000-000000000001')"
+        )
+    contract = {
+        "data_store": {"kind": store_kind},
+        "tools": [{"name": "check_auth", "args": ["id"]}],
+    }
+
+    seed_files, world_files, adopted = _generic_postgres_seed_artifacts(
+        authoring, staging, source=repo, contract=contract, prefix=""
+    )
+    assert seed_files == ["seed/source-schema.sql"]
+    assert world_files == ["seed/world.sqlite"]
+    assert "source/alembic/versions/001_init.py" in adopted
+    ddl = (staging / "seed" / "source-schema.sql").read_text(encoding="utf-8")
+    assert '"expires_at" TIMESTAMP WITH TIME ZONE' in ddl
+    assert '"meta" JSON' in ddl
+    assert '"token" UUID' in ddl
+    assert "ix_auth_exp" in ddl
+    assert "sqlite_only_shadow" not in ddl
+    assert '"expires_at" text' not in ddl.lower()
+    assert "bigint" not in ddl.lower()
+
+
+@pytest.mark.parametrize(
+    ("slug", "default_expr", "expected_sql"),
+    [
+        ("func_now", "sa.func.now()", "DEFAULT now()"),
+        ("func_current_timestamp", "sa.func.current_timestamp()", "DEFAULT CURRENT_TIMESTAMP"),
+        ("text_current_timestamp", 'sa.text("CURRENT_TIMESTAMP")', "DEFAULT CURRENT_TIMESTAMP"),
+        ("text_paren_current_timestamp", 'sa.text("(CURRENT_TIMESTAMP)")', "DEFAULT (CURRENT_TIMESTAMP)"),
+        ("text_now", 'sa.text("now()")', "DEFAULT now()"),
+    ],
+)
+def test_sqlite_only_alembic_adopts_portable_server_defaults(
+    tmp_path: Path, slug: str, default_expr: str, expected_sql: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = tmp_path / slug
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_init.py").write_text(
+        "revision = 'r1'\ndown_revision = None\nfrom alembic import op\nimport sqlalchemy as sa\n\n"
+        "def upgrade():\n"
+        "    op.create_table(\n"
+        '        "events",\n'
+        '        sa.Column("id", sa.Integer(), primary_key=True),\n'
+        f'        sa.Column("created_at", sa.DateTime(timezone=True), server_default={default_expr}),\n'
+        "    )\n",
+        encoding="utf-8",
+    )
+    artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}})
+    assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
+    assert artifacts[0].is_postgres_ddl is True
+    assert '"created_at" TIMESTAMP WITH TIME ZONE' in artifacts[0].sql
+    assert expected_sql in artifacts[0].sql
+
+
+@pytest.mark.parametrize(
+    ("slug", "upgrade_body"),
+    [
+        (
+            "op_execute",
+            '    op.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)")\n',
+        ),
+        (
+            "server_default_text",
+            '    op.create_table("notes", sa.Column("created", sa.DateTime(), server_default=sa.text("(datetime(\'now\'))")))\n',
+        ),
+        (
+            "server_default_func",
+            '    op.create_table("notes", sa.Column("created", sa.DateTime(), server_default=sa.func.datetime()))\n',
+        ),
+        (
+            "check_constraint_inline",
+            '    op.create_table("notes", sa.Column("x", sa.Integer()), sa.CheckConstraint("typeof(x) = \'integer\'"))\n',
+        ),
+        (
+            "create_check_constraint",
+            '    op.create_table("notes", sa.Column("x", sa.Integer()))\n'
+            '    op.create_check_constraint("ck_x", "notes", "typeof(x) = \'integer\'")\n',
+        ),
+    ],
+)
+def test_sqlite_only_alembic_falls_back_on_unguarded_raw_sql(
+    tmp_path: Path, slug: str, upgrade_body: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = tmp_path / slug
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_raw.py").write_text(
+        "revision = 'r1'\ndown_revision = None\nfrom alembic import op\nimport sqlalchemy as sa\n\n"
+        f"def upgrade():\n{upgrade_body}",
+        encoding="utf-8",
+    )
+    assert _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}}) == []
+
+
+def test_sqlite_only_alembic_falls_back_on_unsupported_while_dual_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    bad_repo = tmp_path / "bad_sqlite"
+    bad_versions = bad_repo / "alembic" / "versions"
+    bad_versions.mkdir(parents=True)
+    (bad_versions / "001_bad.py").write_text(
+        'revision = "r1"\ndown_revision = None\ndef upgrade():\n    if True:\n        pass\n',
+        encoding="utf-8",
+    )
+    assert _source_schema_artifacts(bad_repo, contract={"data_store": {"kind": "sqlite"}}) == []
+    for dual_kind in (
+        "postgresql / sqlite",
+        "sqlite / pg",
+        "sqlite + asyncpg",
+        "pgsql+sqlite",
+        "sqlite / postgis",
+    ):
+        with pytest.raises(BundleAuthorError, match="source_schema_alembic_unsupported"):
+            _source_schema_artifacts(
+                bad_repo, contract={"data_store": {"kind": dual_kind}}
+            )
+
+
+def test_postgres_schema_sql_skips_sqlite_round_trip_for_postgres_artifacts() -> None:
+    from fi.alk.harness.bundle_author_v2 import _SourceSchemaArtifact, _postgres_schema_sql
+
+    pg_ddl = "CREATE TABLE t (at TIMESTAMP WITH TIME ZONE, j JSONB);"
+    result = _postgres_schema_sql(
+        [_SourceSchemaArtifact(relative_path="alembic/versions/001.py", sql=pg_ddl, is_postgres_ddl=True)],
+        contract={"data_store": {"kind": "sqlite"}},
+    )
+    assert result == pg_ddl
 
 
 def test_alembic_missing_declared_and_unsupported_fail_closed(tmp_path: Path) -> None:

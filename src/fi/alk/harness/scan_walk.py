@@ -583,6 +583,8 @@ _MAX_EDGES = 5_000_000
 _RESULT_GRACE = 120.0
 
 
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
 # What reading or parsing one file can raise: that file's problem, never the walk's. Anything
 # else is a fault in the kit and reaches the scan's crash path.
 _FILE_ERRORS = (
@@ -1563,6 +1565,8 @@ class _Walk:
         # is charged first, so at a cap the walk stops with none of the file kept.
         try:
             data = self.reader.read(full)
+            if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
+                return
             if name.endswith(".py"):
                 self._keep_facts(path, _python_facts(data, self.shadowed.for_folder(folder)))
             elif name == _LANGGRAPH:

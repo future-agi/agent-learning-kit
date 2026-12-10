@@ -893,7 +893,9 @@ def kept(headers, wanted):
 
 
 def test_traceai_exporters_aimed_elsewhere_get_no_ingest_key(tmp_path: Path) -> None:
-    script = TRACEAI + """
+    script = (
+        TRACEAI
+        + """
 print(json.dumps({
     "http": no_ingest(sent(HTTPSpanExporter(endpoint="http://elsewhere.test:4318/v1/traces"))),
     "grpc": no_ingest(sent(GRPCSpanExporter(endpoint="elsewhere.test:4317", insecure=True))),
@@ -901,7 +903,11 @@ print(json.dumps({
     "grpc_env": no_ingest(sent(GRPCSpanExporter(insecure=True))),
 }))
 """
-    elsewhere = {"FI_BASE_URL": "http://elsewhere.test:4318", "FI_GRPC_URL": "elsewhere.test:4317"}
+    )
+    elsewhere = {
+        "FI_BASE_URL": "http://elsewhere.test:4318",
+        "FI_GRPC_URL": "elsewhere.test:4317",
+    }
     reported = _reported(_export_run(tmp_path, script, elsewhere))
 
     assert reported == {"http": True, "grpc": True, "http_env": True, "grpc_env": True}
@@ -912,14 +918,20 @@ def test_traceai_exporters_aimed_elsewhere_keep_the_callers_explicit_headers(
 ) -> None:
     # The hook must leave these exporters exactly as traceAI builds them without it, whatever
     # that traceAI version does with an explicit credential.
-    script = TRACEAI + """
+    script = (
+        TRACEAI
+        + """
 theirs = {"x-api-key": "theirs", "x-secret-key": "theirs-secret", "x-team": "a"}
 print(json.dumps({
     "http": sent(HTTPSpanExporter(endpoint="http://elsewhere.test:4318/v1/traces", headers=theirs)),
     "grpc": sent(GRPCSpanExporter(endpoint="elsewhere.test:4317", insecure=True, headers=theirs)),
 }))
 """
-    elsewhere = {"FI_BASE_URL": "http://elsewhere.test:4318", "FI_GRPC_URL": "elsewhere.test:4317"}
+    )
+    elsewhere = {
+        "FI_BASE_URL": "http://elsewhere.test:4318",
+        "FI_GRPC_URL": "elsewhere.test:4317",
+    }
     hooked = _reported(_export_run(tmp_path, script, elsewhere))
     unhooked = _reported(
         _run(
@@ -939,7 +951,9 @@ print(json.dumps({
 def test_traceai_exporters_aimed_at_the_collector_send_only_the_ingest_key(
     tmp_path: Path,
 ) -> None:
-    script = TRACEAI + """
+    script = (
+        TRACEAI
+        + """
 ours = {"x-api-key": "ingest-key", "x-secret-key": "ingest-secret"}
 explicit = sent(HTTPSpanExporter(headers={"X-Api-Key": "c", "X-Team": "a"}))
 print(json.dumps({
@@ -948,6 +962,7 @@ print(json.dumps({
     "http_explicit": kept(explicit, {**ours, "x-team": "a"}),
 }))
 """
+    )
     collector = {"FI_BASE_URL": COLLECTOR, "FI_GRPC_URL": "collector.test:4318"}
     reported = _reported(_export_run(tmp_path, script, collector))
 
@@ -957,9 +972,12 @@ print(json.dumps({
 def test_traceai_headers_that_cannot_be_read_send_the_ingest_key_and_log_the_failure(
     tmp_path: Path,
 ) -> None:
-    script = TRACEAI + """
+    script = (
+        TRACEAI
+        + """
 print(json.dumps(sent(HTTPSpanExporter(headers=42))))
 """
+    )
     result = _export_run(tmp_path, script, {"FI_BASE_URL": COLLECTOR})
     reported = _reported(result)
 
@@ -1467,3 +1485,36 @@ print(json.dumps({"patched": hasattr(Tracer.start_span, "_alk_simulation_mark")}
     reported = _reported(_run(script, path=[_world(tmp_path)], cwd=tmp_path))
 
     assert reported["patched"] is False
+
+
+def test_call_file_extracts_only_call_execution_id_when_attempt_line_is_present(
+    tmp_path: Path,
+) -> None:
+    script = """
+import json, os
+import simulation_mark_bootstrap
+
+path = os.environ["FI_SIMULATION_CALL_FILE"]
+reader = simulation_mark_bootstrap._CallFile(path)
+
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("call-1\\n2")
+first = reader.current()
+
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("call-2\\n3\\n")
+os.utime(path, ns=(2_000_000_000_000_000_000, 2_000_000_000_000_000_000))
+second = reader.current()
+
+print(json.dumps({"first": first, "second": second}))
+"""
+    reported = _reported(
+        _run(
+            script,
+            path=[_world(tmp_path)],
+            cwd=tmp_path,
+            extra_env={"FI_SIMULATION_CALL_FILE": str(tmp_path / "call")},
+        )
+    )
+
+    assert reported == {"first": "call-1", "second": "call-2"}
