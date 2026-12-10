@@ -255,9 +255,14 @@ def _dependencies(manifest: dict[str, Any]) -> set[str]:
 def uses_langgraph_postgres_checkpointer(
     root: Path, reached: Iterable[Path] = ()
 ) -> bool:
-    """Whether any non-TYPE_CHECKING Python import references ``langgraph.checkpoint.postgres``."""
+    """Whether any non-TYPE_CHECKING Python import references ``langgraph.checkpoint.postgres``
+    (excluding ``.shallow``, whose ``checkpoints`` table has a different schema)."""
     imported, _ = _python_imports(root, reached=reached, needles=(b"langgraph",))
-    return any(_within(name, "langgraph.checkpoint.postgres") for name in imported)
+    return any(
+        _within(name, "langgraph.checkpoint.postgres")
+        and not _within(name, "langgraph.checkpoint.postgres.shallow")
+        for name in imported
+    )
 
 
 def _python_imports(

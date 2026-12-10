@@ -494,50 +494,21 @@ class _LazyImportFinder:
         return spec
 
 
-_ChatStyleLoader = _PostExecLoader
-
-
-class _OpenAIAgentsFinder(_LazyImportFinder):
-    """Single-target specialization kept for direct unit tests."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            {
-                "agents": (
-                    _set_openai_agents_chat_style,
-                    lambda reason: _set_openai_agents_chat_style(None, reason),
-                )
-            }
-        )
-
-    @property
-    def armed(self) -> bool:
-        return "agents" in self._hooks
-
-    @armed.setter
-    def armed(self, value: bool) -> None:
-        if value:
-            self._hooks["agents"] = (
-                _set_openai_agents_chat_style,
-                lambda reason: _set_openai_agents_chat_style(None, reason),
-            )
-        else:
-            self._hooks.pop("agents", None)
-
-
 def _load_langgraph_postgres_bootstrap() -> Any:
     try:
         import langgraph_postgres_bootstrap as mod  # type: ignore[import-not-found]
 
         return mod
     except ImportError:
+        # Customer interpreters import the sibling file placed beside sitecustomize.py; this
+        # fallback only serves in-repo unit tests importing the module from fi.alk.harness.
         from fi.alk.harness import langgraph_postgres_bootstrap as mod
 
         return mod
 
 
 def _install_openai_agents_chat_style(
-    hooks: dict[str, tuple[Any, Any | None]] | None = None,
+    hooks: dict[str, tuple[Any, Any | None]],
 ) -> None:
     if os.environ.get("ALK_OPENAI_AGENTS_CHAT_COMPLETIONS") != "1":
         return
@@ -550,18 +521,14 @@ def _install_openai_agents_chat_style(
     if "agents" in sys.modules:
         _set_openai_agents_chat_style(sys.modules["agents"])
         return
-    entry = (
+    hooks["agents"] = (
         _set_openai_agents_chat_style,
         lambda reason: _set_openai_agents_chat_style(None, reason),
     )
-    if hooks is not None:
-        hooks["agents"] = entry
-    else:
-        sys.meta_path.insert(0, _LazyImportFinder({"agents": entry}))
 
 
 def _install_langgraph_postgres_setup(
-    hooks: dict[str, tuple[Any, Any | None]] | None = None,
+    hooks: dict[str, tuple[Any, Any | None]],
 ) -> None:
     if os.environ.get("ALK_LANGGRAPH_POSTGRES_SETUP") != "1":
         return
@@ -572,7 +539,6 @@ def _install_langgraph_postgres_setup(
     except importlib.metadata.PackageNotFoundError:
         return
     lg_mod = _load_langgraph_postgres_bootstrap()
-    local_hooks: dict[str, tuple[Any, Any | None]] = {}
     for mod_name, callback in (
         ("langgraph.checkpoint.postgres", lg_mod.patch_sync),
         ("langgraph.checkpoint.postgres.aio", lg_mod.patch_async),
@@ -580,13 +546,7 @@ def _install_langgraph_postgres_setup(
         if mod_name in sys.modules:
             callback(sys.modules[mod_name])
         else:
-            local_hooks[mod_name] = (callback, None)
-    if not local_hooks:
-        return
-    if hooks is not None:
-        hooks.update(local_hooks)
-    else:
-        sys.meta_path.insert(0, _LazyImportFinder(local_hooks))
+            hooks[mod_name] = (callback, None)
 
 
 def _install_lazy_import_hooks() -> None:

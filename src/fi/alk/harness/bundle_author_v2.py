@@ -165,6 +165,7 @@ class EnvironmentPlanV2:
     readiness: tuple[ReadinessProbeV2, ...]
     deferred_agent_settings: tuple[str, ...] = ()
     target_runtime_unavailable: str = ""
+    langgraph_postgres_checkpointer: bool = False
 
     def __post_init__(self) -> None:
         names = [process.name for process in self.processes]
@@ -4781,17 +4782,15 @@ def resolve_environment_plan(
     dependencies: list[dict[str, Any]] | None = None,
     data_store: Any = None,
     environment_needs: Sequence[str] | None = None,
-    langgraph_postgres_checkpointer: bool | None = None,
 ) -> EnvironmentPlanV2:
     """Resolve packaging once.  Authoring and provisioning consume this same immutable plan. ``dependencies`` are the
     contract's own, read beside ``runtime_dependencies`` for a service the agent's tools call."""
     root = Path(source).resolve()
     if not root.is_dir():
         raise BundleAuthorError(f"source_unavailable: {root}")
-    if langgraph_postgres_checkpointer is None:
-        from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
+    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
 
-        langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(root)
+    langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(root)
     subfolder = job.source.subfolder
     contract_runtime, agent_root, run_folder = _agent_scope(
         root, subfolder, contract_runtime
@@ -6200,6 +6199,7 @@ def resolve_environment_plan(
         processes=tuple(processes),
         capabilities=capabilities,
         readiness=tuple(readiness),
+        langgraph_postgres_checkpointer=langgraph_postgres_checkpointer,
     )
 
 
@@ -6960,9 +6960,6 @@ def author_bundle_v2(
             return composed
     if job.public_material_admissions or job.public_test_fixture_admissions:
         raise BundleAuthorError("public_material_admission_requires_native_compose")
-    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
-
-    uses_langgraph_pg = uses_langgraph_postgres_checkpointer(source_root)
     plan = resolve_environment_plan(
         source_root,
         job,
@@ -6975,7 +6972,6 @@ def author_bundle_v2(
         dependencies=contract_body.get("dependencies"),
         data_store=contract_body.get("data_store"),
         environment_needs=contract_body.get("environment_needs"),
-        langgraph_postgres_checkpointer=uses_langgraph_pg,
     )
     node_control = _node_control(plan.processes, plan.control_service or "")
     trace_bindings = (
@@ -7268,7 +7264,9 @@ def author_bundle_v2(
             "INSERT INTO public.harness_seed_sentinel(id) VALUES ('ready') ON CONFLICT DO NOTHING;\n"
             + _action_log_seed(authoring_root)
         )
-        suffix = LANGGRAPH_CHECKPOINT_DDL if uses_langgraph_pg else ""
+        suffix = (
+            LANGGRAPH_CHECKPOINT_DDL if plan.langgraph_postgres_checkpointer else ""
+        )
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         if generic_pipeline:
             migrations, seed_files, adopted_seed = _generic_postgres_seed_artifacts(

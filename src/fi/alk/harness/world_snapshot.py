@@ -14,6 +14,9 @@ MAX_CHANGES = 100
 # Longest text a change shows for one field; a document or blob column would otherwise ride in every trial's record.
 MAX_VALUE_CHARS = 2000
 INTERNAL_PREFIX = "_alk_"
+# Pre-seeded by `bundle_author_v2.LANGGRAPH_CHECKPOINT_DDL` when the agent uses
+# `langgraph-checkpoint-postgres`; checkpointer rows churn on every turn and are framework state,
+# not domain mutations for anti-spoof grading.
 LANGGRAPH_CHECKPOINT_TABLES = frozenset(
     {
         "checkpoint_migrations",
@@ -23,6 +26,17 @@ LANGGRAPH_CHECKPOINT_TABLES = frozenset(
     }
 )
 LANGGRAPH_CHECKPOINT_SKIP_REASON = "LangGraph checkpointer state"
+
+
+def _has_langgraph_checkpoint_migrations(before: Snapshot, after: Snapshot) -> bool:
+    """Whether ``checkpoint_migrations`` matches LangGraph's ``(v INTEGER PRIMARY KEY)`` shape."""
+    rows = before.tables.get("checkpoint_migrations") or after.tables.get("checkpoint_migrations")
+    if not rows:
+        return False
+    return all(
+        set(row) == {"v"} and isinstance(row["v"], int) and not isinstance(row["v"], bool)
+        for row in rows.values()
+    )
 
 
 @dataclass
@@ -127,7 +141,7 @@ def diff(before: Snapshot, after: Snapshot, *, max_changes: int = MAX_CHANGES) -
     total = 0
     skipped = {one["table"]: one for one in [*before.skipped, *after.skipped]}
     all_tables = set(before.tables) | set(after.tables)
-    if "checkpoint_migrations" in all_tables or "checkpoint_migrations" in skipped:
+    if _has_langgraph_checkpoint_migrations(before, after):
         for table in sorted(LANGGRAPH_CHECKPOINT_TABLES):
             if table in all_tables and table not in skipped:
                 skipped[table] = {"table": table, "why": LANGGRAPH_CHECKPOINT_SKIP_REASON}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -194,6 +195,14 @@ def test_detection_ignores_sqlite_plain_langgraph_and_type_checking(tmp_path: Pa
         encoding="utf-8",
     )
     assert uses_langgraph_postgres_checkpointer(sync_repo)
+
+    shallow_repo = tmp_path / "shallow_repo"
+    shallow_repo.mkdir()
+    (shallow_repo / "app.py").write_text(
+        "from langgraph.checkpoint.postgres.shallow import ShallowPostgresSaver\n",
+        encoding="utf-8",
+    )
+    assert not uses_langgraph_postgres_checkpointer(shallow_repo)
 
 
 def test_bundle_authoring_adds_ddl_suffix_and_env_flag_for_both_seed_paths(tmp_path: Path) -> None:
@@ -458,6 +467,41 @@ def test_world_snapshot_diff_skips_langgraph_tables_only_when_migrations_present
     assert [c["table"] for c in cust_result["changes"]] == ["checkpoints"]
     assert cust_result["skipped"] == []
 
+    # With a non-LangGraph checkpoint_migrations table (wrong columns) -> NOT skipped
+    domain_before = from_rows(
+        {
+            "checkpoint_migrations": (["id"], [{"id": "m1", "note": "custom"}]),
+            "checkpoints": (["id"], [{"id": "c1", "name": "start"}]),
+        }
+    )
+    domain_after = from_rows(
+        {
+            "checkpoint_migrations": (["id"], [{"id": "m1", "note": "custom"}]),
+            "checkpoints": (["id"], [{"id": "c1", "name": "finish"}]),
+        }
+    )
+    domain_result = diff(domain_before, domain_after)
+    assert [c["table"] for c in domain_result["changes"]] == ["checkpoints"]
+    assert domain_result["skipped"] == []
+
+
+def _normalize_migration_sql(sql: str) -> str:
+    collapsed = re.sub(r"\s+", " ", sql.strip()).rstrip(";").strip()
+    collapsed = re.sub(
+        r"\bCREATE INDEX CONCURRENTLY\b", "CREATE INDEX", collapsed, flags=re.IGNORECASE
+    )
+    collapsed = re.sub(r"\bpublic\.", "", collapsed, flags=re.IGNORECASE)
+    collapsed = re.sub(r"\s*([(),])\s*", r"\1", collapsed)
+    return collapsed.lower()
+
+
+def test_langgraph_checkpoint_ddl_matches_upstream_migrations() -> None:
+    """Catch upstream schema drift whenever langgraph-checkpoint-postgres is installed."""
+    lg_pg = pytest.importorskip("langgraph.checkpoint.postgres")
+    upstream = [_normalize_migration_sql(stmt) for stmt in lg_pg.PostgresSaver.MIGRATIONS]
+    seeded = [_normalize_migration_sql(stmt) for stmt in LANGGRAPH_CHECKPOINT_MIGRATIONS]
+    assert seeded == upstream
+
 
 def test_langgraph_checkpoint_ddl_migration_count_and_sql() -> None:
     assert len(LANGGRAPH_CHECKPOINT_MIGRATIONS) == 10
@@ -543,6 +587,72 @@ def test_real_postgres_langgraph_ddl_and_revoke_create_invariant() -> None:
                 "SELECT count(*), max(v) FROM checkpoint_migrations"
             ).fetchone()
             assert row == (10, 9)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(
+                f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
+            )
+            admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+            admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+
+
+def test_real_postgres_with_actual_postgres_saver() -> None:
+    """Real Postgres + real langgraph-checkpoint-postgres PostgresSaver.setup() proof."""
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("ALK_TEST_POSTGRES_DSN not set")
+    psycopg = pytest.importorskip("psycopg")
+    rows_mod = pytest.importorskip("psycopg.rows")
+    lg_pg = pytest.importorskip("langgraph.checkpoint.postgres")
+
+    from fi.alk.harness.langgraph_postgres_bootstrap import patch_sync
+
+    db_name = "alk_a31_real_saver_db"
+    role_name = "alk_a31_real_saver_role"
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+        admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+        admin.execute(f'CREATE ROLE "{role_name}" LOGIN PASSWORD \'testpass\'')
+        admin.execute(f'CREATE DATABASE "{db_name}"')
+    try:
+        db_dsn = dsn.rsplit("/", 1)[0] + f"/{db_name}"
+        with psycopg.connect(db_dsn, autocommit=True) as conn:
+            conn.execute("SELECT pg_catalog.set_config('search_path', '', false)")
+            for stmt in LANGGRAPH_CHECKPOINT_DDL.strip().split(";"):
+                s = stmt.strip()
+                if s:
+                    conn.execute(s)
+            conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            conn.execute(f'GRANT USAGE ON SCHEMA public TO "{role_name}"')
+            conn.execute(
+                f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{role_name}"'
+            )
+
+        parts = db_dsn.split("://", 1)[1]
+        host_and_db = parts.split("@", 1)[1]
+        role_dsn = f"postgresql://{role_name}:testpass@{host_and_db}"
+        with psycopg.connect(role_dsn, autocommit=True, row_factory=rows_mod.dict_row) as rconn:
+            saver = lg_pg.PostgresSaver(rconn)
+            # Before patching, real setup() hits REVOKE CREATE and fails with InsufficientPrivilege.
+            if not getattr(lg_pg.PostgresSaver.setup, "_alk_langgraph_pg_patched", False):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    saver.setup()
+            patch_sync(lg_pg)
+            saver.setup()
+            config = {"configurable": {"thread_id": "t-real", "checkpoint_ns": ""}}
+            checkpoint = {
+                "v": 1,
+                "id": "ckpt-1",
+                "ts": "2026-01-01T00:00:00+00:00",
+                "channel_values": {"messages": ["hi"]},
+                "channel_versions": {"messages": 1},
+                "versions_seen": {},
+                "pending_sends": [],
+            }
+            saver.put(config, checkpoint, {"source": "input", "step": 0, "writes": {}}, {})
+            loaded = saver.get_tuple(config)
+            assert loaded is not None
+            assert loaded.checkpoint["id"] == "ckpt-1"
     finally:
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute(
