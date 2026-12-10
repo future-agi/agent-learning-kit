@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
@@ -39,6 +41,47 @@ if TYPE_CHECKING:
     from psycopg import Connection
 
 SCHEMA = "schema.sql"
+
+logger = logging.getLogger(__name__)
+
+_TEMPLATE_DB_LOCKS_GUARD = threading.Lock()
+_TEMPLATE_DB_LOCKS: dict[tuple[str, int], threading.Lock] = {}
+
+
+def template_db_lock(host: str, port: int) -> threading.Lock:
+    """Serialize template-database DDL per ``(host, port)`` across resets and judge clones."""
+    cleaned = (host or "localhost").strip().lower()
+    normalized = "localhost" if cleaned in ("localhost", "127.0.0.1", "::1") else cleaned
+    key = (normalized, int(port or 5432))
+    with _TEMPLATE_DB_LOCKS_GUARD:
+        lock = _TEMPLATE_DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TEMPLATE_DB_LOCKS[key] = lock
+        return lock
+
+
+def _parse_dsn_db_host_port(dsn: str) -> tuple[str, str, int]:
+    if "://" in dsn:
+        parsed = urlsplit(dsn)
+        db = (parsed.path or "").lstrip("/")
+        return db, parsed.hostname or "localhost", parsed.port or 5432
+    parts = _psycopg().conninfo.conninfo_to_dict(dsn)
+    db = str(parts.get("dbname") or "")
+    host = str(parts.get("host") or "localhost")
+    raw_port = parts.get("port")
+    port = int(raw_port) if raw_port else 5432
+    return db, host, port
+
+
+def _replace_dsn_db(dsn: str, new_db: str) -> str:
+    if "://" in dsn:
+        parsed = urlsplit(dsn)
+        return urlunsplit((parsed.scheme, parsed.netloc, f"/{new_db}", parsed.query, parsed.fragment))
+    conninfo = _psycopg().conninfo
+    parts = conninfo.conninfo_to_dict(dsn)
+    parts["dbname"] = new_db
+    return conninfo.make_conninfo(**parts)
 
 
 # The harness's own sessions: nothing a source or seed defines in `public` stands in for the system's code
@@ -666,6 +709,176 @@ class PostgresStore(ContainerStore):
             self._terminate_backends(conn, tpl_name)
             conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(tpl_name)))
 
+    def clone_readonly_snapshot(
+        self, *, name_prefix: str = "alk_judge_"
+    ) -> tuple["AttachedPostgresStore", Callable[[], None]]:
+        """Fork an isolated read-only Postgres copy of this world's current database.
+
+        Returns ``(cloned_store, drop_fn)`` where ``cloned_store`` reads the exact cloned
+        database with the same role/isolation settings (``PER_USER`` store role or read-only
+        ``_SYSTEM_FIRST`` session) and ``drop_fn`` idempotently terminates any lingering reader
+        backends and drops the scratch database.
+        """
+        admin_dsn = (
+            getattr(self, "_admin_dsn", None)
+            or getattr(self, "_roles_admin_dsn", None)
+            or self.dsn()
+        )
+        source_db_raw, host, port = _parse_dsn_db_host_port(admin_dsn)
+        if not source_db_raw or source_db_raw == "postgres":
+            raise StoreError(f"cannot snapshot maintenance database {source_db_raw!r}")
+        source_db = self._validate_db_ident(source_db_raw)
+        clone_name = self._validate_db_ident(f"{name_prefix}{secrets.token_hex(6)}")
+        maint_dsn = _replace_dsn_db(admin_dsn, "postgres")
+        restore_as_role = bool(getattr(self, "_restore_as_role", False))
+        store_role: str | None = None
+        if restore_as_role:
+            store_role = self._store_role_name()
+            if not store_role or not getattr(self, "_reader_dsn", None):
+                raise StoreError("PER_USER world cannot clone without a store role and reader_dsn")
+
+        sql = _psycopg().sql
+        with template_db_lock(host, port):
+            with _psycopg().connect(
+                maint_dsn, autocommit=True, options=PINNED_SEARCH_PATH
+            ) as conn:
+                source_closed = False
+                try:
+                    # Block reconnects from any lingering agent pool during TEMPLATE copy.
+                    conn.execute(
+                        sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS false").format(
+                            sql.Identifier(source_db)
+                        )
+                    )
+                    source_closed = True
+                    self._terminate_backends(conn, source_db)
+                    if restore_as_role:
+                        assert store_role is not None
+                        conn.execute(
+                            sql.SQL(
+                                "CREATE DATABASE {} WITH TEMPLATE {} ALLOW_CONNECTIONS false"
+                            ).format(sql.Identifier(clone_name), sql.Identifier(source_db))
+                        )
+                        conn.execute(
+                            sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(
+                                sql.Identifier(clone_name)
+                            )
+                        )
+                        grantee_rows = conn.execute(
+                            "SELECT DISTINCT r.rolname "
+                            "FROM pg_database d, LATERAL aclexplode(d.datacl) a "
+                            "JOIN pg_roles r ON r.oid = a.grantee "
+                            "WHERE d.datname = %s AND NOT r.rolsuper",
+                            (clone_name,),
+                        ).fetchall()
+                        other_roles = sorted(
+                            {str(row[0]) for row in grantee_rows}
+                            | set(self._world_role_names())
+                        )
+                        for other_role in other_roles:
+                            if other_role != store_role:
+                                conn.execute(
+                                    sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(
+                                        sql.Identifier(clone_name), sql.Identifier(other_role)
+                                    )
+                                )
+                        conn.execute(
+                            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                                sql.Identifier(clone_name), sql.Identifier(store_role)
+                            )
+                        )
+                        conn.execute(
+                            sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(
+                                sql.Identifier(clone_name)
+                            )
+                        )
+                    else:
+                        # FIXED_USER mode has no per-user role isolation (matches live world access).
+                        conn.execute(
+                            sql.SQL("CREATE DATABASE {} WITH TEMPLATE {}").format(
+                                sql.Identifier(clone_name), sql.Identifier(source_db)
+                            )
+                        )
+                except BaseException:
+                    # Drop unconditionally so a server-side commit followed by a client error never leaks.
+                    try:
+                        self._terminate_backends(conn, clone_name)
+                        conn.execute(
+                            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                                sql.Identifier(clone_name)
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 - retry cleanup on a fresh admin connection
+                        try:
+                            with _psycopg().connect(
+                                maint_dsn, autocommit=True, options=PINNED_SEARCH_PATH
+                            ) as drop_conn:
+                                self._terminate_backends(drop_conn, clone_name)
+                                drop_conn.execute(
+                                    sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                                        sql.Identifier(clone_name)
+                                    )
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise
+                finally:
+                    if source_closed:
+                        try:
+                            conn.execute(
+                                sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(
+                                    sql.Identifier(source_db)
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 - retry on fresh admin connection
+                            try:
+                                with _psycopg().connect(
+                                    maint_dsn, autocommit=True, options=PINNED_SEARCH_PATH
+                                ) as reopen:
+                                    reopen.execute(
+                                        sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(
+                                            sql.Identifier(source_db)
+                                        )
+                                    )
+                            except Exception as reopen_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "failed to reopen connections on %s after snapshot: %s",
+                                    source_db,
+                                    reopen_exc,
+                                )
+
+        if restore_as_role:
+            cloned_reader_dsn = _replace_dsn_db(self._reader_dsn, clone_name)  # type: ignore[arg-type]
+            cloned_store = AttachedPostgresStore(
+                cloned_reader_dsn,
+                restore_as_role=True,
+                reader_dsn=cloned_reader_dsn,
+            )
+        else:
+            cloned_store = AttachedPostgresStore(_replace_dsn_db(self.dsn(), clone_name))
+
+        drop_guard = threading.Lock()
+        dropped = False
+
+        def drop_snapshot() -> None:
+            nonlocal dropped
+            with drop_guard:
+                if dropped:
+                    return
+                with template_db_lock(host, port):
+                    with _psycopg().connect(
+                        maint_dsn, autocommit=True, options=PINNED_SEARCH_PATH
+                    ) as drop_conn:
+                        self._terminate_backends(drop_conn, clone_name)
+                        drop_conn.execute(
+                            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                                sql.Identifier(clone_name)
+                            )
+                        )
+                dropped = True
+
+        return cloned_store, drop_snapshot
+
     def restore(self, snapshot: Snapshot) -> None:
         """Put the data back exactly as the snapshot found it.
 
@@ -816,11 +1029,21 @@ class PostgresStore(ContainerStore):
                     connection.execute(
                         sql.SQL("ALTER ROLE {} PASSWORD {}").format(role, sql.Literal(self._verifiers[name]))
                     )
-            connection.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = ANY(%s) "
-                "AND pid <> pg_backend_pid()",
-                (names,),
-            )
+            # Spare active read-only store_role sessions reading an off-slot `alk_judge_*` clone.
+            store_role = self._store_role_name()
+            if store_role is not None:
+                connection.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE usename = ANY(%s) AND pid <> pg_backend_pid() "
+                    "AND NOT (usename = %s AND starts_with(coalesce(datname, ''), 'alk_judge_'))",
+                    (names, store_role),
+                )
+            else:
+                connection.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE usename = ANY(%s) AND pid <> pg_backend_pid()",
+                    (names,),
+                )
         if self._world_roles_state() != held:
             raise WorldResetRefused("the world's own roles could not be put back as the harness set them")
 
