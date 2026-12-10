@@ -87,6 +87,9 @@ def template_envs(monkeypatch):
             seen.append(dict(envs))
             return self
 
+        def run_cmd(self, command, user=None):
+            return self
+
         def set_user(self, user):
             return self
 
@@ -363,3 +366,54 @@ def test_the_image_fails_its_build_when_a_setuid_strip_fails(tmp_path):
     env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
     result = subprocess.run(["sh", "-c", loop], env=env, check=False)
     assert result.returncode != 0
+
+
+def test_build_template_reapplies_root_lock_and_setuid_strip_before_svc_control(
+    script, monkeypatch
+):
+    steps: list[tuple[str, object]] = []
+
+    class Template:
+        def from_image(self, image, **kwargs):
+            steps.append(("from_image", image))
+            return self
+
+        def set_envs(self, envs):
+            steps.append(("set_envs", envs))
+            return self
+
+        def run_cmd(self, command, user=None):
+            steps.append(("run_cmd", (command, user)))
+            return self
+
+        def set_user(self, user):
+            steps.append(("set_user", user))
+            return self
+
+        def set_workdir(self, workdir):
+            steps.append(("set_workdir", workdir))
+            return self
+
+        @staticmethod
+        def build(template, **kwargs):
+            return SimpleNamespace(name=kwargs["name"], build_id="12345678-1234-1234-1234-1234567890ab")
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Template=Template))
+    script.publish_e2b_template(
+        image_reference="futureagi/alk-hosted-runtime@sha256:abc",
+        image_revision=CLEAN,
+        source_revision=CLEAN,
+        template_name="alk-hosted-test",
+        template_alias=None,
+        cpu_count=4,
+        memory_mb=8192,
+        skip_cache=False,
+        api_key="test-key",
+    )
+    names = [name for name, _ in steps]
+    assert names == ["from_image", "set_envs", "run_cmd", "set_user", "set_workdir"]
+    command, user = dict(steps)["run_cmd"]
+    assert user == "root"
+    assert command.startswith("passwd -l root && ")
+    for path in script.SETUID_STRIPPED:
+        assert path in command
