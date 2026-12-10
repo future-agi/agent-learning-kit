@@ -950,6 +950,7 @@ class HostedChatRuntime:
         self.transcript_store = PlatformSessionStore(client)
         self.stopping = asyncio.Event()
         self._from_platform = False
+        self._land_on_turn_complete = False
         self._turn_acknowledged_through = 0
         self._tool_names: dict[str, str] = {}
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
@@ -1881,6 +1882,14 @@ class HostedChatRuntime:
                     "Nothing is saved by hand while the environment is being built: finish_build checks, seals "
                     "and saves it. Call finish_build when the build is complete."
                 )
+            if self._land_on_turn_complete:
+                return text(
+                    {
+                        "applied": True,
+                        "deferred_to_turn_end": True,
+                        "message": "Kept in this workspace; the platform takes these scenarios when this turn finishes.",
+                    }
+                )
             result = await self._save_changes(force=bool(args.get("force")))
             return text(result, error=not result.get("applied"))
 
@@ -2438,6 +2447,10 @@ class HostedChatRuntime:
             return "", False
         if self._control_only():
             # While building, the build's own sealing publishes; there is nothing to save yet.
+            return "", False
+        if self._land_on_turn_complete:
+            # The platform lands this turn's checkpoint at turn_completed; publishing here would
+            # run a redundant reseal and collide with a 409 right before the final checkpoint.
             return "", False
         if self._environment_fingerprint() == self._published_fingerprint():
             return "", False
@@ -3288,6 +3301,7 @@ class HostedChatRuntime:
             return
         # The build and its check are sent by the platform; nobody is there to answer during them.
         self._from_platform = bool(payload.get("from_platform"))
+        self._land_on_turn_complete = bool(payload.get("land_on_turn_complete"))
 
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
@@ -3813,8 +3827,11 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={"tool": tool, "label": event.detail.get("label")},
                     )
-                    if tool in _WRITING_TOOLS or not isinstance(
-                        self.conversation, BuilderConversation
+                    if (
+                        tool in _WRITING_TOOLS
+                        or not isinstance(self.conversation, BuilderConversation)
+                    ) and not (
+                        self._land_on_turn_complete and tool == "submit_scenario"
                     ):
                         checkpoint = await self._checkpoint()
                         await self.client.emit(
