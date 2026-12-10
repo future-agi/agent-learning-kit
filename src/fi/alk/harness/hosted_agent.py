@@ -75,6 +75,20 @@ class AgentSpec(BaseModel):
         )
 
 
+# Fixed, versioned host specification used when evaluating bare MCP servers through ALK's
+# reference MCP host (`chat_call_runner.mcp_driver == "reference_host"`). Its digest is recorded
+# on the call outcome so results are attributed to the server+host pair.
+REFERENCE_MCP_HOST_SPEC = AgentSpec(
+    name="alk-reference-mcp-host",
+    instructions=(
+        "You are a neutral MCP host driving an MCP server on behalf of the user. "
+        "Use the server's declared tools to fulfill the user's requests accurately, "
+        "passing tool outputs between steps as needed, and report the server's actual "
+        "results or errors without fabricating outcomes."
+    ),
+)
+
+
 def _text(result: Any) -> str:
     return "\n".join(
         part.text for part in result.content if getattr(part, "type", "") == "text"
@@ -114,10 +128,18 @@ class McpAgent:
     key = CONNECTOR
     spent_usd = 0.0
 
-    def __init__(self, spec: AgentSpec, mcp_url: str, client: Any) -> None:
+    def __init__(
+        self,
+        spec: AgentSpec,
+        mcp_url: str,
+        client: Any,
+        *,
+        tool_timeout: float | None = None,
+    ) -> None:
         self._spec = spec
         self._url = mcp_url
         self._client = client
+        self._tool_timeout = tool_timeout
         self._stack = AsyncExitStack()
         self._session: Any = None
         self._tools: list[dict[str, Any]] = []
@@ -131,8 +153,11 @@ class McpAgent:
 
         streamable_client = _streamable_http_client()
         try:
+            client_kwargs: dict[str, Any] = {}
+            if self._tool_timeout is not None:
+                client_kwargs["timeout"] = self._tool_timeout
             streams = await self._stack.enter_async_context(
-                streamable_client(self._url)
+                streamable_client(self._url, **client_kwargs)
             )
             if not isinstance(streams, tuple) or len(streams) not in (2, 3):
                 raise TypeError(
@@ -216,7 +241,10 @@ def _client() -> Any:
 
     configured = gateway()
     if configured is None:
-        raise CallAborted("hosted_agent_model_unavailable: AGENTCC_API_KEY is not set")
+        raise CallAborted(
+            "hosted_agent_model_unavailable: AGENTCC_API_KEY is not set",
+            code="hosted_agent_model_unavailable",
+        )
     return AsyncOpenAI(base_url=configured.openai_base_url, api_key=configured.api_key)
 
 
