@@ -1021,6 +1021,48 @@ def _load_registered_tools(ctx: CloneIntegrityContext) -> tuple[bool, set[str]]:
     return found_file, names
 
 
+def _check_json_shape_superset(
+    captured: Any,
+    actual: Any,
+    path: str = "$",
+) -> list[str]:
+    """Recursively verify that ``actual`` is a structural JSON superset of ``captured``."""
+    errors: list[str] = []
+    if isinstance(captured, Mapping):
+        if not isinstance(actual, Mapping):
+            errors.append(
+                f"{path}: expected JSON object, got {type(actual).__name__}"
+            )
+            return errors
+        missing = sorted(set(captured.keys()) - set(actual.keys()), key=str)
+        for key in missing:
+            errors.append(f"{path}.{key}: missing captured key")
+        for key in sorted(set(captured.keys()) & set(actual.keys()), key=str):
+            cap_val = captured[key]
+            if cap_val is None:
+                continue
+            errors.extend(
+                _check_json_shape_superset(cap_val, actual[key], f"{path}.{key}")
+            )
+        return errors
+
+    if isinstance(captured, list) and captured and all(
+        isinstance(item, Mapping) for item in captured
+    ):
+        if not isinstance(actual, list):
+            errors.append(
+                f"{path}: expected JSON array, got {type(actual).__name__}"
+            )
+            return errors
+        if actual:
+            errors.extend(
+                _check_json_shape_superset(captured[0], actual[0], f"{path}[0]")
+            )
+        return errors
+
+    return errors
+
+
 def _scenario_solution_steps(scenario: Any) -> tuple[str, list[str]]:
     if isinstance(scenario, Mapping):
         key = str(scenario.get("scenario_key") or scenario.get("name") or "scenario")
@@ -1057,6 +1099,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
     alias_errors: list[str] = []
     total_aliases = 0
     checked_sources: list[str] = []
+    has_write_overlay_routes = False
 
     # 1. Check site_routes.json if present
     for routes_path in _site_routes_candidates(ctx.bundle_root):
@@ -1083,6 +1126,17 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
         write_overlay = raw_manifest.get("write_overlay")
         if write_overlay is None:
             continue
+        raw_overlay_routes = (
+            write_overlay.get("routes")
+            if isinstance(write_overlay, Mapping)
+            else write_overlay
+        )
+        if (
+            isinstance(raw_overlay_routes, Sequence)
+            and not isinstance(raw_overlay_routes, (str, bytes))
+            and len(raw_overlay_routes) > 0
+        ):
+            has_write_overlay_routes = True
         checked_sources.append(
             f"{manifest_path.relative_to(ctx.bundle_root)}#write_overlay"
         )
@@ -1092,7 +1146,16 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
         except RouteAliasError as exc:
             alias_errors.append(f"write_overlay: {exc}")
 
-    # 3. Optional overlay response-shape conformance (actual keys >= captured keys)
+    if (
+        ctx.track == UrlGymTrack.HYBRID.value
+        and has_write_overlay_routes
+        and len(known_tools) == 0
+    ):
+        alias_errors.append(
+            "hybrid bundle declares write_overlay routes but tools.json has 0 registered tools"
+        )
+
+    # 3. Optional overlay response-shape conformance (actual keys >= captured keys, recursively)
     shape_errors: list[str] = []
     for idx, pair in enumerate(ctx.overlay_responses):
         if not isinstance(pair, Mapping):
@@ -1106,23 +1169,52 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
                     f"{route_label}: actual response is not a JSON object"
                 )
             else:
-                missing = sorted(set(captured.keys()) - set(actual.keys()))
+                missing = sorted(set(captured.keys()) - set(actual.keys()), key=str)
                 if missing:
                     shape_errors.append(
                         f"{route_label}: missing captured response keys {missing}"
                     )
+                for key in sorted(set(captured.keys()) & set(actual.keys()), key=str):
+                    cap_val = captured[key]
+                    if cap_val is None:
+                        continue
+                    for nested_err in _check_json_shape_superset(
+                        cap_val, actual[key], f"$.{key}"
+                    ):
+                        shape_errors.append(f"{route_label}: {nested_err}")
+        elif isinstance(captured, list) and captured and all(
+            isinstance(item, Mapping) for item in captured
+        ):
+            for nested_err in _check_json_shape_superset(captured, actual, "$"):
+                shape_errors.append(f"{route_label}: {nested_err}")
 
     # 4. Hybrid track: scenarios must use browser_* actions only, never direct site tool calls
     direct_tool_violations: list[dict[str, Any]] = []
     if ctx.track == UrlGymTrack.HYBRID.value:
         scenarios_to_check: list[Any] = list(ctx.scenarios)
         if not scenarios_to_check:
-            sc_dir = ctx.bundle_root / "scenarios"
-            if sc_dir.is_dir():
+            for sc_dir in (
+                ctx.bundle_root / "scenarios",
+                ctx.bundle_root / "tool-server" / "scenarios",
+                ctx.bundle_root / "generated" / "scenarios",
+            ):
+                if not sc_dir.is_dir():
+                    continue
                 for sc_file in sorted(sc_dir.rglob("*.json")):
                     doc = _load_json_file(sc_file)
-                    if isinstance(doc, Mapping) and "solution" in doc:
-                        scenarios_to_check.append(doc)
+                    if isinstance(doc, Mapping):
+                        if "solution" in doc:
+                            scenarios_to_check.append(doc)
+                        elif isinstance(doc.get("scenarios"), Sequence) and not isinstance(
+                            doc.get("scenarios"), (str, bytes)
+                        ):
+                            for item in doc["scenarios"]:
+                                if isinstance(item, Mapping) and "solution" in item:
+                                    scenarios_to_check.append(item)
+                    elif isinstance(doc, Sequence) and not isinstance(doc, (str, bytes)):
+                        for item in doc:
+                            if isinstance(item, Mapping) and "solution" in item:
+                                scenarios_to_check.append(item)
         for sc in scenarios_to_check:
             sc_key, step_tools = _scenario_solution_steps(sc)
             non_browser = [t for t in step_tools if not t.startswith("browser_")]

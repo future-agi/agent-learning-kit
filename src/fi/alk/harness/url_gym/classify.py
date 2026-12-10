@@ -195,6 +195,37 @@ def _resource_prefix(template_path: str) -> tuple[str, ...]:
     return tuple(seg.lower() for seg in segments[: idx + 1])
 
 
+def _resource_stem(segment: str) -> str:
+    """Conservatively normalize a REST resource segment to its singular stem."""
+    seg = segment.strip().lower()
+    if len(seg) > 5 and seg.endswith(".json"):
+        seg = seg[:-5]
+    if len(seg) > 4 and seg.endswith("ies"):
+        return seg[:-3] + "y"
+    if len(seg) > 4 and seg.endswith(("ches", "shes", "sses", "xes", "zes")):
+        return seg[:-2]
+    if len(seg) > 3 and seg.endswith("s") and not seg.endswith(("ss", "us", "is")):
+        return seg[:-1]
+    return seg
+
+
+def _canonical_resource_prefix(template_path: str) -> tuple[str, ...]:
+    """Return ``_resource_prefix`` with its primary resource normalized via ``_resource_stem``."""
+    prefix = _resource_prefix(template_path)
+    if not prefix:
+        return ()
+    return (*prefix[:-1], _resource_stem(prefix[-1]))
+
+
+def _is_json_or_xhr_exchange(exchange: Exchange) -> bool:
+    """Return True when ``exchange`` is a JSON or XHR/fetch API response."""
+    resource_type = exchange.resource_type.strip().lower()
+    if resource_type in ("xhr", "fetch"):
+        return True
+    mime = _effective_exchange_mime(exchange)
+    return mime in ("application/json", "text/json") or mime.endswith("+json")
+
+
 def _collect_mutation_endpoints(bp: SiteBlueprint) -> tuple[str, ...]:
     endpoints: set[str] = set()
     for probe in bp.mutations:
@@ -227,12 +258,14 @@ def _collect_overlay_reads(
 
     mutation_templates: set[str] = set()
     mutation_prefixes: set[tuple[str, ...]] = set()
+    mutation_resources: set[str] = set()
     for ep in mutation_endpoints:
         _method, path = ep.split(" ", 1)
         mutation_templates.add(path)
-        prefix = _resource_prefix(path)
+        prefix = _canonical_resource_prefix(path)
         if prefix:
             mutation_prefixes.add(prefix)
+            mutation_resources.add(prefix[-1])
 
     reads: set[str] = set()
     for exchange in bp.exchanges:
@@ -246,8 +279,13 @@ def _collect_overlay_reads(
         if template in mutation_templates:
             reads.add(f"GET {template}")
             continue
-        get_prefix = _resource_prefix(template)
-        if get_prefix and get_prefix in mutation_prefixes:
+        get_prefix = _canonical_resource_prefix(template)
+        if not get_prefix:
+            continue
+        if get_prefix in mutation_prefixes:
+            reads.add(f"GET {template}")
+            continue
+        if get_prefix[-1] in mutation_resources and _is_json_or_xhr_exchange(exchange):
             reads.add(f"GET {template}")
 
     return tuple(sorted(reads))

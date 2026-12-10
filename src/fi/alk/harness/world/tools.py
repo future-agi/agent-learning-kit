@@ -1516,6 +1516,211 @@ def _requires_simulated_site(contract: AgentContract) -> bool:
     )
 
 
+_BLUEPRINT_SECTIONS = frozenset(
+    {
+        "summary",
+        "origins",
+        "states",
+        "exchanges",
+        "flows",
+        "mutations",
+        "volatile_params",
+        "design_tokens",
+        "openapi",
+        "endpoints",
+    }
+)
+_BLUEPRINT_BODY_PREVIEW_MAX_BYTES = 16 * 1024
+_BLUEPRINT_BODY_PREVIEW_MAX_CHARS = 512
+_BLUEPRINT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_ROUTE_ALIAS_TARGETS = frozenset({"auto", "write_overlay", "site_routes"})
+
+
+def _locate_blueprint_safe(destination: Path) -> tuple[Path | None, str | None]:
+    """Locate ``blueprint.json`` under allowed roots without following escaping symlinks.
+
+    Returns ``(resolved_path, error_message)``.
+    """
+    candidates: tuple[tuple[Path, tuple[str, ...]], ...] = (
+        (destination, ("blueprint", "blueprint.json")),
+        (destination.parent, ("blueprint", "blueprint.json")),
+        (destination.parent, ("generic-harness", "blueprint", "blueprint.json")),
+    )
+    for base_dir, rel_parts in candidates:
+        try:
+            allowed_root = base_dir.resolve()
+        except OSError:
+            continue
+        cur = base_dir
+        saw_symlink = False
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                saw_symlink = True
+                try:
+                    cur.resolve().relative_to(allowed_root)
+                except (OSError, ValueError):
+                    return (
+                        None,
+                        "blueprint_symlink_escape: blueprint path escapes allowed root",
+                    )
+        if not saw_symlink and not cur.exists():
+            continue
+        try:
+            resolved = cur.resolve()
+            resolved.relative_to(allowed_root)
+        except (OSError, ValueError):
+            return (
+                None,
+                "blueprint_symlink_escape: blueprint path escapes allowed root",
+            )
+        if resolved.is_file():
+            return resolved, None
+        if saw_symlink:
+            return (
+                None,
+                "blueprint_symlink_escape: blueprint symlink does not resolve to a file inside allowed root",
+            )
+    return None, "blueprint_missing: no blueprint.json found for this world"
+
+
+def _fit_json_preview(
+    keys: list[str] | None,
+    compact: str,
+    *,
+    item_count: int | None = None,
+    max_chars: int = _BLUEPRINT_BODY_PREVIEW_MAX_CHARS,
+) -> dict[str, Any]:
+    preview: dict[str, Any] = {}
+    if keys is not None:
+        preview["keys"] = keys[:20]
+    if item_count is not None:
+        preview["item_count"] = item_count
+    while (
+        "keys" in preview
+        and preview["keys"]
+        and len(json.dumps(preview, ensure_ascii=False)) > max_chars
+    ):
+        preview["keys"] = preview["keys"][:-1]
+    base_len = len(json.dumps(preview, ensure_ascii=False))
+    remaining = max_chars - base_len - 18
+    if remaining >= 24 and compact:
+        candidate = compact[:remaining]
+        if len(compact) > remaining:
+            candidate = candidate[:-3] + "..."
+        preview["snippet"] = candidate
+        while (
+            len(json.dumps(preview, ensure_ascii=False)) > max_chars
+            and len(preview["snippet"]) > 8
+        ):
+            cut = max(4, len(preview["snippet"]) // 2)
+            preview["snippet"] = preview["snippet"][:cut] + "..."
+        if len(json.dumps(preview, ensure_ascii=False)) > max_chars:
+            preview.pop("snippet", None)
+    return preview
+
+
+def _preview_blueprint_body_safe(bp_dir: Path, ref: str | None) -> dict[str, Any] | None:
+    """Return a compact (<= 512 chars) JSON preview for a small body ref inside ``bp_dir``."""
+    if not ref or not isinstance(ref, str):
+        return None
+    raw = ref.strip()
+    if not raw:
+        return None
+    try:
+        root_resolved = bp_dir.resolve()
+    except OSError:
+        return None
+    digest = (
+        raw.removeprefix("sha256:").strip().lower()
+        if raw.startswith("sha256:")
+        else raw.lower()
+    )
+    rel_candidates: list[tuple[str, ...]] = []
+    if _BLUEPRINT_SHA256_RE.fullmatch(digest):
+        rel_candidates.extend(
+            [
+                ("bodies", digest[:2], digest),
+                ("bodies", digest),
+                ("blobs", digest[:2], digest),
+                ("blobs", digest),
+                (digest,),
+            ]
+        )
+    else:
+        rel_path = Path(raw)
+        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+            return None
+        rel_candidates.append(rel_path.parts)
+
+    body_path: Path | None = None
+    for parts in rel_candidates:
+        cur = bp_dir
+        unsafe = False
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                unsafe = True
+                break
+        if unsafe or not cur.exists():
+            continue
+        try:
+            resolved = cur.resolve()
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            body_path = resolved
+            break
+    if body_path is None:
+        return None
+    try:
+        if body_path.stat().st_size > _BLUEPRINT_BODY_PREVIEW_MAX_BYTES:
+            return None
+        raw_bytes = body_path.read_bytes()
+    except OSError:
+        return None
+    if not raw_bytes:
+        return None
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    compact = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(doc, dict):
+        return _fit_json_preview([str(k) for k in doc], compact)
+    if isinstance(doc, list):
+        first_keys = (
+            [str(k) for k in doc[0]] if doc and isinstance(doc[0], dict) else None
+        )
+        return _fit_json_preview(first_keys, compact, item_count=len(doc))
+    return None
+
+
+def _serialize_route_alias(alias: Any) -> dict[str, Any]:
+    """Serialize a validated ``RouteAlias`` into canonical JSON-compatible form."""
+    entry: dict[str, Any] = {
+        "method": alias.method,
+        "path_template": alias.path_template,
+        "response": alias.response,
+        "status_ok": alias.status_ok,
+    }
+    if alias.origin is not None:
+        entry["origin"] = alias.origin
+    if alias.graphql:
+        entry["graphql"] = True
+        entry["tool"] = None
+        entry["graphql_ops"] = dict(alias.graphql_ops)
+    else:
+        entry["tool"] = alias.tool
+    if alias.args:
+        entry["args"] = {
+            arg_name: {"kind": src.kind, "ref": src.ref}
+            for arg_name, src in alias.args.items()
+        }
+    return entry
+
+
 def world_tools(
     contract: AgentContract,
     destination: Path,
@@ -3102,6 +3307,361 @@ def world_tools(
         )
 
     @tool(
+        "inspect_blueprint",
+        "Inspect compact, paginated sections of the captured site blueprint.json without "
+        "dumping raw bodies. Valid sections: summary, origins, states, exchanges, flows, "
+        "mutations, volatile_params, design_tokens, openapi, endpoints.",
+        schema(
+            {
+                "section": {
+                    "type": "string",
+                    "enum": sorted(_BLUEPRINT_SECTIONS),
+                },
+                "cursor": {"type": "integer"},
+                "limit": {"type": "integer"},
+            },
+            ["section"],
+        ),
+    )
+    async def inspect_blueprint(args: dict[str, Any]) -> dict[str, Any]:
+        from pydantic import ValidationError
+
+        from ..url_gym.blueprint import SiteBlueprint
+        from ..url_gym.classify import (
+            _collect_mutation_endpoints,
+            _collect_overlay_reads,
+        )
+
+        section = str(args.get("section") or "").strip()
+        if section not in _BLUEPRINT_SECTIONS:
+            return _err(
+                f"blueprint_invalid_section: unknown section {section!r}; "
+                f"expected one of {', '.join(sorted(_BLUEPRINT_SECTIONS))}"
+            )
+
+        raw_cursor = args.get("cursor")
+        if raw_cursor is None:
+            cursor = 0
+        elif isinstance(raw_cursor, bool) or not isinstance(raw_cursor, int) or raw_cursor < 0:
+            return _err(
+                f"blueprint_invalid_cursor: cursor must be a non-negative integer, got {raw_cursor!r}"
+            )
+        else:
+            cursor = raw_cursor
+
+        raw_limit = args.get("limit")
+        if raw_limit is None:
+            limit = 10
+        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+            return _err(
+                f"blueprint_invalid_limit: limit must be an integer, got {raw_limit!r}"
+            )
+        else:
+            limit = max(1, min(25, raw_limit))
+
+        bp_path, locate_err = _locate_blueprint_safe(destination)
+        if locate_err is not None or bp_path is None:
+            return _err(locate_err or "blueprint_missing: no blueprint.json found for this world")
+
+        try:
+            raw_doc = json.loads(bp_path.read_text(encoding="utf-8"))
+            bp = SiteBlueprint.model_validate(raw_doc)
+        except (OSError, ValueError, ValidationError) as exc:
+            return _err(f"blueprint_invalid: {exc}")
+
+        bp_dir = bp_path.parent
+        payload: dict[str, Any]
+        if section == "summary":
+            payload = {
+                "section": "summary",
+                "target_url": bp.target_url,
+                "canonical_slug": bp.canonical_slug,
+                "capture_epoch_ms": bp.capture_epoch_ms,
+                "counts": {
+                    "origins": len(bp.origins),
+                    "states": len(bp.states),
+                    "exchanges": len(bp.exchanges),
+                    "flows": len(bp.flows),
+                    "mutations": len(bp.mutations),
+                },
+                "spa_fallback_prefixes": list(bp.spa_fallback_prefixes),
+                "realtime_required": bp.realtime_required,
+                "truncated": bp.truncated,
+                "has_openapi": bp.openapi is not None,
+            }
+        elif section == "endpoints":
+            mutation_endpoints = _collect_mutation_endpoints(bp)
+            overlay_reads = _collect_overlay_reads(bp, mutation_endpoints)
+            total = max(len(mutation_endpoints), len(overlay_reads))
+            next_cursor = (cursor + limit) if (cursor + limit) < total else None
+            payload = {
+                "section": "endpoints",
+                "mutation_endpoints": list(mutation_endpoints[cursor : cursor + limit]),
+                "overlay_reads": list(overlay_reads[cursor : cursor + limit]),
+                "total_mutation_endpoints": len(mutation_endpoints),
+                "total_overlay_reads": len(overlay_reads),
+                "total": total,
+                "cursor": cursor,
+                "limit": limit,
+                "next_cursor": next_cursor,
+            }
+        elif section == "origins":
+            total = len(bp.origins)
+            sliced = bp.origins[cursor : cursor + limit]
+            payload = {
+                "section": "origins",
+                "items": [
+                    {"host": o.host, "scheme": o.scheme, "port": o.port}
+                    for o in sliced
+                ],
+                "total": total,
+                "cursor": cursor,
+                "limit": limit,
+                "next_cursor": (cursor + limit) if (cursor + limit) < total else None,
+            }
+        elif section == "states":
+            total = len(bp.states)
+            sliced = bp.states[cursor : cursor + limit]
+            payload = {
+                "section": "states",
+                "items": [
+                    {
+                        "id": s.id,
+                        "url": s.url,
+                        "path_template": s.path_template,
+                        "title": s.title,
+                        "dhash": s.dhash,
+                    }
+                    for s in sliced
+                ],
+                "total": total,
+                "cursor": cursor,
+                "limit": limit,
+                "next_cursor": (cursor + limit) if (cursor + limit) < total else None,
+            }
+        elif section == "exchanges":
+            total = len(bp.exchanges)
+            sliced = bp.exchanges[cursor : cursor + limit]
+            items: list[dict[str, Any]] = []
+            for ex in sliced:
+                entry: dict[str, Any] = {
+                    "id": ex.id,
+                    "method": ex.method,
+                    "origin": ex.origin,
+                    "path": ex.path,
+                    "status": ex.status,
+                    "mime": ex.mime,
+                    "query": [[k, v] for k, v in ex.query[:20]],
+                    "req_body_ref": ex.req_body_ref,
+                    "resp_body_ref": ex.resp_body_ref,
+                }
+                req_preview = _preview_blueprint_body_safe(bp_dir, ex.req_body_ref)
+                if req_preview is not None:
+                    entry["req_body_preview"] = req_preview
+                resp_preview = _preview_blueprint_body_safe(bp_dir, ex.resp_body_ref)
+                if resp_preview is not None:
+                    entry["resp_body_preview"] = resp_preview
+                items.append(entry)
+            payload = {
+                "section": "exchanges",
+                "items": items,
+                "total": total,
+                "cursor": cursor,
+                "limit": limit,
+                "next_cursor": (cursor + limit) if (cursor + limit) < total else None,
+            }
+        elif section == "flows":
+            total = len(bp.flows)
+            sliced = bp.flows[cursor : cursor + limit]
+            payload = {
+                "section": "flows",
+                "items": [
+                    {
+                        "id": fl.id,
+                        "seed": fl.seed,
+                        "url_before": fl.url_before,
+                        "url_after": fl.url_after,
+                        "step_count": len(fl.steps),
+                        "steps": list(fl.steps[:10]),
+                        "exchanges": list(fl.exchanges[:20]),
+                        **(
+                            {"dom_diff_keys": sorted(fl.dom_diff.keys())[:15]}
+                            if fl.dom_diff
+                            else {}
+                        ),
+                    }
+                    for fl in sliced
+                ],
+                "total": total,
+                "cursor": cursor,
+                "limit": limit,
+                "next_cursor": (cursor + limit) if (cursor + limit) < total else None,
+            }
+        elif section == "mutations":
+            total = len(bp.mutations)
+            sliced = bp.mutations[cursor : cursor + limit]
+            mut_items: list[dict[str, Any]] = []
+            for mut in sliced:
+                entry = {
+                    "method": mut.method,
+                    "origin": mut.origin,
+                    "path": mut.path,
+                    "content_type": mut.content_type,
+                    "response_observed": mut.response_observed,
+                    "status": mut.status,
+                    "req_body_ref": mut.req_body_ref,
+                    "resp_body_ref": mut.resp_body_ref,
+                }
+                req_preview = _preview_blueprint_body_safe(bp_dir, mut.req_body_ref)
+                if req_preview is not None:
+                    entry["req_body_preview"] = req_preview
+                resp_preview = _preview_blueprint_body_safe(bp_dir, mut.resp_body_ref)
+                if resp_preview is not None:
+                    entry["resp_body_preview"] = resp_preview
+                mut_items.append(entry)
+            payload = {
+                "section": "mutations",
+                "items": mut_items,
+                "total": total,
+                "cursor": cursor,
+                "limit": limit,
+                "next_cursor": (cursor + limit) if (cursor + limit) < total else None,
+            }
+        elif section == "volatile_params":
+            payload = {
+                "section": "volatile_params",
+                "volatile_params": list(bp.volatile_params.volatile_params),
+                "volatile_json_paths": list(bp.volatile_params.volatile_json_paths),
+                "volatile_headers": list(bp.volatile_params.volatile_headers),
+                "token_sort_params": list(bp.volatile_params.token_sort_params),
+            }
+        elif section == "design_tokens":
+            payload = {
+                "section": "design_tokens",
+                "palette": list(bp.design_tokens.palette[:30]),
+                "fonts": list(bp.design_tokens.fonts[:20]),
+                "spacing": list(bp.design_tokens.spacing[:20]),
+                "landmarks": dict(list(bp.design_tokens.landmarks.items())[:20]),
+            }
+        else:  # section == "openapi"
+            if bp.openapi is None:
+                payload = {"section": "openapi", "present": False}
+            else:
+                total = len(bp.openapi.operations)
+                sliced_ops = bp.openapi.operations[cursor : cursor + limit]
+                compact_ops = [
+                    {
+                        k: op[k]
+                        for k in ("method", "path", "operationId", "summary")
+                        if k in op
+                    }
+                    if isinstance(op, dict)
+                    else op
+                    for op in sliced_ops
+                ]
+                payload = {
+                    "section": "openapi",
+                    "present": True,
+                    "title": bp.openapi.title,
+                    "version": bp.openapi.version,
+                    "servers": list(bp.openapi.servers[:10]),
+                    "schema_names": sorted(bp.openapi.schemas.keys())[:50],
+                    "operations": compact_ops,
+                    "total": total,
+                    "cursor": cursor,
+                    "limit": limit,
+                    "next_cursor": (cursor + limit) if (cursor + limit) < total else None,
+                }
+        return _ok(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    @tool(
+        "save_route_aliases",
+        "Validate and persist declarative HTTP route aliases to either replay/manifest.json "
+        "write_overlay (Hybrid worlds) or site_routes.json (simulated/clone worlds). Rejects "
+        "unknown handlers and /healthz or POST /api/{tool} collisions before writing.",
+        schema(
+            {
+                "routes": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["auto", "write_overlay", "site_routes"],
+                },
+            },
+            ["routes"],
+        ),
+    )
+    async def save_route_aliases(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal site_saved
+        from ..json_file import write_json_atomic
+        from ..releases import REPLAY, SITE_ROUTES
+        from ..url_gym.route_aliases import RouteAliasError, parse_route_aliases
+
+        raw_routes = args.get("routes")
+        if not isinstance(raw_routes, list):
+            return _err(
+                "route_aliases_invalid: routes must be a list of route alias objects"
+            )
+        raw_target = args.get("target")
+        target = "auto" if raw_target is None else str(raw_target).strip().lower()
+        if target not in _ROUTE_ALIAS_TARGETS:
+            return _err(
+                f"route_aliases_invalid: unsupported target {raw_target!r}; "
+                "expected 'auto', 'write_overlay', or 'site_routes'"
+            )
+
+        known_tools = set(world.handlers) | set(site_handler_specs)
+        try:
+            table = parse_route_aliases(raw_routes, known_tools=known_tools)
+        except RouteAliasError as exc:
+            return _err(f"route_aliases_invalid: {exc}")
+
+        serialized_routes = [_serialize_route_alias(alias) for alias in table.routes]
+        replay_dir = destination / REPLAY
+        replay_manifest_path = replay_dir / "manifest.json"
+        use_write_overlay = target == "write_overlay" or (
+            target == "auto" and replay_manifest_path.is_file()
+        )
+        if use_write_overlay:
+            if replay_dir.is_symlink() or replay_manifest_path.is_symlink():
+                return _err(
+                    "replay_manifest_invalid: replay/manifest.json must not be a symlink"
+                )
+            if not replay_manifest_path.is_file():
+                return _err(
+                    "replay_manifest_missing: replay/manifest.json not found"
+                )
+            try:
+                doc = json.loads(replay_manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return _err(
+                    f"replay_manifest_invalid: could not parse replay/manifest.json: {exc}"
+                )
+            if not isinstance(doc, dict):
+                return _err(
+                    "replay_manifest_invalid: replay/manifest.json must be a JSON object"
+                )
+            doc["write_overlay"] = serialized_routes
+            write_json_atomic(replay_manifest_path, doc, sort_keys=False)
+            site_saved = False
+            return _ok(
+                f"Saved {len(table.routes)} route alias(es) to replay/manifest.json "
+                "write_overlay. Call save_site to verify."
+            )
+
+        routes_path = destination / SITE_ROUTES
+        if routes_path.is_symlink():
+            return _err("route_aliases_invalid: site_routes.json must not be a symlink")
+        write_json_atomic(routes_path, {"routes": serialized_routes}, sort_keys=True)
+        site_saved = False
+        return _ok(
+            f"Saved {len(table.routes)} route alias(es) to {SITE_ROUTES}. "
+            "Call save_site to verify."
+        )
+
+    @tool(
         "save_site",
         "Validate site.json and every static asset under site/ against the world's handlers.",
         schema({}, []),
@@ -3110,10 +3670,12 @@ def world_tools(
         nonlocal site_saved
         from ..releases import (
             REPLAY,
+            SITE_ROUTES,
             ReleaseError,
             ToolDefinition,
             _check_replay,
             _check_site,
+            _check_site_routes,
             load_site_manifest,
         )
 
@@ -3147,6 +3709,7 @@ def world_tools(
         ):
             try:
                 _check_replay(destination)
+                _check_site_routes(destination, tools)
             except ReleaseError as exc:
                 site_saved = False
                 return _err(f"{exc.code}: {exc}")
@@ -3155,6 +3718,14 @@ def world_tools(
                 f"Replay site {manifest.name!r} ({manifest.host}) passed validation "
                 f"against replay archive and {len(tools)} world handler(s)."
             )
+        if (destination / SITE_ROUTES).is_file() or (
+            destination / REPLAY / "manifest.json"
+        ).is_file():
+            try:
+                _check_site_routes(destination, tools)
+            except ReleaseError as exc:
+                site_saved = False
+                return _err(f"{exc.code}: {exc}")
         index_html_path = destination / "site" / "index.html"
         if index_html_path.is_file():
             from ..cua_site_builder import (
@@ -3595,7 +4166,14 @@ def world_tools(
             check_world,
             save_world,
             *(
-                (write_site_handler, scaffold_site_tool, write_site_file, save_site)
+                (
+                    write_site_handler,
+                    scaffold_site_tool,
+                    write_site_file,
+                    save_site,
+                    inspect_blueprint,
+                    save_route_aliases,
+                )
                 if expose_site_tools
                 else ()
             ),
@@ -3648,4 +4226,6 @@ SITE_TOOL_NAMES = (
     "scaffold_site",
     "write_site_file",
     "save_site",
+    "inspect_blueprint",
+    "save_route_aliases",
 )

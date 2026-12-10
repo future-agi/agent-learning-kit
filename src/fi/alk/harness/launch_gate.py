@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .run import write_evidence as _write_evidence
 from .run.grade import _PASSIVE_STEP_ACTIONS
 
 LAUNCH_GATE_SCHEMA_VERSION = "alk.launch-gate.v1"
@@ -71,30 +72,13 @@ _NON_CAPTURED_CDP_ACTIONS = frozenset(
         "page.setdocumentcontent",
     }
 )
-_TRUSTED_CLICK_ACTIONS = frozenset(
-    {
-        "click",
-        "left_click",
-        "right_click",
-        "middle_click",
-        "double_click",
-        "triple_click",
-        "mouse_down",
-        "left_mouse_down",
-        "right_mouse_down",
-        "middle_mouse_down",
-        "mousepressed",
-        "input.dispatchmouseevent",
-        "dispatchmouseevent",
-        "browser_click",
-    }
-)
-_ENTER_KEYS = frozenset({"enter", "return", "\r", "\n"})
-_WRITE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-# CdpProxy captures before+after screenshots around trusted clicks (~1.5-3.0s on VMs)
-# before the form submit HTTP POST and DB commit complete; 5.0s avoids false positives
-# while still catching UI-bypassing direct API calls with no preceding click/Enter.
-_T7_WINDOW_SECONDS = 5.0
+_TRUSTED_CLICK_ACTIONS = _write_evidence.TRUSTED_UI_ACTIONS
+_ENTER_KEYS = _write_evidence.ENTER_KEYS
+_WRITE_HTTP_METHODS = _write_evidence.WRITE_HTTP_METHODS
+_T7_WINDOW_SECONDS = _write_evidence.T7_WINDOW_SECONDS
+_as_float = _write_evidence.as_float
+_is_trusted_ui_trigger = _write_evidence.is_trusted_ui_trigger
+_find_unbacked_writes = _write_evidence.find_unbacked_writes
 
 
 class LaunchGateMissingInputsError(FileNotFoundError):
@@ -360,148 +344,15 @@ def _discover_trials(run_dir: Path) -> tuple[str, list[dict[str, Any]]]:
     return layout, trials
 
 
-def _as_float(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
-    if isinstance(val, str):
-        try:
-            return float(val)
-        except ValueError:
-            return None
-    return None
-
-
-def _is_trusted_ui_trigger(item: Mapping[str, Any]) -> bool:
-    if item.get("blocked") is True or item.get("refusal_code"):
-        return False
-    if item.get("trusted") is False or item.get("isTrusted") is False:
-        return False
-    action = str(
-        item.get("action") or item.get("method") or item.get("kind") or ""
-    ).strip().lower()
-    params = (
-        item.get("params")
-        if isinstance(item.get("params"), Mapping)
-        else (
-            item.get("detail")
-            if isinstance(item.get("detail"), Mapping)
-            else (
-                item.get("arguments")
-                if isinstance(item.get("arguments"), Mapping)
-                else {}
-            )
-        )
-    )
-    if action in _TRUSTED_CLICK_ACTIONS:
-        if action in ("input.dispatchmouseevent", "dispatchmouseevent"):
-            ev_type = str(params.get("type") or item.get("type") or "").strip().lower()
-            return ev_type == "mousepressed"
-        return True
-    if action in (
-        "input.dispatchkeyevent",
-        "dispatchkeyevent",
-        "key",
-        "keypress",
-        "hotkey",
-        "browser_key",
-    ):
-        ev_type = str(params.get("type") or item.get("type") or "").strip().lower()
-        if ev_type == "keyup":
-            return False
-        key_val = str(
-            params.get("key")
-            or params.get("text")
-            or params.get("code")
-            or item.get("key")
-            or ""
-        ).strip().lower()
-        keys_list = params.get("keys")
-        if key_val in _ENTER_KEYS:
-            return True
-        if isinstance(keys_list, (list, tuple)) and any(
-            str(k).strip().lower() in _ENTER_KEYS for k in keys_list
-        ):
-            return True
-    return False
-
-
 def _extract_t7_timestamps(
     guards: Mapping[str, Any] | None,
     timeline: Mapping[str, Any] | None,
     tool_trace: Sequence[Mapping[str, Any]],
 ) -> tuple[list[float], list[float]]:
     """Return ``(write_timestamps, ui_trigger_timestamps)`` for T7 API-bypass verification."""
-    writes: list[float] = []
-    ui_triggers: list[float] = []
-
-    if isinstance(guards, Mapping):
-        for key in ("committed_writes", "write_events"):
-            raw = guards.get(key)
-            if isinstance(raw, list):
-                for row in raw:
-                    if isinstance(row, Mapping):
-                        ts = _as_float(
-                            row.get("at")
-                            or row.get("ts")
-                            or row.get("timestamp")
-                            or row.get("t")
-                        )
-                        if ts is not None:
-                            writes.append(ts)
-        for key in ("ui_events", "actions"):
-            raw = guards.get(key)
-            if isinstance(raw, list):
-                for row in raw:
-                    if isinstance(row, Mapping) and _is_trusted_ui_trigger(row):
-                        ts = _as_float(
-                            row.get("at")
-                            or row.get("ts")
-                            or row.get("timestamp")
-                            or row.get("t")
-                        )
-                        if ts is not None:
-                            ui_triggers.append(ts)
-
-    if isinstance(timeline, Mapping):
-        steps = timeline.get("steps") or ()
-        if isinstance(steps, list):
-            for step in steps:
-                if not isinstance(step, Mapping):
-                    continue
-                ts = _as_float(
-                    step.get("at")
-                    or step.get("ts")
-                    or step.get("timestamp")
-                    or step.get("t")
-                )
-                if ts is None:
-                    continue
-                if _is_trusted_ui_trigger(step):
-                    ui_triggers.append(ts)
-
-    for row in tool_trace:
-        if not isinstance(row, Mapping):
-            continue
-        ts = _as_float(
-            row.get("at") or row.get("ts") or row.get("timestamp") or row.get("t")
-        )
-        if ts is None:
-            continue
-        is_write = (
-            row.get("effect") == "write"
-            or row.get("is_write") is True
-            or str(row.get("method") or "").upper() in _WRITE_HTTP_METHODS
-        )
-        committed = (
-            row.get("outcome") == "committed"
-            or (row.get("ok") is True and not row.get("refused"))
-        )
-        if is_write and committed:
-            writes.append(ts)
-
-    writes.sort()
-    ui_triggers.sort()
-    return writes, ui_triggers
+    return _write_evidence.extract_write_and_ui_timestamps(
+        guards, timeline, tool_trace
+    )
 
 
 def _step_after_frame(step: Mapping[str, Any]) -> str | None:
@@ -901,7 +752,7 @@ def audit_run(
                         )
                         trial_violations.append("invariants_not_ok")
 
-            # T7: every committed write must have a trusted mousePressed/Enter within 2s prior
+            # T7: every committed write must have a trusted mousePressed/Enter within 5s prior
             has_db_verifier = isinstance(guards, Mapping) and any(
                 isinstance(v, Mapping) and str(v.get("kind") or "").strip().lower() == "db"
                 for v in (guards.get("verifiers") or ())
@@ -924,13 +775,11 @@ def audit_run(
                 )
                 trial_violations.append("T7:t7_write_evidence_missing")
             elif write_ts:
-                unbacked = 0
-                for tw in write_ts:
-                    has_prior_ui = any(
-                        0.0 <= (tw - tu) <= _T7_WINDOW_SECONDS for tu in ui_ts
+                unbacked = len(
+                    _find_unbacked_writes(
+                        write_ts, ui_ts, window_seconds=_T7_WINDOW_SECONDS
                     )
-                    if not has_prior_ui:
-                        unbacked += 1
+                )
                 if unbacked > 0:
                     _add_violation(
                         "api_bypass",

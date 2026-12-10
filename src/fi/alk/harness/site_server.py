@@ -28,6 +28,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import anyio
 import psycopg
@@ -366,6 +367,46 @@ def _known_world_tools(world: WorldTools) -> set[str]:
     return names
 
 
+def _normalize_request_origin(raw: str | None) -> str | None:
+    """Normalize ``X-ALK-Original-Host`` to lowercase host[:non-default-port]."""
+    if not raw:
+        return None
+    text = raw.strip().lower()
+    if not text:
+        return None
+    scheme = ""
+    if "://" in text:
+        parsed = urlsplit(text)
+        if (
+            parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return text
+        scheme = parsed.scheme
+        host_port = parsed.netloc
+    else:
+        host_port = text
+
+    if ":" in host_port and not host_port.endswith("]"):
+        host, port_str = host_port.rsplit(":", 1)
+        host = host.rstrip(".")
+        if port_str.isdigit():
+            port = int(port_str)
+            if (
+                (scheme == "http" and port == 80)
+                or (scheme == "https" and port == 443)
+                or (not scheme and port in (80, 443))
+            ):
+                return host or None
+            return f"{host}:{port}" if host else None
+        return f"{host}:{port_str}" if host else None
+    host = host_port.rstrip(".")
+    return host or None
+
+
 def build_app(
     world: WorldTools,
     *,
@@ -405,6 +446,16 @@ def build_app(
         replay_state = None
 
     known_world_tools = _known_world_tools(world)
+    resolved_aliases = aliases
+    if (
+        replay is not None
+        and resolved_aliases is None
+        and replay.manifest.get("write_overlay")
+    ):
+        resolved_aliases = parse_route_aliases(
+            replay.manifest["write_overlay"],
+            known_tools=known_world_tools,
+        )
     expected_key_bytes = site_key.encode("utf-8")
 
     async def _check_site_key(request: Request) -> JSONResponse | None:
@@ -423,6 +474,16 @@ def build_app(
         )
 
     async def _dispatch_route_alias(
+        request: Request,
+        alias: RouteAlias,
+        path_params: Mapping[str, str],
+    ) -> Response:
+        response = await _dispatch_route_alias_inner(request, alias, path_params)
+        if replay is not None:
+            response.headers["cache-control"] = CACHE_CONTROL_HEADER
+        return response
+
+    async def _dispatch_route_alias_inner(
         request: Request,
         alias: RouteAlias,
         path_params: Mapping[str, str],
@@ -504,6 +565,13 @@ def build_app(
                     status_code=alias.status_ok,
                 )
             return JSONResponse(outcome.result, status_code=alias.status_ok)
+        if outcome.status == "refused":
+            if isinstance(outcome.result, Mapping) and outcome.result:
+                return JSONResponse(dict(outcome.result), status_code=422)
+            return JSONResponse(
+                {"ok": False, "error": outcome.error or "refused"},
+                status_code=422,
+            )
         status_code = _ERROR_STATUS.get(outcome.status, 500)
         return JSONResponse(
             {"ok": False, "error": outcome.error or outcome.status},
@@ -511,10 +579,10 @@ def build_app(
         )
 
     def _match_alias(request: Request) -> tuple[RouteAlias, dict[str, str]] | None:
-        if aliases is None:
+        if resolved_aliases is None:
             return None
-        origin = (request.headers.get(ORIGINAL_HOST_HEADER) or "").strip() or None
-        return aliases.match(request.method, origin, request.url.path)
+        origin = _normalize_request_origin(request.headers.get(ORIGINAL_HOST_HEADER))
+        return resolved_aliases.match(request.method, origin, request.url.path)
 
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse({"ok": True})
@@ -619,7 +687,11 @@ def build_app(
         try:
             yield
         finally:
-            await anyio.to_thread.run_sync(world.close)
+            try:
+                if replay_state is not None:
+                    await anyio.to_thread.run_sync(replay_state.close)
+            finally:
+                await anyio.to_thread.run_sync(world.close)
 
     catch_all_methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     app = Starlette(
@@ -668,10 +740,6 @@ def main() -> None:
     if routes_path.is_file():
         raw_routes = json.loads(routes_path.read_text(encoding="utf-8"))
         aliases = parse_route_aliases(raw_routes, known_tools=known_tools)
-    elif replay is not None and replay.manifest.get("write_overlay"):
-        aliases = parse_route_aliases(
-            replay.manifest["write_overlay"], known_tools=known_tools
-        )
 
     try:
         uvicorn.run(

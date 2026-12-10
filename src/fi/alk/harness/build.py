@@ -179,6 +179,57 @@ def environment_turns_for(
     return min(budget, limit)
 
 
+def _is_hybrid_overlay_world(contract: AgentContract, destination: Path) -> bool:
+    """Whether ``destination`` / ``contract`` represents a URL-to-Gym Hybrid overlay build."""
+    import json
+
+    has_replay_manifest = (destination / "replay" / "manifest.json").is_file()
+    has_blueprint = any(
+        candidate.is_file()
+        for candidate in (
+            destination / "blueprint" / "blueprint.json",
+            destination.parent / "blueprint" / "blueprint.json",
+            destination.parent / "generic-harness" / "blueprint" / "blueprint.json",
+        )
+    )
+    url_gym = (
+        contract.base_environment.get("url_gym")
+        if isinstance(contract.base_environment, dict)
+        else None
+    )
+    track = (
+        str(url_gym.get("track") or "").strip().lower()
+        if isinstance(url_gym, dict)
+        else ""
+    )
+    if track == "hybrid":
+        return True
+    if track == "replay":
+        return False
+    if has_replay_manifest:
+        return True
+    if has_blueprint:
+        site_manifest_path = destination / "site.json"
+        if site_manifest_path.is_file():
+            try:
+                raw_site = json.loads(site_manifest_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw_site, dict)
+                    and str(raw_site.get("kind") or "").strip().lower() == "replay"
+                ):
+                    return True
+            except (OSError, ValueError):
+                pass
+        surface = getattr(contract, "surface", None)
+        if surface is not None and any(
+            str(getattr(site, "mode", "") or "").strip().lower() in ("replay", "hybrid")
+            or "hybrid" in str(getattr(site, "purpose", "") or "").lower()
+            for site in (getattr(surface, "sites", None) or ())
+        ):
+            return True
+    return False
+
+
 def open_stage(
     contract: AgentContract,
     *,
@@ -338,6 +389,25 @@ def open_stage(
             "empty placeholders). Remember: site_server ONLY accepts POST /api/<tool> with JSON "
             'body and returns {"ok": true, "result": <handler_dict>} (always unwrap data.result, '
             "never use GET /api/<tool>). Call save_site before save_world."
+        )
+    if _is_hybrid_overlay_world(contract, destination):
+        environment_note += (
+            "\n\n## URL-to-Gym Hybrid Overlay World\n\n"
+            "This environment serves the captured site from `replay/` with a Postgres-backed "
+            "write overlay for mutating routes and read-after-write GET routes. Follow these steps:\n"
+            "1. Use `inspect_blueprint` (`summary`, `endpoints`, `mutations`, `exchanges`, `flows`) "
+            "to inspect captured mutation endpoints, `overlay_reads`, and exact captured JSON "
+            "response shapes without guessing.\n"
+            "2. Call `create_schema` ONLY for entities touched by the overlay (e.g. cart, order, "
+            "booking) and `seed` scrubbed catalog rows extracted from captured JSON so SKUs, IDs, "
+            "and prices match the replayed UI.\n"
+            "3. Call `write_site_handler` for every mutation endpoint AND every `overlay_reads` "
+            "GET endpoint (so read-after-write reflects Postgres state instead of stale replay), "
+            'returning the exact captured JSON response key shape (`response="tool_result"`).\n'
+            "4. Call `save_route_aliases` to bind each overlay route to its handler in "
+            "`replay/manifest.json` `write_overlay` (excluding CSRF/session headers from `args`), "
+            "then call `save_site` and `save_world`.\n"
+            "5. Hybrid scenarios must use `browser_*` actions only — never direct site tool calls."
         )
     if contract.environment_needs:
         from .scenario_tools import _contract_has_cua_surface, _service_tools
