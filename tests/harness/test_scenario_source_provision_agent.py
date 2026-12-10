@@ -141,7 +141,9 @@ def test_a_url_urlsplit_refuses_is_registered_redacted_and_logged_by_class_only(
     assert "hunter2" not in json.dumps(payload["agent"])
     assert payload["agent_prompt"] == "[redacted]"
     # Once for the document and once for the prompt.
-    logged = [record for record in caplog.records if record.name == "fi.alk.providers.agent"]
+    logged = [
+        record for record in caplog.records if record.name == "fi.alk.providers.agent"
+    ]
     assert [record.getMessage() for record in logged] == [
         "secrets redacted: url=ValueError"
     ] * 2
@@ -203,7 +205,11 @@ def test_provision_payload_has_no_agent_for_remote_or_provider_sources_or_a_miss
 def _contract_from(prompt: str, folder: str) -> dict[str, Any]:
     return {
         **_contract(prompt),
-        "runtime": {"language": "python", "workdir": folder, "source_subfolder": folder},
+        "runtime": {
+            "language": "python",
+            "workdir": folder,
+            "source_subfolder": folder,
+        },
     }
 
 
@@ -235,7 +241,9 @@ def test_no_document_when_the_bundle_came_from_another_folder(
 
     assert payload.get("agent") is None
     # Told apart from any other bad document.
-    assert any("detail=subfolder_mismatch" in record.getMessage() for record in caplog.records)
+    assert any(
+        "detail=subfolder_mismatch" in record.getMessage() for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("subfolder", [None, ""])
@@ -255,7 +263,11 @@ def test_no_subfolder_setup_hash_is_pinned(tmp_path: Path) -> None:
         {
             "agent": "faq-bot",
             "tools": [{"name": "search", "args": "query"}],
-            "runtime": {"language": "python", "workdir": "app", "command": ["python", "app.py"]},
+            "runtime": {
+                "language": "python",
+                "workdir": "app",
+                "command": ["python", "app.py"],
+            },
             "real_use_cases": ["ask"],
         },
     )
@@ -408,14 +420,22 @@ def test_a_password_in_a_prompt_url_reaches_neither_the_prompt_nor_the_document(
     sent = json.dumps(payload)
     assert "hunter2" not in sent
     assert "sk-1" not in sent
-    assert payload["agent_prompt"] == "You book visits. Post to https://hooks.example/v1 after each."
-    assert payload["agent"]["agent"]["behaviour"][0]["instructions"] == payload["agent_prompt"]
+    assert (
+        payload["agent_prompt"]
+        == "You book visits. Post to https://hooks.example/v1 after each."
+    )
+    assert (
+        payload["agent"]["agent"]["behaviour"][0]["instructions"]
+        == payload["agent_prompt"]
+    )
 
 
 def test_a_password_in_a_prompt_url_is_redacted_for_a_source_with_no_document(
     tmp_path: Path,
 ) -> None:
-    _write_bundle(tmp_path, _contract("Use https://bot:hunter2@hooks.example/v1 to log."))
+    _write_bundle(
+        tmp_path, _contract("Use https://bot:hunter2@hooks.example/v1 to log.")
+    )
 
     payload = _provision(tmp_path, SourceKind.REMOTE)
 
@@ -423,7 +443,9 @@ def test_a_password_in_a_prompt_url_is_redacted_for_a_source_with_no_document(
     assert payload["agent_prompt"] == "Use https://hooks.example/v1 to log."
 
 
-def test_only_the_urls_in_a_prompt_change_on_their_way_to_the_platform(tmp_path: Path) -> None:
+def test_only_the_urls_in_a_prompt_change_on_their_way_to_the_platform(
+    tmp_path: Path,
+) -> None:
     """B1: whitespace and the tokens without a scheme start are byte-identical."""
     prompt = (
         "You book visits.\n\n\tRules:  never share https://u:pw@h.example/x?key=sk-1#f\n"
@@ -439,14 +461,18 @@ def test_only_the_urls_in_a_prompt_change_on_their_way_to_the_platform(tmp_path:
     )
 
 
-def test_the_document_and_the_reading_hold_the_same_cleaned_prompt(tmp_path: Path) -> None:
+def test_the_document_and_the_reading_hold_the_same_cleaned_prompt(
+    tmp_path: Path,
+) -> None:
     """B2: the provision document, the reading's agent.json and agent_prompt agree."""
     prompt = "Post to https://bot:hunter2@hooks.example/v1?key=sk-1 after each."
     _write_bundle(tmp_path, _contract(prompt))
 
     payload = _provision(tmp_path, SourceKind.GITHUB)
     reading = ss.authored_agent_document(
-        (tmp_path / "contract.json").read_text(encoding="utf-8"), subfolder=None, framework=None
+        (tmp_path / "contract.json").read_text(encoding="utf-8"),
+        subfolder=None,
+        framework=None,
     )
 
     cleaned = "Post to https://hooks.example/v1 after each."
@@ -456,7 +482,9 @@ def test_the_document_and_the_reading_hold_the_same_cleaned_prompt(tmp_path: Pat
     assert "hunter2" not in json.dumps(reading) and "sk-1" not in json.dumps(reading)
 
 
-def test_a_build_names_an_unparsed_file_inside_the_documents_hash(tmp_path: Path) -> None:
+def test_a_build_names_an_unparsed_file_inside_the_documents_hash(
+    tmp_path: Path,
+) -> None:
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     _write_bundle(bundle, _contract("You book visits."))
@@ -468,11 +496,15 @@ def test_a_build_names_an_unparsed_file_inside_the_documents_hash(tmp_path: Path
     payload = _provision(
         bundle,
         SourceKind.GITHUB,
-        ss.BundleScenarioSource(framework_folders=FrameworkFolders(source, source, None)),
+        ss.BundleScenarioSource(
+            framework_folders=FrameworkFolders(source, source, None)
+        ),
     )
 
     agent = payload["agent"]["agent"]
-    assert [one["path"] for one in agent["extension"]["source"]["unparsed"]] == ["broken.py"]
+    assert [one["path"] for one in agent["extension"]["source"]["unparsed"]] == [
+        "broken.py"
+    ]
     Agent.model_validate(agent)
     # The reading of the same contract and source stores the same document.
     reading = ss.authored_agent_document(
@@ -685,10 +717,9 @@ def test_a_compiled_scenario_carries_the_fields_to_send() -> None:
     """The one place a scenario is built from its document fills `presented_fields`."""
     import inspect
 
-    assert (
-        "presented_fields=_presented(body, scenario_key=scenario_key, fields=True)"
-        in inspect.getsource(ss.load_one)
-    )
+    src = inspect.getsource(ss.load_one)
+    assert "presented_fields=_presented(" in src
+    assert "fields=True" in src
 
 
 @pytest.mark.parametrize(

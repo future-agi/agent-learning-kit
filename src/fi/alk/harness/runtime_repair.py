@@ -129,7 +129,7 @@ class RuntimeRepairMode(str, Enum):
 
 
 def _strip_runner_prefix(command: list[str]) -> list[str]:
-    if command and command[0] in {"uv", "poetry"} and command[1:2] == ["run"]:
+    if command and Path(command[0]).name in {"uv", "poetry"} and command[1:2] == ["run"]:
         command = command[2:]
         while command and command[0] in _SAFE_RUNNER_FLAGS:
             command = command[1:]
@@ -464,43 +464,120 @@ def _process_logs(guidance: str) -> str | None:
 
 
 def _explicit_dependency_candidate(
-    source_root: Path, contract: AgentContract, guidance: str
+    source_root: Path,
+    contract: AgentContract,
+    guidance: str,
+    diagnostics: tuple[HarnessDiagnostic, ...] = (),
 ) -> RuntimePlanPatch | None:
-    """Try one source-backed extra named explicitly by the failing target process."""
+    """Try one source-backed extra named explicitly by the failing target process or its error response."""
+    from packaging.requirements import InvalidRequirement, Requirement
     from packaging.utils import canonicalize_name
 
-    logs = _process_logs(guidance)
-    if logs is None or contract.runtime is None:
+    if contract.runtime is None:
         return None
-    hints = {
+    target_logs = _process_logs(guidance) or ""
+    diagnostic_messages = [
+        item.redacted_message
+        for item in diagnostics
+        if item.code == "chat_ingress_failed" and item.redacted_message
+    ]
+    diagnostic_text = "\n".join(diagnostic_messages)
+    sources = [text for text in (target_logs, diagnostic_text) if text]
+    if not sources:
+        return None
+    evidence_text = "\n".join(sources)
+    installs = {
         (canonicalize_name(package), canonicalize_name(extra))
         for package, extra in re.findall(
             r"\binstall\s+[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*)\[([A-Za-z0-9][A-Za-z0-9_.-]*)\]",
-            logs,
+            evidence_text,
             re.I,
         )
     }
-    if len(hints) != 1:
+    module_source = (
+        diagnostic_text
+        if re.search(r"\bNo module named\b", diagnostic_text)
+        else target_logs
+    )
+    modules = {
+        canonicalize_name(mod.split(".", 1)[0])
+        for mod in re.findall(
+            r"\bNo module named ['\"]([A-Za-z_][A-Za-z0-9_.]*)['\"]",
+            module_source,
+        )
+    }
+    if (not installs and not modules) or len(installs) > 1 or len(modules) > 1:
         return None
-    package, extra = next(iter(hints))
-    matches = []
+
+    manifest_groups: list[tuple[Path, str, str | None, list[Requirement]]] = []
     for manifest, metadata in _source_project_manifests(source_root, contract.runtime):
         name = metadata.get("name")
+        project_name = canonicalize_name(name) if isinstance(name, str) and name.strip() else None
         groups = metadata.get("optional-dependencies", {})
-        if not isinstance(name, str) or canonicalize_name(name) != package:
-            continue
         if not isinstance(groups, dict):
             continue
-        matches.extend(
-            (manifest, group)
-            for group in groups
-            if isinstance(group, str) and canonicalize_name(group) == extra
-        )
-    if len(matches) != 1 or extra in {
+        for group, raw_reqs in groups.items():
+            if not isinstance(group, str):
+                continue
+            parsed_reqs: list[Requirement] = []
+            if isinstance(raw_reqs, list):
+                for raw_req in raw_reqs:
+                    if not isinstance(raw_req, str):
+                        continue
+                    try:
+                        parsed_reqs.append(Requirement(raw_req))
+                    except InvalidRequirement:
+                        continue
+            manifest_groups.append((manifest, group, project_name, parsed_reqs))
+
+    picked_install: tuple[Path, str] | None = None
+    if installs:
+        package, extra = next(iter(installs))
+        exact_install: list[tuple[Path, str]] = []
+        inferred_install: list[tuple[Path, str]] = []
+        for manifest, group, project_name, parsed_reqs in manifest_groups:
+            if project_name == package and canonicalize_name(group) == extra:
+                exact_install.append((manifest, group))
+            elif any(
+                canonicalize_name(req.name) == package
+                and extra in {canonicalize_name(req_extra) for req_extra in req.extras}
+                for req in parsed_reqs
+            ):
+                inferred_install.append((manifest, group))
+        candidates = exact_install or inferred_install
+        if len(candidates) != 1:
+            return None
+        picked_install = candidates[0]
+
+    picked_module: tuple[Path, str] | None = None
+    if modules:
+        mod = next(iter(modules))
+        exact_module: list[tuple[Path, str]] = []
+        inferred_module: list[tuple[Path, str]] = []
+        for manifest, group, _project_name, parsed_reqs in manifest_groups:
+            if canonicalize_name(group) == mod:
+                exact_module.append((manifest, group))
+            elif any(
+                canonicalize_name(req.name) == mod
+                or mod in {canonicalize_name(req_extra) for req_extra in req.extras}
+                for req in parsed_reqs
+            ):
+                inferred_module.append((manifest, group))
+        candidates = exact_module or inferred_module
+        if len(candidates) != 1:
+            return None
+        picked_module = candidates[0]
+
+    if picked_install is not None and picked_module is not None and picked_install != picked_module:
+        return None
+    chosen = picked_install or picked_module
+    if chosen is None:
+        return None
+    manifest, group = chosen
+    if canonicalize_name(group) in {
         canonicalize_name(item) for item in contract.runtime.extras
     }:
         return None
-    manifest, group = matches[0]
     patch = RuntimePlanPatch(
         base_contract_hash=_contract_hash(contract),
         runtime=contract.runtime.model_copy(
@@ -1566,12 +1643,51 @@ def _validate_ingress_command(root, runtime, evidence_files):
                  Path(*parts) / "__init__.py")
         return any((base / path).resolve() in evidence for base in import_roots for path in paths)
 
+    def uvicorn_target(args):
+        idx = 0
+        while idx < len(args):
+            token = args[idx]
+            if token.startswith("-"):
+                flag, has_eq, _ = token.partition("=")
+                if not has_eq and flag not in {"--factory", "--reload", "--proxy-headers", "--no-proxy-headers", "--access-log", "--no-access-log"}:
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            return token if ":" in token else None
+        return None
+
     if launcher.startswith("python"):
         valid = len(command) >= 3 and command[1] == "-m" and module(command[2])
+        valid = valid or (
+            len(command) >= 5
+            and command[1:4] == ["-m", "streamlit", "run"]
+            and script(command[4])
+        )
+        valid = valid or (
+            len(command) >= 4
+            and command[1:3] == ["-m", "uvicorn"]
+            and bool(target := uvicorn_target(command[3:]))
+            and module(target)
+        )
         valid = valid or (len(command) >= 2 and not command[1].startswith("-") and script(command[1]))
+    elif launcher == "streamlit":
+        valid = len(command) >= 3 and command[1] == "run" and script(command[2])
+    elif launcher == "uvicorn":
+        target = uvicorn_target(command[1:])
+        valid = bool(target and module(target))
     elif launcher in {"node", "bun"}:
         index = 2 if command[1:2] == ["run"] else 1
         valid = len(command) > index and script(command[index])
+    elif launcher == "npx":
+        idx = 1
+        while idx < len(command) and command[idx] in {"--no-install", "--no"}:
+            idx += 1
+        valid = (
+            len(command) > idx + 1
+            and command[idx] == "tsx"
+            and script(command[idx + 1])
+        )
     else:
         valid = script(command[0])
     if valid:
@@ -1603,6 +1719,103 @@ def _validate_ingress_command(root, runtime, evidence_files):
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
+_STANDARD_LLM_PROVIDER_ENV_VARS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_MODEL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "DEEPSEEK_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+        "COHERE_API_KEY",
+        "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY",
+        "XAI_API_KEY",
+        "LITELLM_API_KEY",
+        "MODEL_API_KEY",
+        "LLM_API_KEY",
+    }
+)
+_VALID_PROCESS_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+_LOCAL_EDITABLE_INSTALL_RE = re.compile(
+    r"^(?:uv\s+pip|pip3?|python3?\s+-m\s+pip)\s+install\s+(?:-e\s+\.|--editable\s+\.|\.)(?:\[[\w,.-]+\])?$"
+)
+
+
+def _is_allowed_required_env_addition(
+    before: dict[str, list[str]],
+    after: dict[str, list[str]],
+    available_secret_aliases: frozenset[str],
+) -> bool:
+    """Allow additive required_environment entries for declared secrets or standard LLM provider env vars."""
+    if before == after:
+        return True
+    for proc, vars_before in before.items():
+        if proc not in after or not set(vars_before) <= set(after[proc]):
+            return False
+    allowed_vars = available_secret_aliases | _STANDARD_LLM_PROVIDER_ENV_VARS
+    for proc, vars_after in after.items():
+        if not _VALID_PROCESS_NAME.fullmatch(proc):
+            return False
+        added = set(vars_after) - set(before.get(proc, ()))
+        if any(var not in allowed_vars for var in added):
+            return False
+    return True
+
+
+def _is_allowed_ingress_install(before: str, after: str) -> bool:
+    if before == after:
+        return True
+    normalized = " ".join(after.strip().split())
+    return bool(_LOCAL_EDITABLE_INSTALL_RE.fullmatch(normalized))
+
+
+def _is_allowed_ingress_extras(root: Path, original: Runtime, runtime: Runtime) -> bool:
+    if original.extras == runtime.extras:
+        return True
+    from packaging.utils import canonicalize_name
+
+    from .generated_runtime import (
+        _context_excludes,
+        python_workspace_root,
+        select_python_extras,
+    )
+
+    before_names = {canonicalize_name(name) for name in original.extras}
+    after_names = {canonicalize_name(name) for name in runtime.extras}
+    if not (before_names <= after_names):
+        return False
+    dependency_root = _dependency_root(root, runtime)
+    if dependency_root is None:
+        return False
+    try:
+        workspace_root = python_workspace_root(root, dependency_root)
+        prefix = dependency_root.relative_to(workspace_root)
+        select_python_extras(
+            workspace_root,
+            runtime.extras,
+            context_excludes=tuple(
+                (prefix / path).as_posix()
+                for path in _context_excludes(
+                    dependency_root, runtime, "pyproject.toml", runtime.command
+                )
+            ),
+        )
+    except Exception:  # noqa: BLE001 - reject any unselectable or undeclared extra
+        return False
+    return True
+
+
 _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
     {
         "kind",
@@ -1613,18 +1826,56 @@ _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
         "request_template",
         "response_path",
         "model",
+        "entrypoint",
+        "mcp_tool",
+        "mcp_arg_name",
         "command_input",
     }
 )
 
 
-def _validate_ingress_repair(root, contract, runtime, evidence_files):
+def _validate_ingress_repair(
+    root,
+    contract,
+    runtime,
+    evidence_files,
+    *,
+    available_secret_aliases: frozenset[str] = frozenset(),
+):
     from .contract import _runtime_template_names
 
     original = contract.runtime
-    if original is None or contract.modality != "chat" or runtime.model_dump(
-        exclude={"command", "workdir", "interface"}
-    ) != original.model_dump(exclude={"command", "workdir", "interface"}):
+    if (
+        original is None
+        or contract.modality != "chat"
+        or runtime.model_dump(
+            exclude={
+                "command",
+                "workdir",
+                "interface",
+                "required_environment",
+                "install",
+                "extras",
+            }
+        )
+        != original.model_dump(
+            exclude={
+                "command",
+                "workdir",
+                "interface",
+                "required_environment",
+                "install",
+                "extras",
+            }
+        )
+        or not _is_allowed_required_env_addition(
+            original.required_environment,
+            runtime.required_environment,
+            available_secret_aliases,
+        )
+        or not _is_allowed_ingress_install(original.install, runtime.install)
+        or not _is_allowed_ingress_extras(root, original, runtime)
+    ):
         raise ValueError("runtime_repair_ingress_runtime_changed")
     if (root / runtime.workdir).resolve() != (root / original.workdir).resolve():
         raise ValueError("runtime_repair_ingress_component_changed")
@@ -1640,7 +1891,13 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
         raise ValueError("runtime_repair_ingress_policy_changed")
     if after.kind == "command" and not runtime.command:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
-    if runtime.command == original.command and after == before:
+    if (
+        runtime.command == original.command
+        and after == before
+        and runtime.required_environment == original.required_environment
+        and runtime.install == original.install
+        and runtime.extras == original.extras
+    ):
         raise ValueError("runtime_repair_ingress_material_change_required")
     for path in (after.path, after.health_path):
         endpoint = urlsplit(urljoin("http://alk-runtime.invalid/", path.lstrip("/")))
@@ -1677,7 +1934,7 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
             or _request_behavior(before.request_template) != _request_behavior(after.request_template)):
         raise ValueError("runtime_repair_ingress_behavior_changed")
     if after.protocol == "json_template":
-        conversation_names = {"messages", "new_message", "new_message_content"}
+        conversation_names = {"messages", "new_message", "new_message_content", "user_message"}
 
         def canonical_values(value):
             if isinstance(value, dict):
@@ -2066,7 +2323,11 @@ def validate_runtime_plan_patch(
     if patch.mode not in {RuntimeRepairMode.RUNTIME_PLAN, RuntimeRepairMode.CHAT_INGRESS}:
         raise ValueError("runtime_repair_mode_invalid")
     ingress_repair = patch.mode is RuntimeRepairMode.CHAT_INGRESS
-    if ingress_repair and (not allow_ingress_repair or allowed_diagnostic_codes != {"chat_ingress_failed"}):
+    if ingress_repair and (
+        not allow_ingress_repair
+        or allowed_diagnostic_codes
+        not in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+    ):
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
         raise ValueError("runtime_repair_base_contract_hash_mismatch")
@@ -2092,7 +2353,13 @@ def validate_runtime_plan_patch(
     if ingress_repair:
         if not evidence_files or len(evidence_files) != len(patch.evidence_paths):
             raise ValueError("runtime_repair_ingress_source_evidence_required")
-        _validate_ingress_repair(root, contract, patch.runtime, evidence_files)
+        _validate_ingress_repair(
+            root,
+            contract,
+            patch.runtime,
+            evidence_files,
+            available_secret_aliases=available_secret_aliases,
+        )
 
     if patch.runtime_dependencies is not None:
         if allowed_diagnostic_codes != {"generated_runtime_plan_invalid"} or set(
@@ -2225,7 +2492,7 @@ def validate_runtime_plan_patch(
                 if not isinstance(request, dict):
                     raise ValueError("runtime_repair_tool_observation_conversation_required")
                 if not _runtime_template_names(request) & {
-                    "messages", "new_message", "new_message_content",
+                    "messages", "new_message", "new_message_content", "user_message",
                 }:
                     raise ValueError("runtime_repair_tool_observation_conversation_required")
             if _request_behavior(before.request_template) != _request_behavior(
@@ -2268,7 +2535,11 @@ def validate_runtime_plan_patch(
             exclude={"interface"}
         ):
             raise ValueError("runtime_repair_credential_only_local_auth_allowed")
-    if not ingress_repair and allowed_diagnostic_codes & {"chat_ingress_failed", "credential_missing"}:
+    if not ingress_repair and allowed_diagnostic_codes & {
+        "chat_ingress_failed",
+        "chat_ingress_timeout",
+        "credential_missing",
+    }:
         from packaging.utils import canonicalize_name
         from .generated_runtime import (
             _context_excludes,
@@ -2295,6 +2566,12 @@ def validate_runtime_plan_patch(
             else ""
         )
         mutable = {"extras", "requirements_files", "config_files", "interface"}
+        if original is not None and _is_allowed_required_env_addition(
+            original.required_environment,
+            runtime.required_environment,
+            available_secret_aliases,
+        ):
+            mutable.add("required_environment")
         if original is None or runtime.model_dump(
             exclude=mutable
         ) != original.model_dump(exclude=mutable):
@@ -2306,11 +2583,18 @@ def validate_runtime_plan_patch(
                 "setup_requests", "setup_secrets", "local_auth", "headers_template",
             }
             if (
-                allowed_diagnostic_codes == {"chat_ingress_failed"}
+                allowed_diagnostic_codes
+                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
                 and original.interface.kind == "http"
                 and original.interface.protocol == "json_template"
             ):
                 mutable_interface.add("response_path")
+            if (
+                allowed_diagnostic_codes
+                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+                and original.interface.kind in {"mcp", "callable"}
+            ):
+                mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
                 exclude=mutable_interface
             ) != original.interface.model_dump(
@@ -2418,7 +2702,7 @@ def validate_runtime_plan_patch(
             raise ValueError("runtime_repair_readiness_requires_additive_dependencies")
         setup_changed = any(
             getattr(original, field) != getattr(runtime, field)
-            for field in ("config_files", "interface")
+            for field in ("config_files", "interface", "required_environment")
         )
         if setup_changed and not evidence_files:
             raise ValueError("runtime_repair_readiness_setup_evidence_required")
@@ -2448,6 +2732,9 @@ def validate_runtime_plan_patch(
     if not workdir.is_dir():
         raise ValueError("runtime_repair_workdir_missing")
     if runtime.command:
+        command_changed = (
+            contract.runtime is None or runtime.command != contract.runtime.command
+        )
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
@@ -2455,11 +2742,11 @@ def validate_runtime_plan_patch(
             path.read_text(encoding="utf-8", errors="replace")[:100_000]
             for path in evidence_files
         )
-        if launcher not in _SAFE_RUNTIME_LAUNCHERS and not _whole_word(
+        if command_changed and launcher not in _SAFE_RUNTIME_LAUNCHERS and not _whole_word(
             runtime.command[0], declared
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
-        if launcher in _LAUNCHERS_OF_A_PROGRAM:
+        if command_changed and launcher in _LAUNCHERS_OF_A_PROGRAM:
             # A safe launcher doesn't vouch for the program it runs (uv run script -c ...).
             verb = _runner_verb(runtime.command, 0)
             if verb is not None and runtime.command[verb].casefold() in {"run", "exec"}:
@@ -2487,7 +2774,7 @@ def validate_runtime_plan_patch(
         entry_tokens = runtime.command[1:]
         verb = _runner_verb(runtime.command, 0)
         subcommand = runtime.command[verb].casefold() if verb is not None else ""
-        if (
+        if command_changed and (
             launcher in _PACKAGE_RUNNERS
             or subcommand in _PACKAGE_RUNNER_SUBCOMMANDS.get(launcher, set())
         ):
@@ -3349,7 +3636,11 @@ async def request_runtime_plan_patch(
     """Inspect an unfamiliar repository and submit one constrained runtime-plan revision."""
 
     allowed = {item.code for item in diagnostics}
-    setup_investigation = allowed in ({"chat_ingress_failed"}, {"credential_missing"})
+    setup_investigation = allowed in (
+        {"chat_ingress_failed"},
+        {"chat_ingress_timeout"},
+        {"credential_missing"},
+    )
     if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
         detected_refusal = detect_unsupported_chat_ingress(
             source_root, contract, skip_stdin_text=False
@@ -3391,13 +3682,18 @@ async def request_runtime_plan_patch(
             print("runtime repair: supplied config-file alias", flush=True)
             return candidate
     if allowed == {"chat_ingress_failed"}:
-        candidate = _explicit_dependency_candidate(source_root, contract, guidance)
+        candidate = _explicit_dependency_candidate(
+            source_root, contract, guidance, diagnostics
+        )
         if candidate is not None:
             print("runtime repair: source-declared dependency candidate", flush=True)
             return candidate
     captured: list[RuntimePlanPatch] = []
     submission_schema = _RuntimeSubmission.model_json_schema()
-    if not (allow_ingress_repair and allowed == {"chat_ingress_failed"}):
+    if not allow_ingress_repair or allowed not in (
+        {"chat_ingress_failed"},
+        {"chat_ingress_timeout"},
+    ):
         submission_schema["properties"].pop("mode")
     missing_loader = any(
         dependency.needs_connection_seam()
@@ -3475,6 +3771,18 @@ approve credential-like material, rewrite it, or disable scanning. Every retaine
 the packaged context must build and answer a real chat before the plan is accepted.
 Simple * and ** patterns may exclude repeated test-only files when the diagnostic proves exact
 paths would be impractical. Patterns cannot exclude a required command or dependency manifest.
+Entrypoint capabilities supported natively by ALK:
+- interface.kind="command" supports the {{user_message}} placeholder inside runtime.command argv
+  tokens (e.g. ["agent_s", "--provider", "openai", "--task", "{{user_message}}"]). Prefer
+  kind="command" over kind="callable" whenever the repository provides a CLI script
+  (console_scripts or argparse entrypoint) rather than an importable zero-arg chat function.
+- Streamlit chat apps (e.g. streamlit.py using st.chat_input / st.chat_message) are supported
+  natively via runtime.command=["streamlit", "run", "<script>.py"] with interface.kind="command"
+  (ALK automatically wraps Streamlit into /health and /invoke).
+- ASGI apps exposed on class attributes (e.g. module:PlaygroundServer or module:PlaygroundServer.app)
+  or factory callables work natively with uvicorn <module:Class.app> --host 0.0.0.0 --port $PORT.
+- For HTTP json_template endpoints expecting a single string field (e.g. {"prompt": "..."}), use
+  "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing
@@ -3522,16 +3830,22 @@ required component input is bound. Configure the requested target provider/model
 repository's supported component or setting; changing templates without binding a model is not a
 repair.
 The identical chat request and reset must pass after rebuilding before readiness is established."""
-    if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
+    if allow_ingress_repair and allowed in (
+        {"chat_ingress_failed"},
+        {"chat_ingress_timeout"},
+    ):
         system_prompt += """ Before certification only, you may instead select mode=chat_ingress
 when the generated connection declaration itself is wrong. This is separate from runtime_plan
 setup repair: do not combine the two. Correct only command, interface kind/protocol,
 port/path/health_path, request_template, response_path, and command_input (mode/filename for
 kind=command: stdin_json, stdin_text, argv with exact {{new_message_content}} argv token, or
-temp_file with exact {{input_file}} argv token). Preserve the resolved working directory
+temp_file with exact {{input_file}} argv token), plus additive LLM provider or
+declared-secret required_environment entries, local editable install `pip install -e .` /
+`uv pip install -e .`, or source-declared extras when a CLI entrypoint or API key is missing.
+Preserve the resolved working directory
 and package/component selection; equivalent workdir spelling is allowed. Cite regular source files containing
 the existing launcher, route handler or CLI entrypoint, and shared agent invocation. Do not generate a bridge or
-replace the agent. Preserve execution/deployment/install selection, dependencies, config, auth,
+replace the agent. Preserve execution/deployment selection, dependencies, config, auth,
 secret bindings, known model/profile selectors, tools, failure rules and completed-tool mappings.
 A previously absent API profile may be declared only from its source handler/config evidence;
 it is an API selector, never permission to change the backing model/provider or required job intent.
