@@ -463,3 +463,32 @@ def test_health_reports_isolation_mode(sandbox_root, monkeypatch):
     monkeypatch.setenv(privilege.ISOLATION_ENV, "required")
     monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
     assert tc.get("/health").json()["isolation"] == "per_user"
+
+
+def test_rl_lanes_work_directory_is_traversable_by_runtime_children(staged_built, monkeypatch):
+    """`rl-lanes-*` must be 0o755 (not mkdtemp's 0o700) so svc-* children can traverse it."""
+    import stat
+
+    from fi.alk.harness import lane_releases
+
+    root, built = staged_built
+    seen: dict = {}
+
+    async def provision(bundle_root, source, work, *, instances):
+        seen["work"] = work
+        seen["mode"] = stat.S_IMODE(work.stat().st_mode)
+        return _lanes(built)
+
+    monkeypatch.setattr(lane_releases, "provision_lanes", provision)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", TOKEN)
+    client = TestClient(create_app(root=root, serve_rl=True))
+
+    served = client.post(
+        "/rl/serve",
+        json={"environment": "orders", "bundle_root": str(built.authoring), "roster": _built_roster(built)},
+        headers=AUTH,
+    )
+    assert served.status_code == 200, served.text
+    assert seen["work"].name.startswith("rl-lanes-")
+    assert seen["mode"] == 0o755
+    assert (seen["mode"] & 0o002) == 0, "must not be world-writable"

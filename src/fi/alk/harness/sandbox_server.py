@@ -3059,6 +3059,9 @@ class _ServedReleases:
                 "a built environment needs the agent's source in source/",
             )
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))
+        # Runtime children execute as svc-* users and must traverse this controller-owned parent;
+        # secrets.json below keeps mode 0o600 and is unlinked before any process starts.
+        work.chmod(0o755)
         # Passed only when given, so a request without secrets starts lanes exactly as before.
         secrets = {
             alias: (one.purpose.value, one.value.get_secret_value())
