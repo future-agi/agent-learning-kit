@@ -727,6 +727,50 @@ def test_episode_log_returns_door_rows_and_terminal_call_omits_reasons() -> None
     }
 
 
+def test_episode_log_survives_delete_after_terminal_call() -> None:
+    """`/episode_log` serves the snapshotted rows and reasons after `/delete`, until `/delete_session`."""
+
+    class _FakeLog:
+        def __init__(self) -> None:
+            self._rows = [{"tool": "refund", "ok": True, "outcome": "committed"}]
+
+        def rows(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _DoorWithLog:
+        def __init__(self) -> None:
+            self.log = _FakeLog()
+            self.sub_goal_reasons = {"rule_a": "wrong amount"}
+
+    class _ReleasesWithLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithLog()
+            return opened
+
+    client = _client(_ReleasesWithLog(Decision(status=Status.FAILED, sub_goals={"rule_a": False})))
+
+    # 1. Terminal call -> /delete -> /episode_log still returns 200 with snapshot.
+    sid = _open(client)
+    _finish(client, sid)
+    assert client.post("/delete", headers={"X-Session-ID": sid}).status_code == 200
+    log_resp = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert log_resp.status_code == 200
+    assert log_resp.json() == {
+        "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
+        "sub_goal_reasons": {"rule_a": "wrong amount"},
+    }
+
+    # 2. /delete_session forgets the session -> /episode_log returns 404.
+    assert client.post("/delete_session", headers={"X-Session-ID": sid}).status_code == 200
+    assert client.get("/episode_log", headers={"X-Session-ID": sid}).status_code == 404
+
+    # 3. /delete before any terminal grade still returns 404 on /episode_log.
+    ungraded_sid = _open(client)
+    assert client.post("/delete", headers={"X-Session-ID": ungraded_sid}).status_code == 200
+    assert client.get("/episode_log", headers={"X-Session-ID": ungraded_sid}).status_code == 404
+
+
 def test_slow_episode_log_does_not_block_concurrent_requests() -> None:
     """Blocking I/O inside episode_log must run off the event loop so sibling routes do not stall."""
     import asyncio

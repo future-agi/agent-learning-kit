@@ -845,13 +845,18 @@ def test_sub_goal_reasons_user_built_train_only_and_never_in_call(built):
     assert "rows" in log_ready
     assert "sub_goal_reasons" not in log_ready
 
-    # 2. User-built environment (user_built=True): train episode omits from /call, includes raw reasons on /episode_log.
+    # 2. User-built environment (user_built=True): train episode omits from /call, includes raw reasons on /episode_log,
+    #    and /episode_log still returns 200 with rows and reasons after /delete.
     built_client = _make_client(user_built=True)
     sid_train, call_train = _open_and_finish(built_client, train_tasks[0])
     assert "sub_goal_reasons" not in call_train["output"]["metadata"]["futureagi_grading"]["observations"]
     log_train = built_client.get("/episode_log", headers={"X-Session-ID": sid_train}).json()
     assert "rows" in log_train
     assert log_train.get("sub_goal_reasons")
+    assert built_client.post("/delete", headers={"X-Session-ID": sid_train}).status_code == 200
+    after_delete = built_client.get("/episode_log", headers={"X-Session-ID": sid_train})
+    assert after_delete.status_code == 200
+    assert after_delete.json() == log_train
 
     # 3. User-built environment on test split: /call and /episode_log both omit sub_goal_reasons.
     test_tasks = built_client.post(f"/{ENV}/tasks", json={"split": "test"}).json()["tasks"]

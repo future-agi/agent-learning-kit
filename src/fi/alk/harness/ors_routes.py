@@ -459,6 +459,7 @@ def ors_router(
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=f"unknown checkpoint: {exc}") from exc
             session.finished = False
+            session.episode_log_snapshot = None
             session.results.clear()
             session.requests.clear()
             return result
