@@ -3967,7 +3967,7 @@ def test_each_read_kind_is_decided_from_the_code(
     ],
 )
 @pytest.mark.parametrize("name", ["OPENAI_API_KEY", "AGENTCC_API_KEY", "LIVEKIT_URL"])
-def test_a_key_the_platform_validates_is_required_however_the_code_reads_it(
+def test_a_key_the_platform_validates_keeps_the_kind_its_read_gives(
     tmp_path: Path, code: str, kind: str, name: str
 ) -> None:
     validated = tmp_path / "validated"
@@ -3989,12 +3989,36 @@ def test_a_key_the_platform_validates_is_required_however_the_code_reads_it(
     [plain] = _walk(other).agents
     described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
 
-    assert _kinds(kept) == {name: "required"}
-    assert kept.required_env == (name,)
-    assert kept.unclear_env == ()
+    assert _kinds(kept) == {name: kind}
     assert _kinds(plain) == {"GROQ_API_KEY": kind}
+    assert kept.required_env == ()
+    assert kept.unclear_env == ((name,) if kind == "unclear" else ())
     assert described is not None
-    assert _kinds(described) == {name: "required", "GROQ_API_KEY": "optional"}
+    assert _kinds(described) == {name: "optional", "GROQ_API_KEY": "optional"}
+
+
+def test_validated_keys_read_with_a_fallback_and_a_branch_are_not_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\nfrom openai import OpenAI\nfrom anthropic import Anthropic\n"
+            "OPENAI = os.getenv('OPENAI_API_KEY', '')\n"
+            "ANTHROPIC = os.getenv('ANTHROPIC_API_KEY', '')\n"
+            "if OPENAI:\n    client = OpenAI(api_key=OPENAI)\n"
+            "else:\n    client = Anthropic(api_key=ANTHROPIC)\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.required_env == ()
+    assert _kinds(agent) == {
+        "ANTHROPIC_API_KEY": "optional",
+        "OPENAI_API_KEY": "optional",
+    }
 
 
 def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
