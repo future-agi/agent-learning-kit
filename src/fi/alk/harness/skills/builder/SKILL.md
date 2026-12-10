@@ -245,7 +245,10 @@ what the gates check. Then:
   each with the current rule and its share of the list, and say how many of the total are reviewed as
   they come back. Ask before saving whether to review the rest now or leave them marked Source changed.
 - **Duplicate or vary**: read the original, then submit a copy under a new name with only the asked
-  difference. "Twenty more like #5" is `aim_for` plus a writer brief naming #5's cell and what differs.
+  difference. "Twenty more like #5" is `aim_for` (pass `variations=true` on each `aim_for` call in
+  a targeted variation batch so narrow grids relax cell-uniqueness and share bounds while keeping
+  name, key, and prompt/opening uniqueness; omit it for ordinary additions) plus a writer brief
+  naming #5's cell and what differs.
 - **Prove again without changing**: `prove_scenarios`.
 - **Sub-goals**: `add_sub_goal` defines or repairs one in the shared catalogue.
 - **Actors**, where `add_actor` is offered: `add_actor` and `drop_actor` change the
