@@ -98,8 +98,9 @@ async def agent_callback(agent_input):
             "OPENAI_API_KEY is set but OPENAI_BASE_URL is empty: set OPENAI_BASE_URL to the "
             "endpoint the key belongs to."
         )
-    # Each request runs in its own event loop, and the SDK does not close a client it was
-    # handed, so the client lives and dies with the call.
+    # The SDK does not close a client it was handed, so the client lives and dies with the
+    # call. That also keeps it working on earlier kit releases, which ran each request on
+    # an event loop of its own.
     # Passed straight in, not held in a variable, so no failure later in the turn shows the key
     # in this frame.
     async with AsyncOpenAI(

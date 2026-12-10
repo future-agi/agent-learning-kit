@@ -33,9 +33,10 @@ to LiteLLM whatever the base URL.
 
 ## Known limits
 
-- The agent and model are built on every turn, because each request runs in its own event
-  loop. CrewAI has no close for its two OpenAI SDK clients, so each turn leaves them to
-  garbage collection and there is no connection reuse between turns.
+- The agent and model are built on every turn, so the example also runs on earlier kit
+  releases, which ran each request in its own event loop. CrewAI has no close for its two
+  OpenAI SDK clients, so each turn leaves them to garbage collection and there is no
+  connection reuse between turns.
 - CrewAI sends function tools with `strict: true`; whether the gateway's Gemini route accepts
   that is checked by a real run.
 

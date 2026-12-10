@@ -68,9 +68,9 @@ def _setting(name: str) -> str:
 
 async def agent_callback(agent_input):
     _CONVERSATION.set(str(getattr(agent_input, "thread_id", "") or ""))
-    # Each request runs in its own event loop on its own thread, and CrewAI's clients are
-    # bound to the loop they were first used in, so the model and the agent live for one
-    # call. `tool()` wraps here, not at import, so the module's functions stay the plain
+    # The model and the agent are built per call: CrewAI's clients are bound to the loop
+    # they were first used in, and earlier kit releases ran each request on a loop of its
+    # own. `tool()` wraps here, not at import, so the module's functions stay the plain
     # ones the kit's tool tracer is bound to.
     # `custom_openai` is needed because the default `vertex_ai/...` name has no `openai/`
     # prefix and `vertex_ai` isn't a CrewAI provider alias, so without it the name goes to
