@@ -9,6 +9,7 @@ the transport.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -724,3 +725,63 @@ def test_episode_log_returns_door_rows_and_terminal_call_omits_reasons() -> None
         "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
         "sub_goal_reasons": {"rule_a": "wrong amount"},
     }
+
+
+def test_slow_episode_log_does_not_block_concurrent_requests() -> None:
+    """Blocking I/O inside episode_log must run off the event loop so sibling routes do not stall."""
+    import asyncio
+    import threading
+    import httpx
+
+    entered_log = threading.Event()
+    ping_finished = threading.Event()
+
+    class _SlowLog:
+        def rows(self) -> list[dict[str, Any]]:
+            entered_log.set()
+            assert ping_finished.wait(timeout=2.0), "episode_log blocked the event loop"
+            return [{"tool": "refund", "ok": True}]
+
+    class _DoorWithSlowLog:
+        log = _SlowLog()
+        sub_goal_reasons = None
+
+    class _ReleasesWithSlowLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithSlowLog()
+            return opened
+
+    app = FastAPI()
+    app.include_router(ors_router(_ReleasesWithSlowLog()))
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as async_client:
+            events_text = (await async_client.post("/create_session")).text
+            sid = _events(events_text)[0][1]
+            create_resp = await async_client.post(
+                "/create",
+                json={"env_name": "retail-returns", "task_spec": "ORD-1041"},
+                headers={"X-Session-ID": sid},
+            )
+            assert create_resp.status_code == 200
+
+            async def _fetch_log() -> httpx.Response:
+                return await async_client.get("/episode_log", headers={"X-Session-ID": sid})
+
+            async def _ping_while_blocked() -> httpx.Response:
+                while not entered_log.is_set():
+                    await asyncio.sleep(0.01)
+                resp = await async_client.post("/ping", headers={"X-Session-ID": sid})
+                ping_finished.set()
+                return resp
+
+            log_resp, ping_resp = await asyncio.gather(_fetch_log(), _ping_while_blocked())
+            assert log_resp.status_code == 200
+            assert log_resp.json() == {"rows": [{"tool": "refund", "ok": True}]}
+            assert ping_resp.status_code == 200
+            assert ping_resp.json() == {"status": "ok"}
+
+    asyncio.run(_run())

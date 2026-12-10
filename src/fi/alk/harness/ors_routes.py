@@ -328,7 +328,7 @@ def ors_router(
             raise _refuse(exc) from exc
 
     @router.get("/episode_log")
-    async def episode_log(
+    def episode_log(  # sync: trace-log reads can query Postgres, so run off the event loop
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
         try:
