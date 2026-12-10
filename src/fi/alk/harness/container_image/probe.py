@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
 import subprocess
+import sys
+import tarfile
 import tempfile
 import threading
+import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any, IO, Protocol
 
 from ..releases import ToolDefinition
@@ -53,6 +58,47 @@ _MAX_STDERR_BYTES = 65_536
 _READ_CHUNK_BYTES = 16_384
 _CONTAINER_CLEANUP_TIMEOUT_SECONDS = 10.0
 
+_EXPORT_DENYLIST_ROOTS = (
+    "/var/lib/postgresql",
+    "/var/lib/mysql",
+    "/proc",
+    "/sys",
+)
+_EXPORT_ALLOWLIST_EXACT = frozenset(
+    {
+        "openapi.json",
+        "openapi.yaml",
+        "openapi.yml",
+        "swagger.json",
+        "swagger.yaml",
+        "swagger.yml",
+        "mcp_tools.json",
+        "alk_runtime.json",
+        "runtime.json",
+    }
+)
+_EXPORT_DB_SUFFIXES = (".sqlite", ".sqlite3", ".db")
+_EXPORT_TEXT_SUFFIXES = (".sql",)
+_MAX_EXPORT_DB_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
+_MAX_EXPORT_TEXT_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB
+_MAX_EXPORT_TOTAL_BYTES = 600 * 1024 * 1024  # 600 MiB
+_MAX_EXPORT_FILES = 500
+_MAX_EXPORT_SCANNED_ENTRIES = 50_000
+_MAX_EXPORT_SCANNED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_RUNTIME_LABEL_KEY = "ai.futureagi.alk.runtime"
+
+_CP_NOT_FOUND_PATTERNS = (
+    "could not find the file",
+    "no such container:path",
+    "no such file or directory",
+    "lstat",
+)
+_PLATFORM_MISMATCH_PATTERNS = (
+    "no matching manifest",
+    "no match for platform",
+)
+_FALLBACK_PULL_PLATFORMS = ("linux/arm64", "linux/amd64")
+
 logger = logging.getLogger(__name__)
 
 _AUTH_ERROR_PATTERNS = (
@@ -80,12 +126,6 @@ _NETWORK_REFUSED_PATTERNS = (
     "nodename nor servname provided",
     "cannot assign requested address",
     "network_refused",
-)
-_PYTHON_MISSING_PATTERNS = (
-    "executable file not found",
-    "no such file or directory",
-    "not found in $path",
-    "not found",
 )
 
 
@@ -268,46 +308,11 @@ def _classify_registry_failure(
     return default_code, default_stage
 
 
-def _classify_container_exec_failure(
-    detail: str,
-    *,
-    returncode: int,
-) -> tuple[str, InspectionStageId, str]:
-    """Classify ``docker run`` stderr AFTER the image has already been pulled and verified.
-
-    Never reports ``image_not_found`` at ``resolve_digest`` for in-container runtime failures.
-    """
-    lowered = detail.lower()
-    if any(pat in lowered for pat in _NETWORK_REFUSED_PATTERNS):
-        return (
-            "network_refused",
-            "inspect_schema",
-            f"isolated container inspection failed ({returncode}): {detail}",
-        )
-    if (
-        "python3" in lowered and any(pat in lowered for pat in _PYTHON_MISSING_PATTERNS)
-    ) or (returncode == 127 and "python3" in lowered):
-        return (
-            "image_python_required",
-            "detect_runtime",
-            (
-                "isolated container inspection requires python3 inside the image "
-                "(images without Python 3, such as Node, Go, or distroless images, "
-                f"cannot be inspected directly): {detail}"
-            ),
-        )
-    return (
-        "image_probe_failed",
-        "inspect_schema",
-        f"isolated container inspection failed ({returncode}): {detail}",
-    )
-
-
 def _force_remove_container(container_name: str) -> None:
-    """Stop and remove a named container, logging failures so surviving containers stay visible."""
+    """Stop and remove a named container and its anonymous volumes."""
     try:
         result = subprocess.run(  # nosec B603 - strict list-args only
-            ["docker", "rm", "-f", container_name],
+            ["docker", "rm", "-f", "-v", container_name],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -325,7 +330,7 @@ def _force_remove_container(container_name: str) -> None:
         err = (result.stderr or "").strip()
         if "no such container" not in err.lower():
             logger.warning(
-                "docker rm -f %s exited %d: %s",
+                "docker rm -f -v %s exited %d: %s",
                 container_name,
                 result.returncode,
                 err,
@@ -340,6 +345,8 @@ def _run_capped_subprocess(
     max_stderr_bytes: int = _MAX_STDERR_BYTES,
     label: str = "container inspection",
     env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+    preexec_fn: Callable[[], None] | None = None,
     stage: InspectionStageId = "inspect_schema",
     registry_auth: RegistryAuth | None = None,
     on_cleanup: Callable[[], None] | None = None,
@@ -351,6 +358,10 @@ def _run_capped_subprocess(
     }
     if env is not None:
         popen_kwargs["env"] = dict(env)
+    if cwd is not None:
+        popen_kwargs["cwd"] = str(cwd)
+    if preexec_fn is not None:
+        popen_kwargs["preexec_fn"] = preexec_fn
 
     try:
         proc = subprocess.Popen(  # nosec B603 - strict list-args only, never shell=True
@@ -358,7 +369,12 @@ def _run_capped_subprocess(
             **popen_kwargs,
         )
     except FileNotFoundError as exc:
-        detail = "docker CLI is not available on PATH"
+        tool_name = cmd[0] if cmd else "docker"
+        detail = (
+            "docker CLI is not available on PATH"
+            if tool_name == "docker"
+            else f"{tool_name} is not available on PATH"
+        )
         raise ContainerImageError(
             "image_probe_failed",
             detail,
@@ -604,66 +620,326 @@ def extract_ddl_schema(
     return tables, row_counts, str(raw["schema_sql"])
 
 
-def build_isolated_docker_args(
-    image_ref: str,
+@dataclass
+class _ExportBudget:
+    total_bytes: int = 0
+    file_count: int = 0
+    scanned_entries: int = 0
+    scanned_bytes: int = 0
+
+
+def _docker_pull_with_platform_fallback(
+    ref: str,
     *,
-    entrypoint_cmd: Sequence[str],
-    user: str = "65534:65534",
-    container_name: str | None = None,
-    limits: ContainerResourceLimits | None = None,
-) -> list[str]:
-    """Build strict list-arg ``docker run`` command for read-only, network-isolated inspection."""
-    validated_ref = validate_pinned_image_ref(image_ref)
-    if not entrypoint_cmd or not all(
-        isinstance(part, str) and part and "\x00" not in part for part in entrypoint_cmd
-    ):
-        raise ContainerImageError(
-            "image_probe_failed",
-            "entrypoint_cmd must be a non-empty sequence of non-empty strings",
-            failed_stage="inspect_schema",
-            stages=build_failed_stages(
-                "inspect_schema",
-                "entrypoint_cmd must be a non-empty sequence of non-empty strings",
-            ),
-        )
-    if not isinstance(user, str) or not user.strip() or "\x00" in user:
-        raise ContainerImageError(
-            "image_probe_failed",
-            "user must be a non-empty uid:gid specification",
-            failed_stage="inspect_schema",
-            stages=build_failed_stages(
-                "inspect_schema", "user must be a non-empty uid:gid specification"
-            ),
-        )
+    timeout_seconds: float,
+    env: Mapping[str, str] | None,
+    stage: InspectionStageId,
+    registry_auth: RegistryAuth | None,
+) -> tuple[int, str, str, str | None]:
+    """Run ``docker pull`` and retry with alternate OCI platforms on single-arch manifest mismatch.
 
-    resolved_limits = limits or derive_container_limits()
-    cpus_str = (
-        str(int(resolved_limits.cpus))
-        if float(resolved_limits.cpus).is_integer()
-        else f"{resolved_limits.cpus:g}"
+    Returns ``(returncode, stdout, stderr, resolved_platform)``. Because inspection never
+    executes container binaries, pulling an arm64-only image on an amd64 worker is safe.
+    """
+    rc, out, err = _run_capped_subprocess(
+        ["docker", "pull", ref],
+        timeout_seconds=timeout_seconds,
+        max_stdout_bytes=_DEFAULT_MAX_OUTPUT_BYTES,
+        label="docker pull",
+        env=env,
+        stage=stage,
+        registry_auth=registry_auth,
     )
+    if rc == 0:
+        return rc, out, err, None
+    lowered = (err or out or "").lower()
+    if not any(pat in lowered for pat in _PLATFORM_MISMATCH_PATTERNS):
+        return rc, out, err, None
+    for platform in _FALLBACK_PULL_PLATFORMS:
+        retry_rc, retry_out, retry_err = _run_capped_subprocess(
+            ["docker", "pull", "--platform", platform, ref],
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=_DEFAULT_MAX_OUTPUT_BYTES,
+            label=f"docker pull ({platform})",
+            env=env,
+            stage=stage,
+            registry_auth=registry_auth,
+        )
+        if retry_rc == 0:
+            return retry_rc, retry_out, retry_err, platform
+    return rc, out, err, None
 
-    cmd = ["docker", "run", "--rm"]
-    if container_name:
-        cmd.extend(["--name", container_name])
-    cmd.extend(
-        [
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            f"--pids-limit={resolved_limits.pids_limit}",
-            f"--memory={resolved_limits.memory_mb}m",
-            f"--cpus={cpus_str}",
-            "--user",
-            user,
-            "--entrypoint",
-            entrypoint_cmd[0],
-            validated_ref,
-            *entrypoint_cmd[1:],
-        ]
+
+def _is_denylisted_image_path(posix_path: str) -> bool:
+    """Return True if ``posix_path`` targets a denylisted database data or procfs directory."""
+    cleaned = "/" + posix_path.strip().lstrip("/")
+    normalized = str(PurePosixPath(cleaned))
+    for prefix in _EXPORT_DENYLIST_ROOTS:
+        if normalized == prefix or normalized.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _normalize_image_path(raw: str | None, *, allow_root: bool = False) -> str | None:
+    """Normalize a container POSIX path, returning None if unsafe, empty, or denylisted."""
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped or "\x00" in stripped or "\\" in stripped:
+        return None
+    if not stripped.startswith("/"):
+        stripped = "/" + stripped
+    pure = PurePosixPath(stripped)
+    if ".." in pure.parts:
+        return None
+    normalized = str(pure)
+    if not allow_root and normalized == "/":
+        return None
+    if _is_denylisted_image_path(normalized):
+        return None
+    return normalized
+
+
+def _extract_allowlisted(
+    tar_stream: IO[bytes],
+    dest_root: Path,
+    *,
+    image_root: str = "/",
+    extra_allow_image_paths: frozenset[str] = frozenset(),
+    extra_db_image_paths: frozenset[str] = frozenset(),
+    budget: _ExportBudget | None = None,
+    max_db_file_bytes: int = _MAX_EXPORT_DB_FILE_BYTES,
+    max_text_file_bytes: int = _MAX_EXPORT_TEXT_FILE_BYTES,
+    max_total_bytes: int = _MAX_EXPORT_TOTAL_BYTES,
+    max_files: int = _MAX_EXPORT_FILES,
+    max_scanned_entries: int = _MAX_EXPORT_SCANNED_ENTRIES,
+    max_scanned_bytes: int = _MAX_EXPORT_SCANNED_BYTES,
+) -> list[Path]:
+    """Stream-extract allowlisted regular files from a tar stream with strict caps.
+
+    Skips symlinks, hardlinks, devices, directories, vendor dirs, denylisted DB data dirs,
+    down-migrations, and any member with absolute or ``..`` paths. Bounds both extracted
+    and skipped entries/bytes and drops ``TarInfo`` records as it streams.
+    """
+    active_budget = budget if budget is not None else _ExportBudget()
+    resolved_dest = dest_root.resolve()
+    extracted: list[Path] = []
+
+    with tarfile.open(fileobj=tar_stream, mode="r|") as archive:
+        for member in archive:
+            archive.members = []
+            active_budget.scanned_entries += 1
+            if active_budget.scanned_entries > max_scanned_entries:
+                detail = (
+                    f"container export exceeded scanned entry cap "
+                    f"({max_scanned_entries} entries)"
+                )
+                raise ContainerImageError(
+                    "image_export_too_large",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+            if member.size > 0:
+                active_budget.scanned_bytes += member.size
+                if active_budget.scanned_bytes > max_scanned_bytes:
+                    detail = (
+                        f"container export exceeded scanned byte cap "
+                        f"({max_scanned_bytes} bytes)"
+                    )
+                    raise ContainerImageError(
+                        "image_export_too_large",
+                        detail,
+                        failed_stage="inspect_schema",
+                        stages=build_failed_stages("inspect_schema", detail),
+                    )
+            if not member.isfile():
+                continue
+            raw_name = member.name
+            if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+                continue
+            norm = raw_name
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if not norm or norm.startswith("/"):
+                continue
+            rel_pure = PurePosixPath(norm)
+            if ".." in rel_pure.parts or any(p in ("", ".") for p in rel_pure.parts):
+                continue
+
+            image_pure = PurePosixPath(image_root) / rel_pure
+            image_path = str(image_pure)
+            if _is_denylisted_image_path(image_path):
+                continue
+            if any(
+                part in ddl_introspect.VENDOR_DIR_NAMES for part in image_pure.parts
+            ):
+                continue
+
+            filename_lower = rel_pure.name.lower()
+            is_explicit = image_path in extra_allow_image_paths
+            is_db = (
+                filename_lower.endswith(_EXPORT_DB_SUFFIXES)
+                or image_path in extra_db_image_paths
+            )
+            is_sql = filename_lower.endswith(_EXPORT_TEXT_SUFFIXES)
+            is_exact = filename_lower in _EXPORT_ALLOWLIST_EXACT
+            if not (is_explicit or is_db or is_sql or is_exact):
+                continue
+            if (
+                is_sql
+                and not is_explicit
+                and ddl_introspect.is_down_migration_file(Path(rel_pure.name))
+            ):
+                continue
+
+            per_file_cap = max_db_file_bytes if is_db else max_text_file_bytes
+            if member.size < 0 or member.size > per_file_cap:
+                detail = (
+                    f"exported file {image_path} ({member.size} bytes) exceeds "
+                    f"per-file cap ({per_file_cap} bytes)"
+                )
+                raise ContainerImageError(
+                    "image_export_too_large",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+            if active_budget.file_count + 1 > max_files:
+                detail = f"exported file count exceeds cap ({max_files} files)"
+                raise ContainerImageError(
+                    "image_export_too_large",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+            if active_budget.total_bytes + member.size > max_total_bytes:
+                detail = (
+                    f"total exported size exceeds cap ({max_total_bytes} bytes)"
+                )
+                raise ContainerImageError(
+                    "image_export_too_large",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+
+            rel_dest = image_path.lstrip("/")
+            if not rel_dest:
+                continue
+            target = (resolved_dest / rel_dest).resolve()
+            try:
+                target.relative_to(resolved_dest)
+            except ValueError:
+                continue
+
+            src = archive.extractfile(member)
+            if src is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            written = 0
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
+            )
+            try:
+                while True:
+                    chunk = src.read(_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if (
+                        written > per_file_cap
+                        or active_budget.total_bytes + written > max_total_bytes
+                    ):
+                        detail = (
+                            f"exported file {image_path} exceeded size cap while streaming"
+                        )
+                        raise ContainerImageError(
+                            "image_export_too_large",
+                            detail,
+                            failed_stage="inspect_schema",
+                            stages=build_failed_stages("inspect_schema", detail),
+                        )
+                    os.write(fd, chunk)
+            except Exception:
+                os.close(fd)
+                target.unlink(missing_ok=True)
+                raise
+            else:
+                os.close(fd)
+
+            active_budget.file_count += 1
+            active_budget.total_bytes += written
+            extracted.append(target)
+
+    return extracted
+
+
+def _rewrite_export_paths(text: str, export_dir: Path) -> str:
+    """Rewrite host temp export paths back to container-relative image paths."""
+    if not text:
+        return text
+    out = text
+    prefixes = sorted(
+        {str(export_dir.resolve()), str(export_dir)},
+        key=len,
+        reverse=True,
     )
-    return cmd
+    for prefix in prefixes:
+        if prefix:
+            out = out.replace(prefix + "/", "/")
+            out = out.replace(prefix, "/")
+    return out
+
+
+def _make_child_rlimit_preexec(
+    memory_mb: int, timeout_seconds: float
+) -> Callable[[], None] | None:
+    """Build a POSIX ``preexec_fn`` capping virtual memory and CPU time of the parser child."""
+    if os.name != "posix":
+        return None
+    mem_bytes = max(2048, int(memory_mb)) * 1024 * 1024
+    cpu_seconds = max(5, int(math.ceil(timeout_seconds)))
+    is_darwin = sys.platform == "darwin"
+
+    def _apply() -> None:
+        import resource
+
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            capped_mem = min(mem_bytes, hard) if hard != resource.RLIM_INFINITY else mem_bytes
+            resource.setrlimit(resource.RLIMIT_AS, (capped_mem, capped_mem))
+        except (ValueError, OSError) as exc:
+            if not is_darwin:
+                sys.stderr.write(f"warning: failed setting RLIMIT_AS: {exc}\n")
+        try:
+            soft_cpu, hard_cpu = resource.getrlimit(resource.RLIMIT_CPU)
+            capped_cpu = (
+                min(cpu_seconds, hard_cpu)
+                if hard_cpu != resource.RLIM_INFINITY
+                else cpu_seconds
+            )
+            resource.setrlimit(resource.RLIMIT_CPU, (capped_cpu, capped_cpu))
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"warning: failed setting RLIMIT_CPU: {exc}\n")
+
+    return _apply
+
+
+def _rebase_image_path(export_dir: Path, image_path: str) -> str:
+    """Rebase a container POSIX path onto the local export directory."""
+    normalized = _normalize_image_path(image_path, allow_root=False)
+    if normalized is None:
+        detail = f"disallowed or invalid container path: {image_path!r}"
+        raise ContainerImageError(
+            "probe_config_invalid",
+            detail,
+            failed_stage="inspect_schema",
+            stages=build_failed_stages("inspect_schema", detail),
+        )
+    return str(export_dir / normalized.lstrip("/"))
 
 
 def verify_docker_image_digest(
@@ -784,7 +1060,7 @@ class ImageProbeRunner(Protocol):
 
 
 class DockerImageProbeRunner:
-    """Default probe runner invoking Docker with strict isolation, host-derived limits, and cleanup."""
+    """Probe runner that exports allowlisted files via ``docker create`` + ``docker cp`` without ever starting the image."""
 
     def __init__(
         self,
@@ -800,7 +1076,10 @@ class DockerImageProbeRunner:
         cpus: float | None = None,
         pids_limit: int | None = None,
         max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
-        user: str = "65534:65534",
+        max_export_db_bytes: int = _MAX_EXPORT_DB_FILE_BYTES,
+        max_export_text_bytes: int = _MAX_EXPORT_TEXT_FILE_BYTES,
+        max_export_total_bytes: int = _MAX_EXPORT_TOTAL_BYTES,
+        max_export_files: int = _MAX_EXPORT_FILES,
     ) -> None:
         self.db_path = db_path
         self.ddl_path = ddl_path
@@ -816,22 +1095,25 @@ class DockerImageProbeRunner:
         )
         self.timeout_seconds = self.limits.timeout_seconds
         self.max_output_bytes = max_output_bytes
-        self.user = user
+        self.max_export_db_bytes = max_export_db_bytes
+        self.max_export_text_bytes = max_export_text_bytes
+        self.max_export_total_bytes = max_export_total_bytes
+        self.max_export_files = max_export_files
 
     def _run_docker_pull(
         self, validated_ref: str, *, env: Mapping[str, str] | None = None
-    ) -> None:
+    ) -> str | None:
         default_stage: InspectionStageId = (
             "resolve_digest" if self.registry_auth is None else "verify_access"
         )
-        pull_rc, pull_out, pull_err = _run_capped_subprocess(
-            ["docker", "pull", validated_ref],
-            timeout_seconds=self.timeout_seconds,
-            max_stdout_bytes=_DEFAULT_MAX_OUTPUT_BYTES,
-            label="docker pull",
-            env=env,
-            stage=default_stage,
-            registry_auth=self.registry_auth,
+        pull_rc, pull_out, pull_err, resolved_platform = (
+            _docker_pull_with_platform_fallback(
+                validated_ref,
+                timeout_seconds=self.timeout_seconds,
+                env=env,
+                stage=default_stage,
+                registry_auth=self.registry_auth,
+            )
         )
         if pull_rc != 0:
             raw_detail = (pull_err or pull_out or "").strip()
@@ -845,129 +1127,512 @@ class DockerImageProbeRunner:
                 failed_stage=stage,
                 stages=build_failed_stages(stage, detail),
             )
+        return resolved_platform
 
-    def _pull_and_verify_digest(self, validated_ref: str) -> str:
+    def _pull_and_verify_digest(self, validated_ref: str) -> tuple[str, str | None]:
         inspect_timeout = min(self.timeout_seconds, 30.0)
+        resolved_platform: str | None = None
         if self.registry_auth is None:
             if self.pull:
-                self._run_docker_pull(validated_ref)
-            return verify_docker_image_digest(
+                resolved_platform = self._run_docker_pull(validated_ref)
+            digest = verify_docker_image_digest(
                 validated_ref, timeout_seconds=inspect_timeout
             )
+            return digest, resolved_platform
 
         with _ephemeral_docker_config(validated_ref, self.registry_auth) as cfg_dir:
             auth_env = {**os.environ, "DOCKER_CONFIG": str(cfg_dir)}
             if self.pull:
-                self._run_docker_pull(validated_ref, env=auth_env)
-            return verify_docker_image_digest(
+                resolved_platform = self._run_docker_pull(validated_ref, env=auth_env)
+            digest = verify_docker_image_digest(
                 validated_ref,
                 timeout_seconds=inspect_timeout,
                 env=auth_env,
                 registry_auth=self.registry_auth,
             )
+            return digest, resolved_platform
 
-    def _build_entrypoint_cmd(self, config: Mapping[str, Any]) -> list[str]:
-        return [
-            "python3",
-            "-I",
-            "-c",
-            _INTROSPECT_SOURCE,
-            json.dumps(config),
-        ]
-
-    def probe(self, image_ref: str, runtime: ContainerRuntime) -> ImageProbeOutput:
-        validated_ref = validate_pinned_image_ref(image_ref)
-        validated_runtime = validate_runtime(runtime)
-
-        resolved_digest = self._pull_and_verify_digest(validated_ref)
-        config: dict[str, Any] = {"runtime": validated_runtime.value}
-        if self.db_path:
-            config["db_path"] = self.db_path
-        if self.ddl_path:
-            config["ddl_path"] = self.ddl_path
-        if self.openapi_path:
-            config["openapi_path"] = self.openapi_path
-        if self.mcp_tools_path:
-            config["mcp_tools_path"] = self.mcp_tools_path
-
-        container_name = f"alk-inspect-{uuid.uuid4().hex[:16]}"
-        args = build_isolated_docker_args(
-            validated_ref,
-            entrypoint_cmd=self._build_entrypoint_cmd(config),
-            user=self.user,
-            container_name=container_name,
-            limits=self.limits,
-        )
-        returncode, stdout, stderr = _run_capped_subprocess(
-            args,
-            timeout_seconds=self.timeout_seconds,
-            max_stdout_bytes=self.max_output_bytes,
-            label="container inspection",
+    def _inspect_image_config(
+        self, validated_ref: str
+    ) -> tuple[str | None, str | None]:
+        """Read ``Config.WorkingDir`` and ``Config.Labels`` from image metadata."""
+        inspect_timeout = min(self.timeout_seconds, 30.0)
+        rc, stdout, stderr = _run_capped_subprocess(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config}}",
+                validated_ref,
+            ],
+            timeout_seconds=inspect_timeout,
+            max_stdout_bytes=_DEFAULT_MAX_OUTPUT_BYTES,
+            label="docker image inspect config",
             stage="inspect_schema",
             registry_auth=self.registry_auth,
-            on_cleanup=lambda: _force_remove_container(container_name),
         )
-
-        # Parse structured JSON output first even when the script exits 1 so in-image
-        # errors (such as missing explicit --db-path) keep their exact structured code.
-        parsed_payload: dict[str, Any] | None = None
-        if stdout.strip():
-            try:
-                loaded = json.loads(stdout)
-                if isinstance(loaded, dict):
-                    parsed_payload = loaded
-            except (ValueError, RecursionError):
-                parsed_payload = None
-
-        if parsed_payload is not None and (
-            parsed_payload.get("error_items") or parsed_payload.get("errors")
-        ):
-            _raise_structured_probe_errors(parsed_payload)
-
-        if returncode != 0:
+        if rc != 0:
             raw_detail = (stderr or stdout or "").strip()
-            code, stage, detail = _classify_container_exec_failure(
-                raw_detail, returncode=returncode
-            )
+            detail = f"docker image inspect config failed ({rc}): {raw_detail}"
             raise ContainerImageError(
-                code,
-                detail,
-                failed_stage=stage,
-                stages=build_failed_stages(stage, detail),
-            )
-
-        if parsed_payload is None:
-            detail = "container inspection did not emit a valid JSON object"
-            raise ContainerImageError(
-                "image_probe_failed",
+                "image_export_failed",
                 detail,
                 failed_stage="inspect_schema",
                 stages=build_failed_stages("inspect_schema", detail),
             )
-
         try:
-            tables, row_counts = _raw_tables_to_source_tables(
-                parsed_payload.get("tables") or (),
-                parsed_payload.get("relationships") or (),
+            cfg = json.loads(stdout.strip() or "{}")
+        except (ValueError, RecursionError) as exc:
+            detail = f"docker image inspect config returned invalid JSON: {exc}"
+            raise ContainerImageError(
+                "image_export_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            ) from exc
+        if not isinstance(cfg, dict):
+            detail = "docker image inspect config returned unexpected payload shape"
+            raise ContainerImageError(
+                "image_export_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
             )
-            return ImageProbeOutput(
-                tables=tables,
-                table_row_counts=row_counts,
-                schema_sql=str(parsed_payload.get("schema_sql") or ""),
-                openapi_spec=parsed_payload.get("openapi_spec"),
-                mcp_tools=parsed_payload.get("mcp_tools"),
-                declared_runtime=parsed_payload.get("declared_runtime"),
-                probe_source="docker",
-                resolved_image_digest=resolved_digest,
+        working_dir = _normalize_image_path(cfg.get("WorkingDir"), allow_root=False)
+        labels = cfg.get("Labels")
+        label_runtime: str | None = None
+        if isinstance(labels, Mapping):
+            raw_rt = labels.get(_RUNTIME_LABEL_KEY)
+            if isinstance(raw_rt, str) and raw_rt.strip():
+                label_runtime = raw_rt.strip()
+        return working_dir, label_runtime
+
+    def _build_export_plan(
+        self, working_dir: str | None
+    ) -> tuple[list[tuple[str, str]], list[str], frozenset[str], frozenset[str]]:
+        """Compute deduplicated ``docker cp`` targets and ordered search roots."""
+        search_roots: list[str] = []
+        if working_dir and working_dir not in search_roots:
+            search_roots.append(working_dir)
+        for root in ddl_introspect.DEFAULT_CONTAINER_SEARCH_ROOTS:
+            normalized = _normalize_image_path(root, allow_root=False)
+            if normalized and normalized not in search_roots:
+                search_roots.append(normalized)
+
+        explicit_allow: set[str] = set()
+        explicit_db: set[str] = set()
+        explicit_dir_roots: list[str] = []
+        explicit_root_files: list[str] = []
+
+        for raw_path, is_db_flag in (
+            (self.db_path, True),
+            (self.ddl_path, False),
+            (self.openapi_path, False),
+            (self.mcp_tools_path, False),
+        ):
+            if not raw_path:
+                continue
+            normalized = _normalize_image_path(raw_path, allow_root=False)
+            if normalized is None:
+                detail = f"disallowed or invalid explicit container path: {raw_path!r}"
+                raise ContainerImageError(
+                    "image_export_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+            explicit_allow.add(normalized)
+            if is_db_flag:
+                explicit_db.add(normalized)
+            parent = str(PurePosixPath(normalized).parent)
+            if parent == "/":
+                if normalized not in explicit_root_files:
+                    explicit_root_files.append(normalized)
+            elif not _is_denylisted_image_path(parent):
+                if parent not in explicit_dir_roots:
+                    explicit_dir_roots.append(parent)
+            else:
+                detail = f"explicit path targets denylisted directory: {raw_path!r}"
+                raise ContainerImageError(
+                    "image_export_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+
+        # Deduplicate directory copy targets: skip a root if a shallower ancestor is already copied.
+        all_dir_roots: list[str] = []
+        for root in [*search_roots, *explicit_dir_roots]:
+            if root not in all_dir_roots:
+                all_dir_roots.append(root)
+
+        def _is_covered_by_ancestor(candidate: str, chosen: Sequence[str]) -> bool:
+            return any(
+                candidate == existing or candidate.startswith(existing + "/")
+                for existing in chosen
             )
-        except Exception as exc:
-            detail = f"container inspection output failed schema validation: {exc}"
+
+        sorted_by_depth = sorted(
+            all_dir_roots, key=lambda r: (len(PurePosixPath(r).parts), r)
+        )
+        copy_dirs: list[str] = []
+        for root in sorted_by_depth:
+            if not _is_covered_by_ancestor(root, copy_dirs):
+                copy_dirs.append(root)
+
+        # Copy each directory WITHOUT trailing "/." so symlinked directories (e.g.
+        # /data -> /var/lib/postgresql/data) emit a SYMTYPE tar entry that is skipped
+        # instead of dereferencing into denylisted database data folders.
+        cp_targets: list[tuple[str, str]] = [
+            (d, str(PurePosixPath(d).parent)) for d in copy_dirs
+        ]
+        for root_file in explicit_root_files:
+            cp_targets.append((root_file, "/"))
+
+        return (
+            cp_targets,
+            search_roots,
+            frozenset(explicit_allow),
+            frozenset(explicit_db),
+        )
+
+    def _copy_target_into_export(
+        self,
+        container_name: str,
+        cp_source: str,
+        image_root: str,
+        export_dir: Path,
+        *,
+        extra_allow: frozenset[str],
+        extra_db: frozenset[str],
+        budget: _ExportBudget,
+        deadline: float,
+    ) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            detail = f"container export timed out after {self.timeout_seconds}s"
+            raise ContainerImageError(
+                "inspection_timeout",
+                detail,
+                retryable=True,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+
+        cmd = ["docker", "cp", f"{container_name}:{cp_source}", "-"]
+        try:
+            proc = subprocess.Popen(  # nosec B603 - strict list-args only
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            detail = "docker CLI is not available on PATH"
             raise ContainerImageError(
                 "image_probe_failed",
                 detail,
                 failed_stage="inspect_schema",
                 stages=build_failed_stages("inspect_schema", detail),
             ) from exc
+
+        stderr_buf = bytearray()
+        timed_out = threading.Event()
+
+        def _drain_stderr(stream: IO[bytes] | None) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    rem = _MAX_STDERR_BYTES - len(stderr_buf)
+                    if rem > 0:
+                        stderr_buf.extend(chunk[:rem])
+            finally:
+                stream.close()
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        t_err = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+        t_err.start()
+        timer = threading.Timer(remaining, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
+        tar_error: Exception | None = None
+        extracted_count = 0
+        try:
+            if proc.stdout is not None:
+                try:
+                    extracted_paths = _extract_allowlisted(
+                        proc.stdout,
+                        export_dir,
+                        image_root=image_root,
+                        extra_allow_image_paths=extra_allow,
+                        extra_db_image_paths=extra_db,
+                        budget=budget,
+                        max_db_file_bytes=self.max_export_db_bytes,
+                        max_text_file_bytes=self.max_export_text_bytes,
+                        max_total_bytes=self.max_export_total_bytes,
+                        max_files=self.max_export_files,
+                    )
+                    extracted_count = len(extracted_paths)
+                except ContainerImageError:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise
+                except (tarfile.TarError, OSError) as exc:
+                    tar_error = exc
+                finally:
+                    proc.stdout.close()
+            try:
+                returncode = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out.set()
+                proc.kill()
+                proc.wait()
+                returncode = -1
+        finally:
+            timer.cancel()
+            t_err.join(timeout=2.0)
+
+        if timed_out.is_set():
+            detail = f"docker cp export timed out after {self.timeout_seconds}s"
+            raise ContainerImageError(
+                "inspection_timeout",
+                detail,
+                retryable=True,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+
+        err_text = _rewrite_export_paths(
+            _scrub_secret(
+                stderr_buf.decode("utf-8", errors="replace").strip(),
+                self.registry_auth,
+            ),
+            export_dir,
+        )
+        if returncode != 0:
+            lowered = err_text.lower()
+            if extracted_count == 0 and any(
+                pat in lowered for pat in _CP_NOT_FOUND_PATTERNS
+            ):
+                return
+            detail = f"docker cp failed ({returncode}): {err_text}"
+            raise ContainerImageError(
+                "image_export_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+        if tar_error is not None:
+            safe_err = _rewrite_export_paths(str(tar_error), export_dir)
+            detail = f"failed reading exported container tar stream: {safe_err}"
+            raise ContainerImageError(
+                "image_export_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+
+    def probe(self, image_ref: str, runtime: ContainerRuntime) -> ImageProbeOutput:
+        validated_ref = validate_pinned_image_ref(image_ref)
+        validated_runtime = validate_runtime(runtime)
+
+        resolved_digest, resolved_platform = self._pull_and_verify_digest(validated_ref)
+        working_dir, label_runtime = self._inspect_image_config(validated_ref)
+        cp_targets, search_roots, explicit_allow, explicit_db = (
+            self._build_export_plan(working_dir)
+        )
+
+        container_name = f"alk-inspect-{uuid.uuid4().hex[:16]}"
+        deadline = time.monotonic() + self.timeout_seconds
+
+        with tempfile.TemporaryDirectory(prefix="alk-export-") as tmp_dir:
+            export_dir = Path(tmp_dir)
+            try:
+                create_timeout = max(1.0, deadline - time.monotonic())
+                create_cmd = ["docker", "create"]
+                if resolved_platform:
+                    create_cmd.extend(["--platform", resolved_platform])
+                create_cmd.extend(
+                    [
+                        "--network=none",
+                        "--entrypoint",
+                        "/alk-never-runs",
+                        "--name",
+                        container_name,
+                        validated_ref,
+                    ]
+                )
+                create_rc, create_out, create_err = _run_capped_subprocess(
+                    create_cmd,
+                    timeout_seconds=create_timeout,
+                    max_stdout_bytes=_DEFAULT_MAX_OUTPUT_BYTES,
+                    label="docker create",
+                    stage="inspect_schema",
+                    registry_auth=self.registry_auth,
+                )
+                if create_rc != 0:
+                    raw_detail = (create_err or create_out or "").strip()
+                    detail = f"docker create failed ({create_rc}): {raw_detail}"
+                    raise ContainerImageError(
+                        "image_export_failed",
+                        detail,
+                        failed_stage="inspect_schema",
+                        stages=build_failed_stages("inspect_schema", detail),
+                    )
+
+                budget = _ExportBudget()
+                for cp_source, image_root in cp_targets:
+                    self._copy_target_into_export(
+                        container_name,
+                        cp_source,
+                        image_root,
+                        export_dir,
+                        extra_allow=explicit_allow,
+                        extra_db=explicit_db,
+                        budget=budget,
+                        deadline=deadline,
+                    )
+            finally:
+                _force_remove_container(container_name)
+
+            rebased_config: dict[str, Any] = {
+                "runtime": validated_runtime.value,
+                "search_roots": [
+                    _rebase_image_path(export_dir, root) for root in search_roots
+                ],
+            }
+            if label_runtime:
+                rebased_config["label_runtime"] = label_runtime
+            if self.db_path:
+                rebased_config["db_path"] = _rebase_image_path(export_dir, self.db_path)
+            if self.ddl_path:
+                rebased_config["ddl_path"] = _rebase_image_path(
+                    export_dir, self.ddl_path
+                )
+            if self.openapi_path:
+                rebased_config["openapi_path"] = _rebase_image_path(
+                    export_dir, self.openapi_path
+                )
+            if self.mcp_tools_path:
+                rebased_config["mcp_tools_path"] = _rebase_image_path(
+                    export_dir, self.mcp_tools_path
+                )
+
+            parse_timeout = max(5.0, deadline - time.monotonic())
+            returncode, stdout, stderr = _run_capped_subprocess(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _INTROSPECT_SOURCE,
+                    json.dumps(rebased_config),
+                ],
+                timeout_seconds=parse_timeout,
+                max_stdout_bytes=self.max_output_bytes,
+                label="sandboxed schema introspection",
+                env={},
+                cwd=export_dir,
+                preexec_fn=_make_child_rlimit_preexec(
+                    self.limits.memory_mb, parse_timeout
+                ),
+                stage="inspect_schema",
+                registry_auth=self.registry_auth,
+            )
+
+            parsed_payload: dict[str, Any] | None = None
+            if stdout.strip():
+                try:
+                    loaded = json.loads(stdout)
+                    if isinstance(loaded, dict):
+                        parsed_payload = loaded
+                except (ValueError, RecursionError):
+                    parsed_payload = None
+
+            if parsed_payload is not None and (
+                parsed_payload.get("error_items") or parsed_payload.get("errors")
+            ):
+                rewritten_payload = dict(parsed_payload)
+                if isinstance(parsed_payload.get("errors"), list):
+                    rewritten_payload["errors"] = [
+                        _rewrite_export_paths(str(err), export_dir)
+                        for err in parsed_payload["errors"]
+                    ]
+                if isinstance(parsed_payload.get("error_items"), list):
+                    rewritten_items: list[Any] = []
+                    for item in parsed_payload["error_items"]:
+                        if isinstance(item, Mapping):
+                            updated = dict(item)
+                            if "detail" in updated:
+                                updated["detail"] = _rewrite_export_paths(
+                                    str(updated["detail"]), export_dir
+                                )
+                            rewritten_items.append(updated)
+                        else:
+                            rewritten_items.append(item)
+                    rewritten_payload["error_items"] = rewritten_items
+                _raise_structured_probe_errors(rewritten_payload)
+
+            if returncode != 0:
+                raw_detail = _rewrite_export_paths(
+                    (stderr or stdout or "").strip(), export_dir
+                )
+                detail = f"sandboxed schema introspection failed ({returncode}): {raw_detail}"
+                raise ContainerImageError(
+                    "image_probe_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+
+            if parsed_payload is None:
+                detail = "container inspection did not emit a valid JSON object"
+                raise ContainerImageError(
+                    "image_probe_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+
+            try:
+                tables, row_counts = _raw_tables_to_source_tables(
+                    parsed_payload.get("tables") or (),
+                    parsed_payload.get("relationships") or (),
+                )
+                return ImageProbeOutput(
+                    tables=tables,
+                    table_row_counts=row_counts,
+                    schema_sql=str(parsed_payload.get("schema_sql") or ""),
+                    openapi_spec=parsed_payload.get("openapi_spec"),
+                    mcp_tools=parsed_payload.get("mcp_tools"),
+                    declared_runtime=parsed_payload.get("declared_runtime"),
+                    probe_source="docker",
+                    resolved_image_digest=resolved_digest,
+                )
+            except Exception as exc:
+                detail = _rewrite_export_paths(
+                    f"container inspection output failed schema validation: {exc}",
+                    export_dir,
+                )
+                raise ContainerImageError(
+                    "image_probe_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                ) from exc
 
 
 class LocalFixtureProbeRunner:

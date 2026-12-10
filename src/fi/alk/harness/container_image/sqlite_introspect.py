@@ -25,16 +25,51 @@ _VIRTUAL_SHADOW_SUFFIXES = (
     "_segments",
     "_stat",
 )
-_DEFAULT_SEARCH_ROOTS = ("/app", "/data", "/srv")
-_DEFAULT_DDL_ROOTS = (
-    "/docker-entrypoint-initdb.d",
-    "/app",
-    "/data",
-    "/srv",
-    "/migrations",
-    "/db",
-)
+if (
+    "DEFAULT_CONTAINER_SEARCH_ROOTS" not in globals()
+    or "VENDOR_DIR_NAMES" not in globals()
+):
+    try:
+        from .ddl_introspect import (
+            DEFAULT_CONTAINER_SEARCH_ROOTS,
+            VENDOR_DIR_NAMES,
+        )
+    except ImportError:
+        DEFAULT_CONTAINER_SEARCH_ROOTS = (
+            "/docker-entrypoint-initdb.d",
+            "/app",
+            "/data",
+            "/srv",
+            "/usr/src/app",
+            "/opt/app",
+            "/code",
+            "/workspace",
+            "/migrations",
+            "/db",
+        )
+        VENDOR_DIR_NAMES = frozenset(
+            {
+                "node_modules",
+                "site-packages",
+                "dist-packages",
+                "vendor",
+                ".git",
+                "__pycache__",
+            }
+        )
+
+_DEFAULT_SEARCH_ROOTS = DEFAULT_CONTAINER_SEARCH_ROOTS
+_DEFAULT_DDL_ROOTS = DEFAULT_CONTAINER_SEARCH_ROOTS
+_VENDOR_DIRS = VENDOR_DIR_NAMES
 _DDL_RUNTIMES = frozenset({"postgres_rest", "mysql_rest"})
+_OPENAPI_FILENAMES = (
+    "openapi.json",
+    "swagger.json",
+    "openapi.yaml",
+    "openapi.yml",
+    "swagger.yaml",
+    "swagger.yml",
+)
 
 
 def _get_ddl_helpers() -> tuple[Any, Any] | None:
@@ -151,6 +186,7 @@ def introspect_sqlite_file(db_path: Path) -> dict[str, Any]:
     uri = f"file:{path.resolve()}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True)
     try:
+        conn.execute("PRAGMA trusted_schema=OFF")
         rows = conn.execute(
             "SELECT name, sql FROM sqlite_master "
             "WHERE type = 'table' AND sql IS NOT NULL ORDER BY name"
@@ -275,23 +311,64 @@ def introspect_sqlite_file(db_path: Path) -> dict[str, Any]:
         conn.close()
 
 
+def _in_vendor_dir(path: Path, root: Path) -> bool:
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    return any(part in _VENDOR_DIRS for part in parts)
+
+
 def _find_first(roots: list[Path], patterns: tuple[str, ...]) -> Path | None:
     for root in roots:
         if not root.is_dir():
             continue
         for pattern in patterns:
-            matches = sorted(p for p in root.rglob(pattern) if p.is_file())
+            matches = sorted(
+                p
+                for p in root.rglob(pattern)
+                if p.is_file() and not _in_vendor_dir(p, root)
+            )
             if matches:
                 return matches[0]
     return None
 
 
+def _safe_load_yaml_no_aliases(raw_text: str) -> Any:
+    """Parse YAML using SafeLoader with YAML aliases/anchors disabled (prevents alias bombs)."""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError(
+            f"PyYAML is unavailable to parse YAML OpenAPI spec: {exc}"
+        ) from exc
+
+    class _NoAliasSafeLoader(yaml.SafeLoader):
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.check_event(yaml.AliasEvent):
+                raise yaml.composer.ComposerError(
+                    None, None, "YAML aliases are not allowed in OpenAPI specs", None
+                )
+            return super().compose_node(parent, index)
+
+    try:
+        return yaml.load(raw_text, Loader=_NoAliasSafeLoader)  # nosec B506 - SafeLoader subclass with aliases rejected
+    except Exception as exc:
+        raise ValueError(f"invalid YAML: {exc}") from exc
+
+
+def _parse_openapi_file(path: Path) -> Any:
+    raw_text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in (".yaml", ".yml"):
+        return _safe_load_yaml_no_aliases(raw_text)
+    return json.loads(raw_text)
+
+
 def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
-    """Run bounded, fail-loud read-only metadata discovery inside a container filesystem."""
+    """Run bounded, fail-loud read-only metadata discovery on exported container files."""
     runtime = str(config.get("runtime") or "sqlite_mcp").strip()
     is_ddl_runtime = runtime in _DDL_RUNTIMES
-    default_roots = _DEFAULT_DDL_ROOTS if is_ddl_runtime else _DEFAULT_SEARCH_ROOTS
-    raw_roots = config.get("search_roots") or list(default_roots)
+    raw_roots = config.get("search_roots") or list(_DEFAULT_SEARCH_ROOTS)
     roots = [Path(r) for r in raw_roots]
     errors: list[str] = []
     error_items: list[dict[str, str]] = []
@@ -318,6 +395,10 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
                 stage="detect_runtime",
                 detail=f"failed to parse runtime marker {marker_file}: {exc}",
             )
+    if declared_runtime is None:
+        raw_label_rt = config.get("label_runtime")
+        if isinstance(raw_label_rt, str) and raw_label_rt.strip():
+            declared_runtime = raw_label_rt.strip()
 
     explicit_ddl = config.get("ddl_path")
     if is_ddl_runtime or explicit_ddl:
@@ -393,7 +474,7 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
     openapi_file = (
         Path(explicit_openapi)
         if explicit_openapi
-        else _find_first(roots, ("openapi.json", "swagger.json"))
+        else _find_first(roots, _OPENAPI_FILENAMES)
     )
     if explicit_openapi and (openapi_file is None or not openapi_file.is_file()):
         _add_error(
@@ -404,13 +485,13 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
         )
     elif openapi_file is not None:
         try:
-            parsed = json.loads(openapi_file.read_text(encoding="utf-8"))
+            parsed = _parse_openapi_file(openapi_file)
             if not isinstance(parsed, dict):
                 _add_error(
                     errors,
                     error_items,
                     code="openapi_parse_failed",
-                    detail=f"openapi spec must be a JSON object: {openapi_file}",
+                    detail=f"openapi spec must be a JSON/YAML object: {openapi_file}",
                 )
             else:
                 openapi_spec = parsed

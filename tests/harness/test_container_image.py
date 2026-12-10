@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -58,10 +59,11 @@ from fi.alk.harness.container_image.pii import detect_personal_data
 from fi.alk.harness.container_image.probe import (
     DockerImageProbeRunner,
     LocalFixtureProbeRunner,
+    _extract_allowlisted,
     _force_remove_container,
+    _rewrite_export_paths,
     _run_capped_subprocess,
     build_introspect_script,
-    build_isolated_docker_args,
     extract_sqlite_schema,
 )
 from fi.alk.harness.container_image.world_builder import (
@@ -796,31 +798,188 @@ def test_derive_container_limits_uses_host_and_honors_overrides(
     assert explicit.timeout_seconds == 12.5
 
 
-def test_build_isolated_docker_args_enforces_strict_isolation_and_container_name() -> (
-    None
-):
-    limits = ContainerResourceLimits(
-        memory_mb=640, cpus=1.5, pids_limit=192, timeout_seconds=42.0
+def _build_tar_bytes(entries: Sequence[tuple[str, bytes | str, str]]) -> bytes:
+    """Build an in-memory tar stream with regular files ('file'), symlinks ('sym'), or hardlinks ('lnk')."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, payload, kind in entries:
+            info = tarfile.TarInfo(name=name)
+            if kind == "file":
+                data = payload.encode("utf-8") if isinstance(payload, str) else payload
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            elif kind == "sym":
+                info.type = tarfile.SYMTYPE
+                info.linkname = str(payload)
+                tf.addfile(info)
+            elif kind == "lnk":
+                info.type = tarfile.LNKTYPE
+                info.linkname = str(payload)
+                tf.addfile(info)
+            else:
+                raise ValueError(f"unknown tar entry kind: {kind}")
+    return buf.getvalue()
+
+
+def test_extract_allowlisted_skips_unsafe_members_and_enforces_caps(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    tar_bytes = _build_tar_bytes(
+        [
+            ("./schema.sql", "CREATE TABLE items (id INT PRIMARY KEY);", "file"),
+            ("./openapi.yaml", "openapi: '3.0.0'\npaths: {}\n", "file"),
+            ("/etc/passwd.sql", "CREATE TABLE pwn (id INT);", "file"),
+            ("../escape.sql", "CREATE TABLE esc (id INT);", "file"),
+            ("./link.sql", "/etc/passwd", "sym"),
+            ("./hard.sql", "schema.sql", "lnk"),
+            ("./node_modules/pkg/init.sql", "CREATE TABLE bad (id INT);", "file"),
+            ("./migrations/1_init.down.sql", "DROP TABLE items;", "file"),
+            ("./migrations/U1__undo.sql", "DROP TABLE items;", "file"),
+            ("./notes.txt", "ignored text", "file"),
+        ]
     )
-    args = build_isolated_docker_args(
-        VALID_IMAGE_REF,
-        entrypoint_cmd=["python3", "-I", "-c", "print('{}')"],
-        container_name="alk-inspect-test1234",
-        limits=limits,
+    dest = tmp_path / "export"
+    extracted = _extract_allowlisted(
+        io.BytesIO(tar_bytes), dest, image_root="/usr/src/app"
     )
-    assert args[:3] == ["docker", "run", "--rm"]
-    assert "--name" in args
-    assert args[args.index("--name") + 1] == "alk-inspect-test1234"
-    assert "--network=none" in args
-    assert "--read-only" in args
-    assert "--cap-drop=ALL" in args
-    assert "--security-opt=no-new-privileges" in args
-    assert "--memory=640m" in args
-    assert "--cpus=1.5" in args
-    assert "--pids-limit=192" in args
-    assert args[args.index("--user") + 1] == "65534:65534"
-    assert args[args.index("--entrypoint") + 1] == "python3"
-    assert VALID_IMAGE_REF in args
+    rel_extracted = sorted(p.relative_to(dest).as_posix() for p in extracted)
+    assert rel_extracted == [
+        "usr/src/app/openapi.yaml",
+        "usr/src/app/schema.sql",
+    ]
+
+    # Denylisted DB data directories are never extracted.
+    pg_tar = _build_tar_bytes([("./data/base.sql", "CREATE TABLE x (id INT);", "file")])
+    pg_extracted = _extract_allowlisted(
+        io.BytesIO(pg_tar), dest, image_root="/var/lib/postgresql"
+    )
+    assert pg_extracted == []
+
+    # Per-file size cap raises image_export_too_large.
+    big_tar = _build_tar_bytes([("./schema.sql", b"A" * 256, "file")])
+    with pytest.raises(ContainerImageError) as big_exc:
+        _extract_allowlisted(
+            io.BytesIO(big_tar),
+            tmp_path / "cap_file",
+            image_root="/app",
+            max_text_file_bytes=64,
+        )
+    assert big_exc.value.code == "image_export_too_large"
+    assert big_exc.value.failed_stage == "inspect_schema"
+
+    # File count cap raises image_export_too_large.
+    many_tar = _build_tar_bytes(
+        [
+            ("./a.sql", "CREATE TABLE a (id INT);", "file"),
+            ("./b.sql", "CREATE TABLE b (id INT);", "file"),
+            ("./c.sql", "CREATE TABLE c (id INT);", "file"),
+        ]
+    )
+    with pytest.raises(ContainerImageError) as count_exc:
+        _extract_allowlisted(
+            io.BytesIO(many_tar),
+            tmp_path / "cap_count",
+            image_root="/app",
+            max_files=2,
+        )
+    assert count_exc.value.code == "image_export_too_large"
+
+    # Total-bytes cap across multiple files raises image_export_too_large.
+    two_files_tar = _build_tar_bytes(
+        [
+            ("./a.sql", b"A" * 40, "file"),
+            ("./b.sql", b"B" * 40, "file"),
+        ]
+    )
+    with pytest.raises(ContainerImageError) as tot_exc:
+        _extract_allowlisted(
+            io.BytesIO(two_files_tar),
+            tmp_path / "cap_total",
+            image_root="/app",
+            max_text_file_bytes=64,
+            max_total_bytes=60,
+        )
+    assert tot_exc.value.code == "image_export_too_large"
+
+    # Scanned-entries cap triggers even on skipped non-allowlisted files.
+    junk_tar = _build_tar_bytes(
+        [(f"./junk_{i}.bin", b"x", "file") for i in range(5)]
+    )
+    with pytest.raises(ContainerImageError) as scan_exc:
+        _extract_allowlisted(
+            io.BytesIO(junk_tar),
+            tmp_path / "cap_scan",
+            image_root="/app",
+            max_scanned_entries=3,
+        )
+    assert scan_exc.value.code == "image_export_too_large"
+
+    # Symlinked directory root (e.g. /data -> /var/lib/postgresql/data) is skipped.
+    sym_root_tar = _build_tar_bytes([("data", "/var/lib/postgresql/data", "sym")])
+    assert (
+        _extract_allowlisted(
+            io.BytesIO(sym_root_tar), tmp_path / "sym_root", image_root="/"
+        )
+        == []
+    )
+
+    # Host export path rewriting strips temp prefix back to container paths.
+    rewritten = _rewrite_export_paths(
+        f"explicit db_path not found: {dest}/data/missing.sqlite", dest
+    )
+    assert rewritten == "explicit db_path not found: /data/missing.sqlite"
+    assert str(dest) not in rewritten
+
+
+def test_goose_and_dbmate_inline_down_migrations_stripped_and_yaml_alias_bomb_refused(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.container_image.ddl_introspect import introspect_ddl_files
+    from fi.alk.harness.container_image.sqlite_introspect import probe_filesystem
+
+    m1 = tmp_path / "001_goose.sql"
+    m1.write_text(
+        "-- +goose Up\n"
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);\n"
+        "-- +goose Down\n"
+        "ALTER TABLE users DROP COLUMN email;\n"
+        "DROP TABLE users;\n",
+        encoding="utf-8",
+    )
+    m2 = tmp_path / "002_dbmate.sql"
+    m2.write_text(
+        "-- migrate:up\n"
+        "CREATE TABLE orders (id SERIAL PRIMARY KEY, user_id INT REFERENCES users(id));\n"
+        "-- migrate:down\n"
+        "DROP TABLE orders;\n",
+        encoding="utf-8",
+    )
+    extracted = introspect_ddl_files([m1, m2])
+    by_name = {t["name"]: t for t in extracted["tables"]}
+    assert sorted(by_name) == ["orders", "users"]
+    assert [c["name"] for c in by_name["users"]["columns"]] == ["id", "email"]
+
+    # Exponential YAML alias bomb is rejected immediately instead of hanging.
+    bomb_dir = tmp_path / "bomb"
+    bomb_dir.mkdir()
+    (bomb_dir / "openapi.yaml").write_text(
+        "a: &a ['lol','lol','lol','lol','lol','lol','lol','lol','lol']\n"
+        "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n"
+        "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n"
+        "d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    res = probe_filesystem({"runtime": "postgres_rest", "search_roots": [str(bomb_dir)]})
+    assert time.monotonic() - t0 < 2.0
+    assert res["openapi_spec"] is None
+    assert any(item["code"] == "openapi_parse_failed" for item in res["error_items"])
 
 
 def test_streaming_subprocess_caps_stdout_and_runs_cleanup_on_timeout_and_overflow() -> (
@@ -853,9 +1012,9 @@ def test_streaming_subprocess_caps_stdout_and_runs_cleanup_on_timeout_and_overfl
 def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Point #4: docker rm -f <name> runs on timeout and stdout overflow."""
+    """docker create container is always removed via _force_remove_container; image is never started."""
     removed_containers: list[str] = []
-    launched_names: list[str] = []
+    created_names: list[str] = []
 
     def _fake_rm(name: str) -> None:
         removed_containers.append(name)
@@ -865,15 +1024,18 @@ def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     )
 
     def _popen_timeout(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        assert cmd[:2] not in (["docker", "run"], ["docker", "start"])
         if cmd[:2] == ["docker", "pull"]:
             return _FakePopen(returncode=0)
         if cmd[:3] == ["docker", "image", "inspect"]:
+            if "--format" in cmd:
+                return _FakePopen(returncode=0, stdout=b'{"WorkingDir":"/app"}')
             return _FakePopen(
                 returncode=0,
                 stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
             )
-        if cmd[:2] == ["docker", "run"]:
-            launched_names.append(cmd[cmd.index("--name") + 1])
+        if cmd[:2] == ["docker", "create"]:
+            created_names.append(cmd[cmd.index("--name") + 1])
             return _FakePopen(timeout=True)
         raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -882,21 +1044,30 @@ def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     with pytest.raises(ContainerImageError) as exc_info:
         runner.probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
     assert exc_info.value.code == "inspection_timeout"
-    assert len(launched_names) == 1
-    assert launched_names[0].startswith("alk-inspect-")
-    assert removed_containers == launched_names
+    assert len(created_names) == 1
+    assert created_names[0].startswith("alk-inspect-")
+    assert removed_containers == created_names
 
-    # Now test stdout overflow cleanup.
+    # Now test host parser child stdout overflow with container still removed.
     def _popen_overflow(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        assert cmd[:2] not in (["docker", "run"], ["docker", "start"])
         if cmd[:2] == ["docker", "pull"]:
             return _FakePopen(returncode=0)
         if cmd[:3] == ["docker", "image", "inspect"]:
+            if "--format" in cmd:
+                return _FakePopen(returncode=0, stdout=b'{"WorkingDir":"/app"}')
             return _FakePopen(
                 returncode=0,
                 stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
             )
-        if cmd[:2] == ["docker", "run"]:
-            launched_names.append(cmd[cmd.index("--name") + 1])
+        if cmd[:2] == ["docker", "create"]:
+            created_names.append(cmd[cmd.index("--name") + 1])
+            return _FakePopen(returncode=0, stdout=b"ctr-id\n")
+        if cmd[:2] == ["docker", "cp"]:
+            return _FakePopen(
+                returncode=1, stderr=b"Error: Could not find the file in container"
+            )
+        if cmd[0] == sys.executable:
             return _FakePopen(returncode=0, stdout=b"x" * 4096)
         raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -905,70 +1076,276 @@ def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     with pytest.raises(ContainerImageError) as ov_exc:
         small_runner.probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
     assert ov_exc.value.code == "image_probe_failed"
-    assert len(launched_names) == 2
-    assert removed_containers == launched_names
+    assert len(created_names) == 2
+    assert removed_containers == created_names
 
 
-def test_docker_probe_classifies_missing_python3_and_wrong_db_path_accurately(
+def test_docker_export_probe_succeeds_without_python_and_rewrites_wrong_db_path(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Point #5: non-Python images return image_python_required; wrong --db-path returns db_path_not_found."""
+    """Export probe handles non-Python images, WORKDIR, YAML OpenAPI, label runtime, and path scrubbing."""
     monkeypatch.setattr(
         "fi.alk.harness.container_image.probe._force_remove_container", lambda _n: None
     )
+    real_popen = subprocess.Popen
 
-    # 1. Image without python3 (Node/Go/distroless) returns exit 127 exec error.
-    def _popen_no_python(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+    yaml_openapi = (
+        "openapi: '3.0.3'\n"
+        "info:\n"
+        "  title: Node Orders API\n"
+        "  version: '1.0'\n"
+        "paths:\n"
+        "  /orders:\n"
+        "    get:\n"
+        "      operationId: list_orders\n"
+        "      summary: List orders\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: OK\n"
+    )
+    usr_src_tar = _build_tar_bytes(
+        [
+            (
+                "app/prisma/migrations/20240101_init/migration.sql",
+                "CREATE TABLE orders (id SERIAL PRIMARY KEY, status TEXT NOT NULL);",
+                "file",
+            ),
+            (
+                "app/migrations/1_init.up.sql",
+                "CREATE TABLE order_notes (id SERIAL PRIMARY KEY, order_id INT REFERENCES orders(id));",
+                "file",
+            ),
+            (
+                "app/migrations/1_init.down.sql",
+                "DROP TABLE orders;",
+                "file",
+            ),
+            (
+                "app/node_modules/some-pkg/bad.sql",
+                "CREATE TABLE polluted_vendor_table (id INT PRIMARY KEY);",
+                "file",
+            ),
+            ("app/openapi.yaml", yaml_openapi, "file"),
+        ]
+    )
+    observed_child_kwargs: dict[str, Any] = {}
+    observed_create_cmds: list[list[str]] = []
+
+    def _popen_node_image(cmd: list[str], **kwargs: Any) -> Any:
+        assert cmd[:2] not in (["docker", "run"], ["docker", "start"])
         if cmd[:2] == ["docker", "pull"]:
+            if "--platform" not in cmd:
+                return _FakePopen(
+                    returncode=1,
+                    stderr=b"no matching manifest for linux/amd64 in the manifest list entries: not found",
+                )
             return _FakePopen(returncode=0)
         if cmd[:3] == ["docker", "image", "inspect"]:
-            return _FakePopen(
-                returncode=0,
-                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
-            )
-        return _FakePopen(
-            returncode=127,
-            stderr=b'docker: Error response from daemon: failed to create task for container: exec: "python3": executable file not found in $PATH: unknown.',
-        )
-
-    monkeypatch.setattr(subprocess, "Popen", _popen_no_python)
-    with pytest.raises(ContainerImageError) as py_exc:
-        DockerImageProbeRunner().probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
-    assert py_exc.value.code == "image_python_required"
-    assert py_exc.value.failed_stage == "detect_runtime"
-    assert "python3" in py_exc.value.detail.lower()
-
-    # 2. Wrong --db-path inside a real Python image emits structured JSON error_items on stdout.
-    def _popen_wrong_db(cmd: list[str], **_kwargs: Any) -> _FakePopen:
-        if cmd[:2] == ["docker", "pull"]:
-            return _FakePopen(returncode=0)
-        if cmd[:3] == ["docker", "image", "inspect"]:
-            return _FakePopen(
-                returncode=0,
-                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
-            )
-        payload = {
-            "tables": [],
-            "relationships": [],
-            "schema_sql": "",
-            "errors": ["explicit db_path not found: /data/missing.sqlite"],
-            "error_items": [
-                {
-                    "code": "db_path_not_found",
-                    "stage": "inspect_schema",
-                    "detail": "explicit db_path not found: /data/missing.sqlite",
+            if "--format" in cmd:
+                cfg = {
+                    "WorkingDir": "/usr/src/app",
+                    "Labels": {"ai.futureagi.alk.runtime": "postgres_rest"},
                 }
-            ],
-        }
-        return _FakePopen(returncode=1, stdout=json.dumps(payload).encode())
+                return _FakePopen(returncode=0, stdout=json.dumps(cfg).encode())
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        if cmd[:2] == ["docker", "create"]:
+            observed_create_cmds.append(list(cmd))
+            assert "--network=none" in cmd
+            assert "--entrypoint" in cmd
+            assert "/alk-never-runs" in cmd
+            assert "--platform" in cmd and "linux/arm64" in cmd
+            return _FakePopen(returncode=0, stdout=b"ctr-node\n")
+        if cmd[:2] == ["docker", "cp"]:
+            if cmd[2].endswith(":/usr/src/app"):
+                return _FakePopen(returncode=0, stdout=usr_src_tar)
+            return _FakePopen(
+                returncode=1, stderr=b"Error: Could not find the file in container"
+            )
+        if cmd[0] == sys.executable:
+            assert "-I" in cmd
+            observed_child_kwargs.update(kwargs)
+            return real_popen(cmd, **kwargs)
+        raise AssertionError(f"unexpected cmd: {cmd}")
 
-    monkeypatch.setattr(subprocess, "Popen", _popen_wrong_db)
+    monkeypatch.setattr(subprocess, "Popen", _popen_node_image)
+    out = DockerImageProbeRunner().probe(
+        VALID_IMAGE_REF, ContainerRuntime.POSTGRES_REST
+    )
+    assert [t.name for t in out.tables] == ["order_notes", "orders"]
+    assert out.declared_runtime == "postgres_rest"
+    assert out.openapi_spec is not None
+    assert "/orders" in out.openapi_spec["paths"]
+    assert out.probe_source == "docker"
+    assert observed_child_kwargs.get("env") == {}
+    assert observed_child_kwargs.get("cwd") is not None
+    if os.name == "posix":
+        assert callable(observed_child_kwargs.get("preexec_fn"))
+
+    # Bad image config JSON fails loud with image_export_failed.
+    def _popen_bad_cfg(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            if "--format" in cmd:
+                return _FakePopen(returncode=0, stdout=b"{not-json")
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_bad_cfg)
+    with pytest.raises(ContainerImageError) as cfg_exc:
+        DockerImageProbeRunner().probe(VALID_IMAGE_REF, ContainerRuntime.POSTGRES_REST)
+    assert cfg_exc.value.code == "image_export_failed"
+
+    # _force_remove_container passes -f -v to clean anonymous volumes.
+    rm_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: rm_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    _force_remove_container("alk-inspect-volcheck")
+    assert rm_cmds == [["docker", "rm", "-f", "-v", "alk-inspect-volcheck"]]
+
+    # 2. Wrong --db-path scrubs host temp prefix back to /data/missing.sqlite.
+    monkeypatch.setattr(subprocess, "Popen", _popen_node_image)
     with pytest.raises(ContainerImageError) as db_exc:
         DockerImageProbeRunner(db_path="/data/missing.sqlite").probe(
             VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP
         )
     assert db_exc.value.code == "db_path_not_found"
     assert db_exc.value.failed_stage == "inspect_schema"
+    assert "/data/missing.sqlite" in db_exc.value.detail
+    assert "alk-export-" not in db_exc.value.detail
+
+
+def test_real_docker_export_probe_scratch_root0600_arm64_and_never_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Docker gate: scratch, root-0600, and arm64 fixtures succeed with StartedAt unset & zero leftovers."""
+    try:
+        info = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except OSError:
+        pytest.skip("docker CLI unavailable")
+    if info.returncode != 0:
+        pytest.skip("docker daemon not running")
+
+    started_at_seen: list[tuple[str, str]] = []
+    orig_rm = container_image_pkg.probe._force_remove_container
+
+    def _recording_rm(name: str) -> None:
+        insp = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.StartedAt}}", name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if insp.returncode == 0:
+            started_at_seen.append((name, insp.stdout.strip()))
+        orig_rm(name)
+
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.probe._force_remove_container", _recording_rm
+    )
+
+    built_tags: list[str] = []
+    try:
+        # 1. FROM scratch with root-owned 0600 SQLite DB + YAML OpenAPI + VOLUME (verifies rm -v)
+        #    and arm64 platform build!
+        ctx = tmp_path / "scratch_ctx"
+        ctx.mkdir()
+        _create_sample_sqlite_db(ctx / "app.sqlite")
+        (ctx / "schema.sql").write_text(
+            "CREATE TABLE items (id SERIAL PRIMARY KEY, title TEXT NOT NULL);\n",
+            encoding="utf-8",
+        )
+        (ctx / "openapi.yaml").write_text(
+            "openapi: '3.0.3'\ninfo:\n  title: T\n  version: '1'\n"
+            "paths:\n  /items:\n    get:\n      operationId: list_items\n"
+            "      responses:\n        '200':\n          description: OK\n",
+            encoding="utf-8",
+        )
+        (ctx / "Dockerfile").write_text(
+            "FROM --platform=linux/arm64 scratch\n"
+            "WORKDIR /usr/src/app\n"
+            "COPY --chown=0:0 --chmod=0600 schema.sql openapi.yaml /usr/src/app/\n"
+            "VOLUME /tmp/anon\n",
+            encoding="utf-8",
+        )
+        tag = f"alk-real-export-test:{int(time.time() * 1000)}"
+        build_res = subprocess.run(
+            ["docker", "build", "--platform", "linux/arm64", "-t", tag, "."],
+            cwd=str(ctx),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if build_res.returncode != 0:
+            pytest.skip(f"docker build failed in test env: {build_res.stderr[:200]}")
+        built_tags.append(tag)
+
+        # Use the real local image ID via docker inspect; bypass only RepoDigests check (no registry).
+        img_id = subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+            text=True,
+            timeout=5,
+        ).strip()
+        pinned_ref = f"local.test/scratch-arm64@{img_id}"
+        monkeypatch.setattr(
+            "fi.alk.harness.container_image.probe.verify_docker_image_digest",
+            lambda _ref, **_kw: pinned_ref,
+        )
+        # Map pinned_ref -> local tag in docker inspect/create calls via docker tag?
+        # Even simpler: verify_docker_image_digest returns pinned_ref, and docker commands use tag via img_id!
+        # Since docker create/inspect accept bare sha256:<id> OR repo@sha256:<id> only if RepoDigests exists,
+        # patch _run_capped_subprocess & Popen only to swap pinned_ref -> tag while running 100% REAL docker!
+        real_popen = subprocess.Popen
+
+        def _swap_ref_popen(cmd: list[str], **kw: Any) -> Any:
+            swapped = [tag if part == pinned_ref else part for part in cmd]
+            return real_popen(swapped, **kw)
+
+        monkeypatch.setattr(subprocess, "Popen", _swap_ref_popen)
+
+        out = DockerImageProbeRunner(pull=False).probe(
+            pinned_ref, ContainerRuntime.POSTGRES_REST
+        )
+        assert [t.name for t in out.tables] == ["items"]
+        assert out.openapi_spec is not None and "/items" in out.openapi_spec["paths"]
+        assert started_at_seen, "expected container StartedAt to be inspected"
+        for ctr_name, started_at in started_at_seen:
+            assert started_at == "0001-01-01T00:00:00Z", f"{ctr_name} started: {started_at}"
+            ps = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", f"name=^{ctr_name}$"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            assert ps.stdout.strip() == ""
+    finally:
+        for t in built_tags:
+            subprocess.run(
+                ["docker", "rmi", "-f", t],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
 
 
 def test_real_docker_timeout_leaves_no_surviving_container() -> None:

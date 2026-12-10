@@ -157,7 +157,10 @@ def default_not_read_items() -> list[NotReadItem]:
         NotReadItem(
             id="network",
             label="Live external services & network traffic",
-            detail="Inspection runs in a sealed --network=none sandbox; outbound calls are refused.",
+            detail=(
+                "The image is never started; its files are copied out and read "
+                "in a sealed sandbox."
+            ),
         ),
         NotReadItem(
             id="db_internals",
