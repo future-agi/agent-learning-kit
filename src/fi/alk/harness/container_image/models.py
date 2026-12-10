@@ -235,7 +235,13 @@ class ContainerRuntime(str, Enum):
 SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
 
 ProbeSource = Literal["docker", "fixture"]
+ArtifactOrigin = Literal["image", "supplied"]
+ArtifactSourceKey = Literal["tables", "tools"]
 PersonalDataAction = Literal["replace_with_generated_data", "drop_column"]
+
+
+def default_artifact_sources() -> dict[ArtifactSourceKey, ArtifactOrigin]:
+    return {"tables": "image", "tools": "image"}
 
 ProofCheckName = Literal[
     "starts_from_pinned_image",
@@ -456,16 +462,23 @@ def validate_pinned_image_ref(image_ref: str) -> str:
     return image_ref
 
 
-def strip_example_values(value: Any) -> Any:
+_MAX_STRIP_DEPTH = 64
+
+
+def strip_example_values(value: Any, *, _depth: int = 0) -> Any:
     """Recursively remove ``example``/``examples`` keys so sample row values never persist."""
+    if _depth > _MAX_STRIP_DEPTH:
+        raise ValueError(
+            f"nested specification exceeds maximum depth of {_MAX_STRIP_DEPTH}"
+        )
     if isinstance(value, dict):
         return {
-            key: strip_example_values(item)
+            key: strip_example_values(item, _depth=_depth + 1)
             for key, item in value.items()
             if key not in _EXAMPLE_KEYS
         }
     if isinstance(value, list):
-        return [strip_example_values(item) for item in value]
+        return [strip_example_values(item, _depth=_depth + 1) for item in value]
     return value
 
 
@@ -527,12 +540,30 @@ class ContainerImageInspection(_Strict):
     schema_sql: str = ""
     stages: list[InspectionStage] = Field(default_factory=build_completed_stages)
     not_read: list[NotReadItem] = Field(default_factory=default_not_read_items)
+    artifact_sources: dict[ArtifactSourceKey, ArtifactOrigin] = Field(
+        default_factory=default_artifact_sources
+    )
     inspected_at: str = Field(default_factory=_utc_now_iso)
 
     # Non-serializable in-process attestation set only by ``inspect_container_image``
     # after a real Docker probe succeeds. Deserialized JSON payloads leave this None so
     # callers cannot spoof ``probe_source="docker"`` without live digest re-verification.
     _verified_docker_digest: str | None = PrivateAttr(default=None)
+
+    @field_validator("artifact_sources")
+    @classmethod
+    def _normalize_artifact_sources(
+        cls, value: Mapping[str, str]
+    ) -> dict[ArtifactSourceKey, ArtifactOrigin]:
+        normalized: dict[ArtifactSourceKey, ArtifactOrigin] = {
+            "tables": "image",
+            "tools": "image",
+        }
+        for key in ("tables", "tools"):
+            raw = value.get(key)
+            if raw in ("image", "supplied"):
+                normalized[key] = raw
+        return normalized
 
     @field_validator("image_ref")
     @classmethod
@@ -595,6 +626,8 @@ class ContainerProofReport(_Strict):
 
 __all__ = [
     "AUTO_RUNTIME",
+    "ArtifactOrigin",
+    "ArtifactSourceKey",
     "CheckConstraint",
     "ContainerImageError",
     "ContainerImageInspection",
@@ -626,6 +659,7 @@ __all__ = [
     "ToolDefinition",
     "build_completed_stages",
     "build_failed_stages",
+    "default_artifact_sources",
     "default_not_read_items",
     "strip_example_values",
     "validate_inspect_image_ref",

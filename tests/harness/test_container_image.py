@@ -806,6 +806,79 @@ def test_resolve_image_digest_pins_tags_handles_docker_hub_and_rejects_mismatch(
     assert mm_exc.value.failed_stage == "resolve_digest"
 
 
+def test_supplied_artifacts_record_provenance_strip_examples_and_keep_no_rows(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.container_image.sealer import _release_metadata
+
+    yaml_openapi = (
+        "openapi: '3.0.3'\n"
+        "info:\n"
+        "  title: FastAPI App\n"
+        "  version: '1.0'\n"
+        "paths:\n"
+        "  /tickets:\n"
+        "    get:\n"
+        "      operationId: list_tickets\n"
+        "      summary: List tickets\n"
+        "      parameters:\n"
+        "        - name: status\n"
+        "          in: query\n"
+        "          schema:\n"
+        "            type: string\n"
+        "            example: SECRET_EXAMPLE_VALUE\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: OK\n"
+    )
+    ddl_with_rows = (
+        "CREATE TABLE tickets (id SERIAL PRIMARY KEY, email TEXT NOT NULL, status TEXT);\n"
+        "INSERT INTO tickets (id, email, status) VALUES (1, 'real_customer@secret.com', 'open'), (2, 'bob@secret.com', 'closed');\n"
+    )
+
+    # 1. Both schema and tools supplied for an empty-disk image.
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(),
+        supplied_openapi_spec=yaml_openapi,
+        supplied_schema_sql=ddl_with_rows,
+    )
+    assert inspection.runtime is ContainerRuntime.POSTGRES_REST
+    assert inspection.artifact_sources == {"tables": "supplied", "tools": "supplied"}
+    assert inspection.table_row_counts == {"tickets": 2}
+    dumped = json.dumps(inspection.model_dump(mode="json"))
+    assert "SECRET_EXAMPLE_VALUE" not in dumped
+    assert "real_customer@secret.com" not in dumped
+    assert "bob@secret.com" not in dumped
+
+    # Sealed metadata carries artifact_sources verbatim.
+    dummy_proof = ContainerProofReport(
+        image_ref=VALID_IMAGE_REF,
+        runtime=inspection.runtime,
+        probe_source="fixture",
+        checks=[
+            ProofCheck(name=name, passed=True, detail="ok")
+            for name in sorted(REQUIRED_PROOF_CHECKS)
+        ],
+    )
+    meta = _release_metadata(
+        inspection, inspection.source_model, dummy_proof, "tickets_world"
+    )
+    assert meta["artifact_sources"] == {"tables": "supplied", "tools": "supplied"}
+
+    # 2. Image SQLite DB + supplied OpenAPI -> tables: image, tools: supplied.
+    db_path = _create_sample_sqlite_db(tmp_path / "hybrid_supplied.sqlite")
+    hybrid = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+        supplied_openapi_spec=yaml_openapi,
+    )
+    assert hybrid.runtime is ContainerRuntime.SQLITE_REST
+    assert hybrid.artifact_sources == {"tables": "image", "tools": "supplied"}
+
+
 @pytest.mark.parametrize("bad_runtime", ["redis_rpc", "graphql_mongo", "", "sqlite"])
 def test_six_supported_runtimes_and_unsupported_runtime_refusal(
     bad_runtime: str,
@@ -3746,3 +3819,261 @@ def test_pr2_declared_runtime_steers_auto_discovery_and_rejects_engine_mismatch(
         )
     assert sq_exc.value.code == "runtime_unsupported"
     assert "expects SQLite schema" in sq_exc.value.detail
+
+
+def test_pr4_supplied_openapi_rejects_yaml_alias_bomb_and_deep_nesting(
+    tmp_path: Path,
+) -> None:
+    """PR 4 security: YAML alias bombs and deeply nested JSON fail fast in sandboxed parser."""
+    db_path = _create_sample_sqlite_db(tmp_path / "bomb.sqlite")
+    # Classic billion-laughs YAML alias bomb (~366 bytes, expands to >10^9 items if allowed).
+    yaml_bomb = (
+        "a: &a [x, x, x, x, x, x, x, x, x]\n"
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\n"
+        "e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+        "f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]\n"
+        "g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]\n"
+        "h: &h [*g, *g, *g, *g, *g, *g, *g, *g, *g]\n"
+        "i: [*h, *h, *h, *h, *h, *h, *h, *h, *h]\n"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(ContainerImageError) as bomb_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_openapi_spec=yaml_bomb,
+        )
+    elapsed = time.monotonic() - t0
+    assert bomb_exc.value.code == "openapi_parse_failed"
+    assert elapsed < 3.0
+
+    # Deeply nested JSON string (exceeds _MAX_STRIP_DEPTH=64).
+    deep_json = '{"a":' * 120 + "1" + "}" * 120
+    with pytest.raises(ContainerImageError) as deep_str_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_openapi_spec=deep_json,
+        )
+    assert deep_str_exc.value.code == "openapi_parse_failed"
+
+    # Deeply nested Python dict passed directly.
+    deep_dict: dict[str, Any] = {"leaf": 1}
+    for _ in range(120):
+        deep_dict = {"nested": deep_dict}
+    with pytest.raises(ContainerImageError) as deep_dict_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_openapi_spec=deep_dict,
+        )
+    assert deep_dict_exc.value.code == "openapi_parse_failed"
+
+    # Deeply nested MCP tools JSON string.
+    deep_mcp = '[{"name":"t","inputSchema":' + '{"p":' * 100 + "1" + "}" * 100 + "}]"
+    with pytest.raises(ContainerImageError) as deep_mcp_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_mcp_tools=deep_mcp,
+        )
+    assert deep_mcp_exc.value.code == "mcp_tools_parse_failed"
+
+
+def test_pr4_supplied_surface_clears_image_tools_for_truthful_provenance(
+    tmp_path: Path,
+) -> None:
+    """PR 4: supplying OpenAPI clears image MCP tools and vice versa so provenance is truthful."""
+    db_path = _create_sample_sqlite_db(tmp_path / "truth.sqlite")
+    image_mcp = [
+        {
+            "name": "image_secret_mcp_tool",
+            "description": "Discovered inside the image",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+    ]
+    supplied_mcp = [
+        {
+            "name": "customer_supplied_mcp_tool",
+            "description": "Provided explicitly by caller",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+    ]
+
+    # Case 1: Image has MCP tools, customer supplies OpenAPI -> auto picks REST, 0 image MCP tools.
+    insp_rest = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(sqlite_path=db_path, mcp_tools=image_mcp),
+        supplied_openapi_spec=SAMPLE_OPENAPI,
+    )
+    assert insp_rest.runtime == ContainerRuntime.SQLITE_REST
+    assert insp_rest.artifact_sources == {"tables": "image", "tools": "supplied"}
+    rest_tool_names = {t.name for t in insp_rest.tool_definitions}
+    assert "image_secret_mcp_tool" not in rest_tool_names
+    assert rest_tool_names
+
+    # Case 2: Image has OpenAPI spec, customer supplies MCP tools -> auto picks MCP, 0 image REST tools.
+    insp_mcp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI),
+        supplied_mcp_tools=supplied_mcp,
+    )
+    assert insp_mcp.runtime == ContainerRuntime.SQLITE_MCP
+    assert insp_mcp.artifact_sources == {"tables": "image", "tools": "supplied"}
+    mcp_tool_names = {t.name for t in insp_mcp.tool_definitions}
+    assert mcp_tool_names == {"customer_supplied_mcp_tool"}
+
+
+def test_pr4_supplied_large_yaml_spec_near_size_cap_parses_fast(
+    tmp_path: Path,
+) -> None:
+    """PR 4: a valid ~4.5 MiB YAML OpenAPI spec near the 5 MiB cap parses cleanly without timeout."""
+    from fi.alk.harness.container_image.probe import _parse_supplied_openapi
+
+    lines = [
+        "openapi: 3.0.3",
+        "info:",
+        "  title: Large Enterprise API",
+        "  version: 1.0.0",
+        "paths:",
+    ]
+    for i in range(23000):
+        lines.append(f"  /resources/{i}:")
+        lines.append("    get:")
+        lines.append(f"      operationId: get_resource_{i}")
+        lines.append(
+            f"      summary: Retrieve resource {i} metadata with realistic description length"
+        )
+        lines.append("      responses:")
+        lines.append('        "200":')
+        lines.append("          description: OK")
+    big_yaml = "\n".join(lines) + "\n"
+    size_bytes = len(big_yaml.encode("utf-8"))
+    assert 4_400_000 <= size_bytes <= 5 * 1024 * 1024
+
+    parsed = _parse_supplied_openapi(big_yaml)
+    assert parsed["openapi"] == "3.0.3"
+    assert len(parsed["paths"]) == 23000
+
+
+def test_pr4_supplied_artifacts_bypass_broken_image_openapi_and_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR 4: supplied OpenAPI/schema bypass broken or anchored files inside the image."""
+    from fi.alk.harness.container_image import probe as probe_mod
+    from fi.alk.harness.container_image import sqlite_introspect
+
+    # Image directory has an anchored openapi.yaml (valid YAML, refused by alias guard)
+    # and a broken schema.sql + malformed mcp_tools.json.
+    img_app = tmp_path / "img_export" / "app"
+    img_app.mkdir(parents=True)
+    (img_app / "openapi.yaml").write_text(
+        "openapi: 3.0.3\n"
+        "x-common: &common\n"
+        "  description: shared\n"
+        "paths:\n"
+        "  /orders:\n"
+        "    get:\n"
+        "      responses:\n"
+        '        "200": *common\n',
+        encoding="utf-8",
+    )
+    (img_app / "mcp_tools.json").write_text("{not valid json", encoding="utf-8")
+    (img_app / "schema.sql").write_text("SELECT 1; -- no CREATE TABLE\n", encoding="utf-8")
+
+    # Without skip flags, probe_filesystem reports errors for anchored YAML & bad MCP JSON.
+    broken = sqlite_introspect.probe_filesystem(
+        {"search_roots": [str(img_app)], "runtime": "auto"}
+    )
+    assert any(item["code"] == "openapi_parse_failed" for item in broken["error_items"])
+    assert any(item["code"] == "mcp_tools_parse_failed" for item in broken["error_items"])
+
+    # With skip_openapi + skip_mcp + skip_schema, probe_filesystem succeeds with 0 errors.
+    skipped = sqlite_introspect.probe_filesystem(
+        {
+            "search_roots": [str(img_app)],
+            "runtime": "auto",
+            "skip_schema": True,
+            "skip_openapi": True,
+            "skip_mcp": True,
+        }
+    )
+    assert skipped["errors"] == []
+    assert skipped["error_items"] == []
+
+    # End-to-end through inspect_container_image + DockerImageProbeRunner:
+    # verify skip flags propagate so an image with an anchored openapi.yaml & broken SQL succeeds
+    # when the caller supplies replacement openapi_spec and schema_sql.
+    captured_configs: list[dict[str, Any]] = []
+
+    def _fake_pull_and_verify(
+        self: DockerImageProbeRunner, validated_ref: str
+    ) -> tuple[str, str | None]:
+        return f"sha256:{VALID_DIGEST}", None
+
+    def _fake_inspect_config(
+        self: DockerImageProbeRunner, validated_ref: str
+    ) -> tuple[str | None, str | None]:
+        return "/app", None
+
+    def _fake_copy_target(
+        self: DockerImageProbeRunner,
+        container_name: str,
+        cp_source: str,
+        image_root: str,
+        export_dir: Path,
+        **kwargs: Any,
+    ) -> None:
+        if cp_source == "/app":
+            dest = export_dir / "app"
+            dest.mkdir(parents=True, exist_ok=True)
+            for fname in ("openapi.yaml", "mcp_tools.json", "schema.sql"):
+                (dest / fname).write_text(
+                    (img_app / fname).read_text(encoding="utf-8"), encoding="utf-8"
+                )
+
+    real_run_capped = probe_mod._run_capped_subprocess
+
+    def _fake_run_capped(cmd: Sequence[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[:2] == ["docker", "create"]:
+            return 0, "fake-ctr-id\n", ""
+        if len(cmd) >= 5 and cmd[1] == "-I" and cmd[2] == "-c":
+            if cmd[3] == probe_mod._INTROSPECT_SOURCE:
+                captured_configs.append(json.loads(cmd[4]))
+        return real_run_capped(cmd, **kwargs)
+
+    monkeypatch.setattr(
+        DockerImageProbeRunner, "_pull_and_verify_digest", _fake_pull_and_verify
+    )
+    monkeypatch.setattr(
+        DockerImageProbeRunner, "_inspect_image_config", _fake_inspect_config
+    )
+    monkeypatch.setattr(
+        DockerImageProbeRunner, "_copy_target_into_export", _fake_copy_target
+    )
+    monkeypatch.setattr(probe_mod, "_force_remove_container", lambda _name: None)
+    monkeypatch.setattr(probe_mod, "_run_capped_subprocess", _fake_run_capped)
+
+    insp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=DockerImageProbeRunner(pull=False),
+        supplied_openapi_spec=SAMPLE_OPENAPI,
+        supplied_schema_sql=(
+            "CREATE TABLE invoices (id SERIAL PRIMARY KEY, total INTEGER NOT NULL);\n"
+        ),
+    )
+    assert insp.runtime == ContainerRuntime.POSTGRES_REST
+    assert insp.artifact_sources == {"tables": "supplied", "tools": "supplied"}
+    assert [t.name for t in insp.source_model.tables] == ["invoices"]
+    assert captured_configs and captured_configs[0].get("skip_schema") is True
+    assert captured_configs[0].get("skip_openapi") is True
+    assert captured_configs[0].get("skip_mcp") is True
