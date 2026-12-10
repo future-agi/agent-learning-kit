@@ -43,7 +43,10 @@ from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
-from .source_schema.ddl import documented_ddl_statements as _documented_ddl_statements
+from .source_schema.ddl import (
+    documented_ddl_statements as _documented_ddl_statements,
+    safe_schema_name,
+)
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -173,6 +176,7 @@ class EnvironmentPlanV2:
     deferred_agent_settings: tuple[str, ...] = ()
     target_runtime_unavailable: str = ""
     langgraph_postgres_checkpointer: bool = False
+    langgraph_checkpoint_schemas: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         names = [process.name for process in self.processes]
@@ -5362,21 +5366,21 @@ def _unwired_environment_message(
     )
 
 
-LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
-    """CREATE TABLE IF NOT EXISTS public.checkpoint_migrations (
+_LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoint_migrations (
     v INTEGER PRIMARY KEY
 );""",
-    """CREATE TABLE IF NOT EXISTS public.checkpoints (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoints (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL DEFAULT '',
     checkpoint_id TEXT NOT NULL,
     parent_checkpoint_id TEXT,
     type TEXT,
     checkpoint JSONB NOT NULL,
-    metadata JSONB NOT NULL DEFAULT '{}',
+    metadata JSONB NOT NULL DEFAULT '{{}}',
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
 );""",
-    """CREATE TABLE IF NOT EXISTS public.checkpoint_blobs (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoint_blobs (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL DEFAULT '',
     channel TEXT NOT NULL,
@@ -5385,7 +5389,7 @@ LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
     blob BYTEA,
     PRIMARY KEY (thread_id, checkpoint_ns, channel, version)
 );""",
-    """CREATE TABLE IF NOT EXISTS public.checkpoint_writes (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoint_writes (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL DEFAULT '',
     checkpoint_id TEXT NOT NULL,
@@ -5396,18 +5400,42 @@ LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
     blob BYTEA NOT NULL,
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
 );""",
-    "ALTER TABLE public.checkpoint_blobs ALTER COLUMN blob DROP not null;",
+    "ALTER TABLE {schema}.checkpoint_blobs ALTER COLUMN blob DROP not null;",
     "SELECT 1;",
-    "CREATE INDEX IF NOT EXISTS checkpoints_thread_id_idx ON public.checkpoints(thread_id);",
-    "CREATE INDEX IF NOT EXISTS checkpoint_blobs_thread_id_idx ON public.checkpoint_blobs(thread_id);",
-    "CREATE INDEX IF NOT EXISTS checkpoint_writes_thread_id_idx ON public.checkpoint_writes(thread_id);",
-    "ALTER TABLE public.checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';",
+    "CREATE INDEX IF NOT EXISTS checkpoints_thread_id_idx ON {schema}.checkpoints(thread_id);",
+    "CREATE INDEX IF NOT EXISTS checkpoint_blobs_thread_id_idx ON {schema}.checkpoint_blobs(thread_id);",
+    "CREATE INDEX IF NOT EXISTS checkpoint_writes_thread_id_idx ON {schema}.checkpoint_writes(thread_id);",
+    "ALTER TABLE {schema}.checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';",
 )
-LANGGRAPH_CHECKPOINT_DDL = (
-    "\n"
-    + "\n".join(LANGGRAPH_CHECKPOINT_MIGRATIONS)
-    + f"\nINSERT INTO public.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(LANGGRAPH_CHECKPOINT_MIGRATIONS) - 1}) ON CONFLICT DO NOTHING;\n"
+LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = tuple(
+    stmt.format(schema="public") for stmt in _LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES
 )
+
+
+def langgraph_checkpoint_ddl(schema: str = "public") -> str:
+    """Pre-seed SQL for ``langgraph-checkpoint-postgres`` in ``schema``.
+
+    For custom schemas, prepends ``CREATE SCHEMA IF NOT EXISTS "<schema>"`` (executed at build
+    time by the migrator; ``_NO_CREATE_IN_WORLD`` strips ``CREATE`` afterwards so world roles
+    remain DML-only). ``public`` stays unquoted to preserve byte-identity with
+    ``LANGGRAPH_CHECKPOINT_DDL``; custom names are lowercased and double-quoted for defense in
+    depth against PostgreSQL reserved keywords.
+    """
+    if schema != "public" and not safe_schema_name(schema):
+        raise ValueError(f"unsafe_langgraph_checkpoint_schema: {schema!r}")
+    target = "public" if schema == "public" else f'"{schema.lower()}"'
+    head = "" if schema == "public" else f"\nCREATE SCHEMA IF NOT EXISTS {target};"
+    migrations = "\n".join(
+        stmt.format(schema=target) for stmt in _LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES
+    )
+    return (
+        f"{head}\n"
+        + migrations
+        + f"\nINSERT INTO {target}.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(_LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES) - 1}) ON CONFLICT DO NOTHING;\n"
+    )
+
+
+LANGGRAPH_CHECKPOINT_DDL = langgraph_checkpoint_ddl()
 
 
 def resolve_environment_plan(
@@ -5433,9 +5461,15 @@ def resolve_environment_plan(
     contract_runtime, agent_root, run_folder = _agent_scope(
         root, subfolder, contract_runtime
     )
-    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
+    from .instrumentation_evidence import (
+        langgraph_checkpoint_schemas,
+        uses_langgraph_postgres_checkpointer,
+    )
 
     langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
+    checkpoint_schemas = (
+        langgraph_checkpoint_schemas(agent_root) if langgraph_postgres_checkpointer else ()
+    )
     connector = job.agent.connector.lower()
     if job.agent.mode is ProviderExecutionMode.ENVIRONMENT_BACKED:
         declaration = load_provider_manifest(
@@ -6950,6 +6984,7 @@ def resolve_environment_plan(
         capabilities=capabilities,
         readiness=tuple(readiness),
         langgraph_postgres_checkpointer=langgraph_postgres_checkpointer,
+        langgraph_checkpoint_schemas=checkpoint_schemas,
     )
 
 
@@ -8043,7 +8078,12 @@ def author_bundle_v2(
             + _action_log_seed(authoring_root)
         )
         suffix = (
-            LANGGRAPH_CHECKPOINT_DDL if plan.langgraph_postgres_checkpointer else ""
+            "".join(
+                langgraph_checkpoint_ddl(schema)
+                for schema in ("public", *plan.langgraph_checkpoint_schemas)
+            )
+            if plan.langgraph_postgres_checkpointer
+            else ""
         )
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         if generic_pipeline:
