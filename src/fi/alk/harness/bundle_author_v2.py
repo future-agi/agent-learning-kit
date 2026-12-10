@@ -7208,12 +7208,22 @@ def _package_process_sources(
             matches = root.glob(path) if "*" in path else (root / path,)
             return any(match.exists() or match.is_symlink() for match in matches)
 
-        workspace_excludes = tuple(
-            path for path in runtime_excludes if exists_from(component, path)
-        )
-        component_excludes = tuple(
-            path for path in runtime_excludes if path not in workspace_excludes
-        )
+        if declared_component != component:
+            # Prefer the declared subfolder when a widened build root shares an excluded
+            # name (e.g. `data` or `src`), falling back to repository-relative excludes.
+            component_excludes = tuple(
+                path for path in runtime_excludes if exists_from(declared_component, path)
+            )
+            workspace_excludes = tuple(
+                path for path in runtime_excludes if path not in component_excludes
+            )
+        else:
+            workspace_excludes = tuple(
+                path for path in runtime_excludes if exists_from(component, path)
+            )
+            component_excludes = tuple(
+                path for path in runtime_excludes if path not in workspace_excludes
+            )
         workspace_runtime = exclusion_runtime.model_copy(
             update={"context_excludes": list(workspace_excludes)}
         )

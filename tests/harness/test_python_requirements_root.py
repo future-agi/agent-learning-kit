@@ -124,6 +124,7 @@ def test_sibling_package_widens_to_common_parent(tmp_path: Path) -> None:
         "-f ../../../../outside",
         "mcp-agent @ file:///etc/passwd",
         "mcp-agent @ file://localhost/etc/passwd",
+        "mcp-agent @ file://server/share/pkg",
         "/etc/passwd",
         "-e /tmp/outside",
         "sub/../../../../../outside",
@@ -294,6 +295,110 @@ def test_nested_include_depth_limit_is_enforced(tmp_path: Path) -> None:
 
     with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_limit"):
         python_requirements_root(repo, sub)
+
+
+def test_oversized_requirements_file_raises_limit_error(tmp_path: Path) -> None:
+    repo, sub = _write_mcp_agent_repo(
+        tmp_path / "repo",
+        "# " + ("x" * (1024 * 1024 + 64)) + "\n-e ../../..\n",
+    )
+    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_requirements_limit"):
+        python_requirements_root(repo, sub)
+
+
+def test_plan_python_widens_requirements_without_declared_version_and_with_run_folder(
+    tmp_path: Path,
+) -> None:
+    repo, sub = _write_mcp_agent_repo(tmp_path / "repo", "-e ../../..\n")
+    run_dir = sub / "app"
+    run_dir.mkdir()
+    (run_dir / "runner.py").write_text("print('ok')\n", encoding="utf-8")
+
+    proc = _plan_python(
+        repo,
+        name="agent",
+        root=sub,
+        entry="runner.py",
+        control=True,
+        needs_secrets=True,
+        version="",
+        run_folder=run_dir,
+    )
+    assert proc.working_directory == "."
+    assert proc.source_component == "examples/basic/mcp_basic_agent/app"
+    assert proc.build_commands[-1] == ["ln", "-s", "examples/basic/mcp_basic_agent/.venv", ".venv"]
+    # Without a declared version, pip install runs inside the wrapped subfolder.
+    assert any(
+        cmd[: len(_SOURCE_PROCESS_WRAPPER) + 1]
+        == [*_SOURCE_PROCESS_WRAPPER, "examples/basic/mcp_basic_agent"]
+        and "-m" in cmd
+        and "pip" in cmd
+        and "--requirement" in cmd
+        for cmd in proc.build_commands[:-1]
+    )
+    # run_folder also gets its .venv link created inside the wrapped subfolder.
+    assert [
+        *_SOURCE_PROCESS_WRAPPER,
+        "examples/basic/mcp_basic_agent",
+        "ln",
+        "-s",
+        "../.venv",
+        "app/.venv",
+    ] in proc.build_commands
+
+
+def test_widened_requirements_root_preserves_subfolder_context_excludes_on_name_collision(
+    tmp_path: Path,
+) -> None:
+    from test_bundle_author_v2 import _authoring, _job
+
+    repo, sub = _write_mcp_agent_repo(
+        tmp_path / "repo",
+        "mcp-agent @ file://../../../\n",
+    )
+    # Both repo root and subfolder have a `data/` directory; declaring `context_excludes: ["data"]`
+    # must drop the subfolder copy and preserve the repo-root copy needed by the parent package.
+    (repo / "data").mkdir()
+    (repo / "data" / "keep.txt").write_text("parent package asset\n", encoding="utf-8")
+    (sub / "data").mkdir()
+    (sub / "data" / "drop.txt").write_text("subfolder excluded fixture\n", encoding="utf-8")
+
+    authoring = _authoring(tmp_path / "auth")
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "version": "3.12",
+                    "execution": "native",
+                    "source_subfolder": "examples/basic/mcp_basic_agent",
+                    "workdir": "examples/basic/mcp_basic_agent",
+                    "command": ["python", "main.py"],
+                    "context_excludes": ["data"],
+                    "interface": {
+                        "kind": "callable",
+                        "entrypoint": "main:agent_callback",
+                    },
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "bundle"
+    job = _job(connector="auto").model_copy(
+        update={
+            "source": _job(connector="auto").source.model_copy(
+                update={"subfolder": "examples/basic/mcp_basic_agent"}
+            )
+        }
+    )
+    author_bundle_v2(source=repo, job=job, authoring=authoring, output=bundle)
+    staged = bundle / "generated" / "source" / "agent"
+    assert not (staged / "examples" / "basic" / "mcp_basic_agent" / "data").exists()
+    assert (staged / "data" / "keep.txt").is_file()
 
 
 def test_plan_python_widens_requirements_context_and_wraps_build_commands(tmp_path: Path) -> None:
