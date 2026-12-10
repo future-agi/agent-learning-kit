@@ -6312,7 +6312,18 @@ def test_adk_source_toolbox_is_hosted_against_world_database(tmp_path: Path) -> 
     assert definition["tools"]["get-ticket"]["statement"].endswith("$1;")
 
 
-def test_explicit_adk_command_keeps_one_shot_adapter(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "command,expected_subcommand",
+    [
+        (["uv", "run", "adk", "run", "app"], "run"),
+        (["adk", "run", "llm_auditor"], "run"),
+        ([".venv/bin/adk", "eval", "app"], "eval"),
+        (["python", "-m", "google.adk.cli", "run", "app"], "run"),
+    ],
+)
+def test_an_adk_run_command_is_refused_with_the_server_to_use(
+    tmp_path: Path, command: list[str], expected_subcommand: str
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "pyproject.toml").write_text(
@@ -6321,23 +6332,63 @@ def test_explicit_adk_command_keeps_one_shot_adapter(tmp_path: Path) -> None:
     authoring = _authoring(tmp_path)
     _write_chat_contract(
         authoring,
-        command=["uv", "run", "adk", "run", "app"],
+        command=command,
         interface={"kind": "command", "protocol": "fi.alk"},
     )
     with sqlite3.connect(authoring / "world.sqlite") as database:
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
 
     output = tmp_path / "bundle"
-    manifest = author_bundle_v2(
-        source=source,
-        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
-        authoring=authoring,
-        output=output,
-    )
+    with pytest.raises(BundleAuthorError) as exc_info:
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+            authoring=authoring,
+            output=output,
+        )
+    msg = str(exc_info.value)
+    assert "adk-interactive-cli-unsupported" in msg
+    assert f"adk {expected_subcommand}" in msg
+    assert "adk api_server" in msg
+    assert "adk web" in msg
 
-    agent = next(process for process in manifest.processes if process.name == "agent")
-    assert "ThreadingHTTPServer" in agent.run_command[-1]
-    assert "ALK_SUBPROCESS_COMMAND" in agent.environment
+
+def test_adk_cli_chat_problem_ignores_servers_and_lookalikes() -> None:
+    from fi.alk.harness.framework_servers import _is_adk_web_command, adk_cli_chat_problem
+
+    assert adk_cli_chat_problem(["adk", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["uv", "run", "adk", "web", "--port", "8000"]) is None
+    assert adk_cli_chat_problem(["python", "-m", "google.adk.cli", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["python", "-mgoogle.adk.cli", "api_server", "."]) is None
+    assert adk_cli_chat_problem(["python", "run.py"]) is None
+    assert adk_cli_chat_problem(["myapp", "run", "adk"]) is None
+    assert adk_cli_chat_problem(["myadk", "run", "app"]) is None
+    assert adk_cli_chat_problem(["adk", "--help"]) is None
+    assert _is_adk_web_command(["uvx", "--from", "google-adk", "adk", "web"]) is True
+    assert _is_adk_web_command(["opentelemetry-instrument", "adk", "api_server"]) is True
+    assert _is_adk_web_command(["python", "-mgoogle.adk.cli", "api_server"]) is True
+
+    # Wrapper parity: every wrapper accepted for ADK servers is also refused for run/eval.
+    for command in (
+        ["uvx", "--from", "google-adk", "adk", "run", "app"],
+        ["opentelemetry-instrument", "adk", "run", "app"],
+        ["dotenv", "run", "--", "adk", "run", "app"],
+        ["uv", "tool", "run", "adk", "run", "app"],
+        ["pipx", "run", "--spec", "google-adk", "adk", "run", "app"],
+        ["env", "-u", "FOO", "adk", "run", "app"],
+        ["python", "-X", "dev", "-m", "google.adk.cli", "run", "app"],
+        ["python", "-mgoogle.adk.cli", "run", "app"],
+    ):
+        problem = adk_cli_chat_problem(command)
+        assert problem is not None, command
+        assert "adk-interactive-cli-unsupported" in problem
+        assert "stdin EOF" in problem
+
+    eval_problem = adk_cli_chat_problem(["uvx", "--from", "google-adk", "adk", "eval", "app"])
+    assert eval_problem is not None
+    assert "adk-interactive-cli-unsupported" in eval_problem
+    assert "batch evaluation" in eval_problem
+    assert "stdin EOF" not in eval_problem
 
 
 def test_adk_web_command_repairs_stale_http_interface(tmp_path: Path) -> None:
@@ -11926,7 +11977,7 @@ def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str)
     assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in artifacts[1].sql
 
 
-def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_path: Path) -> None:
+def test_alembic_discovery_respects_subfolder_precedence_for_any_store_kind(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
 
     repo = _write_alembic_repo(tmp_path / "repo")
@@ -11937,8 +11988,12 @@ def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_pat
     )
     assert [a.relative_path for a in sub_artifacts] == ["agents/a/alembic/versions/001_init.py"]
 
-    # SQLite-kind store skips Alembic.
-    assert _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}}) == []
+    # Alembic revisions are dialect-neutral SQLAlchemy DDL compiled to PostgreSQL; adopt
+    # them even when the contract labels the store as SQLite or dual-backend.
+    for store_kind in ("sqlite", "postgresql / sqlite", "SQLite (dev) / PostgreSQL (prod)"):
+        artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": store_kind}})
+        assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
+        assert all(a.is_postgres_ddl for a in artifacts)
 
     # Alembic outranks README fenced SQL; .sql outranks Alembic.
     (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
@@ -11948,6 +12003,184 @@ def test_alembic_discovery_respects_subfolder_precedence_and_sqlite_gate(tmp_pat
     (repo / "schema.sql").write_text("CREATE TABLE sql_wins (id INT);\n", encoding="utf-8")
     sql_over_alembic = _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
     assert [a.relative_path for a in sql_over_alembic] == ["schema.sql"]
+    assert not any(a.is_postgres_ddl for a in sql_over_alembic)
+
+
+@pytest.mark.parametrize("store_kind", ["sqlite", "postgresql / sqlite"])
+def test_alembic_preserves_postgres_types_for_sqlite_and_dual_backend_labels(
+    tmp_path: Path, store_kind: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _generic_postgres_seed_artifacts
+
+    repo = tmp_path / "repo"
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_init.py").write_text(
+        """
+revision = "r1"
+down_revision = None
+from alembic import op
+import sqlalchemy as sa
+
+def upgrade():
+    op.create_table(
+        "auth_attempts",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("meta", sa.JSON()),
+        sa.Column("token", sa.Uuid()),
+    )
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("CREATE INDEX IF NOT EXISTS ix_auth_exp ON auth_attempts (expires_at)")
+    if op.get_bind().dialect.name == "sqlite":
+        op.execute("CREATE TABLE sqlite_only_shadow (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+""",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    staging = tmp_path / "staging"
+    (staging / "seed").mkdir(parents=True)
+    authoring.mkdir()
+    with sqlite3.connect(authoring / "world.sqlite") as conn:
+        conn.execute(
+            "CREATE TABLE auth_attempts (id INTEGER PRIMARY KEY, expires_at TEXT, meta TEXT, token TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO auth_attempts VALUES (1, '2026-12-10T00:00:00Z', '{}', '00000000-0000-0000-0000-000000000001')"
+        )
+    contract = {
+        "data_store": {"kind": store_kind},
+        "tools": [{"name": "check_auth", "args": ["id"]}],
+    }
+
+    seed_files, world_files, adopted = _generic_postgres_seed_artifacts(
+        authoring, staging, source=repo, contract=contract, prefix=""
+    )
+    assert seed_files == ["seed/source-schema.sql"]
+    assert world_files == ["seed/world.sqlite"]
+    assert "source/alembic/versions/001_init.py" in adopted
+    ddl = (staging / "seed" / "source-schema.sql").read_text(encoding="utf-8")
+    assert '"expires_at" TIMESTAMP WITH TIME ZONE' in ddl
+    assert '"meta" JSON' in ddl
+    assert '"token" UUID' in ddl
+    assert "ix_auth_exp" in ddl
+    assert "sqlite_only_shadow" not in ddl
+    assert '"expires_at" text' not in ddl.lower()
+    assert "bigint" not in ddl.lower()
+
+
+@pytest.mark.parametrize(
+    ("slug", "default_expr", "expected_sql"),
+    [
+        ("func_now", "sa.func.now()", "DEFAULT now()"),
+        ("func_current_timestamp", "sa.func.current_timestamp()", "DEFAULT CURRENT_TIMESTAMP"),
+        ("text_current_timestamp", 'sa.text("CURRENT_TIMESTAMP")', "DEFAULT CURRENT_TIMESTAMP"),
+        ("text_paren_current_timestamp", 'sa.text("(CURRENT_TIMESTAMP)")', "DEFAULT (CURRENT_TIMESTAMP)"),
+        ("text_now", 'sa.text("now()")', "DEFAULT now()"),
+    ],
+)
+def test_sqlite_only_alembic_adopts_portable_server_defaults(
+    tmp_path: Path, slug: str, default_expr: str, expected_sql: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = tmp_path / slug
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_init.py").write_text(
+        "revision = 'r1'\ndown_revision = None\nfrom alembic import op\nimport sqlalchemy as sa\n\n"
+        "def upgrade():\n"
+        "    op.create_table(\n"
+        '        "events",\n'
+        '        sa.Column("id", sa.Integer(), primary_key=True),\n'
+        f'        sa.Column("created_at", sa.DateTime(timezone=True), server_default={default_expr}),\n'
+        "    )\n",
+        encoding="utf-8",
+    )
+    artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}})
+    assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
+    assert artifacts[0].is_postgres_ddl is True
+    assert '"created_at" TIMESTAMP WITH TIME ZONE' in artifacts[0].sql
+    assert expected_sql in artifacts[0].sql
+
+
+@pytest.mark.parametrize(
+    ("slug", "upgrade_body"),
+    [
+        (
+            "op_execute",
+            '    op.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)")\n',
+        ),
+        (
+            "server_default_text",
+            '    op.create_table("notes", sa.Column("created", sa.DateTime(), server_default=sa.text("(datetime(\'now\'))")))\n',
+        ),
+        (
+            "server_default_func",
+            '    op.create_table("notes", sa.Column("created", sa.DateTime(), server_default=sa.func.datetime()))\n',
+        ),
+        (
+            "check_constraint_inline",
+            '    op.create_table("notes", sa.Column("x", sa.Integer()), sa.CheckConstraint("typeof(x) = \'integer\'"))\n',
+        ),
+        (
+            "create_check_constraint",
+            '    op.create_table("notes", sa.Column("x", sa.Integer()))\n'
+            '    op.create_check_constraint("ck_x", "notes", "typeof(x) = \'integer\'")\n',
+        ),
+    ],
+)
+def test_sqlite_only_alembic_falls_back_on_unguarded_raw_sql(
+    tmp_path: Path, slug: str, upgrade_body: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    repo = tmp_path / slug
+    versions = repo / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "001_raw.py").write_text(
+        "revision = 'r1'\ndown_revision = None\nfrom alembic import op\nimport sqlalchemy as sa\n\n"
+        f"def upgrade():\n{upgrade_body}",
+        encoding="utf-8",
+    )
+    assert _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}}) == []
+
+
+def test_sqlite_only_alembic_falls_back_on_unsupported_while_dual_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
+
+    bad_repo = tmp_path / "bad_sqlite"
+    bad_versions = bad_repo / "alembic" / "versions"
+    bad_versions.mkdir(parents=True)
+    (bad_versions / "001_bad.py").write_text(
+        'revision = "r1"\ndown_revision = None\ndef upgrade():\n    if True:\n        pass\n',
+        encoding="utf-8",
+    )
+    assert _source_schema_artifacts(bad_repo, contract={"data_store": {"kind": "sqlite"}}) == []
+    for dual_kind in (
+        "postgresql / sqlite",
+        "sqlite / pg",
+        "sqlite + asyncpg",
+        "pgsql+sqlite",
+        "sqlite / postgis",
+    ):
+        with pytest.raises(BundleAuthorError, match="source_schema_alembic_unsupported"):
+            _source_schema_artifacts(
+                bad_repo, contract={"data_store": {"kind": dual_kind}}
+            )
+
+
+def test_postgres_schema_sql_skips_sqlite_round_trip_for_postgres_artifacts() -> None:
+    from fi.alk.harness.bundle_author_v2 import _SourceSchemaArtifact, _postgres_schema_sql
+
+    pg_ddl = "CREATE TABLE t (at TIMESTAMP WITH TIME ZONE, j JSONB);"
+    result = _postgres_schema_sql(
+        [_SourceSchemaArtifact(relative_path="alembic/versions/001.py", sql=pg_ddl, is_postgres_ddl=True)],
+        contract={"data_store": {"kind": "sqlite"}},
+    )
+    assert result == pg_ddl
 
 
 def test_alembic_missing_declared_and_unsupported_fail_closed(tmp_path: Path) -> None:
@@ -14612,3 +14845,148 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
             ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
             list(ba._PNPM_INSTALL),
         ]
+
+
+@pytest.mark.parametrize(
+    ("health_path_entry", "expected_path"),
+    [
+        ({"health_path": ""}, None),
+        ({}, None),
+        ({"health_path": "   "}, None),
+        ({"health_path": "/health"}, "/health"),
+        ({"health_path": "healthz"}, "/healthz"),
+        ({"health_path": "/"}, "/"),
+    ],
+)
+def test_native_http_agent_respects_optional_health_path(
+    tmp_path: Path,
+    health_path_entry: dict[str, str],
+    expected_path: str | None,
+) -> None:
+    """TH-14692: an HTTP agent without a declared GET readiness path must emit path=None
+    (TCP readiness) instead of silently synthesizing GET /health."""
+    (tmp_path / "server.py").write_text("import os\nport = int(os.environ['PORT'])\n")
+    (tmp_path / "requirements.txt").write_text("\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "server.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+                **health_path_entry,
+            },
+        },
+    )
+    probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert probe.path == expected_path
+
+
+def test_langgraph_graph_adapter_retains_health_readiness_probe(tmp_path: Path) -> None:
+    """ALK's own LangGraph HTTP adapter serves GET /health and must retain path='/health'
+    even though the graph contract leaves interface.health_path empty."""
+    (tmp_path / "graph.py").write_text("graph = object()\n")
+    (tmp_path / "langgraph.json").write_text(json.dumps({"graphs": {"agent": "./graph.py:graph"}}))
+    (tmp_path / "requirements.txt").write_text("\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="callable",
+        contract_runtime={
+            "language": "python",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "path": "",
+                "health_path": "",
+                "include_tools": False,
+            },
+        },
+    )
+    probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert probe.path == "/health"
+
+
+def test_compose_http_agent_without_health_path_emits_tcp_readiness_probe(
+    tmp_path: Path,
+) -> None:
+    """Compose-compiled declared control service with empty health_path emits path=None,
+    while auxiliary tools-api keeps its default /health probe."""
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent" / "server.py").write_text("print('post only')\n")
+    (tmp_path / "agent" / "requirements.txt").write_text("\n")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "agent.py").write_text("print('tools')\n")
+    (tmp_path / "tools" / "requirements.txt").write_text("\n")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build: ./agent\n"
+        "    command: ['python', 'server.py']\n"
+        "    ports: ['8080:8080']\n"
+        "    depends_on: [tools-api]\n"
+        "  tools-api:\n"
+        "    build: ./tools\n"
+        "    command: ['python', 'agent.py']\n"
+        "    ports: ['8081:8081']\n",
+        encoding="utf-8",
+    )
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "compose",
+            "compose_file": "docker-compose.yml",
+            "service": "agent",
+            "command": ["python", "server.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "health_path": "",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+            },
+        },
+    )
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"
+
+
+def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() -> None:
+    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    runtime = {
+        "language": "python", "execution": "native", "command": ["python", "agent.py"],
+        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
+                      "path": "/v1/chat/completions", "health_path": ""},
+    }
+    entrypoints = [
+        {"tool": "get_order", "mode": "service", "service": "tools-api", "endpoint": "orders/get", "method": "POST"},
+    ]
+
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="http", contract_runtime=runtime, tool_entrypoints=entrypoints,
+    )
+
+    assert plan.packaging == "compose"
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"

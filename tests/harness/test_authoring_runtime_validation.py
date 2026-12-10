@@ -16,7 +16,6 @@ from fi.alk.harness.authoring_runtime_validation import (
     _database_lanes,
     _fallback_diagnostic,
     _make_local_seed_files_readable,
-    _provider_owns_tool_execution,
     RuntimeValidationError,
     _setup_check_keys,
     _generic_candidate_hash,
@@ -33,7 +32,11 @@ from fi.alk.harness.certification import (
     GenericHarnessArtifactStore,
     RuntimeValidationEvidence,
 )
-from fi.alk.harness.job import HarnessJob, ProviderExecutionMode
+from fi.alk.harness.job import (
+    HarnessJob,
+    ProviderExecutionMode,
+    provider_owns_tool_execution,
+)
 from fi.alk.harness.bundle_v2 import BundleRuntimeV2, EvidenceSeam, RuntimeKindV2
 from fi.alk.harness.diagnostics import DiagnosticLocation, HarnessDiagnostic
 from fi.alk.harness.job import HarnessStage
@@ -82,7 +85,7 @@ from fi.alk.harness.world_ir import (
 def test_provider_connector_owns_tool_execution(connector, mode) -> None:
     job = SimpleNamespace(agent=SimpleNamespace(connector=connector, mode=mode))
 
-    assert _provider_owns_tool_execution(job)
+    assert provider_owns_tool_execution(job)
 
 
 def test_database_lanes_default_to_one_per_cpu(monkeypatch):
@@ -1297,6 +1300,65 @@ def test_one_world_at_a_time_is_recorded_as_a_field_not_only_as_a_sentence(tmp_p
     evidence = captured["evidence"]
     assert evidence.one_world_at_a_time is True
     assert any("one world at a time" in item for item in evidence.limitations)
+
+
+def test_write_runtime_evidence_records_stubbed_stdio_mcp_limitation(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import certification
+    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+
+    captured = {}
+
+    class Store:
+        def __init__(self, _job):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(fingerprint="sha256:" + "b" * 64, engine="none")
+
+        def read_world_ir(self):
+            return SimpleNamespace(fingerprint="sha256:" + "c" * 64)
+
+        def write_runtime_evidence(self, evidence):
+            captured["evidence"] = evidence
+
+        def write_tool_certification(self, _report):
+            pass
+
+        def write_action_certification(self, _report):
+            pass
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text("{}", encoding="utf-8")
+    manifest = SimpleNamespace(
+        provenance=SimpleNamespace(source_digest="a" * 64),
+        digest="sha256:" + "d" * 64,
+        processes=(
+            SimpleNamespace(name="agent", environment={STDIO_VALIDATION_ENV: "1"}),
+        ),
+    )
+
+    _write_runtime_evidence(
+        job=SimpleNamespace(),
+        authoring=authoring,
+        manifest=manifest,
+        count=1,
+        external_provider=False,
+        tool_report=SimpleNamespace(certified_or_runtime_only=1, total=1),
+        action_report=SimpleNamespace(passed=1, certified=1, executable=1, total=1),
+        reset_equivalence=CheckStatus.PASSED,
+        world_isolation=CheckStatus.NOT_APPLICABLE,
+        chat_ingress=CheckStatus.PASSED,
+    )
+
+    evidence = captured["evidence"]
+    assert (
+        "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
+        in evidence.limitations
+    )
 
 
 @pytest.mark.parametrize(

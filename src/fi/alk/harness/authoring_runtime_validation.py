@@ -46,8 +46,10 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+from .voice_transport import detect_unsupported_voice_transport
 
 if TYPE_CHECKING:
+    from .diagnostics import UnsupportedTargetRefusal
     from .job import FailureCause
     from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
@@ -175,6 +177,8 @@ def _write_runtime_evidence(
     job,
     authoring: Path,
     manifest,
+    source: Path | None = None,
+    stubbed_stdio_mcp: bool = False,
     count: int,
     external_provider: bool,
     tool_report,
@@ -307,6 +311,42 @@ def _write_runtime_evidence(
                 "declared tables were not compared for proof runs no one tool wrote in: "
                 + "; ".join(skipped)
             )
+    from .mcp_stdio_plan import (
+        MCP_CONFIG_FILE,
+        STDIO_PLAN_ENV,
+        STDIO_VALIDATION_ENV,
+        plan_stdio_servers,
+    )
+
+    if stubbed_stdio_mcp or any(
+        getattr(process, "environment", {}).get(STDIO_VALIDATION_ENV) == "1"
+        for process in (getattr(manifest, "processes", ()) or ())
+    ):
+        limitations.append(
+            "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
+        )
+    elif source is not None:
+        from .bundle_author_v2 import _unwrapped_start
+
+        control_service = getattr(getattr(manifest, "runtime", None), "control_service", None)
+        for process in getattr(manifest, "processes", ()) or ():
+            if (
+                getattr(process, "name", None) == control_service
+                and STDIO_PLAN_ENV not in getattr(process, "environment", {})
+            ):
+                root = (source / process.working_directory).resolve()
+                _, folder = _unwrapped_start(list(process.run_command))
+                config_file = root / folder / MCP_CONFIG_FILE
+                if config_file.exists() or config_file.is_symlink():
+                    start = (root / folder).resolve()
+                    if (
+                        not start.is_relative_to(root)
+                        and plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
+                        is not None
+                    ):
+                        limitations.append(
+                            "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
+                        )
     scenarios = authoring / "scenarios"
     if not scenarios.exists():
         scenarios = authoring / "scenario"
@@ -564,9 +604,17 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
     from .provider_import import PROVIDER_HTTP_STATUS
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
     detail = str(error)
     normalized = detail.casefold()
+    if f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}:" in normalized:
+        return HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="voice_transport",
+            code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+            message=detail,
+        )
     lifecycle_failure = "provider_lifecycle/" in normalized
     import_failure = "provider_import/" in normalized
     status: int | None = None
@@ -672,20 +720,6 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
             "command not found",
         )
     )
-
-
-def _provider_owns_tool_execution(job) -> bool:
-    from .authoring_entrypoint import PROVIDER_MANAGED_CONNECTORS
-    from .job import ProviderExecutionMode
-
-    agent = getattr(job, "agent", None)
-    return str(
-        getattr(agent, "connector", "")
-    ).lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
-        ProviderExecutionMode.CONNECT_ONLY,
-        ProviderExecutionMode.ENVIRONMENT_BACKED,
-        ProviderExecutionMode.PROVIDER_IMPORT,
-    }
 
 
 def _repair_guidance(diagnostics) -> str:
@@ -1277,6 +1311,47 @@ def _unsupported_chat_ingress_error(
         diagnostics=(diagnostic,),
         cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
     )
+
+
+def unsupported_voice_transport_error(
+    refusal: UnsupportedTargetRefusal,
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureCause, HarnessStage
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="voice_transport",
+        code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+        message=refusal.reason,
+        evidence_refs=refusal.evidence_paths,
+    )
+    return RuntimeValidationError(
+        "environment",
+        f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
+        diagnostics=(diagnostic,),
+        cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
+    )
+
+
+def check_unsupported_voice_transport(
+    source: Path,
+    contract: AgentContract,
+    job: Any,
+) -> RuntimeValidationError | None:
+    """Return a non-retryable refusal error when an auto-voice repo uses a non-LiveKit transport."""
+    agent_conn = getattr(job, "agent", None)
+    job_source = getattr(job, "source", None)
+    refusal = detect_unsupported_voice_transport(
+        source,
+        contract,
+        connector=str(getattr(agent_conn, "connector", None) or "auto"),
+        subfolder=getattr(job_source, "subfolder", None),
+    )
+    if refusal is None:
+        return None
+    return unsupported_voice_transport_error(refusal)
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
@@ -1566,6 +1641,7 @@ def _runtime_provider(
             capabilities.expires_at if capabilities is not None else None
         ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
+        runtime_validation=True,
     )
 
 
@@ -1602,12 +1678,12 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind
+    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import ToolAvailability, certify_tool_inventory, javascript_runtime
+    from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
     if not local_runtime:
@@ -1632,7 +1708,7 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = _provider_owns_tool_execution(job)
+    provider_owned_tools = provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -1679,6 +1755,14 @@ async def validate_once(
                 )
                 if unsupported_refusal is not None:
                     raise _unsupported_chat_ingress_error(unsupported_refusal)
+                # Primary hosted refusal site: runs before author_bundle_v2, compose compilation,
+                # resolve_environment_plan, and any container provisioning (covering --await-harness,
+                # --certify-only, and full validate_and_repair builds).
+                voice_error = check_unsupported_voice_transport(
+                    source, saved_contract, job
+                )
+                if voice_error is not None:
+                    raise voice_error
 
     # The real execution consumes its credential file. Validation gets a private copy,
     # with the same purpose map, so it cannot destroy the execution handoff.
@@ -1808,28 +1892,16 @@ async def validate_once(
             world_isolation = None
             if generic:
                 from .action_certification import certify_actions
-                from .bundle_author_v2 import _runtime_component
-                from .source_folder import contract_folder
 
                 contract = AgentContract.model_validate_json(
                     (bundle / "contract.json").read_text(encoding="utf-8")
                 )
-                folder = contract_folder(contract)
+
                 tool_report = certify_tool_inventory(
                     contract,
                     bundle,
                     external_provider=provider_owned_tools,
-                    # What the agent's install can import: its folder, or the project above
-                    # it, shared code included. A tool outside that is not this agent's.
-                    source=(
-                        _runtime_component(
-                            source.resolve(),
-                            folder,
-                            python_project=not javascript_runtime(contract),
-                        )
-                        if folder
-                        else source
-                    ),
+                    source=certification_source(contract, source),
                 )
                 rejected = {
                     item.tool: item.reason
@@ -2122,6 +2194,7 @@ async def validate_once(
                         job=job,
                         authoring=authoring,
                         manifest=manifest,
+                        source=source,
                         count=len(scenarios),
                         external_provider=True,
                         tool_report=tool_report,
@@ -2475,6 +2548,8 @@ async def validate_once(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
+                    source=source,
+                    stubbed_stdio_mcp=getattr(provider, "stubbed_stdio_mcp", False),
                     count=len(scenarios),
                     external_provider=False,
                     tool_report=tool_report,

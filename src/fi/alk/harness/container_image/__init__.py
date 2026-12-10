@@ -19,7 +19,11 @@ from .models import (
     ProofCheck,
     RegistryAuth,
 )
-from .probe import derive_container_limits, inspect_container_image
+from .probe import (
+    derive_container_limits,
+    inspect_container_image,
+    resolve_image_digest,
+)
 from .proof import prove_container_world
 from .sealer import (
     container_design_metadata,
@@ -55,6 +59,7 @@ __all__ = [
     "load_hosted_container_image",
     "prepare_container_image_workspace",
     "prove_container_world",
+    "resolve_image_digest",
     "seal_container_suite",
     "seal_container_world",
 ]

@@ -42,8 +42,11 @@ from .actors import (
 from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
-from .source_schema.alembic import AlembicSchemaError, alembic_revision_sql
-from .source_schema.ddl import documented_ddl_statements as _documented_ddl_statements
+from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
+from .source_schema.ddl import (
+    documented_ddl_statements as _documented_ddl_statements,
+    safe_schema_name,
+)
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -69,6 +72,7 @@ from .bundle_v2 import (
     StoreEntry,
     compute_inputs_digest,
     load_bundle_v2,
+    readiness_probe_path,
     seal_bundle_v2,
 )
 from .contract import (
@@ -87,6 +91,7 @@ from .contract import (
     runtime_public_environment,
 )
 from .framework_servers import (
+    adk_cli_chat_problem,
     server_app,
     server_command,
     server_interface_rewritten,
@@ -174,6 +179,7 @@ class EnvironmentPlanV2:
     deferred_agent_settings: tuple[str, ...] = ()
     target_runtime_unavailable: str = ""
     langgraph_postgres_checkpointer: bool = False
+    langgraph_checkpoint_schemas: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         names = [process.name for process in self.processes]
@@ -904,6 +910,7 @@ class _SourceSchemaArtifact:
 
     relative_path: str
     sql: str
+    is_postgres_ddl: bool = False  # already PostgreSQL DDL; never re-read through SQLite
 
 
 _CREATED_TABLE = re.compile(
@@ -1099,27 +1106,53 @@ def _alembic_versions_candidates(
     return unique
 
 
+_POSTGRES_STORE_MARKERS = ("postgres", "psycopg", "asyncpg", "pgsql", "postgis", "pgvector")
+
+
+def _store_kind(contract: dict[str, Any] | None) -> str:
+    store = (contract or {}).get("data_store")
+    return str(store.get("kind") or "") if isinstance(store, dict) else ""
+
+
+def _store_is_sqlite_only(kind: str) -> bool:
+    """Return True when the store kind mentions SQLite without mentioning PostgreSQL."""
+    lower = kind.lower()
+    if "sqlite" not in lower:
+        return False
+    if any(marker in lower for marker in _POSTGRES_STORE_MARKERS):
+        return False
+    return re.search(r"\bpg\b", lower) is None
+
+
 def _alembic_source_schemas(
     source: Path, contract: dict[str, Any] | None = None
 ) -> list[_SourceSchemaArtifact]:
-    store = (contract or {}).get("data_store")
-    kind = str(store.get("kind") or "") if isinstance(store, dict) else ""
-    # shortcut: SQLite-targeted Alembic not adopted, upgrade when a SQLite+Alembic repo needs it
-    if "sqlite" in kind.lower():
-        return []
+    sqlite_only = _store_is_sqlite_only(_store_kind(contract))
     first_error: AlembicSchemaError | None = None
     for versions in _alembic_versions_candidates(source, contract):
         try:
-            translated = alembic_revision_sql(versions, root=source)
+            translated = alembic_revision_ddl(versions, root=source)
         except AlembicSchemaError as exc:
             first_error = first_error or exc
             continue
         if translated:
+            if sqlite_only and any(item.has_unguarded_raw_sql for item in translated):
+                # Pure-SQLite migrations with unguarded verbatim SQL (op.execute,
+                # server_default text/func, or check constraints) may contain SQLite-only
+                # syntax such as AUTOINCREMENT or datetime(); fall back to README /
+                # world.sqlite instead of forwarding unvalidated SQLite SQL to PostgreSQL.
+                return []
             return [
-                _SourceSchemaArtifact(relative_path=relpath, sql=sql)
-                for relpath, sql in translated
+                _SourceSchemaArtifact(
+                    relative_path=item.relative_path,
+                    sql=item.sql,
+                    is_postgres_ddl=True,
+                )
+                for item in translated
             ]
     if first_error is not None:
+        if sqlite_only:
+            return []
         raise BundleAuthorError(
             f"source_schema_alembic_unsupported: {first_error}"
         ) from first_error
@@ -1159,14 +1192,16 @@ def _postgres_schema_sql(
 ) -> str:
     """The source schema as DDL the PostgreSQL world can run.
 
-    A SQLite store's schema is in SQLite's dialect (``AUTOINCREMENT``, for example), which
-    PostgreSQL rejects. Load it into SQLite and emit PostgreSQL DDL the same way an authored
-    ``world.sqlite`` is compiled. Every other store's schema is adopted as written.
+    A SQLite store's raw SQL schema is in SQLite's dialect (``AUTOINCREMENT``, for example),
+    which PostgreSQL rejects. Load it into SQLite and emit PostgreSQL DDL the same way an
+    authored ``world.sqlite`` is compiled. Artifacts already translated to PostgreSQL DDL
+    (such as Alembic revisions) and every non-SQLite store's schema are adopted as written.
     """
     schema_sql = "\n".join(artifact.sql for artifact in source_schemas)
-    data_store = (contract or {}).get("data_store")
-    kind = str(data_store.get("kind") or "") if isinstance(data_store, dict) else ""
-    if "sqlite" not in kind.lower():
+    kind = _store_kind(contract)
+    if (source_schemas and all(artifact.is_postgres_ddl for artifact in source_schemas)) or (
+        "sqlite" not in kind.lower()
+    ):
         return schema_sql
     with tempfile.TemporaryDirectory() as scratch:
         database = Path(scratch) / "source-schema.sqlite"
@@ -1271,9 +1306,7 @@ def _generic_postgres_seed_artifacts(
     source_schemas = _source_schema_artifacts(source, contract=contract)
     canonical_world = authoring / "generic-harness" / "world-ir.json"
     legacy_world = authoring / "world.sqlite"
-    data_store = contract.get("data_store")
-    data_store = data_store if isinstance(data_store, dict) else {}
-    store_kind = str(data_store.get("kind") or "").strip().lower()
+    store_kind = _store_kind(contract).strip().lower()
     normalized_store_kind = store_kind.replace("-", "_").replace(" ", "_")
     embedded_store = any(
         marker in normalized_store_kind
@@ -5362,21 +5395,21 @@ def _unwired_environment_message(
     )
 
 
-LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
-    """CREATE TABLE IF NOT EXISTS public.checkpoint_migrations (
+_LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoint_migrations (
     v INTEGER PRIMARY KEY
 );""",
-    """CREATE TABLE IF NOT EXISTS public.checkpoints (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoints (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL DEFAULT '',
     checkpoint_id TEXT NOT NULL,
     parent_checkpoint_id TEXT,
     type TEXT,
     checkpoint JSONB NOT NULL,
-    metadata JSONB NOT NULL DEFAULT '{}',
+    metadata JSONB NOT NULL DEFAULT '{{}}',
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
 );""",
-    """CREATE TABLE IF NOT EXISTS public.checkpoint_blobs (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoint_blobs (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL DEFAULT '',
     channel TEXT NOT NULL,
@@ -5385,7 +5418,7 @@ LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
     blob BYTEA,
     PRIMARY KEY (thread_id, checkpoint_ns, channel, version)
 );""",
-    """CREATE TABLE IF NOT EXISTS public.checkpoint_writes (
+    """CREATE TABLE IF NOT EXISTS {schema}.checkpoint_writes (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL DEFAULT '',
     checkpoint_id TEXT NOT NULL,
@@ -5396,18 +5429,42 @@ LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = (
     blob BYTEA NOT NULL,
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
 );""",
-    "ALTER TABLE public.checkpoint_blobs ALTER COLUMN blob DROP not null;",
+    "ALTER TABLE {schema}.checkpoint_blobs ALTER COLUMN blob DROP not null;",
     "SELECT 1;",
-    "CREATE INDEX IF NOT EXISTS checkpoints_thread_id_idx ON public.checkpoints(thread_id);",
-    "CREATE INDEX IF NOT EXISTS checkpoint_blobs_thread_id_idx ON public.checkpoint_blobs(thread_id);",
-    "CREATE INDEX IF NOT EXISTS checkpoint_writes_thread_id_idx ON public.checkpoint_writes(thread_id);",
-    "ALTER TABLE public.checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';",
+    "CREATE INDEX IF NOT EXISTS checkpoints_thread_id_idx ON {schema}.checkpoints(thread_id);",
+    "CREATE INDEX IF NOT EXISTS checkpoint_blobs_thread_id_idx ON {schema}.checkpoint_blobs(thread_id);",
+    "CREATE INDEX IF NOT EXISTS checkpoint_writes_thread_id_idx ON {schema}.checkpoint_writes(thread_id);",
+    "ALTER TABLE {schema}.checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';",
 )
-LANGGRAPH_CHECKPOINT_DDL = (
-    "\n"
-    + "\n".join(LANGGRAPH_CHECKPOINT_MIGRATIONS)
-    + f"\nINSERT INTO public.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(LANGGRAPH_CHECKPOINT_MIGRATIONS) - 1}) ON CONFLICT DO NOTHING;\n"
+LANGGRAPH_CHECKPOINT_MIGRATIONS: tuple[str, ...] = tuple(
+    stmt.format(schema="public") for stmt in _LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES
 )
+
+
+def langgraph_checkpoint_ddl(schema: str = "public") -> str:
+    """Pre-seed SQL for ``langgraph-checkpoint-postgres`` in ``schema``.
+
+    For custom schemas, prepends ``CREATE SCHEMA IF NOT EXISTS "<schema>"`` (executed at build
+    time by the migrator; ``_NO_CREATE_IN_WORLD`` strips ``CREATE`` afterwards so world roles
+    remain DML-only). ``public`` stays unquoted to preserve byte-identity with
+    ``LANGGRAPH_CHECKPOINT_DDL``; custom names are lowercased and double-quoted for defense in
+    depth against PostgreSQL reserved keywords.
+    """
+    if schema != "public" and not safe_schema_name(schema):
+        raise ValueError(f"unsafe_langgraph_checkpoint_schema: {schema!r}")
+    target = "public" if schema == "public" else f'"{schema.lower()}"'
+    head = "" if schema == "public" else f"\nCREATE SCHEMA IF NOT EXISTS {target};"
+    migrations = "\n".join(
+        stmt.format(schema=target) for stmt in _LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES
+    )
+    return (
+        f"{head}\n"
+        + migrations
+        + f"\nINSERT INTO {target}.checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, {len(_LANGGRAPH_CHECKPOINT_MIGRATION_TEMPLATES) - 1}) ON CONFLICT DO NOTHING;\n"
+    )
+
+
+LANGGRAPH_CHECKPOINT_DDL = langgraph_checkpoint_ddl()
 
 
 def resolve_environment_plan(
@@ -5433,9 +5490,15 @@ def resolve_environment_plan(
     contract_runtime, agent_root, run_folder = _agent_scope(
         root, subfolder, contract_runtime
     )
-    from .instrumentation_evidence import uses_langgraph_postgres_checkpointer
+    from .instrumentation_evidence import (
+        langgraph_checkpoint_schemas,
+        uses_langgraph_postgres_checkpointer,
+    )
 
     langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
+    checkpoint_schemas = (
+        langgraph_checkpoint_schemas(agent_root) if langgraph_postgres_checkpointer else ()
+    )
     connector = job.agent.connector.lower()
     if job.agent.mode is ProviderExecutionMode.ENVIRONMENT_BACKED:
         declaration = load_provider_manifest(
@@ -5455,6 +5518,33 @@ def resolve_environment_plan(
     is_livekit = connector == "livekit" or (
         connector == "auto" and (contract_modality or "").strip().lower() == "voice"
     )
+    # Compiler-layer backstop: validate_once is the primary hosted refusal site, but direct
+    # callers of resolve_environment_plan must still never emit a LiveKit plan for a non-LiveKit
+    # auto-connector voice repository.
+    if (
+        connector == "auto"
+        and (contract_modality or "").strip().lower() == "voice"
+        and not (
+            job.source.kind is SourceKind.PROVIDER
+            and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
+        )
+    ):
+        from .voice_transport import (
+            UNSUPPORTED_VOICE_TRANSPORT_CODE,
+            detect_unsupported_voice_transport,
+        )
+
+        voice_refusal = detect_unsupported_voice_transport(
+            root,
+            {"modality": "voice", "runtime": contract_runtime or {}},
+            connector=connector,
+            subfolder=subfolder,
+            agent_root=agent_root,
+        )
+        if voice_refusal is not None:
+            raise BundleAuthorError(
+                f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {voice_refusal.reason}"
+            )
     needs_target_secrets = any(
         reference.purpose == SecretPurpose.TARGET_PROVIDER.value
         for reference in job.agent.secret_refs.values()
@@ -5671,7 +5761,7 @@ def resolve_environment_plan(
         else ""
     )
     interface_port = interface.get("port")
-    interface_health_path = str(interface.get("health_path") or "/health")
+    interface_health_path = readiness_probe_path(interface.get("health_path"))
 
     # A connect-only provider target is hosted by Vapi/Retell and is addressed by the
     # provider ID in the job.  When no repository was submitted there is deliberately no
@@ -6011,7 +6101,11 @@ def resolve_environment_plan(
                 readiness.append(
                     ReadinessProbeV2(
                         capability=slug,
-                        path=interface_health_path if declared_runtime else "/health",
+                        path=(
+                            interface_health_path
+                            if slug == "target_http" and declared_runtime and interface
+                            else "/health"
+                        ),
                         timeout_seconds=180,
                     )
                 )
@@ -6053,6 +6147,14 @@ def resolve_environment_plan(
             and (contract_is_callback or discovered_callback is not None)
         )
         contract_interface_protocol = str(interface.get("protocol") or "").strip().lower()
+        if (
+            not is_livekit
+            and not is_callback
+            and contract_modality == "chat"
+            and runtime_command
+        ):
+            if adk_problem := adk_cli_chat_problem(runtime_command):
+                raise BundleAuthorError(adk_problem)
         is_streamlit_adapter = bool(
             not is_livekit
             and not is_callback
@@ -6550,9 +6652,10 @@ def resolve_environment_plan(
                         "/health"
                         if is_command_adapter
                         or is_callback
+                        or is_graph
                         or is_mcp_adapter
                         or is_streamlit_adapter
-                        else interface_health_path
+                        else (interface_health_path if interface else "/health")
                     ),
                     timeout_seconds=server_start_seconds(runtime_command, 180),
                 )
@@ -6924,6 +7027,7 @@ def resolve_environment_plan(
         capabilities=capabilities,
         readiness=tuple(readiness),
         langgraph_postgres_checkpointer=langgraph_postgres_checkpointer,
+        langgraph_checkpoint_schemas=checkpoint_schemas,
     )
 
 
@@ -8017,7 +8121,12 @@ def author_bundle_v2(
             + _action_log_seed(authoring_root)
         )
         suffix = (
-            LANGGRAPH_CHECKPOINT_DDL if plan.langgraph_postgres_checkpointer else ""
+            "".join(
+                langgraph_checkpoint_ddl(schema)
+                for schema in ("public", *plan.langgraph_checkpoint_schemas)
+            )
+            if plan.langgraph_postgres_checkpointer
+            else ""
         )
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         if generic_pipeline:

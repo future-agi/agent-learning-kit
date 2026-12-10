@@ -7,6 +7,7 @@ external packages and non-Python implementations still require runtime proof.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import tokenize
 from collections.abc import Iterator, Sequence
@@ -25,7 +26,8 @@ from .runtime_selection import charged_path
 from .source_folder import SubfolderNotFound, agent_folder, is_within
 
 _NOT_AGENT_CODE = {"tests", "test", "node_modules", "site-packages", "venv", "__pycache__"}
-# Certification runs in the job, not while a conversation waits, so it reads what bundling reads.
+# Runs at contract save (under the save's path-lookup budget) and during certification; uses
+# the same module size cap as bundling.
 _LARGEST_TOOL_MODULE = 1024 * 1024
 
 
@@ -188,13 +190,24 @@ _EXPLICIT_NAME = re.compile(r"""\bname\s*=\s*(['"])([^'"\\\n]+)\1""")
 
 def _agent_code(root: Path) -> Iterator[Path]:
     """Python files belonging to the agent itself, skipping hidden/test/venv directories and external symlinks."""
-    for path in root.rglob("*.py"):
-        parts = path.relative_to(root).parts[:-1]
-        if any(part.startswith(".") or part in _NOT_AGENT_CODE for part in parts):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if not name.startswith(".") and name not in _NOT_AGENT_CODE
+        ]
+        current = Path(dirpath)
+        try:
+            charged_path(current)
+        except (OSError, RuntimeError, ValueError):
             continue
-        if not _file_in(path, root):
-            continue
-        yield path
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
+                continue
+            path = current / filename
+            if not _file_in(path, root):
+                continue
+            yield path
 
 
 def defined_tool_names(source: Path) -> set[str]:

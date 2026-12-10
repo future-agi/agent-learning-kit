@@ -26,6 +26,7 @@ import json
 import re
 import textwrap
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -326,7 +327,12 @@ def unchecked_sub_goals(folder: Path, catalogue: Catalogue) -> list[str]:
     return problems
 
 
-def check_file_drift(folder: Path, catalogue: Catalogue) -> list[str]:
+def check_file_drift(
+    folder: Path,
+    catalogue: Catalogue,
+    *,
+    scenarios: Mapping[str, Scenario] | None = None,
+) -> list[str]:
     """Check files that are not exactly what the catalogue would write.
 
     Runs execute `checks/*.py`, but sealing proves the catalogue, so a file edited, added or left
@@ -335,7 +341,11 @@ def check_file_drift(folder: Path, catalogue: Catalogue) -> list[str]:
     for scenario_dir in sorted(
         one for one in (Path(folder) / SCENARIOS).glob("*") if one.is_dir()
     ):
-        scenario = read_folder(Path(folder), scenario_dir.name)
+        scenario = (
+            scenarios[scenario_dir.name]
+            if scenarios is not None and scenario_dir.name in scenarios
+            else read_folder(Path(folder), scenario_dir.name)
+        )
         if scenario is None:
             continue
         wanted = {

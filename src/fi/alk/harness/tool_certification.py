@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Mapping
 from enum import Enum
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
+from .runtime_selection import charged_path
 from .source_tool_evidence import (
     adk_agent_tool_names,
     module_defines_top_level_function,
@@ -335,14 +337,24 @@ def _source_imports(source: Path, package: str) -> bool:
 
 def _source_modules(source: Path, package: str) -> list[Path]:
     """Where the submitted source holds the top-level module or package `package`, outside hidden directories."""
-    return [
-        path
-        for path in (*source.rglob(f"{package}.py"), *source.rglob(package))
-        if not any(
-            part.startswith(".") or part in {"site-packages", "node_modules"}
-            for part in path.relative_to(source).parts
-        )
-    ]
+    target_file = f"{package}.py"
+    matches: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(source):
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if not name.startswith(".") and name not in {"site-packages", "node_modules"}
+        ]
+        current = Path(dirpath)
+        try:
+            charged_path(current)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if target_file in filenames:
+            matches.append(current / target_file)
+        if package in dirnames or package in filenames:
+            matches.append(current / package)
+    return matches
 
 
 def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -> bool:
@@ -730,13 +742,145 @@ def compare_declared_tables(
     return ToolCertificationReport.create(rows), skipped
 
 
+def certification_source(contract: AgentContract, source: Path) -> Path:
+    """The source tree ``certify_tool_inventory`` inspects for ``contract``.
+
+    When the contract records a source subfolder, scope to the installable component that
+    the agent's runtime imports from (its folder or enclosing project); otherwise use the
+    repository root as given. Shared between contract-save checks and runtime validation so
+    both inspect the exact same tree.
+    """
+    from .bundle_author_v2 import _runtime_component
+    from .source_folder import contract_folder
+
+    folder = contract_folder(contract)
+    if not folder:
+        return source
+    return _runtime_component(
+        source.resolve(),
+        folder,
+        python_project=not javascript_runtime(contract),
+    )
+
+
+def _unseamed_tool_message(
+    row: ToolCertification,
+    entry_count: int,
+    *,
+    runtime_owned: bool,
+    scoped: Path,
+    source_root: Path,
+) -> str:
+    name = row.tool
+    if row.entrypoint_mode == "ambiguous":
+        return (
+            f"tool[{name}]:several-entrypoints — {entry_count} tool_entrypoints entries name "
+            f"{name}; certification accepts exactly one per tool. Keep the one the running agent "
+            "calls and delete the others."
+        )
+    if runtime_owned:
+        try:
+            rel = scoped.resolve().relative_to(source_root.resolve()).as_posix()
+        except ValueError:
+            rel = "."
+        scope_label = rel if rel and rel != "." else "the repository root"
+        return (
+            f"tool[{name}]:not-in-source — this agent's own process runs its tools, and nothing "
+            f'in {scope_label} defines {name} as a function or name="{name}". Use the name the '
+            "source gives the tool, or remove it from tools."
+        )
+    return (
+        f"tool[{name}]:no-entrypoint — every tool in tools needs exactly one tool_entrypoints "
+        f"entry, and {name} has none; the build would fail at certification after its worlds and "
+        f'scenarios are written. If the model calls {name} as a tool, add {{"tool": "{name}", '
+        '"mode": "import", "module": "<dotted module the agent\'s process imports>", "callable": '
+        f'"{name}"}} (or mode "unreachable" with the same module and callable when a framework '
+        f"wraps it in its own tool object, or mode \"service\" for an HTTP endpoint). If {name} "
+        "is not a tool the model calls — a workflow or graph node, a router, a callback, or an "
+        "internal helper — remove it from tools."
+    )
+
+
+def unseamed_tool_problems(contract: AgentContract, source: Path) -> list[str]:
+    """Return refusal messages for declared tools that ``certify_tool_inventory`` would reject
+    as missing or ambiguous.
+
+    Delegates directly to ``certify_tool_inventory`` on only the tools whose entrypoint count
+    is not 1, over ``certification_source(contract, source)``, so the contract save gate and
+    runtime certification cannot diverge.
+    """
+    from collections import Counter
+
+    from .bundle_author_v2 import BundleAuthorError
+
+    runtime_owned = runtime_owns_tools(contract)
+    # A voice contract saved before a runtime command/dockerfile/install is authored may gain
+    # one during runtime-plan repair, at which point runtime_owns_tools() accepts source-defined
+    # tools without entrypoints. Similarly, defined_tool_names() only inspects Python source
+    # today, so a JS/TS runtime-owned-tools agent would have real tools refused as not-in-source
+    # (tempting the reading model to drop them). In both cases only refuse duplicate entrypoints
+    # here; certification still handles missing tools against the final bundle contract.
+    skip_missing = (contract.modality == "voice" and not runtime_owned) or (
+        runtime_owned and javascript_runtime(contract)
+    )
+    counts = Counter(entry.tool for entry in contract.tool_entrypoints)
+    suspects = [
+        tool
+        for tool in contract.tools
+        if counts[tool.name] > 1 or (counts[tool.name] == 0 and not skip_missing)
+    ]
+    if not suspects:
+        return []
+    names = {tool.name for tool in suspects}
+    try:
+        scoped = certification_source(contract, source)
+    except BundleAuthorError:
+        return []
+    narrowed = contract.model_copy(
+        update={
+            "tools": suspects,
+            "tool_entrypoints": [
+                entry for entry in contract.tool_entrypoints if entry.tool in names
+            ],
+        }
+    )
+    # bundle_dir is unused for missing/ambiguous rows: only a tool with 1 entry probes handlers.
+    report = certify_tool_inventory(
+        narrowed,
+        scoped,
+        external_provider=False,
+        source=scoped,
+    )
+    rejected_rows = sorted(
+        (
+            row
+            for row in report.tools
+            if row.availability is ToolAvailability.REJECTED
+            and row.entrypoint_mode in {"ambiguous", "missing"}
+        ),
+        key=lambda row: row.tool,
+    )
+    return [
+        _unseamed_tool_message(
+            row,
+            counts[row.tool],
+            runtime_owned=runtime_owned,
+            scoped=scoped,
+            source_root=source,
+        )
+        for row in rejected_rows
+    ]
+
+
 __all__ = [
     "TOOL_CERTIFICATION_SCHEMA_VERSION",
     "ToolAvailability",
     "ToolCertification",
     "ToolCertificationReport",
     "ToolProbeMode",
+    "certification_source",
     "certify_tool_inventory",
     "compare_declared_tables",
     "drivable_tools",
+    "unseamed_tool_problems",
 ]
