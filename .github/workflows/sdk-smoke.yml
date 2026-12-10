@@ -498,8 +498,8 @@ jobs:
       fail-fast: false
       matrix:
         dependencies: [minimum-livekit, newest]
-        shard: [1, 2, 3, 4, 5, 6]
-    name: kit-tests-shard (${{ matrix.dependencies }}, ${{ matrix.shard }}/6)
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    name: kit-tests-shard (${{ matrix.dependencies }}, ${{ matrix.shard }}/7)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -548,7 +548,7 @@ jobs:
           uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
           print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
           if p['name'] == 'claude-agent-sdk'))")"
-      - name: Run engine + dispatch + acceptance tests (shard ${{ matrix.shard }}/6)
+      - name: Run engine + dispatch + acceptance tests (shard ${{ matrix.shard }}/7)
         # Scoped to the suites this PR adds/relies on. The broader tests/ tree has
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
         # init presets, plus test_config_and_facades hangs) — track those
@@ -560,7 +560,7 @@ jobs:
         run: >-
           python -m pytest -q --durations=25
           -n 3 --dist=worksteal
-          --splits=6 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
+          --splits=7 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
           --durations-path=.github/test_durations.json
           tests/runtime/test_livekit_engine.py
           tests/runtime/test_manifest_engine_dispatch.py
@@ -647,6 +647,10 @@ jobs:
           --deselect tests/providers/test_secret_shapes.py::test_a_name_in_a_url_host_cleans_in_linear_time
           --deselect tests/providers/test_secret_shapes.py::test_rule_1b_costs_at_most_twice_the_cleaner_without_it
           --deselect tests/providers/test_secret_shapes.py::test_rule_1s_shapes_grow_with_the_text
+          --deselect tests/providers/test_secret_shapes.py::test_the_round_five_patterns_clean_adversarial_text_in_linear_time
+          --deselect tests/providers/test_providers_agent_build.py::test_a_long_run_of_scheme_characters_cleans_in_linear_time
+          --deselect tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time
+          --deselect tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base
           tests/harness/test_observability.py
           tests/harness/test_scenario_source_provision_agent.py
           tests/harness/test_outbound.py
@@ -815,15 +819,17 @@ jobs:
           tests/harness/test_contract_writer.py
 
   kit-tests-timing:
-    # Uncontended subprocess timing-budget checks from test_secret_shapes.py, isolated from
-    # xdist CPU contention and run in parallel from t=0.
+    # Uncontended subprocess timing-budget checks from test_secret_shapes.py and
+    # test_providers_agent_build.py, isolated from xdist CPU contention and run in parallel
+    # from t=0 across 2 legs.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         dependencies: [minimum-livekit, newest]
-    name: kit-tests-timing (${{ matrix.dependencies }})
+        leg: [shapes, build]
+    name: kit-tests-timing (${{ matrix.dependencies }}, ${{ matrix.leg }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -864,12 +870,21 @@ jobs:
           print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
           if p['name'] == 'claude-agent-sdk'))")"
       - name: Run uncontended secret-shape subprocess timing tests
+        if: matrix.leg == 'shapes'
         run: >-
           python -m pytest -q --durations=10
           tests/providers/test_secret_shapes.py::test_five_mib_cleans_within_the_budget
           tests/providers/test_secret_shapes.py::test_a_name_in_a_url_host_cleans_in_linear_time
           tests/providers/test_secret_shapes.py::test_rule_1b_costs_at_most_twice_the_cleaner_without_it
           tests/providers/test_secret_shapes.py::test_rule_1s_shapes_grow_with_the_text
+      - name: Run uncontended agent-build and round-five timing tests
+        if: matrix.leg == 'build'
+        run: >-
+          python -m pytest -q --durations=10
+          tests/providers/test_secret_shapes.py::test_the_round_five_patterns_clean_adversarial_text_in_linear_time
+          tests/providers/test_providers_agent_build.py::test_a_long_run_of_scheme_characters_cleans_in_linear_time
+          tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time
+          tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base
 
   kit-tests:
     # Final gate for the sharded suites (preserving exact required check names and
