@@ -354,7 +354,7 @@ def detect_unsupported_voice_transport(
                 full_path = os.path.join(directory, name)
                 try:
                     data = _read_file(full_path, _MAX_TOTAL_BYTES - bytes_read + 1)
-                except Exception:
+                except Exception:  # noqa: BLE001 - fail open on unreadable files, matching framework_detection
                     incomplete = True
                     continue
                 bytes_read += len(data)
@@ -387,7 +387,7 @@ def detect_unsupported_voice_transport(
     except (OSError, RecursionError):
         return None
 
-    if has_livekit or over_limit or incomplete:
+    if has_livekit or over_limit or incomplete or blockers:
         return None
 
     agents_shadowed = (
