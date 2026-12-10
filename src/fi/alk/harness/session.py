@@ -83,8 +83,12 @@ class StageIdleTimeout(TimeoutError):
     """The provider stream stayed open without producing any observable event."""
 
 
-async def _idle_replies_310(replies, idle_bound, stage_name):
-    """Keep one task/context for the model stream, but never cancel its caller on a timer."""
+async def _idle_replies_310(replies, idle_bound, stage_name, tool_progress_at=lambda: 0.0):
+    """Keep one task/context for the model stream, but never cancel its caller on a timer.
+
+    As on the 3.11+ wait, local tool progress (``tool_progress_at``, monotonic) restarts the bound
+    as a reply does, and a question open to a person holds it.
+    """
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
     advance = asyncio.Event()
@@ -105,10 +109,12 @@ async def _idle_replies_310(replies, idle_bound, stage_name):
                 await close()
 
     reader = asyncio.create_task(read())
+    waiting_since = time.monotonic()
+    next_wait = idle_bound
     try:
         while True:
             done, _ = await asyncio.wait(
-                {ready, reader}, timeout=idle_bound, return_when=asyncio.FIRST_COMPLETED
+                {ready, reader}, timeout=next_wait, return_when=asyncio.FIRST_COMPLETED
             )
             if reader in done:
                 reader.result()
@@ -117,8 +123,15 @@ async def _idle_replies_310(replies, idle_bound, stage_name):
                 yield ready.result()
                 ready = loop.create_future()
                 advance.set()
-            elif not _ASKING:
-                raise StageIdleTimeout(f"{stage_name or 'model'} produced no event for {idle_bound:g}s")
+                waiting_since = time.monotonic()
+                next_wait = idle_bound
+            elif _ASKING:
+                next_wait = idle_bound
+            else:
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, tool_progress_at()))
+                if remaining <= 0:
+                    raise StageIdleTimeout(f"{stage_name or 'model'} produced no event for {idle_bound:g}s")
+                next_wait = remaining
     finally:
         stopping = True
         reader.cancel()
@@ -392,7 +405,13 @@ class Stage:
         if sys.version_info < (3, 11):
             # Python 3.10 reads the stream through _idle_replies_310, which bounds idle time without
             # cancelling this task. The in-task watcher loop below is the 3.11+ path.
-            replies = _idle_replies_310(replies, idle_bound, self.name)
+            replies = _idle_replies_310(
+                replies,
+                idle_bound,
+                self.name,
+                # Read at each timeout, from the same source as the watcher below.
+                lambda: self.tool_progress_at() if self.tool_progress_at else 0.0,
+            )
             try:
                 while True:
                     try:

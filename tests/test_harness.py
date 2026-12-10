@@ -13505,6 +13505,7 @@ def _idle_stage(*lines, bound=0.05, session=None):
     stage = Stage.__new__(Stage)
     stage._spec = SimpleNamespace(idle_timeout_seconds=bound)
     stage._session = session or Scripted()
+    stage.tool_progress_at = None
     stage._overheard = False
     stage.history = []
     stage.name = "builder"
@@ -13584,6 +13585,76 @@ def test_on_the_python310_branch_a_person_asked_keeps_the_stage_waiting(monkeypa
     with asking_a_person():
         assert asyncio.run(_stage_said(_idle_stage((0.3, "answered")))) == ["answered"]
     assert session_module._ASKING == 0
+
+
+@pytest.mark.parametrize("progress", ["advancing", "none", "stopped"])
+def test_on_the_python310_branch_local_tool_progress_keeps_the_stage_waiting(progress):
+    """As on the native wait: local tool work that advances with no model reply restarts the idle bound, so a long
+    validation is not an idle stage. With no progress, or once the progress stops, the bound still ends the wait."""
+    import asyncio
+    import time
+
+    from fi.alk.harness.session import StageIdleTimeout, _idle_replies_310
+
+    bound = 0.2
+    progressed = [0.0]
+
+    async def validating():
+        # Local work for twice the bound with no model reply, advancing every quarter of the bound.
+        for _ in range(8):
+            await asyncio.sleep(bound / 4)
+            if progress != "none":
+                progressed[0] = time.monotonic()
+        if progress == "stopped":
+            await asyncio.sleep(30)  # Still running, but no longer advancing.
+        yield "validated"
+
+    async def run():
+        said = []
+        replies = (
+            _idle_replies_310(validating(), bound, "builder")
+            if progress == "none"
+            else _idle_replies_310(validating(), bound, "builder", lambda: progressed[0])
+        )
+        started = time.monotonic()
+        if progress == "advancing":
+            async for item in replies:
+                said.append(item)
+        else:
+            with pytest.raises(StageIdleTimeout, match="builder produced no event for 0.2s"):
+                async for item in replies:
+                    said.append(item)
+        return said, time.monotonic() - started
+
+    said, elapsed = asyncio.run(run())
+    assert said == ([] if progress != "advancing" else ["validated"])
+    if progress != "none":
+        # Kept waiting past the base bound while the work advanced.
+        assert elapsed >= bound * 1.5
+
+
+def test_on_the_python310_branch_a_stage_s_tool_progress_keeps_it_waiting(monkeypatch):
+    """The 3.10 wait reads the stage's own tool progress, as the native watcher does."""
+    import asyncio
+    import time
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    bound = 0.2
+    progressed = [0.0]
+
+    class Validating:
+        async def replies(self):
+            for _ in range(8):
+                await asyncio.sleep(bound / 4)
+                progressed[0] = time.monotonic()
+            yield ModelReply(parts=[Say("validated")])
+
+    stage = _idle_stage(bound=bound, session=Validating())
+    stage.tool_progress_at = lambda: progressed[0]
+    assert asyncio.run(_stage_said(stage)) == ["validated"]
 
 
 def test_on_the_python310_branch_an_idle_stage_records_its_usage_and_closes_the_model_stream(monkeypatch):
