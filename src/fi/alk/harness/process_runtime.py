@@ -5782,6 +5782,51 @@ def _without_ownership(file: Path) -> tuple[Path, int]:
 _TRIGGER_TOGGLE = re.compile(
     rf"^ALTER TABLE (?:ONLY )?{_QUALIFIED} (DISABLE|ENABLE) TRIGGER ALL;\s*$"
 )
+_SAFE_CREATE_ROLE_RE = re.compile(
+    r"^\s*CREATE\s+ROLE\s+(?:\"([a-zA-Z_][a-zA-Z0-9_]*)\"|([a-zA-Z_][a-zA-Z0-9_]*))"
+    r"(?:\s+(?:WITH\s+)?(?:(?:NOLOGIN|NOSUPERUSER|NOCREATEDB|NOCREATEROLE|NOBYPASSRLS|NOREPLICATION)\b\s*)*)?;\s*(?:--.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _without_safe_create_roles(file: Path) -> tuple[Path, int]:
+    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE lines before running as the restricted login.
+
+    Privileged, LOGIN, membership, or harness/ignored-role CREATE ROLE statements stay untouched so
+    Postgres refuses them as intended. The actual NOLOGIN role is provisioned by `_ensure_agent_postgres_roles`.
+    """
+    if file.suffix.lower() != ".sql":
+        return file, 0
+    try:
+        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+    except (OSError, UnicodeDecodeError):
+        return file, 0
+    kept: list[str] = []
+    state: str | None = None
+    skipped = 0
+    for line in lines:
+        match = _SAFE_CREATE_ROLE_RE.match(line) if state is None else None
+        if match:
+            role_name = (match.group(1) or match.group(2) or "").strip().lower()
+            if (
+                role_name
+                and role_name not in _IGNORED_PG_ROLES
+                and not any(role_name.startswith(prefix) for prefix in _HARNESS_ROLE_PREFIXES)
+            ):
+                skipped += 1
+                kept.append(
+                    "-- left out by the harness (agent role): " + line.strip() + "\n"
+                )
+                continue
+        kept.append(line)
+        state = _sql_state_after(line, state)
+    if not skipped:
+        return file, 0
+    descriptor, name = tempfile.mkstemp(prefix="seed-roles-", suffix=".sql")
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.writelines(kept)
+    os.chmod(name, 0o644)
+    return Path(name), skipped
 
 
 def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
@@ -5955,6 +6000,15 @@ def apply_store_seed(
                         process_name,
                         relative_path,
                         toggled,
+                    )
+            if as_login:
+                path, skipped_roles = _without_safe_create_roles(path)
+                if skipped_roles:
+                    logger.info(
+                        "migration_safe_create_role_statements_left_out process=%s file=%s count=%d",
+                        process_name,
+                        relative_path,
+                        skipped_roles,
                     )
             if (
                 as_login
@@ -7995,6 +8049,7 @@ _HARNESS_ROLE_PREFIXES = (
     STORE_ROLE_PREFIX,
     LOG_ROLE_PREFIX,
     "alk_",
+    "_alk_",
 )
 
 
@@ -8055,6 +8110,27 @@ def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
     return found
 
 
+_SQL_GRANT_TO_ROLE_RE = re.compile(
+    r"\bGRANT\b[^;]*?\bTO\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?",
+    re.IGNORECASE,
+)
+
+
+def _sql_granted_roles(bundle_dir: Path, store: StoreEntry) -> set[str]:
+    granted: set[str] = set()
+    for rel in (*store.migrations, *store.seed_files):
+        path = bundle_dir / rel
+        if path.suffix.lower() != ".sql" or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _SQL_GRANT_TO_ROLE_RE.finditer(text):
+            granted.add(match.group(1).strip().lower())
+    return granted
+
+
 def _ensure_agent_postgres_roles(
     *,
     port: int,
@@ -8064,14 +8140,15 @@ def _ensure_agent_postgres_roles(
     store: StoreEntry,
     sql_runner: SqlRunner,
     process_name: str,
-) -> None:
+    create_only: bool = False,
+    grant_roles: Iterable[str] = (),
+) -> set[str]:
     """Create NOLOGIN agent roles (e.g. analyst_ro) with read access to non-harness schemas."""
     roles = _agent_postgres_roles(bundle_dir, store)
     if not roles:
-        return
-    for role in roles:
-        ident = role.replace('"', '""')
-        _call_sql(
+        return set()
+    if create_only:
+        existing_raw = _call_sql(
             sql_runner,
             stage="baseline",
             process_name=process_name,
@@ -8081,24 +8158,102 @@ def _ensure_agent_postgres_roles(
             password=credentials.password,
             dbname=baseline_db,
             statement=(
+                "SELECT rolname FROM pg_roles WHERE rolname IN ("
+                + ", ".join(_literal(role) for role in roles)
+                + ")"
+            ),
+        )
+        existing = {
+            line.strip().lower()
+            for line in (existing_raw or "").splitlines()
+            if line.strip()
+        }
+        created: set[str] = set()
+        for role in roles:
+            if role in existing:
+                continue
+            ident = role.replace('"', '""')
+            _call_sql(
+                sql_runner,
+                stage="baseline",
+                process_name=process_name,
+                host="localhost",
+                port=port,
+                user=credentials.username,
+                password=credentials.password,
+                dbname=baseline_db,
+                statement=(
+                    f"DO $$ BEGIN "
+                    f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
+                    f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
+                    f"END IF; "
+                    f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
+                    f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                    f"END IF; "
+                    f"END $$"
+                ),
+            )
+            created.add(role)
+        return created
+
+    grant_set = {role.lower() for role in grant_roles}
+    sql_granted = _sql_granted_roles(bundle_dir, store)
+    for role in roles:
+        ident = role.replace('"', '""')
+        grant_block = (
+            f"FOR s IN SELECT nspname FROM pg_namespace "
+            f"WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP "
+            f"EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, {_literal(role)}); "
+            f"FOR t IN SELECT tablename FROM pg_tables "
+            f"WHERE schemaname = s.nspname AND tablename NOT LIKE '\\_alk\\_%' LOOP "
+            f"EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', s.nspname, t.tablename, {_literal(role)}); "
+            f"END LOOP; "
+            f"END LOOP; "
+        )
+        if role in grant_set and role not in sql_granted:
+            statement = (
                 f"DO $$ DECLARE s record; t record; BEGIN "
                 f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
                 f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
-                f"FOR s IN SELECT nspname FROM pg_namespace "
-                f"WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP "
-                f"EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, {_literal(role)}); "
-                f"FOR t IN SELECT tablename FROM pg_tables "
-                f"WHERE schemaname = s.nspname AND tablename NOT LIKE '\\_alk\\_%' LOOP "
-                f"EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', s.nspname, t.tablename, {_literal(role)}); "
-                f"END LOOP; "
-                f"END LOOP; "
+                f"END IF; "
+                f"{grant_block}"
+                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
+                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                f"END IF; "
+                f"END $$"
+            )
+        elif role in grant_set and role in sql_granted:
+            statement = (
+                f"DO $$ BEGIN "
+                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
+                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                f"END IF; "
+                f"END $$"
+            )
+        else:
+            statement = (
+                f"DO $$ DECLARE s record; t record; BEGIN "
+                f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
+                f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
+                f"{grant_block}"
                 f"END IF; "
                 f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(WORLD_ROLE_GROUP)}) THEN "
                 f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
                 f"END IF; "
                 f"END $$"
-            ),
+            )
+        _call_sql(
+            sql_runner,
+            stage="baseline",
+            process_name=process_name,
+            host="localhost",
+            port=port,
+            user=credentials.username,
+            password=credentials.password,
+            dbname=baseline_db,
+            statement=statement,
         )
+    return set()
 
 
 def seed_store_safely(
@@ -8148,6 +8303,18 @@ def seed_store_safely(
         process_name=process_name,
     )
     before_seed: set[SeedEscalation] = set()
+    pre_created_roles: set[str] = set()
+    if postgres:
+        pre_created_roles = _ensure_agent_postgres_roles(
+            port=port,
+            credentials=credentials,
+            baseline_db=dbname,
+            bundle_dir=bundle_dir,
+            store=store,
+            sql_runner=sql_runner,
+            process_name=process_name,
+            create_only=True,
+        )
     try:
 
         def after_migrations() -> None:
@@ -8262,6 +8429,7 @@ def seed_store_safely(
                 store=store,
                 sql_runner=sql_runner,
                 process_name=process_name,
+                grant_roles=pre_created_roles,
             )
             if login is not None:
                 # Every check done: the bundle's sentinel is read as the restricted login, never as the harness.
