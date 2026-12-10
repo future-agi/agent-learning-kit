@@ -471,7 +471,10 @@ def _checked_against_source(
             problems.extend(tool_evidence_problems(contract, source_root, subfolder))
             stage_ended("tool_evidence", "prompt_copy")
             as_text: list[str] = []
-            copy_problems = _copy_prompt(contract, source_root, as_text=as_text)
+            part_texts: list[str] = []
+            copy_problems = _copy_prompt(
+                contract, source_root, as_text=as_text, part_texts=part_texts
+            )
             problems.extend(copy_problems)
             if contract.system_prompt_from and not copy_problems:
                 named = ", ".join(
@@ -557,8 +560,8 @@ def _checked_against_source(
                 if not mismatch and as_text:
                     # The lines hold the quote: the prompt is kept as the text they hold, and so
                     # is each part that keeps its own copy.
-                    contract.system_prompt_excerpt = "\n\n".join(as_text)
-                    for where, text in zip(contract.system_prompt_from, as_text):
+                    contract.system_prompt_excerpt = as_text[0]
+                    for where, text in zip(contract.system_prompt_from, part_texts):
                         if where.text:
                             where.text = text
             stage_ended("prompt_copy", "model")
@@ -1069,7 +1072,9 @@ class _PromptReader:
                 texts.append(self._text(path, lines, where, excerpt))
         return parts, problems
 
-    def _text(self, path: Path, lines: list[str], where: Any, excerpt: str) -> str | None:
+    def _text(
+        self, path: Path, lines: list[str], where: Any, excerpt: str
+    ) -> str | None:
         """The part's text, or None to keep it as written."""
         from .prompt_text import plain_strings, prompt_text, python_tree
 
@@ -1100,14 +1105,18 @@ def _clear_copied_text(contract: AgentContract) -> None:
 
 
 def _copy_prompt(
-    contract: AgentContract, source_root: Path, as_text: list[str] | None = None
+    contract: AgentContract,
+    source_root: Path,
+    as_text: list[str] | None = None,
+    part_texts: list[str] | None = None,
 ) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`.
 
     When ``as_text`` is given and every part of `system_prompt_from` reads as text (see
-    ``prompt_text``), each part's text is put in it, in order. The save checks the quote against
-    the lines as written, then keeps the text, in the excerpt and in each part's own copy."""
+    ``prompt_text``), the prompt's text is put in it, and each part's text, in order, in
+    ``part_texts`` when that is given. The save checks the quote against the lines as written,
+    then keeps the text, in the excerpt and in each part's own copy."""
     _clear_copied_text(contract)
     reader = _PromptReader(source_root.resolve())
     texts: list[str | None] | None = None if as_text is None else []
@@ -1125,7 +1134,10 @@ def _copy_prompt(
                 where.text = excerpt
         # All parts or none: a prompt partly text and partly code would be neither.
         if as_text is not None and texts and all(text is not None for text in texts):
-            as_text.extend(text for text in texts if text is not None)
+            plain = [text for text in texts if text is not None]
+            as_text.append("\n\n".join(plain))
+            if part_texts is not None:
+                part_texts.extend(plain)
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
