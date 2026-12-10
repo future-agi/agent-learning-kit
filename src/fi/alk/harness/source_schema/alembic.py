@@ -464,7 +464,13 @@ class _RevisionTranslator:
         self.relpath = relpath
         self.created_enums = created_enums
         self.statements: list[str] = []
+        self.has_unguarded_raw_sql: bool = False
+        self._non_sqlite_dialect_depth = 0
         self._loop_steps = 0
+
+    def _mark_unguarded_raw_sql(self) -> None:
+        if self._non_sqlite_dialect_depth == 0:
+            self.has_unguarded_raw_sql = True
 
     def _where(self, node: ast.AST) -> str:
         return f"{self.relpath}:{getattr(node, 'lineno', 1)}"
@@ -687,6 +693,7 @@ class _RevisionTranslator:
             tail = _call_tail(resolved)
             if tail == "text" and len(resolved.args) == 1 and not resolved.keywords:
                 sql = _eval_str(resolved.args[0], env, where=where)
+                self._mark_unguarded_raw_sql()
                 return _sql_fragment(sql, "server_default text", where=where)
             if (
                 isinstance(resolved.func, ast.Attribute)
@@ -700,6 +707,7 @@ class _RevisionTranslator:
                 if is_func:
                     fn_name = resolved.func.attr
                     if fn_name.isidentifier():
+                        self._mark_unguarded_raw_sql()
                         if fn_name.lower() in _ANSI_NO_PAREN_FUNCS:
                             return fn_name.upper()
                         return f"{fn_name}()"
@@ -950,6 +958,7 @@ class _RevisionTranslator:
                     "CheckConstraint",
                     where=con_where,
                 )
+                self._mark_unguarded_raw_sql()
                 table_defs.append(f"{prefix}CHECK ({expr_sql})")
 
         for idx_call in index_calls:
@@ -1366,6 +1375,7 @@ class _RevisionTranslator:
                 table_name = _eval_str(call.args[1], env, where=where)
                 cond = _eval_str(call.args[2], env, where=where)
             cond = _sql_fragment(cond, "check constraint", where=where)
+            self._mark_unguarded_raw_sql()
             prefix = f"CONSTRAINT {_quote_ident(cname, where=where)} " if isinstance(cname, str) and cname else ""
             self.statements.append(
                 f"ALTER TABLE {_quote_ident(table_name, where=where)} ADD {prefix}CHECK ({cond});"
@@ -1419,6 +1429,8 @@ class _RevisionTranslator:
         ddl = [stmt.strip() for stmt in documented_ddl_statements(sql_text)]
         if ddl and (len(call.args) > 1 or call.keywords):
             raise AlembicSchemaError(f"{where}: {label} DDL with extra arguments is not supported")
+        if ddl:
+            self._mark_unguarded_raw_sql()
         self.statements.extend(ddl)
 
     def _is_op_get_bind(self, node: ast.AST, env: dict[str, ast.AST]) -> bool:
@@ -1454,7 +1466,8 @@ class _RevisionTranslator:
             return False
         return self._is_op_get_bind_or_context(dialect_node.value, env)
 
-    def _static_dialect_test(self, test: ast.AST, env: dict[str, ast.AST]) -> bool | None:
+    def _static_dialect_branch(self, test: ast.AST, env: dict[str, ast.AST]) -> tuple[bool, bool] | None:
+        """Return ``(take_body, excludes_sqlite)`` for a static dialect check, or ``None``."""
         resolved = _resolve_var(test, env)
         if not (
             isinstance(resolved, ast.Compare)
@@ -1479,7 +1492,9 @@ class _RevisionTranslator:
             except AlembicSchemaError:
                 return None
             is_pg = dialect_val == "postgresql"
-            return is_pg if isinstance(op, ast.Eq) else not is_pg
+            take_body = is_pg if isinstance(op, ast.Eq) else not is_pg
+            excludes_sqlite = dialect_val in {"postgresql", "sqlite"}
+            return take_body, excludes_sqlite
 
         if isinstance(op, (ast.In, ast.NotIn)):
             if not self._is_dialect_name_expr(left, env):
@@ -1494,7 +1509,10 @@ class _RevisionTranslator:
                 except AlembicSchemaError:
                     return None
             is_pg = "postgresql" in items
-            return is_pg if isinstance(op, ast.In) else not is_pg
+            take_body = is_pg if isinstance(op, ast.In) else not is_pg
+            sqlite_in_body = ("sqlite" in items) if isinstance(op, ast.In) else ("sqlite" not in items)
+            excludes_sqlite = (not sqlite_in_body) if take_body else sqlite_in_body
+            return take_body, excludes_sqlite
 
         return None
 
@@ -1558,13 +1576,20 @@ class _RevisionTranslator:
             return
 
         if isinstance(stmt, ast.If):
-            matched = self._static_dialect_test(stmt.test, env)
-            if matched is not None:
-                branch = stmt.body if matched else stmt.orelse
-                for inner in branch:
-                    self._translate_stmt(
-                        inner, env, batch_alias=batch_alias, batch_table=batch_table
-                    )
+            dialect_branch = self._static_dialect_branch(stmt.test, env)
+            if dialect_branch is not None:
+                take_body, excludes_sqlite = dialect_branch
+                branch = stmt.body if take_body else stmt.orelse
+                if excludes_sqlite:
+                    self._non_sqlite_dialect_depth += 1
+                try:
+                    for inner in branch:
+                        self._translate_stmt(
+                            inner, env, batch_alias=batch_alias, batch_table=batch_table
+                        )
+                finally:
+                    if excludes_sqlite:
+                        self._non_sqlite_dialect_depth -= 1
                 return
 
         if (
@@ -1637,8 +1662,17 @@ class _RevisionTranslator:
         return "\n".join(self.statements) + ("\n" if self.statements else "")
 
 
-def alembic_revision_sql(versions: Path, *, root: Path) -> list[tuple[str, str]]:
-    """Return ``(repo-relative path, PostgreSQL DDL)`` per revision, base revision first.
+@dataclass(frozen=True)
+class AlembicRevisionDDL:
+    """Translated PostgreSQL DDL for a single Alembic revision."""
+
+    relative_path: str
+    sql: str
+    has_unguarded_raw_sql: bool = False
+
+
+def alembic_revision_ddl(versions: Path, *, root: Path) -> list[AlembicRevisionDDL]:
+    """Return translated revisions with verbatim raw-SQL metadata, base revision first.
 
     Reads the migrations as syntax trees; never imports or runs them. Returns ``[]`` if
     ``versions`` holds no revision files.
@@ -1674,10 +1708,25 @@ def alembic_revision_sql(versions: Path, *, root: Path) -> list[tuple[str, str]]
 
     ordered = _order_revisions(revisions)
     created_enums: set[str] = set()
-    output: list[tuple[str, str]] = []
+    output: list[AlembicRevisionDDL] = []
     for rev in ordered:
         translator = _RevisionTranslator(rev.relpath, created_enums)
         sql = translator.translate(rev.tree)
         if sql:
-            output.append((rev.relpath, sql))
+            output.append(
+                AlembicRevisionDDL(
+                    relative_path=rev.relpath,
+                    sql=sql,
+                    has_unguarded_raw_sql=translator.has_unguarded_raw_sql,
+                )
+            )
     return output
+
+
+def alembic_revision_sql(versions: Path, *, root: Path) -> list[tuple[str, str]]:
+    """Return ``(repo-relative path, PostgreSQL DDL)`` per revision, base revision first.
+
+    Reads the migrations as syntax trees; never imports or runs them. Returns ``[]`` if
+    ``versions`` holds no revision files.
+    """
+    return [(item.relative_path, item.sql) for item in alembic_revision_ddl(versions, root=root)]

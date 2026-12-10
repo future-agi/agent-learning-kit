@@ -42,7 +42,7 @@ from .actors import (
 from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
-from .source_schema.alembic import AlembicSchemaError, alembic_revision_sql
+from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import documented_ddl_statements as _documented_ddl_statements
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
@@ -902,6 +902,7 @@ class _SourceSchemaArtifact:
 
     relative_path: str
     sql: str
+    is_postgres_ddl: bool = False  # already PostgreSQL DDL; never re-read through SQLite
 
 
 _CREATED_TABLE = re.compile(
@@ -1097,27 +1098,48 @@ def _alembic_versions_candidates(
     return unique
 
 
+def _store_is_sqlite_only(kind: str) -> bool:
+    """Return True when the store kind mentions SQLite without mentioning PostgreSQL."""
+    lower = kind.lower()
+    return (
+        "sqlite" in lower
+        and "postgres" not in lower
+        and "psycopg" not in lower
+        and re.search(r"\bpg\b", lower) is None
+    )
+
+
 def _alembic_source_schemas(
     source: Path, contract: dict[str, Any] | None = None
 ) -> list[_SourceSchemaArtifact]:
     store = (contract or {}).get("data_store")
     kind = str(store.get("kind") or "") if isinstance(store, dict) else ""
-    # shortcut: SQLite-targeted Alembic not adopted, upgrade when a SQLite+Alembic repo needs it
-    if "sqlite" in kind.lower():
-        return []
+    sqlite_only = _store_is_sqlite_only(kind)
     first_error: AlembicSchemaError | None = None
     for versions in _alembic_versions_candidates(source, contract):
         try:
-            translated = alembic_revision_sql(versions, root=source)
+            translated = alembic_revision_ddl(versions, root=source)
         except AlembicSchemaError as exc:
             first_error = first_error or exc
             continue
         if translated:
+            if sqlite_only and any(item.has_unguarded_raw_sql for item in translated):
+                # Pure-SQLite migrations with unguarded verbatim SQL (op.execute,
+                # server_default text/func, or check constraints) may contain SQLite-only
+                # syntax such as AUTOINCREMENT or datetime(); fall back to README /
+                # world.sqlite instead of forwarding unvalidated SQLite SQL to PostgreSQL.
+                return []
             return [
-                _SourceSchemaArtifact(relative_path=relpath, sql=sql)
-                for relpath, sql in translated
+                _SourceSchemaArtifact(
+                    relative_path=item.relative_path,
+                    sql=item.sql,
+                    is_postgres_ddl=True,
+                )
+                for item in translated
             ]
     if first_error is not None:
+        if sqlite_only:
+            return []
         raise BundleAuthorError(
             f"source_schema_alembic_unsupported: {first_error}"
         ) from first_error
@@ -1157,14 +1179,17 @@ def _postgres_schema_sql(
 ) -> str:
     """The source schema as DDL the PostgreSQL world can run.
 
-    A SQLite store's schema is in SQLite's dialect (``AUTOINCREMENT``, for example), which
-    PostgreSQL rejects. Load it into SQLite and emit PostgreSQL DDL the same way an authored
-    ``world.sqlite`` is compiled. Every other store's schema is adopted as written.
+    A SQLite store's raw SQL schema is in SQLite's dialect (``AUTOINCREMENT``, for example),
+    which PostgreSQL rejects. Load it into SQLite and emit PostgreSQL DDL the same way an
+    authored ``world.sqlite`` is compiled. Artifacts already translated to PostgreSQL DDL
+    (such as Alembic revisions) and every non-SQLite store's schema are adopted as written.
     """
     schema_sql = "\n".join(artifact.sql for artifact in source_schemas)
     data_store = (contract or {}).get("data_store")
     kind = str(data_store.get("kind") or "") if isinstance(data_store, dict) else ""
-    if "sqlite" not in kind.lower():
+    if (source_schemas and all(artifact.is_postgres_ddl for artifact in source_schemas)) or (
+        "sqlite" not in kind.lower()
+    ):
         return schema_sql
     with tempfile.TemporaryDirectory() as scratch:
         database = Path(scratch) / "source-schema.sqlite"
