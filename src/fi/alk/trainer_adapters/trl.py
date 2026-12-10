@@ -72,6 +72,7 @@ from .trl_callbacks import (
 from .trl_callbacks import (
     ZeroStdStopCallback as ZeroStdStopCallback,
 )
+from .trl_callbacks import _TrainerCallback
 from .trl_parity import (
     check_completion_length_headroom as check_completion_length_headroom,
 )

@@ -1613,6 +1613,7 @@ def test_tinker_succeeds_against_real_ors_adapter_tools_response(
 
 
 def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
+    from collections.abc import Mapping
     from types import SimpleNamespace
 
     from fi.alk.trainer_adapters.trl import FutureAGILabels, environment_factory
