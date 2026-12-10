@@ -4282,7 +4282,7 @@ class HostedScheduler:
                         try:
                             captured.cleanup()
                         except Exception as exc:  # noqa: BLE001
-                            logger.warning("abandoned judge snapshot cleanup failed: %s", exc)
+                            logger.warning("abandoned judge snapshot cleanup failed: %s", type(exc).__name__)
                         return None
                     return captured
 
@@ -4837,7 +4837,7 @@ def _schedule_orphan_snapshot_cleanup(snapshot_task: asyncio.Future[Any]) -> Non
                 try:
                     cleanup()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("late orphan judge snapshot cleanup failed: %s", exc)
+                    logger.warning("late orphan judge snapshot cleanup failed: %s", type(exc).__name__)
 
             threading.Thread(
                 target=_run,
@@ -4858,7 +4858,7 @@ async def _run_shielded_cleanup(cleanup: Callable[[], None]) -> None:
             await asyncio.shield(cleanup_task)
         raise
     except Exception as exc:  # noqa: BLE001
-        logger.warning("judge snapshot cleanup failed: %s", exc)
+        logger.warning("judge snapshot cleanup failed: %s", type(exc).__name__)
 
 
 @dataclass(frozen=True)

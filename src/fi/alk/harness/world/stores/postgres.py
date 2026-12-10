@@ -844,7 +844,7 @@ class PostgresStore(ContainerStore):
                                 logger.warning(
                                     "failed to reopen connections on %s after snapshot: %s",
                                     source_db,
-                                    reopen_exc,
+                                    type(reopen_exc).__name__,
                                 )
 
         if restore_as_role:

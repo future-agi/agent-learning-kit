@@ -53,9 +53,8 @@ def capture_judge_world_snapshot(
             cloned_store, drop_snapshot = store.clone_readonly_snapshot()
         except Exception as exc:  # noqa: BLE001 - safe fallback to holding the world slot
             logger.warning(
-                "postgres judge snapshot clone unavailable (%s: %s); keeping world slot held",
+                "postgres judge snapshot clone unavailable (%s); keeping world slot held",
                 type(exc).__name__,
-                exc,
             )
             return None
         try:
@@ -77,9 +76,8 @@ def capture_judge_world_snapshot(
             except Exception:  # noqa: BLE001
                 pass
             logger.warning(
-                "failed wrapping cloned postgres world for judging (%s: %s); keeping world slot held",
+                "failed wrapping cloned postgres world for judging (%s); keeping world slot held",
                 type(exc).__name__,
-                exc,
             )
             return None
 
@@ -89,9 +87,8 @@ def capture_judge_world_snapshot(
             captured = custom_snapshot()
         except Exception as exc:  # noqa: BLE001 - safe fallback to holding the world slot
             logger.debug(
-                "world.snapshot_for_judge failed (%s: %s); keeping world slot held",
+                "world.snapshot_for_judge failed (%s); keeping world slot held",
                 type(exc).__name__,
-                exc,
             )
             return None
         if isinstance(captured, JudgeWorldSnapshot):
