@@ -356,9 +356,11 @@ Find, in roughly this order:
    language and version, where imports resolve from, and whether it has a Dockerfile of its own.
    Record a Node.js project as `language: node` with its Node version, the Node command its
    source starts (node, a package.json script via npm/pnpm/yarn, or a local package
-   binary) and, as `workdir`, the package folder holding its package.json (with its
-   lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
-   the workspace root); record Bun only when its source
+   binary) and, as `workdir`, the package folder holding its package.json (with at most
+   one lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
+   the workspace root; npm projects without a lockfile install natively with
+   `npm install --ignore-scripts --no-package-lock`, while pnpm/yarn and pinned non-npm
+   require their lockfile and multiple or unsupported lockfiles are refused); record Bun only when its source
    pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published
