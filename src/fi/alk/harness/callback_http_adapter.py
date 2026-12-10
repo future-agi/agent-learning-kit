@@ -564,13 +564,15 @@ def _object_text(value: Any) -> str:
     if (
         _is_block_or_message(value)
         or isinstance(value, (list, tuple))
-        or hasattr(value, "content")
+        or getattr(value, "content", None) is not None
     ):
         return _reply_text(value)
     for attr in ("text", "output", "result", "response"):
         candidate = getattr(value, attr, None)
         if isinstance(candidate, (str, list)):
             return _reply_text(candidate)
+    if hasattr(value, "content"):
+        return ""  # a message with no content is an empty turn, not an unrun class
     rendered = repr(value)
     if (
         rendered.startswith("<")

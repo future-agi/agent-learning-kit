@@ -7,6 +7,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -660,3 +661,25 @@ class _LlamaIndexResponse:
 )
 def test_a_number_bytes_or_a_response_field_is_the_reply(adapter_module, reply, text):
     assert adapter_module._json_body(reply)["content"] == text
+
+
+@pytest.mark.parametrize(
+    "fields, text",
+    [
+        ({"content": None, "output": "Paris"}, "Paris"),
+        ({"content": None, "response": "Paris"}, "Paris"),
+        ({"content": None}, ""),
+    ],
+    ids=["output-beside-no-content", "response-beside-no-content", "only-no-content"],
+)
+def test_an_object_whose_content_is_none_is_read_by_its_other_fields(
+    adapter_module, fields, text
+):
+    assert adapter_module._json_body(SimpleNamespace(**fields))["content"] == text
+
+
+def test_a_message_object_with_no_content_is_an_empty_turn_not_an_error(adapter_module):
+    class Message:
+        content = None
+
+    assert adapter_module._json_body(Message())["content"] == ""
