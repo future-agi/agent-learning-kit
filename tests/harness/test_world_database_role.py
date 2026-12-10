@@ -3471,10 +3471,47 @@ def test_a_world_s_role_reads_the_trial_faults_the_runner_wrote(worlds, monkeypa
         """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
         "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
     )
+    conn = connect(0, "w0")
     monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
-    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", connect(0, "w0"))
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", conn)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+    finally:
+        conn.close()
 
-    assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+
+@real_postgres
+def test_a_world_s_role_reopens_its_faults_connection_after_backend_termination(worlds, monkeypatch):
+    """When a world reset terminates the proxy's cached faults connection with AdminShutdown, the next read
+    reopens it and succeeds instead of holding writes with faults_unknown."""
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy
+    from fi.alk.harness.world_door import TRIAL_FAULTS_DDL
+
+    connect, _reset, _baseline = worlds
+    _as_superuser("w0", TRIAL_FAULTS_DDL)
+    _as_superuser(
+        "w0",
+        "INSERT INTO _alk_trial_faults (id, faults) VALUES "
+        """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
+        "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
+    )
+    first = connect(0, "w0")
+    second = connect(0, "w0")
+    monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", first)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        _as_superuser("postgres", f"SELECT pg_terminate_backend({first.info.backend_pid})")
+        monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: second)
+
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        assert first.closed
+        assert tool_trace_proxy._FAULTS_CONNECTION is second
+    finally:
+        first.close()
+        second.close()
 
 
 @real_postgres
