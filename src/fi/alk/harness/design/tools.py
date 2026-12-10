@@ -416,6 +416,8 @@ class DesignTools:
                 f"\nThe approved design:\n{design.proposal.one_liner}\n\n{design.proposal.summary}"
                 "\n\nUse cases:\n- " + "\n- ".join(design.proposal.use_cases)
             )
+            if design.proposal.people:
+                lines.append("\nPeople:\n- " + "\n- ".join(design.proposal.people))
         tools = self._tools()
         lines.append(
             f"\nTools: {', '.join(tool.name for tool in tools) or 'none yet'}. "
@@ -443,6 +445,15 @@ class DesignTools:
             )
             + "."
         )
+        from ..actors import declares_slack_mcp
+
+        if declares_slack_mcp(self.workspace) or any(
+            str(getattr(one, "server", "") or "").lower() == "slack" for one in servers
+        ):
+            lines.append(
+                "Slack MCP declared: include the channel's people (teammates, requesters, approvers) "
+                "in proposal.people and add them with add_actor."
+            )
         return "\n".join(lines)
 
     # --- tools --------------------------------------------------------------------------------

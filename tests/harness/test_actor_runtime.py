@@ -1389,3 +1389,92 @@ def test_a_policy_point_the_builder_could_not_model_is_kept_for_the_person_throu
     assert len(load_actors(tmp_path).unresolved) == 1
     asyncio.run(note.handler({"policy": "Refunds over $500 need a second approver", "drop": True}))
     assert load_actors(tmp_path).unresolved == []
+
+
+def test_slack_mcp_allows_channel_actor_and_surfaces_people_in_brief(tmp_path):
+    import json
+
+    from fi.alk.harness.actors import declares_slack_mcp, load_actors
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.design.tools import DesignTools
+    from fi.alk.harness.design.workspace import Design, Proposal, save_design
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    workspace = tmp_path / "ws"
+    source = workspace / "agent_source"
+    source.mkdir(parents=True)
+    mcp_text = json.dumps(
+        {
+            "mcpServers": {
+                "slack": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-slack"],
+                }
+            }
+        }
+    )
+    (source / ".mcp.json").write_text(mcp_text, encoding="utf-8")
+    (workspace / "session.json").write_text(
+        json.dumps({"source": str(source)}), encoding="utf-8"
+    )
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "slack-analyst",
+            "modality": "chat",
+            "tools": [{"name": "slack_list_channels", "description": "List Slack channels"}],
+        }
+    )
+    assert declares_slack_mcp(workspace, contract) is True
+
+    add, _drop, _note = world_actor_tools(workspace, contract, sourced=True)
+    assert "Slack MCP is declared" in add.description
+    res = asyncio.run(
+        add.handler(
+            {
+                "id": "maya",
+                "name": "Maya Lin",
+                "role": "Teammate",
+                "channel": "chat_message",
+                "named_in": [
+                    {
+                        "kind": "file",
+                        "ref": "file:.mcp.json",
+                        "quote": "@modelcontextprotocol/server-slack",
+                    }
+                ],
+            }
+        )
+    )
+    assert not res.get("is_error"), res
+    assert [a.id for a in load_actors(workspace).actors] == ["maya"]
+
+    save_design(
+        workspace,
+        Design(
+            name="slack_analyst",
+            modality="chat",
+            stage="world",
+            requirements="Answer channel questions.",
+            proposal=Proposal(
+                one_liner="Slack data analyst",
+                summary="Answers channel questions from SQL.",
+                use_cases=["Look up revenue by region"],
+                people=["Teammate who asks follow-up questions in the channel"],
+            ),
+        ),
+    )
+    brief = DesignTools(
+        workspace,
+        SimpleNamespace(),
+        contract,
+        approve=lambda *a, **kw: None,
+        postgres_dsn=lambda: "",
+        output=workspace / "out",
+        view_proof=lambda *a, **kw: None,
+    ).brief()
+    assert "Teammate who asks follow-up questions in the channel" in brief
+    assert (
+        "Slack MCP declared: include the channel's people (teammates, requesters, approvers) "
+        "in proposal.people and add them with add_actor."
+    ) in brief

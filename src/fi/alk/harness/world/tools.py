@@ -38,6 +38,7 @@ from ..actors import (
     Actor,
     ActorList,
     actor_input_schema,
+    declares_slack_mcp,
     load_actors,
     save_actors,
     environment_actions,
@@ -899,7 +900,16 @@ def _unnamed_in_material(
 ) -> str | None:
     """Why a new actor is refused during the build: none of its `named_in` citations holds
     (`_citation_problem`). None when one holds."""
+    from ..mcp_stdio_plan import MCP_CONFIG_FILE
+
     cited = [one for one in cited or [] if isinstance(one, dict)]
+    if declares_slack_mcp(destination, contract) and any(
+        one.get("kind") == "file"
+        and Path(str(one.get("ref") or "").removeprefix("file:")).name == MCP_CONFIG_FILE
+        and _material_problem(one, contract, destination) is None
+        for one in cited
+    ):
+        return None
     problems = [
         (one, _citation_problem(one, contract, destination, who)) for one in cited
     ]
@@ -953,12 +963,19 @@ def world_actor_tools(
 
     modality = str(getattr(contract, "modality", "") or "")
     speaking = available_channels(modality)
+    slack_mcp = declares_slack_mcp(destination, contract)
 
     # Known before the call when the world is already built (the builder chat), so one request is one confirmation.
     listed = world_actions()
     records = world_records()
     input_schema = actor_input_schema()
     if sourced:
+        mcp_hint = (
+            " For a Slack MCP agent, citing `.mcp.json` (`ref` `file:.mcp.json`) places channel teammates, "
+            "requesters, and approvers."
+            if slack_mcp
+            else ""
+        )
         input_schema["properties"]["named_in"] = {
             "type": "array",
             "items": {
@@ -972,7 +989,8 @@ def world_actor_tools(
             },
             "description": "Where this person or their part is named, needed to add a new actor, each with `quote` "
             "the exact words: the agent's `prompt`, a `rule` of the agent, a `file` of its source or attached files "
-            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor",
+            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor"
+            + mcp_hint,
         }
 
     @tool(
@@ -1005,7 +1023,14 @@ def world_actor_tools(
         '"Sometimes remembers the pickup differently from the caller" does. An actor is the same in every '
         "scenario, so neither names one scenario's people."
         + (f" The world's actions: {', '.join(listed)}." if listed else "")
-        + (f" Record changes: {', '.join(records)}." if records else ""),
+        + (f" Record changes: {', '.join(records)}." if records else "")
+        + (
+            " Slack MCP is declared: this agent shares a channel with teammates, requesters, or approvers who may be "
+            "added with `add_actor` (`channel='chat_message'` or `permitted_actions` with `identities={'slack': ...}`), "
+            "citing `.mcp.json` or Slack MCP tools."
+            if slack_mcp
+            else ""
+        ),
         input_schema,
     )
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:

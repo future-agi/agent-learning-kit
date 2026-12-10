@@ -1146,3 +1146,51 @@ def write_actor_rules(bundle: Path, config: dict[str, Any] | None = None, roles_
     (``bundle`` itself when not given) among them."""
     rules = actor_rules(config, root=Path(bundle) if roles_root is None else roles_root)
     (Path(bundle) / ACTOR_RULES_FILE).write_text(json.dumps(rules, indent=2) + "\n", encoding="utf-8")
+
+
+def declares_slack_mcp(root: Path, contract: Any | None = None) -> bool:
+    """Return True when the agent or workspace declares Slack MCP tools, dependencies, or `.mcp.json`."""
+    if contract is not None:
+        tool_names: list[str] = []
+        if callable(getattr(contract, "tool_names", None)):
+            tool_names = [str(name) for name in (contract.tool_names() or ())]
+        else:
+            for item in getattr(contract, "tools", ()) or ():
+                name = getattr(item, "name", None) or (item.get("name") if isinstance(item, dict) else None)
+                if name:
+                    tool_names.append(str(name))
+        for name in tool_names:
+            lowered = name.lower()
+            if lowered.startswith(("slack_", "mcp__slack__")) or "slack" in lowered:
+                return True
+        for dep in getattr(contract, "dependencies", ()) or ():
+            dep_name = str(getattr(dep, "name", "") or "").lower()
+            dep_service = str(getattr(dep, "service", "") or "").lower()
+            if dep_name == "slack" or dep_service == "slack":
+                return True
+
+    from .grounding import agent_source_root
+    from .mcp_stdio_plan import config_folders, read_config
+
+    candidates: list[Path] = []
+    source = agent_source_root(root) if root else None
+    if source is not None and source.is_dir():
+        candidates.append(source)
+    if root and root.is_dir() and root not in candidates:
+        candidates.append(root)
+    for folder in candidates:
+        for cfg_folder in config_folders(folder):
+            try:
+                servers = read_config(cfg_folder / ".mcp.json")
+            except (OSError, ValueError):
+                continue
+            for server_name, entry in servers.items():
+                if str(server_name).lower() == "slack":
+                    return True
+                if isinstance(entry, dict):
+                    cmd = " ".join(
+                        [str(entry.get("command") or ""), *(str(a) for a in (entry.get("args") or ()))]
+                    ).lower()
+                    if "slack" in cmd:
+                        return True
+    return False
