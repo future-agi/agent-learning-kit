@@ -33,7 +33,7 @@ from .import_lines import (
     import_lines,
     script_kept,
 )
-from .python_source import EscapeBudget, ParseBudget, decoded_first, parsed, utf8_size
+from .python_source import EscapeBudget, ParseBudget, decoded_first, parsed, running_nodes, utf8_size
 from .secrets import process_secret_environment_names
 from .source_folder import SubfolderNotFound, agent_folder, agent_scope, in_agent_scope, is_within
 
@@ -282,13 +282,54 @@ _HARNESS_PROVIDED = {
     "TOOLS_API_URL",
     "MCP_URL",
 }
+# Set by the operating system, the shell or the language runtime, never by the agent's owner:
+# code that reads `USER` or `HOME` has no setting to ask for. The agent scan's walk skips the
+# same names.
+_OS_ENVIRONMENT = frozenset(
+    {
+        "USER",
+        "LOGNAME",
+        "UID",
+        "HOME",
+        "PATH",
+        "SHELL",
+        "PWD",
+        "OLDPWD",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TERM",
+        "COLORTERM",
+        "TZ",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "DISPLAY",
+        "SHLVL",
+        "PYTHONPATH",
+        "PYTHONHASHSEED",
+        "PYTHONUNBUFFERED",
+        "PYTHONDONTWRITEBYTECODE",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+    }
+)
 _NON_USER_CONFIGURATION = {
     "PORT",
     "HOST",
     "LOG_LEVEL",
     "ENVIRONMENT",
     "NODE_ENV",
-    "PYTHONPATH",
+    *_OS_ENVIRONMENT,
 }
 
 _PROVIDERS: tuple[tuple[tuple[str, ...], str, str], ...] = (
@@ -1497,8 +1538,14 @@ def _python_imports(
     tree = parsed(content)
     if tree is None:
         return None
+    return tree_imports(tree)
+
+
+def tree_imports(tree: ast.AST, *, running_only: bool = False) -> list[tuple[int, str]]:
+    """The names a parsed file's import statements import, each with its level. With
+    ``running_only``, imports under ``if TYPE_CHECKING:`` are left out: they never run."""
     names: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
+    for node in running_nodes(tree) if running_only else ast.walk(tree):
         if isinstance(node, ast.Import):
             names.extend((0, alias.name) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -2090,6 +2137,11 @@ def _candidate_files(
     return result
 
 
+def secret_name(name: str) -> bool:
+    """Whether this scan asks for an environment variable as a secret, by its name alone."""
+    return bool(_SECRET_NAME.search(name.upper()))
+
+
 def _kind(name: str) -> RequirementKind:
     if name in _HARNESS_PROVIDED:
         return RequirementKind.HARNESS_INFRASTRUCTURE
@@ -2267,8 +2319,11 @@ def assess_configuration(
     supplied_by_process = supplied_by_process or {}
     unknown = set(runtime.required_environment) - set(supplied_by_process)
     if unknown:
+        valid = ", ".join(sorted(supplied_by_process)) or "none"
         raise ValueError(
-            "runtime_required_environment_scope_unknown: " + ", ".join(sorted(unknown))
+            "runtime_required_environment_scope_unknown: "
+            + ", ".join(sorted(unknown))
+            + f" (keys must be valid process names [{valid}] mapping to lists of env var names, e.g. {{'agent': ['OPENAI_API_KEY']}})"
         )
     obligations = [
         EnvironmentObligation(

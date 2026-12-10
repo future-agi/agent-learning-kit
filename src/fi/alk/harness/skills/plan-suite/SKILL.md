@@ -31,7 +31,10 @@ These bind every plan, every brief and every suite you save.
    stated use case MUST get its own scenarios, covering both the outcome where it goes through and the
    ones where it cannot or is refused, with the variations real people bring to it. Every flow, rule, required question, disclosure, refusal, escalation and limit in
    the agent's instructions gets at least one scenario, and the risky ones several, before any
-   situation is dealt a second time. All of this is within the number asked for, which is the
+   situation is dealt a second time. Every testable edited or added rule in `contract.amendments`
+   (and every rule-covering sub-goal from the world catalogue) MUST be exercised by at least one
+   scenario and checked by its covering sub-goal; `save_scenarios` refuses the suite if any
+   remains uncovered. All of this is within the number asked for, which is the
    suite's size: when the agent has more of these than the suite has scenarios, deal the riskiest
    first and name in the plan what is left out. List the tasks before you deal anything and check the list again
    before you save.
@@ -434,8 +437,8 @@ When the environment lists actors, their presence is a condition on some scenari
 as levels on the axes that already hold conditions: someone else speaking or taking over is a competing
 signal on `interface`, in the forms the kind file gives this channel, and an actor pushing the agent
 to act for someone who is not the person it serves is an `overlay`. Give each actor such a level, named for it. Together,
-the scenarios that include an actor reach the share `aim_for` reports, never the two or three a rare
-level gets; when the person's request says in any words how many scenarios include an actor,
+the scenarios that include an actor aim for the share `aim_for` reports, only where the situation has someone else in
+it, never the two or three a rare level gets; when the person's request says in any words how many scenarios include an actor,
 whether every one, none or a range, pass that share to `aim_for` as `actor_share` with `change_actor_share`.
 Otherwise pass neither: the environment's share stands. Deal them to scenarios whose situation has someone else around, never to one where
 the person would be alone. Such a level sits on top of whatever else the scenario tests, so it costs no scenario of
@@ -976,7 +979,7 @@ The worker is called `scenario_writer`. **Every brief MUST carry, for each cell 
   would use;
 - where the environment lists actors, which of this slice's scenarios include which actor, on
   top of their other conditions and with the moment each enters, so that across all slices the suite
-  reaches its actor share; a sub-agent never adds one it was not dealt;
+  approaches its actor share where the situations allow; a sub-agent never adds one it was not dealt;
 - the one difficulty each scenario carries, distinct from every other in the brief, stated as
   something that happens in the call that a competent agent could get wrong; the person's place,
   accent, surroundings or the venue they name are never the difficulty, and two scenarios that differ

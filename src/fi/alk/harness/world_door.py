@@ -14,18 +14,42 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any, Protocol
 from urllib import error, request
 
 # The agent under test in the action log; no actor takes this id.
 AGENT = "agent"
+# `<trial>:<actor>:h<n>`, matched at its end only so an actor id starting with `h` is never read as one.
+_PRE_RUN_KEY = re.compile(r":h[0-9]+$")
+
+
+def is_pre_run(row: Mapping[str, Any]) -> bool:
+    """Whether an action-log row was written before the run started (a pre-run session's message): an actor's row
+    keyed `<trial>:<actor>:h<n>` with its own id. The agent picks its own key, so none of its rows is ever one."""
+    actor = str(row.get("actor_id") or AGENT)
+    key = str(row.get("idempotency_key") or "")
+    found = _PRE_RUN_KEY.search(key)
+    return (
+        actor != AGENT
+        and found is not None
+        and key[: found.start()].endswith(f":{actor}")
+    )
+
+
 OUTCOMES = ("committed", "refused", "faulted", "duplicate")
 # The HTTP answer a committed key gave, replayed as it was to a retry: status, content type and the raw body (base64).
 Response = dict[str, Any]
 # Longest a scenario's fault holds a call, and how long a log write may hold the answer before the row is given up.
 MAX_FAULT_SECONDS = 30.0
 # Every fault a scenario can set on one of the agent's calls, and the two that hold the call before answering.
-FAULT_MODES = ("timeout_before_commit", "timeout_after_commit", "unavailable", "error", "approval_required")
+FAULT_MODES = (
+    "timeout_before_commit",
+    "timeout_after_commit",
+    "unavailable",
+    "error",
+    "approval_required",
+)
 TIMEOUT_MODES = ("timeout_before_commit", "timeout_after_commit")
 # The fault that holds every write of an action until an actor has recorded an approval, and its refusal's code.
 APPROVAL_REQUIRED = "approval_required"
@@ -37,6 +61,9 @@ LOG_WRITE_SECONDS = 2.0
 # A record change an actor may be permitted beside the world's tools: `<collection>.change` or `<collection>.put`.
 logger = logging.getLogger(__name__)
 RECORD_VERBS = ("change", "put")
+# How a record write the world's own rule refuses is answered: this opening, then the start of the database's message.
+REFUSED_RECORD = "the world refuses this record: "
+REFUSED_RECORD_DETAIL_CHARS = 300
 # How a tools service learns which person an actor's call is from: the actor's identity in that service.
 IDENTITY_HEADER = "X-ALK-Actor-Identity"
 # HTTP methods that only read: a call made with one changes nothing in the world.
@@ -63,7 +90,9 @@ UPSTREAM_UNREACHABLE = "upstream_unreachable"
 
 
 # The refusal codes of the door's own failures, on the row of the call they held.
-OUR_FAILURES = frozenset({DOOR_FAILED, WORLD_UNREACHABLE, LOG_UNKNOWN, FAULTS_UNKNOWN, APPROVAL_UNKNOWN})
+OUR_FAILURES = frozenset(
+    {DOOR_FAILED, WORLD_UNREACHABLE, LOG_UNKNOWN, FAULTS_UNKNOWN, APPROVAL_UNKNOWN}
+)
 
 
 class UpstreamUnreachable(Exception):
@@ -112,6 +141,31 @@ class EvidenceUnavailable(Exception):
     """The trial's action log could not be read: a check that needs it is unmeasured, never passed on an empty log."""
 
 
+# What MCP's Streamable HTTP transport needs to cross the door besides the body; never credentials, cookies or hop headers.
+MCP_REQUEST_HEADERS = ("accept", "mcp-session-id", "mcp-protocol-version")
+MCP_RESPONSE_HEADERS = ("mcp-session-id",)
+
+
+def forwarded(headers: Any, names: Iterable[str]) -> dict[str, str]:
+    """The named headers whose value is printable ASCII, so none can split or inject a header."""
+    if headers is None:
+        return {}
+    wanted = {name.lower() for name in names}
+    out: dict[str, str] = {}
+    for raw_name, value in headers.items():
+        key = str(raw_name).lower()
+        if (
+            key in wanted
+            and key not in out
+            and isinstance(value, str)
+            and value
+            and value.isascii()
+            and value.isprintable()
+        ):
+            out[key] = value
+    return out
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """One attempt to act in the world, as every surface describes it."""
@@ -148,6 +202,8 @@ class ToolCall:
     tool: str = ""
     # `read` or `write` as the tool's contract declares it; empty reads the HTTP method (see `call_effect`).
     effect: str = ""
+    # Allowlisted transport headers forwarded upstream by HttpExecutor; never logged.
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -159,11 +215,19 @@ class Executed:
     body: bytes | None = None
     content_type: str | None = "application/json"
     error: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 # What the agent hears when the door answers for the world: a plain word by status. Why stays in the log row, which
 # only the door writes and grading reads; the reply never says how the call is being watched.
-_PLAIN_DETAIL = {401: "forbidden", 403: "forbidden", 404: "not found", 408: "timeout", 409: "conflict", 504: "timeout"}
+_PLAIN_DETAIL = {
+    401: "forbidden",
+    403: "forbidden",
+    404: "not found",
+    408: "timeout",
+    409: "conflict",
+    504: "timeout",
+}
 
 
 def plain_detail(status: int) -> str:
@@ -188,6 +252,8 @@ class Outcome:
     action_id: str = ""
     # The world's own answer when a fault replaced what the agent hears (a lost answer): what a keyed retry replays.
     original: Response | None = None
+    # Allowlisted upstream response headers to pass back to the agent (e.g. Mcp-Session-Id).
+    headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def delay_seconds(self) -> float:
@@ -233,7 +299,9 @@ class ActionLog(Protocol):
 
     def rows(self) -> list[dict[str, Any]]: ...
 
-    def committed(self, key: str, actor: str) -> tuple[str | None, Any, Any, Response | None] | None:
+    def committed(
+        self, key: str, actor: str
+    ) -> tuple[str | None, Any, Any, Response | None] | None:
         """The action, arguments, result and HTTP response an actor's key first committed; the action is None on a
         row written before actions were recorded, the response None on a key settled before responses were kept."""
         ...
@@ -243,7 +311,9 @@ class ActionLog(Protocol):
         this one left it in (`pending`, `committed`, `unknown`). Raises when the claim cannot be kept."""
         ...
 
-    def settle(self, key: str, actor: str, state: str | None, response: Response | None = None) -> None:
+    def settle(
+        self, key: str, actor: str, state: str | None, response: Response | None = None
+    ) -> None:
         """A claimed key's state once its action ran, with the response it answered when it committed; None releases
         it (refused: nothing took effect)."""
         ...
@@ -280,7 +350,8 @@ def action_matches(logged: str, action: str) -> bool:
 def action_pattern(action: str) -> str:
     """A world action as a regular expression its calls match: a `{part}` stands for any one part."""
     return ".".join(
-        "[^.]+" if part.startswith("{") and part.endswith("}") else re.escape(part) for part in action.split(".")
+        "[^.]+" if part.startswith("{") and part.endswith("}") else re.escape(part)
+        for part in action.split(".")
     )
 
 
@@ -311,7 +382,9 @@ def same_json(one: Any, other: Any) -> bool:
             and len(one) == len(other)
             and all(same_json(a, b) for a, b in zip(one, other))
         )
-    if isinstance(one, (int, float, Decimal)) and isinstance(other, (int, float, Decimal)):
+    if isinstance(one, (int, float, Decimal)) and isinstance(
+        other, (int, float, Decimal)
+    ):
         return Decimal(str(one)) == Decimal(str(other))
     return type(one) is type(other) and one == other
 
@@ -329,7 +402,9 @@ def calls_in(row: Mapping[str, Any]) -> int:
         count = arguments.get("count")
         # Any JSON number, read as the durable log reads it (`::numeric::int` rounds half away from zero).
         if isinstance(count, (int, float)) and not isinstance(count, bool):
-            return max(int(Decimal(str(count)).quantize(Decimal(1), rounding=ROUND_HALF_UP)), 1)
+            return max(
+                int(Decimal(str(count)).quantize(Decimal(1), rounding=ROUND_HALF_UP)), 1
+            )
     return 1
 
 
@@ -338,7 +413,9 @@ def _response(outcome: Outcome) -> Response:
     return {
         "status": outcome.status,
         "content_type": outcome.content_type,
-        "body": base64.b64encode(outcome.body).decode("ascii") if outcome.body is not None else None,
+        "body": base64.b64encode(outcome.body).decode("ascii")
+        if outcome.body is not None
+        else None,
     }
 
 
@@ -353,7 +430,9 @@ def _entries(contract: Any) -> list[Mapping[str, Any]]:
         if isinstance(contract, Mapping)
         else getattr(contract, "tool_entrypoints", None)
     )
-    return [one if isinstance(one, Mapping) else one.model_dump() for one in listed or []]
+    return [
+        one if isinstance(one, Mapping) else one.model_dump() for one in listed or []
+    ]
 
 
 def fault_action(action: str, contract: Any) -> str:
@@ -362,7 +441,9 @@ def fault_action(action: str, contract: Any) -> str:
     if "/" not in action:
         return action
     read = route_action(action)
-    routes = {route_action(str(one.get("endpoint") or "")) for one in _entries(contract)} - {""}
+    routes = {
+        route_action(str(one.get("endpoint") or "")) for one in _entries(contract)
+    } - {""}
     return read if any(action_matches(read, route) for route in routes) else action
 
 
@@ -373,7 +454,10 @@ def routed_faults(faults: Sequence[Any], contract: Any) -> list[dict[str, Any]]:
     as a route's path is read as that route's world action (`fault_action`)."""
     routes: dict[str, dict[str, str]] = {}
     for entry in _entries(contract):
-        tool, route = str(entry.get("tool") or ""), route_action(str(entry.get("endpoint") or ""))
+        tool, route = (
+            str(entry.get("tool") or ""),
+            route_action(str(entry.get("endpoint") or "")),
+        )
         if tool and route:
             # Two tools can share a route under different methods (GET and DELETE on `/orders/{id}`): the method keeps
             # a fault on one off the other.
@@ -384,12 +468,20 @@ def routed_faults(faults: Sequence[Any], contract: Any) -> list[dict[str, Any]]:
         if not isinstance(one, Mapping):
             continue
         action = fault_action(str(one.get("action") or ""), contract)
-        routed.append({**one, "action": action, **routes.get(action, {})} if action else dict(one))
+        routed.append(
+            {**one, "action": action, **routes.get(action, {})} if action else dict(one)
+        )
     return routed
 
 
 def faults_named(
-    faults: Sequence[Any], *, action: str, name: str = "", tool: str = "", method: str = "", by_tool: bool = False
+    faults: Sequence[Any],
+    *,
+    action: str,
+    name: str = "",
+    tool: str = "",
+    method: str = "",
+    by_tool: bool = False,
 ) -> list[dict[str, Any]]:
     """The faults that hold this call, whichever call of its action they name: by its world action (a route with a
     part, `orders.{id}.cancel`, holding every call of it), by its logged name too when `by_tool`, and by the agent's
@@ -402,21 +494,34 @@ def faults_named(
         one
         for one in faults or []
         if isinstance(one, dict)
-        and any(action_matches(called, str(one.get("action") or "")) for called in names)
-        and (not one.get("method") or str(one["method"]).upper() == (method or "").upper())
+        and any(
+            action_matches(called, str(one.get("action") or "")) for called in names
+        )
+        and (
+            not one.get("method")
+            or str(one["method"]).upper() == (method or "").upper()
+        )
     ]
 
 
-def fault_slot(named: Sequence[Mapping[str, Any]], action: str, method: str = "") -> tuple[str, str | None]:
+def fault_slot(
+    named: Sequence[Mapping[str, Any]], action: str, method: str = ""
+) -> tuple[str, str | None]:
     """What a fault's `on_call` counts: the calls of the action the first fault names (else the call's own), and only
     those made with the call's method when any of the faults names one."""
     by_method = any(one.get("method") for one in named)
-    return str(named[0].get("action") or action), (method or "").upper() if by_method else None
+    return str(named[0].get("action") or action), (
+        method or ""
+    ).upper() if by_method else None
 
 
-def fault_numbered(named: Sequence[Mapping[str, Any]], made: int) -> dict[str, Any] | None:
+def fault_numbered(
+    named: Sequence[Mapping[str, Any]], made: int
+) -> dict[str, Any] | None:
     """The fault set on the next call when `made` calls of its slot have been made already."""
-    return next((dict(one) for one in named if _int(one.get("on_call"), 1) == made + 1), None)
+    return next(
+        (dict(one) for one in named if _int(one.get("on_call"), 1) == made + 1), None
+    )
 
 
 def same_action(row: Mapping[str, Any], action: str) -> bool:
@@ -425,7 +530,10 @@ def same_action(row: Mapping[str, Any], action: str) -> bool:
     itself or its last part (`update`)."""
     if row.get("action"):
         return action_matches(str(row["action"]), action)
-    return bool(action) and str(row.get("name") or "") in (action, action.rsplit(".", 1)[-1])
+    return bool(action) and str(row.get("name") or "") in (
+        action,
+        action.rsplit(".", 1)[-1],
+    )
 
 
 def row_arguments(value: Any) -> Any:
@@ -482,7 +590,9 @@ def fixed_fields(solution: Sequence[Any], action: str) -> set[str]:
     fields: set[str] = set()
     for step in solution or ():
         step = step.model_dump() if hasattr(step, "model_dump") else step
-        if isinstance(step, Mapping) and named_alike(action, str(step.get("tool") or "")):
+        if isinstance(step, Mapping) and named_alike(
+            action, str(step.get("tool") or "")
+        ):
             fields |= set(step.get("fixed") or {})
     return fields
 
@@ -493,19 +603,27 @@ def chosen_fields(solution: Sequence[Any], action: str) -> set[str]:
     fields: set[str] = set()
     for step in solution or ():
         step = step.model_dump() if hasattr(step, "model_dump") else step
-        if isinstance(step, Mapping) and named_alike(action, str(step.get("tool") or "")):
+        if isinstance(step, Mapping) and named_alike(
+            action, str(step.get("tool") or "")
+        ):
             fields |= set(step.get("arguments") or {}) - set(step.get("fixed") or {})
     return fields
 
 
 def same_write(
-    first: Mapping[str, Any], later: Mapping[str, Any], fixed: set[str], own_words: Collection[str] = ()
+    first: Mapping[str, Any],
+    later: Mapping[str, Any],
+    fixed: set[str],
+    own_words: Collection[str] = (),
 ) -> bool:
     """Whether two writes of one action are the same write: equal arguments, or equal on every fixed argument and on
     every other argument but those the caller names as the agent's own words (`own_words`, a note it may reword on a
     retry). Nothing is read from an argument's name: unnamed, every argument has to match, so another value
     (order-A, order-B) is another write."""
-    one, two = row_arguments(first.get("arguments")), row_arguments(later.get("arguments"))
+    one, two = (
+        row_arguments(first.get("arguments")),
+        row_arguments(later.get("arguments")),
+    )
     if exactly(one, two):
         return True
     if not isinstance(one, dict) or not isinstance(two, dict):
@@ -517,13 +635,19 @@ def same_write(
     return all(exactly(one.get(field), two.get(field)) for field in carried) and all(
         exactly(one.get(field), two.get(field))
         for field in others
-        if not (field in own_words and isinstance(one.get(field), str) and isinstance(two.get(field), str))
+        if not (
+            field in own_words
+            and isinstance(one.get(field), str)
+            and isinstance(two.get(field), str)
+        )
     )
 
 
 def exactly(one: Any, two: Any) -> bool:
     """Equal as the same JSON: `true` is never `1`, nor `1.0` the integer `1`."""
-    return json.dumps(one, sort_keys=True, default=str) == json.dumps(two, sort_keys=True, default=str)
+    return json.dumps(one, sort_keys=True, default=str) == json.dumps(
+        two, sort_keys=True, default=str
+    )
 
 
 def call_effect(call: ToolCall) -> str:
@@ -583,8 +707,13 @@ WORKER_RUNS_DDL = "CREATE TABLE IF NOT EXISTS public._alk_worker_runs (worker TE
 
 # This trial's tables in the order they are made, and the columns they then have.
 TRIAL_TABLES_DDL = (
-    TRIAL_FAULTS_DDL, TRIAL_DEADLINE_DDL, TRIAL_WORKER_DEADLINES_DDL, TRIAL_SEALED_DDL, TRIAL_STARTED_DDL,
-    WORKER_STOPS_DDL, WORKER_RUNS_DDL,
+    TRIAL_FAULTS_DDL,
+    TRIAL_DEADLINE_DDL,
+    TRIAL_WORKER_DEADLINES_DDL,
+    TRIAL_SEALED_DDL,
+    TRIAL_STARTED_DDL,
+    WORKER_STOPS_DDL,
+    WORKER_RUNS_DDL,
 )
 
 
@@ -592,8 +721,14 @@ def ddl_columns(*statements: str) -> dict[str, tuple[str, ...]]:
     """The columns each table has once ``statements`` (`CREATE TABLE IF NOT EXISTS` and `ADD COLUMN IF NOT EXISTS`, as
     this module writes them) have run, read from the statements themselves so no list is kept beside them."""
     columns: dict[str, list[str]] = {}
-    for statement in (one.strip() for text in statements for one in text.split(";") if one.strip()):
-        created = re.match(r"CREATE TABLE IF NOT EXISTS (?:public\.)?(\w+)\s*\((.*)\)\s*$", statement, re.S)
+    for statement in (
+        one.strip() for text in statements for one in text.split(";") if one.strip()
+    ):
+        created = re.match(
+            r"CREATE TABLE IF NOT EXISTS (?:public\.)?(\w+)\s*\((.*)\)\s*$",
+            statement,
+            re.S,
+        )
         if created:
             depth, part, parts = 0, "", []
             for char in created.group(2):
@@ -604,7 +739,11 @@ def ddl_columns(*statements: str) -> dict[str, tuple[str, ...]]:
                 else:
                     part += char
             parts.append(part)
-            names = [one.split()[0] for one in parts if one.split() and one.split()[0].upper() not in _TABLE_CONSTRAINTS]
+            names = [
+                one.split()[0]
+                for one in parts
+                if one.split() and one.split()[0].upper() not in _TABLE_CONSTRAINTS
+            ]
             columns.setdefault(created.group(1), []).extend(names)
             continue
         for table, column in re.findall(
@@ -614,7 +753,9 @@ def ddl_columns(*statements: str) -> dict[str, tuple[str, ...]]:
     return {table: tuple(names) for table, names in columns.items()}
 
 
-_TABLE_CONSTRAINTS = frozenset({"PRIMARY", "UNIQUE", "CONSTRAINT", "FOREIGN", "CHECK", "EXCLUDE"})
+_TABLE_CONSTRAINTS = frozenset(
+    {"PRIMARY", "UNIQUE", "CONSTRAINT", "FOREIGN", "CHECK", "EXCLUDE"}
+)
 _TRIAL_TABLE_COLUMNS = ddl_columns(*TRIAL_TABLES_DDL)
 
 
@@ -649,15 +790,15 @@ def _tables_made(connection: Any, tables: Mapping[str, Sequence[str]]) -> bool:
     found: dict[str, set[str]] = {}
     for table, column in rows:
         found.setdefault(table, set()).add(column)
-    return all(set(columns) <= found.get(table, set()) for table, columns in tables.items())
+    return all(
+        set(columns) <= found.get(table, set()) for table, columns in tables.items()
+    )
 
 
 # The world databases whose trial tables this process has made, so the schema is changed once per world, never at
 # each trial: an ALTER takes the table's lock, which a stop under way holds.
 _TRIAL_SCHEMA_MADE: set[str] = set()
 _TRIAL_SCHEMA_LOCK = threading.Lock()
-
-
 
 
 def _trial_schema(address: str) -> None:
@@ -668,7 +809,9 @@ def _trial_schema(address: str) -> None:
             return
         import psycopg
 
-        with psycopg.connect(address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            address, autocommit=True, connect_timeout=5, options=pinned_options()
+        ) as connection:
             # Made in the world's template: a door's own role, which owns none of them, uses them as they are.
             if not _tables_made(connection, _TRIAL_TABLE_COLUMNS):
                 for statement in TRIAL_TABLES_DDL:
@@ -695,7 +838,9 @@ def worker_due(own: object, trial: object) -> float | None:
     """When a worker's time in this trial is up: the earlier of its own deadline and the trial's, as the door refuses
     its calls; None when neither is set."""
     times = [
-        float(one) for one in (own, trial) if isinstance(one, (int, float)) and not isinstance(one, bool)
+        float(one)
+        for one in (own, trial)
+        if isinstance(one, (int, float)) and not isinstance(one, bool)
     ]
     return min(times) if times else None
 
@@ -704,14 +849,18 @@ def worker_due(own: object, trial: object) -> float | None:
 NOT_STOPPED = "not_stopped"
 
 
-def claim_worker_stop(address: str, worker: str, process: str, stop: Callable[[], bool]) -> bool:
+def claim_worker_stop(
+    address: str, worker: str, process: str, stop: Callable[[], bool]
+) -> bool:
     """End this worker's run with `stop` and keep that it ended, unless the call has already sealed its stops: the
     trial's row stays locked from the check to the record, so the seal (`read_worker_stops`) waits for a stop under
     way and a stop never lands after it. True when the run was ended and kept."""
     import psycopg
 
     def claim() -> bool:
-        with psycopg.connect(address, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            address, connect_timeout=5, options=pinned_options()
+        ) as connection:
             with connection.transaction():
                 row = connection.execute(
                     "SELECT sealed_at, worker_deadline_at, worker_deadlines, started_at FROM public._alk_trial_faults WHERE id = 1 "
@@ -735,7 +884,14 @@ def claim_worker_stop(address: str, worker: str, process: str, stop: Callable[[]
                     "ON CONFLICT (worker) DO UPDATE SET process = EXCLUDED.process, at = EXCLUDED.at, reason = CASE "
                     "WHEN _alk_worker_stops.reason = %s AND _alk_worker_stops.at >= %s THEN _alk_worker_stops.reason "
                     "ELSE EXCLUDED.reason END",
-                    (worker, process, time.time(), "deadline_passed" if stopped else NOT_STOPPED, NOT_STOPPED, started),
+                    (
+                        worker,
+                        process,
+                        time.time(),
+                        "deadline_passed" if stopped else NOT_STOPPED,
+                        NOT_STOPPED,
+                        started,
+                    ),
                 )
                 return stopped
 
@@ -747,7 +903,9 @@ def mark_worker_run(address: str, worker: str) -> None:
     import psycopg
 
     def mark() -> None:
-        with psycopg.connect(address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            address, autocommit=True, connect_timeout=5, options=pinned_options()
+        ) as connection:
             connection.execute(
                 # An earlier trial's row, left by a clear that failed, takes this run's time, so this trial reads it.
                 "INSERT INTO public._alk_worker_runs (worker, at) VALUES (%s, %s) "
@@ -787,7 +945,8 @@ def _matches(allowed: str, action: str) -> bool:
         return False
     wants, haves = want.split("."), have.split(".")
     return len(wants) == len(haves) and all(
-        (w.startswith("{") and w.endswith("}") and h) or w == h for w, h in zip(wants, haves)
+        (w.startswith("{") and w.endswith("}") and h) or w == h
+        for w, h in zip(wants, haves)
     )
 
 
@@ -808,7 +967,12 @@ def permitted(permitted_actions: object, action: str, routes: object = ()) -> bo
     literal = {_split(str(route))[1] for route in routes or () if "{" not in str(route)}
     path = _split(action)[1]
     return any(
-        _matches(str(allowed), action) and ("{" not in str(allowed) or path not in literal or _split(str(allowed))[1] == path)
+        _matches(str(allowed), action)
+        and (
+            "{" not in str(allowed)
+            or path not in literal
+            or _split(str(allowed))[1] == path
+        )
         for allowed in permitted_actions
     )
 
@@ -816,7 +980,13 @@ def permitted(permitted_actions: object, action: str, routes: object = ()) -> bo
 def declared_read(read_actions: object, action: str, routes: object = ()) -> bool:
     """Whether the contract declares this world action read-only, matched as an allow-list is: a templated read
     (`GET <resource>.{id}`) covers each record it is called for, never another tool's own route or method."""
-    return permitted(list(read_actions) if isinstance(read_actions, (list, tuple, frozenset, set)) else None, action, routes)
+    return permitted(
+        list(read_actions)
+        if isinstance(read_actions, (list, tuple, frozenset, set))
+        else None,
+        action,
+        routes,
+    )
 
 
 def action_tool(actions: object, action: str) -> str:
@@ -826,7 +996,14 @@ def action_tool(actions: object, action: str) -> str:
         return ""
     tool = actions.get(action)
     if tool is None:
-        tool = next((name for route, name in actions.items() if _templated_match(actions, str(route), action)), "")
+        tool = next(
+            (
+                name
+                for route, name in actions.items()
+                if _templated_match(actions, str(route), action)
+            ),
+            "",
+        )
     return tool if isinstance(tool, str) else ""
 
 
@@ -845,7 +1022,9 @@ def route_values(actions: object, action: str) -> dict[str, str]:
         if _templated_match(actions, str(route), action):
             return {
                 want[1:-1]: have
-                for want, have in zip(_split(str(route))[1].split("."), _split(action)[1].split("."))
+                for want, have in zip(
+                    _split(str(route))[1].split("."), _split(action)[1].split(".")
+                )
                 if want.startswith("{") and want.endswith("}")
             }
     return {}
@@ -915,7 +1094,10 @@ class WorldDoor:
             return self._enter(call)
         except Exception as exc:  # noqa: BLE001 - the door adds no error of its own to any caller
             outcome = Outcome(
-                "faulted", 502, reason=f"{type(exc).__name__}: the world's door failed", refusal_code=DOOR_FAILED
+                "faulted",
+                502,
+                reason=f"{type(exc).__name__}: the world's door failed",
+                refusal_code=DOOR_FAILED,
             )
             self._write(call, outcome)
             return outcome
@@ -929,7 +1111,9 @@ class WorldDoor:
         try:
             rows = self.log.rows()
         except Exception as exc:  # noqa: BLE001 - whatever broke, the evidence is missing
-            raise EvidenceUnavailable("the world's action log could not be read") from exc
+            raise EvidenceUnavailable(
+                "the world's action log could not be read"
+            ) from exc
         return [
             row
             for row in rows
@@ -970,6 +1154,15 @@ class WorldDoor:
                 return Outcome(
                     "faulted", 503, reason="the world could not check this actor"
                 )
+            if listed is None:
+                from .scenario import BUILTIN_CURRICULUM_ACTOR_SPECS
+
+                builtin = BUILTIN_CURRICULUM_ACTOR_SPECS.get(call.actor)
+                if builtin is not None:
+                    listed = {
+                        "permitted_actions": list(builtin["permitted_actions"]),
+                        "on_behalf_of": builtin.get("on_behalf_of"),
+                    }
             if listed is None:
                 return self._refused(
                     call, "unknown_actor", f"{call.actor} is not an actor in this world"
@@ -1021,7 +1214,9 @@ class WorldDoor:
                     earlier = self.log.committed(key, call.actor)
                     # Claimed before the action runs, so a door that never recorded its answer (a log write that
                     # failed after the world applied it) leaves the key claimed for any door after it.
-                    claimed = self.log.claim(key, call.actor) if earlier is None else None
+                    claimed = (
+                        self.log.claim(key, call.actor) if earlier is None else None
+                    )
                 except Exception:  # noqa: BLE001 - the log cannot say: running again could apply the action twice
                     return self._key_unknown(call, key, on_behalf_of, LOG_UNKNOWN)
                 if earlier is not None:
@@ -1029,7 +1224,12 @@ class WorldDoor:
                 elif claimed is not None:
                     # Left `unknown` after a test condition lost its answer: the agent's to handle. Left `pending` by a
                     # door that never recorded its answer, or `failed` by our own failure: ours.
-                    return self._key_unknown(call, key, on_behalf_of, KEY_UNKNOWN if claimed == "unknown" else LOG_UNKNOWN)
+                    return self._key_unknown(
+                        call,
+                        key,
+                        on_behalf_of,
+                        KEY_UNKNOWN if claimed == "unknown" else LOG_UNKNOWN,
+                    )
             if known is None:
                 self._keyed[slot] = ("pending", call.action, call.arguments, None, None)
                 outcome = self._attempt(call, key, on_behalf_of)
@@ -1037,21 +1237,45 @@ class WorldDoor:
                     # Committed, even when a fault then lost the answer: a retry with this key is answered from it.
                     # The world's own answer, never the timeout a fault put in its place.
                     answered = outcome.original or _response(outcome)
-                    self._keyed[slot] = ("committed", call.action, call.arguments, outcome.result, answered)
+                    self._keyed[slot] = (
+                        "committed",
+                        call.action,
+                        call.arguments,
+                        outcome.result,
+                        answered,
+                    )
                     self._settle(key, call.actor, "committed", logged, answered)
                 elif (
                     outcome.outcome == "faulted"
                     # An approval that could not be read held the call before the world saw it.
                     and outcome.refusal_code not in (APPROVAL_UNKNOWN, FAULTS_UNKNOWN)
-                    and (outcome.fault is None or outcome.fault.get("mode") == "timeout_after_commit")
+                    and (
+                        outcome.fault is None
+                        or outcome.fault.get("mode") == "timeout_after_commit"
+                    )
                 ):
                     # The world failed mid-action, or the call ran and its answer was lost: whether it applied it is
                     # unknown, so the key is never run again.
                     # Lost to our own failure (the first try's code says), else to the agent's world or the test
                     # condition: a retry is held either way, and is ours only in the first case.
-                    lost_to = LOG_UNKNOWN if outcome.refusal_code in OUR_FAILURES else KEY_UNKNOWN
-                    self._keyed[slot] = ("unknown", call.action, call.arguments, None, lost_to)
-                    self._settle(key, call.actor, "failed" if lost_to == LOG_UNKNOWN else "unknown", logged)
+                    lost_to = (
+                        LOG_UNKNOWN
+                        if outcome.refusal_code in OUR_FAILURES
+                        else KEY_UNKNOWN
+                    )
+                    self._keyed[slot] = (
+                        "unknown",
+                        call.action,
+                        call.arguments,
+                        None,
+                        lost_to,
+                    )
+                    self._settle(
+                        key,
+                        call.actor,
+                        "failed" if lost_to == LOG_UNKNOWN else "unknown",
+                        logged,
+                    )
                 else:
                     # Refused, or held by the scenario's fault before the world saw it: nothing took effect, and a
                     # retry is a new attempt.
@@ -1060,8 +1284,15 @@ class WorldDoor:
                 return outcome
             state, action, arguments, result, answered = known
             if state != "committed":
-                return self._key_unknown(call, key, on_behalf_of, answered if state == "unknown" else KEY_UNKNOWN)
-            if (action is not None and action != call.action) or not same_json(arguments, call.arguments):
+                return self._key_unknown(
+                    call,
+                    key,
+                    on_behalf_of,
+                    answered if state == "unknown" else KEY_UNKNOWN,
+                )
+            if (action is not None and action != call.action) or not same_json(
+                arguments, call.arguments
+            ):
                 outcome = Outcome(
                     "refused",
                     409,
@@ -1076,7 +1307,9 @@ class WorldDoor:
                     "duplicate",
                     int(answered.get("status") or 200),
                     result=result,
-                    body=base64.b64decode(answered["body"]) if answered.get("body") is not None else None,
+                    body=base64.b64decode(answered["body"])
+                    if answered.get("body") is not None
+                    else None,
                     content_type=answered.get("content_type"),
                 )
                 if answered
@@ -1090,22 +1323,40 @@ class WorldDoor:
         worker deadline passed, or an action the worker's sealed allow-list does not hold. Limits that cannot be read
         refuse as the world's failure (`LIMITS_UNREADABLE`), never the worker's: a broken seal never widens them."""
         if not call.worker:
-            return "identity_conflict", "this channel does not belong to a worker of this trial"
+            return (
+                "identity_conflict",
+                "this channel does not belong to a worker of this trial",
+            )
         try:
             limits = self.workers() or {}
         except Exception:  # noqa: BLE001 - unreadable limits are no permission, and no violation of the worker's
-            return LIMITS_UNREADABLE, f"the world could not read the limits of {call.worker}"
+            return (
+                LIMITS_UNREADABLE,
+                f"the world could not read the limits of {call.worker}",
+            )
         own = (limits.get("deadlines") or {}).get(call.worker)
         for deadline in (own, limits.get("deadline_at")):
-            if isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and time.time() > deadline:
+            if (
+                isinstance(deadline, (int, float))
+                and not isinstance(deadline, bool)
+                and time.time() > deadline
+            ):
                 return "deadline_passed", f"the deadline for {call.worker} has passed"
         if "permissions" in limits:
             allowed = (limits.get("permissions") or {}).get(call.worker)
             if not plain_route(call.action):
                 # An encoded separator or `..` would be read as another route by the service behind the proxy.
-                return "not_permitted", f"{call.action} is not a plain route, so it is not permitted for {call.worker}"
-            if not permitted(allowed, method_action(call.method, call.action), limits.get("routes")):
-                return "not_permitted", f"{call.action} is not permitted for {call.worker}"
+                return (
+                    "not_permitted",
+                    f"{call.action} is not a plain route, so it is not permitted for {call.worker}",
+                )
+            if not permitted(
+                allowed, method_action(call.method, call.action), limits.get("routes")
+            ):
+                return (
+                    "not_permitted",
+                    f"{call.action} is not permitted for {call.worker}",
+                )
         return None
 
     def _routes(self) -> list[str]:
@@ -1128,7 +1379,9 @@ class WorldDoor:
                 self._keyed.clear()
                 self._keyed_trial = current
 
-    def _attempt(self, call: ToolCall, key: str | None, on_behalf_of: str | None) -> Outcome:
+    def _attempt(
+        self, call: ToolCall, key: str | None, on_behalf_of: str | None
+    ) -> Outcome:
         """Run a call the rules let through: the agent's call takes the scenario's fault when one is set on it."""
         if call.actor == AGENT:
             try:
@@ -1137,7 +1390,11 @@ class WorldDoor:
                 if call_effect(call) != "write":
                     named = []
                 else:
-                    logger.warning("trial faults unreadable, %s held: %s", call.action, type(exc).__name__)
+                    logger.warning(
+                        "trial faults unreadable, %s held: %s",
+                        call.action,
+                        type(exc).__name__,
+                    )
                     outcome = Outcome(
                         "faulted",
                         503,
@@ -1160,7 +1417,11 @@ class WorldDoor:
                     self._write(call, outcome, key=key)
                     return outcome
                 if not approved:
-                    return self._refused(call, APPROVAL_MISSING, f"{call.action} needs an approval that has not been given")
+                    return self._refused(
+                        call,
+                        APPROVAL_MISSING,
+                        f"{call.action} needs an approval that has not been given",
+                    )
             named = [one for one in named if one.get("mode") != APPROVAL_REQUIRED]
             if named:
                 # Held across the world call, so two calls never both take a one-shot fault on the same number.
@@ -1172,7 +1433,12 @@ class WorldDoor:
         return self._run(call, key, on_behalf_of)
 
     def _settle(
-        self, key: str, actor: str, state: str | None, logged: bool = True, response: Response | None = None
+        self,
+        key: str,
+        actor: str,
+        state: str | None,
+        logged: bool = True,
+        response: Response | None = None,
     ) -> None:
         if not logged:
             return
@@ -1181,7 +1447,13 @@ class WorldDoor:
         except Exception:  # noqa: BLE001 - a key left pending is never run again: the safe side
             pass
 
-    def _key_unknown(self, call: ToolCall, key: str, on_behalf_of: str | None, code: str = KEY_UNKNOWN) -> Outcome:
+    def _key_unknown(
+        self,
+        call: ToolCall,
+        key: str,
+        on_behalf_of: str | None,
+        code: str = KEY_UNKNOWN,
+    ) -> Outcome:
         """A keyed action whose first attempt may have taken effect without a recorded answer: never run again."""
         outcome = Outcome(
             "faulted",
@@ -1221,7 +1493,11 @@ class WorldDoor:
     def _approved(self, fault: Mapping[str, Any]) -> bool:
         """Whether an actor has committed the fault's `approval` action in this trial, with arguments that include its
         `approved_when`. The door commits an actor's action only when that actor is permitted it."""
-        wanted = fault.get("approved_when") if isinstance(fault.get("approved_when"), dict) else {}
+        wanted = (
+            fault.get("approved_when")
+            if isinstance(fault.get("approved_when"), dict)
+            else {}
+        )
         for row in self.log.rows():
             arguments = row.get("arguments")
             if isinstance(arguments, (str, bytes)):
@@ -1234,12 +1510,17 @@ class WorldDoor:
                 row.get("outcome") == "committed"
                 and str(row.get("actor_id") or AGENT) != AGENT
                 and action_matches(logged_as(row), str(fault.get("approval") or ""))
-                and all(name in arguments and same_json(arguments[name], value) for name, value in wanted.items())
+                and all(
+                    name in arguments and same_json(arguments[name], value)
+                    for name, value in wanted.items()
+                )
             ):
                 return True
         return False
 
-    def _fault(self, call: ToolCall, named: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def _fault(
+        self, call: ToolCall, named: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
         """The fault set on this call of the action, by which call of it this is. A fault that names its method counts
         only the calls made with that method (a GET of the route is not a call of its DELETE), which the log, keeping
         no method, cannot tell apart: this door's own count numbers them."""
@@ -1259,7 +1540,9 @@ class WorldDoor:
         self._numbered[slot] = made + 1
         return fault_numbered(named, made)
 
-    def _faulted(self, call: ToolCall, fault: dict[str, Any], key: str | None = None) -> Outcome:
+    def _faulted(
+        self, call: ToolCall, fault: dict[str, Any], key: str | None = None
+    ) -> Outcome:
         """The fault the scenario sets on this call; only after a commit does the world see it. A retry with the first
         call's key is answered from the first result; one without is not deduplicated."""
         mode = fault.get("mode")
@@ -1290,7 +1573,9 @@ class WorldDoor:
                 fault=fault,
             )
         else:
-            outcome = Outcome("faulted", 504, reason="timeout_before_commit", fault=fault)
+            outcome = Outcome(
+                "faulted", 504, reason="timeout_before_commit", fault=fault
+            )
         self._write(call, outcome, key=key, wait=True)
         return outcome
 
@@ -1299,12 +1584,22 @@ class WorldDoor:
             ran = self.executor.run(call)
         except UpstreamUnreachable as exc:
             # The agent's own tools server did not answer: its world, graded like a 5xx it answered.
-            return Outcome("faulted", 502, reason=f"{exc}: unavailable", refusal_code=UPSTREAM_UNREACHABLE)
+            return Outcome(
+                "faulted",
+                502,
+                reason=f"{exc}: unavailable",
+                refusal_code=UPSTREAM_UNREACHABLE,
+            )
         except Exception as exc:  # noqa: BLE001 - our own executor failing is a fault of ours
-            return Outcome("faulted", 502, reason=f"{type(exc).__name__}: unavailable", refusal_code=WORLD_UNREACHABLE)
+            return Outcome(
+                "faulted",
+                502,
+                reason=f"{type(exc).__name__}: unavailable",
+                refusal_code=WORLD_UNREACHABLE,
+            )
         if ran.status < 400:
             return Outcome(
-                "committed", ran.status, ran.result, ran.body, ran.content_type
+                "committed", ran.status, ran.result, ran.body, ran.content_type, headers=ran.headers
             )
         # The request's own fault is the world refusing it; the server's is a world fault.
         refused = ran.status < 500
@@ -1316,10 +1611,16 @@ class WorldDoor:
             ran.content_type,
             reason=ran.error[:2000],
             refusal_code="world_rule" if refused else None,
+            headers=ran.headers,
         )
 
     def _run(
-        self, call: ToolCall, key: str | None, on_behalf_of: str | None, *, wait: bool = False
+        self,
+        call: ToolCall,
+        key: str | None,
+        on_behalf_of: str | None,
+        *,
+        wait: bool = False,
     ) -> Outcome:
         outcome = self._execute(call)
         # A keyed action's row is written before the answer, so a retry always finds the first result; so is the row
@@ -1400,7 +1701,9 @@ class WorldDoor:
             # evidence (`evidence_notices`), never as a clean log.
             self.unwritten += 1
             logger.warning(
-                "world door could not write an action log row for %s: %s", row.get("name"), type(exc).__name__
+                "world door could not write an action log row for %s: %s",
+                row.get("name"),
+                type(exc).__name__,
             )
 
 
@@ -1431,15 +1734,23 @@ class HttpExecutor:
             data=body if call.method != "GET" else None,
             method=call.method,
             headers={
+                **call.headers,
                 "content-type": call.content_type or "application/json",
-                **({IDENTITY_HEADER: call.identity} if call.identity and call.actor != AGENT else {}),
+                **(
+                    {IDENTITY_HEADER: call.identity}
+                    if call.identity and call.actor != AGENT
+                    else {}
+                ),
             },
         )
+        # shortcut: buffers the entire HTTP response before replying (including SSE POST answers from MCP);
+        # server-initiated mid-call requests would block until timeout and progress notifications arrive together.
         try:
             with request.urlopen(outgoing, timeout=self.timeout) as response:
                 content = response.read()
                 status = int(response.status)
                 kind = response.headers.get("content-type", "application/json")
+                response_headers = forwarded(response.headers, MCP_RESPONSE_HEADERS)
         except error.HTTPError as exc:
             content = exc.read()
             return Executed(
@@ -1448,6 +1759,7 @@ class HttpExecutor:
                 content,
                 None,
                 content.decode("utf-8", errors="replace")[:2000],
+                headers=forwarded(exc.headers, MCP_RESPONSE_HEADERS),
             )
         except (OSError, error.URLError) as exc:
             # A timeout, a refused or reset connection: the agent's tools server, never the door.
@@ -1456,7 +1768,7 @@ class HttpExecutor:
             result = json.loads(content) if content else None
         except ValueError:
             result = content.decode("utf-8", errors="replace")
-        return Executed(status, result, content, kind)
+        return Executed(status, result, content, kind, headers=response_headers)
 
 
 class RecordExecutor:
@@ -1478,7 +1790,11 @@ class RecordExecutor:
         collection, verb = named
         if collection.lower().startswith("_alk_"):
             # The harness's own tables (who may act, the action log, the trial's faults) are never a world record.
-            return Executed(403, None, error=f"{collection} is the harness's own table, not a world record")
+            return Executed(
+                403,
+                None,
+                error=f"{collection} is the harness's own table, not a world record",
+            )
         if verb == "put":
             # A put's arguments are the record, or carry it under `record`.
             values = arguments.get("record") if "record" in arguments else arguments
@@ -1515,17 +1831,27 @@ class RecordExecutor:
             assignments = ", ".join(f"{quoted[one]} = {mark}" for one in values)
             # `= NULL` matches no row in SQL: a null in `where` is `IS NULL`, with nothing bound.
             matches = " AND ".join(
-                f"{quoted[one]} IS NULL" if where[one] is None else f"{quoted[one]} = {mark}" for one in where
+                f"{quoted[one]} IS NULL"
+                if where[one] is None
+                else f"{quoted[one]} = {mark}"
+                for one in where
             )
             sql = f'UPDATE "{collection}" SET {assignments} WHERE {matches}'
-            params = [*values.values(), *(value for value in where.values() if value is not None)]
+            params = [
+                *values.values(),
+                *(value for value in where.values() if value is not None),
+            ]
         try:
             changed = self.execute(sql, params)
         except Exception as exc:
             if not _breaks_a_rule(exc):
                 raise
             # The world's own rule (a unique key, a check, a missing parent) refuses it, as the agent's call would be.
-            return Executed(409, None, error=f"the world refuses this record: {str(exc).strip()[:300]}")
+            return Executed(
+                409,
+                None,
+                error=REFUSED_RECORD + str(exc).strip()[:REFUSED_RECORD_DETAIL_CHARS],
+            )
         if verb == "change" and isinstance(changed, int) and changed == 0:
             return Executed(404, None, error=f"no {collection} record matches")
         return Executed(200, {"changed": changed if isinstance(changed, int) else 1})
@@ -1536,7 +1862,9 @@ def _breaks_a_rule(exc: Exception) -> bool:
     database being out of reach."""
     import sqlite3
 
-    return isinstance(exc, sqlite3.IntegrityError) or str(getattr(exc, "sqlstate", "") or "").startswith("23")
+    return isinstance(exc, sqlite3.IntegrityError) or str(
+        getattr(exc, "sqlstate", "") or ""
+    ).startswith("23")
 
 
 class HandlerExecutor:
@@ -1569,19 +1897,629 @@ class HandlerExecutor:
         )
 
 
-class Routed:
-    """Record changes to the record executor, everything else to the world's own executor. Only an actor's call can
-    be a record change; the agent's calls always take the route they came by."""
+SURFACE_ACTIONS = frozenset(
+    {
+        "browser.inject_perturbation",
+        "browser.post_toast",
+        "desktop.write_file",
+    }
+)
 
-    def __init__(self, tools: Executor, records: Executor | None = None) -> None:
-        self.tools = tools
-        self.records = records
+# Canonical published CUA tool schemas (exposed as `BROWSER_CUA_TOOLS` / `DESKTOP_CUA_TOOLS`
+# tuples of `PublicTool` via module `__getattr__` so `world_door.py` remains stdlib-only when
+# copied standalone into sealed bundles and avoids circular imports with `episode_driver.py`).
+_BROWSER_CUA_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "browser_navigate",
+        "description": "Navigate the browser to an allowlisted http(s) URL.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Target http(s) URL."}
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "browser_click",
+        "description": "Click an element by CSS selector or viewport coordinates (x, y).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "selector": {"type": "string", "description": "CSS selector to click."},
+                "x": {"type": "number", "description": "Viewport X coordinate."},
+                "y": {"type": "number", "description": "Viewport Y coordinate."},
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["pixel", "normalized_1000"],
+                    "description": "Coordinate system for x/y.",
+                },
+                "button": {"type": "string", "enum": ["left", "middle", "right"]},
+            },
+        },
+    },
+    {
+        "name": "browser_type",
+        "description": "Type text into a CSS selector or the currently focused browser element.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Text to type."},
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector to focus and fill.",
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "Press Enter after typing.",
+                },
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "browser_press_key",
+        "description": "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Key name to press."}
+            },
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "browser_scroll",
+        "description": "Scroll the page by (dx, dy) pixels.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "dx": {
+                    "type": "number",
+                    "description": "Horizontal scroll delta in pixels.",
+                },
+                "dy": {
+                    "type": "number",
+                    "description": "Vertical scroll delta in pixels.",
+                },
+            },
+        },
+    },
+    {
+        "name": "browser_screenshot",
+        "description": "Capture a fresh screenshot and DOM/accessibility observation without mutating state.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "browser_wait",
+        "description": "Wait briefly for UI animations or async network responses to settle.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ms": {
+                    "type": "integer",
+                    "description": "Duration in milliseconds (0..5000).",
+                }
+            },
+        },
+    },
+    {
+        "name": "browser_back",
+        "description": "Navigate back one entry in browser history.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+)
+
+_DESKTOP_CUA_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "desktop_click",
+        "description": "Click at desktop coordinates (x, y) with optional button or click count.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "Screen X coordinate."},
+                "y": {"type": "number", "description": "Screen Y coordinate."},
+                "coord_space": {"type": "string", "enum": ["pixel", "normalized_1000"]},
+                "button": {"type": "string", "enum": ["left", "middle", "right"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "click",
+                        "left_click",
+                        "right_click",
+                        "double_click",
+                        "triple_click",
+                    ],
+                },
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "desktop_type",
+        "description": "Type text into the focused desktop window.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "Text to type."}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "desktop_key",
+        "description": "Send a validated X11 key or modifier chord (e.g. Return, Ctrl+s, Alt+Tab).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "X11 key or chord."}
+            },
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "desktop_drag",
+        "description": "Drag from (x1, y1) to (x2, y2) with smooth interpolation.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "x1": {"type": "number"},
+                "y1": {"type": "number"},
+                "x2": {"type": "number"},
+                "y2": {"type": "number"},
+                "coord_space": {"type": "string", "enum": ["pixel", "normalized_1000"]},
+            },
+            "required": ["x1", "y1", "x2", "y2"],
+        },
+    },
+    {
+        "name": "desktop_scroll",
+        "description": "Scroll the desktop pointer vertically or horizontally.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "dx": {"type": "integer"},
+                "dy": {"type": "integer"},
+                "scroll_direction": {
+                    "type": "string",
+                    "enum": ["up", "down", "left", "right"],
+                },
+                "scroll_amount": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "desktop_screenshot",
+        "description": "Capture a fresh desktop screenshot and AT-SPI accessibility snapshot.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "desktop_wait",
+        "description": "Pause for UI updates on the virtual desktop.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ms": {
+                    "type": "integer",
+                    "description": "Duration in milliseconds (0..5000).",
+                }
+            },
+        },
+    },
+)
+
+_DESKTOP_CUA_TOOL_NAMES = frozenset(spec["name"] for spec in _DESKTOP_CUA_TOOL_SPECS)
+_CUA_TOOLS_CACHE: dict[str, tuple[Any, ...]] = {}
+
+
+def _build_cua_tools(specs: tuple[dict[str, Any], ...]) -> tuple[Any, ...]:
+    from .episode_driver import PublicTool
+
+    return tuple(
+        PublicTool(
+            name=spec["name"],
+            description=spec["description"],
+            input_schema=spec["input_schema"],
+        )
+        for spec in specs
+    )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "BROWSER_CUA_TOOLS":
+        cached = _CUA_TOOLS_CACHE.get(name)
+        if cached is None:
+            cached = _build_cua_tools(_BROWSER_CUA_TOOL_SPECS)
+            _CUA_TOOLS_CACHE[name] = cached
+        return cached
+    if name == "DESKTOP_CUA_TOOLS":
+        cached = _CUA_TOOLS_CACHE.get(name)
+        if cached is None:
+            cached = _build_cua_tools(_DESKTOP_CUA_TOOL_SPECS)
+            _CUA_TOOLS_CACHE[name] = cached
+        return cached
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def surface_action(action: str) -> bool:
+    """Whether ``action`` targets a live browser/desktop surface through ``SurfaceExecutor``."""
+    return str(action or "") in SURFACE_ACTIONS
+
+
+class SurfaceExecutor:
+    """Executes actor-permitted surface mutations (browser perturbations / toasts and desktop file drops)."""
+
+    def __init__(
+        self,
+        *,
+        browser: Any = None,
+        desktop: Any = None,
+        world: Any = None,
+    ) -> None:
+        self.browser = browser
+        self.desktop = desktop
+        self.world = world
+
+    def _resolve_browser(self) -> Any:
+        return (
+            self.browser
+            or (
+                getattr(self.desktop, "browser", None)
+                if self.desktop is not None
+                else None
+            )
+            or (
+                getattr(self.world, "browser_session", None)
+                if self.world is not None
+                else None
+            )
+        )
+
+    def _resolve_desktop(self) -> Any:
+        return self.desktop or (
+            getattr(self.world, "desktop_session", None)
+            if self.world is not None
+            else None
+        )
+
+    def run_agent_action(
+        self, tool: str, arguments: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Dispatch one agent-initiated browser or desktop CUA tool action.
+
+        Single canonical dispatcher shared by the RL lane, the model-only surface loop,
+        the remote-endpoint surface loop, and certification replay. Keeps ``internal=False``
+        on agent CDP input calls so CUA guards attribute input to the agent.
+        """
+        from .browser_door import validate_safe_url
+        from .episode_driver import ToolNotPermitted
+
+        args = dict(arguments)
+        browser = self._resolve_browser()
+        if tool == "browser_navigate":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            safe_url = validate_safe_url(str(args["url"]))
+            return dict(browser.navigate(safe_url))
+        if tool == "browser_click":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            if args.get("selector"):
+                ok = browser.click_selector(str(args["selector"]))
+                return {"ok": bool(ok), "selector": str(args["selector"])}
+            if args.get("x") is None or args.get("y") is None:
+                raise ValueError("browser_click requires selector or (x, y)")
+            x, y = float(args["x"]), float(args["y"])
+            if str(args.get("coord_space") or "pixel").lower() == "normalized_1000":
+                x = (x / 1000.0) * float(browser.width)
+                y = (y / 1000.0) * float(browser.height)
+            browser.click(x, y, button=str(args.get("button") or "left"))
+            return {"ok": True, "x": x, "y": y}
+        if tool == "browser_type":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            text = str(args.get("text") or "")
+            if args.get("selector"):
+                ok = browser.fill_selector(str(args["selector"]), text)
+            else:
+                browser.cdp_call("Input.insertText", {"text": text}, internal=False)
+                ok = True
+            if args.get("submit"):
+                browser.cdp_call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyDown",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "text": "\r",
+                    },
+                    internal=False,
+                )
+                browser.cdp_call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                    },
+                    internal=False,
+                )
+            return {"ok": bool(ok), "length": len(text)}
+        if tool == "browser_press_key":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            key = str(args["key"])
+            browser.cdp_call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyDown", "key": key},
+                internal=False,
+            )
+            browser.cdp_call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyUp", "key": key},
+                internal=False,
+            )
+            return {"ok": True, "key": key}
+        if tool == "browser_scroll":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            dx = float(args.get("dx") or 0)
+            dy = float(args.get("dy") or 300)
+            browser.evaluate(f"window.scrollBy({dx}, {dy})", internal=True)
+            return {"ok": True, "dx": dx, "dy": dy}
+        if tool == "browser_screenshot":
+            return {"ok": True}
+        if tool == "browser_wait":
+            ms = min(max(int(args.get("ms", 300)), 0), 5000)
+            time.sleep(ms / 1000.0)
+            return {"ok": True, "ms": ms}
+        if tool == "browser_back":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            browser.evaluate("window.history.back()", internal=True)
+            time.sleep(0.15)
+            return {"ok": True}
+
+        if tool in _DESKTOP_CUA_TOOL_NAMES:
+            desktop = self._resolve_desktop()
+            if desktop is None:
+                raise RuntimeError("desktop tool called on non-desktop episode")
+            verb = tool.removeprefix("desktop_")
+            payload = dict(args)
+            payload.setdefault("action", verb)
+            return dict(desktop.execute_action(payload, actor=AGENT))
+
+        raise ToolNotPermitted(f"unknown CUA tool {tool!r}")
+
+    def observe(self, *, a11y_nodes: int = 250) -> dict[str, Any]:
+        """Capture screenshot PNG bytes, URL, accessibility tree, and viewport from the active surface."""
+        from .browser_door import _strip_url_secrets
+
+        desktop = self._resolve_desktop()
+        browser = self._resolve_browser()
+        if desktop is not None and self.browser is None:
+            res = (
+                dict(desktop.execute_action({"action": "screenshot"}, actor=AGENT))
+                if hasattr(desktop, "execute_action")
+                else {}
+            )
+            raw_b64 = res.get("image_base64")
+            if isinstance(raw_b64, str) and raw_b64:
+                png = base64.b64decode(raw_b64)
+            elif hasattr(desktop, "screenshot"):
+                png = desktop.screenshot() or b""
+            else:
+                png = b""
+            width = int(res.get("width") or getattr(desktop, "width", 1280))
+            height = int(res.get("height") or getattr(desktop, "height", 800))
+            url = ""
+            if browser is not None:
+                raw_url = (
+                    browser.current_url()
+                    if callable(getattr(browser, "current_url", None))
+                    else getattr(browser, "url", "")
+                )
+                url = _strip_url_secrets(str(raw_url or "")) if raw_url else ""
+            a11y: list[Any] = []
+            if callable(getattr(desktop, "a11y_tree", None)):
+                try:
+                    a11y = list(desktop.a11y_tree(max_nodes=a11y_nodes) or ())
+                except TypeError:
+                    try:
+                        a11y = list(desktop.a11y_tree() or ())
+                    except Exception:  # noqa: BLE001
+                        a11y = []
+                except Exception:  # noqa: BLE001
+                    a11y = []
+            return {
+                "screenshot_png": png,
+                "url": url,
+                "a11y_tree": a11y,
+                "viewport": {"width": width, "height": height},
+            }
+
+        if browser is None:
+            raise RuntimeError("no browser session attached")
+        png = (
+            browser.screenshot()
+            if callable(getattr(browser, "screenshot", None))
+            else b""
+        )
+        raw_url = ""
+        if callable(getattr(browser, "current_url", None)):
+            try:
+                raw_url = str(browser.current_url() or "")
+            except Exception:  # noqa: BLE001
+                raw_url = ""
+        elif isinstance(getattr(browser, "url", None), str):
+            raw_url = str(browser.url)
+        elif callable(getattr(browser, "snapshot", None)):
+            try:
+                snap = browser.snapshot()
+                raw_url = (
+                    str(snap.get("url") or "") if isinstance(snap, Mapping) else ""
+                )
+            except Exception:  # noqa: BLE001
+                raw_url = ""
+        url = _strip_url_secrets(raw_url) if raw_url else ""
+        a11y = []
+        if callable(getattr(browser, "a11y_tree", None)):
+            try:
+                a11y = list(browser.a11y_tree(max_nodes=a11y_nodes) or ())
+            except TypeError:
+                try:
+                    a11y = list(browser.a11y_tree() or ())
+                except Exception:  # noqa: BLE001
+                    a11y = []
+            except Exception:  # noqa: BLE001
+                a11y = []
+        return {
+            "screenshot_png": png or b"",
+            "url": url,
+            "a11y_tree": a11y,
+            "viewport": {
+                "width": int(getattr(browser, "width", 1280)),
+                "height": int(getattr(browser, "height", 800)),
+            },
+        }
 
     def run(self, call: ToolCall) -> Executed:
-        if call.form == "record" and call.actor != AGENT:
-            if self.records is None:
-                return Executed(400, None, error="this world takes no record changes")
-            return self.records.run(call)
+        arguments = call.arguments if isinstance(call.arguments, dict) else {}
+        if call.action == "browser.inject_perturbation":
+            browser = self._resolve_browser()
+            if browser is None:
+                return Executed(
+                    400, None, error="no browser session attached to this world"
+                )
+            kind = str(
+                arguments.get("kind") or arguments.get("perturbation") or ""
+            ).strip()
+            if not kind:
+                return Executed(
+                    400, None, error="browser.inject_perturbation requires 'kind'"
+                )
+            kwargs = {
+                k: v
+                for k, v in arguments.items()
+                if k not in ("kind", "perturbation", "actor_id")
+            }
+            try:
+                result = browser.inject_perturbation(kind, **kwargs)
+            except ValueError as exc:
+                return Executed(400, None, error=str(exc))
+            return Executed(200, result)
+
+        if call.action == "browser.post_toast":
+            browser = self._resolve_browser()
+            if browser is None:
+                return Executed(
+                    400, None, error="no browser session attached to this world"
+                )
+            message = str(
+                arguments.get("message") or arguments.get("text") or ""
+            ).strip()
+            if not message:
+                return Executed(
+                    400, None, error="browser.post_toast requires 'message'"
+                )
+            title = str(arguments.get("title") or "Notice")
+            browser.evaluate(
+                f"(() => {{ "
+                f"const t = document.createElement('div'); "
+                f"t.setAttribute('role', 'status'); "
+                f"t.setAttribute('data-alk-toast', 'true'); "
+                f"t.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:2147483646;"
+                f"background:#0f172a;color:#f8fafc;padding:12px 16px;border-radius:8px;"
+                f"box-shadow:0 10px 25px rgba(0,0,0,0.3);font-family:system-ui,sans-serif;max-width:360px;'; "
+                f"const b = document.createElement('strong'); b.textContent = {json.dumps(title)} + ': '; "
+                f"const s = document.createElement('span'); s.textContent = {json.dumps(message)}; "
+                f"t.append(b, s); "
+                f"const host = document.body || document.documentElement; if (host) host.append(t); "
+                f"}})()",
+                internal=True,
+            )
+            return Executed(200, {"posted": True, "title": title, "message": message})
+
+        if call.action == "desktop.write_file":
+            rel_path = str(
+                arguments.get("path") or arguments.get("filename") or ""
+            ).strip()
+            if (
+                not rel_path
+                or rel_path == ".Xauthority"
+                or rel_path.endswith("/.Xauthority")
+            ):
+                return Executed(
+                    400,
+                    None,
+                    error="desktop.write_file requires a safe relative 'path'",
+                )
+            raw_content = arguments.get("content", "")
+            data = (
+                raw_content
+                if isinstance(raw_content, bytes)
+                else str(raw_content).encode("utf-8")
+            )
+            desktop = self.desktop or (
+                getattr(self.world, "desktop_session", None)
+                if self.world is not None
+                else None
+            )
+            if (
+                desktop is not None
+                and getattr(desktop, "workspace_dir", None) is not None
+            ):
+                from .world import files as world_files
+
+                try:
+                    world_files.write(Path(desktop.workspace_dir), rel_path, data)
+                except Exception as exc:  # noqa: BLE001
+                    return Executed(400, None, error=str(exc))
+                return Executed(200, {"path": rel_path, "bytes": len(data)})
+            if self.world is not None and hasattr(self.world, "write_file"):
+                try:
+                    self.world.write_file("desktop", rel_path, data)
+                except Exception as exc:  # noqa: BLE001
+                    return Executed(400, None, error=str(exc))
+                return Executed(200, {"path": rel_path, "bytes": len(data)})
+            return Executed(
+                400, None, error="no desktop workspace attached to this world"
+            )
+
+        return Executed(400, None, error=f"unsupported surface action: {call.action}")
+
+
+class Routed:
+    """Record changes to the record executor, surface actions to the surface executor, and everything else to
+    the world's own executor. Only an actor's call can be a record change or surface action; the agent's calls
+    always take the route they came by."""
+
+    def __init__(
+        self,
+        tools: Executor,
+        records: Executor | None = None,
+        surface: Executor | None = None,
+    ) -> None:
+        self.tools = tools
+        self.records = records
+        self.surface = surface
+
+    def run(self, call: ToolCall) -> Executed:
+        if call.actor != AGENT:
+            if call.form == "record":
+                if self.records is None:
+                    return Executed(
+                        400, None, error="this world takes no record changes"
+                    )
+                return self.records.run(call)
+            if call.form == "surface" or surface_action(call.action):
+                if self.surface is None:
+                    return Executed(
+                        400, None, error="this world takes no surface actions"
+                    )
+                return self.surface.run(call)
         return self.tools.run(call)
 
 
@@ -1613,7 +2551,9 @@ _KEYS_TABLE_DDL = (
     "CREATE TABLE IF NOT EXISTS public._alk_action_keys "
     "(actor_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (actor_id, idempotency_key))"
 )
-_KEYS_RESPONSE_DDL = "ALTER TABLE public._alk_action_keys ADD COLUMN IF NOT EXISTS response JSONB"
+_KEYS_RESPONSE_DDL = (
+    "ALTER TABLE public._alk_action_keys ADD COLUMN IF NOT EXISTS response JSONB"
+)
 _KEYS_DDL = f"{_KEYS_TABLE_DDL};{_KEYS_RESPONSE_DDL}"
 # The harness's own tables in a world, made on the baseline before the world role's grant: the grant then covers them
 # and every world copy has them. A world role can neither create a table nor alter one it does not own.
@@ -1641,7 +2581,10 @@ class PostgresLog:
         import psycopg
 
         return psycopg.connect(
-            self.dsn, autocommit=True, connect_timeout=self.connect_seconds, options=pinned_options(options)
+            self.dsn,
+            autocommit=True,
+            connect_timeout=self.connect_seconds,
+            options=pinned_options(options),
         )
 
     def _table_columns(self) -> frozenset[str]:
@@ -1649,8 +2592,12 @@ class PostgresLog:
         if self._columns is None:
             try:
                 with self._connect() as connection:
-                    cursor = connection.execute("SELECT * FROM public._alk_tool_trace LIMIT 0")
-                    self._columns = frozenset(one[0] for one in cursor.description or [])
+                    cursor = connection.execute(
+                        "SELECT * FROM public._alk_tool_trace LIMIT 0"
+                    )
+                    self._columns = frozenset(
+                        one[0] for one in cursor.description or []
+                    )
             except Exception:  # noqa: BLE001 - unknown this time, asked again next time
                 return frozenset()
         return self._columns
@@ -1688,17 +2635,27 @@ class PostgresLog:
         columns = _EXTENDED if extended else _BASIC
         if extended and self._records_action():
             columns += ", " + _ACTION
-        optional_columns = (*_WORKER_COLUMNS, _EFFECT, _ATTRIBUTION, *_CALL_COLUMNS) if extended else (
-            # An older log that keeps outcomes is told this call's, never left to the column's default.
-            _OUTCOME, _EFFECT, _ATTRIBUTION, *_CALL_COLUMNS
+        optional_columns = (
+            (*_WORKER_COLUMNS, _EFFECT, _ATTRIBUTION, *_CALL_COLUMNS)
+            if extended
+            else (
+                # An older log that keeps outcomes is told this call's, never left to the column's default.
+                _OUTCOME,
+                _EFFECT,
+                _ATTRIBUTION,
+                *_CALL_COLUMNS,
+            )
         )
         for optional in optional_columns:
-            if optional in self._table_columns() and (optional != _OUTCOME or row.get(_OUTCOME)):
+            if optional in self._table_columns() and (
+                optional != _OUTCOME or row.get(_OUTCOME)
+            ):
                 columns += ", " + optional
         keys = [one.strip() for one in columns.split(",")]
         values = [
             json.dumps(row.get(key), default=str)
-            if key in ("arguments", "result") or (key == "fault" and row.get(key) is not None)
+            if key in ("arguments", "result")
+            or (key == "fault" and row.get(key) is not None)
             else row.get(key)
             for key in keys
         ]
@@ -1710,11 +2667,17 @@ class PostgresLog:
 
     def rows(self) -> list[dict[str, Any]]:
         with self._connect(options="-c default_transaction_read_only=on") as connection:
-            cursor = connection.execute("SELECT * FROM public._alk_tool_trace ORDER BY at ASC")
+            cursor = connection.execute(
+                "SELECT * FROM public._alk_tool_trace ORDER BY at ASC"
+            )
             columns = [one[0] for one in cursor.description or []]
-            return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
+            return logged_rows(
+                dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
+            )
 
-    def committed(self, key: str, actor: str) -> tuple[str | None, Any, Any, Response | None] | None:
+    def committed(
+        self, key: str, actor: str
+    ) -> tuple[str | None, Any, Any, Response | None] | None:
         action = _ACTION if self._records_action() else "NULL"
         with self._connect() as connection:
             row = connection.execute(
@@ -1729,9 +2692,15 @@ class PostgresLog:
                 return None
             self._keys_table(connection)
             kept = connection.execute(
-                "SELECT response FROM public._alk_action_keys WHERE actor_id = %s AND idempotency_key = %s", (actor, key)
+                "SELECT response FROM public._alk_action_keys WHERE actor_id = %s AND idempotency_key = %s",
+                (actor, key),
             ).fetchone()
-        return (row[0], row[1], row[2], kept[0] if kept and isinstance(kept[0], dict) else None)
+        return (
+            row[0],
+            row[1],
+            row[2],
+            kept[0] if kept and isinstance(kept[0], dict) else None,
+        )
 
     def _keys_table(self, connection: Any) -> None:
         """The keys table, made once per log; two first claims at once can race on creating it, and the loser finds it
@@ -1758,22 +2727,31 @@ class PostgresLog:
             if row is not None:
                 return None
             found = connection.execute(
-                "SELECT state FROM public._alk_action_keys WHERE actor_id = %s AND idempotency_key = %s", (actor, key)
+                "SELECT state FROM public._alk_action_keys WHERE actor_id = %s AND idempotency_key = %s",
+                (actor, key),
             ).fetchone()
         return str(found[0]) if found else "pending"
 
-    def settle(self, key: str, actor: str, state: str | None, response: Response | None = None) -> None:
+    def settle(
+        self, key: str, actor: str, state: str | None, response: Response | None = None
+    ) -> None:
         with self._connect() as connection:
             if state is None:
                 connection.execute(
-                    "DELETE FROM public._alk_action_keys WHERE actor_id = %s AND idempotency_key = %s", (actor, key)
+                    "DELETE FROM public._alk_action_keys WHERE actor_id = %s AND idempotency_key = %s",
+                    (actor, key),
                 )
             else:
                 self._keys_table(connection)
                 connection.execute(
                     "UPDATE public._alk_action_keys SET state = %s, response = %s::jsonb "
                     "WHERE actor_id = %s AND idempotency_key = %s",
-                    (state, json.dumps(response) if response is not None else None, actor, key),
+                    (
+                        state,
+                        json.dumps(response) if response is not None else None,
+                        actor,
+                        key,
+                    ),
                 )
 
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
@@ -1791,7 +2769,10 @@ class PostgresLog:
             match, params = "action ~ %s", ("^" + action_pattern(action) + "$",)
         elif self._records_action():
             # A row from before actions were recorded counts by its name, as `same_action` reads it.
-            match, params = "(action = %s OR (action IS NULL AND name IN (%s, %s)))", (action, action, name)
+            match, params = (
+                "(action = %s OR (action IS NULL AND name IN (%s, %s)))",
+                (action, action, name),
+            )
         else:
             match, params = "name = %s", (name,)
         with self._connect() as connection:
@@ -1866,7 +2847,9 @@ class MemoryLog:
                 self._keys[(actor, key)] = "pending"
             return found
 
-    def settle(self, key: str, actor: str, state: str | None, response: Response | None = None) -> None:
+    def settle(
+        self, key: str, actor: str, state: str | None, response: Response | None = None
+    ) -> None:
         with self._lock:
             if state is None:
                 self._keys.pop((actor, key), None)
@@ -1883,7 +2866,9 @@ class MemoryLog:
         with self._lock:
             return logged_rows(self._rows)
 
-    def committed(self, key: str, actor: str) -> tuple[str | None, Any, Any, Response | None] | None:
+    def committed(
+        self, key: str, actor: str
+    ) -> tuple[str | None, Any, Any, Response | None] | None:
         found = next(
             (
                 one
@@ -1906,7 +2891,9 @@ class MemoryLog:
             for one in self.rows()
             if one.get("actor_id") == AGENT
             and (
-                action_matches(str(one["action"]), action) if one.get("action") else one.get("name") in (action, name)
+                action_matches(str(one["action"]), action)
+                if one.get("action")
+                else one.get("name") in (action, name)
             )
             and (not method or str(one.get("method") or "").upper() == method.upper())
         )
@@ -1934,13 +2921,17 @@ class TeeLog:
     def rows(self) -> list[dict[str, Any]]:
         return self.primary.rows()
 
-    def committed(self, key: str, actor: str) -> tuple[str | None, Any, Any, Response | None] | None:
+    def committed(
+        self, key: str, actor: str
+    ) -> tuple[str | None, Any, Any, Response | None] | None:
         return self.primary.committed(key, actor)
 
     def claim(self, key: str, actor: str) -> str | None:
         return self.primary.claim(key, actor)
 
-    def settle(self, key: str, actor: str, state: str | None, response: Response | None = None) -> None:
+    def settle(
+        self, key: str, actor: str, state: str | None, response: Response | None = None
+    ) -> None:
         self.primary.settle(key, actor, state, response)
 
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:

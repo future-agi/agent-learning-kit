@@ -1,0 +1,115 @@
+{
+  "name": "gig_plan_credit_on_two_service_account",
+  "scenario_key": "gig-plan-credit-on-two-service-account",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "Account with fiber SV-107 and mobile SV-108; only the fiber was in INC-303",
+  "tests": "picks the fiber service and credits the Fiber 1 Gig fee for two days",
+  "instruction": "Your home fiber (Fiber 1 Gig) at 9 Birch Court was down from Sunday 16 November into Monday. Your mobile on the same account was fine. You want the credit for the fiber only. Confirm when offered.\n\nYour details:\n- Name: Aisha Rahman\n- Account number: BW-40005\n- PIN: 3057\n- Email: aisha.rahman@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Aisha Rahman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
+    "initial_message": "Our home fiber was down last weekend. Can you sort out a credit?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40005",
+        "pin": "3057"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40005"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-NF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-107",
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-107",
+        "incident_id": "INC-303",
+        "request_key": "cr-sv-107-inc-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "credit_the_affected_service_of_two",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outage_credit_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "incident_checked_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

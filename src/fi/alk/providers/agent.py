@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
+import json
 import logging
 import re
+import textwrap
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -169,28 +172,21 @@ def build_authored_agent(
         _authored_tool(spec, contract.get("tool_entrypoints") or [])
         for spec in tool_specs
     ]
+    behaviour, gaps = _authored_behaviour(contract, tools)
     agent = {
         "schema_version": AGENT_SCHEMA_VERSION,
         "type": modality,
         "kind": "source",
         "name": str(contract.get("agent") or "").strip()[:_NAME_MAX],
         "provider_ref": None,
-        "behaviour": [
-            {
-                "id": MAIN_UNIT_ID,
-                "shape": "external",
-                "instructions": contract.get("system_prompt_excerpt") or None,
-                "tools": [tool["name"] for tool in tools],
-                "transitions": [],
-            }
-        ],
+        "behaviour": behaviour,
         "tools": tools,
         "model": _authored_model(contract.get("model")),
         "voice": None,
         "telephony": [],
         "supports": [],
         "direction_answer": None,
-        "gaps": ["flow_not_described"],
+        "gaps": gaps,
         "instrumentation": contract.get("instrumentation") or "none",
         "extension": {
             "contract": contract,
@@ -202,11 +198,444 @@ def build_authored_agent(
         agent["extension"]["source"] = {"subfolder": subfolder}
     if source_note:
         agent["extension"].setdefault("source", {}).update(source_note)
+    model_source = _authored_model_source(contract.get("model"))
+    if model_source is not None:
+        agent["extension"]["model_source"] = model_source
     agent["setup_hash"] = compute_setup_hash(agent)
     try:
         return Agent.model_validate(agent).model_dump(mode="json")
     except ValidationError as error:
         raise AgentBuildError("agent_invalid", _error_path(error)) from None
+
+
+_UNIT_ID_CLEAN = re.compile(r"[^a-z0-9_.:-]+")
+_OPEN_TRIPLE_ASSIGN = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\s*:\s*[^=\n]+)?\s*=\s*"
+    r"(?:[rRbBuUfF]{0,2})(\"\"\"|''')(?:\\\r?\n|\r?\n)?"
+)
+_YAML_BLOCK = re.compile(r"^[A-Za-z_][\w.-]*[ \t]*:[ \t]*([|>])[+-]?[ \t]*\r?\n")
+_YAML_QUOTED = re.compile(r"^[A-Za-z_][\w.-]*[ \t]*:[ \t]*([\"'])(.*)\1[ \t]*$", re.S)
+_STRIP_METHODS = frozenset({"strip", "lstrip", "rstrip"})
+_DEDENT_CALLS = frozenset({"dedent", "cleandoc"})
+_LARGEST_PARSED_PROMPT = 256 * 1024
+_UNPARSEABLE = (SyntaxError, ValueError, MemoryError, RecursionError)
+
+
+def _string_literal_value(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Tuple) and len(node.elts) == 1:
+        node = node.elts[0]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                parts.append("{" + ast.unparse(part.value) + "}")
+        return "".join(parts)
+    return None
+
+
+def _string_value(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        operands: list[ast.AST] = []
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            operands.append(node.right)
+            node = node.left
+        operands.append(node)
+        pieces = [_string_value(operand) for operand in reversed(operands)]
+        if any(piece is None for piece in pieces):
+            return None
+        return "".join(piece for piece in pieces if piece is not None)
+    if isinstance(node, ast.Call) and not node.keywords:
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in _STRIP_METHODS
+            and not node.args
+        ):
+            inner = _string_value(func.value)
+            return None if inner is None else getattr(inner, func.attr)()
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name in _DEDENT_CALLS and len(node.args) == 1:
+            inner = _string_value(node.args[0])
+            return None if inner is None else textwrap.dedent(inner)
+        return None
+    return _string_literal_value(node)
+
+
+def _yaml_scalar(text: str) -> str | None:
+    block = _YAML_BLOCK.match(text)
+    if block is not None:
+        body = textwrap.dedent(text[block.end() :]).strip("\n")
+        if block.group(1) == ">":
+            body = "\n".join(
+                " ".join(line.strip() for line in paragraph.splitlines())
+                for paragraph in re.split(r"\n[ \t]*\n", body)
+            )
+        return body.strip() or None
+    quoted = _YAML_QUOTED.match(text)
+    if quoted is None or "\n" in quoted.group(2):
+        return None
+    inner = quoted.group(2)
+    if quoted.group(1) == "'":
+        return inner.replace("''", "'").strip() or None
+    try:
+        value = json.loads(f'"{inner}"')
+    except ValueError:
+        return inner.strip() or None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _clean_prompt_text(raw: Any) -> str | None:
+    """Strip Python string-assignment wrapper syntax (e.g. ``SYSTEM_PROMPT = \"\"\"...\"\"\"``)
+    or a YAML ``key: value`` wrapper when copied directly from source lines, leaving plain
+    prose untouched."""
+    if not isinstance(raw, str):
+        return None
+    if not raw.strip():
+        return None
+    stripped = textwrap.dedent(raw).strip()
+    from_yaml = _yaml_scalar(stripped)
+    if from_yaml is not None:
+        return from_yaml
+    if len(stripped) > _LARGEST_PARSED_PROMPT:
+        return raw
+    try:
+        tree = ast.parse(stripped)
+    except _UNPARSEABLE:
+        match = _OPEN_TRIPLE_ASSIGN.match(stripped)
+        if match is not None and match.group(1) not in stripped[match.end() :]:
+            cleaned = textwrap.dedent(stripped[match.end() :]).strip()
+            return cleaned or None
+        return raw
+    if len(tree.body) != 1:
+        return raw
+    stmt = tree.body[0]
+    value: ast.AST | None = None
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        value = stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        value = stmt.value
+    elif isinstance(stmt, ast.Expr):
+        value = stmt.value
+    try:
+        extracted = _string_value(value)
+    except RecursionError:
+        return raw
+    if extracted is not None:
+        cleaned = textwrap.dedent(extracted).strip()
+        return cleaned or None
+    return raw
+
+
+class _UnitIds:
+    def __init__(self, *taken: str) -> None:
+        self.taken: set[str] = set(taken)
+        self._next: dict[str, int] = {}
+
+    def take(self, raw: str, fallback: str = "step") -> str:
+        base = _UNIT_ID_CLEAN.sub("_", str(raw or "").strip().lower()).strip("_.:-")
+        if not base or not base[0].isalnum():
+            base = fallback
+        base = base[:128]
+        candidate = base
+        suffix = self._next.get(base, 2)
+        while candidate in self.taken:
+            tag = f"_{suffix}"
+            candidate = f"{base[: 128 - len(tag)]}{tag}"
+            suffix += 1
+        self._next[base] = suffix
+        self.taken.add(candidate)
+        return candidate
+
+
+def _resolve_unit(raw: Any, id_map: Mapping[str, str], name_to_id: Mapping[str, str]) -> str | None:
+    key = str(raw or "").strip()
+    if key == MAIN_UNIT_ID:
+        return MAIN_UNIT_ID
+    return id_map.get(key) or name_to_id.get(key)
+
+
+def _worker_parents(
+    workers: list[Mapping[str, Any]], id_map: Mapping[str, str], name_to_id: Mapping[str, str]
+) -> dict[str, str]:
+    parent_of: dict[str, str] = {}
+    for worker in workers:
+        unit_id = id_map[str(worker["id"]).strip()]
+        parent = _resolve_unit(worker.get("parent"), id_map, name_to_id)
+        if parent and parent not in (unit_id, MAIN_UNIT_ID):
+            parent_of[unit_id] = parent
+    for start in list(parent_of):
+        path: list[str] = []
+        node: str | None = start
+        while node in parent_of and node not in path:
+            path.append(node)
+            node = parent_of[node]
+        if node in path:
+            for member in path[path.index(node) :]:
+                parent_of.pop(member, None)
+    return parent_of
+
+
+def _norm_prompt(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _span_covered_by_workers(
+    part: Mapping[str, Any], worker_spans: Mapping[str, list[tuple[int, int]]]
+) -> bool:
+    path = str(part.get("path") or "").strip()
+    start = part.get("start_line")
+    end = part.get("end_line")
+    if (
+        not path
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+        or isinstance(start, bool)
+        or isinstance(end, bool)
+    ):
+        return False
+    spans = worker_spans.get(path)
+    if not spans:
+        return False
+    return any(ws <= start and end <= we for ws, we in spans)
+
+
+def _text_covered_by_workers(text: str, worker_norms: Sequence[str]) -> bool:
+    norm = _norm_prompt(text)
+    if not norm or not worker_norms:
+        return False
+    if any(norm == wn or (len(norm) >= 16 and norm in wn) for wn in worker_norms):
+        return True
+    rem = norm
+    matched_any = False
+    for wn in sorted(worker_norms, key=len, reverse=True):
+        if len(wn) >= 16 and wn in rem:
+            rem = rem.replace(wn, " ")
+            matched_any = True
+    return matched_any and len(re.sub(r"[^a-z0-9]+", "", rem)) < 20
+
+
+def _worker_units(
+    contract: Mapping[str, Any],
+    workers: list[Mapping[str, Any]],
+    prompt_parts: list[Mapping[str, Any]],
+    tool_names: list[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    tool_set = set(tool_names)
+    ids = _UnitIds(MAIN_UNIT_ID)
+    id_map: dict[str, str] = {}
+    name_to_id: dict[str, str] = {}
+    worker_spans: dict[str, list[tuple[int, int]]] = {}
+    for index, worker in enumerate(workers, 1):
+        raw_id = str(worker["id"]).strip()
+        unit_id = ids.take(raw_id, fallback=f"worker_{index}")
+        id_map[raw_id] = unit_id
+        worker_name = str(worker.get("name") or "").strip()
+        if worker_name:
+            name_to_id[worker_name] = unit_id
+        for pf in worker.get("prompt_from") or ():
+            if not isinstance(pf, Mapping):
+                continue
+            p_path = str(pf.get("path") or "").strip()
+            p_start = pf.get("start_line")
+            p_end = pf.get("end_line")
+            if (
+                p_path
+                and isinstance(p_start, int)
+                and isinstance(p_end, int)
+                and not isinstance(p_start, bool)
+                and not isinstance(p_end, bool)
+            ):
+                worker_spans.setdefault(p_path, []).append((p_start, p_end))
+
+    worker_prompt_parts: dict[str, list[str]] = {}
+    untagged_parts: list[tuple[Mapping[str, Any], str]] = []
+    for part in prompt_parts:
+        cleaned_part = _clean_prompt_text(part.get("text"))
+        if not cleaned_part:
+            continue
+        resolved_worker = _resolve_unit(part.get("worker_id"), id_map, name_to_id)
+        if resolved_worker and resolved_worker != MAIN_UNIT_ID:
+            worker_prompt_parts.setdefault(resolved_worker, []).append(cleaned_part)
+        else:
+            untagged_parts.append((part, cleaned_part))
+
+    worker_instructions_by_id: dict[str, str | None] = {}
+    worker_norms: list[str] = []
+    for worker in workers:
+        unit_id = id_map[str(worker["id"]).strip()]
+        w_instructions = _clean_prompt_text(worker.get("instructions"))
+        if not w_instructions and unit_id in worker_prompt_parts:
+            w_instructions = "\n\n".join(worker_prompt_parts[unit_id])
+        worker_instructions_by_id[unit_id] = w_instructions
+        if w_instructions:
+            worker_norms.append(_norm_prompt(w_instructions))
+
+    coord_parts = [
+        cleaned_part
+        for part, cleaned_part in untagged_parts
+        if not _span_covered_by_workers(part, worker_spans)
+        and not _text_covered_by_workers(cleaned_part, worker_norms)
+    ]
+
+    raw_prompt_from = [
+        one for one in (contract.get("system_prompt_from") or []) if isinstance(one, Mapping)
+    ]
+    all_prompt_from_covered = bool(raw_prompt_from) and all(
+        bool(
+            (resolved := _resolve_unit(part.get("worker_id"), id_map, name_to_id))
+            and resolved != MAIN_UNIT_ID
+        )
+        or _span_covered_by_workers(part, worker_spans)
+        or (
+            isinstance(part.get("text"), str)
+            and bool(cleaned := _clean_prompt_text(part.get("text")))
+            and _text_covered_by_workers(cleaned, worker_norms)
+        )
+        for part in raw_prompt_from
+    )
+
+    excerpt = _clean_prompt_text(contract.get("system_prompt_excerpt"))
+    had_root_prompt = bool(raw_prompt_from or excerpt)
+    if coord_parts:
+        coord_instructions: str | None = "\n\n".join(coord_parts)
+    elif all_prompt_from_covered:
+        coord_instructions = None
+    else:
+        coord_instructions = (
+            None if excerpt and _text_covered_by_workers(excerpt, worker_norms) else excerpt
+        )
+
+    worker_owned_tools = {
+        name for worker in workers for name in (worker.get("tools") or ()) if name in tool_set
+    }
+    coord_tools = [name for name in tool_names if name not in worker_owned_tools]
+    parent_of = _worker_parents(workers, id_map, name_to_id)
+    children_by_parent: dict[str, list[str]] = {}
+    top_level: list[str] = []
+    for worker in workers:
+        unit_id = id_map[str(worker["id"]).strip()]
+        if unit_id in parent_of:
+            children_by_parent.setdefault(parent_of[unit_id], []).append(unit_id)
+        else:
+            top_level.append(unit_id)
+
+    transitions_to_main = any(
+        str(target or "").strip() == MAIN_UNIT_ID
+        for worker in workers
+        for target in (worker.get("transitions") or ())
+    )
+    emit_main = (
+        bool(coord_instructions or coord_tools)
+        or transitions_to_main
+        or not had_root_prompt
+    )
+    agent_root_name = str(contract.get("agent") or "").strip()
+    root_aliases = {MAIN_UNIT_ID}
+    if agent_root_name:
+        root_aliases.add(agent_root_name)
+
+    declared = bool(parent_of)
+    units: list[dict[str, Any]] = []
+    if emit_main:
+        units.append(
+            {
+                "id": MAIN_UNIT_ID,
+                "shape": "flow_node",
+                "instructions": coord_instructions,
+                "tools": coord_tools,
+                "transitions": top_level,
+            }
+        )
+    for worker in workers:
+        unit_id = id_map[str(worker["id"]).strip()]
+        w_instructions = worker_instructions_by_id[unit_id]
+        explicit: list[str | None] = []
+        for raw_target in worker.get("transitions") or ():
+            resolved = _resolve_unit(raw_target, id_map, name_to_id)
+            if (
+                resolved is None
+                and emit_main
+                and str(raw_target or "").strip() in root_aliases
+            ):
+                resolved = MAIN_UNIT_ID
+            if resolved == MAIN_UNIT_ID and not emit_main:
+                resolved = None
+            explicit.append(resolved)
+        w_transitions = [
+            target
+            for target in dict.fromkeys([*children_by_parent.get(unit_id, ()), *explicit])
+            if target and target != unit_id
+        ]
+        declared = declared or any(target and target != unit_id for target in explicit)
+        units.append(
+            {
+                "id": unit_id,
+                "shape": "flow_node",
+                "instructions": w_instructions,
+                "tools": [
+                    name for name in dict.fromkeys(worker.get("tools") or ()) if name in tool_set
+                ],
+                "transitions": w_transitions,
+            }
+        )
+    return units, ([] if declared else ["flow_not_described"])
+
+
+def _prompt_chain_units(
+    prompt_parts: list[Mapping[str, Any]], tool_names: list[str]
+) -> list[dict[str, Any]]:
+    ids = _UnitIds()
+    part_ids: list[str] = []
+    for index, part in enumerate(prompt_parts):
+        label = str(part.get("label") or "").strip()
+        default_id = MAIN_UNIT_ID if index == 0 else f"prompt_{index + 1}"
+        part_ids.append(ids.take(label or default_id, fallback=default_id))
+    return [
+        {
+            "id": part_ids[index],
+            "shape": "flow_node",
+            "instructions": _clean_prompt_text(part.get("text")),
+            "tools": tool_names if index == 0 else [],
+            "transitions": [part_ids[index + 1]] if index + 1 < len(part_ids) else [],
+        }
+        for index, part in enumerate(prompt_parts)
+    ]
+
+
+def _authored_behaviour(
+    contract: Mapping[str, Any], tools: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    tool_names = [tool["name"] for tool in tools]
+    workers = [
+        one
+        for one in (contract.get("workers") or [])
+        if isinstance(one, Mapping) and str(one.get("id") or "").strip()
+    ]
+    prompt_parts = [
+        one
+        for one in (contract.get("system_prompt_from") or [])
+        if isinstance(one, Mapping) and isinstance(one.get("text"), str) and one.get("text").strip()
+    ]
+    if workers:
+        return _worker_units(contract, workers, prompt_parts, tool_names)
+    if len(prompt_parts) > 1 and any(str(part.get("label") or "").strip() for part in prompt_parts):
+        return _prompt_chain_units(prompt_parts, tool_names), []
+    return (
+        [
+            {
+                "id": MAIN_UNIT_ID,
+                "shape": "external",
+                "instructions": _clean_prompt_text(contract.get("system_prompt_excerpt")),
+                "tools": tool_names,
+                "transitions": [],
+            }
+        ],
+        ["flow_not_described"],
+    )
 
 
 def _parameter(values: Any, bound: Any) -> dict[str, Any]:
@@ -259,6 +688,42 @@ def _authored_model(value: Any) -> dict[str, Any] | None:
         return None
     provider = str(value.get("provider") or "").strip()[:_NAME_MAX] or None
     return {"provider": provider, "name": name, "temperature": None, "max_tokens": None}
+
+
+# The setting a model is read from, as a contract records it: an environment variable's name in
+# capitals, digits and _, not starting with a digit, at most LONGEST_SETTING characters. The
+# contract save (harness.model_citation) checks a setting with is_a_setting_name and the document
+# writes only a setting that passes it, so the two can't drift.
+LONGEST_SETTING = 255
+_SETTING = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+
+def is_a_setting_name(setting: str) -> bool:
+    """Whether ``setting`` is written as the name of an environment variable a model is read
+    from."""
+    return len(setting) <= LONGEST_SETTING and _SETTING.fullmatch(setting) is not None
+
+
+def _authored_model_source(value: Any) -> dict[str, Any] | None:
+    """Where the model is set, when the code reads it from an environment variable: the
+    setting's name and the line that reads it, or None when the contract's model has no
+    setting. This is a projection of ``extension.contract.model`` (its setting, path and line),
+    written beside the contract so the platform need not read the contract. The document's model
+    is unchanged (the default, when the line gives one): the platform reads this beside it, so it
+    can say where the model comes from rather than show the default as the model a run uses.
+    Read from the redacted contract, so a setting the cleaner changed is not an environment name
+    any more and is left out."""
+    if not isinstance(value, Mapping):
+        return None
+    setting = str(value.get("setting") or "").strip()
+    if not is_a_setting_name(setting):
+        return None
+    line = value.get("line")
+    return {
+        "setting": setting,
+        "path": str(value.get("path") or ""),
+        "line": line if isinstance(line, int) and not isinstance(line, bool) else 0,
+    }
 
 
 def _redact(value: Any, key: str = "", hits: list[str] | None = None) -> Any:

@@ -14,7 +14,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .backends import (
     ASK_TOOL,
@@ -42,6 +42,17 @@ from .scenarios import writer_worker
 from .session import Stage
 from .tools import schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
+from .progress import (
+    AsyncProgressBridge,
+    active_progress,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    with_tool_timeout,
+)
+
+if TYPE_CHECKING:
+    from .reviewed_build import ReviewedBuild
 
 BUILDER = "builder"
 BIND_AGENT = "bind-agent"
@@ -199,6 +210,7 @@ def suite_server(
     sealed: bool = True,
     postgres_proof: Callable[[Any, Any], str] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -243,39 +255,66 @@ def suite_server(
         "without changing them, and report each one's result.",
         schema({"names": {"type": "array", "items": {"type": "string"}}}, ["names"]),
     )
+    @with_tool_timeout(
+        "Proving scenarios",
+        hint="Prove fewer scenarios at a time or simplify the one that hangs.",
+    )
     async def prove_scenarios(args: dict[str, Any]) -> dict[str, Any]:
         wanted = [str(one).strip() for one in args.get("names") or [] if str(one).strip()]
         by_name = {one.name: one for one in kept}
         catalogue = load_catalogue(out)
         lines = []
-        for name in wanted:
-            scenario = by_name.get(name)
-            if scenario is None:
-                lines.append(f"{name}: not in the suite")
-                continue
-            proof = prove(scenario, catalogue, out, postgres_only=attached_tools(out), as_written=True)
-            record_proof(out, proof_key(scenario), proof, solution_steps=len(scenario.solution))
-            if proof.postgres_only and proof.holds:
-                said = (
-                    await asyncio.to_thread(postgres_proof, scenario, catalogue)
-                    if postgres_proof is not None
-                    else "no PostgreSQL proof in this session"
+        total = len(wanted)
+        async with active_progress(progress_factory=progress_factory) as reporter:
+            for index, name in enumerate(wanted, start=1):
+                scenario = by_name.get(name)
+                if scenario is None:
+                    lines.append(f"{name}: not in the suite")
+                    continue
+                message = f"proving {index} of {total}"
+                report_progress(message, on_progress=reporter)
+                proof = await run_blocking_with_progress(
+                    prove,
+                    scenario,
+                    catalogue,
+                    out,
+                    postgres_only=attached_tools(out),
+                    as_written=True,
+                    max_duration_seconds=600.0,
+                    on_progress=reporter,
+                    keepalive_message=message,
                 )
+                await asyncio.to_thread(
+                    record_proof, out, proof_key(scenario), proof, solution_steps=len(scenario.solution)
+                )
+                if proof.postgres_only and proof.holds:
+                    said = (
+                        await run_blocking_with_progress(
+                            postgres_proof,
+                            scenario,
+                            catalogue,
+                            max_duration_seconds=600.0,
+                            on_progress=reporter,
+                            keepalive_message=f"{message} on PostgreSQL",
+                        )
+                        if postgres_proof is not None
+                        else "no PostgreSQL proof in this session"
+                    )
+                    lines.append(
+                        f"{name}: {'holds on PostgreSQL' if not said else 'does not hold on PostgreSQL. ' + said}"
+                    )
+                    continue
+                gates = ", ".join(f"{gate} {'yes' if held else 'no'}" for gate, held in proof.gates().items())
                 lines.append(
-                    f"{name}: {'holds on PostgreSQL' if not said else 'does not hold on PostgreSQL. ' + said}"
+                    f"{name}: {'holds' if proof.holds else 'does not hold'} ({gates})"
+                    + ("" if proof.holds else f". {proof.why()}")
+                    + (
+                        " Judged-only: nothing observable to check."
+                        + ("" if proof.controls_failed else f" {proof.why()}")
+                        if proof.judged_only
+                        else ""
+                    )
                 )
-                continue
-            gates = ", ".join(f"{gate} {'yes' if held else 'no'}" for gate, held in proof.gates().items())
-            lines.append(
-                f"{name}: {'holds' if proof.holds else 'does not hold'} ({gates})"
-                + ("" if proof.holds else f". {proof.why()}")
-                + (
-                    " Judged-only: nothing observable to check."
-                    + ("" if proof.controls_failed else f" {proof.why()}")
-                    if proof.judged_only
-                    else ""
-                )
-            )
         return _ok("\n".join(lines) or "name at least one scenario")
 
     @tool(
@@ -315,9 +354,25 @@ def suite_server(
         "repair what it finds.",
         schema({"prove": bool}, []),
     )
+    @with_tool_timeout(
+        "Checking suite health",
+        hint="Prove fewer scenarios at a time or fix or drop the one that hangs.",
+    )
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
         current = contract_of(out)
-        problems = suite_health(current, out, kept, prove_all=bool(args.get("prove")), sealed=sealed)
+        prove_all = bool(args.get("prove"))
+        snapshot = list(kept)
+        problems = await run_blocking_with_progress(
+            suite_health,
+            current,
+            out,
+            snapshot,
+            prove_all=prove_all,
+            sealed=sealed,
+            max_duration_seconds=suite_budget_seconds(len(snapshot)) if prove_all else 300.0,
+            progress_factory=progress_factory,
+            keepalive_message="checking suite health" if prove_all else None,
+        )
         return _ok("Healthy: nothing broken found." if not problems else "\n".join(problems))
 
     @tool(
@@ -598,6 +653,7 @@ def suite_health(
     *,
     prove_all: bool = False,
     sealed: bool = True,
+    on_progress: Callable[[str], None] | None = None,
 ) -> list[str]:
     """Everything broken in the suite, one line each, or nothing."""
     from .catalogue import load_catalogue
@@ -649,7 +705,9 @@ def suite_health(
     if prove_all:
         from .prove import prove
 
-        for scenario in kept:
+        total = len(kept)
+        for index, scenario in enumerate(kept, start=1):
+            report_progress(f"proving {index} of {total}", on_progress=on_progress)
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
                 problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
@@ -772,14 +830,15 @@ def open_for_building(
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    reviewed: ReviewedBuild | None = None,
 ) -> Stage:
     """The same harness before its environment has a contract or a world: it has the tools for
     what can be done next, and gains the rest when it is opened again after saving."""
     if contract is None:
-        from .understand import open_stage as understand_stage
+        from .understand import open_stage as understand_stage, reading_settings
 
-        offered = ((getattr(job, "metadata", None) or {}) if job is not None else {}).get("available_evals")
-        work, _ = understand_stage(source, out=out, available_evals=offered if isinstance(offered, list) else None)
+        # The conversation seals a generated bundle, so it reads the agent the way an unattended reading does.
+        work, _ = understand_stage(source, out=out, **reading_settings(job))
     else:
         from .build import open_stage as build_stage
 
@@ -796,6 +855,8 @@ def open_for_building(
     }
     if platform is not None:
         servers[platform.name] = platform
+    if reviewed is not None:
+        servers.update(reviewed.tool_servers())
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -806,6 +867,7 @@ def open_for_building(
             + work.spec.system_prompt
             + f"\n\nThe environment is being built in {out}."
             + hosted_prompt
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
         builtins=tuple(dict.fromkeys((*work.spec.builtins, *FILE_TOOLS, ASK_TOOL))),
@@ -863,6 +925,7 @@ def open_for_composition(
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
     postgres_proof: Callable[[Any, Any], str] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> Stage:
     """The same harness on a composition: a prebuilt environment it does not own, bound to the
     person's agent. Only the suite changes, so the tools that change the world or the contract
@@ -884,6 +947,7 @@ def open_for_composition(
         files_note=composition.files_note(),
         without=FIXED_ENVIRONMENT_TOOLS,
         postgres_proof=postgres_proof,
+        progress_factory=progress_factory,
     )
 
 
@@ -902,9 +966,12 @@ def open_builder(
     without: frozenset[str] = frozenset(),
     skill: str = BUILDER,
     postgres_proof: Callable[[Any, Any], str] | None = None,
+    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
     catalogue: Catalogue | None = None,
+    reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
@@ -917,11 +984,14 @@ def open_builder(
         contract,
         out,
         out,
-        wanted=max(len(existing), 1),
-        can_grow=True,
-        postgres_proof=postgres_proof,
+        wanted=reviewed.evidence.get("scenario_count", len(reviewed.cases)) if reviewed is not None else max(len(existing), 1),
+        can_grow=reviewed is None,
+        scenario_problem=scenario_problem,
         catalogue=catalogue,
+        postgres_proof=postgres_proof,
+        reviewed=reviewed,
         removed_lookup=removed_lookup,
+        progress_factory=progress_factory,
     )
     servers: dict[str, ToolServer] = {
         SCENARIO_SERVER: server,
@@ -934,10 +1004,13 @@ def open_builder(
             sealed=sealed,
             postgres_proof=postgres_proof,
             tab_status=tab_status,
+            progress_factory=progress_factory,
         ),
     }
     if platform is not None:
         servers[platform.name] = platform
+    if reviewed is not None:
+        servers.update(reviewed.tool_servers())
     servers.update(more_servers or {})
     if without:
         servers = {
@@ -979,10 +1052,11 @@ def open_builder(
             + (f"\n\n{brief}" if brief else "")
             + health_note
             + hosted_prompt
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
         builtins=(*FILE_TOOLS, ASK_TOOL, DELEGATE_TOOL),
-        workers=writer_worker(contract, out, server, BUILDER_TURNS),
+        workers=writer_worker(contract, out, server, BUILDER_TURNS, reviewed=reviewed),
         cwd=str(out),
         max_turns=BUILDER_TURNS,
         model=chosen_model(),

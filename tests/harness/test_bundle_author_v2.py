@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 from dataclasses import replace
 import json
 import os
@@ -8,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -33,7 +36,7 @@ from fi.alk.harness.bundle_author_v2 import (
 from fi.alk.harness import framework_servers
 from fi.alk.harness.generated_runtime import framework_instrumentation_command
 from fi.alk.harness.authoring_runtime_validation import _artifact_digest
-from fi.alk.harness.bundle_v2 import ProcessUser, load_bundle_v2
+from fi.alk.harness.bundle_v2 import ProcessUser, load_bundle_v2, seal_bundle_v2
 from fi.alk.harness.certification import (
     CertificationAuthoring,
     CertificationChecks,
@@ -59,6 +62,7 @@ from fi.alk.harness.repair_controller import RepairHistory
 from fi.alk.harness.source_model import SourceModel
 from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world_ir import WorldIR
+from fi.alk.studio import environment_sources as source_transport
 
 
 def test_source_tool_handler_preserves_safe_display_name(tmp_path: Path) -> None:
@@ -1224,6 +1228,76 @@ def test_bundle_rejects_missing_runtime_configuration_after_source_checkout(
             authoring=authoring,
             output=tmp_path / "bundle",
         )
+
+
+def test_reviewed_scenario_bundle_defers_target_configuration_until_run(tmp_path: Path) -> None:
+    from fi.alk.harness.hosted_entrypoint import require_deferred_agent_settings
+    from fi.alk.harness.process_preflight import PreflightError
+    from fi.alk.harness.reviewed_build import PIN_FILE
+
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n")
+    authoring = _authoring(tmp_path)
+    _write_voice_contract(authoring)
+    path = authoring / "contract.json"
+    contract = json.loads(path.read_text())
+    names = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"]
+    contract.setdefault("runtime", {})["required_environment"] = {"agent": names}
+    path.write_text(json.dumps(contract))
+    kwargs = dict(source=source, job=_job(connector="auto", with_secrets=True),
+                  authoring=authoring, output=tmp_path / "bundle")
+    with pytest.raises(BundleAuthorError, match="requires_source_pin"):
+        author_bundle_v2(**kwargs, reviewed_scenarios_only=True)
+    digest = "sha256:" + "4" * 64
+    (authoring / PIN_FILE).write_text(json.dumps({
+        "id": "source_snapshot_" + "4" * 16, "digest": digest, "schema_digest": digest
+    }))
+    with pytest.raises(BundleAuthorError, match="target_runtime_configuration_missing"):
+        author_bundle_v2(**kwargs)
+    bundle = author_bundle_v2(**kwargs, reviewed_scenarios_only=True)
+    assert bundle.metadata["deferred_agent_settings"] == names
+    with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
+        require_deferred_agent_settings(bundle, {"OPENAI_API_KEY": " "})
+    require_deferred_agent_settings(bundle, {name: "test-value" for name in names})
+
+
+def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(tmp_path: Path) -> None:
+    import asyncio
+
+    from fi.alk.harness.bundle_v2 import RuntimeKindV2
+    from fi.alk.harness.process_preflight import PreflightError, preflight_bundle
+    from fi.alk.harness.process_runtime import ProcessRuntimeError, ProcessRuntimeProvider
+    from fi.alk.harness.reviewed_build import PIN_FILE
+
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "docker-compose.yml").write_text(
+        "services:\n  ollama:\n    image: ollama/ollama\n"
+        "  agent:\n    build: .\n    depends_on: [ollama]\n"
+    )
+    (source / "agent.py").write_text("raise AssertionError('target must not execute')\n")
+    authoring = _authoring(tmp_path)
+    _write_callable_contract(authoring)
+    digest = "sha256:" + "4" * 64
+    (authoring / PIN_FILE).write_text(json.dumps({
+        "id": "source_snapshot_" + "4" * 16, "digest": digest, "schema_digest": digest
+    }))
+    output = tmp_path / "bundle"
+    kwargs = dict(source=source, job=_job(connector="auto"), authoring=authoring, output=output)
+    with pytest.raises(BundleAuthorError, match="engine_unsupported"):
+        author_bundle_v2(**kwargs)
+    manifest = author_bundle_v2(**kwargs, reviewed_scenarios_only=True)
+    assert manifest.runtime.kind is RuntimeKindV2.SCENARIOS_ONLY
+    assert [process.name for process in manifest.processes] == ["world-db"]
+    assert (output / "scenarios/one/scenario.json").is_file()
+    with pytest.raises(PreflightError, match="ollama"):
+        preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+    with pytest.raises(ProcessRuntimeError, match="runtime_unsupported"):
+        asyncio.run(ProcessRuntimeProvider().provision(
+            manifest, source=source, bundle_dir=output, work_directory=tmp_path / "run",
+        ))
+    assert not (tmp_path / "run").exists()
 
 
 def test_bundle_accepts_post_checkout_runtime_configuration_names(
@@ -2484,6 +2558,34 @@ def test_bundle_limits_authoring_scenarios_to_requested_count(tmp_path: Path) ->
     assert [path.name for path in (output / "scenarios").iterdir()] == ["one"]
 
 
+def test_reviewed_source_pin_is_hashed_into_bundle_and_reseal(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    output = authoring / "environment-bundle"
+    job = _job(connector="http")
+    snapshot = authoring / "reviewed-source.json"
+    results = []
+    for character in ("a", "b"):
+        pin = {
+            "id": "source_snapshot_" + character * 16,
+            "digest": "sha256:" + character * 64,
+            "schema_digest": "sha256:" + "c" * 64,
+        }
+        snapshot.write_text(json.dumps(pin))
+        bundle = author_bundle_v2(source=source, job=job, authoring=authoring, output=output)
+        assert load_bundle_v2(output).metadata["reviewed_source"] == pin
+        assert json.loads((output / snapshot.name).read_bytes()) == pin
+        assert any(item.path == snapshot.name for item in bundle.files)
+        results.append((bundle.digest, sealed_from(authoring)))
+
+    assert all(left != right for left, right in zip(*results, strict=True))
+    snapshot.unlink()
+    with pytest.raises(BundleAuthorError, match="source_snapshot_changed"):
+        reseal_scenarios(authoring)
+
+
 def test_bundle_preserves_sqlite_scalar_types_and_boolean_values(
     tmp_path: Path,
 ) -> None:
@@ -2685,6 +2787,147 @@ def test_bundle_preserves_container_shape_from_descriptive_contract(
     assert '"holdings" jsonb' in compiled_world
     assert '"cost_basis": 100.5' in compiled_world
     assert '"ticker": "NVDA"' in compiled_world
+
+
+def test_bundle_maps_structured_dict_and_list_data_schema_to_jsonb(
+    tmp_path: Path,
+) -> None:
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "data_schema": {
+                    "phones": {
+                        "product_id": "string",
+                        "selling_price": "integer",
+                        "offers": {
+                            "auto_coupon": "integer",
+                            "bank_offers": "array[object]",
+                            "flipkart_pay_later": "boolean",
+                        },
+                        "insights": {
+                            "rating": "number",
+                            "pros": "array[string]",
+                        },
+                        "tags": ["string"],
+                        "display_name": {"type": "string", "nullable": False},
+                        "in_stock": {"type": "boolean"},
+                        "status": ["open", "closed"],
+                    },
+                    "tickets_empty": {
+                        "id": "string",
+                        "status": ["open", "closed"],
+                        "labels": ["string"],
+                        "metadata": {"priority": "integer"},
+                    },
+                    "tickets_null": {
+                        "id": "string",
+                        "status": ["open", "closed"],
+                        "labels": ["string"],
+                        "metadata": {"priority": "integer"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    offers_json = json.dumps(
+        {"auto_coupon": 500, "bank_offers": [], "flipkart_pay_later": True}
+    )
+    insights_json = json.dumps({"rating": 4.4, "pros": ["battery"]})
+    tags_json = json.dumps(["5g", "featured"])
+    database = sqlite3.connect(authoring / "world.sqlite")
+    try:
+        database.execute(
+            "CREATE TABLE phones ("
+            "product_id TEXT PRIMARY KEY NOT NULL, "
+            "selling_price INTEGER NOT NULL, "
+            "offers JSON NOT NULL, "
+            "insights JSON NOT NULL, "
+            "tags JSON NOT NULL, "
+            "display_name TEXT NOT NULL, "
+            "in_stock INTEGER NOT NULL, "
+            "status TEXT NOT NULL)"
+        )
+        database.execute(
+            "INSERT INTO phones VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "MOTO01",
+                22999,
+                offers_json,
+                insights_json,
+                tags_json,
+                "Alice",
+                1,
+                "open",
+            ),
+        )
+        database.execute(
+            "CREATE TABLE tickets_empty ("
+            "id TEXT PRIMARY KEY NOT NULL, "
+            "status TEXT, "
+            "labels JSON, "
+            "metadata TEXT)"
+        )
+        database.execute(
+            "CREATE TABLE tickets_null ("
+            "id TEXT PRIMARY KEY NOT NULL, "
+            "status TEXT, "
+            "labels JSON, "
+            "metadata TEXT)"
+        )
+        database.execute(
+            "INSERT INTO tickets_null VALUES (?, ?, ?, ?)",
+            ("T1", None, None, None),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    compiled_world = _sqlite_sql(
+        authoring / "world.sqlite",
+        contract_declarations=_contract_column_declarations(contract),
+    )
+
+    assert '"selling_price" bigint NOT NULL' in compiled_world
+    assert '"offers" jsonb NOT NULL' in compiled_world
+    assert '"insights" jsonb NOT NULL' in compiled_world
+    assert '"tags" jsonb NOT NULL' in compiled_world
+    assert '"display_name" text NOT NULL' in compiled_world
+    assert '"in_stock" boolean NOT NULL' in compiled_world
+    assert '"status" text NOT NULL' in compiled_world
+    # Rows must emit structured JSON values directly (not double-encoded strings)
+    # and scalar descriptor / enum columns must keep their scalar SQL values.
+    assert (
+        '\'{"auto_coupon": 500, "bank_offers": [], "flipkart_pay_later": true}\''
+        in compiled_world
+    )
+    assert '\'{"pros": ["battery"], "rating": 4.4}\'' in compiled_world
+    assert '\'["5g", "featured"]\'' in compiled_world
+    assert "'Alice', TRUE, 'open');" in compiled_world
+    # Empty and all-NULL tables: list declarations on TEXT stay text (enum values),
+    # while JSON-declared list columns and nested dict schemas compile to jsonb.
+    assert (
+        'CREATE TABLE IF NOT EXISTS "tickets_empty" '
+        '("id" text PRIMARY KEY, "status" text, "labels" jsonb, "metadata" jsonb);'
+        in compiled_world
+    )
+    assert (
+        'CREATE TABLE IF NOT EXISTS "tickets_null" '
+        '("id" text PRIMARY KEY, "status" text, "labels" jsonb, "metadata" jsonb);'
+        in compiled_world
+    )
+
+
+def test_sqlite_value_rejects_invalid_json_with_bundle_author_error() -> None:
+    from fi.alk.harness.bundle_author_v2 import _sqlite_value
+
+    with pytest.raises(
+        BundleAuthorError, match="sqlite_json_value_invalid.*phones.offers"
+    ):
+        _sqlite_value("not-json", "jsonb", column_ref="phones.offers")
 
 
 def test_adopted_source_schema_applies_defaults_for_authored_nulls(
@@ -4007,6 +4250,146 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
 
 
+def test_chat_command_temp_file_compiles_without_env_placeholders_and_passes_preflight(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    pkg = source / "m2a"
+    pkg.mkdir(parents=True)
+    (source / "requirements.txt").write_text("\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text("print('ok')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    interface = {
+        "kind": "command",
+        "protocol": "fi.alk",
+        "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+    }
+    _write_chat_contract(
+        authoring,
+        command=["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        interface=interface,
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    agent = next(process for process in manifest.processes if process.name == "agent")
+    assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
+        [".venv/bin/python", "-m", "m2a.cli", "run"]
+    )
+    assert json.loads(agent.environment["ALK_SUBPROCESS_INPUT"]) == {
+        "mode": "temp_file",
+        "arg_index": 4,
+        "filename": "transcript.txt",
+    }
+    assert "{{" not in agent.environment["ALK_SUBPROCESS_COMMAND"]
+    assert "{{" not in agent.environment["ALK_SUBPROCESS_INPUT"]
+    sealed_contract = json.loads((output / "contract.json").read_text(encoding="utf-8"))
+    assert sealed_contract["runtime"]["interface"] == interface
+    preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_chat_command_argv_compiles_middle_slot_index_and_passes_preflight(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("\n", encoding="utf-8")
+    (source / "cli.py").write_text("print('ok')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    interface = {
+        "kind": "command",
+        "protocol": "fi.alk",
+        "command_input": {"mode": "argv"},
+    }
+    _write_chat_contract(
+        authoring,
+        command=["python", "cli.py", "--prompt", "{{new_message_content}}", "--json"],
+        interface=interface,
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    agent = next(process for process in manifest.processes if process.name == "agent")
+    assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
+        [".venv/bin/python", "cli.py", "--prompt", "--json"]
+    )
+    assert json.loads(agent.environment["ALK_SUBPROCESS_INPUT"]) == {
+        "mode": "argv",
+        "arg_index": 3,
+    }
+    preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_chat_command_temp_file_shifts_arg_index_under_uv_and_rejects_launcher_slot(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    pkg = source / "m2a"
+    pkg.mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "m2a"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (source / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text("print('ok')\n", encoding="utf-8")
+    runtime = {
+        "execution": "native",
+        "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+        },
+    }
+
+    plan = resolve_environment_plan(
+        source,
+        _job(connector="auto", metadata={"generic_harness_v1": True}),
+        contract_modality="chat",
+        contract_interface_kind="command",
+        contract_runtime=runtime,
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+    assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
+        ["uv", "run", "--no-sync", "python", "-m", "m2a.cli", "run"]
+    )
+    assert json.loads(agent.environment["ALK_SUBPROCESS_INPUT"]) == {
+        "mode": "temp_file",
+        "arg_index": 7,
+        "filename": "transcript.txt",
+    }
+
+    hostile_runtime = {
+        **runtime,
+        "command": ["{{input_file}}", "run"],
+    }
+    with pytest.raises(BundleAuthorError, match="runtime_command_template_launcher_forbidden"):
+        resolve_environment_plan(
+            source,
+            _job(connector="auto", metadata={"generic_harness_v1": True}),
+            contract_modality="chat",
+            contract_interface_kind="command",
+            contract_runtime=hostile_runtime,
+        )
+
+
 @pytest.mark.parametrize(
     "source_text",
     [
@@ -4097,6 +4480,102 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
     assert sealed_contract["runtime"]["interface"]["kind"] == "callable"
 
 
+def _graph_plan(
+    tmp_path: Path,
+    *,
+    modality: str = "chat",
+    runtime: dict | None = None,
+    kind: str = "callable",
+    agent="",
+):
+    source = tmp_path / "graph"
+    source.mkdir()
+    (source / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (source / "requirements.txt").write_text(
+        "langgraph\ncrewai==1.15.33\n", encoding="utf-8"
+    )
+    (source / "langgraph.json").write_text(
+        json.dumps({"graphs": {"Example": "./graph.py:graph"}}), encoding="utf-8"
+    )
+    if agent:
+        (source / "agent.py").write_text(agent, encoding="utf-8")
+    return resolve_environment_plan(
+        source,
+        _job(connector="auto"),
+        contract_runtime=runtime or {"language": "python"},
+        contract_interface_kind=kind,
+        contract_modality=modality,
+    )
+
+
+def test_a_graph_agent_with_no_command_has_its_spans_switched_on_once(
+    tmp_path: Path,
+) -> None:
+    plan = _graph_plan(tmp_path)
+    control = _control(plan)
+
+    assert "ALK_LANGGRAPH_ENTRYPOINT" in control.environment
+    assert {
+        k: control.environment.get(k) for k in _CALLBACK_SPAN_ENVIRONMENT
+    } == _CALLBACK_SPAN_ENVIRONMENT
+    assert control.build_commands.count(framework_instrumentation_command()) == 1
+    assert control.build_commands[-1] == framework_instrumentation_command()
+    # The observer that writes calls of its own stays off, and the tracer keeps what it watched.
+    assert "ALK_CREWAI_TOOL_TRACE" not in control.environment
+    assert not _observed_by_frameworks(plan.processes)
+
+
+def test_a_graph_bundle_tells_the_reader_to_join_its_spans_as_a_callback_bundle_s(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner
+    from fi.alk.harness.process_runtime import ProcessRuntimeProvider
+
+    plan = _graph_plan(tmp_path)
+    provider = object.__new__(ProcessRuntimeProvider)
+    provider._manifest = SimpleNamespace(
+        processes=list(plan.processes),
+        runtime=SimpleNamespace(control_service=plan.control_service),
+    )
+    provider._context = SimpleNamespace(
+        work_directory=tmp_path, dispatch_id="", job_id="job-1"
+    )
+
+    assert (
+        provider._control_metadata(0)["tool_spans_join"]
+        == call_runner.SPANS_INTO_AN_EMPTY_LIST
+    )
+
+
+def test_a_voice_graph_agent_gets_no_span_switch(tmp_path: Path) -> None:
+    plan = _graph_plan(tmp_path, modality="voice", agent="print('x')\n")
+
+    assert all(
+        "ALK_TOOL_SPANS_JOIN" not in (getattr(p, "environment", None) or {})
+        for p in plan.processes
+    )
+
+
+def test_a_graph_folder_s_agent_with_a_command_keeps_kit_devs_reading(
+    tmp_path: Path,
+) -> None:
+    plan = _graph_plan(
+        tmp_path,
+        kind="command",
+        agent="print('x')\n",
+        runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
+        },
+    )
+
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in _control(plan).environment
+    assert "ALK_TOOL_SPANS_JOIN" not in _control(plan).environment
+
+
 def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -4110,6 +4589,31 @@ def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:
             contract_modality="chat",
             contract_runtime={},
         )
+
+
+def test_a_langgraphjs_graph_is_not_a_python_graph(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _langgraph_entrypoint
+
+    def config(graphs: dict) -> None:
+        (tmp_path / "langgraph.json").write_text(
+            json.dumps({"node_version": "20", "graphs": graphs}), encoding="utf-8"
+        )
+
+    for declaration in (
+        "./src/react_agent/graph.ts:graph",
+        "./src/graph.mjs:graph",
+        "./src/graph.js:graph",
+    ):
+        config({"agent": declaration})
+        assert _langgraph_entrypoint(tmp_path) is None
+    config({"a": "./src/a.ts:graph", "b": "./src/b.ts:graph"})
+    assert _langgraph_entrypoint(tmp_path) is None
+    config({"a": "./a.py:graph", "b": "./src/b.ts:graph"})
+    with pytest.raises(BundleAuthorError, match="langgraph_graph_ambiguous"):
+        _langgraph_entrypoint(tmp_path)
+    config({"agent": "./graph.rb:graph"})
+    with pytest.raises(BundleAuthorError, match="langgraph_graph_invalid"):
+        _langgraph_entrypoint(tmp_path)
 
 
 def test_nested_script_runtime_uses_project_environment_without_agent_py(
@@ -6223,6 +6727,304 @@ def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
     assert reseal_scenarios(_authoring(tmp_path)) is None
 
 
+@pytest.mark.parametrize("authored", [False, True])
+def test_source_transport_reseals_generated_scenarios_in_current_archive(
+    tmp_path: Path, authored: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness import source_grounding
+
+    # The reseal is a release check, which holds an unjudged case; no judge runs offline.
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
+
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import read_folder, write_folder
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.studio import serialize_environment_snapshot
+
+    reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
+    snapshot = json.loads(serialize_environment_snapshot(reviewed))
+    generated = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "generate_scenarios",
+                "snapshot": snapshot,
+                "requested_count": 3,
+                "environment_requirements": {"task": "Track an order"},
+            }
+        ).encode()
+    )["result"]
+    pin = {
+        "id": reviewed.snapshot_id,
+        "digest": reviewed.snapshot_digest,
+        "schema_digest": reviewed.simulation_schema_digest,
+    }
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    inherited = read_folder(authoring, "one")
+    assert inherited is not None
+    write_folder(inherited, Catalogue(), authoring)
+    bundle = authoring / "environment-bundle"
+    previous = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto"),
+        authoring=authoring,
+        output=bundle,
+    )
+    assert "reviewed_source" not in previous.metadata
+    inherited_root = bundle / "scenarios" / "one"
+    inherited_before = {
+        path.relative_to(inherited_root).as_posix(): path.read_bytes()
+        for path in inherited_root.rglob("*")
+        if path.is_file()
+    }
+    old_archive = _workspace_archive(authoring)
+    natives = [
+        Scenario.model_validate(item["native"]) for item in generated["scenarios"]
+    ]
+    wording_args = {}
+    if authored:
+        from fi.alk.harness.source_grounding import semantic_source_digest
+        natives = [item.model_copy(update={"name": f"track_order_status_{index}", "instruction":"Ask about delivery of order 4821.", "use_case":"Track a delivery."}) for index,item in enumerate(natives)]
+        wording_args = {"source_task":"Track an order", "writer_proved":True}
+        (authoring/"proofs.json").write_text(json.dumps({item.scenario_key:{"holds":True,"ready":True,"solvable":True,"not_vacuous":True,"reviewed_source_digest":semantic_source_digest(item.fixture["reviewed_source"], item)} for item in natives}))
+    for native in natives:
+        write_folder(native, Catalogue(), authoring)
+        if not authored:
+            (authoring / "scenarios" / native.name / "setup.py").unlink()
+            (authoring / "scenarios" / native.name / "ready.py").unlink()
+    pin_body = json.dumps(pin, sort_keys=True, separators=(",", ":"))
+    (authoring / "reviewed-source.json").write_text(pin_body, encoding="utf-8")
+    native = natives[0]
+    archive = _workspace_archive(authoring)
+
+    response = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "reseal_scenarios",
+                "snapshot": snapshot,
+                "authoring_archive_base64": base64.b64encode(archive).decode(),
+                "mode": "existing_environment",
+                **wording_args,
+                "generated_scenario_keys": [item.scenario_key for item in natives],
+            }
+        ).encode()
+    )
+
+    assert response["ok"], response
+    result = response["result"]
+    assert result["reviewed_source"] == pin
+    assert result["bundle_digest"] != previous.digest
+    sealed = base64.b64decode(result["authoring_archive_base64"], validate=True)
+    with tarfile.open(fileobj=io.BytesIO(sealed), mode="r:gz") as contents:
+        names = contents.getnames()
+        manifest = json.load(contents.extractfile("environment-bundle/manifest.json"))
+        scenario = json.load(
+            contents.extractfile(f"environment-bundle/scenarios/{native.name}/scenario.json")
+        )
+        assert contents.extractfile(
+            f"environment-bundle/scenarios/{native.name}/setup.py"
+        ).read().startswith(b"def setup(world):")
+        assert contents.extractfile(
+            f"environment-bundle/scenarios/{native.name}/ready.py"
+        ).read().startswith(b"def ready(world):")
+        assert contents.extractfile(
+            "environment-bundle/reviewed-source.json"
+        ).read() == pin_body.encode()
+        archived_bodies = [
+            contents.extractfile(member).read()
+            for member in contents.getmembers()
+            if member.isfile()
+        ]
+    assert manifest["digest"] == result["bundle_digest"]
+    assert scenario["fixture"]["reviewed_source"] == native.fixture["reviewed_source"]
+    with tarfile.open(fileobj=io.BytesIO(sealed), mode="r:gz") as contents:
+        assert contents.extractfile("reviewed-source.json").read() == pin_body.encode()
+        future_save = tmp_path / "future-save"
+        contents.extractall(future_save)
+    assert reseal_scenarios(future_save) == result["bundle_digest"]
+    with tarfile.open(fileobj=io.BytesIO(sealed), mode="r:gz") as contents:
+        inherited_after = {
+            name.removeprefix("environment-bundle/scenarios/one/"): contents.extractfile(
+                name
+            ).read()
+            for name in contents.getnames()
+            if name.startswith("environment-bundle/scenarios/one/")
+            and contents.getmember(name).isfile()
+        }
+    assert inherited_after == inherited_before
+    assert "private_replacement_receipt" not in json.dumps(response)
+    assert "ORDER_GRADER_SECRET_9X" not in json.dumps(response)
+    assert "negative_control_output" not in json.dumps(response)
+    assert "Use this deliberately incorrect candidate response" not in json.dumps(response)
+    assert all(b"private_replacement_receipt" not in body for body in archived_bodies)
+    assert all(b"ORDER_GRADER_SECRET_9X" not in body for body in archived_bodies)
+    assert all(b"negative_control_output" not in body for body in archived_bodies)
+    assert all("reviewed-source-snapshot.json" not in name for name in names)
+
+    def reseal(candidate_snapshot, candidate_archive, keys=None):
+        return source_transport.execute_request(
+            json.dumps(
+                {
+                    "version": source_transport.REQUEST_VERSION,
+                    "operation": "reseal_scenarios",
+                    "snapshot": candidate_snapshot,
+                    "authoring_archive_base64": base64.b64encode(
+                        candidate_archive
+                    ).decode(),
+                    "mode": "existing_environment",
+                    **wording_args,
+                    "generated_scenario_keys": keys
+                    or [item.scenario_key for item in natives],
+                }
+            ).encode()
+        )
+
+    old = reseal(snapshot, old_archive)
+    assert old["error"]["code"] == "source_suite_invalid"
+
+    changed = _reviewed_order_knowledge("Thursday", infer_schema=True)
+    wrong_pin = reseal(
+        json.loads(serialize_environment_snapshot(changed)), archive
+    )
+    assert wrong_pin["error"]["code"] == "source_suite_invalid"
+
+    wrong_keys = reseal(snapshot, archive, [native.scenario_key])
+    assert wrong_keys["error"]["code"] == "source_suite_invalid"
+
+    inherited_path = authoring / "scenarios" / "one" / "scenario.json"
+    changed_inherited = json.loads(inherited_path.read_text(encoding="utf-8"))
+    changed_inherited["instruction"] = "Changed inherited task"
+    inherited_path.write_text(json.dumps(changed_inherited), encoding="utf-8")
+    changed = reseal(snapshot, _workspace_archive(authoring))
+    assert changed["error"]["code"] == "source_suite_invalid"
+    shutil.rmtree(authoring / "scenarios" / "one")
+    shutil.copytree(bundle / "scenarios" / "one", authoring / "scenarios" / "one")
+
+    shutil.rmtree(authoring / "scenarios" / "one")
+    dropped = reseal(snapshot, _workspace_archive(authoring))
+    assert dropped["error"]["code"] == "source_suite_invalid"
+    shutil.copytree(bundle / "scenarios" / "one", authoring / "scenarios" / "one")
+
+    forged = native.model_copy(update={"name": "forged", "scenario_key": "forged"})
+    write_folder(forged, Catalogue(), authoring)
+    forged_result = reseal(snapshot, _workspace_archive(authoring))
+    assert forged_result["error"]["code"] == "source_suite_invalid"
+    shutil.rmtree(authoring / "scenarios" / "forged")
+
+    prior_pin = {
+        "id": "source_snapshot_" + "a" * 16,
+        "digest": "sha256:" + "a" * 64,
+        "schema_digest": "sha256:" + "b" * 64,
+    }
+    prior = load_bundle_v2(bundle)
+    prior = prior.model_copy(
+        update={"metadata": {**prior.metadata, "reviewed_source": prior_pin}}
+    )
+    prior = prior.model_copy(update={"digest": seal_bundle_v2(prior)})
+    (bundle / "manifest.json").write_text(
+        json.dumps(prior.model_dump(mode="json")), encoding="utf-8"
+    )
+    replaced_pin = reseal(snapshot, _workspace_archive(authoring))
+    assert replaced_pin["ok"], replaced_pin
+    assert replaced_pin["result"]["reviewed_source"] == pin
+
+    shutil.rmtree(authoring / "scenarios" / natives[-1].name)
+    missing = reseal(snapshot, _workspace_archive(authoring))
+    assert missing["error"]["code"] == "source_suite_invalid"
+    write_folder(natives[-1], Catalogue(), authoring)
+
+    scenario_path = authoring / "scenarios" / native.name / "scenario.json"
+    unrelated_document = json.loads(scenario_path.read_text(encoding="utf-8"))
+    unrelated_document["instruction"] = "Book a flight to Paris."
+    scenario_path.write_text(json.dumps(unrelated_document), encoding="utf-8")
+    unrelated = reseal(snapshot, _workspace_archive(authoring))
+    assert unrelated["error"]["code"] == "source_suite_invalid"
+    write_folder(native, Catalogue(), authoring)
+
+    setup_path = authoring / "scenarios" / native.name / "setup.py"
+    setup_path.write_text("def setup(world):\n    world.delete_everything()\n")
+    tampered_script = reseal(snapshot, _workspace_archive(authoring))
+    assert tampered_script["error"]["code"] == "source_suite_invalid"
+    write_folder(native, Catalogue(), authoring)
+
+    manifest_path = bundle / "manifest.json"
+    tampered_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered_manifest["digest"] = "sha256:" + "0" * 64
+    manifest_path.write_text(json.dumps(tampered_manifest), encoding="utf-8")
+    tampered = reseal(snapshot, _workspace_archive(authoring))
+    assert tampered["error"]["code"] == "source_bundle_invalid"
+
+
+def test_source_transport_reseals_strict_reviewed_build_archive(tmp_path: Path) -> None:
+    from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.reviewed_build import PIN_FILE
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.studio import serialize_environment_snapshot
+
+    reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
+    snapshot = json.loads(serialize_environment_snapshot(reviewed))
+    generated = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "generate_scenarios",
+                "snapshot": snapshot,
+                "requested_count": 3,
+                "environment_requirements": {"task": "Track an order"},
+            }
+        ).encode()
+    )["result"]
+    pin = {
+        "id": reviewed.snapshot_id,
+        "digest": reviewed.snapshot_digest,
+        "schema_digest": reviewed.simulation_schema_digest,
+    }
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    shutil.rmtree(authoring / "scenarios")
+    natives = [
+        Scenario.model_validate(item["native"]) for item in generated["scenarios"]
+    ]
+    for native in natives:
+        write_folder(native, Catalogue(), authoring)
+    (authoring / PIN_FILE).write_text(json.dumps(pin), encoding="utf-8")
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", scenario_count=3),
+        authoring=authoring,
+        output=authoring / "environment-bundle",
+    )
+    response = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "reseal_scenarios",
+                "snapshot": snapshot,
+                "authoring_archive_base64": base64.b64encode(
+                    _workspace_archive(authoring)
+                ).decode(),
+                "mode": "reviewed_build",
+                "generated_scenario_keys": [item.scenario_key for item in natives],
+            }
+        ).encode()
+    )
+    assert response["ok"], response
+    assert response["result"]["reviewed_source"] == pin
+
+
 def _places(tmp_path: Path, *, ir_seed: bool, contract: bool = False):
     """A generic-harness world of places, built and sealed with an IR or SQLite seed."""
     from fi.alk.harness.source_model import LogicalType, SourceColumn, SourceTable
@@ -6874,11 +7676,11 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
             tmp_path,
             _job(connector="auto"),
             contract_modality="chat",
-            contract_interface_kind="command",
+            contract_interface_kind="websocket",
             contract_runtime={
                 **runtime,
                 "language": "node",
-                "interface": {"kind": "command", "protocol": "fi.alk"},
+                "interface": {"kind": "websocket", "protocol": "fi.alk"},
             },
         )
 
@@ -6898,8 +7700,7 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
             {},
             "lock_required",
         ),
-        # v1 is a single npm package: pnpm, yarn and workspaces are refused by name.
-        ({"packageManager": "pnpm@9.15.4"}, ["pnpm-lock.yaml"], {}, "layout_unsupported"),
+        # pnpm with pnpm-lock.yaml is supported; mismatched lockfiles, yarn, and bare workspace roots remain refused.
         ({"packageManager": "pnpm@9.15.4"}, ["package-lock.json"], {}, "layout_unsupported"),
         ({"packageManager": "yarn@4.5.0"}, ["yarn.lock"], {}, "layout_unsupported"),
         (
@@ -8096,8 +8897,15 @@ def test_subfolder_setup_py_lane_links_venv(tmp_path):
     assert agent.run_command[:5] == [*_STARTED, "agents/a"]
     assert ["ln", "-s", "../../.venv", "agents/a/.venv"] in agent.build_commands
 
+    # setup.py without an explicit Python version still creates and links a root .venv.
+    unpinned = _agent_of(_plan_for(source, "agents/a"))
+    assert ["ln", "-s", "../../.venv", "agents/a/.venv"] in unpinned.build_commands
+
     # A bare interpreter with no environment has nothing to link.
-    bare = _agent_of(_plan_for(source, "agents/a"))
+    bare_root = tmp_path / "bare"
+    bare_root.mkdir()
+    bare_source = _repo(bare_root, {"agents/a/agent.py": "x = 1\n"})
+    bare = _agent_of(_plan_for(bare_source, "agents/a"))
     assert not any(argv[:2] == ["ln", "-s"] for argv in bare.build_commands)
 
 
@@ -9289,6 +10097,85 @@ def test_langgraph_dev_runs_without_its_file_watcher_and_other_commands_are_kept
     assert server_command(["python", "agent.py"]) == ["python", "agent.py"]
 
 
+_LANGGRAPHJS_DEV = [
+    ["langgraphjs", "dev"],
+    ["npx", "@langchain/langgraph-cli", "dev"],
+    ["npx", "-y", "@langchain/langgraph-cli@1.9.0", "dev", "--no-browser"],
+    ["pnpm", "exec", "langgraphjs", "dev"],
+    ["pnpm", "dlx", "@langchain/langgraph-cli", "dev"],
+    ["yarn", "langgraphjs", "dev"],
+    ["./node_modules/.bin/langgraphjs", "dev", "--port", "3000"],
+]
+
+
+@pytest.mark.parametrize("command", _LANGGRAPHJS_DEV)
+def test_a_langgraphjs_dev_server_is_a_langgraph_server_without_watcher(command):
+    from fi.alk.harness.framework_servers import (
+        _is_langgraph_server_command,
+        server_command,
+        server_start_seconds,
+        serves_port_option,
+    )
+
+    assert _is_langgraph_server_command(command)
+    assert serves_port_option(command)
+    assert server_start_seconds(command, 180) == 600
+    assert server_command(command) == [*command, "--no-reload"]
+    assert server_command([*command, "--no-reload"]) == [*command, "--no-reload"]
+
+
+def test_only_a_langgraph_cli_dev_is_a_langgraph_server():
+    from fi.alk.harness.framework_servers import _is_langgraph_server_command
+
+    for command in (
+        ["langgraphjs", "up"],
+        ["npx", "@langchain/langgraph-cli", "build"],
+        ["npx", "@langchain/langgraph-cli-extra", "dev"],
+        ["npm", "run", "dev"],
+    ):
+        assert not _is_langgraph_server_command(command)
+
+
+def test_langgraphjs_dev_is_served_through_its_threads_and_runs_api(tmp_path: Path) -> None:
+    from fi.alk.harness.framework_servers import server_runtime
+
+    _node_package(tmp_path)
+    (tmp_path / "src" / "react_agent").mkdir(parents=True)
+    (tmp_path / "src" / "react_agent" / "graph.ts").write_text("export const graph = {};\n")
+    (tmp_path / "langgraph.json").write_text(
+        json.dumps(
+            {"node_version": "20", "graphs": {"agent": "./src/react_agent/graph.ts:graph"}}
+        ),
+        encoding="utf-8",
+    )
+    command = ["node", "node_modules/.bin/langgraphjs", "dev", "--no-browser"]
+    runtime = server_runtime(
+        tmp_path,
+        {"language": "node", "execution": "native", "workdir": ".", "command": command},
+    )
+
+    assert runtime is not None
+    assert runtime["command"] == [*command, "--port", "2024"]
+    interface = runtime["interface"]
+    assert interface["path"] == "/threads/{{langgraph_thread_id}}/runs/wait"
+    assert interface["health_path"] == "/ok"
+    assert interface["request_template"]["assistant_id"] == "agent"
+
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+    launched = " ".join(agent.run_command)
+    assert plan.packaging == "generated_node"
+    assert "node_modules/.bin/langgraphjs dev" in launched
+    assert "--no-reload" in launched
+    assert agent.fixed_port_consumable is True
+
+
 def test_a_langgraph_dependency_outside_the_source_is_never_its_project(tmp_path: Path) -> None:
     from fi.alk.harness.framework_servers import _dependency_project
 
@@ -9634,10 +10521,10 @@ def test_compose_node_control_service_requires_an_http_interface(tmp_path):
             source,
             _job(connector="auto"),
             contract_modality="chat",
-            contract_interface_kind="command",
+            contract_interface_kind="websocket",
             contract_runtime={
                 **runtime,
-                "interface": {"kind": "command", "protocol": "fi.alk"},
+                "interface": {"kind": "websocket", "protocol": "fi.alk"},
             },
         )
     plan = resolve_environment_plan(
@@ -10371,3 +11258,101 @@ def test_a_node_options_value_with_v1_options_still_seals(tmp_path, channel):
     sealed = _seal_node(tmp_path, files, ["node", "server.js"], runtime=runtime)
     control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
     assert control.environment["NODE_OPTIONS"] == value
+
+
+_STORE_URL = "postgresql://app:app@postgres:5432/app"
+
+
+# What reaches the agent for each way a Compose file sets a database address, with a value saved
+# under the name and without. Only an address written out (its login may be interpolated) becomes
+# the world's. "missing" is the plan's own refusal.
+@pytest.mark.parametrize(
+    "written, unsaved, saved",
+    [
+        pytest.param(_STORE_URL, "world", "world", id="written-out"),
+        pytest.param(
+            "postgresql://app:${PGPASS:-app}@postgres:5432/app", "world", "world", id="login-interpolated"
+        ),
+        pytest.param(f"${{DATABASE_URL:-{_STORE_URL}}}", _STORE_URL, "saved", id="default"),
+        pytest.param(f"${{DATABASE_URL-{_STORE_URL}}}", _STORE_URL, "saved", id="default-if-unset"),
+        pytest.param("${DATABASE_URL}", "missing", "saved", id="bare"),
+        pytest.param("${DATABASE_URL:?set it}", "missing", "saved", id="required"),
+    ],
+)
+def test_the_database_address_an_agent_gets_by_how_its_compose_file_sets_it(
+    tmp_path: Path, written: str, unsaved: str, saved: str
+) -> None:
+    import test_process_runtime as spawning
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (source / "requirements.txt").write_text("", encoding="utf-8")
+    (source / "Dockerfile").write_text(
+        'FROM python:3.12\nCOPY . .\nCMD ["python","agent.py"]\n', encoding="utf-8"
+    )
+    (source / "compose.yaml").write_text(
+        "services:\n  postgres:\n    image: postgres:16\n  agent:\n    build: .\n"
+        '    command: ["python","agent.py"]\n    environment:\n'
+        f'      DATABASE_URL: "{written}"\n    depends_on: [postgres]\n',
+        encoding="utf-8",
+    )
+    runtime = {
+        "language": "python",
+        "execution": "compose",
+        "compose_file": "compose.yaml",
+        "service": "agent",
+        "required_environment": {"agent": ["DATABASE_URL"]},
+        "interface": {"kind": "http", "port": 8080},
+    }
+
+    def reaches(values: dict[str, str]) -> str:
+        job = _job(
+            connector="auto", with_secrets=bool(values), secret_aliases=tuple(values)
+        )
+        try:
+            plan = resolve_environment_plan(
+                source,
+                job,
+                contract_modality="chat",
+                contract_interface_kind="http",
+                contract_runtime=runtime,
+            )
+        except BundleAuthorError as exc:
+            assert str(exc).startswith("target_runtime_configuration_missing: agent:DATABASE_URL")
+            return "missing"
+        agent = next(process for process in plan.processes if process.name == "agent")
+        got = spawning._spawned_environment(agent, tmp_path / str(len(values)), values)
+        value = got["DATABASE_URL"]
+        return "world" if value == "postgresql://localhost:15432/w0" else value
+
+    assert reaches({}) == unsaved
+    assert reaches({"DATABASE_URL": "saved"}) == saved
+
+
+@pytest.mark.parametrize("values", [{}, {"LEDGER_URL": "https://ledger.example.com"}], ids=["unsaved", "saved"])
+def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_saved(
+    tmp_path: Path, values: dict[str, str]
+) -> None:
+    import test_process_runtime as spawning
+
+    runtime = {
+        **_NATIVE_HTTP_RUNTIME,
+        "tool_service": {
+            "command": ["python", "tools_server.py", "--port", "8090"],
+            "port": 8090,
+            "url_environment": "LEDGER_URL",
+        },
+    }
+    plan = resolve_environment_plan(
+        _tools_server_source(tmp_path / "source"),
+        _job(connector="auto", with_secrets=bool(values), secret_aliases=tuple(values)),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+
+    got = spawning._spawned_environment(agent, tmp_path, values)
+
+    assert got["LEDGER_URL"] == "http://localhost:15101"

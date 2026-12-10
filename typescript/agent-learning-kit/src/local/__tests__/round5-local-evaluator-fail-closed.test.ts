@@ -209,7 +209,7 @@ describe('HybridEvaluator non-heuristic capture routes with offline stubs', () =
         expect(modelReads).toBe(1);
         expect(evaluate).toHaveBeenCalledTimes(1);
         expect(evaluate).toHaveBeenCalledWith('coherence', { response: ['first response'] }, { modelName: 'offline-first-model' });
-        expect(result.results).toBe(cloudResult);
+        expect(result.results).toMatchObject({ ...cloudResult, status: 'completed', reasonCode: 'EVALUATION_COMPLETED' });
         expect(result.executedCloud).toEqual(['coherence']);
         expect(result.errors).toEqual([]);
     });
@@ -227,7 +227,8 @@ describe('HybridEvaluator non-heuristic capture routes with offline stubs', () =
 
     it('R5-LE16 preserves omitted backend configs and the cloud default model', async () => {
         const judge = jest.fn().mockResolvedValue(judgment);
-        const evaluate = jest.fn().mockResolvedValue({ eval_results: [] });
+        // A cloud result with no status and no rows is incomplete, so return one row.
+        const evaluate = jest.fn().mockResolvedValue({ eval_results: [{ name: 'coherence', output: 1, runtime: 0 }] });
         const local = new HybridEvaluator({ localLLM: { judge } as unknown as OllamaLLM, offlineMode: true });
         const cloud = new HybridEvaluator({ cloudEvaluator: { evaluate } as unknown as Evaluator });
         expect((await local.evaluate('coherence', [{ response: 'text' }])).errors).toEqual([]);
@@ -251,7 +252,8 @@ describe('HybridEvaluator non-heuristic capture routes with offline stubs', () =
     });
 
     it('R5-LE18 converts a captured record field with the SDK-owned ordinary object tag', async () => {
-        const evaluate = jest.fn().mockResolvedValue({ eval_results: [] });
+        // A cloud result with no status and no rows is incomplete, so return one row.
+        const evaluate = jest.fn().mockResolvedValue({ eval_results: [{ name: 'coherence', output: 1, runtime: 0 }] });
         const hybrid = new HybridEvaluator({ cloudEvaluator: { evaluate } as unknown as Evaluator });
         const result = await hybrid.evaluate('coherence', [{ response: { nested: 'text' } }]);
         expect(result.errors).toEqual([]);

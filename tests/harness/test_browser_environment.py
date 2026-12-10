@@ -126,9 +126,51 @@ def test_each_site_must_be_one_the_egress_allows():
     failure = _problem(metadata).failure
     assert failure.code == BROWSER_SITE_NOT_IN_EGRESS
     assert failure.details == {"sites": ["pay.other.com"]}
-    assert failure.message == "The run's egress doesn't allow these browser sites: pay.other.com."
-    metadata["browser_allowed_sites"] = ["shop.example.com", "example.com", "*.docs.example.com"]
-    assert allowed_sites(metadata) == ("shop.example.com", "example.com", "*.docs.example.com")
+    assert (
+        failure.message
+        == "The run's egress doesn't allow these browser sites: pay.other.com."
+    )
+    metadata["browser_allowed_sites"] = [
+        "shop.example.com",
+        "pypi.org",
+        "*.docs.example.com",
+    ]
+    assert allowed_sites(metadata) == (
+        "shop.example.com",
+        "pypi.org",
+        "*.docs.example.com",
+    )
+
+
+@pytest.mark.parametrize(
+    ("site", "egress", "covered"),
+    [
+        # The platform tidies a host out of the egress list when a wildcard there covers it.
+        ("auth.example.com", ["*.example.com"], True),
+        ("a.b.example.com", ["*.example.com"], True),
+        # A wildcard is not the name itself, and a name is not the hosts under it.
+        ("example.com", ["*.example.com"], False),
+        ("shop.example.com", ["example.com"], False),
+        # A wildcard site needs a wildcard at or above it.
+        ("*.example.com", ["*.example.com"], True),
+        ("*.docs.example.com", ["*.example.com"], True),
+        ("*.example.com", ["example.com"], False),
+        ("*.example.com", ["*.docs.example.com"], False),
+        ("*.example.com", ["*.ample.com"], False),
+        # An entry is read in one form: case and a trailing dot change nothing, and an empty one covers nothing.
+        ("*.example.com", ["*.Example.com."], True),
+        ("shop.example.com", ["SHOP.example.com."], True),
+        ("*.example.com", ["", "*.", "  "], False),
+    ],
+)
+def test_a_site_is_in_the_egress_when_an_entry_there_covers_it_as_the_firewall_reads_one(
+    site, egress, covered
+):
+    metadata = {"browser_allowed_sites": [site], "egress_allowed_hosts": egress}
+    if covered:
+        assert allowed_sites(metadata) == (site,)
+    else:
+        assert _problem(metadata).failure.details == {"sites": [site]}
 
 
 def test_a_long_list_outside_the_egress_keeps_the_message_short_and_the_details_whole():
@@ -305,6 +347,7 @@ def _hosted(workspace: Path, metadata: dict) -> HostedChatRuntime:
     runtime._nudge = None
     runtime._from_platform = False
     runtime._last_progress, runtime._idle_turns, runtime._opened_with = None, 0, None
+    runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: ((workspace / "contract.json").is_file(), False)
     runtime._after_saved = lambda: None
     runtime.handled = []
@@ -341,3 +384,62 @@ def test_the_hosted_check_needs_only_the_jobs_metadata(tmp_path):
     runtime.job = {"scenario_count": 2, "metadata": {}}
     assert asyncio.run(runtime._carry_on()) is False
     assert _failure(tmp_path)["code"] == BROWSER_ENVIRONMENT_REQUIRED
+
+
+def test_simulated_sites_are_exempt_from_egress_and_valid_without_live_sites():
+    metadata = {
+        "simulated_sites": [{"host": "app.taskly.test", "capability": "site", "version": "1.0"}],
+        "egress_allowed_hosts": [],
+    }
+    assert allowed_sites(metadata) == ("app.taskly.test",)
+    assert job_failure(metadata) is None
+    assert environment_failure(AgentContract.model_validate(_BROWSER), metadata) is None
+
+
+def test_simulated_sites_with_live_sites_still_enforces_egress_on_live_hosts():
+    valid = {
+        "browser_allowed_sites": ["docs.example.com"],
+        "simulated_sites": [{"host": "app.taskly.test", "capability": "site"}],
+        "egress_allowed_hosts": ["docs.example.com"],
+    }
+    assert allowed_sites(valid) == ("docs.example.com", "app.taskly.test")
+
+    # Even if a simulated host is also named in browser_allowed_sites, it is exempt from egress,
+    # while a live host outside egress is still refused.
+    bad_live = {
+        "browser_allowed_sites": ["app.taskly.test", "outside.example.org"],
+        "simulated_sites": [{"host": "app.taskly.test", "capability": "site"}],
+        "egress_allowed_hosts": ["docs.example.com"],
+    }
+    failure = _problem(bad_live).failure
+    assert failure.code == BROWSER_SITE_NOT_IN_EGRESS
+    assert failure.details == {"sites": ["outside.example.org"]}
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        {"host": "localhost"},
+        {"host": "*.taskly.test"},
+        {"host": "https://app.taskly.test"},
+        {"host": "github.com"},
+        "github.com",
+        {"host": "app.taskly.dev"},
+        {"host": "127.0.0.1"},
+    ],
+)
+def test_malformed_simulated_site_host_is_refused(bad_entry):
+    failure = _problem({"simulated_sites": [bad_entry]}).failure
+    assert failure.code == BROWSER_SITES_INVALID
+    assert failure.details == {"reason": "not_a_host_name", "positions": [0]}
+
+
+def test_real_domain_in_simulated_sites_cannot_bypass_egress():
+    failure = _problem(
+        {
+            "simulated_sites": ["github.com"],
+            "egress_allowed_hosts": [],
+        }
+    ).failure
+    assert failure.code == BROWSER_SITES_INVALID
+    assert failure.details == {"reason": "not_a_host_name", "positions": [0]}

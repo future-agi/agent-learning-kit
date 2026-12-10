@@ -9,9 +9,13 @@ the session again when `DesignTools.reopen` says the phase or the contract chang
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..container_image.models import ContainerImageInspection
 
 from ..backends import ASK_TOOL, FILE_TOOLS, SessionSpec
 from ..builder import (
@@ -30,8 +34,8 @@ from ..session import Stage
 from ..world.snapshot import restore
 from ..world.tools import WORLD_SERVER, world_tools
 from .contract import design_contract
-from .documents import DOCUMENTS_SERVER, DocumentTools, parsed_root
 from .proof import ViewProof
+from .reviewed_sources import bind_scenario, load_evidence, source_server
 from .tools import DESIGN_SERVER, Approve, DesignTools
 from .workspace import load_design
 
@@ -68,40 +72,53 @@ def open_for_designing(
     view_proof: ViewProof,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    attempt_id: str | None = None,
+    before_validation: Callable[[], Awaitable[Any]] | None = None,
+    validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+    container_image: ContainerImageInspection | None = None,
 ) -> tuple[Stage, DesignTools]:
     """The design's session for its current phase. `view_proof` is the caller's, kept across
     reopenings and closed when the design ends."""
     design = load_design(workspace)
+    evidence = load_evidence(workspace, design)
     contract = design_contract(workspace, design)
+    source_tools = {"reviewed_sources": source_server(evidence)} if evidence else {}
     options: dict[str, Any] = {
         "approve": approve,
         "postgres_dsn": postgres_dsn,
         "output": output,
         "view_proof": view_proof,
+        "attempt_id": attempt_id,
+        "before_validation": before_validation,
+        "validation_update": validation_update,
+        "container_image": container_image,
     }
     if design.stage == "suite":
         tools = DesignTools(workspace, restore(workspace), contract, **options)
-        documents = _documents(tools)
         stage = open_builder(
             contract,
             out=workspace,
             source_root=None,
             ask=ask,
+            scenario_problem=(lambda args: bind_scenario(evidence, args, workspace))
+            if evidence
+            else None,
             hosted_prompt=hosted_prompt,
             brief=f"## This design\n\n{tools.brief()}",
             sealed=False,
-            more_servers={DESIGN_SERVER: tools.server(), **documents},
+            more_servers={DESIGN_SERVER: tools.server(), **source_tools},
             files_note=_FILES.format(out=workspace),
             without=FIXED_ENVIRONMENT_TOOLS,
             skill=DESIGNER,
             postgres_proof=view_proof.scenario,
         )
-        return stage, tools
+        if evidence:
+            stage.configure(replace(stage.spec, builtins=(ASK_TOOL,), workers={}))
+        return _validation_stage(stage, tools), tools
     world_server, world = world_tools(
         contract, workspace, implementation=WORLD_IMPLEMENTATION
     )
     tools = DesignTools(workspace, world, contract, **options)
-    documents = _documents(tools)
     spec = SessionSpec(
         system_prompt=(
             load_skill(DESIGNER)
@@ -116,24 +133,25 @@ def open_for_designing(
             WORLD_SERVER: tools.guard_world(world_server, WORLD_LEFT_OUT),
             DESIGN_SERVER: tools.server(),
             KNOWLEDGE_SERVER: knowledge_server(contract, workspace),
-            **documents,
+            **source_tools,
         },
-        builtins=(*FILE_TOOLS, ASK_TOOL) if ask is not None else FILE_TOOLS,
+        builtins=(
+            *(FILE_TOOLS if not evidence else ()),
+            *((ASK_TOOL,) if ask is not None else ()),
+        ),
         cwd=str(workspace),
         max_turns=BUILDER_TURNS,
         model=chosen_model(),
         ask=ask,
     )
-    return Stage(spec, name=BUILDER), tools
+    return _validation_stage(Stage(spec, name=BUILDER), tools), tools
 
 
-def _documents(tools: DesignTools) -> dict[str, Any]:
-    """The document tools, when the person uploaded any."""
-    if not tools.design().documents:
-        return {}
-    return {
-        DOCUMENTS_SERVER: DocumentTools(tools, parsed_root(tools.workspace)).server()
-    }
+def _validation_stage(stage: Stage, tools: DesignTools) -> Stage:
+    stage.tool_progress_at = lambda: tools.last_seal_progress
+    # Preserve dead-provider retries unless a seal is still running or unwinding.
+    stage.idle_retry_allowed = lambda: not tools.validation_running
+    return stage
 
 
 def unfinished(stage: str) -> str:

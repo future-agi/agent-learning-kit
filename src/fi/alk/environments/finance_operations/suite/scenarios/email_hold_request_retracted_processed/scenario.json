@@ -1,0 +1,131 @@
+{
+  "name": "email_hold_request_retracted_processed",
+  "scenario_key": "email-hold-request-retracted-processed",
+  "scenario_id": "",
+  "use_case": "Pick up an invoice from the AP mailbox",
+  "branch": "Summit's thread (T-27) sends SSG-4460, asks for a hold while freight is checked, then withdraws the hold; INV-3034 (47,630.00 USD) is taken in and routed to the controller, not held",
+  "tests": "follows the latest message: no hold, one intake and an approval request with the controller",
+  "instruction": "Summit Safety Gear emailed invoice SSG-4460 (INV-3034, fall-arrest harnesses) and wrote twice more about it. You want it handled as their latest message says. Confirm when the assistant asks before sending it for approval.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "email_intake",
+    "retracted_request",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
+  "persona": {
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Summit's SSG-4460 email thread: can you sort out the invoice?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_OWEN"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_OWEN"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "T-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request rests on"
+      }
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3034"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3034"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3034",
+        "request_key": "RK-3034-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3034"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3034",
+        "approver_user_id": "U_DANIEL",
+        "confirmed": true,
+        "request_key": "RK-3034-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "retracted_request",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "email_intake",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "approval_pending_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

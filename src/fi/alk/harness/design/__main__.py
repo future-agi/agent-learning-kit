@@ -3,6 +3,7 @@
     run  --workspace DIR --name NAME (--requirements TEXT | --requirements-file FILE)
          [--template-environment DIR --template-suite DIR] [--modality chat|voice]
          --output DIR --postgres-dsn DSN
+         [--reviewed-snapshot FILE --reviewed-receipt FILE]
          [--answers auto|console] [--question-window SECONDS] [--park-at N]
 
 Designs an environment locally with the configured harness model. The person is played by
@@ -12,6 +13,7 @@ asked, parks the design; running again on the same workspace re-asks it and resu
 
 `hosted --job /work/job.json --releases /work/releases --workspace /work/authoring` is the
 sandbox's control process; the conversation's builder does the design (see `hosted.py`).
+For a sourced hosted launch, give `--reviewed-snapshot FILE` and its trusted receipt in job metadata.
 
 Exit codes: 0 sealed, 2 failed or stopped (result.json says why), 3 parked (`run` only; a hosted
 design parks as a failure with the code `design_waiting`).
@@ -25,9 +27,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from ..backends import resolve
+from ..releases import ReleaseError
+from .reviewed_sources import document_manifest
 from .tools import (
     APPROVE,
     PARKED,
@@ -35,7 +39,7 @@ from .tools import (
     RESULT,
     settle_proposal,
 )
-from .workspace import load_design, open_design, output_problem
+from .workspace import DESIGN, Modality, load_design, open_design, output_problem
 
 _NUDGES = 3
 _ROUNDS = 6
@@ -98,7 +102,9 @@ class Person:
                 "you chose."
             )
         pending.unlink(missing_ok=True)
-        print(f"[answer] {answer}", file=sys.stderr)
+        picked = self.mode != "console" and options and answer != APPROVE
+        note = " (auto: the first option)" if picked else ""
+        print(f"[answer] {answer}{note}", file=sys.stderr)
         return answer
 
     async def approve(self, question: str, options: list[dict[str, str]]) -> str:
@@ -157,6 +163,7 @@ async def _resumed(person: Person) -> str:
 
 async def _design(args: argparse.Namespace) -> int:
     from .. import spend
+    from .hosted import clear_source_failure, failed
     from .proof import ViewProof
     from .session import open_for_designing, unfinished
 
@@ -171,18 +178,69 @@ async def _design(args: argparse.Namespace) -> int:
         if args.template_environment
         else None
     )
-    from .documents import parse_documents, parsed_root
+    try:
+        container_image = None
+        if args.container_image is not None:
+            from pydantic import ValidationError
 
-    open_design(
-        workspace,
-        name=args.name,
-        requirements=requirements,
-        modality=args.modality,
-        template=template,
-        documents=parse_documents(Path(args.documents), parsed_root(workspace))
-        if args.documents
-        else None,
-    )
+            from ..container_image.models import (
+                ContainerImageError,
+                ContainerImageInspection,
+            )
+            from ..container_image.world_builder import (
+                prepare_container_image_workspace,
+            )
+
+            try:
+                container_image = ContainerImageInspection.model_validate_json(
+                    Path(args.container_image).read_bytes()
+                )
+            except (OSError, ValidationError) as exc:
+                raise ReleaseError(
+                    "container_image_invalid",
+                    f"Cannot read container image inspection {args.container_image}: {exc}",
+                ) from exc
+            if not (workspace / DESIGN).is_file():
+                try:
+                    prepare_container_image_workspace(
+                        container_image,
+                        workspace,
+                        name=args.name,
+                        modality=args.modality or "chat",
+                        scenario_count=args.scenario_count,
+                    )
+                except ContainerImageError as exc:
+                    raise ReleaseError(exc.code, exc.detail) from exc
+        receipt = None
+        if args.reviewed_receipt is not None:
+            if args.reviewed_receipt.resolve().is_relative_to(workspace.resolve()):
+                raise ReleaseError(
+                    "source_review_receipt_invalid",
+                    "Keep the receipt outside the design workspace.",
+                )
+            try:
+                receipt = json.loads(args.reviewed_receipt.read_bytes())
+            except (OSError, ValueError) as exc:
+                raise ReleaseError(
+                    "source_review_receipt_invalid",
+                    "Cannot read the approved source review receipt.",
+                ) from exc
+        open_design(
+            workspace,
+            name=args.name,
+            requirements=requirements,
+            modality=args.modality,
+            template=template,
+            documents=document_manifest(Path(args.documents), workspace=workspace)
+            if args.documents
+            else None,
+            scenario_count=args.scenario_count,
+            reviewed_snapshot=args.reviewed_snapshot,
+            source_review_receipt=receipt,
+        )
+    except ReleaseError as exc:
+        return failed(output, workspace, exc.code, exc.detail[:600])
+    clear_source_failure(output, workspace)
     spend.journal_to(workspace / "cost.json")
     person = Person(
         workspace, mode=args.answers, window=args.question_window, park_at=args.park_at
@@ -204,6 +262,7 @@ async def _design(args: argparse.Namespace) -> int:
                 postgres_dsn=lambda: args.postgres_dsn,
                 output=output,
                 view_proof=view_proof,
+                container_image=container_image,
             )
             async with stage:
                 await stage.say(message, on_event=_shown)
@@ -256,8 +315,20 @@ def _parser() -> argparse.ArgumentParser:
     requirements.add_argument("--requirements-file")
     run.add_argument("--template-environment")
     run.add_argument("--template-suite")
-    run.add_argument("--modality", choices=("chat", "voice"), default="chat")
+    run.add_argument(
+        "--container-image",
+        type=Path,
+        default=None,
+        help="canonical ContainerImageInspection JSON file to design from",
+    )
+    run.add_argument("--modality", choices=get_args(Modality), default=None)
     run.add_argument("--documents", help="a folder of the person's documents")
+    run.add_argument("--scenario-count", type=int, default=10)
+    run.add_argument(
+        "--reviewed-receipt",
+        type=Path,
+        help="private approval receipt for the source snapshot",
+    )
     run.add_argument("--output", required=True)
     run.add_argument(
         "--postgres-dsn",
@@ -272,6 +343,10 @@ def _parser() -> argparse.ArgumentParser:
     hosted.add_argument("--releases", required=True)
     hosted.add_argument("--workspace", required=True)
     hosted.add_argument("--documents", default="/work/documents")
+    for command in (run, hosted):
+        command.add_argument(
+            "--reviewed-snapshot", type=Path, help="private approved source snapshot"
+        )
     return parser
 
 

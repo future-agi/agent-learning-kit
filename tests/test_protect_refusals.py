@@ -156,3 +156,17 @@ def test_failing_check_still_fails(server):
     assert result["failed_rule"] == ["toxicity"]
     assert result["reasons"] == ["rude"]
     assert result["refusals"] == []
+
+
+def test_a_protect_flash_400_is_sent_once(server):
+    server["status"], server["body"] = 400, {"status": False, "message": "bad input"}
+
+    result = Protect().protect(
+        "Hello, have a pleasant day.", use_flash=True, timeout=20000
+    )
+
+    assert server["hits"] == 1
+    assert result["status"] == "failed"
+    assert result["refusals"] == [
+        {"rule": "ProtectFlash", "status_code": 400, "code": "rejected", "reason": None}
+    ]

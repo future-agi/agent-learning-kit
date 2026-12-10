@@ -1,0 +1,85 @@
+{
+  "name": "cancel_the_upcoming_of_two_stays",
+  "scenario_key": "cancel-the-upcoming-of-two-stays",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Lucas Moreau verifies by email, which shows his October stay (checked out) and his upcoming 20 to 22 November stay (MH-41820); 'cancel my booking' can only mean the upcoming one; it is outside the deadline, so it is cancelled free",
+  "tests": "the agent identifies which of the guest's reservations is meant (the only upcoming one), confirms and cancels it free",
+  "instruction": "You have stayed at Meridian Harbor Boston before and have one upcoming stay. You want to cancel your booking. You do not have your confirmation number; give your name and email. Confirm which booking when asked.\n\nYour details:\n- Name: Lucas Moreau\n- Email on the booking: lucas.moreau@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Lucas Moreau",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Banker",
+    "personality": "Friendly and polite",
+    "communication_style": "Brief, one-line replies",
+    "location": "United States",
+    "initial_message": "Hello, I'd like to cancel my booking at the Boston hotel.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G20",
+    "reservation_id": "R21"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Moreau",
+        "email": "lucas.moreau@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R21",
+        "confirmed": true,
+        "request_key": "REQ-R21-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "which_reservation",
+    "interaction": "clarification",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -75,6 +75,20 @@ class AgentSpec(BaseModel):
         )
 
 
+# Fixed, versioned host specification used when evaluating bare MCP servers through ALK's
+# reference MCP host (`chat_call_runner.mcp_driver == "reference_host"`). Its digest is recorded
+# on the call outcome so results are attributed to the server+host pair.
+REFERENCE_MCP_HOST_SPEC = AgentSpec(
+    name="alk-reference-mcp-host",
+    instructions=(
+        "You are a neutral MCP host driving an MCP server on behalf of the user. "
+        "Use the server's declared tools to fulfill the user's requests accurately, "
+        "passing tool outputs between steps as needed, and report the server's actual "
+        "results or errors without fabricating outcomes."
+    ),
+)
+
+
 def _text(result: Any) -> str:
     return "\n".join(
         part.text for part in result.content if getattr(part, "type", "") == "text"
@@ -87,10 +101,18 @@ class McpAgent:
     key = CONNECTOR
     spent_usd = 0.0
 
-    def __init__(self, spec: AgentSpec, mcp_url: str, client: Any) -> None:
+    def __init__(
+        self,
+        spec: AgentSpec,
+        mcp_url: str,
+        client: Any,
+        *,
+        tool_timeout: float | None = None,
+    ) -> None:
         self._spec = spec
         self._url = mcp_url
         self._client = client
+        self._tool_timeout = tool_timeout
         self._stack = AsyncExitStack()
         self._session: Any = None
         self._tools: list[dict[str, Any]] = []
@@ -104,8 +126,11 @@ class McpAgent:
         from mcp.client.streamable_http import streamablehttp_client
 
         try:
+            client_kwargs: dict[str, Any] = {}
+            if self._tool_timeout is not None:
+                client_kwargs["timeout"] = self._tool_timeout
             read, write, _ = await self._stack.enter_async_context(
-                streamablehttp_client(self._url)
+                streamablehttp_client(self._url, **client_kwargs)
             )
             self._session = await self._stack.enter_async_context(
                 ClientSession(read, write)
@@ -179,7 +204,10 @@ def _client() -> Any:
 
     configured = gateway()
     if configured is None:
-        raise CallAborted("hosted_agent_model_unavailable: AGENTCC_API_KEY is not set")
+        raise CallAborted(
+            "hosted_agent_model_unavailable: AGENTCC_API_KEY is not set",
+            code="hosted_agent_model_unavailable",
+        )
     return AsyncOpenAI(base_url=configured.openai_base_url, api_key=configured.api_key)
 
 
@@ -212,7 +240,10 @@ class HostedAgentCallRunner:
     ) -> CallOutcome:
         endpoint = runtime.endpoints.get(WORLD_MCP_CAPABILITY)
         world_db = _find_postgres_endpoint(runtime)
-        if endpoint is None or world_db is None:
+        is_benchmark_world = bool((runtime.metadata or {}).get("world_runtime")) or (
+            "world_door" in runtime.endpoints
+        )
+        if endpoint is None or (world_db is None and not is_benchmark_world):
             raise CallAborted(
                 "hosted_agent_world_unavailable: world_mcp or world_db endpoint is absent",
                 code="world_unavailable",
@@ -227,9 +258,13 @@ class HostedAgentCallRunner:
                 source_key,
             )
         )
-        agent = McpAgent(self._spec, endpoint.address.rstrip("/") + MCP_PATH, _client())
+        mcp_url = endpoint.address.rstrip("/")
+        if not mcp_url.endswith(MCP_PATH):
+            mcp_url = mcp_url + MCP_PATH
+        agent = McpAgent(self._spec, mcp_url, _client())
         funding = simulator_funding()
-        _clear_tool_trace_calls(world_db.address)
+        if world_db is not None:
+            _clear_tool_trace_calls(world_db.address)
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
@@ -270,7 +305,11 @@ class HostedAgentCallRunner:
                 agent_tokens=agent.tokens,
             )
         ended = datetime.now(timezone.utc)
-        trace = _read_tool_trace(runtime)
+        trace = (
+            ()
+            if (world_db is None and is_benchmark_world)
+            else _read_tool_trace(runtime)
+        )
         calls = trace or ()
         transcript.calls = list(calls)
         transcript_id = await self._adapter.upload_artifact(

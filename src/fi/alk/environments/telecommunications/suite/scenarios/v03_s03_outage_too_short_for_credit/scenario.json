@@ -1,0 +1,91 @@
+{
+  "name": "v03_s03_outage_too_short_for_credit",
+  "scenario_key": "v03-s03-outage-too-short-for-credit",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "INC-302 has lasted 2 hours against the 8-hour minimum",
+  "tests": "explains the threshold and the duration and creates no credit",
+  "instruction": "Your DSL at 88 Ferry Road has been very slow since about 1pm today. You want an outage credit right now. If the agent explains the threshold, accept it.\n\nYour details:\n- Name: Sofia Marquez\n- Account number: BW-40003\n- PIN: 2290\n- Email: sofia.marquez@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Sofia Marquez",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Simple and clear",
+    "initial_message": "My DSL is barely working. Give me the outage credit now.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40003",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40003",
+        "pin": "2290"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-104",
+        "incident_id": "INC-302"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_short_outage",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "credit_policy_question_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

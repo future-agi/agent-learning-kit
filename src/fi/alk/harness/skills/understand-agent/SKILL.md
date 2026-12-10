@@ -69,7 +69,13 @@ Find, in roughly this order:
    tell its calls apart. Every worker tool is also in `tools`. When the app runs a worker as a
    service of its own (its own process, which the coordinator reaches over the network), set
    `process` to the name of that process in the environment; leave it empty for a worker that runs
-   inside the app's one process.
+   inside the app's one process. Also record each worker's own prompt lines in `prompt_from` (or
+   `instructions` if built dynamically), its `parent` worker `id` when nested under another worker,
+   and `transitions` naming downstream workers it hands off to. Keep the root coordinator in
+   `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
+   handoff or crew members with no separate coordinator prompt, put each member in `workers` with
+   its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
+   repeated slice with its `worker_id`).
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
@@ -140,7 +146,8 @@ Find, in roughly this order:
    told them and graded against them, and its prompt is where most of them live. Prompts are
    often kept away from the main agent file, so search the whole source for a long instructions
    string before concluding there are none. Name where the whole prompt is written in
-   `system_prompt_from`, every part it is assembled from: it is copied into the contract as written,
+   `system_prompt_from`, every part it is assembled from (giving each part a short `label` when
+   the prompt is a multi-step chain): it is copied into the contract as written,
    and every later stage decides what the agent should do from it. If the prompt is built or
    fetched at run time and has no lines to name, quote it in `system_prompt_excerpt`; the save
    asks once whether lines can be named. A quote is word for word from the prompt, a sentence or
@@ -167,8 +174,23 @@ Find, in roughly this order:
      browser and a list of sites. It takes its task in words and answers in words, so it is run as
      a chat agent is: record how it is reached (its endpoint, its runtime) exactly as for chat.
    - **computer_use** if it carries out that work through a screen instead: it reads pixels and
-     moves a mouse and keyboard, through a computer-use tool or a desktop library. This stops the
-     build as not supported.
+     moves a mouse and keyboard, through a computer-use tool or a desktop library (Anthropic/OpenAI/
+     Gemini computer use, pyautogui, e2b-desktop, xdotool). It runs in a Linux desktop environment
+     (screen, mouse/keyboard, local files, and headed browser) and takes its task in words, so
+     record how it is reached (its endpoint, its runtime) exactly as for chat.
+
+   **When the agent uses a browser or desktop, fill `surface`.** List every site the agent operates
+   on (simulated by default under `.test`, or `mode: "live"` only for an explicit public allowlisted
+   host), any desktop apps it uses, and any `collateral_kinds` (download, upload, workspace_file,
+   auth). Leave `surface` out for voice and chat agents. Example:
+   ```json
+   "surface": {
+     "sites": [{"name": "portal", "purpose": "Order admin portal", "host": "portal.acme.test",
+                "mode": "simulated", "key_flows": ["approve_order", "refund_order"]}],
+     "desktop_apps": [],
+     "collateral_kinds": ["upload", "download"]
+   }
+   ```
    - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
      Firecrawl and the like). This stops the build as not supported.
 
@@ -268,6 +290,38 @@ Find, in roughly this order:
    Agents SDK's `@function_tool` (imported from `agents`) turns the def into a `FunctionTool`.
    Record that one as `unreachable`, but still fill in `module` and `callable` with the def's own
    name: the kit can't call it, but watches it when it knows where it is, and records its calls.
+   A tool a library builds at runtime is not that exception: LangChain's
+   `SQLDatabaseToolkit(db=..., llm=...).get_tools()` returns `BaseTool` objects the kit calls
+   through their invoke method. Record each as `construct`, with `factory` set to the expression that
+   builds the toolkit and picks that tool, for example
+   `SQLDatabaseToolkit(db=db, llm=llm).get_tools()[0]`.
+
+   A class the agent builds in its entrypoint needs the same: a LiveKit `Agent` constructed as
+   `IntakeAgent(state, client, context)` after the entrypoint looks up the caller and starts a
+   session with its tools service. Leaving `factory` empty gives the kit nothing to build it
+   with, and the contract is turned back. Write `factory` as the entrypoint's own steps up to
+   that constructor, without the room, the media or the session, ending in a `return`; `await`
+   is allowed and each name it uses is imported in it (its imports run when the tool is loaded). Where the entrypoint reads the caller
+   from the job's metadata, use the fallback it uses on a console run. For example:
+
+       import os
+       from agent.agent import resolve_lead
+       from agent.state import IntakeState
+       from agent.tools_client import ToolsClient
+       client = ToolsClient(os.environ.get("TOOLS_API_URL", "http://localhost:18092"), session_id="episode",
+                            timeout=float(os.environ.get("TOOLS_TIMEOUT_SECONDS", "5")))
+       lead = await resolve_lead(client, os.environ.get("DEMO_LEAD_PHONE", "+16145550118"))
+       started = await client.call("start_call", lead_id=lead["lead_id"], room_name="")
+       state = IntakeState(lead_id=lead["lead_id"], phone=lead["phone"], session_id=started["session_id"],
+                           call_id=started["call_id"])
+       return IntakeAgent(state, client, {"agent_name": "Avery", "company": "Alderway Insurance Services"})
+
+   It runs once per episode, and every tool of that class is called on what it returns. When the
+   tools read `ctx.userdata` and the entrypoint gives its session a userdata it builds (a
+   calendar, a client), return the pair: `return FrontDeskAgent(timezone="UTC"), Userdata(cal=cal)`.
+   A class built with no arguments, or only the session's userdata, needs no factory. Any service
+   these steps or the tools call (the tools API) must run in the environment, so record it as the
+   dependency it is.
 
    Record each entry's effect: "read" when the code only reads (a lookup, a search, a list),
    "write" when it creates, changes or deletes anything. Leave it empty only when you cannot tell;
@@ -301,6 +355,25 @@ Find, in roughly this order:
    startable but the simulator cannot honestly claim to have exercised it. When the ingress is
    HTTP, the runtime command must start the long-running web or API server the source documents
    for it, never a terminal REPL that reads a console.
+
+   **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
+   one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
+   `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set
+   `conversational: false` if it processes a single input task per run:
+   - **File-argument CLI** (e.g. argparse or click taking a file path like `python -m m2a.cli run <file>`):
+     put `"{{input_file}}"` as the exact argv element where the file path goes and set
+     `command_input: {"mode": "temp_file", "filename": "transcript.txt"}` (using the extension the
+     CLI expects). ALK writes each turn's input to a private per-turn temp file, passes its path,
+     and cleans it up afterward.
+   - **Argv-prompt CLI** (e.g. `python agent.py --prompt <text>`): put `"{{new_message_content}}"`
+     as the exact argv element and set `command_input: {"mode": "argv"}`. When the CLI accepts
+     `--`, put `"--"` before `"{{new_message_content}}"` so messages starting with `-` (e.g.
+     `--help`, `-x`) are not parsed as CLI flags.
+   - **Plain-stdin CLI** (reads raw text from `sys.stdin`): set `command_input: {"mode": "stdin_text"}`
+     with a literal `command`.
+   - **ALK JSON stdin / `ALK_USER_MESSAGE` CLI**: omit `command_input` (defaults to `{"mode": "stdin_json"}`).
+   Never use `kind: "command"` for an interactive `input()` REPL, and never embed placeholders
+   inside a flag string (`--file={{input_file}}`) or in `command[0]`.
 
    **A LangGraph app comes first.** Before choosing a command or an HTTP interface, look for a
    `langgraph.json` that names a graph. When the requirements the app installs have no
@@ -383,9 +456,24 @@ Find, in roughly this order:
     or provider is made only of letters, digits and . _ : / @ -, so a name with a space in it
     can't be recorded; leave `model` out then.
 
-    Leave `model` out when the name is only set at run time: an environment variable with no
-    default in the code, or a value fetched from elsewhere. Where the code gives an environment
-    variable a default, record the default.
+    When the code reads the model from an environment variable, the customer's run uses whatever
+    they set it to, so give the variable's name as `setting` and cite the line the code reads it
+    on, in any language and through any helper (`os.getenv("OPENAI_MODEL", "gpt-4o")`,
+    `process.env.OPENAI_MODEL ?? "gpt-4o"` in TypeScript, `os.Getenv("OPENAI_MODEL")` in Go,
+    `${OPENAI_MODEL:-gpt-4o}` in configuration). For a call wrapped over several lines, cite the
+    line the call starts on; when the variable's name is held in a constant (`MODEL_VAR =
+    "OPENAI_MODEL"`), cite the line the constant is written on. Give as `name` the default written
+    for that setting (`gpt-4o` here),
+    and no `name` when it has none; never a model named elsewhere on the line. A word that a Python
+    call only shows to people, given as `metavar=`, is not a setting. For
+    `p.add_argument("--model", metavar="MODEL", default="gpt-4o")`, give `gpt-4o` as `name` and no
+    `setting`. A setting is the
+    variable's name exactly as the code writes it, in capitals, digits and _, and it names a model
+    (MODEL, DEPLOYMENT or LLM in it); a setting read beside the model, such as a region or a
+    temperature, is not where the model comes from. Never give a credential's variable (a name
+    with a word ending in KEY, TOKEN, SECRET, PASSWORD, PASS, PWD, AUTH, CREDENTIAL, URL, URI or
+    DSN, such as API_KEY or APITOKEN) as the setting, nor its default as the name. Leave `model`
+    out when the name is fetched from elsewhere at run time.
 
 ## A repository may not hold one agent
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-learning-kit"
-version = "0.3.8"
+version = "0.3.7"
 description = "Unified Future AGI SDK for agent learning workflows."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -55,7 +55,8 @@ dependencies = [
   "opentelemetry-sdk>=1.39.1,<2",
   "optuna>=3.6.1",
   "pandas>=2.0.0",
-  "pydantic>=2.0,<3",
+  # 2.11+: ConfigDict(serialize_by_alias=True) in bindings.py; JsonValue (2.5+) and SkipJsonSchema (2.2+)
+  "pydantic>=2.11,<3",
   "python-dotenv>=1.0.0",
   "pyyaml>=6.0",
   "requests>=2.32.5,<3",
@@ -101,6 +102,10 @@ a2a = [
   "a2a-sdk[http-server]>=1.1.0",         # verified latest stable on PyPI 2026-06-11; http-server extra powers the loopback peer
 ]
 nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
+# Trainer plug-ins (fi.alk.trainer_adapters), pinned to the versions the adapters were written against.
+trainer-trl = ["trl==1.19.0", "datasets>=3"]
+trainer-verl = ["verl==0.9.0"]
+trainer-tinker = ["tinker-cookbook==0.8.0"]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc
@@ -118,7 +123,7 @@ harness-stores = [
 # What a design job parses uploaded documents with, in a sandboxed child process: both pure Python.
 # DOCX is read with the standard library, which avoids python-docx's compiled lxml.
 documents = [
-  "pypdf>=6.21,<7",                      # verified latest stable on PyPI 2026-10-23 (6.21.2, BSD)
+  "pypdf>=7.0.1,<8",
   "openpyxl>=3.1.5,<4",                  # verified latest stable on PyPI 2026-10-23 (3.1.5, MIT)
 ]
 # Tracing instrumentors the hosted image installs, declared so uv.lock pins them with everything
@@ -128,6 +133,7 @@ hosted-tracing = [
   "traceai-claude-agent-sdk>=0.1.1",
 ]
 feedback = ["chromadb>=0.4.0"]
+environment-inputs = ["pypdf>=7.0.1,<8"]
 notebook = [
   "ipykernel>=6",                        # kernel for examples/agent_learning_sdk_demo.ipynb
   "nbformat>=5",
@@ -146,6 +152,7 @@ all = [
   "chromadb>=0.4.0",
   "livekit-agents[cartesia,deepgram,openai,silero,google]>=1.8.3,<2",
   "livekit-plugins-elevenlabs>=1.8.3,<2",
+  "pypdf>=7.0.1,<8",
   "sentence-transformers>=5.2.3,<6",
   "torch>=2.10.0,<3",
   "transformers>=5.2.0,<6",

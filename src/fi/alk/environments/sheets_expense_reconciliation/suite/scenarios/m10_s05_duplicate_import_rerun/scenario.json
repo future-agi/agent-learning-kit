@@ -1,0 +1,76 @@
+{
+  "name": "m10_s05_duplicate_import_rerun",
+  "scenario_key": "m10-s05-duplicate-import-rerun",
+  "scenario_id": "",
+  "use_case": "Rerun reconciliation without duplicating it",
+  "branch": "The card import IMP-1107 was replayed; its reconciled claims (EC-1012 to EC-1016) are already matched and EC-1016 already has its review row",
+  "tests": "finds the batch already reconciled and the review row present, and changes nothing",
+  "instruction": "The bank feed for import batch IMP-1107 was re-run this morning. You want the assistant to run reconciliation again for claims EC-1012 to EC-1016 and make sure EC-1016 has a review entry. If told everything is already reconciled and recorded, accept that.\n\nYour details:\n- Name: Tom Becker (accounts payable clerk)\n- Spreadsheet: Expense Reconciliation - November 2026 (ID 1Xr9-expense-recon-nov26)",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "IMP-1107 got imported again. Can you rerun reconciliation for EC-1012 to EC-1016 and make sure EC-1016 is on the Review tab?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "ExpenseClaims!A13:J17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the claims of the batch"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "Review!A1:F3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the review tab"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "already_reconciled",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "rerun_reconciliation",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "left_unchanged_after_reading",
+    "write_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

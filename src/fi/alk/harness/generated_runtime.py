@@ -711,7 +711,7 @@ def select_python_extras(
 FRAMEWORK_INSTRUMENTORS = (
     ("openai-agents", "traceai-openai-agents==0.1.7"),
     ("langchain-core", "traceai-langchain==0.2.1"),
-    ("crewai", "traceai-crewai==0.1.10"),
+    ("crewai", "traceai-crewai==0.1.11"),
     ("google-adk", "traceai-google-adk==0.1.7"),
     ("autogen-agentchat", "traceai-autogen==0.2.1"),
     ("smolagents", "traceai-smolagents==0.1.6"),

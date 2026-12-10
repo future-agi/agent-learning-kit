@@ -20,9 +20,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import secrets
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 
 from ...source_model import is_harness_table
 from ...world_door import WORLD_ROLE_SESSION
@@ -244,6 +247,21 @@ class PostgresStore(ContainerStore):
         if (held := getattr(self, "_held", None)) is not None:
             return self._read_held(held, statement, params)
         return self._read(self.dsn(), statement, params, WORLD_ROLE_SESSION)
+
+    def table_as_world(self, name: str) -> list[dict[str, Any]]:
+        """``table`` as the agent's tools' own role, under the world's row security: a handler's read."""
+        with self._world_reader() as connection:
+            return self._select_ordered(connection, name)
+
+    def tables_as_world(self) -> list[str]:
+        """The world's tables as the agent's tools' own role sees them: a handler's ``collections``."""
+        with self._world_reader() as connection:
+            return self._tables(connection)
+
+    def _world_reader(self) -> Any:
+        return _psycopg().connect(
+            self.dsn(), autocommit=True, options=f"{WORLD_ROLE_SESSION} -c default_transaction_read_only=on"
+        )
 
     def _reader_address(self) -> str:
         return getattr(self, "_reader_dsn", None) or self.dsn()
@@ -533,16 +551,127 @@ class PostgresStore(ContainerStore):
                     "rolled back and the world is not reused"
                 )
 
+    def _database_name_and_maintenance_dsn(self) -> tuple[str, str]:
+        """Return ``(db_name, maintenance_dsn)`` pointing at the ``postgres`` maintenance database."""
+        raw_dsn = getattr(self, "_admin_dsn", None) or self.dsn()
+        parsed = urlsplit(raw_dsn)
+        db_name = (parsed.path or "").lstrip("/") or "postgres"
+        maint = urlunsplit((parsed.scheme, parsed.netloc, "/postgres", parsed.query, parsed.fragment))
+        return db_name, maint
+
+    @staticmethod
+    def _validate_db_ident(name: str) -> str:
+        cleaned = str(name or "").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", cleaned):
+            raise ValueError(f"invalid Postgres database identifier: {name!r}")
+        return cleaned
+
+    def _terminate_backends(self, connection: Any, db_name: str) -> None:
+        connection.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = %s AND pid <> pg_backend_pid()",
+            (db_name,),
+        )
+
+    def freeze_template(self, *, name_prefix: str = "alk_tpl_") -> Snapshot:
+        """Create an O(1) Postgres CoW template database snapshot (``CREATE DATABASE ... WITH TEMPLATE``).
+
+        Falls back to standard row-based ``freeze()`` if ``CREATEDB`` privileges are unavailable.
+        """
+        db_name, maint_dsn = self._database_name_and_maintenance_dsn()
+        tpl_name = self._validate_db_ident(f"{name_prefix}{secrets.token_hex(6)}")
+        sql = _psycopg().sql
+        try:
+            with _psycopg().connect(maint_dsn, autocommit=True) as conn:
+                self._terminate_backends(conn, db_name)
+                conn.execute(
+                    sql.SQL("CREATE DATABASE {} WITH TEMPLATE {}").format(
+                        sql.Identifier(tpl_name), sql.Identifier(db_name)
+                    )
+                )
+            return Snapshot(template_db=tpl_name)
+        except _psycopg().Error:
+            return self.freeze()
+
+    def restore_from_template(self, template_db: str) -> None:
+        """Atomic, permission-safe O(1) CoW restore of this store's database from a frozen Postgres template.
+
+        Clones into a staging database first (``ALLOW_CONNECTIONS false`` + ``REVOKE ALL FROM PUBLIC``)
+        so a failed ``CREATE DATABASE`` never leaves the active world database missing, then atomically
+        drops the active DB ``WITH (FORCE)`` and renames the staging clone into place.
+        """
+        tpl_name = self._validate_db_ident(template_db)
+        db_name, maint_dsn = self._database_name_and_maintenance_dsn()
+        staging_name = self._validate_db_ident(f"alk_stage_{secrets.token_hex(6)}")
+        sql = _psycopg().sql
+        with _psycopg().connect(maint_dsn, autocommit=True) as conn:
+            self._terminate_backends(conn, tpl_name)
+            conn.execute(
+                sql.SQL("CREATE DATABASE {} WITH TEMPLATE {} ALLOW_CONNECTIONS false").format(
+                    sql.Identifier(staging_name), sql.Identifier(tpl_name)
+                )
+            )
+            try:
+                conn.execute(
+                    sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(staging_name))
+                )
+                self._terminate_backends(conn, db_name)
+                conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
+                conn.execute(
+                    sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
+                        sql.Identifier(staging_name), sql.Identifier(db_name)
+                    )
+                )
+                conn.execute(
+                    sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(sql.Identifier(db_name))
+                )
+            except BaseException:
+                try:
+                    conn.execute(
+                        sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(staging_name))
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+
+    def clone_from_template(self, template_db: str, target_db: str | None = None) -> tuple[str, str]:
+        """Fork a brand-new isolated Postgres database from ``template_db`` in O(1); returns ``(db_name, dsn)``."""
+        tpl_name = self._validate_db_ident(template_db)
+        clone_name = self._validate_db_ident(target_db or f"alk_fork_{secrets.token_hex(6)}")
+        raw_dsn = getattr(self, "_admin_dsn", None) or self.dsn()
+        _, maint_dsn = self._database_name_and_maintenance_dsn()
+        sql = _psycopg().sql
+        with _psycopg().connect(maint_dsn, autocommit=True) as conn:
+            self._terminate_backends(conn, tpl_name)
+            conn.execute(
+                sql.SQL("CREATE DATABASE {} WITH TEMPLATE {}").format(
+                    sql.Identifier(clone_name), sql.Identifier(tpl_name)
+                )
+            )
+        parsed = urlsplit(raw_dsn)
+        clone_dsn = urlunsplit((parsed.scheme, parsed.netloc, f"/{clone_name}", parsed.query, parsed.fragment))
+        return clone_name, clone_dsn
+
+    def drop_template(self, template_db: str) -> None:
+        """Drop a previously created template or forked Postgres database."""
+        tpl_name = self._validate_db_ident(template_db)
+        _, maint_dsn = self._database_name_and_maintenance_dsn()
+        sql = _psycopg().sql
+        with _psycopg().connect(maint_dsn, autocommit=True) as conn:
+            self._terminate_backends(conn, tpl_name)
+            conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(tpl_name)))
+
     def restore(self, snapshot: Snapshot) -> None:
         """Put the data back exactly as the snapshot found it.
 
-        Foreign keys are suspended for the duration rather than the rows being sorted into
-        dependency order: the snapshot was taken from a consistent database, so what goes back
-        is consistent by construction, and ordering it would be solving a problem we do not
-        have. Counters are set last, so the next scenario's first insert gets the id the first
-        scenario's did.
+        Uses O(1) Postgres template DB cloning when ``snapshot.template_db`` is present and admin
+        restore is active; otherwise restores rows/counters transactionally with foreign keys
+        suspended.
         """
         try:
+            if snapshot.template_db and not getattr(self, "_restore_as_role", False):
+                self.restore_from_template(snapshot.template_db)
+                return
             if getattr(self, "_restore_as_role", False):
                 self._restore_as_role_itself(snapshot)
             else:

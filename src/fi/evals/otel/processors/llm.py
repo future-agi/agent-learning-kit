@@ -10,6 +10,7 @@ import logging
 import json
 
 from .base import BaseSpanProcessor, OTEL_AVAILABLE
+from ..content_policy import compile_patterns, message_text, redact_and_truncate
 from ..conventions import (
     GenAIAttributes,
     normalize_system_name,
@@ -105,13 +106,7 @@ class LLMSpanProcessor(BaseSpanProcessor):
 
     def _compile_redact_patterns(self) -> None:
         """Compile redaction regex patterns."""
-        import re
-        self._compiled_patterns = []
-        for pattern in self._redact_patterns:
-            try:
-                self._compiled_patterns.append(re.compile(pattern))
-            except Exception as e:
-                logger.warning(f"Invalid redact pattern '{pattern}': {e}")
+        self._compiled_patterns = compile_patterns(self._redact_patterns)
 
     def should_process(self, span: ReadableSpan) -> bool:
         """Check if this span should be processed as an LLM span."""
@@ -395,7 +390,7 @@ class LLMSpanProcessor(BaseSpanProcessor):
                 if isinstance(messages, list) and content is None:
                     # Concatenate message contents
                     content = "\n".join(
-                        str(m.get("content", ""))
+                        str(message_text(m.get("content", "")))
                         for m in messages
                         if isinstance(m, dict)
                     )
@@ -403,7 +398,7 @@ class LLMSpanProcessor(BaseSpanProcessor):
         if content is None:
             return None
 
-        content = str(content)
+        content = str(message_text(content))
         return self._process_content(content)
 
     def _extract_completion(self, attrs: Dict[str, Any]) -> Optional[str]:
@@ -443,20 +438,27 @@ class LLMSpanProcessor(BaseSpanProcessor):
         if content is None:
             return None
 
-        content = str(content)
+        content = str(message_text(content))
         return self._process_content(content)
 
-    def _process_content(self, content: str) -> str:
-        """Process content: truncate and redact."""
-        # Truncate
-        if len(content) > self._max_content_length:
-            content = content[:self._max_content_length] + "... [truncated]"
+    def _process_content(self, content: str) -> Optional[str]:
+        """Process content: redact, then truncate; None if redaction fails or leaves nothing.
 
-        # Redact patterns
-        for pattern in self._compiled_patterns:
-            content = pattern.sub("[REDACTED]", content)
-
-        return content
+        Content is omitted unless max_content_length is a positive integer.
+        """
+        limit = self._max_content_length
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            logger.warning("max_content_length is not a positive integer, content omitted")
+            return None
+        suffix = "... [truncated]"
+        try:
+            text = redact_and_truncate(content, self._compiled_patterns, limit, suffix)
+        except Exception as e:
+            logger.warning(f"Content redaction failed, content omitted: {type(e).__name__}")
+            return None
+        if not text or text == suffix:
+            return None
+        return text
 
 
 __all__ = ["LLMSpanProcessor"]

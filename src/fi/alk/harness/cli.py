@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 import time
 import uuid
@@ -27,6 +29,17 @@ from .build import open_stage as build_stage
 from .build import opening as build_opening
 from .build import require_buildable
 from .agent_type_check import EXIT_REFUSED, failure_message
+from .container_image import (
+    ContainerImageError,
+    ContainerRuntime,
+    inspect_container_image,
+    prepare_container_image_workspace,
+    prove_container_world,
+    seal_container_world,
+)
+from .container_image.models import validate_release_name
+from .container_image.probe import LocalFixtureProbeRunner
+from .releases import ReleaseError
 from .chat import open_conversation
 from .config import (
     artifact_dir,
@@ -79,6 +92,7 @@ def _render(event: Event) -> None:
     else:
         print(f"\n{line}", flush=True)
 
+
 _AUTO_EVENT_SINK: Any = None
 
 
@@ -86,6 +100,8 @@ def _render_observable(event: Event) -> None:
     _render(event)
     if _AUTO_EVENT_SINK is not None:
         _AUTO_EVENT_SINK(event)
+
+
 _AUTHORING_CLIENT: Any = None
 
 
@@ -135,7 +151,10 @@ async def _drain_authoring_commands(stage) -> None:
             await client.emit(
                 "turn_completed",
                 invocation_id=message_id,
-                payload={"command_message_id": command["message_id"], "outcome": "success"},
+                payload={
+                    "command_message_id": command["message_id"],
+                    "outcome": "success",
+                },
                 acknowledge_through=sequence,
             )
         except Exception as exc:  # noqa: BLE001 - report the active-stage failure to the UI.
@@ -152,9 +171,13 @@ async def _drain_authoring_commands(stage) -> None:
             await client.emit(
                 "turn_completed",
                 invocation_id=message_id,
-                payload={"command_message_id": command["message_id"], "outcome": "failed"},
+                payload={
+                    "command_message_id": command["message_id"],
+                    "outcome": "failed",
+                },
                 acknowledge_through=sequence,
             )
+
 
 async def _prompt(question: str) -> str:
     return (await asyncio.to_thread(input, question)).strip()
@@ -281,7 +304,9 @@ def after_world(source_root: Any, destination: Path, contract: Any) -> Any:
     this same internal bundle; the source repository is never a special runtime path after it."""
     from .bundle import export_session_bundle
 
-    return export_session_bundle(source_root, destination, name=f"{contract.agent}-environment")
+    return export_session_bundle(
+        source_root, destination, name=f"{contract.agent}-environment"
+    )
 
 
 def _report_failure_file(output: Path) -> None:
@@ -325,8 +350,9 @@ async def _understand(args: argparse.Namespace) -> int:
         stage,
         opening(source) + _guidance(args),
         interactive=args.interactive,
-        until=lambda: load(destination) is not None
-        or (destination / FAILURE_FILE).is_file(),
+        until=lambda: (
+            load(destination) is not None or (destination / FAILURE_FILE).is_file()
+        ),
         nudge=SUBMIT_REMINDER,
     )
 
@@ -399,6 +425,7 @@ async def _build(args: argparse.Namespace) -> int:
     source_root = _source_root(destination, args.path or "")
     external_runtime = bool(getattr(args, "external_runtime", False))
     from .build import uses_native_runtime
+
     native_runtime = uses_native_runtime(contract, source_root)
     try:
         require_buildable(
@@ -436,6 +463,9 @@ async def _build(args: argparse.Namespace) -> int:
         external_runtime=external_runtime,
         native_runtime=native_runtime,
     )
+    if reviewed := getattr(args, "reviewed", None):
+        stage.spec.servers.update(reviewed.tool_servers())
+        stage.spec.system_prompt += reviewed.brief()
     deferred_runtime = bool(getattr(args, "skip_source_provision", False))
     await _converse(
         stage,
@@ -487,7 +517,9 @@ async def _build(args: argparse.Namespace) -> int:
     from .bundle import BundleError
 
     try:
-        bundle_path, bundle = await asyncio.to_thread(after_world, source_root, destination, contract)
+        bundle_path, bundle = await asyncio.to_thread(
+            after_world, source_root, destination, contract
+        )
     except BundleError as failed:
         print(f"Cannot seal the environment bundle: {failed}", file=sys.stderr)
         return 1
@@ -583,6 +615,7 @@ async def _scenarios(args: argparse.Namespace) -> int:
     # change one scenario is not asking for a different number of them.
     existing = len(load_written(destination))
     wanted = args.count or existing or 10
+    reviewed = getattr(args, "reviewed", None)
 
     print(
         f"agent: {contract.agent}  "
@@ -596,12 +629,24 @@ async def _scenarios(args: argparse.Namespace) -> int:
         out=destination,
         wanted=wanted,
         ask=permission_gate(_ask_operator) if args.interactive else None,
+        reviewed=reviewed,
     )
+
+    def complete() -> bool:
+        written = load_written(destination)
+        if reviewed is None:
+            return bool(written)
+        try:
+            reviewed.check_complete(written, destination)
+        except ReleaseError:
+            return False
+        return True
+
     await _converse(
         stage,
         scenario_opening(contract, wanted, existing) + _guidance(args),
         interactive=args.interactive,
-        until=lambda: bool(load_written(destination)),
+        until=complete,
         nudge=(
             "Nothing was saved: you finished without calling save_scenarios. Submit anything "
             "still unsubmitted, then call save_scenarios."
@@ -612,6 +657,8 @@ async def _scenarios(args: argparse.Namespace) -> int:
     if not written:
         print("\nNo scenarios were saved.", file=sys.stderr)
         return 1
+    if reviewed is not None:
+        reviewed.check_complete(written, destination)
     print(f"\nscenarios: {len(written)} in {destination / 'scenarios.json'}")
     print(f"spent:     ${stage.spent_usd:.4f}")
     return 0
@@ -754,6 +801,7 @@ async def _simulate(args: argparse.Namespace) -> int:
                 name=platform.display_run_name(args.name),
                 run_test_id=platform.remembered(destination),
                 modality=contract.modality or "text",
+                agent_definition_id=platform.remembered_agent(destination),
             )
             call_ids = {
                 scenario.name: call_id
@@ -962,6 +1010,114 @@ def _write_adjustment_status(
         stream.flush()
 
 
+def _local_host_runtime_limits() -> tuple[int, int]:
+    """Return ``(cpu_units, memory_mb)`` for the local host so ``alk harness auto --certified``
+    does not clamp an 8-vCPU / 32 GiB host to Pydantic's 1 vCPU / 512 MiB default."""
+    cpus = max(2, int(os.cpu_count() or 2))
+    mem_mb: int | None = None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_mb = int(line.split()[1]) // 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            mem_mb = None
+    if mem_mb is None:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                mem_mb = (pages * page_size) // (1024 * 1024)
+        except (AttributeError, OSError, ValueError):
+            mem_mb = None
+    return cpus, max(4096, int(mem_mb or 8192))
+
+
+def _slug_simulated_site_host(raw_host: str, fallback_name: str = "") -> str:
+    """Derive a valid reserved-TLD ``*.test`` simulated host from a real host or name."""
+    host_only = raw_host.strip().lower()
+    if "://" in host_only:
+        host_only = host_only.split("://", 1)[1]
+    host_only = host_only.split("/", 1)[0].split(":", 1)[0].strip(".")
+    source = host_only or fallback_name.strip().lower() or "app"
+    # Keep up to 3 clean DNS labels + .test
+    parts = [re.sub(r"[^a-z0-9-]+", "-", seg).strip("-") for seg in source.split(".")]
+    parts = [p for p in parts if p]
+    if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+        parts = parts[:-1]
+    if not parts:
+        parts = ["app"]
+    slug = "-".join(parts[:2])[:50].strip("-") or "app"
+    return f"{slug}.test"
+
+
+def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
+    """Enable local browser/desktop surface metadata + non-.test site aliases for local
+    ``--certified`` runs once ``understand`` saves ``contract.json``."""
+    from .job import ExecutionMode
+
+    if getattr(job, "execution", None) is not ExecutionMode.LOCAL:
+        return
+    meta = getattr(job, "metadata", None)
+    if not isinstance(meta, dict) or meta.get("generic_harness_v1") is not True:
+        return
+    from .contract import how_it_runs
+    from .releases import ReleaseError, validate_site_host
+    from .understand import load as load_contract
+
+    try:
+        contract = load_contract(destination)
+    except (OSError, ValueError):
+        return
+    if contract is None:
+        return
+    needs = tuple(how_it_runs(contract).needs or ())
+    changed = False
+    if "browser" in needs and meta.get("browser_local_world") is not False:
+        if not meta.get("browser_local_world"):
+            meta["browser_local_world"] = True
+            changed = True
+    if "desktop" in needs and meta.get("desktop_environment") is not False:
+        if not meta.get("desktop_environment") and shutil.which("Xvfb"):
+            meta["desktop_environment"] = {
+                "enabled": True,
+                "width": 1280,
+                "height": 800,
+                "local_world": True,
+                "record_video": True,
+            }
+            changed = True
+    surface = getattr(contract, "surface", None)
+    sites = getattr(surface, "sites", None) or ()
+    aliases = dict(meta.get("site_host_aliases") or {})
+    for site in sites:
+        if getattr(site, "mode", None) != "simulated":
+            continue
+        raw_host = str(getattr(site, "host", "") or "").strip()
+        if not raw_host:
+            continue
+        bare_host = raw_host.split("://")[-1].split("/", 1)[0].split(":", 1)[0].lower()
+        if not bare_host or "*" in bare_host or bare_host in {"localhost", "127.0.0.1", "::1"}:
+            continue
+        try:
+            validate_site_host(bare_host)
+        except ReleaseError:
+            target_host = _slug_simulated_site_host(
+                bare_host, str(getattr(site, "name", "") or "")
+            )
+            if bare_host not in aliases:
+                aliases[bare_host] = target_host
+                changed = True
+    if aliases:
+        meta["site_host_aliases"] = aliases
+    if changed:
+        (destination / "job.json").write_text(
+            job.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -977,10 +1133,95 @@ async def _auto(args: argparse.Namespace) -> int:
         if args.out
         else artifact_dir(new_id(name))
     )
+    if getattr(args, "certified", False) and getattr(args, "job", None) is None:
+        from fi.simulate.runtime.spec import RuntimeRequirements, SecretRef
+
+        from .executor import HarnessExecutor
+        from .job import (
+            AgentConnection,
+            ExecutionMode,
+            HarnessJob,
+            HarnessStage,
+            RepositorySource,
+            SandboxSecurityPolicy,
+            SourceKind,
+        )
+
+        secret_names = list(
+            dict.fromkeys(
+                [
+                    *(getattr(args, "secret_env", None) or []),
+                    *_declared_connection_env_names(source),
+                ]
+            )
+        )
+        secret_refs = {
+            alias: SecretRef(manager="env", key=alias, purpose="target_provider")
+            for alias in secret_names
+        }
+        agent_config: dict[str, Any] = {}
+        if getattr(args, "target_model", None):
+            agent_config["target_model"] = str(args.target_model)
+        egress_hosts = [
+            str(host).strip()
+            for host in (getattr(args, "egress_host", None) or [])
+            if str(host).strip()
+        ]
+        metadata: dict[str, Any] = {
+            "agent_name": name,
+            "source_kind": args.kind,
+            "environment_value_names": secret_names,
+            "generic_harness_v1": True,
+        }
+        if getattr(args, "browser_local_world", False):
+            metadata["browser_local_world"] = True
+        if getattr(args, "desktop_environment", False):
+            metadata["desktop_environment"] = {
+                "enabled": True,
+                "width": 1280,
+                "height": 800,
+                "local_world": True,
+                "record_video": True,
+            }
+        host_cpus, host_mem_mb = _local_host_runtime_limits()
+        certified_job = HarnessJob(
+            job_id=destination.name,
+            run_id=destination.name,
+            execution=ExecutionMode.LOCAL,
+            source=RepositorySource(
+                kind=SourceKind.LOCAL_REPOSITORY, local_path=str(source)
+            ),
+            agent=AgentConnection(
+                connector="auto",
+                config=agent_config,
+                secret_refs=secret_refs,
+            ),
+            scenario_count=args.count,
+            runtime=RuntimeRequirements(
+                parallelism=max(1, int(getattr(args, "parallelism", 1) or 1)),
+                cpu_units=host_cpus,
+                memory_mb=host_mem_mb,
+            ),
+            security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
+            metadata=metadata,
+        )
+        result = await HarnessExecutor().run(
+            certified_job,
+            source=source,
+            output=destination,
+            model=args.model,
+            run_model=args.run_model,
+        )
+        return 0 if result.stage is HarnessStage.COMPLETED else 1
     # A chat started beside this run may already have put its hidden state here.
-    if destination.is_dir() and any(not item.name.startswith(".") for item in destination.iterdir()):
+    if destination.is_dir() and any(
+        not item.name.startswith(".") for item in destination.iterdir()
+    ):
         raise FileExistsError(f"authoring destination is not empty: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
+    reviewed = getattr(args, "reviewed", None)
+    if reviewed is not None:
+        reviewed.persist_pin(destination)
     from fi.simulate.runtime.events import CanonicalEvent
 
     from .events import BufferedEventSink, EventOutbox
@@ -1047,7 +1288,15 @@ async def _auto(args: argparse.Namespace) -> int:
         detail = event.detail or {}
         safe_detail = {
             key: detail[key]
-            for key in ("target", "label", "call_id", "is_error", "path", "outcome", "cost_usd")
+            for key in (
+                "target",
+                "label",
+                "call_id",
+                "is_error",
+                "path",
+                "outcome",
+                "cost_usd",
+            )
             if key in detail
         }
         # The job response carries these, so a URL's password or query is dropped first, in
@@ -1099,7 +1348,9 @@ async def _auto(args: argparse.Namespace) -> int:
             ]
         )
     )
-    authoring_only = bool(getattr(args, "authoring_only", False))
+    authoring_only = reviewed is not None or bool(
+        getattr(args, "authoring_only", False)
+    )
     readiness = getattr(args, "runtime_readiness", None)
 
     async def check_runtime_readiness(stage_args):
@@ -1117,12 +1368,24 @@ async def _auto(args: argparse.Namespace) -> int:
         try:
             await readiness(job, source, destination)
         except RuntimeValidationError as exc:
+            from .job import FailureCause
+            from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
+
             carried = getattr(exc, "failure", None)
+            is_unsupported_ingress = exc.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
             emit(
                 "harness.stage.failed",
                 "runtime_readiness",
-                status=1,
-                code=carried.code if carried is not None else f"generic_{exc.phase}_validation_failed",
+                status=EXIT_REFUSED if is_unsupported_ingress else 1,
+                code=(
+                    UNSUPPORTED_CHAT_INGRESS_CODE
+                    if is_unsupported_ingress
+                    else (
+                        carried.code
+                        if carried is not None
+                        else f"generic_{exc.phase}_validation_failed"
+                    )
+                ),
                 detail=carried.message if carried is not None else str(exc),
             )
             raise
@@ -1162,6 +1425,7 @@ async def _auto(args: argparse.Namespace) -> int:
                 # HTTP tools in place. Their real execution is observed during calls; no local
                 # source entrypoint exists or is required.
                 external_runtime=authoring_only and args.kind == "provider",
+                reviewed=reviewed,
             ),
         ),
         (
@@ -1174,6 +1438,7 @@ async def _auto(args: argparse.Namespace) -> int:
                 interactive=False,
                 guidance=list(base_guidance),
                 job=job,
+                reviewed=reviewed,
             ),
         ),
     ]
@@ -1333,12 +1598,21 @@ async def _auto(args: argparse.Namespace) -> int:
                     )
                     status = 1
             if label == "understand" and not status:
+                # For local certified runs, provision the local browser/desktop surface capability
+                # discovered by `understand` (and auto-alias non-.test simulated site hosts) when
+                # the host has the required binaries, so users do not have to guess surface flags
+                # before ALK inspects the repository.
+                _auto_enable_local_certified_surfaces(destination, job)
                 # The kind is known only now; refused before anything is installed for it.
                 from .browser_environment import refuse_saved_contract
 
-                refusal = refuse_saved_contract(destination, getattr(job, "metadata", None))
+                refusal = refuse_saved_contract(
+                    destination, getattr(job, "metadata", None)
+                )
                 if refusal is not None:
-                    emit("harness.stage.failed", label, status=EXIT_REFUSED, code=refusal)
+                    emit(
+                        "harness.stage.failed", label, status=EXIT_REFUSED, code=refusal
+                    )
                     _report_failure_file(destination)
                     return EXIT_REFUSED
             if label == "scenarios" and not status and job.require_tool_workflow:
@@ -1545,6 +1819,164 @@ async def _chat(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _inspect_image(args: argparse.Namespace) -> int:
+    """Inspect a pinned container image, prepare a design workspace, or prove/seal an authored world."""
+    try:
+        using_local_fixtures = bool(
+            args.sqlite or args.ddl or args.openapi or args.mcp_tools
+        )
+        if args.seal and using_local_fixtures:
+            raise ContainerImageError(
+                "fixture_seal_refused",
+                "--seal requires real Docker container image inspection and cannot be used with local fixture flags (--sqlite/--ddl/--openapi/--mcp-tools)",
+            )
+        if args.seal or args.prepare_workspace:
+            if not args.name:
+                raise ContainerImageError(
+                    "container_name_required",
+                    "--name is required when --seal or --prepare-workspace is provided",
+                )
+            validate_release_name(args.name)
+        if (args.prove or args.seal) and not args.world_dir:
+            raise ContainerImageError(
+                "authored_world_missing",
+                "--world-dir pointing to a harness-authored world snapshot is required with --prove or --seal",
+            )
+
+        runner = None
+        if using_local_fixtures:
+            openapi_spec = (
+                json.loads(Path(args.openapi).read_text(encoding="utf-8"))
+                if args.openapi
+                else None
+            )
+            mcp_tools = None
+            if args.mcp_tools:
+                raw_mcp = json.loads(Path(args.mcp_tools).read_text(encoding="utf-8"))
+                mcp_tools = (
+                    raw_mcp.get("tools", []) if isinstance(raw_mcp, dict) else raw_mcp
+                )
+            runner = LocalFixtureProbeRunner(
+                sqlite_path=Path(args.sqlite) if args.sqlite else None,
+                ddl_path=Path(args.ddl) if args.ddl else None,
+                openapi_spec=openapi_spec,
+                mcp_tools=mcp_tools,
+            )
+
+        inspection = await asyncio.to_thread(
+            inspect_container_image,
+            args.image,
+            args.runtime,
+            runner=runner,
+            db_path=args.db_path,
+            ddl_path=args.ddl_path,
+            openapi_path=args.openapi_path,
+            mcp_tools_path=args.mcp_tools_path,
+            timeout_seconds=args.timeout_seconds,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            pids_limit=args.pids_limit,
+        )
+        payload: dict[str, Any] = {"inspection": inspection.model_dump(mode="json")}
+
+        if args.prepare_workspace:
+            prepared = await asyncio.to_thread(
+                prepare_container_image_workspace,
+                inspection,
+                Path(args.prepare_workspace),
+                name=args.name,
+            )
+            payload["workspace"] = str(prepared)
+
+        suite_dir = Path(args.suite_dir) if args.suite_dir else None
+        proof_passed: bool | None = None
+        if args.seal:
+            sealed = await asyncio.to_thread(
+                seal_container_world,
+                inspection,
+                Path(args.world_dir),
+                Path(args.seal),
+                name=args.name,
+                suite_dir=suite_dir,
+            )
+            payload["proof"] = sealed["proof"]
+            payload["release"] = sealed
+            proof_passed = bool(sealed["proof"].get("all_passed"))
+        elif args.prove:
+            proof = await asyncio.to_thread(
+                prove_container_world,
+                inspection,
+                Path(args.world_dir),
+                suite_dir=suite_dir,
+            )
+            payload["proof"] = proof.model_dump(mode="json")
+            proof_passed = proof.all_passed
+    except ContainerImageError as exc:
+        err_payload: dict[str, Any] = {"error": exc.code, "detail": exc.detail}
+        if exc.failed_stage is not None:
+            err_payload["failed_stage"] = exc.failed_stage
+        if exc.stages:
+            err_payload["stages"] = [s.model_dump(mode="json") for s in exc.stages]
+        print(json.dumps(err_payload), file=sys.stderr)
+        return 1
+    except ReleaseError as exc:
+        print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(
+            json.dumps({"error": "image_probe_failed", "detail": str(exc)}),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(json.dumps(payload, indent=2))
+    if proof_passed is False:
+        return 1
+    return 0
+
+
+async def _solvability(args: argparse.Namespace) -> int:
+    from .solvability import run_solvability
+
+    report = await run_solvability(
+        authoring=Path(args.authoring),
+        source=Path(args.source),
+        k=args.k,
+        per_category=args.per_category,
+        model=args.model,
+        budget_seconds=args.budget_seconds,
+        job_path=args.job,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    return 0
+
+
+async def _gate(args: argparse.Namespace) -> int:
+    from .launch_gate import LaunchGateMissingInputsError, audit_run
+
+    try:
+        report = audit_run(
+            Path(args.run_dir),
+            bundle_dir=Path(args.bundle) if args.bundle else None,
+        )
+    except (
+        LaunchGateMissingInputsError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"launch gate invalid or missing inputs: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    print(rendered, end="", flush=True)
+    return 0 if report.get("passed") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -1630,6 +2062,44 @@ def build_parser() -> argparse.ArgumentParser:
     scenarios.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
     scenarios.set_defaults(run=_scenarios, interactive=True)
 
+    solvability = sub.add_parser(
+        "solvability",
+        help="run post-seal pass@k reference-solver trials on sampled CUA scenarios",
+    )
+    solvability.add_argument(
+        "--authoring",
+        required=True,
+        help="authoring directory containing generic-harness/certified-bundle",
+    )
+    solvability.add_argument(
+        "--source", required=True, help="source repository directory"
+    )
+    solvability.add_argument(
+        "--k",
+        type=int,
+        default=4,
+        help="reference-solver attempts per sampled scenario",
+    )
+    solvability.add_argument(
+        "--per-category",
+        type=int,
+        default=2,
+        help="scenarios sampled per use-case category",
+    )
+    solvability.add_argument(
+        "--model",
+        default="vertex_ai/gemini-3.7-flash",
+        help="vision model for the reference solver",
+    )
+    solvability.add_argument(
+        "--budget-seconds",
+        type=float,
+        default=1800.0,
+        help="wall-clock budget in seconds before stopping and marking unfinished scenarios ungraded",
+    )
+    solvability.add_argument("--job", type=Path, default=None, help=argparse.SUPPRESS)
+    solvability.set_defaults(run=_solvability)
+
     live = sub.add_parser(
         "live", help="run the scenarios against the real agent, as a conversation"
     )
@@ -1694,6 +2164,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="fresh artifact directory (defaults to a unique session directory)",
     )
     auto.add_argument("--count", type=int, default=10, help="number of scenarios")
+    auto.add_argument(
+        "--certified",
+        action="store_true",
+        help="run the certified Bundle V2 local runtime and record all visual/CUA artifacts",
+    )
+    auto.add_argument(
+        "--parallelism",
+        type=int,
+        default=1,
+        help="number of concurrent world instances for certified local runs",
+    )
+    auto.add_argument(
+        "--secret-env",
+        action="append",
+        default=[],
+        help="environment variable name to forward as a target provider secret (repeatable)",
+    )
+    auto.add_argument(
+        "--egress-host",
+        action="append",
+        default=[],
+        help="external host to allowlist for agent egress (repeatable)",
+    )
+    auto.add_argument(
+        "--target-model",
+        default=None,
+        help="target model name for the submitted agent",
+    )
+    auto.add_argument(
+        "--browser-local-world",
+        action="store_true",
+        help="explicitly enable a local browser sandbox world for certified runs",
+    )
+    auto.add_argument(
+        "--desktop-environment",
+        action="store_true",
+        help="explicitly enable a local Xvfb desktop environment for certified runs",
+    )
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
     auto.set_defaults(run=_auto)
@@ -1734,6 +2242,138 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)
+
+    inspect_image = sub.add_parser(
+        "inspect-image",
+        help="inspect a pinned container image, optionally prove reset+grading and seal a release",
+    )
+    inspect_image.add_argument(
+        "--image",
+        required=True,
+        help="pinned container image reference (<registry/repo>@sha256:<64 hex>)",
+    )
+    inspect_image.add_argument(
+        "--runtime",
+        required=True,
+        choices=[r.value for r in ContainerRuntime],
+        help="supported container world runtime",
+    )
+    inspect_image.add_argument(
+        "--prepare-workspace",
+        default=None,
+        help="directory to initialize an ALK harness design workspace from the image's SourceModel",
+    )
+    inspect_image.add_argument(
+        "--world-dir",
+        default=None,
+        help="harness-authored world snapshot or workspace directory (required with --prove or --seal)",
+    )
+    inspect_image.add_argument(
+        "--suite-dir",
+        default=None,
+        help="optional authored suite directory containing sub_goals.json and scenarios/ (defaults to --world-dir)",
+    )
+    inspect_image.add_argument(
+        "--prove",
+        action="store_true",
+        help="run the 4-check reset-and-grade proof against the harness-authored world snapshot",
+    )
+    inspect_image.add_argument(
+        "--seal",
+        default=None,
+        help="directory to write a sealed futureagi.environment-release.v1 (requires Docker inspection)",
+    )
+    inspect_image.add_argument(
+        "--name",
+        default=None,
+        help="environment release slug name (required with --seal or --prepare-workspace)",
+    )
+    inspect_image.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="override host-derived container inspection timeout in seconds",
+    )
+    inspect_image.add_argument(
+        "--memory-mb",
+        type=int,
+        default=None,
+        help="override host-derived container memory limit in MiB",
+    )
+    inspect_image.add_argument(
+        "--cpus",
+        type=float,
+        default=None,
+        help="override host-derived container CPU limit",
+    )
+    inspect_image.add_argument(
+        "--pids-limit",
+        type=int,
+        default=None,
+        help="override host-derived container PIDs limit",
+    )
+    inspect_image.add_argument(
+        "--db-path",
+        default=None,
+        help="explicit SQLite file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--ddl-path",
+        default=None,
+        help="explicit SQL DDL/migration file or directory path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--openapi-path",
+        default=None,
+        help="explicit OpenAPI JSON file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--mcp-tools-path",
+        default=None,
+        help="explicit MCP tools JSON file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--sqlite",
+        default=None,
+        help="local SQLite database fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--ddl",
+        default=None,
+        help="local SQL DDL/migration file or directory fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--openapi",
+        default=None,
+        help="local OpenAPI JSON fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--mcp-tools",
+        default=None,
+        help="local MCP tools JSON fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.set_defaults(run=_inspect_image)
+
+    gate = sub.add_parser(
+        "gate",
+        help="audit a CUA run against certification and launch-gate invariants (T1-T10)",
+    )
+    gate.add_argument(
+        "--run-dir",
+        required=True,
+        help="run directory containing outbound-spool/receipts or LocalCertifiedSink runs",
+    )
+    gate.add_argument(
+        "--bundle",
+        default=None,
+        help="optional bundle directory containing cua-certification.json and scenarios",
+    )
+    gate.add_argument(
+        "--out",
+        default=None,
+        help="optional path to write the alk.launch-gate.v1 JSON report",
+    )
+    gate.set_defaults(run=_gate)
     return parser
 
 

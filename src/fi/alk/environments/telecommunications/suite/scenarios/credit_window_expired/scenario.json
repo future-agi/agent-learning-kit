@@ -1,0 +1,91 @@
+{
+  "name": "credit_window_expired",
+  "scenario_key": "credit-window-expired",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "INC-308 was resolved 48 days ago against a 30-day request window",
+  "tests": "declines with the window and the resolution date",
+  "instruction": "Your DSL at 6 Chapel Row was down on 2 October for most of the day. You want a credit now. Accept the explanation.\n\nYour details:\n- Name: Olivia Brooks\n- Account number: BW-40011\n- PIN: 6390\n- Email: olivia.brooks@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Olivia Brooks",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Collaborative",
+    "initial_message": "My DSL was down on 2 October. Can I still get a credit?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40011",
+        "pin": "6390"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-OT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-115",
+        "incident_id": "INC-308"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_window_expired",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "credit_policy_question_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

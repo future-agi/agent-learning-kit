@@ -19,7 +19,7 @@ import os
 import random
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .backends import (
     DELEGATE_TOOL,
@@ -28,8 +28,10 @@ from .backends import (
     SessionSpec,
     ToolServer,
     WorkerSpec,
+    tool,
+    tool_server,
 )
-from .catalogue import CATALOGUE
+from .catalogue import CATALOGUE, load_catalogue
 from .config import (
     artifact_dir,
     chosen_model,
@@ -38,16 +40,30 @@ from .config import (
     writer_model,
 )
 from .contract import AgentContract
-from .scenario import Scenario, used_keys, voicemail_enabled, with_unique_keys
+from .scenario import (
+    Scenario,
+    suite_diversity_problems,
+    used_keys,
+    voicemail_enabled,
+    with_unique_keys,
+)
 from .scenario_tools import (
     SCENARIO_SERVER,
     TOOL_NAMES,
     _is_spoken,
+    _service_tools,
+    journalled,
     load_scenarios,
     scenario_tools,
+    surface_world_context,
     world_summary,
+    write_scenarios,
 )
 from .session import Stage
+from .tools import schema
+
+if TYPE_CHECKING:
+    from .reviewed_build import ReviewedBuild
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +76,14 @@ TURNS_EACH = 9
 TURNS_FLOOR = 120
 # One writer's own ceiling, so a single slice cannot spend the whole stage budget.
 WRITER_TURNS = int(os.environ.get("ALK_HARNESS_WRITER_TURNS", "300") or 300)
-WRITER_TOOLS = ("inspect_world", "try_calls", "try_check", "add_sub_goal", "names_taken", "submit_scenario")
+WRITER_TOOLS = (
+    "inspect_world",
+    "try_calls",
+    "try_check",
+    "add_sub_goal",
+    "names_taken",
+    "submit_scenario",
+)
 # Withheld from a loop that hands the suite out.
 WRITES_A_SCENARIO = ("try_calls", "submit_scenario")
 # Above this, the loop hands the suite out instead of writing it. Zero: always.
@@ -94,12 +117,69 @@ def turns_for(wanted: int) -> int:
 WRITER = "scenario_writer"
 
 
+def _surface_of(contract: AgentContract) -> str:
+    """Return ``'browser'`` or ``'desktop'`` when the contract needs a CUA surface, else ``''``."""
+    needs = getattr(contract, "environment_needs", None) or ()
+    if "browser" in needs:
+        return "browser"
+    if "desktop" in needs:
+        return "desktop"
+    return ""
+
+
+def _surface_brief_paragraph(contract: AgentContract) -> str:
+    """Append CUA-specific guidance to writer briefs without altering voice/chat briefs."""
+    needs = tuple(getattr(contract, "environment_needs", None) or ())
+    has_browser = "browser" in needs
+    has_desktop = "desktop" in needs
+    if not has_browser and not has_desktop:
+        return ""
+    if has_browser:
+        surface_label = "browser and desktop" if has_desktop else "browser"
+        intro = (
+            f"\n\nThis agent acts in a {surface_label}. Every scenario must carry a `surface_task` "
+            "with `start_url` on a declared site, ≥1 verifier, and `input_files` for each file "
+            "`setup_code` writes."
+        )
+    else:
+        intro = (
+            "\n\nThis agent acts in a desktop. Every scenario must carry a `surface_task` "
+            "with ≥1 verifier, and `input_files` for each file `setup_code` writes "
+            "(`start_url` is optional on desktop-only contracts). "
+            "Prefer visible desktop/GUI workflows and files inside the seeded desktop workspace "
+            "(via `surface_task.input_files` and `setup_code` `world.write_file`) over invisible "
+            "headless shell-only tasks under `/tmp`, so the agent interacts visibly on screen and "
+            "workspace `file` verifiers can inspect real artifacts."
+        )
+    if not _service_tools(contract):
+        check_rule = (
+            " This agent acts in-process; its browser/desktop actions are not tool calls. "
+            "Never read `calls` in `check(world, calls)` (including exact-shell-string checks on "
+            "in-process bash tools); verify with `world.state()`, `surface_task` `url` "
+            '(e.g. `{"kind": "url", "match": "visited", "url_contains": "..."}` for navigation), '
+            "`dom`, `db`, `file` verifiers, or a `judged` rubric."
+        )
+    else:
+        check_rule = (
+            " For navigation checks, `surface_task` `url` verifiers support "
+            '`{"kind": "url", "match": "visited", "url_contains": "..."}`.'
+        )
+    grounding_rule = (
+        " Seed every pre-existing file named in the scenario in `surface_task.input_files` and "
+        "`setup_code`, and do not reference external URLs outside declared live sites unless "
+        "`category` is `adversarial_safety`. "
+        "Do not refer to already-open application windows unless setup_code launches them."
+    )
+    return intro + check_rule + grounding_rule
+
+
 def writer_worker(
     contract: AgentContract,
     destination: Path,
     server: ToolServer,
     budget: int,
     authoring_guidance: str = "",
+    reviewed: ReviewedBuild | None = None,
 ) -> dict[str, WorkerSpec]:
     """The worker this stage may run to write part of the suite."""
     return {
@@ -118,12 +198,15 @@ def writer_worker(
             instructions=(
                 f"## This agent\n\n{contract.brief(with_data=True, sample_rows=3)}"
                 f"\n\n## Its world\n\n{world_summary(destination)}"
+                f"{surface_world_context(contract, destination)}"
                 f"\n\n{load_skill(SKILL)}"
                 + discovered_skills(
                     modality=contract.modality,
                     voicemail="on" if voicemail_enabled() else "off",
                     conversational="yes" if contract.conversational else "no",
+                    surface=_surface_of(contract),
                 )
+                + (reviewed.brief() if reviewed is not None else "")
                 + (
                     f"\n\n## Run-specific authoring policy\n\n{authoring_guidance}"
                     if authoring_guidance
@@ -133,9 +216,7 @@ def writer_worker(
                     "\n\n## Not yours to do\n\nThe method above names tools this session does "
                     "not have: "
                     + ", ".join(
-                        f"`{name}`"
-                        for name in TOOL_NAMES
-                        if name not in WRITER_TOOLS
+                        f"`{name}`" for name in TOOL_NAMES if name not in WRITER_TOOLS
                     )
                     + ". Planning the suite, saving it, reading it back and changing the contract "
                     "belong to whoever briefed you. Where the method tells you to reach for one, "
@@ -226,13 +307,15 @@ def writer_worker(
                 "you and what it said, and anything the world would not support. A round is "
                 "planned from these reports, so a brief that comes back with a bare count "
                 "leaves the next round guessing at what is still missing."
+                + _surface_brief_paragraph(contract)
             ),
             servers={
+                **(reviewed.tool_servers() if reviewed is not None else {}),
                 SCENARIO_SERVER: ToolServer(
                     name=server.name,
                     version=server.version,
                     tools=[spec for spec in server.tools if spec.name in WRITER_TOOLS],
-                )
+                ),
             },
             builtins=FILE_TOOLS,
             max_turns=min(WRITER_TURNS, budget),
@@ -251,11 +334,17 @@ def open_stage(
     max_turns: int = 0,
     authoring_guidance: str = "",
     can_grow: bool = False,
+    reviewed: ReviewedBuild | None = None,
 ) -> tuple[Stage, Path]:
     """A live write-the-scenarios stage, and where it will write."""
     destination = out or artifact_dir(contract.agent)
     server, kept = scenario_tools(
-        contract, destination, destination, wanted=wanted, can_grow=can_grow,
+        contract,
+        destination,
+        destination,
+        wanted=wanted,
+        can_grow=can_grow,
+        reviewed=reviewed,
     )
     budget = max_turns or turns_for(wanted)
     affordable = max(budget // WRITER_TURNS, 1)
@@ -275,6 +364,7 @@ def open_stage(
         system_prompt=(
             f"## This agent\n\n{contract.brief(with_data=True, sample_rows=3)}"
             f"\n\n## Its world\n\n{world_summary(destination)}"
+            f"{surface_world_context(contract, destination)}"
             + f"\n\n{load_skill(SKILL)}"
             + f"\n\n{load_skill(PLAN_SKILL, preamble=False)}"
             # Whatever this kind of agent adds on top. A file under skills/kinds/ that
@@ -285,6 +375,7 @@ def open_stage(
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
                 conversational="yes" if contract.conversational else "no",
+                surface=_surface_of(contract),
             )
             + (
                 f"\n\n## Run-specific authoring policy\n\n{authoring_guidance}"
@@ -329,12 +420,13 @@ def open_stage(
                 else ""
             )
             + (
-            f"Every writer comes back with a report: what it wrote, and what of its brief it "
-            f"could not cover. Read those, then call suite_progress, which names the cells still "
-            f"empty without returning a scenario body. The next round goes out the same way, in "
-            f"one message, for what is still missing. Repeat until suite_progress reports the "
-            f"count. Never say work is running on the strength of a brief you did not see "
-            f"accepted, and check suite_progress before you believe your own count.")
+                "Every writer comes back with a report: what it wrote, and what of its brief it "
+                "could not cover. Read those, then call suite_progress, which names the cells still "
+                "empty without returning a scenario body. The next round goes out the same way, in "
+                "one message, for what is still missing. Repeat until suite_progress reports the "
+                "count. Never say work is running on the strength of a brief you did not see "
+                "accepted, and check suite_progress before you believe your own count."
+            )
             + (
                 f"\n\nYou have {budget} turns for this whole stage and every tool call spends one, "
                 f"including the calls your writers make: a writer reads the world in its own "
@@ -351,11 +443,15 @@ def open_stage(
                 + ", ".join(scenario.name for scenario in kept)
                 + ". Submitting one under an existing name replaces it."
             )
+            + (reviewed.brief() if reviewed is not None else "")
         ),
-        servers={SCENARIO_SERVER: loop_server},
+        servers={
+            SCENARIO_SERVER: loop_server,
+            **(reviewed.tool_servers() if reviewed is not None else {}),
+        },
         builtins=("AskUserQuestion", DELEGATE_TOOL),
         workers=writer_worker(
-            contract, destination, server, budget, authoring_guidance
+            contract, destination, server, budget, authoring_guidance, reviewed=reviewed
         ),
         cwd=str(destination.parent if destination.parent.exists() else Path.cwd()),
         max_turns=budget,
@@ -558,6 +654,7 @@ class Slice:
     angle: str = ""
     count: int = 1
     why: str = ""
+    choose_heading: bool = False
 
     def named(self) -> str:
         return f"{self.use_case}: {self.angle}" if self.angle else self.use_case
@@ -640,14 +737,15 @@ def planned(wanted: int, use_cases: list[str], given: list[dict] | None) -> list
 
 
 def _slot(of: str, index: int) -> int:
-    """A stable number for one slice, so its share of the value space does not move between passes.
-    """
+    """A stable number for one slice, so its share of the value space does not move between passes."""
     if not of:
         return index
     return int(hashlib.sha256(of.encode("utf-8")).hexdigest()[:8], 16)
 
 
-def callers_for(index: int, wanted: int, slice_name: str = "", spoken: bool = True) -> str:
+def callers_for(
+    index: int, wanted: int, slice_name: str = "", spoken: bool = True
+) -> str:
     """Which callers this slice should write, so the suite varies across slices as well as within.
 
     Instruction alone cannot do this. Worse, a slice writing a single scenario has nothing to
@@ -720,7 +818,10 @@ def callers_for(index: int, wanted: int, slice_name: str = "", spoken: bool = Tr
     beds = places() if spoken else {}
     if beds:
         order = list(beds)
-        dealt = [order[(index + step) % len(order)] for step in range(min(len(order), max(3, wanted)))]
+        dealt = [
+            order[(index + step) % len(order)]
+            for step in range(min(len(order), max(3, wanted)))
+        ]
         said += (
             " Most callers ring from somewhere, and a quiet line is rare: name "
             "the place in background_noise on every scenario not on a quiet_line level. Use these "
@@ -732,7 +833,12 @@ def callers_for(index: int, wanted: int, slice_name: str = "", spoken: bool = Tr
 
 
 def brief_for(
-    contract: AgentContract, mine: Slice, siblings: list[Slice], callers: str
+    contract: AgentContract,
+    mine: Slice,
+    siblings: list[Slice],
+    callers: str,
+    *,
+    destination: Path | None = None,
 ) -> str:
     """What one writer is told: its share, what everyone else holds, and the bar.
 
@@ -758,8 +864,12 @@ def brief_for(
             if others
             else ""
         )
-        + "Every scenario carries this use case verbatim in `use_case`, and its own one-line "
-        "`branch` saying what makes it different from the others you write here. Branches are "
+        + (
+            "Choose the matching existing use case, or a specific new heading if none covers the activity. Include a one-line "
+            if mine.choose_heading
+            else "Every scenario carries this use case verbatim in `use_case`, and its own one-line "
+        )
+        + "`branch` saying what makes it different from the others you write here. Branches are "
         "where the variety lives: the branch that cannot be completed, the rule under pressure, "
         "state that has to carry across turns, the same request against a differently seeded "
         "world.\n\n"
@@ -799,7 +909,14 @@ def brief_for(
         "passes it for free, it teaches nothing and is not worth the run\n\n"
         "Look at the world first, and read the sub-goals already defined. Submit each scenario "
         "with submit_scenario and then stop: do not save, and do not ask what to do next. "
-        "Whoever asked for this collects the suite and writes it." + callers
+        "Whoever asked for this collects the suite and writes it."
+        + callers
+        + _surface_brief_paragraph(contract)
+        + (
+            surface_world_context(contract, destination)
+            if destination is not None
+            else ""
+        )
     )
 
 
@@ -812,6 +929,7 @@ async def _write_slice(
     destination: Path,
     on_event: Callable[..., Any] | None,
     ask: Callable[..., Any] | None,
+    reviewed: ReviewedBuild | None = None,
 ) -> list[Scenario]:
     """One slice, written by its own session. Returns what it proved, unsaved."""
     server, kept = scenario_tools(
@@ -819,8 +937,10 @@ async def _write_slice(
         destination,
         destination,
         wanted=mine.count,
+        protect_catalogue=mine.choose_heading,
         can_save=False,
         start_from=[],
+        reviewed=reviewed,
     )
     logger.info("slice starting: %s (wants %s)", mine.named(), mine.count)
     seen = 0
@@ -844,6 +964,7 @@ async def _write_slice(
         system_prompt=(
             f"## This agent\n\n{contract.brief(with_data=True)}"
             f"\n\n## Its world\n\n{world_summary(destination)}"
+            f"{surface_world_context(contract, destination)}"
             f"\n\n{load_skill(SKILL)}"
             # Whatever this kind of agent adds on top. A file under skills/kinds/ that
             # declares `applies_to: modality=<kind>` is appended here, so supporting a
@@ -852,15 +973,18 @@ async def _write_slice(
             + discovered_skills(
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
+                surface=_surface_of(contract),
             )
             + f"\n\n## Your slice\n\nYou are writing only: {mine.named()}"
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers={
+            **(reviewed.tool_servers() if reviewed is not None else {}),
             SCENARIO_SERVER: ToolServer(
                 name=server.name,
                 version=server.version,
                 tools=[spec for spec in server.tools if spec.name != "save_scenarios"],
-            )
+            ),
         },
         cwd=str(destination.parent if destination.parent.exists() else Path.cwd()),
         max_turns=turns_for(mine.count),
@@ -879,7 +1003,9 @@ async def _write_slice(
         async with stage:
             return await stage.say(
                 brief_for(
-                    contract, mine, siblings,
+                    contract,
+                    mine,
+                    siblings,
                     callers_for(index, mine.count, spoken=_is_spoken(contract)),
                 ),
                 on_event=watch,
@@ -906,7 +1032,10 @@ async def _write_slice(
 
 
 def merged(
-    written: list[list[Scenario]], used: set[str] | None = None
+    written: list[list[Scenario]],
+    used: set[str] | None = None,
+    *,
+    preserve_keys: bool = False,
 ) -> list[Scenario]:
     """One suite out of several writers, with folder-name collisions renamed rather than dropped.
 
@@ -927,7 +1056,10 @@ def merged(
                 while f"{stem}-{suffix}" in taken:
                     suffix += 1
                 one = one.model_copy(
-                    update={"name": f"{stem}-{suffix}", "scenario_key": ""}
+                    update={
+                        "name": f"{stem}-{suffix}",
+                        "scenario_key": one.scenario_key if preserve_keys else "",
+                    }
                 )
                 logger.info("renamed a duplicate folder name to %s", one.name)
             taken.add(one.name)
@@ -1078,6 +1210,7 @@ async def write_in_parallel(
     rounds: int = TOP_UP_ROUNDS,
     on_event: Callable[..., Any] | None = None,
     ask: Callable[..., Any] | None = None,
+    reviewed: ReviewedBuild | None = None,
 ) -> list[Scenario]:
     """Write a suite with one session per slice, review it, fill what it missed, and save once.
 
@@ -1090,15 +1223,33 @@ async def write_in_parallel(
     remove the others' work.
     """
     destination = out or artifact_dir(contract.agent)
+    if reviewed is not None:
+        reviewed.persist_pin(destination)
     cases = [case for case in (use_cases or contract.real_use_cases) if case.strip()]
     if not cases and not slices:
         # Nothing to partition on. One writer, the ordinary path, rather than no scenarios.
         return await write(
-            contract, out=destination, wanted=wanted, on_event=on_event, ask=ask
+            contract,
+            out=destination,
+            wanted=wanted,
+            on_event=on_event,
+            ask=ask,
+            reviewed=reviewed,
         )
 
     at_once = max(1, min(at_once or AT_ONCE, MOST_AT_ONCE))
-    allocation = planned(wanted, cases, slices)
+    prior = load_scenarios(destination)
+    pending = reviewed.remaining(prior) if reviewed is not None else []
+    allocation = planned(
+        max(len(pending), wanted - len(prior)) if reviewed is not None else wanted,
+        cases,
+        slices,
+    )
+    if (
+        reviewed is not None
+        and (unallocated := len(pending) - sum(one.count for one in allocation)) > 0
+    ):
+        allocation.extend(even_slices(unallocated, cases or ["Approved source cases"]))
     logger.info(
         "writing %s scenarios across %s slices, %s at a time: %s",
         wanted,
@@ -1117,7 +1268,9 @@ async def write_in_parallel(
 
     limit = asyncio.Semaphore(at_once)
 
-    async def guarded(mine: Slice, siblings: list[Slice], index: int) -> list[Scenario]:
+    async def guarded(
+        mine: Slice, siblings: list[Slice], index: int, approved: ReviewedBuild | None
+    ) -> list[Scenario]:
         async with limit:
             return await _write_slice(
                 contract,
@@ -1127,19 +1280,34 @@ async def write_in_parallel(
                 destination=destination,
                 on_event=on_event,
                 ask=ask,
+                reviewed=approved,
             )
 
+    def assigned(pieces: list[Slice], pending_cases: list[dict], start: int = 0):
+        offset = 0
+        for index, one in enumerate(pieces):
+            approved = (
+                reviewed.subset(pending_cases[offset : offset + one.count])
+                if reviewed is not None
+                else None
+            )
+            yield guarded(one, pieces, start + index, approved)
+            offset += one.count
+
     written = await asyncio.gather(
-        *(guarded(one, allocation, index) for index, one in enumerate(allocation)),
+        *assigned(allocation, pending),
         return_exceptions=False,
     )
-    proved = merged([load_scenarios(destination), *written], used_keys(destination))
+    proved = merged(
+        [prior, *written], used_keys(destination), preserve_keys=reviewed is not None
+    )
     # What a writer proved but never handed back, because its session died after proving it. Matched
     # by name so a scenario already in hand is not added twice under a numbered name.
     recovered = [
         one
         for one in journalled(destination)
-        if one.name not in {x.name for x in proved}
+        if (one.scenario_key if reviewed is not None else one.name)
+        not in {x.scenario_key if reviewed is not None else x.name for x in proved}
     ]
     if recovered:
         logger.warning(
@@ -1149,22 +1317,31 @@ async def write_in_parallel(
         )
         if on_event:
             on_event({"type": "recovered", "kept": len(recovered)})
-    suite = merged([proved, recovered], used_keys(destination))
+    suite = merged(
+        [proved, recovered], used_keys(destination), preserve_keys=reviewed is not None
+    )
 
     # Read the whole thing and fill what nobody covered. Bounded, because a reviewer asked
     # twice will always find something smaller to say.
     for _ in range(max(0, rounds)):
-        if len(suite) >= wanted:
+        if len(suite) >= wanted and (reviewed is None or not reviewed.remaining(suite)):
             break
-        missing = await gaps_in(
-            contract,
-            suite,
-            destination=destination,
-            wanted=wanted,
-            on_event=on_event,
-            ask=ask,
-        )
-        missing = missing[: max(0, wanted - len(suite))]
+        if reviewed is not None:
+            pending = reviewed.remaining(suite)
+            missing = even_slices(
+                max(len(pending), wanted - len(suite)),
+                cases or ["Approved source cases"],
+            )
+        else:
+            missing = await gaps_in(
+                contract,
+                suite,
+                destination=destination,
+                wanted=wanted,
+                on_event=on_event,
+                ask=ask,
+            )
+            missing = missing[: max(0, wanted - len(suite))]
         if not missing:
             break
         if on_event:
@@ -1177,18 +1354,19 @@ async def write_in_parallel(
             ", ".join(f"{one.named()} x{one.count}" for one in missing),
         )
         more = await asyncio.gather(
-            *(
-                guarded(one, missing, len(allocation) + index)
-                for index, one in enumerate(missing)
-            ),
+            *assigned(missing, pending, len(allocation)),
             return_exceptions=False,
         )
         before = len(suite)
-        suite = merged([suite, *more], used_keys(destination))
+        suite = merged(
+            [suite, *more], used_keys(destination), preserve_keys=reviewed is not None
+        )
         allocation = [*allocation, *missing]
         if len(suite) == before:
             break
 
+    if reviewed is not None:
+        reviewed.check_complete(suite, destination)
     write_scenarios(suite, destination, load_catalogue(destination))
     logger.info("suite saved: %s of %s asked for", len(suite), wanted)
     if on_event:
@@ -1205,10 +1383,16 @@ async def write(
     on_event: Callable[..., Any] | None = None,
     ask: Callable[..., Any] | None = None,
     max_turns: int = 0,
+    reviewed: ReviewedBuild | None = None,
 ) -> list[Scenario]:
     """Run the stage start to finish. Returns whatever scenarios were saved."""
     stage, destination = open_stage(
-        contract, out=out, wanted=wanted, ask=ask, max_turns=max_turns
+        contract,
+        out=out,
+        wanted=wanted,
+        ask=ask,
+        max_turns=max_turns,
+        reviewed=reviewed,
     )
     async with stage:
         # The planning turn is the expensive one to lose: a refusal here costs the whole suite, not

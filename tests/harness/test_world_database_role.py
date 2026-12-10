@@ -1007,6 +1007,53 @@ def test_a_migration_that_needs_a_superuser_says_where_the_statement_belongs(tmp
     assert said.count("seed/seed_failed") == 1
 
 
+def test_a_world_seed_run_as_the_login_keeps_its_typed_diagnostics(tmp_path: Path, monkeypatch):
+    from fi.alk.harness.authoring_runtime_validation import _needs_runtime_plan_repair
+    from fi.alk.harness.diagnostics import DiagnosticLocation, HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="world_ir",
+        code="required_value_missing",
+        message="required value missing",
+        location=DiagnosticLocation(table="refills", column="refill_id"),
+    )
+
+    def apply(engine, path, **kw):
+        raise pr.ProcessRuntimeError(
+            "seed",
+            "seed_failed",
+            "generic_world_import_failed: semantic world import failed: "
+            "required_value_missing at refills.refill_id",
+            process=kw["process_name"],
+            domain=pr.FailureDomain.ENVIRONMENT,
+            diagnostics=(diagnostic,),
+        )
+
+    monkeypatch.setattr(pr, "apply_seed_file", apply)
+    store = SimpleNamespace(migrations=[], seed_files=["world.sqlite"])
+
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr.apply_store_seed(
+            store,
+            engine=pr.ManagedEngine.POSTGRES,
+            bundle_dir=tmp_path,
+            port=5432,
+            dbname="b",
+            credentials=pr.EngineCredentials("harness", "pw"),
+            process_name="db",
+            sync_run=None,
+            migration_credentials=pr.EngineCredentials(pr.MIGRATOR_ROLE, "pw"),
+        )
+
+    assert raised.value.diagnostics == (diagnostic,)
+    assert not _needs_runtime_plan_repair(raised.value.diagnostics)
+    said = str(raised.value)
+    assert said.count("seed/seed_failed") == 1
+    assert "world.sqlite: " in said and "refills.refill_id" in said
+
+
 def _migrated(migration: str, seed: str, *, alk_table: bool = False, adopt: bool = True):
     """A baseline whose migrations ran as the migrations login and whose seed ran as the superuser; the check, and a
     runner for each login."""
@@ -2005,6 +2052,73 @@ def test_the_store_reads_and_resets_a_row_secured_world_while_the_tools_stay_und
         connection.execute("DELETE FROM riders WHERE name = 'bo'; INSERT INTO riders (name) VALUES ('cy')")
     store.restore(snapshot)
     assert sorted(row["name"] for row in store.table("riders")) == ["ada", "bo"]
+
+
+@real_postgres
+def test_the_agent_s_code_in_the_handler_child_reads_and_writes_as_the_tools_role_under_row_security(
+    door_worlds, monkeypatch, tmp_path
+):
+    """Everything the agent's code in its handler child asks of the world (a query, a table's records, the list of
+    tables, a write) is answered as the agent's tools' own role, under the customer's row security: never as the store
+    role, whose reads see past it so that checks grade the whole world."""
+    import test_handler_child as child_tests
+
+    from fi.alk.harness import chat_call_runner, privilege
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.handler_child import HandlerChannel, start_handler_child
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+
+    superuser, world, _door, _reset = door_worlds(True)
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        connection.execute(
+            "INSERT INTO riders (name) VALUES ('ada'), ('bo'); ALTER TABLE riders ENABLE ROW LEVEL SECURITY; "
+            "CREATE POLICY only_ada ON riders USING (name = 'ada') WITH CHECK (name <> 'eve')"
+        )
+    context, _source = child_tests._bundle(tmp_path)
+    (context.bundle_dir / "handlers" / "lookup_account.py").write_text(
+        "def handle(args, db):\n"
+        "    try:\n"
+        "        db.add('riders', {'name': 'eve'})\n"
+        "        wrote = True\n"
+        "    except Exception:\n"
+        "        wrote = False\n"
+        "    return {\n"
+        "        'records': sorted(row['name'] for row in db.records('riders')),\n"
+        "        'found': [row['name'] for row in db.find('riders', name='bo')],\n"
+        "        'query': [row['name'] for row in db.query('SELECT name FROM riders')],\n"
+        "        'collections': 'riders' in db.collections(),\n"
+        "        'wrote': wrote,\n"
+        "    }\n"
+    )
+    contract = AgentContract.model_validate_json((context.bundle_dir / "contract.json").read_text())
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "world_db": RuntimeEndpoint(
+                capability="world_db",
+                protocol="postgres",
+                address=superuser,
+                tool_address=world,
+                store_address=door_worlds.store_url,
+                log_address=door_worlds.log_url,
+            )
+        },
+    )
+    child = start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0)
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER)
+    try:
+        tools = chat_call_runner.tool_world(context.bundle_dir, contract, runtime, None, HandlerChannel(child.sock))
+        call = tools.call("lookup_account", {"account_id": "A-1"})
+    finally:
+        child.close()
+
+    assert call.ok, call.error
+    assert call.result == {"records": ["ada"], "found": [], "query": ["ada"], "collections": True, "wrote": False}
+    # The harness's own reading of the world, which checks grade, still sees every row.
+    assert sorted(row["name"] for row in tools.state()["riders"]) == ["ada", "bo"]
 
 
 def test_a_sentinel_is_read_as_the_login_at_the_baseline_and_the_log_reader_at_a_reset_never_the_harness():
@@ -3357,10 +3471,47 @@ def test_a_world_s_role_reads_the_trial_faults_the_runner_wrote(worlds, monkeypa
         """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
         "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
     )
+    conn = connect(0, "w0")
     monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
-    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", connect(0, "w0"))
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", conn)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+    finally:
+        conn.close()
 
-    assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+
+@real_postgres
+def test_a_world_s_role_reopens_its_faults_connection_after_backend_termination(worlds, monkeypatch):
+    """When a world reset terminates the proxy's cached faults connection with AdminShutdown, the next read
+    reopens it and succeeds instead of holding writes with faults_unknown."""
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy
+    from fi.alk.harness.world_door import TRIAL_FAULTS_DDL
+
+    connect, _reset, _baseline = worlds
+    _as_superuser("w0", TRIAL_FAULTS_DDL)
+    _as_superuser(
+        "w0",
+        "INSERT INTO _alk_trial_faults (id, faults) VALUES "
+        """(1, '[{"tool": "book", "kind": "timeout_before_commit"}]'::jsonb) """
+        "ON CONFLICT (id) DO UPDATE SET faults = EXCLUDED.faults",
+    )
+    first = connect(0, "w0")
+    second = connect(0, "w0")
+    monkeypatch.setattr(tool_trace_proxy, "DATABASE_URL", "the world's role")
+    monkeypatch.setattr(tool_trace_proxy, "_FAULTS_CONNECTION", first)
+    try:
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        _as_superuser("postgres", f"SELECT pg_terminate_backend({first.info.backend_pid})")
+        monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: second)
+
+        assert tool_trace_proxy._trial_faults() == [{"tool": "book", "kind": "timeout_before_commit"}]
+        assert first.closed
+        assert tool_trace_proxy._FAULTS_CONNECTION is second
+    finally:
+        first.close()
+        second.close()
 
 
 @real_postgres
