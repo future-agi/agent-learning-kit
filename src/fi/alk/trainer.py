@@ -1134,9 +1134,16 @@ _MAX_LABEL_CHARS = 128
 
 
 def _validate_label_str(name: str, value: str) -> str:
-    """Validate a training_run or checkpoint label (1..128 non-empty chars)."""
-    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_LABEL_CHARS:
-        raise ValueError(f"{name} must be a non-empty string of at most {_MAX_LABEL_CHARS} characters")
+    """Validate a training_run or checkpoint label (1..128 printable ASCII chars, non-empty)."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > _MAX_LABEL_CHARS
+        or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value)
+    ):
+        raise ValueError(
+            f"{name} must be a non-empty printable ASCII string of at most {_MAX_LABEL_CHARS} characters"
+        )
     return value
 
 

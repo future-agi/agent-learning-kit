@@ -2134,3 +2134,19 @@ def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
     assert rollout_headers[1]["X-FI-Training-Run"] == "qwen-grpo-dec10"
     assert rollout_headers[1]["X-FI-Round"] == "6"
     assert rollout_headers[1]["X-FI-Checkpoint"] == "ckpt-5"
+
+
+def test_trl_trainer_kwargs_and_stock_trainer_fail_closed() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer import TrainerError
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    Env = environment_factory(ENV, transport=Service(), keepalive_seconds=None, **KEYS)
+    with pytest.raises(TrainerError, match="GRPOTrainer"):
+        Env.trainer_kwargs()
+
+    rollout = make_rollout_func(Env)
+    stock_trainer = SimpleNamespace()
+    with pytest.raises(TrainerError, match="_alk_batch_inputs"):
+        rollout([[{"role": "user", "content": ""}]], stock_trainer)

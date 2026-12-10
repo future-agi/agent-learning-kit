@@ -220,10 +220,13 @@ def test_episode_sends_label_headers_and_validates_inputs() -> None:
     for bad_kwargs in (
         {"training_run": ""},
         {"training_run": "x" * 129},
+        {"training_run": "тест"},
+        {"training_run": "bad\nrun"},
         {"round": -1},
         {"round": True},
         {"checkpoint": ""},
         {"checkpoint": "y" * 129},
+        {"checkpoint": "ckpt-тест"},
     ):
         with pytest.raises(ValueError):
             with episode("Northwind", index=0, transport=Service(), keepalive_seconds=None, **bad_kwargs, **KEYS):

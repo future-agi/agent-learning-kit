@@ -377,8 +377,12 @@ class FutureAgiEnvironment:
 
     @classmethod
     def trainer_kwargs(cls) -> dict[str, Any]:
-        """Keyword arguments for ``trl.GRPOTrainer(...)`` to enable full 3-phase concurrency."""
-        return {"rollout_func": cls.rollout_func, "reward_funcs": [rollout_reward_func]}
+        """Refuse stock ``trl.GRPOTrainer`` wiring because it does not populate ``_alk_batch_inputs``."""
+        raise sdk.TrainerError(
+            "FutureAgiEnvironment.trainer_kwargs() is not supported with stock trl.GRPOTrainer "
+            "because stock GRPOTrainer does not populate _alk_batch_inputs; use "
+            "fi.alk.trainer_adapters.trl.GRPOTrainer(environment_factory=Env, ...) instead."
+        )
 
     @classmethod
     def _episode_labels(cls) -> dict[str, Any]:
@@ -842,6 +846,11 @@ def make_rollout_func(
             }
 
         batch_inputs = getattr(trainer, "_alk_batch_inputs", None)
+        if batch_inputs is None:
+            raise sdk.TrainerError(
+                "rollout_func requires fi.alk.trainer_adapters.trl.GRPOTrainer "
+                "(trainer._alk_batch_inputs is missing); do not pass rollout_func to stock trl.GRPOTrainer."
+            )
         env_classes: list[type[FutureAgiEnvironment]] = []
         openings: list[dict[str, Any]] = []
         for i in range(n):
@@ -976,6 +985,7 @@ def make_rollout_func(
                                 content = tokenizer.decode(
                                     last_turn_ids[idx], skip_special_tokens=True
                                 )
+                            # Matches policy_only eval (rl_test_trials.py): non-empty content without tool_calls routes to speech.
                             speech_text = clean_speech_text(content)
                             if speech_text:
                                 idxs_with_tool.append(idx)

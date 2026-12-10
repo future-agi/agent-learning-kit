@@ -23,7 +23,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import tempfile
 import uuid
@@ -168,6 +167,7 @@ class _Trial:
         *,
         checked: Any = None,
         door: Callable[[list[Any]], Any] | None = None,
+        user_built: bool = False,
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
@@ -178,6 +178,7 @@ class _Trial:
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
         self.door = chat_door(world, None, {}, self.faults) if door is None else door(self.faults)
+        self.user_built = bool(user_built)
         self.sub_goal_reasons: dict[str, str] | None = None
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
         self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
@@ -262,63 +263,6 @@ def grade_trial(episode: Episode, judge: Judge, joint_judge: Judge | None = None
     return replace(_decision(episode, judge, joint_judge), provenance=episode.door.provenance)
 
 
-_QUOTED_LITERAL = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*')""")
-_EXPECTED_COMPARISON = re.compile(
-    r"\b(expected|wanted|should be)(\s*[:=]\s*|\s+)([^\s,;]+)",
-    re.IGNORECASE,
-)
-_OP_COMPARISON = re.compile(r"(==|!=|>=|<=|(?<!-)>|<)(\s*)([^\s,;]+)")
-
-
-def _reference_scalars(value: Any) -> list[str]:
-    """Collect scalar reference values (excluding bools/None and 1-char strings) longest-first."""
-    found: set[str] = set()
-
-    def _walk(item: Any) -> None:
-        if item is None or isinstance(item, bool):
-            return
-        if isinstance(item, str):
-            stripped = item.strip()
-            if len(stripped) >= 2:
-                found.add(stripped)
-            return
-        if isinstance(item, (int, float)):
-            found.add(str(item))
-            return
-        if isinstance(item, Mapping):
-            for val in item.values():
-                _walk(val)
-            return
-        if isinstance(item, (list, tuple, set)):
-            for val in item:
-                _walk(val)
-
-    _walk(value)
-    return sorted(found, key=len, reverse=True)
-
-
-def sanitize_code_reason(
-    reason: str,
-    reference: Sequence[Mapping[str, Any]] = (),
-) -> str:
-    """Redact hidden reference values and quoted/expected literals from a code-check failure sentence."""
-    cleaned = reason.strip()
-    if not cleaned:
-        return ""
-    literals = _reference_scalars(reference)
-    if literals:
-        pattern = re.compile(
-            r"(?<![A-Za-z0-9_])(?:"
-            + "|".join(re.escape(literal) for literal in literals)
-            + r")(?![A-Za-z0-9_])"
-        )
-        cleaned = pattern.sub("[redacted]", cleaned)
-    cleaned = _QUOTED_LITERAL.sub('"[redacted]"', cleaned)
-    cleaned = _EXPECTED_COMPARISON.sub(r"\1\2[redacted]", cleaned)
-    cleaned = _OP_COMPARISON.sub(r"\1\2[redacted]", cleaned)
-    return cleaned
-
-
 def _decision_parts(
     episode: Episode, judge: Judge, joint_judge: Judge | None
 ) -> tuple[Decision, dict[str, bool | None]]:
@@ -340,7 +284,6 @@ def _decision_parts(
     reference = reference_of(scenario.solution)
     results: list[SubGoalResult] = []
     parts: dict[str, bool | None] = {}
-    code_failed: set[str] = set()
     pending: list[tuple[int, Any]] = []  # judged sub-goals still to decide, by their place in `results`
     lacking: set[str] = set()
     for name in scenario.sub_goals:
@@ -363,8 +306,6 @@ def _decision_parts(
                 return Decision(Status.ERRORED, "check_broken", f"{name}: {checked.said}"), parts
             held, why = checked.held, checked.said or None
             parts[name] = checked.held
-            if held is False:
-                code_failed.add(name)
         if judged and held is not False:
             if not messages and goal.conversation_only():
                 # The agent had no way to speak in this episode, so a zero here would be ours, not its.
@@ -396,19 +337,15 @@ def _decision_parts(
         # An ungraded trial carries no label, so none of its parts may be read as one either.
         trial.sub_goal_reasons = None
         return decision, parts
-    if str(trial.provenance.get("split") or "") == TRAIN:
+    # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
+    if getattr(trial, "user_built", False) and str(trial.provenance.get("split") or "") == TRAIN:
         reasons: dict[str, str] = {}
         for result in task_results(results):
             if result.held is not False:
                 continue
             raw_reason = (result.reason or "").strip()
-            if not raw_reason:
-                continue
-            reasons[result.name] = (
-                sanitize_code_reason(raw_reason, reference)
-                if result.name in code_failed or not result.judged
-                else raw_reason
-            )
+            if raw_reason:
+                reasons[result.name] = raw_reason
         trial.sub_goal_reasons = reasons
     else:
         trial.sub_goal_reasons = None
@@ -516,12 +453,14 @@ class BundleReleases(Served):
         judge: Judge = judge_sub_goal,
         joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
+        user_built: bool = False,
     ) -> None:
         self._judge = judge
         # As the hosted scheduler: judged sub-goals go to one judge together, which also reports a customer
         # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
         self._joint_judge = joint_judge
         self._customer = customer
+        self._user_built = bool(user_built)
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
         rosters = dict(rosters or {})
@@ -629,6 +568,7 @@ class BundleReleases(Served):
                     release.catalogue,
                     speech,
                     provenance={**release.identity, "task": task, "split": release.splits[task]},
+                    user_built=self._user_built,
                 ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,

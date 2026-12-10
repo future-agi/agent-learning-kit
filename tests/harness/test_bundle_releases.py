@@ -822,48 +822,31 @@ def test_bundle_releases_wires_step_limit(built):
     assert default_step_limit(2) == 25
 
 
-def test_sub_goal_reasons_train_only_sanitized_and_never_in_call(built):
-    """Failure sentences are sanitized, kept on train split for /episode_log, and absent from test split & /call."""
+def test_sub_goal_reasons_user_built_train_only_and_never_in_call(built):
+    """Failure sentences are omitted for ready-made and test-split episodes, and never sent in /call."""
     import json
 
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from fi.alk.harness.bundle_releases import sanitize_code_reason
     from fi.alk.harness.ors_routes import ors_router
-
-    sanitized = sanitize_code_reason(
-        "order 'ORD-1041' expected 42 != 99",
-        [{"tool": "cancel_order", "arguments": {"order_id": "ORD-1041", "amount": 42}}],
-    )
-    assert "ORD-1041" not in sanitized
-    assert "42" not in sanitized
-    assert "99" not in sanitized
-    assert "[redacted]" in sanitized
-
-    # Single-pass token-bounded redaction must not corrupt "order" or "[redacted]".
-    bounded = sanitize_code_reason(
-        "order 'ORD-1041' failed: expected: 42, expected=42, total > 10",
-        [{"tool": "cancel_order", "arguments": {"code": "red", "flag": "or", "order_id": "ORD-1041"}}],
-    )
-    assert bounded.startswith('order "[redacted]" failed:')
-    assert "42" not in bounded and "10" not in bounded
-    assert "[redacted]" in bounded and "[[redacted]" not in bounded
 
     class _FalseJudge:
         async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
             return False, "judge noted wrong item"
 
-    releases = BundleReleases(
-        [(built / "environment", built / "suite")],
-        customer=_scripted(),
-        judge=_FalseJudge(),
-    )
-    app = FastAPI()
-    app.include_router(ors_router(releases))
-    client = TestClient(app)
+    def _make_client(*, user_built: bool) -> TestClient:
+        releases = BundleReleases(
+            [(built / "environment", built / "suite")],
+            customer=_scripted(),
+            judge=_FalseJudge(),
+            user_built=user_built,
+        )
+        app = FastAPI()
+        app.include_router(ors_router(releases))
+        return TestClient(app)
 
-    def _open_and_finish(task_spec: str) -> tuple[str, dict]:
+    def _open_and_finish(client: TestClient, task_spec: str) -> tuple[str, dict]:
         sid = ""
         for line in client.post("/create_session").text.splitlines():
             if line.startswith("data: ") and not sid:
@@ -891,23 +874,29 @@ def test_sub_goal_reasons_train_only_sanitized_and_never_in_call(built):
                 chunks.append(line[6:])
         return sid, json.loads("".join(chunks))
 
-    # Train episode: /call omits sub_goal_reasons, /episode_log includes sanitized reasons.
-    train_tasks = client.post(f"/{ENV}/tasks", json={"split": "train"}).json()["tasks"]
+    # 1. Ready-made environment (user_built=False): train episode omits sub_goal_reasons on /call and /episode_log.
+    ready_client = _make_client(user_built=False)
+    train_tasks = ready_client.post(f"/{ENV}/tasks", json={"split": "train"}).json()["tasks"]
     assert train_tasks
-    sid_train, call_body = _open_and_finish(train_tasks[0])
-    obs_train = call_body["output"]["metadata"]["futureagi_grading"]["observations"]
-    assert "sub_goal_reasons" not in obs_train
-    log_train = client.get("/episode_log", headers={"X-Session-ID": sid_train}).json()
-    assert "rows" in log_train
-    assert "sub_goal_reasons" in log_train
-    assert log_train["sub_goal_reasons"]
+    sid_ready, call_ready = _open_and_finish(ready_client, train_tasks[0])
+    assert "sub_goal_reasons" not in call_ready["output"]["metadata"]["futureagi_grading"]["observations"]
+    log_ready = ready_client.get("/episode_log", headers={"X-Session-ID": sid_ready}).json()
+    assert "rows" in log_ready
+    assert "sub_goal_reasons" not in log_ready
 
-    # Test episode: /call and /episode_log both omit sub_goal_reasons.
-    test_tasks = client.post(f"/{ENV}/tasks", json={"split": "test"}).json()["tasks"]
+    # 2. User-built environment (user_built=True): train episode omits from /call, includes raw reasons on /episode_log.
+    built_client = _make_client(user_built=True)
+    sid_train, call_train = _open_and_finish(built_client, train_tasks[0])
+    assert "sub_goal_reasons" not in call_train["output"]["metadata"]["futureagi_grading"]["observations"]
+    log_train = built_client.get("/episode_log", headers={"X-Session-ID": sid_train}).json()
+    assert "rows" in log_train
+    assert log_train.get("sub_goal_reasons")
+
+    # 3. User-built environment on test split: /call and /episode_log both omit sub_goal_reasons.
+    test_tasks = built_client.post(f"/{ENV}/tasks", json={"split": "test"}).json()["tasks"]
     if test_tasks:
-        sid_test, call_test = _open_and_finish(test_tasks[0])
-        obs_test = call_test["output"]["metadata"]["futureagi_grading"]["observations"]
-        assert "sub_goal_reasons" not in obs_test
-        log_test = client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
+        sid_test, call_test = _open_and_finish(built_client, test_tasks[0])
+        assert "sub_goal_reasons" not in call_test["output"]["metadata"]["futureagi_grading"]["observations"]
+        log_test = built_client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
         assert "rows" in log_test
         assert "sub_goal_reasons" not in log_test

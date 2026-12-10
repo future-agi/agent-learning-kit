@@ -369,7 +369,7 @@ class _LaneTrial(_Trial):
     def __init__(
         self, *args: Any, methods: Mapping[str, str], lease: _Lease, secrets: Mapping[str, tuple[str, str]], **kwargs: Any
     ) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, user_built=True, **kwargs)
         self._methods = methods
         self._secrets = secrets
         # The lane this trial's world is on: grading reads it only while it is still this episode's.
