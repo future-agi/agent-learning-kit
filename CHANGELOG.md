@@ -11,6 +11,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   returns a tool refusal.
 - Build and certify-only runs now write `rl-serve.json` (unserved scenarios and pre-session tool specs) and the
   sandbox server stamps `X-ORS-Server: alk` on handled HTTP responses.
+- Harness readiness classification (`fi.alk.harness.chat_readiness._failure_code`) and runtime dependency repair
+  (`fi.alk.harness.runtime_repair._explicit_dependency_candidate`) now handle missing Python module errors
+  (`ModuleNotFoundError` / `No module named '<mod>'`) from non-network, non-`tool_events` 5xx chat responses as
+  `chat_ingress_failed` and match them (as well as dependency-extra `install pkg[extra]` hints) against source
+  `[project.optional-dependencies]` extras with exact-over-inferred ranking and fail-closed validation.
 - `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
   leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
   under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and

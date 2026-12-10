@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -24,6 +25,7 @@ from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
 
 logger = logging.getLogger(__name__)
+_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
 
 
 def _chat_target_cause(trace):
@@ -62,6 +64,17 @@ def _failure_code(trace):
         return "chat_ingress_configuration_invalid"
     if status in {401, 403}:
         return "credential_missing"
+    if (
+        stage != "tool_events"
+        and not trace.get("network_error")
+        and isinstance(status, int)
+        and 500 <= status < 600
+        and any(
+            _MISSING_MODULE_RE.search(str(trace.get(field) or ""))
+            for field in ("error", "response_excerpt")
+        )
+    ):
+        return "chat_ingress_failed"
     if (
         status in {408, 429, 502, 503, 504}
         or trace.get("network_error")
