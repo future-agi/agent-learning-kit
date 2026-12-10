@@ -252,6 +252,12 @@ def _dependencies(manifest: dict[str, Any]) -> set[str]:
     return names
 
 
+_SEARCH_PATH_RE = re.compile(
+    r"^\s*SET\s+(?:SESSION\s+)?search_path\s*(?:TO|=)\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:\s*(?:,|;|$))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
 def uses_langgraph_postgres_checkpointer(
     root: Path, reached: Iterable[Path] = ()
 ) -> bool:
@@ -263,6 +269,57 @@ def uses_langgraph_postgres_checkpointer(
         and not _within(name, "langgraph.checkpoint.postgres.shallow")
         for name in imported
     )
+
+
+def langgraph_checkpoint_schemas(
+    root: Path, reached: Iterable[Path] = ()
+) -> tuple[str, ...]:
+    """Custom Postgres schemas targeted by literal ``SET [SESSION] search_path TO/= <schema>``
+    SQL statements in the agent's Python source, filtered through ``safe_schema_name``."""
+    from .source_schema.ddl import safe_schema_name
+
+    found: set[str] = set()
+    budget = ParseBudget()
+    escapes = EscapeBudget(reader="search_path scan")
+
+    def _scan_file(path: Path) -> None:
+        text = read_module(path, needles=(b"search_path",), escapes=escapes, also=(also := []))
+        if text is None:
+            return
+        for reading in (text, *also):
+            if not budget.spend(reading):
+                continue
+            tree = parsed_or_syntax_error(reading)
+            if not isinstance(tree, ast.Module):
+                continue
+            pending: list[ast.AST] = [tree]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, ast.JoinedStr):
+                    # f-strings like f"SET search_path TO app{env}" have dynamic schema names.
+                    continue
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    # Bare string statements (module/class/function docstrings) are not executed SQL.
+                    continue
+                if isinstance(node, ast.If) and _is_type_checking(node.test):
+                    pending.extend(node.orelse)
+                    continue
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if (match := _SEARCH_PATH_RE.match(node.value)) is not None:
+                        raw_schema = match.group(1)
+                        if safe_schema_name(raw_schema):
+                            found.add(raw_schema.lower())
+                else:
+                    pending.extend(ast.iter_child_nodes(node))
+
+    for directory, files in _python_folders(root, every=True):
+        for file_name in sorted(files):
+            if file_name.endswith(".py"):
+                _scan_file(directory / file_name)
+    for path in sorted(reached):
+        if path.suffix == ".py" and not is_within(path, root):
+            _scan_file(path)
+    return tuple(sorted(found))
 
 
 def _python_imports(

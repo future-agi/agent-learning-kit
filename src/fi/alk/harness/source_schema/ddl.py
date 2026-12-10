@@ -10,6 +10,11 @@ DOCUMENTED_DDL = re.compile(
 )
 
 _SQL_IDENT = r'(?:"(?:[^"]|"")+"|[^\W\d][\w$]*)'
+_SAFE_SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", re.ASCII)
+_CREATE_SCHEMA = re.compile(
+    r"CREATE\s+SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]{0,62})\s*;?",
+    re.IGNORECASE | re.ASCII,
+)
 # Shortcut: matches sole-action ALTER TABLE statements only; a multi-action
 # ALTER TABLE mixing schema DDL (e.g. ADD COLUMN) with ENABLE ROW LEVEL SECURITY
 # passes through unchanged (producing a deny-all world, not a security bypass).
@@ -21,7 +26,20 @@ _UNSAFE_WORLD_ALTER_TABLE = re.compile(
 )
 
 
+def safe_schema_name(name: str) -> bool:
+    """Whether ``name`` is a plain ASCII unquoted customer schema identifier safe for world seeding."""
+    if _SAFE_SCHEMA_NAME.fullmatch(name) is None:
+        return False
+    lowered = name.lower()
+    return (
+        lowered not in {"public", "information_schema", "authorization"}
+        and not lowered.startswith(("pg_", "alk_"))
+    )
+
+
 def _keep_ddl_statement(statement: str) -> bool:
+    if (match := _CREATE_SCHEMA.fullmatch(statement)) is not None:
+        return safe_schema_name(match.group("name"))
     return bool(DOCUMENTED_DDL.match(statement)) and not _UNSAFE_WORLD_ALTER_TABLE.match(statement)
 
 

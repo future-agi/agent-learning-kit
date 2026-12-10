@@ -1113,3 +1113,29 @@ def test_the_sessions_python_answer_is_kept_for_a_python_runtime(tmp_path: Path)
     runtime = {"language": "python", "command": ["python", "agent.py"]}
 
     assert _session_saved(tmp_path, files, runtime, cached="traceai") == "traceai"
+
+
+def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path: Path) -> None:
+    from fi.alk.harness.instrumentation_evidence import langgraph_checkpoint_schemas
+
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "app/main.py": (
+                '"""SET search_path TO docschema"""\n'
+                "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n"
+                '    _TC = "SET search_path TO tc_only"\n'
+                "async def init(conn, env):\n"
+                '    await conn.execute("SET search_path TO planner_internal")\n'
+                '    await conn.execute("SET SESSION search_path = custom_ckpt, public")\n'
+                '    await conn.execute(f"SET search_path TO app{env}")\n'
+                '    await conn.execute("SET search_path TO public")\n'
+                '    await conn.execute(\'SET search_path TO "$user", public\')\n'
+                '    await conn.execute("SET search_path TO pg_catalog")\n'
+                '    await conn.execute("SET search_path TO alk_w0")\n'
+                '    await conn.execute("SET search_path TO k\\u212aelvin")\n'
+            )
+        },
+    )
+    assert langgraph_checkpoint_schemas(repo) == ("custom_ckpt", "planner_internal")

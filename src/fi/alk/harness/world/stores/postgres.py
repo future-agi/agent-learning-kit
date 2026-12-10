@@ -52,12 +52,13 @@ _WORLD_CODE_PATH = "pg_catalog, public, pg_temp"
 
 
 # A world trigger that fires even with triggers suspended (replica mode): a reset as the harness would run it.
+_CUSTOMER_NS = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
 _TRIGGERS_FIRING_ANYWAY = (
     "SELECT c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgenabled IN ('A', 'R') "
+    f"WHERE {_CUSTOMER_NS} AND NOT t.tgisinternal AND t.tgenabled IN ('A', 'R') "
     "UNION ALL SELECT c.relname, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class "
-    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND r.ev_enabled IN ('A', 'R')"
+    f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_CUSTOMER_NS} AND r.ev_enabled IN ('A', 'R')"
 )
 # Each foreign key between two of the world's tables: (child, parent).
 _FOREIGN_KEYS = (
