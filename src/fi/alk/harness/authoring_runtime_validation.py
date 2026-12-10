@@ -49,7 +49,10 @@ from .privilege import isolation_mode
 
 if TYPE_CHECKING:
     from .job import FailureCause
-    from .runtime_repair import UnsupportedChatIngressRefusal
+    from .runtime_repair import (
+        UnsupportedChatIngressRefusal,
+        UnsupportedVoiceTransportRefusal,
+    )
     from .source_model import SourceModel
     from .world_ir import WorldIR
 
@@ -1256,6 +1259,27 @@ def _unsupported_chat_ingress_error(
         diagnostics=(diagnostic,),
         cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
     )
+
+
+def _unsupported_voice_transport_error(
+    refusal: UnsupportedVoiceTransportRefusal,
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import HarnessStage
+    from .runtime_repair import UNSUPPORTED_VOICE_TRANSPORT_CODE
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="voice_transport",
+        code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+        message=refusal.reason,
+        evidence_refs=refusal.evidence_paths,
+    )
+    return RuntimeValidationError(
+        "environment",
+        f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
+        diagnostics=(diagnostic,),
+    )
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
@@ -1635,7 +1659,10 @@ async def validate_once(
         )
         (authoring / "runtime-validation.json").unlink(missing_ok=True)
         if not external_provider and (authoring / "contract.json").is_file():
-            from .runtime_repair import detect_unsupported_chat_ingress
+            from .runtime_repair import (
+                detect_unsupported_chat_ingress,
+                detect_unsupported_voice_transport,
+            )
 
             try:
                 saved_contract = AgentContract.model_validate_json(
@@ -1653,6 +1680,14 @@ async def validate_once(
                 )
                 if unsupported_refusal is not None:
                     raise _unsupported_chat_ingress_error(unsupported_refusal)
+                voice_refusal = detect_unsupported_voice_transport(
+                    source,
+                    saved_contract,
+                    connector=str(job.agent.connector or "auto"),
+                    subfolder=job.source.subfolder,
+                )
+                if voice_refusal is not None:
+                    raise _unsupported_voice_transport_error(voice_refusal)
 
     # The real execution consumes its credential file. Validation gets a private copy,
     # with the same purpose map, so it cannot destroy the execution handoff.

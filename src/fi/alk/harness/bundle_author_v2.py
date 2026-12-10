@@ -4761,6 +4761,29 @@ def resolve_environment_plan(
     is_livekit = connector == "livekit" or (
         connector == "auto" and (contract_modality or "").strip().lower() == "voice"
     )
+    if (
+        connector == "auto"
+        and (contract_modality or "").strip().lower() == "voice"
+        and not (
+            job.source.kind is SourceKind.PROVIDER
+            and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
+        )
+    ):
+        from .runtime_repair import (
+            UNSUPPORTED_VOICE_TRANSPORT_CODE,
+            detect_unsupported_voice_transport,
+        )
+
+        voice_refusal = detect_unsupported_voice_transport(
+            root,
+            {"modality": "voice", "runtime": contract_runtime or {}},
+            connector=connector,
+            subfolder=subfolder,
+        )
+        if voice_refusal is not None:
+            raise BundleAuthorError(
+                f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {voice_refusal.reason}"
+            )
     needs_target_secrets = any(
         reference.purpose == SecretPurpose.TARGET_PROVIDER.value
         for reference in job.agent.secret_refs.values()

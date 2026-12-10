@@ -255,6 +255,11 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.UNSUPPORTED,
             retryable=False,
         ),
+        "unsupported_voice_transport": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.UNSUPPORTED,
+            retryable=False,
+        ),
         "source_data_invariant_violated": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
