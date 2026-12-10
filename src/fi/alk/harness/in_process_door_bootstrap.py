@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import typing
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib import request
@@ -253,8 +254,80 @@ def _refused_stream(tool: str, function: Any) -> Any:
     return refused
 
 
-def door(tool: str) -> Any:
-    """The decorator that puts the world's door in front of one tool."""
+def _wrap_tool_object(tool_name: str, obj: Any) -> Any:
+    """Wrap a returned tool callable or LangChain-style BaseTool/StructuredTool (.func/.coroutine)."""
+    if hasattr(obj, "func") or hasattr(obj, "coroutine"):
+        fn = getattr(obj, "func", None)
+        if callable(fn) and not getattr(fn, "__alk_world_door__", False):
+            wrapped_fn = door(tool_name)(fn)
+            try:
+                setattr(obj, "func", wrapped_fn)
+            except (AttributeError, TypeError, ValueError):
+                object.__setattr__(obj, "func", wrapped_fn)
+        coro = getattr(obj, "coroutine", None)
+        if callable(coro) and not getattr(coro, "__alk_world_door__", False):
+            wrapped_coro = door(tool_name)(coro)
+            try:
+                setattr(obj, "coroutine", wrapped_coro)
+            except (AttributeError, TypeError, ValueError):
+                object.__setattr__(obj, "coroutine", wrapped_coro)
+        return obj
+    if callable(obj) and not inspect.isclass(obj):
+        return door(tool_name)(obj)
+    return obj
+
+
+def _wrap_factory_result(result: Any, tool_names: Sequence[str]) -> Any:
+    """Wrap tools returned by a `construct` factory, matching by `.name`/`__name__` or position."""
+    if not tool_names:
+        return result
+    if isinstance(result, (list, tuple)):
+        items = list(result)
+        named_set = set(tool_names)
+        out: list[Any] = []
+        for idx, item in enumerate(items):
+            item_name = getattr(item, "name", None) or getattr(item, "__name__", None)
+            if isinstance(item_name, str) and item_name in named_set:
+                out.append(_wrap_tool_object(item_name, item))
+            elif len(items) == len(tool_names):
+                out.append(_wrap_tool_object(tool_names[idx], item))
+            else:
+                out.append(item)
+        return type(result)(out)
+    if len(tool_names) == 1:
+        return _wrap_tool_object(tool_names[0], result)
+    return result
+
+
+def door(tool: str | Sequence[str]) -> Any:
+    """The decorator that puts the world's door in front of one tool or a factory's returned tools."""
+    if not isinstance(tool, str):
+        tool_names = tuple(str(t) for t in tool if t)
+
+        def wrap_factory(function: Any) -> Any:
+            if (
+                getattr(function, "__alk_world_door__", False)
+                or not callable(function)
+                or inspect.isclass(function)
+            ):
+                return function
+            if inspect.iscoroutinefunction(function):
+
+                @functools.wraps(function)
+                async def factory_async(*args: Any, **kwargs: Any) -> Any:
+                    return _wrap_factory_result(await function(*args, **kwargs), tool_names)
+
+                setattr(factory_async, DECORATOR, True)
+                return factory_async
+
+            @functools.wraps(function)
+            def factory_sync(*args: Any, **kwargs: Any) -> Any:
+                return _wrap_factory_result(function(*args, **kwargs), tool_names)
+
+            setattr(factory_sync, DECORATOR, True)
+            return factory_sync
+
+        return wrap_factory
 
     def wrap(function: Any) -> Any:
         if (
@@ -333,13 +406,14 @@ def door(tool: str) -> Any:
     return wrap
 
 
-def decorate_source(source: str, targets: dict[str, str]) -> ast.Module | None:
+def decorate_source(source: str, targets: dict[str, Any]) -> ast.Module | None:
     """The module's code with the door as the innermost decorator of each target: `targets` maps a callable's path
-    in the module (`update_record`, `Tools.update_record`) to its tool name. None when no target is found."""
+    in the module (`update_record`, `Tools.update_record`) to its tool name (or list of names for a factory).
+    None when no target is found."""
     return _decorate(source, targets)[0]
 
 
-def _decorate(source: str, targets: dict[str, str]) -> tuple[ast.Module | None, set[str]]:
+def _decorate(source: str, targets: dict[str, Any]) -> tuple[ast.Module | None, set[str]]:
     """`decorate_source`, and which target paths got the decorator."""
     tree = ast.parse(source)
     decorated: set[str] = set()
@@ -352,7 +426,14 @@ def _decorate(source: str, targets: dict[str, str]) -> tuple[ast.Module | None, 
                 tool = targets.get(f"{prefix}{node.name}")
                 if tool is None:
                     continue
-                call = ast.Call(func=ast.Name(id=DECORATOR, ctx=ast.Load()), args=[ast.Constant(value=tool)], keywords=[])
+                if isinstance(tool, (list, tuple)):
+                    arg_node: ast.expr = ast.List(
+                        elts=[ast.Constant(value=str(one)) for one in tool],
+                        ctx=ast.Load(),
+                    )
+                else:
+                    arg_node = ast.Constant(value=tool)
+                call = ast.Call(func=ast.Name(id=DECORATOR, ctx=ast.Load()), args=[arg_node], keywords=[])
                 # Last in the list is applied first: the framework's decorators receive the wrapped function.
                 node.decorator_list.append(ast.copy_location(call, node))
                 decorated.add(f"{prefix}{node.name}")
@@ -535,19 +616,33 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
-def bindings() -> dict[str, dict[str, str]]:
-    """The bound tools by module: `{module: {callable path: tool name}}`."""
+def bindings() -> dict[str, dict[str, str | list[str]]]:
+    """The bound tools by module: `{module: {callable path: tool name or [tool names]}}`."""
     try:
         listed = json.loads(os.environ.get("ALK_WORLD_DOOR_BINDINGS", "[]"))
     except ValueError:
         return {}
-    modules: dict[str, dict[str, str]] = {}
+    grouped: dict[str, dict[str, list[str]]] = {}
+    is_factory: dict[tuple[str, str], bool] = {}
     for item in listed if isinstance(listed, list) else []:
         if not isinstance(item, dict):
             continue
         name, module, path = item.get("name"), item.get("module"), item.get("callable")
         if all(isinstance(value, str) and value for value in (name, module, path)):
-            modules.setdefault(module, {})[path] = name
+            bucket = grouped.setdefault(module, {}).setdefault(path, [])
+            if name not in bucket:
+                bucket.append(name)
+            if item.get("mode") == "construct":
+                is_factory[(module, path)] = True
+    modules: dict[str, dict[str, str | list[str]]] = {}
+    for module, paths in grouped.items():
+        mod_map: dict[str, str | list[str]] = {}
+        for path, names in paths.items():
+            if len(names) > 1 or is_factory.get((module, path), False):
+                mod_map[path] = names
+            else:
+                mod_map[path] = names[0]
+        modules[module] = mod_map
     return modules
 
 

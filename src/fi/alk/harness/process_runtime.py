@@ -7952,6 +7952,131 @@ _NORMALISE_MEMBERSHIPS = (
 )
 
 
+_SQL_ROLE_REF_RE = re.compile(
+    r"\b(?:SET\s+(?:LOCAL\s+)?ROLE|CREATE\s+ROLE)\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?"
+    r"|\bGRANT\b[^;]*?\bTO\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?",
+    re.IGNORECASE,
+)
+_CODE_SET_ROLE_RE = re.compile(
+    r"\bSET\s+(?:LOCAL\s+)?ROLE\s+['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?",
+    re.IGNORECASE,
+)
+_IGNORED_PG_ROLES = frozenset(
+    {
+        "postgres",
+        "public",
+        "none",
+        "null",
+        "current_user",
+        "session_user",
+        "current_role",
+        MIGRATOR_ROLE,
+        READER_ROLE,
+        WORLD_ROLE_GROUP,
+        DOOR_ROLE_GROUP,
+        LOG_ROLE_GROUP,
+    }
+)
+_HARNESS_ROLE_PREFIXES = (
+    WORLD_ROLE_PREFIX,
+    DOOR_ROLE_PREFIX,
+    STORE_ROLE_PREFIX,
+    LOG_ROLE_PREFIX,
+    "alk_",
+)
+
+
+def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
+    """Non-harness Postgres roles the agent's SQL/code switches to or references."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        if not raw:
+            return
+        name = raw.strip().lower()
+        if (
+            not name
+            or name in seen
+            or name in _IGNORED_PG_ROLES
+            or any(name.startswith(prefix) for prefix in _HARNESS_ROLE_PREFIXES)
+        ):
+            return
+        seen.add(name)
+        found.append(name)
+
+    for rel in (*store.migrations, *store.seed_files):
+        path = bundle_dir / rel
+        if path.suffix.lower() != ".sql" or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _SQL_ROLE_REF_RE.finditer(text):
+            _add(match.group(1) or match.group(2))
+
+    skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+    for path in bundle_dir.rglob("*"):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if path.suffix.lower() not in {".py", ".sql"} or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _CODE_SET_ROLE_RE.finditer(text):
+            _add(match.group(1))
+    return found
+
+
+def _ensure_agent_postgres_roles(
+    *,
+    port: int,
+    credentials: EngineCredentials,
+    baseline_db: str,
+    bundle_dir: Path,
+    store: StoreEntry,
+    sql_runner: SqlRunner,
+    process_name: str,
+) -> None:
+    """Create NOLOGIN agent roles (e.g. analyst_ro) with read access to non-harness schemas."""
+    roles = _agent_postgres_roles(bundle_dir, store)
+    if not roles:
+        return
+    for role in roles:
+        ident = role.replace('"', '""')
+        _call_sql(
+            sql_runner,
+            stage="baseline",
+            process_name=process_name,
+            host="localhost",
+            port=port,
+            user=credentials.username,
+            password=credentials.password,
+            dbname=baseline_db,
+            statement=(
+                f"DO $$ BEGIN "
+                f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
+                f'CREATE ROLE "{ident}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; '
+                f"END IF; "
+                f"END $$; "
+                f'GRANT "{ident}" TO "{WORLD_ROLE_GROUP}"; '
+                f"DO $$ DECLARE s record; t record; BEGIN "
+                f"FOR s IN SELECT nspname FROM pg_namespace "
+                f"WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP "
+                f"EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, {_literal(role)}); "
+                f"FOR t IN SELECT tablename FROM pg_tables "
+                f"WHERE schemaname = s.nspname AND tablename NOT LIKE '\\_alk\\_%' LOOP "
+                f"EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', s.nspname, t.tablename, {_literal(role)}); "
+                f"END LOOP; "
+                f"END LOOP; "
+                f"END $$"
+            ),
+        )
+
+
 def seed_store_safely(
     store: StoreEntry,
     *,
@@ -8104,6 +8229,15 @@ def seed_store_safely(
                 password=credentials.password,
                 dbname=dbname,
                 statement=_NO_CREATE_IN_WORLD,
+            )
+            _ensure_agent_postgres_roles(
+                port=port,
+                credentials=credentials,
+                baseline_db=dbname,
+                bundle_dir=bundle_dir,
+                store=store,
+                sql_runner=sql_runner,
+                process_name=process_name,
             )
             if login is not None:
                 # Every check done: the bundle's sentinel is read as the restricted login, never as the harness.

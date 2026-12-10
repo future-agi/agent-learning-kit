@@ -1863,3 +1863,63 @@ def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(mo
     assert getattr(mod.plain.run, "__alk_world_door__", False)
     assert mod.plain.run("q") == "plain:q"
     assert [body["name"] for path, body in sent if path == "/begin"] == ["plain_tool"]
+
+
+def test_bindings_groups_construct_factory_tools_without_overwriting(monkeypatch):
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {
+                    "name": "describe_schema",
+                    "module": "agent.graph",
+                    "callable": "make_db_tools",
+                    "mode": "construct",
+                },
+                {
+                    "name": "run_sql",
+                    "module": "agent.graph",
+                    "callable": "make_db_tools",
+                    "mode": "construct",
+                },
+            ]
+        ),
+    )
+    assert bootstrap.bindings() == {
+        "agent.graph": {"make_db_tools": ["describe_schema", "run_sql"]}
+    }
+
+
+def test_door_wraps_construct_factory_returned_tools_not_factory(monkeypatch):
+    import asyncio
+
+    sent = _fake_door_post(monkeypatch)
+
+    class FakeStructuredTool:
+        def __init__(self, name: str, func, coroutine=None):
+            self.name = name
+            self.func = func
+            self.coroutine = coroutine
+
+    @bootstrap.door(["describe_schema", "run_sql"])
+    def make_db_tools(url: str):
+        def describe_schema(table: str = "orders") -> str:
+            return f"schema:{table}:{url}"
+
+        async def run_sql(query: str) -> str:
+            return f"rows:{query}:{url}"
+
+        return [
+            FakeStructuredTool("describe_schema", describe_schema),
+            FakeStructuredTool("run_sql", lambda q: f"sync:{q}", coroutine=run_sql),
+        ]
+
+    tools = make_db_tools("postgres://example")
+    assert sent == []
+    assert tools[0].func("customers") == "schema:customers:postgres://example"
+    assert asyncio.run(tools[1].coroutine("SELECT 1")) == "rows:SELECT 1:postgres://example"
+    assert [body["name"] for path, body in sent if path == "/begin"] == [
+        "describe_schema",
+        "run_sql",
+    ]
+    assert len([body for path, body in sent if path == "/end"]) == 2
