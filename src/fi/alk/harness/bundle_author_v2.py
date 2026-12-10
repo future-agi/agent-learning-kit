@@ -87,6 +87,7 @@ from .contract import (
     runtime_public_environment,
 )
 from .framework_servers import (
+    adk_cli_chat_problem,
     server_app,
     server_command,
     server_interface_rewritten,
@@ -6079,6 +6080,14 @@ def resolve_environment_plan(
             and (contract_is_callback or discovered_callback is not None)
         )
         contract_interface_protocol = str(interface.get("protocol") or "").strip().lower()
+        if (
+            not is_livekit
+            and not is_callback
+            and contract_modality == "chat"
+            and runtime_command
+        ):
+            if adk_problem := adk_cli_chat_problem(runtime_command):
+                raise BundleAuthorError(adk_problem)
         is_streamlit_adapter = bool(
             not is_livekit
             and not is_callback

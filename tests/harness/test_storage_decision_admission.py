@@ -788,3 +788,38 @@ def test_save_and_seal_agree_on_framework_servers(tmp_path, kind, expected_ok):
     save_accepts = not save_result.get("is_error")
     assert save_accepts is expected_ok
     assert save_accepts is seal_accepts
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["adk", "run", "llm_auditor"],
+        ["poetry", "run", "adk", "run", "llm_auditor"],
+        ["python", "-m", "google.adk.cli", "eval", "llm_auditor"],
+    ],
+)
+def test_adk_run_and_eval_refused_at_contract_save(tmp_path, command):
+    source = tmp_path / "source"
+    _adk_source(source, "llm_auditor")
+    out = tmp_path / "out"
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "command": command,
+                "interface": {
+                    "kind": "command",
+                    "protocol": "fi.alk",
+                    "command_input": {"mode": "stdin_text"},
+                },
+            },
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result.get("is_error")
+    text = result["content"][0]["text"]
+    assert "adk-interactive-cli-unsupported" in text
+    assert "adk api_server" in text
+    assert not (out / "contract.json").exists()

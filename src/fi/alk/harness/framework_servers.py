@@ -26,6 +26,13 @@ def _ignored_parts() -> set[str]:
     return _IGNORED_ARTIFACT_PARTS
 
 
+_ADK_NON_CHAT_SUBCOMMANDS = frozenset({"run", "eval"})
+_ADK_RUNNERS = frozenset({"uv", "poetry", "pdm", "hatch", "pipenv", "conda", "mamba", "rye", "pixi"})
+_ADK_RUNNER_VALUE_OPTS = frozenset(
+    {"--project", "--directory", "--group", "--extra", "--with", "--python", "--env-file", "-C", "-p", "-n", "--name", "--prefix"}
+)
+
+
 def _adk_server_arguments(command: list[str]) -> list[str] | None:
     """The arguments after ``adk web`` or ``adk api_server`` (one HTTP API; ``web`` adds the dev UI), or None for any
     other argv."""
@@ -40,6 +47,73 @@ def _adk_server_arguments(command: list[str]) -> list[str] | None:
             if normalized[index + 1] in {"web", "api_server"}:
                 return normalized[index + 2 :]
     return None
+
+
+def _adk_non_chat_subcommand(command: list[str]) -> str | None:
+    """Return ``run`` / ``eval`` when ``command`` launches the Google ADK CLI with an
+    interactive/eval subcommand (after optional ``env`` or package-runner prefixes), or None.
+
+    # shortcut: unparsed ``sh -c "..."`` strings are not shell-tokenized here, matching
+    # ``_adk_server_arguments``; contract validation already forbids shell launchers in repair.
+    """
+    normalized = [str(item).strip() for item in command if str(item).strip()]
+    index = 0
+    if index < len(normalized) and Path(normalized[index]).name == "env":
+        index += 1
+        while index < len(normalized) and (
+            normalized[index].startswith("-") or "=" in normalized[index]
+        ):
+            index += 1
+    while index < len(normalized) and "=" in normalized[index] and not normalized[index].startswith("-"):
+        index += 1
+    if index + 1 < len(normalized) and Path(normalized[index]).name in _ADK_RUNNERS:
+        probe = index + 1
+        while probe < len(normalized) and normalized[probe].startswith("-"):
+            opt = normalized[probe]
+            probe += 2 if opt in _ADK_RUNNER_VALUE_OPTS else 1
+        if probe < len(normalized) and normalized[probe] in {"run", "exec"}:
+            index = probe + 1
+            while index < len(normalized):
+                tok = normalized[index]
+                if tok == "--":
+                    index += 1
+                    break
+                if tok.startswith("-"):
+                    index += 2 if tok in _ADK_RUNNER_VALUE_OPTS else 1
+                    continue
+                break
+    if index >= len(normalized):
+        return None
+    head = normalized[index]
+    head_name = Path(head).name
+    if head_name == "adk" and index + 1 < len(normalized):
+        subcommand = normalized[index + 1]
+        return subcommand if subcommand in _ADK_NON_CHAT_SUBCOMMANDS else None
+    if head_name.startswith("python"):
+        probe = index + 1
+        while probe < len(normalized) and normalized[probe].startswith("-") and normalized[probe] != "-m":
+            probe += 1
+        if (
+            probe + 2 < len(normalized)
+            and normalized[probe] == "-m"
+            and normalized[probe + 1] == "google.adk.cli"
+        ):
+            subcommand = normalized[probe + 2]
+            return subcommand if subcommand in _ADK_NON_CHAT_SUBCOMMANDS else None
+    return None
+
+
+def adk_cli_chat_problem(command: list[str]) -> str | None:
+    """Return a clear error when ``command`` uses an interactive/eval Google ADK CLI subcommand
+    (``adk run`` / ``adk eval``) as a chat runtime, steering to ``adk api_server`` or ``adk web``."""
+    subcommand = _adk_non_chat_subcommand(command)
+    if subcommand is None:
+        return None
+    return (
+        f"adk-interactive-cli-unsupported: 'adk {subcommand}' is an interactive/eval CLI command, "
+        "not a chat server (it aborts on stdin EOF). Use 'adk api_server' or 'adk web' "
+        "(with runtime.interface omitted or kind='http') so ALK can serve the Google ADK HTTP API."
+    )
 
 
 # A copy of ADK's server options that take no value, for when ``google.adk.cli`` cannot be imported.

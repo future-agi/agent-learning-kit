@@ -1773,6 +1773,33 @@ def _command_behavior(command):
     return result
 
 
+def _adk_server_evidenced(
+    root: Path,
+    runtime: Runtime,
+    evidence_files: list[Path],
+    *,
+    declared: str | None = None,
+) -> bool:
+    """Return whether ``runtime.command`` is a Google ADK server (``adk web`` / ``adk api_server``)
+    backed by an ADK app in ``root`` and explicit ``google-adk`` / ``google.adk`` source evidence."""
+    from .framework_servers import _adk_app_name, _is_adk_web_command
+
+    if not runtime.command or not _is_adk_web_command(list(runtime.command)):
+        return False
+    if _adk_app_name(root, runtime.workdir, list(runtime.command)) is None:
+        return False
+    text = (
+        declared
+        if declared is not None
+        else "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+            if path.stat().st_size <= 1_000_000
+        )
+    )
+    return _whole_word("google-adk", text) or _whole_word("google.adk", text)
+
+
 def _validate_ingress_command(root, runtime, evidence_files):
     import tomllib
 
@@ -1870,6 +1897,8 @@ def _validate_ingress_command(root, runtime, evidence_files):
     else:
         valid = script(command[0])
     if valid:
+        return
+    if _adk_server_evidenced(root, runtime, evidence_files):
         return
     for path in evidence_files:
         if path.stat().st_size > 1_000_000:
@@ -2510,12 +2539,15 @@ def validate_runtime_plan_patch(
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
         raise ValueError("runtime_repair_base_contract_hash_mismatch")
-    from .framework_servers import langgraph_config_problem
+    from .framework_servers import adk_cli_chat_problem, langgraph_config_problem
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
     problem = langgraph_config_problem(root, patch.runtime.model_dump())
     if problem:
         raise ValueError(f"runtime_repair_langgraph_config_invalid: {problem}")
+    if contract.modality == "chat" and patch.runtime.command:
+        if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
+            raise ValueError(adk_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
@@ -2921,8 +2953,14 @@ def validate_runtime_plan_patch(
             path.read_text(encoding="utf-8", errors="replace")[:100_000]
             for path in evidence_files
         )
-        if command_changed and launcher not in _SAFE_RUNTIME_LAUNCHERS and not _whole_word(
-            runtime.command[0], declared
+        adk_server_evidenced = _adk_server_evidenced(
+            root, runtime, evidence_files, declared=declared
+        )
+        if (
+            command_changed
+            and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and not (adk_server_evidenced and launcher == "adk")
+            and not _whole_word(runtime.command[0], declared)
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
         if command_changed and launcher in _LAUNCHERS_OF_A_PROGRAM:
@@ -2943,6 +2981,7 @@ def validate_runtime_plan_patch(
                 if program and not (
                     _PYTHON_NAME.fullmatch(name)
                     or _SCRIPT_NAME.fullmatch(name)
+                    or (adk_server_evidenced and name == "adk")
                     or (
                         program.endswith(_SOURCE_SUFFIXES)
                         and ((workdir / program).is_file() or (root / program).is_file())
