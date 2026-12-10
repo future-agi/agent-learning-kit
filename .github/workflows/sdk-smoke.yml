@@ -582,6 +582,7 @@ jobs:
           tests/test_environment_inputs.py
           tests/test_environment_source_transport.py
           tests/episode
+          tests/trainer_adapters
           tests/test_pydantic_floor.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
