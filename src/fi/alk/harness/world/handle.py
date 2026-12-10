@@ -1017,6 +1017,7 @@ class ReadOnlyWorld(HttpObservationHandle):
         self._http_client = world._http_client.read_only()
         self.world_index = world.world_index
         self.rng = world.rng
+        self.isolated = bool(getattr(world, "isolated", False))
 
     def read_file(self, workspace: str, path: str) -> str:
         return self.__world.read_file(workspace, path)
