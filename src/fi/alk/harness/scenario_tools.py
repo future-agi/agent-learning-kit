@@ -5460,19 +5460,8 @@ def scenario_tools(
         # Cheap label checks run before the gates, since proving is expensive.
         deal = str(args.get("deal") or "").strip()
         held = next((one for one in kept if one.name == same), None)
-        unrounded = (
-            f"{cap() - len(kept)} cases are left to write, more than {deal_above()}, so "
-            "this suite is written in deals: call suite_progress to deal the round, then either brief one "
-            "scenario_writer per deal in one message, or write a deal yourself by passing deal=<its name> on each "
-            "submit_scenario. To write the whole suite in this session instead, call suite_progress with "
-            "deal=false. A writer handed no deal reports this and stops."
-            if held is None and not deal and needs_a_round()
-            else ""
-        )
-        strayed = (
-            _off_the_grid(args.get("coverage"), target.get("axes"))
-            or unrounded
-            or _off_its_deal(deal, held, args.get("coverage") or {})
+        strayed = _off_the_grid(args.get("coverage"), target.get("axes")) or _off_its_deal(
+            deal, held, args.get("coverage") or {}
         )
         if strayed:
             return _refuse(strayed)
@@ -5528,7 +5517,11 @@ def scenario_tools(
                     if moved and gate_on(SOMEONE_ELSES_WRITE_GATE)
                     else ""
                 )
-                or _invented_record_id(candidate, world_root, contract)
+                or (
+                    _invented_record_id(candidate, world_root, contract)
+                    if deal
+                    else ""
+                )
             )
             if unmet:
                 return _refuse(unmet)
@@ -6354,11 +6347,11 @@ def scenario_tools(
             "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
             "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
-            f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
-            "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
+            f"({deal_above()}) and no round is out, this deals the next round; "
+            "below it one session may write the suite, or deal a round with `deal`. "
             "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-            "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
-            "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
+            "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on, "
+            "and suites of any size may also be written in one session without dealing, until `deal: true` deals again."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool}, []),
     )
@@ -6439,6 +6432,10 @@ def scenario_tools(
                 + suite_summary(kept, target["axes"])
                 + "\n\n"
                 + "\n\n".join(briefs)
+            )
+        if not dealing and cap() - len(kept) > deal_above() and world_record_ids(world_root):
+            lines.append(
+                f"Tip: deal from {deal_above() + 1} scenarios with suite_progress(deal=true) for speed."
             )
         report = coverage_report(kept, design)
         for axis, body in report.get("axes", {}).items():
