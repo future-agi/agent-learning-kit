@@ -80,13 +80,16 @@ from .world_roles import (
     LOG_ROLE_GROUP,
     LOG_ROLE_PREFIX,
     HARNESS_TABLES_WITH_CODE,
+    MIGRATOR_ROLE,
     PG_CATALOG_PLANTS,
+    READER_ROLE_PREFIX,
     STORE_ROLE_PREFIX,
     WORLD_ROLE_PREFIX,
     WORLD_DATABASE_PARTS,
     WORLD_DOOR_DATABASE_URL,
     WORLD_READER_DATABASE_URL,
     door_role_name,
+    harness_role_sql,
     has_world_door,
     has_world_reader,
     seed_escalation_queries,
@@ -137,7 +140,7 @@ from .browser_runtime import (
     world_browser_environment,
     world_site_tls,
 )
-from .bundle_sql import BundleSqlRefused, RoleStatement, bundle_statements, classify_role_statement, run_bundle_sql
+from .bundle_sql import BundleSqlRefused, run_bundle_sql
 from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
 from .job import HarnessStage
@@ -5821,25 +5824,17 @@ def _run_sql_as_login(
     dbname: str,
     login: EngineCredentials,
     process_name: str,
-    declared_roles: Iterable[str] = (),
 ) -> None:
     """Run one of a bundle's SQL files as the restricted login (`bundle_sql.run_bundle_sql`); a refusal fails the
     build naming the file and what to change."""
 
-    def _warn_skipped(role_stmt: RoleStatement, statement: str, line_no: int) -> None:
-        if role_stmt.kind == "alter_role":
-            reason = "role settings never apply to a role used with SET ROLE; set it in the session"
-        elif role_stmt.kind == "grant_self":
-            reason = "the seed runs as its own login; the agent switches to the role at run time"
-        else:
-            reason = "NOLOGIN role is managed by the harness"
+    def _warn_pg_warning(message: str, line_no: int) -> None:
         logger.warning(
-            "seed_role_statement_skipped process=%s file=%s line=%d reason=%s statement=%s",
+            "seed_sql_warning process=%s file=%s line=%d message=%s",
             process_name,
             relative_path,
             line_no,
-            reason,
-            statement.strip(),
+            message,
         )
 
     try:
@@ -5849,9 +5844,7 @@ def _run_sql_as_login(
             dbname=dbname,
             user=login.username,
             password=login.password,
-            declared_roles=declared_roles,
-            is_forbidden_role=_is_reserved_or_harness_pg_role,
-            on_skipped_role_statement=_warn_skipped,
+            on_warning=_warn_pg_warning,
         )
     except BundleSqlRefused as refused:
         raise ProcessRuntimeError(
@@ -5867,9 +5860,8 @@ def _run_sql_as_login(
 _LOGIN_REFUSALS = (
     (
         "permission denied to create role",
-        "only CREATE ROLE <name> [WITH] NOLOGIN [NO*...], GRANT <declared role> TO CURRENT_USER, "
-        "and ALTER ROLE <declared role> SET/RESET <allowlisted setting> are accepted; "
-        "drop LOGIN or privileged attributes and other role statements",
+        "only CREATE ROLE <name> [WITH] NOLOGIN [NO*...] is allowed; "
+        "drop SUPERUSER, CREATEDB, REPLICATION, and other role attributes",
     ),
     (
         "permission denied to set role",
@@ -5927,6 +5919,8 @@ def _refused_as_login(relative_path: str, failure: str) -> str:
         for marker, hint in _LOGIN_REFUSALS
         if any(marker.lower() in error.lower() for error in errors)
     ]
+    if any("role " in error.lower() and "already exists" in error.lower() for error in errors):
+        hints.append("roles outlive a build on the same server: wrap CREATE ROLE in IF NOT EXISTS")
     permission = any(
         marker in error.lower()
         for error in errors
@@ -5960,8 +5954,6 @@ def apply_store_seed(
     generic_artifact_root: Path | None = None,
     after_migrations: Callable[[], None] | None = None,
     migration_credentials: EngineCredentials | None = None,
-    pre_existing_roles: Iterable[str] = (),
-    agent_roles: Iterable[str] = (),
 ) -> None:
     """§2c: "migrations then seed_files... applied in listed order" — migrations always precede
     seed_files, regardless of how many files either list holds, and each list keeps its own
@@ -6002,7 +5994,6 @@ def apply_store_seed(
                     dbname=dbname,
                     login=migration_credentials,
                     process_name=process_name,
-                    declared_roles=agent_roles,
                 )
                 continue
             try:
@@ -6856,9 +6847,11 @@ class StoreBaselineRecord:
     # The sealed seed's records as one hash per table (`world_snapshot.digest`), taken before a template closes to
     # connections: what each trial's start is compared against. Empty when it could not be read.
     seed_digest: dict[str, str] = field(default_factory=dict)
+    # Non-harness NOLOGIN roles created by the seed and referenced in the baseline, granted to alk_wN at world reset.
+    declared_roles: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {
+        payload: dict[str, JsonValue] = {
             "capability": self.capability,
             "process_name": self.process_name,
             "engine": self.engine.value,
@@ -6868,6 +6861,9 @@ class StoreBaselineRecord:
             "row_counts": dict(self.row_counts),
             "seed_digest": dict(self.seed_digest),
         }
+        if self.declared_roles:
+            payload["declared_roles"] = list(self.declared_roles)
+        return payload
 
 
 @dataclass
@@ -7057,6 +7053,7 @@ def _freeze_one_store(
             )
         # Migrations and seed as the restricted login, the harness's tables compared and taken over, and every check
         # before the sentinel is read: a session on the system's own search path must find nothing the seed planted.
+        declared_roles: list[str] = []
         login = seed_store_safely(
             store,
             engine=process.engine,
@@ -7074,6 +7071,7 @@ def _freeze_one_store(
             generic_artifact_root=context.generic_artifact_root,
             complete=(manifest.metadata or {}).get(HARNESS_TABLES_KEY)
             == HARNESS_TABLES_COMPLETE,
+            declared_roles_out=declared_roles,
         )
         # m3, p6-review-r1: §2c defines the sentinel as a check "against the freshly seeded
         # baseline" — checked here, before sealing, so a seed that silently produced the wrong
@@ -7255,6 +7253,7 @@ def _freeze_one_store(
             baseline_reference=baseline_reference,
             row_counts=row_counts,
             seed_digest=seed_digest,
+            declared_roles=tuple(declared_roles),
         )
         return record, result_handle
     except BaseException:
@@ -7325,6 +7324,7 @@ def _seal_world_store(
             reader=reader_role(credentials, world_index)
             if has_world_reader(manifest)
             else None,
+            declared_roles=record.declared_roles,
         )
         return None
 
@@ -7828,11 +7828,6 @@ def _adopt_harness_tables(
     )
 
 
-# The login a source's migrations run as: it owns only what its migrations make, so code a migration makes runs with
-# no more than this role's rights, and no right on the harness's tables is ever its.
-MIGRATOR_ROLE = "alk_migrator"
-
-
 def migrator_credentials(
     *,
     port: int,
@@ -7842,8 +7837,8 @@ def migrator_credentials(
     process_name: str,
 ) -> EngineCredentials:
     """Make (or refresh) the migrations' login with a new password and let it create in the superuser's baseline and
-    its `public`. It is no superuser and can make no role or database: a migration that needs more is refused
-    by Postgres itself."""
+    its `public`, and create NOLOGIN roles checked after the seed. It is no superuser and can make no database or
+    superuser/createdb/replication role: a migration that needs more is refused by Postgres itself."""
     password = secrets.token_hex(24)
 
     def run(dbname: str, statement: str) -> None:
@@ -7871,9 +7866,9 @@ def migrator_credentials(
     run("postgres", _without_settings(MIGRATOR_ROLE))
     run(
         "postgres",
-        # BYPASSRLS while the store's files run, as the superuser's load did: a table that forces row security still
-        # takes the seed's rows. Taken away again before anything is checked (`seed_store_safely`).
-        f'ALTER ROLE "{MIGRATOR_ROLE}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS '
+        # BYPASSRLS and CREATEROLE while the store's files run: a table that forces row security still takes the
+        # seed's rows, and the seed can create NOLOGIN roles. Both are taken away again right after (`seed_store_safely`).
+        f'ALTER ROLE "{MIGRATOR_ROLE}" LOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION BYPASSRLS '
         f"PASSWORD {_literal(password)}",
     )
     # The database and its `public` stay the superuser's (since Postgres 15 `public` belongs to whoever owns the
@@ -7975,397 +7970,31 @@ def _settle_harness_rows(
         )
 
 
-# Every membership of a per-world role but its own group, and any harness group's membership in a non-harness role, revoked.
+# Every membership of a harness role not granted by the harness superuser, and any superuser-granted membership
+# outside its own group (other than alk_wN in a role still admin'd by the migrator), revoked.
 _NORMALISE_MEMBERSHIPS = (
-    "DO $$ DECLARE r record; BEGIN FOR r IN SELECT m.rolname AS member, g.rolname AS grp FROM pg_auth_members a "
-    "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid WHERE "
-    f"(m.rolname ~ '^{WORLD_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{WORLD_ROLE_GROUP}') "
+    "DO $$ DECLARE r record; BEGIN FOR r IN "
+    "SELECT m.rolname AS member, g.rolname AS grp, gr.rolname AS grantor "
+    "FROM pg_auth_members a "
+    "JOIN pg_roles m ON m.oid = a.member "
+    "JOIN pg_roles g ON g.oid = a.roleid "
+    "JOIN pg_roles gr ON gr.oid = a.grantor "
+    f"WHERE ({harness_role_sql('m')} AND gr.rolname <> current_user) "
+    "OR (gr.rolname = current_user AND ("
+    f"(m.rolname ~ '^{WORLD_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{WORLD_ROLE_GROUP}' "
+    "AND NOT EXISTS (SELECT 1 FROM pg_auth_members am "
+    "JOIN pg_roles mg ON mg.oid = am.member JOIN pg_roles mgr ON mgr.oid = am.grantor "
+    f"WHERE am.roleid = g.oid AND mg.rolname = '{MIGRATOR_ROLE}' "
+    "AND am.admin_option AND mgr.rolname = current_user)) "
     f"OR (m.rolname ~ '^{STORE_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{WORLD_ROLE_GROUP}') "
     f"OR (m.rolname ~ '^{LOG_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{LOG_ROLE_GROUP}') "
     f"OR (m.rolname ~ '^{DOOR_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{DOOR_ROLE_GROUP}') "
-    f"OR (m.rolname IN ('{WORLD_ROLE_GROUP}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}') "
+    f"OR (m.rolname ~ '^{READER_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{READER_ROLE}') "
+    f"OR (m.rolname IN ('{WORLD_ROLE_GROUP}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}', '{READER_ROLE}') "
     "AND g.rolname NOT LIKE 'pg\\_%' "
-    f"AND g.rolname NOT IN ('{MIGRATOR_ROLE}', '{READER_ROLE}', '{WORLD_ROLE_GROUP}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}') "
-    f"AND g.rolname !~ '^({WORLD_ROLE_PREFIX}|{DOOR_ROLE_PREFIX}|{STORE_ROLE_PREFIX}|{LOG_ROLE_PREFIX}|alk_|_alk_)') "
-    "LOOP EXECUTE format('REVOKE %I FROM %I', r.grp, r.member); END LOOP; END $$"
+    f"AND NOT (m.rolname = '{DOOR_ROLE_GROUP}' AND g.rolname = '{WORLD_ROLE_GROUP}')))) "
+    "LOOP EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', r.grp, r.member, r.grantor); END LOOP; END $$"
 )
-
-
-_SQL_GRANT_CLAUSE_RE = re.compile(
-    r"\bGRANT\s+([^;]+?)\s+TO\s+([^;]+)",
-    re.IGNORECASE | re.DOTALL,
-)
-_SQL_GRANTEE_RE = re.compile(r"^(?!U&)(?:\"([^\"]+)\"|([a-zA-Z_][a-zA-Z0-9_]*))(?!\s*&)$")
-_SQL_TABLE_SELECT_GRANT_RE = re.compile(
-    r"\b(?:SELECT|ALL(?:\s+PRIVILEGES)?)\b[^;]*\bON\s+"
-    r"(?:ALL\s+TABLES\s+IN\s+SCHEMA\b|"
-    r"(?!SCHEMA\b|DATABASE\b|TABLESPACE\b|LANGUAGE\b|TYPE\b|DOMAIN\b|FUNCTION\b|PROCEDURE\b|ROUTINE\b|SEQUENCE\b|FOREIGN\b)"
-    r"(?:TABLE\b)?)",
-    re.IGNORECASE,
-)
-_IGNORED_PG_ROLES = frozenset(
-    {
-        "postgres",
-        "public",
-        "all",
-        "none",
-        "null",
-        "current_user",
-        "session_user",
-        "current_role",
-        "for",
-        "to",
-        "the",
-        "a",
-        "an",
-        "in",
-        "on",
-        "of",
-        "with",
-        "from",
-        "as",
-        MIGRATOR_ROLE,
-        READER_ROLE,
-        WORLD_ROLE_GROUP,
-        DOOR_ROLE_GROUP,
-        LOG_ROLE_GROUP,
-    }
-)
-_HARNESS_ROLE_PREFIXES = (
-    WORLD_ROLE_PREFIX,
-    DOOR_ROLE_PREFIX,
-    STORE_ROLE_PREFIX,
-    LOG_ROLE_PREFIX,
-    "alk_",
-    "_alk_",
-)
-_RESERVED_PG_ROLE_PREFIXES = ("pg_",)
-
-
-def _is_reserved_or_harness_pg_role(name: str) -> bool:
-    lowered = name.strip().lower()
-    return (
-        not lowered
-        or lowered in _IGNORED_PG_ROLES
-        or any(
-            lowered.startswith(prefix)
-            for prefix in (*_HARNESS_ROLE_PREFIXES, *_RESERVED_PG_ROLE_PREFIXES)
-        )
-    )
-
-
-def _strip_sql_comments(sql: str) -> str:
-    """Return `sql` with `--` line comments and nested `/* ... */` block comments removed outside strings."""
-    out: list[str] = []
-    state: str | None = None
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if state is None:
-            if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-                nl = sql.find("\n", i + 2)
-                if nl == -1:
-                    break
-                out.append("\n")
-                i = nl + 1
-                continue
-            if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-                state = "/*1"
-                out.append(" ")
-                i += 2
-                continue
-            if ch in ("'", '"'):
-                state = ch
-                out.append(ch)
-                i += 1
-                continue
-            if ch == "$":
-                tag_match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
-                if tag_match:
-                    tag = tag_match.group(0)
-                    state = tag
-                    out.append(tag)
-                    i += len(tag)
-                    continue
-            out.append(ch)
-            i += 1
-        elif state in ("'", '"'):
-            out.append(ch)
-            if ch == state:
-                if i + 1 < n and sql[i + 1] == state:
-                    out.append(state)
-                    i += 2
-                    continue
-                state = None
-            i += 1
-        elif state.startswith("/*"):
-            depth = int(state[2:])
-            if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-                state = f"/*{depth + 1}"
-                i += 2
-            elif ch == "*" and i + 1 < n and sql[i + 1] == "/":
-                depth -= 1
-                state = f"/*{depth}" if depth else None
-                i += 2
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
-        else:
-            if sql.startswith(state, i):
-                out.append(state)
-                i += len(state)
-                state = None
-            else:
-                out.append(ch)
-                i += 1
-    return "".join(out)
-
-
-def _iter_sql_grants(sql: str) -> Iterable[tuple[str, list[str]]]:
-    """Yield `(privileges, grantee_roles)` for each GRANT ... TO ... statement in comment-stripped SQL."""
-    clean = _strip_sql_comments(sql)
-    for match in _SQL_GRANT_CLAUSE_RE.finditer(clean):
-        privileges = match.group(1)
-        grantees_raw = match.group(2)
-        roles: list[str] = []
-        for item in grantees_raw.split(","):
-            token = item.strip()
-            # Stop at trailing WITH GRANT OPTION / GRANTED BY clauses if attached to last grantee.
-            token = re.split(r"\s+", token, maxsplit=1)[0]
-            grantee_match = _SQL_GRANTEE_RE.match(token)
-            if grantee_match:
-                if grantee_match.group(1) is not None:
-                    roles.append(grantee_match.group(1))
-                else:
-                    roles.append(grantee_match.group(2).strip().lower())
-        if roles:
-            yield privileges, roles
-
-
-def _agent_postgres_roles(bundle_dir: Path, store: StoreEntry) -> list[str]:
-    """Non-harness NOLOGIN roles declared by safe CREATE ROLE statements in the store's own SQL."""
-    found: list[str] = []
-    seen: set[str] = set()
-    for rel in (*store.migrations, *store.seed_files):
-        path = bundle_dir / rel
-        if path.suffix.lower() != ".sql" or not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8-sig", errors="ignore")
-        except OSError:
-            continue
-        for kind, statement, _data, _line in bundle_statements(text):
-            if kind != "sql":
-                continue
-            role_stmt = classify_role_statement(
-                statement,
-                declared_roles=(),
-                is_forbidden_role=_is_reserved_or_harness_pg_role,
-            )
-            if role_stmt is not None and role_stmt.kind == "create_role":
-                if role_stmt.role_name not in seen:
-                    seen.add(role_stmt.role_name)
-                    found.append(role_stmt.role_name)
-    return found
-
-
-def _sql_granted_roles(bundle_dir: Path, store: StoreEntry) -> set[str]:
-    """Return roles that already receive table/object SELECT or ALL grants in SQL files."""
-    granted: set[str] = set()
-    for rel in (*store.migrations, *store.seed_files):
-        path = bundle_dir / rel
-        if path.suffix.lower() != ".sql" or not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for privileges, grantees in _iter_sql_grants(text):
-            if _SQL_TABLE_SELECT_GRANT_RE.search(privileges):
-                granted.update(grantees)
-    return granted
-
-
-def _ensure_agent_postgres_roles(
-    *,
-    port: int,
-    credentials: EngineCredentials,
-    baseline_db: str,
-    bundle_dir: Path,
-    store: StoreEntry,
-    sql_runner: SqlRunner,
-    process_name: str,
-    create_only: bool = False,
-    grant_roles: Iterable[str] = (),
-    pre_existing_out: set[str] | None = None,
-) -> set[str]:
-    """Create NOLOGIN agent roles (e.g. analyst_ro) with read access to non-harness schemas."""
-    roles = _agent_postgres_roles(bundle_dir, store)
-    if not roles:
-        return set()
-    from psycopg import sql
-
-    if create_only:
-        existing_raw = _call_sql(
-            sql_runner,
-            stage="baseline",
-            process_name=process_name,
-            host="localhost",
-            port=port,
-            user=credentials.username,
-            password=credentials.password,
-            dbname=baseline_db,
-            statement=sql.SQL(
-                "SELECT rolname, (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolcanlogin OR rolreplication) "
-                "FROM pg_roles WHERE rolname IN ({roles})"
-            )
-            .format(roles=sql.SQL(", ").join(sql.Literal(role) for role in roles))
-            .as_string(None),
-        )
-        existing: set[str] = set()
-        privileged: list[str] = []
-        if isinstance(existing_raw, str):
-            existing = {
-                line.strip()
-                for line in existing_raw.splitlines()
-                if line.strip()
-            }
-        else:
-            for row in existing_raw or ():
-                if not row:
-                    continue
-                if isinstance(row, (tuple, list)):
-                    if row[0]:
-                        rolname = str(row[0]).strip()
-                        existing.add(rolname)
-                        if len(row) > 1 and bool(row[1]):
-                            privileged.append(rolname)
-                else:
-                    existing.add(str(row).strip())
-        if privileged:
-            raise ProcessRuntimeError(
-                "baseline",
-                "seed_failed",
-                f"declared role {', '.join(privileged)} already exists with LOGIN or privileged attributes",
-                process=process_name,
-                domain=FailureDomain.ENVIRONMENT,
-            )
-        if pre_existing_out is not None:
-            pre_existing_out.update(existing)
-        created: set[str] = set()
-        for role in roles:
-            if role in existing:
-                continue
-            _call_sql(
-                sql_runner,
-                stage="baseline",
-                process_name=process_name,
-                host="localhost",
-                port=port,
-                user=credentials.username,
-                password=credentials.password,
-                dbname=baseline_db,
-                statement=sql.SQL(
-                    "DO $$ BEGIN "
-                    "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role_lit}) THEN "
-                    "CREATE ROLE {role_ident} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; "
-                    "END IF; "
-                    "END $$"
-                )
-                .format(role_lit=sql.Literal(role), role_ident=sql.Identifier(role))
-                .as_string(None),
-            )
-            created.add(role)
-        return created
-
-    grant_set = set(grant_roles)
-    sql_granted = _sql_granted_roles(bundle_dir, store)
-    for role in roles:
-        role_lit = sql.Literal(role)
-        role_ident = sql.Identifier(role)
-        world_lit = sql.Literal(WORLD_ROLE_GROUP)
-        world_ident = sql.Identifier(WORLD_ROLE_GROUP)
-        grant_block = sql.SQL(
-            "FOR s IN SELECT nspname FROM pg_namespace "
-            "WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP "
-            "EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, {role_lit}); "
-            "FOR t IN SELECT tablename FROM pg_tables "
-            "WHERE schemaname = s.nspname AND tablename NOT LIKE '\\_alk\\_%' LOOP "
-            "EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', s.nspname, t.tablename, {role_lit}); "
-            "END LOOP; "
-            "END LOOP; "
-        ).format(role_lit=role_lit)
-        safe_world_grant = sql.SQL(
-            "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {world_lit}) "
-            "AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role_lit} "
-            "AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb "
-            "AND NOT rolbypassrls AND NOT rolcanlogin AND NOT rolreplication) THEN "
-            "GRANT {role_ident} TO {world_ident}; "
-            "END IF; "
-        ).format(
-            world_lit=world_lit,
-            role_lit=role_lit,
-            role_ident=role_ident,
-            world_ident=world_ident,
-        )
-        if role in grant_set and role not in sql_granted:
-            statement = (
-                sql.SQL(
-                    "DO $$ DECLARE s record; t record; BEGIN "
-                    "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role_lit}) THEN "
-                    "CREATE ROLE {role_ident} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; "
-                    "END IF; "
-                    "{grant_block}"
-                    "{safe_world_grant}"
-                    "END $$"
-                )
-                .format(
-                    role_lit=role_lit,
-                    role_ident=role_ident,
-                    grant_block=grant_block,
-                    safe_world_grant=safe_world_grant,
-                )
-                .as_string(None)
-            )
-        elif role in grant_set and role in sql_granted:
-            statement = (
-                sql.SQL("DO $$ BEGIN {safe_world_grant}END $$")
-                .format(safe_world_grant=safe_world_grant)
-                .as_string(None)
-            )
-        else:
-            statement = (
-                sql.SQL(
-                    "DO $$ DECLARE s record; t record; BEGIN "
-                    "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role_lit}) THEN "
-                    "CREATE ROLE {role_ident} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION; "
-                    "END IF; "
-                    "{grant_block}"
-                    "{safe_world_grant}"
-                    "END $$"
-                )
-                .format(
-                    role_lit=role_lit,
-                    role_ident=role_ident,
-                    grant_block=grant_block,
-                    safe_world_grant=safe_world_grant,
-                )
-                .as_string(None)
-            )
-        _call_sql(
-            sql_runner,
-            stage="baseline",
-            process_name=process_name,
-            host="localhost",
-            port=port,
-            user=credentials.username,
-            password=credentials.password,
-            dbname=baseline_db,
-            statement=statement,
-        )
-    return set()
 
 
 def seed_store_safely(
@@ -8385,6 +8014,7 @@ def seed_store_safely(
     source_digest: str | None = None,
     generic_artifact_root: Path | None = None,
     complete: bool = False,
+    declared_roles_out: list[str] | None = None,
 ) -> EngineCredentials | None:
     """The one way a store's own files reach a database: on Postgres, migrations and seed run as the restricted
     login (`store_login`), the harness's tables are compared with what its own statements make and taken over once
@@ -8415,20 +8045,6 @@ def seed_store_safely(
         process_name=process_name,
     )
     before_seed: set[SeedEscalation] = set()
-    pre_created_roles: set[str] = set()
-    pre_existing_roles: set[str] = set()
-    if postgres:
-        pre_created_roles = _ensure_agent_postgres_roles(
-            port=port,
-            credentials=credentials,
-            baseline_db=dbname,
-            bundle_dir=bundle_dir,
-            store=store,
-            sql_runner=sql_runner,
-            process_name=process_name,
-            create_only=True,
-            pre_existing_out=pre_existing_roles,
-        )
     try:
 
         def after_migrations() -> None:
@@ -8484,8 +8100,6 @@ def seed_store_safely(
             generic_artifact_root=generic_artifact_root,
             after_migrations=after_migrations,
             migration_credentials=login,
-            pre_existing_roles=pre_existing_roles,
-            agent_roles=pre_created_roles | pre_existing_roles,
         )
         if login is not None:
             _call_sql(
@@ -8497,7 +8111,18 @@ def seed_store_safely(
                 user=credentials.username,
                 password=credentials.password,
                 dbname="postgres",
-                statement=f'ALTER ROLE "{login.username}" NOBYPASSRLS',
+                statement=f'ALTER ROLE "{login.username}" NOCREATEROLE NOBYPASSRLS',
+            )
+            _call_sql(
+                sql_runner,
+                stage="baseline",
+                process_name=process_name,
+                host="localhost",
+                port=port,
+                user=credentials.username,
+                password=credentials.password,
+                dbname="postgres",
+                statement=_without_settings(login.username),
             )
         # No session of the login's outlives its files: none can act after the checks below.
         _end_sessions_of(
@@ -8508,7 +8133,7 @@ def seed_store_safely(
             process_name=process_name,
         )
         if postgres:
-            _refuse_seed_escalation(
+            declared_roles = _refuse_seed_escalation(
                 port=port,
                 credentials=credentials,
                 baseline_db=dbname,
@@ -8517,6 +8142,8 @@ def seed_store_safely(
                 before_seed=before_seed,
                 complete=complete,
             )
+            if declared_roles_out is not None and declared_roles:
+                declared_roles_out.extend(declared_roles)
             _settle_harness_rows(
                 port=port,
                 credentials=credentials,
@@ -8536,16 +8163,6 @@ def seed_store_safely(
                 password=credentials.password,
                 dbname=dbname,
                 statement=_NO_CREATE_IN_WORLD,
-            )
-            _ensure_agent_postgres_roles(
-                port=port,
-                credentials=credentials,
-                baseline_db=dbname,
-                bundle_dir=bundle_dir,
-                store=store,
-                sql_runner=sql_runner,
-                process_name=process_name,
-                grant_roles=pre_created_roles,
             )
             if login is not None:
                 # Every check done: the bundle's sentinel is read as the restricted login, never as the harness.
@@ -8731,6 +8348,177 @@ def seed_escalation_snapshot(
     )[1]
 
 
+def _validate_and_collect_declared_roles(
+    *,
+    port: int,
+    credentials: EngineCredentials,
+    baseline_db: str,
+    sql_runner: SqlRunner,
+    process_name: str,
+) -> list[str]:
+    """Validate migrator-created and baseline-referenced roles, ownership, and default privileges (R2, R3c-e, R7),
+    returning the sorted list of declared NOLOGIN roles to grant to ``alk_wN`` at world reset."""
+    from psycopg import sql
+
+    def query(dbname: str, statement: str) -> list[tuple[object, ...]]:
+        rows = _call_sql(
+            sql_runner,
+            stage="baseline",
+            process_name=process_name,
+            host="localhost",
+            port=port,
+            user=credentials.username,
+            password=credentials.password,
+            dbname=dbname,
+            statement=statement,
+            read_only=True,
+        )
+        if not rows or isinstance(rows, str):
+            return []
+        return [tuple(row) for row in rows if isinstance(row, (tuple, list)) and row]
+
+    role_errors: list[str] = []
+    migrator_rows = query(
+        "postgres",
+        "SELECT r.rolname, "
+        "(r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb "
+        "OR r.rolreplication OR r.rolbypassrls OR r.rolpassword IS NOT NULL) "
+        "FROM pg_auth_members a "
+        "JOIN pg_authid r ON r.oid = a.roleid "
+        "JOIN pg_roles m ON m.oid = a.member "
+        "JOIN pg_roles gr ON gr.oid = a.grantor "
+        f"WHERE m.rolname = '{MIGRATOR_ROLE}' AND a.admin_option AND gr.rolname = current_user "
+        f"AND NOT {harness_role_sql('r')} AND r.rolname NOT LIKE 'pg\\_%' "
+        "ORDER BY r.rolname",
+    )
+    migrator_role_names: set[str] = set()
+    for row in migrator_rows:
+        rolname = str(row[0])
+        migrator_role_names.add(rolname)
+        if len(row) > 1 and bool(row[1]):
+            role_errors.append(
+                f"create role {rolname} NOLOGIN with no other attributes; the agent switches to it with SET ROLE"
+            )
+
+    referenced_rows = query(
+        baseline_db,
+        "SELECT DISTINCT r.rolname, "
+        "(r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb "
+        "OR r.rolreplication OR r.rolbypassrls OR r.rolpassword IS NOT NULL) "
+        "FROM pg_shdepend d "
+        "JOIN pg_authid r ON r.oid = d.refobjid "
+        "WHERE d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+        "AND d.refclassid = 'pg_authid'::regclass "
+        "AND d.deptype IN ('a', 'r') "
+        f"AND NOT {harness_role_sql('r', include_migrator=True)} "
+        "AND r.rolname NOT LIKE 'pg\\_%' "
+        "ORDER BY r.rolname",
+    )
+    declared_roles: list[str] = []
+    for row in referenced_rows:
+        rolname = str(row[0])
+        if rolname not in migrator_role_names:
+            role_errors.append(
+                f"role {rolname} already exists in this database server and was not created by this store's seed: "
+                "create it with IF NOT EXISTS in a fresh environment, or rename it"
+            )
+            continue
+        if len(row) > 1 and bool(row[1]):
+            role_errors.append(
+                f"create role {rolname} NOLOGIN with no other attributes; the agent switches to it with SET ROLE"
+            )
+        declared_roles.append(rolname)
+
+    if migrator_role_names:
+        role_literals = sql.SQL(", ").join(
+            sql.Literal(name) for name in sorted(migrator_role_names)
+        )
+        owned_rows = query(
+            baseline_db,
+            sql.SQL(
+                "SELECT pg_describe_object(d.classid, d.objid, d.objsubid), r.rolname "
+                "FROM pg_shdepend d "
+                "JOIN pg_authid r ON r.oid = d.refobjid "
+                "WHERE d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND d.refclassid = 'pg_authid'::regclass "
+                "AND d.deptype = 'o' "
+                "AND r.rolname IN ({roles}) "
+                "ORDER BY 1"
+            )
+            .format(roles=role_literals)
+            .as_string(None),
+        )
+        for row in owned_rows:
+            obj_desc = str(row[0])
+            owner = str(row[1]) if len(row) > 1 else ""
+            role_errors.append(
+                f"{obj_desc} is owned by role {owner}: an owner can ALTER or DROP it at run time past "
+                "_NO_CREATE_IN_WORLD; have the migrations login own it instead"
+            )
+        default_acl_query = (
+            sql.SQL(
+                "SELECT 'default privileges for role ' || owner_r.rolname "
+                "FROM pg_default_acl da "
+                "JOIN pg_roles owner_r ON owner_r.oid = da.defaclrole "
+                "WHERE owner_r.rolname IN ({roles}) "
+                "UNION ALL "
+                "SELECT 'default privileges grant to harness role ' || grantee_r.rolname "
+                "FROM pg_default_acl da, aclexplode(da.defaclacl) acl "
+                "JOIN pg_roles grantee_r ON grantee_r.oid = acl.grantee "
+                "WHERE "
+            )
+            .format(roles=role_literals)
+            .as_string(None)
+            + harness_role_sql("grantee_r")
+        )
+    else:
+        default_acl_query = (
+            "SELECT 'default privileges grant to harness role ' || grantee_r.rolname "
+            "FROM pg_default_acl da, aclexplode(da.defaclacl) acl "
+            "JOIN pg_roles grantee_r ON grantee_r.oid = acl.grantee "
+            f"WHERE {harness_role_sql('grantee_r')}"
+        )
+
+    for row in query(baseline_db, default_acl_query):
+        role_errors.append(
+            f"{row[0]} is not allowed; drop ALTER DEFAULT PRIVILEGES"
+        )
+
+    if role_errors:
+        raise ProcessRuntimeError(
+            "baseline",
+            "seed_failed",
+            f"{process_name}: " + "; ".join(dict.fromkeys(role_errors)),
+            process=process_name,
+            domain=FailureDomain.ENVIRONMENT,
+        )
+
+    if declared_roles:
+        declared_literals = sql.SQL(", ").join(
+            sql.Literal(name) for name in declared_roles
+        )
+        for row in query(
+            "postgres",
+            sql.SQL(
+                "SELECT r.rolname FROM pg_roles r "
+                "WHERE r.rolname IN ({roles}) "
+                "AND (r.rolconfig IS NOT NULL "
+                "OR EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setrole = r.oid)) "
+                "ORDER BY r.rolname"
+            )
+            .format(roles=declared_literals)
+            .as_string(None),
+        ):
+            logger.warning(
+                "seed_declared_role_settings_ignored process=%s role=%s reason=%s",
+                process_name,
+                str(row[0]),
+                "role settings never apply to a role used with SET ROLE; set it in the session",
+            )
+
+    return declared_roles
+
+
 def _refuse_seed_escalation(
     *,
     port: int,
@@ -8740,7 +8528,7 @@ def _refuse_seed_escalation(
     process_name: str,
     before_seed: set[SeedEscalation] | None = None,
     complete: bool = False,
-) -> None:
+) -> list[str]:
     """After the seed, which runs as the superuser: the build fails when the seed left a way to act with more rights
     than a world's role has, before any world is made from it. What the source's migrations already made
     (``before_seed``) is the source's own and passes unless the seed changed it; anything on the harness's roles is
@@ -8796,6 +8584,13 @@ def _refuse_seed_escalation(
             process=process_name,
             domain=FailureDomain.ENVIRONMENT,
         )
+    return _validate_and_collect_declared_roles(
+        port=port,
+        credentials=credentials,
+        baseline_db=baseline_db,
+        sql_runner=sql_runner,
+        process_name=process_name,
+    )
 
 
 def _make_harness_tables(
@@ -9069,6 +8864,7 @@ def _reset_template_database(
     role: EngineCredentials | None = None,
     door: EngineCredentials | None = None,
     reader: EngineCredentials | None = None,
+    declared_roles: Iterable[str] = (),
 ) -> None:
     """§4.2 `template_database`: "drop + recreate the world's logical DB from the template." The
     admin connection targets `postgres` (never `world_db` itself or the template — postgres
@@ -9135,6 +8931,17 @@ def _reset_template_database(
                 f'GRANT CONNECT ON DATABASE "{world_db}" TO "{role.username}"',
                 *_only_member_of(role.username, WORLD_ROLE_GROUP),
             ]
+            declared_list = [name for name in declared_roles if name]
+            if declared_list:
+                from psycopg import sql
+
+                role_ident = sql.Identifier(role.username)
+                for declared_role in declared_list:
+                    statements.append(
+                        sql.SQL("GRANT {declared} TO {target} WITH INHERIT FALSE, SET TRUE")
+                        .format(declared=sql.Identifier(declared_role), target=role_ident)
+                        .as_string(None)
+                    )
             # The world's store role: the world group's rights, past row security, and replica mode for a reset.
             store = _store_role_of(credentials, role)
             statements += [
@@ -12737,6 +12544,7 @@ class ProcessRuntimeProvider:
                             reader=reader_role(live_credentials, world_index)
                             if has_world_reader(self._manifest)
                             else None,
+                            declared_roles=record.declared_roles,
                         )
                     # Q7, p6-review-r3: the loop above just reset EVERY tracked world's database —
                     # demote every world other than the one the caller is already reconciling so

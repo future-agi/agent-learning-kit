@@ -1,4 +1,4 @@
-"""Sealed world Postgres creates bundle-declared NOLOGIN roles and classifies role statements structurally."""
+"""Sealed world Postgres lets the migrator create NOLOGIN roles and checks the final catalog state."""
 
 from __future__ import annotations
 
@@ -13,337 +13,29 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from fi.alk.harness import bundle_sql, process_runtime
+from fi.alk.harness import process_runtime, world_roles
 
 
-def test_agent_postgres_roles_collects_only_declared_create_roles_from_store_sql(
-    tmp_path: Path,
-) -> None:
-    bundle_dir = tmp_path / "bundle"
-    (bundle_dir / "db").mkdir(parents=True)
-    (bundle_dir / "agent").mkdir(parents=True)
-    (bundle_dir / "db" / "00_schema.sql").write_text(
-        "CREATE TABLE orders (id INT);\n"
-        "CREATE ROLE analyst_ro NOLOGIN;\n"
-        'CREATE ROLE "MixedCase" WITH NOLOGIN NOSUPERUSER;\n'
-        "CREATE ROLE evil_login LOGIN;\n"
-        "CREATE ROLE all NOLOGIN;\n"
-        "CREATE ROLE world_reader NOLOGIN;\n"
-        'CREATE ROLE U&"\\0061ll" NOLOGIN;\n'
-        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO grantee_only_role;\n",
-        encoding="utf-8",
-    )
-    (bundle_dir / "agent" / "graph.py").write_text(
-        "SQL = 'SET LOCAL ROLE code_only_role; SELECT 1'\n"
-        "IGNORED = 'SET ROLE postgres'\n",
-        encoding="utf-8",
-    )
-    store = SimpleNamespace(
-        migrations=("db/00_schema.sql",),
-        seed_files=(),
-    )
-
-    assert process_runtime._agent_postgres_roles(bundle_dir, store) == [
-        "analyst_ro",
-        "MixedCase",
-    ]
-
-
-def test_ensure_agent_postgres_roles_creates_nologin_and_grants_non_alk_tables(
-    tmp_path: Path,
-) -> None:
-    bundle_dir = tmp_path / "bundle"
-    (bundle_dir / "db").mkdir(parents=True)
-    (bundle_dir / "db" / "00_schema.sql").write_text(
-        'CREATE ROLE "Analyst_Ro" NOLOGIN;\n'
-        'GRANT USAGE ON SCHEMA public TO "Analyst_Ro";\n',
-        encoding="utf-8",
-    )
-    store = SimpleNamespace(
-        migrations=("db/00_schema.sql",),
-        seed_files=(),
-    )
-
-    executed: list[str] = []
-
-    def fake_runner(*args, **kwargs):
-        sql_text = kwargs.get("statement") or kwargs.get("sql") or (args[1] if len(args) > 1 else "")
-        executed.append(str(sql_text))
-        return ""
-
-    # create_only=True must NOT grant to WORLD_ROLE_GROUP (that happens only post-escalation check).
-    created = process_runtime._ensure_agent_postgres_roles(
-        port=5432,
-        credentials=SimpleNamespace(username="admin", password="pw"),
-        baseline_db="world",
-        bundle_dir=bundle_dir,
-        store=store,
-        sql_runner=fake_runner,
-        process_name="postgres",
-        create_only=True,
-    )
-    assert created == {"Analyst_Ro"}
-    pre_statements = "\n".join(executed)
-    assert 'CREATE ROLE "Analyst_Ro" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION' in pre_statements
-    assert f'GRANT "Analyst_Ro" TO "{process_runtime.WORLD_ROLE_GROUP}"' not in pre_statements
-
-    executed.clear()
-    process_runtime._ensure_agent_postgres_roles(
-        port=5432,
-        credentials=SimpleNamespace(username="admin", password="pw"),
-        baseline_db="world",
-        bundle_dir=bundle_dir,
-        store=store,
-        sql_runner=fake_runner,
-        process_name="postgres",
-    )
-
-    statements = "\n".join(executed)
-    assert 'CREATE ROLE "Analyst_Ro" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION' in statements
-    assert f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{process_runtime.WORLD_ROLE_GROUP}')" in statements
-    assert f'GRANT "Analyst_Ro" TO "{process_runtime.WORLD_ROLE_GROUP}"' in statements
-    assert "GRANT USAGE ON SCHEMA %I TO %I" in statements
-    assert "GRANT SELECT ON TABLE %I.%I TO %I" in statements
-    assert "\\_alk\\_%" in statements
-
-
-def test_ensure_agent_postgres_roles_refuses_preexisting_privileged_or_login_role(
-    tmp_path: Path,
-) -> None:
-    bundle_dir = tmp_path / "bundle"
-    (bundle_dir / "db").mkdir(parents=True)
-    (bundle_dir / "db" / "00_schema.sql").write_text(
-        "CREATE ROLE analyst_ro NOLOGIN;\n",
-        encoding="utf-8",
-    )
-    store = SimpleNamespace(migrations=("db/00_schema.sql",), seed_files=())
-
-    def fake_runner(*args, **kwargs):
-        return [("analyst_ro", True)]
-
-    with pytest.raises(process_runtime.ProcessRuntimeError) as exc_info:
-        process_runtime._ensure_agent_postgres_roles(
-            port=5432,
-            credentials=SimpleNamespace(username="admin", password="pw"),
-            baseline_db="world",
-            bundle_dir=bundle_dir,
-            store=store,
-            sql_runner=fake_runner,
-            process_name="postgres",
-            create_only=True,
-        )
-    assert exc_info.value.code == "seed_failed"
-
-
-def test_sql_role_scanning_ignores_comments_and_handles_multi_grantees(
-    tmp_path: Path,
-) -> None:
-    bundle_dir = tmp_path / "bundle"
-    (bundle_dir / "seed").mkdir(parents=True)
-    (bundle_dir / "seed" / "schema.sql").write_text(
-        "-- CREATE ROLE commented_line_role NOLOGIN;\n"
-        "/* outer /* nested */ CREATE ROLE commented_block_role NOLOGIN; */\n"
-        "CREATE ROLE schema_only_role NOLOGIN;\n"
-        "CREATE ROLE schema_all_role NOLOGIN;\n"
-        "CREATE ROLE role_a NOLOGIN;\n"
-        "CREATE ROLE role_b NOLOGIN;\n"
-        "GRANT USAGE ON SCHEMA public TO schema_only_role;\n"
-        "GRANT ALL PRIVILEGES ON SCHEMA public TO schema_all_role;\n"
-        "GRANT SELECT ON orders TO role_a, role_b;\n",
-        encoding="utf-8",
-    )
-    store = SimpleNamespace(migrations=("seed/schema.sql",), seed_files=())
-
-    assert process_runtime._agent_postgres_roles(bundle_dir, store) == [
-        "schema_only_role",
-        "schema_all_role",
-        "role_a",
-        "role_b",
-    ]
-    assert process_runtime._sql_granted_roles(bundle_dir, store) == {"role_a", "role_b"}
-
-    executed: list[str] = []
-
-    def fake_sql(*args, **kwargs):
-        stmt = kwargs.get("statement") or kwargs.get("sql") or (args[1] if len(args) > 1 else "")
-        executed.append(str(stmt))
-        return ""
-
-    process_runtime._ensure_agent_postgres_roles(
-        port=5432,
-        credentials=SimpleNamespace(username="admin", password="pw"),
-        baseline_db="world",
-        bundle_dir=bundle_dir,
-        store=store,
-        sql_runner=fake_sql,
-        process_name="world-db",
-        grant_roles={"schema_only_role", "schema_all_role", "role_a", "role_b"},
-    )
-    by_role = {
-        role: stmt
-        for role, stmt in zip(
-            ["schema_only_role", "schema_all_role", "role_a", "role_b"],
-            executed,
-            strict=True,
-        )
-    }
-    assert "GRANT SELECT ON TABLE %I.%I TO %I" in by_role["schema_only_role"]
-    assert "GRANT SELECT ON TABLE %I.%I TO %I" in by_role["schema_all_role"]
-    assert "GRANT SELECT ON TABLE %I.%I TO %I" not in by_role["role_a"]
-    assert "GRANT SELECT ON TABLE %I.%I TO %I" not in by_role["role_b"]
-
-
-_CLASSIFY_CASES: list[tuple[str, str | None]] = [
-    # Safe CREATE ROLE
-    ("CREATE ROLE analyst_ro NOLOGIN;", "create_role"),
-    ("CREATE ROLE analyst_ro NOLOGIN; -- trailing comment", "create_role"),
-    ('CREATE ROLE "MixedCase" WITH NOLOGIN NOSUPERUSER;', "create_role"),
-    ("Create Role Analyst_Ro With NoLogin NoSuperuser;", "create_role"),
-    ("\t cReAtE\t rOlE\t analyst_ro\t nOlOgIn\t ;", "create_role"),
-    ("CREATE ROLE /* comment */ analyst_ro NOLOGIN;", "create_role"),
-    ("CREATE ROLE analyst_ro\nNOLOGIN;", "create_role"),
-    # Unsafe / forbidden CREATE ROLE -> None (goes to restricted login)
-    ("CREATE ROLE evil SUPERUSER;", None),
-    ("CREATE ROLE evil CREATEROLE;", None),
-    ("CREATE ROLE evil CREATEDB;", None),
-    ("CREATE ROLE evil BYPASSRLS;", None),
-    ("CREATE ROLE evil REPLICATION;", None),
-    ("CREATE ROLE evil LOGIN;", None),
-    ("CREATE ROLE evil WITH LOGIN;", None),
-    ("CREATE ROLE evil PASSWORD 'secret';", None),
-    ("CREATE ROLE evil IN ROLE postgres;", None),
-    ("CREATE ROLE evil ADMIN postgres;", None),
-    ("CREATE ROLE _alk_door_1 NOLOGIN;", None),
-    ("CREATE ROLE alk_foo NOLOGIN;", None),
-    ("CREATE ROLE world_reader NOLOGIN;", None),
-    ("CREATE ROLE all NOLOGIN;", None),
-    ('CREATE ROLE "all" NOLOGIN;', None),
-    ('CREATE ROLE U&"\\0061ll" NOLOGIN;', None),
-    ("CREATE ROLE postgres NOLOGIN;", None),
-    ("CREATE ROLE pg_read_all_data NOLOGIN;", None),
-    ('CREATE ROLE "postgres";', None),
-    ("CREATE USER analyst_ro NOLOGIN;", None),
-    ("CREATE GROUP analyst_ro;", None),
-    ("CREATE ROLE a_role NOLOGIN; CREATE ROLE b_role SUPERUSER;", None),
-    # Safe GRANT <declared> TO CURRENT_USER
-    ("GRANT analyst_ro TO CURRENT_USER;", "grant_self"),
-    ('GRANT "MixedCase" TO CURRENT_USER; -- comment', "grant_self"),
-    # Unsafe GRANTs -> None
-    ("GRANT undeclared_ro TO CURRENT_USER;", None),
-    ("GRANT analyst_ro TO CURRENT_USER WITH ADMIN OPTION;", None),
-    ("GRANT analyst_ro TO CURRENT_USER WITH INHERIT FALSE;", None),
-    ("GRANT analyst_ro TO CURRENT_USER GRANTED BY alk_migrator;", None),
-    ("GRANT analyst_ro TO SESSION_USER;", None),
-    ("GRANT analyst_ro TO CURRENT_ROLE;", None),
-    ("GRANT analyst_ro TO alk_migrator;", None),
-    ("GRANT analyst_ro TO PUBLIC;", None),
-    ("GRANT analyst_ro TO other_role;", None),
-    ("GRANT analyst_ro, other_role TO CURRENT_USER;", None),
-    ('GRANT U&"analyst_ro" TO CURRENT_USER;', None),
-    # Safe ALTER ROLE <declared> SET/RESET
-    ("ALTER ROLE analyst_ro SET statement_timeout = '5s';", "alter_role"),
-    ('ALTER ROLE "MixedCase" RESET statement_timeout;', "alter_role"),
-    ("ALTER ROLE analyst_ro SET search_path TO analytics, public;", "alter_role"),
-    ("ALTER ROLE analyst_ro SET idle_in_transaction_session_timeout = '10s';", "alter_role"),
-    ("ALTER ROLE analyst_ro SET default_transaction_read_only = on;", "alter_role"),
-    ("ALTER ROLE analyst_ro SET lock_timeout = '2s';", "alter_role"),
-    ("ALTER ROLE analyst_ro SET WORK_MEM = '16MB';", "alter_role"),
-    ("ALTER ROLE analyst_ro RESET search_path;", "alter_role"),
-    # Unsafe ALTER ROLE -> None
-    ("ALTER ROLE undeclared_ro SET statement_timeout = '5s';", None),
-    ("ALTER ROLE all SET statement_timeout = '1ms';", None),
-    ('ALTER ROLE "all" SET statement_timeout = \'1ms\';', None),
-    ("ALTER ROLE world_reader SET statement_timeout = '1ms';", None),
-    ("ALTER ROLE postgres SET statement_timeout = '5s';", None),
-    ("ALTER ROLE analyst_ro SET session_replication_role = replica;", None),
-    ("ALTER ROLE analyst_ro RESET ALL;", None),
-    ("ALTER ROLE analyst_ro IN DATABASE postgres SET statement_timeout = '1ms';", None),
-    ("ALTER ROLE analyst_ro SUPERUSER;", None),
-    ("ALTER ROLE analyst_ro RENAME TO other_role;", None),
-    ("ALTER ROLE analyst_ro SET statement_timeout = '5s'; DROP TABLE orders;", None),
-]
-
-
-@pytest.mark.parametrize(("sql_text", "expected_kind"), _CLASSIFY_CASES)
-def test_classify_role_statement_matrix(sql_text: str, expected_kind: str | None) -> None:
-    classified = bundle_sql.classify_role_statement(
-        sql_text,
-        declared_roles={"analyst_ro", "MixedCase"},
-        is_forbidden_role=process_runtime._is_reserved_or_harness_pg_role,
-    )
-    assert (classified.kind if classified is not None else None) == expected_kind
-
-
-def test_seed_store_safely_precreates_safe_agent_role_and_passes_declared_roles(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    from fi.alk.harness.process_runtime import ManagedEngine
-
-    bundle_dir = tmp_path / "bundle"
-    (bundle_dir / "seed").mkdir(parents=True)
-    (bundle_dir / "seed" / "source-schema.sql").write_text(
-        "CREATE TABLE orders (id INT);\n"
-        "CREATE ROLE analyst_ro NOLOGIN;\n"
-        "GRANT USAGE ON SCHEMA public TO analyst_ro;\n"
-        "GRANT SELECT ON orders TO analyst_ro;\n",
-        encoding="utf-8",
-    )
-    store = SimpleNamespace(
-        migrations=("seed/source-schema.sql",),
-        seed_files=(),
-        database="world",
-        user="world_user",
-    )
-
-    sql_calls: list[str] = []
-    passed_declared: list[set[str]] = []
-
-    def fake_sql(*args, **kwargs):
-        stmt = kwargs.get("statement") or kwargs.get("sql") or (args[1] if len(args) > 1 else "")
-        sql_calls.append(str(stmt))
-        return ""
-
-    monkeypatch.setattr(
-        process_runtime,
-        "store_login",
-        lambda *a, **kw: SimpleNamespace(username="login_user", password="pw"),
-    )
-    monkeypatch.setattr(process_runtime, "_end_sessions_of", lambda *a, **kw: None)
-    monkeypatch.setattr(process_runtime, "_adopt_harness_tables", lambda *a, **kw: None)
-    monkeypatch.setattr(process_runtime, "_settle_harness_rows", lambda *a, **kw: None)
-    monkeypatch.setattr(process_runtime, "seed_escalation_snapshot", lambda *a, **kw: set())
-    monkeypatch.setattr(process_runtime, "_refuse_seed_escalation", lambda *a, **kw: None)
-    monkeypatch.setattr(
-        process_runtime,
-        "_run_sql_as_login",
-        lambda file, **kw: passed_declared.append(set(kw.get("declared_roles", ()))),
-    )
-
-    process_runtime.seed_store_safely(
-        store,
-        engine=ManagedEngine.POSTGRES,
-        bundle_dir=bundle_dir,
-        port=5432,
-        dbname="world",
-        credentials=SimpleNamespace(username="admin", password="pw"),
-        process_name="world-db",
-        sql_runner=fake_sql,
-        sync_run=lambda *a, **kw: None,
-        user=None,
-        group=None,
-        rabbitmq_import=lambda *a, **kw: None,
-        source_digest="",
-        generic_artifact_root=None,
-    )
-
-    assert passed_declared == [{"analyst_ro"}]
-    assert any(
-        'CREATE ROLE "analyst_ro" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION'
-        in stmt
-        for stmt in sql_calls
-    )
-    assert not any("GRANT SELECT ON TABLE %I.%I TO %I" in stmt for stmt in sql_calls)
+def test_is_harness_role_and_sql_predicate_share_one_list() -> None:
+    for name in (
+        world_roles.WORLD_ROLE_GROUP,
+        world_roles.DOOR_ROLE_GROUP,
+        world_roles.LOG_ROLE_GROUP,
+        world_roles.READER_ROLE,
+        world_roles.MIGRATOR_ROLE,
+        "alk_w0",
+        "alk_d12",
+        "alk_s3",
+        "alk_l1",
+        "alk_r9",
+    ):
+        assert world_roles.is_harness_role(name)
+    assert not world_roles.is_harness_role("analyst_ro")
+    assert not world_roles.is_harness_role("analyst_rw")
+    assert not world_roles.is_harness_role("alk_w_custom")
+    sql_pred = world_roles.harness_role_sql("r")
+    assert world_roles.READER_ROLE in sql_pred
+    assert world_roles.WORLD_ROLE_GROUP in sql_pred
 
 
 def _pick_free_port() -> int:
@@ -363,19 +55,45 @@ def real_pg_url(tmp_path_factory: pytest.TempPathFactory):
         return
     initdb = shutil.which("initdb") or "/opt/homebrew/bin/initdb"
     pg_ctl = shutil.which("pg_ctl") or "/opt/homebrew/bin/pg_ctl"
-    postgres_bin = shutil.which("postgres") or str(Path(initdb).resolve().parent / "postgres")
-    if not (Path(initdb).exists() and Path(pg_ctl).exists() and Path(postgres_bin).exists()):
-        pytest.skip("No ALK_TEST_POSTGRES_URL/DSN and no local postgres server binaries")
+    postgres_bin = shutil.which("postgres") or str(
+        Path(initdb).resolve().parent / "postgres"
+    )
+    if not (
+        Path(initdb).exists() and Path(pg_ctl).exists() and Path(postgres_bin).exists()
+    ):
+        pytest.skip(
+            "No ALK_TEST_POSTGRES_URL/DSN and no local postgres server binaries"
+        )
     data_dir = tmp_path_factory.mktemp("pg_cluster")
     port = _pick_free_port()
     subprocess.run(
-        [initdb, "-D", str(data_dir), "-U", "postgres", "-A", "trust", "--no-locale", "-E", "UTF8"],
+        [
+            initdb,
+            "-D",
+            str(data_dir),
+            "-U",
+            "postgres",
+            "-A",
+            "trust",
+            "--no-locale",
+            "-E",
+            "UTF8",
+        ],
         check=True,
         capture_output=True,
         text=True,
     )
     subprocess.run(
-        [pg_ctl, "-D", str(data_dir), "-o", f"-p {port} -k {data_dir}", "-l", str(data_dir / "pg.log"), "start"],
+        [
+            pg_ctl,
+            "-D",
+            str(data_dir),
+            "-o",
+            f"-p {port} -k {data_dir}",
+            "-l",
+            str(data_dir / "pg.log"),
+            "start",
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -383,7 +101,10 @@ def real_pg_url(tmp_path_factory: pytest.TempPathFactory):
     try:
         yield f"postgresql://postgres@127.0.0.1:{port}/postgres"
     finally:
-        subprocess.run([pg_ctl, "-D", str(data_dir), "-m", "immediate", "stop"], capture_output=True)
+        subprocess.run(
+            [pg_ctl, "-D", str(data_dir), "-m", "immediate", "stop"],
+            capture_output=True,
+        )
 
 
 def _pg_creds(real_pg_url: str) -> tuple[str, int, process_runtime.EngineCredentials]:
@@ -391,15 +112,22 @@ def _pg_creds(real_pg_url: str) -> tuple[str, int, process_runtime.EngineCredent
     host = parts.hostname or "127.0.0.1"
     port = parts.port or 5432
     creds = process_runtime.EngineCredentials(
-        parts.username or "postgres", parts.password or "", world_secret=uuid.uuid4().hex
+        parts.username or "postgres",
+        parts.password or "",
+        world_secret=uuid.uuid4().hex,
     )
     return host, port, creds
 
 
-def _run_seed_against_real_pg(real_pg_url: str, tmp_path: Path, sql_text: str) -> None:
+def _exec_pg(
+    real_pg_url: str,
+    statement: str,
+    *,
+    dbname: str = "postgres",
+    read_only: bool = False,
+):
     host, port, creds = _pg_creds(real_pg_url)
-    dbname = f"alk_agent_role_test_{uuid.uuid4().hex[:8]}"
-    process_runtime._call_sql(
+    return process_runtime._call_sql(
         process_runtime.default_sql_runner,
         stage="baseline",
         process_name="world-db",
@@ -407,13 +135,43 @@ def _run_seed_against_real_pg(real_pg_url: str, tmp_path: Path, sql_text: str) -
         port=port,
         user=creds.username,
         password=creds.password,
-        dbname="postgres",
-        statement=f'CREATE DATABASE "{dbname}"',
+        dbname=dbname,
+        statement=statement,
+        read_only=read_only,
     )
+
+
+def _drop_roles(real_pg_url: str, *roles: str) -> None:
+    for rname in roles:
+        _exec_pg(real_pg_url, f'DROP ROLE IF EXISTS "{rname}"')
+
+
+def _drop_db(real_pg_url: str, dbname: str) -> None:
+    _exec_pg(
+        real_pg_url,
+        f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_database WHERE datname = {process_runtime._literal(dbname)}) "
+        f"THEN EXECUTE 'ALTER DATABASE \"{dbname}\" WITH IS_TEMPLATE false'; END IF; END $$",
+    )
+    _exec_pg(real_pg_url, f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
+
+
+def _run_seed_against_real_pg(
+    real_pg_url: str,
+    tmp_path: Path,
+    sql_text: str,
+    *,
+    keep_db: bool = False,
+) -> tuple[str, list[str]]:
+    host, port, creds = _pg_creds(real_pg_url)
+    dbname = f"alk_agent_role_test_{uuid.uuid4().hex[:8]}"
+    _exec_pg(real_pg_url, f'CREATE DATABASE "{dbname}"')
+    declared_roles: list[str] = []
     try:
         bundle_dir = tmp_path / f"bundle_{dbname}"
         (bundle_dir / "seed").mkdir(parents=True)
-        (bundle_dir / "seed" / "source-schema.sql").write_text(sql_text, encoding="utf-8")
+        (bundle_dir / "seed" / "source-schema.sql").write_text(
+            sql_text, encoding="utf-8"
+        )
         store = SimpleNamespace(
             name="world-db",
             engine=process_runtime.ManagedEngine.POSTGRES,
@@ -431,37 +189,23 @@ def _run_seed_against_real_pg(real_pg_url: str, tmp_path: Path, sql_text: str) -
             process_name="world-db",
             sync_run=subprocess.run,
             sql_runner=process_runtime.default_sql_runner,
+            declared_roles_out=declared_roles,
         )
+        return dbname, declared_roles
+    except BaseException:
+        _exec_pg(real_pg_url, f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
+        raise
     finally:
-        process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
-            host=host,
-            port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement=f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)',
-        )
+        if not keep_db:
+            _exec_pg(real_pg_url, f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
 
 
 def _role_settings(real_pg_url: str, role_name: str) -> list[str]:
-    host, port, creds = _pg_creds(real_pg_url)
-    rows = process_runtime._call_sql(
-        process_runtime.default_sql_runner,
-        stage="baseline",
-        process_name="world-db",
-        host=host,
-        port=port,
-        user=creds.username,
-        password=creds.password,
-        dbname="postgres",
-        statement=(
-            "SELECT s.setconfig FROM pg_db_role_setting s "
-            "JOIN pg_roles r ON r.oid = s.setrole "
-            f"WHERE r.rolname = {process_runtime._literal(role_name)}"
-        ),
+    rows = _exec_pg(
+        real_pg_url,
+        "SELECT s.setconfig FROM pg_db_role_setting s "
+        "JOIN pg_roles r ON r.oid = s.setrole "
+        f"WHERE r.rolname = {process_runtime._literal(role_name)}",
     )
     settings: list[str] = []
     for row in rows or ():
@@ -470,148 +214,313 @@ def _role_settings(real_pg_url: str, role_name: str) -> list[str]:
     return settings
 
 
-def test_real_pg_data_analyst_seed_three_builds_and_warns_without_superuser_apply(
+def _build_and_reset_world(
+    real_pg_url: str,
+    tmp_path: Path,
+    sql_text: str,
+    *,
+    world_index: int = 0,
+) -> tuple[str, str, process_runtime.EngineCredentials, list[str]]:
+    host, port, creds = _pg_creds(real_pg_url)
+    baseline_db, declared_roles = _run_seed_against_real_pg(
+        real_pg_url, tmp_path, sql_text, keep_db=True
+    )
+    world_db = f"w{world_index}_{uuid.uuid4().hex[:6]}"
+    world_login = process_runtime.world_role(creds, world_index)
+    try:
+        process_runtime._grant_world_role_group(
+            port=port,
+            credentials=creds,
+            baseline_db=baseline_db,
+            sql_runner=process_runtime.default_sql_runner,
+            process_name="world-db",
+        )
+        _exec_pg(
+            real_pg_url,
+            f'ALTER DATABASE "{baseline_db}" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false',
+        )
+        process_runtime._reset_template_database(
+            host=host,
+            port=port,
+            credentials=creds,
+            world_db=world_db,
+            template_db=baseline_db,
+            sql_runner=process_runtime.default_sql_runner,
+            process_name="world-db",
+            isolate=True,
+            role=world_login,
+            declared_roles=declared_roles,
+        )
+        return baseline_db, world_db, world_login, declared_roles
+    except BaseException:
+        _drop_db(real_pg_url, world_db)
+        _drop_db(real_pg_url, baseline_db)
+        raise
+
+
+def _data_analyst_seed_sql(
+    ro_role: str = "analyst_ro", rw_role: str = "analyst_rw"
+) -> str:
+    return (
+        "CREATE TABLE public.orgs (id int, name text, plan_tier text, region text, created_at text);\n"
+        "CREATE TABLE public.users (id int, org_id int, role text, created_at text, last_active_at text, email text, full_name text);\n"
+        "CREATE TABLE public.workspaces (id int);\n"
+        "CREATE TABLE public.environments (id int);\n"
+        "CREATE TABLE public.scenarios (id int);\n"
+        "CREATE TABLE public.runs (id int);\n"
+        "CREATE TABLE public.calls (id int);\n"
+        "CREATE TABLE public.projects (id int);\n"
+        "CREATE TABLE public.traces (id int);\n"
+        "CREATE TABLE public.evals (id int);\n"
+        "CREATE TABLE public.eval_results (id int);\n"
+        "CREATE TABLE public.plans (id int);\n"
+        "CREATE TABLE public.subscriptions (id int);\n"
+        "CREATE TABLE public.invoices (id int);\n"
+        "CREATE TABLE public.usage_credits (id int);\n"
+        "CREATE TABLE public.verified_queries (id serial PRIMARY KEY, sql_text text);\n"
+        "CREATE TABLE public.query_log (id serial PRIMARY KEY, query_text text);\n"
+        "CREATE TABLE public.semantic_layer (id int);\n"
+        "INSERT INTO public.users (id, org_id, role, email, full_name) VALUES (1, 1, 'admin', 'pii@example.com', 'Ada');\n"
+        "CREATE SCHEMA analytics;\n"
+        "CREATE VIEW analytics.orgs AS SELECT id, name, plan_tier, region, created_at FROM public.orgs;\n"
+        "CREATE VIEW analytics.users AS SELECT id, org_id, role, created_at, last_active_at FROM public.users;\n"
+        "CREATE VIEW analytics.workspaces AS SELECT * FROM public.workspaces;\n"
+        "CREATE VIEW analytics.environments AS SELECT * FROM public.environments;\n"
+        "CREATE VIEW analytics.scenarios AS SELECT * FROM public.scenarios;\n"
+        "CREATE VIEW analytics.runs AS SELECT * FROM public.runs;\n"
+        "CREATE VIEW analytics.calls AS SELECT * FROM public.calls;\n"
+        "CREATE VIEW analytics.projects AS SELECT * FROM public.projects;\n"
+        "CREATE VIEW analytics.traces AS SELECT * FROM public.traces;\n"
+        "CREATE VIEW analytics.evals AS SELECT * FROM public.evals;\n"
+        "CREATE VIEW analytics.eval_results AS SELECT * FROM public.eval_results;\n"
+        "CREATE VIEW analytics.plans AS SELECT * FROM public.plans;\n"
+        "CREATE VIEW analytics.subscriptions AS SELECT * FROM public.subscriptions;\n"
+        "CREATE VIEW analytics.invoices AS SELECT * FROM public.invoices;\n"
+        "CREATE VIEW analytics.usage_credits AS SELECT * FROM public.usage_credits;\n"
+        "DO $$ BEGIN\n"
+        f"    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{ro_role}') THEN CREATE ROLE {ro_role} NOLOGIN; END IF;\n"
+        f"    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{rw_role}') THEN CREATE ROLE {rw_role} NOLOGIN; END IF;\n"
+        "END $$;\n"
+        f"REVOKE ALL ON SCHEMA public FROM {ro_role};\n"
+        f"GRANT USAGE ON SCHEMA analytics TO {ro_role};\n"
+        f"GRANT SELECT ON ALL TABLES IN SCHEMA analytics TO {ro_role};\n"
+        f"ALTER ROLE {ro_role} SET statement_timeout = '5s';\n"
+        f"GRANT USAGE ON SCHEMA public TO {rw_role};\n"
+        f"GRANT SELECT, INSERT ON public.verified_queries, public.query_log TO {rw_role};\n"
+        f"GRANT SELECT ON public.semantic_layer TO {rw_role};\n"
+        f"GRANT USAGE ON SEQUENCE public.verified_queries_id_seq, public.query_log_id_seq TO {rw_role};\n"
+        f"GRANT {ro_role} TO CURRENT_USER;\n"
+        f"GRANT {rw_role} TO CURRENT_USER;\n"
+    )
+
+
+def test_real_pg_data_analyst_seed_three_builds_reset_and_role_isolation(
     real_pg_url: str,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
-    host, port, creds = _pg_creds(real_pg_url)
-    seed_sql = (
-        "CREATE TABLE orders (id INT PRIMARY KEY);\n"
-        f"CREATE ROLE {role} NOLOGIN;\n"
-        f"ALTER ROLE {role} SET statement_timeout = '5s';\n"
-        f"GRANT SELECT ON orders TO {role};\n"
-        f"GRANT {role} TO CURRENT_USER;\n"
-        f"GRANT {role} TO CURRENT_USER;\n"
-    )
+    """Real data-analyst seed (DO block, ALTER ROLE SET, GRANT TO CURRENT_USER): 3 builds + resets."""
+    import psycopg
+
+    ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    rw_role = f"analyst_rw_{uuid.uuid4().hex[:6]}"
+    host, port, _creds = _pg_creds(real_pg_url)
+    seed_sql = _data_analyst_seed_sql(ro_role, rw_role)
+    created_dbs: list[str] = []
     try:
         with caplog.at_level("WARNING", logger=process_runtime.logger.name):
             for _ in range(3):
-                _run_seed_against_real_pg(real_pg_url, tmp_path, seed_sql)
-                assert "statement_timeout=5s" not in _role_settings(real_pg_url, role)
-        assert "seed/source-schema.sql" in caplog.text
-        assert "role settings never apply to a role used with SET ROLE; set it in the session" in caplog.text
-        assert "the seed runs as its own login; the agent switches to the role at run time" in caplog.text
-    finally:
-        process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
-            host=host,
-            port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement=f'DROP ROLE IF EXISTS "{role}"',
+                baseline_db, world_db, world_login, declared = _build_and_reset_world(
+                    real_pg_url, tmp_path, seed_sql, world_index=0
+                )
+                created_dbs.extend([world_db, baseline_db])
+                assert declared == [ro_role, rw_role]
+
+                with psycopg.connect(
+                    host=host,
+                    port=port,
+                    user=world_login.username,
+                    password=world_login.password,
+                    dbname=world_db,
+                ) as conn:
+                    # WITH INHERIT FALSE, SET TRUE: world login does not inherit agent roles implicitly.
+                    assert conn.execute(
+                        "SELECT pg_has_role(current_user, %s, 'USAGE')", (rw_role,)
+                    ).fetchone() == (False,)
+
+                    with conn.transaction():
+                        conn.execute(f'SET LOCAL ROLE "{rw_role}"')
+                        row = conn.execute(
+                            "INSERT INTO public.query_log (query_text) VALUES ('SELECT 1') RETURNING id, current_user"
+                        ).fetchone()
+                        assert row == (1, rw_role)
+
+                    with conn.transaction():
+                        conn.execute(f'SET LOCAL ROLE "{ro_role}"')
+                        users = conn.execute(
+                            "SELECT id, role FROM analytics.users"
+                        ).fetchall()
+                        assert users == [(1, "admin")]
+
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        with conn.transaction():
+                            conn.execute(f'SET LOCAL ROLE "{ro_role}"')
+                            conn.execute("SELECT email FROM public.users").fetchall()
+
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        with conn.transaction():
+                            conn.execute(f'SET LOCAL ROLE "{ro_role}"')
+                            conn.execute(
+                                "INSERT INTO public.query_log (query_text) VALUES ('x')"
+                            )
+
+        assert (
+            "role settings never apply to a role used with SET ROLE; set it in the session"
+            in caplog.text
         )
+        assert "seed_sql_warning" in caplog.text
+        assert "seed/source-schema.sql" in caplog.text
+    finally:
+        for db in created_dbs:
+            _drop_db(real_pg_url, db)
+        _drop_roles(real_pg_url, ro_role, rw_role)
 
 
-def test_real_pg_three_build_cluster_independence_with_world_group(
+def test_real_pg_fresh_cluster_without_world_tools_grants_at_reset(
     real_pg_url: str,
     tmp_path: Path,
 ) -> None:
-    role_a = f"analyst_a_{uuid.uuid4().hex[:6]}"
-    role_c = f"analyst_c_{uuid.uuid4().hex[:6]}"
-    host, port, creds = _pg_creds(real_pg_url)
+    """(b) On a fresh cluster without alk_world_tools before build 1, reset grants declared roles to alk_w0 only."""
+    import psycopg
+
+    ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    host, port, _creds = _pg_creds(real_pg_url)
     world_group = process_runtime.WORLD_ROLE_GROUP
-    created_group = False
-    existing_group = process_runtime._call_sql(
-        process_runtime.default_sql_runner,
-        stage="baseline",
-        process_name="world-db",
-        host=host,
-        port=port,
-        user=creds.username,
-        password=creds.password,
-        dbname="postgres",
-        statement=f"SELECT 1 FROM pg_roles WHERE rolname = '{world_group}'",
-    )
-    if not existing_group:
-        process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
-            host=host,
-            port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement=f'CREATE ROLE "{world_group}" NOLOGIN',
-        )
-        created_group = True
+    created_dbs: list[str] = []
     try:
-        # Build 1: declares role_a -> granted to alk_world_tools post-check.
-        _run_seed_against_real_pg(
+        baseline_db, world_db, world_login, declared = _build_and_reset_world(
             real_pg_url,
             tmp_path,
-            f"CREATE TABLE orders (id INT PRIMARY KEY);\nCREATE ROLE {role_a} NOLOGIN;\nGRANT SELECT ON orders TO {role_a};\n",
+            f"CREATE TABLE orders (id int PRIMARY KEY);\nCREATE ROLE {ro_role} NOLOGIN;\nGRANT SELECT ON orders TO {ro_role};\n",
+            world_index=0,
         )
-        # Build 2: no agent roles -> _NORMALISE_MEMBERSHIPS revokes role_a from alk_world_tools, build succeeds.
-        _run_seed_against_real_pg(
+        created_dbs.extend([world_db, baseline_db])
+        assert declared == [ro_role]
+
+        # Never granted to alk_world_tools.
+        group_members = _exec_pg(
             real_pg_url,
-            tmp_path,
-            "CREATE TABLE orders (id INT PRIMARY KEY);\n",
+            "SELECT 1 FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member "
+            "JOIN pg_roles g ON g.oid = a.roleid "
+            f"WHERE m.rolname = '{world_group}' AND g.rolname = {process_runtime._literal(ro_role)}",
         )
-        members = process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
+        assert not group_members
+
+        with psycopg.connect(
             host=host,
             port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement=(
-                "SELECT g.rolname FROM pg_auth_members a "
-                "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
-                f"WHERE m.rolname = '{world_group}' AND g.rolname IN ('{role_a}', '{role_c}')"
-            ),
-        )
-        assert not members
-        # Build 3: declares role_c -> succeeds and only role_c is granted to alk_world_tools.
-        _run_seed_against_real_pg(
-            real_pg_url,
-            tmp_path,
-            f"CREATE TABLE orders (id INT PRIMARY KEY);\nCREATE ROLE {role_c} NOLOGIN;\nGRANT SELECT ON orders TO {role_c};\n",
-        )
-        members_after = process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
-            host=host,
-            port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement=(
-                "SELECT g.rolname FROM pg_auth_members a "
-                "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
-                f"WHERE m.rolname = '{world_group}' AND g.rolname IN ('{role_a}', '{role_c}')"
-            ),
-        )
-        assert [row[0] for row in members_after] == [role_c]
+            user=world_login.username,
+            password=world_login.password,
+            dbname=world_db,
+        ) as conn:
+            with conn.transaction():
+                conn.execute(f'SET LOCAL ROLE "{ro_role}"')
+                assert conn.execute("SELECT current_user").fetchone() == (ro_role,)
     finally:
-        for stmt in (
-            f'DROP ROLE IF EXISTS "{role_a}"',
-            f'DROP ROLE IF EXISTS "{role_c}"',
-            *(
-                (f'DROP ROLE IF EXISTS "{world_group}"',)
-                if created_group
-                else ()
-            ),
-        ):
-            process_runtime._call_sql(
-                process_runtime.default_sql_runner,
-                stage="baseline",
-                process_name="world-db",
-                host=host,
-                port=port,
-                user=creds.username,
-                password=creds.password,
-                dbname="postgres",
-                statement=stmt,
-            )
+        for db in created_dbs:
+            _drop_db(real_pg_url, db)
+        _drop_roles(real_pg_url, ro_role)
+
+
+def test_real_pg_two_bundles_in_one_cluster_preserves_world_a_role(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """(d) Building Bundle B in the same PG cluster must not revoke World A's SET LOCAL ROLE role_a."""
+    import psycopg
+
+    role_a = f"analyst_a_{uuid.uuid4().hex[:6]}"
+    role_b = f"analyst_b_{uuid.uuid4().hex[:6]}"
+    host, port, _creds = _pg_creds(real_pg_url)
+    created_dbs: list[str] = []
+    try:
+        base_a, world_a, login_a, _declared_a = _build_and_reset_world(
+            real_pg_url,
+            tmp_path,
+            f"CREATE TABLE orders (id int PRIMARY KEY);\nCREATE ROLE {role_a} NOLOGIN;\nGRANT SELECT ON orders TO {role_a};\n",
+            world_index=0,
+        )
+        created_dbs.extend([world_a, base_a])
+
+        base_b, _declared_b = _run_seed_against_real_pg(
+            real_pg_url,
+            tmp_path,
+            f"CREATE TABLE items (id int PRIMARY KEY);\nCREATE ROLE {role_b} NOLOGIN;\nGRANT SELECT ON items TO {role_b};\n",
+            keep_db=True,
+        )
+        created_dbs.append(base_b)
+
+        with psycopg.connect(
+            host=host,
+            port=port,
+            user=login_a.username,
+            password=login_a.password,
+            dbname=world_a,
+        ) as conn:
+            with conn.transaction():
+                conn.execute(f'SET LOCAL ROLE "{role_a}"')
+                assert conn.execute("SELECT current_user").fetchone() == (role_a,)
+    finally:
+        for db in created_dbs:
+            _drop_db(real_pg_url, db)
+        _drop_roles(real_pg_url, role_a, role_b)
+
+
+def test_real_pg_world_reset_clears_rogue_membership_and_keeps_declared(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """World reset revokes any non-world-group membership on alk_wN and grants declared_roles."""
+    ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    rogue_role = f"rogue_{uuid.uuid4().hex[:6]}"
+    host, port, creds = _pg_creds(real_pg_url)
+    created_dbs: list[str] = []
+    try:
+        base_a, world_a, login_a, _ = _build_and_reset_world(
+            real_pg_url,
+            tmp_path,
+            f"CREATE TABLE orders (id int PRIMARY KEY);\nCREATE ROLE {ro_role} NOLOGIN;\nGRANT SELECT ON orders TO {ro_role};\n",
+            world_index=0,
+        )
+        created_dbs.extend([world_a, base_a])
+        _exec_pg(real_pg_url, f'CREATE ROLE "{rogue_role}" NOLOGIN')
+        _exec_pg(real_pg_url, f'GRANT "{rogue_role}" TO "{login_a.username}"')
+
+        process_runtime._reset_template_database(
+            host=host,
+            port=port,
+            credentials=creds,
+            world_db=world_a,
+            template_db=base_a,
+            sql_runner=process_runtime.default_sql_runner,
+            process_name="world-db",
+            isolate=True,
+            role=login_a,
+            declared_roles=(ro_role,),
+        )
+        rows = _exec_pg(
+            real_pg_url,
+            "SELECT g.rolname, a.inherit_option, a.set_option, a.admin_option "
+            "FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
+            f"WHERE m.rolname = {process_runtime._literal(login_a.username)} ORDER BY g.rolname",
+        )
+        assert (rogue_role, True, True, False) not in rows
+        assert all(r[0] != rogue_role for r in rows)
+        assert (ro_role, False, True, False) in rows
+    finally:
+        for db in created_dbs:
+            _drop_db(real_pg_url, db)
+        _drop_roles(real_pg_url, ro_role, rogue_role)
 
 
 def test_real_pg_positive_anon_nologin_mixed_case_and_policy(
@@ -619,7 +528,6 @@ def test_real_pg_positive_anon_nologin_mixed_case_and_policy(
     tmp_path: Path,
 ) -> None:
     mixed_role = f"Mixed_{uuid.uuid4().hex[:6]}"
-    host, port, creds = _pg_creds(real_pg_url)
     try:
         _run_seed_against_real_pg(
             real_pg_url,
@@ -633,42 +541,21 @@ def test_real_pg_positive_anon_nologin_mixed_case_and_policy(
                 f'CREATE POLICY p_mixed ON orders FOR SELECT TO "{mixed_role}" USING (true);\n'
             ),
         )
-        rows = process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
-            host=host,
-            port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement=(
-                "SELECT rolname, rolcanlogin FROM pg_roles "
-                f"WHERE rolname IN ('anon', {process_runtime._literal(mixed_role)}) ORDER BY rolname"
-            ),
+        rows = _exec_pg(
+            real_pg_url,
+            "SELECT rolname, rolcanlogin FROM pg_roles "
+            f"WHERE rolname IN ('anon', {process_runtime._literal(mixed_role)}) ORDER BY rolname",
         )
         assert ("anon", False) in rows
         assert (mixed_role, False) in rows
     finally:
-        for rname in ("anon", mixed_role):
-            process_runtime._call_sql(
-                process_runtime.default_sql_runner,
-                stage="baseline",
-                process_name="world-db",
-                host=host,
-                port=port,
-                user=creds.username,
-                password=creds.password,
-                dbname="postgres",
-                statement=f'DROP ROLE IF EXISTS "{rname}"',
-            )
+        _drop_roles(real_pg_url, "anon", mixed_role)
 
 
 def test_real_pg_role_text_inside_function_copy_and_scs_off(
     real_pg_url: str,
     tmp_path: Path,
 ) -> None:
-    host, port, creds = _pg_creds(real_pg_url)
     # Function body & COPY data containing CREATE ROLE text must build cleanly without creating evil.
     _run_seed_against_real_pg(
         real_pg_url,
@@ -681,16 +568,9 @@ def test_real_pg_role_text_inside_function_copy_and_scs_off(
             "\\.\n"
         ),
     )
-    evil_rows = process_runtime._call_sql(
-        process_runtime.default_sql_runner,
-        stage="baseline",
-        process_name="world-db",
-        host=host,
-        port=port,
-        user=creds.username,
-        password=creds.password,
-        dbname="postgres",
-        statement="SELECT rolname FROM pg_roles WHERE rolname IN ('evil_fn', 'evil_copy')",
+    evil_rows = _exec_pg(
+        real_pg_url,
+        "SELECT rolname FROM pg_roles WHERE rolname IN ('evil_fn', 'evil_copy')",
     )
     assert not evil_rows
 
@@ -706,54 +586,68 @@ def test_real_pg_role_text_inside_function_copy_and_scs_off(
             ),
         )
     assert exc_info.value.code == "seed_failed"
-    evil_scs_rows = process_runtime._call_sql(
-        process_runtime.default_sql_runner,
-        stage="baseline",
-        process_name="world-db",
-        host=host,
-        port=port,
-        user=creds.username,
-        password=creds.password,
-        dbname="postgres",
-        statement="SELECT rolname FROM pg_roles WHERE rolname = 'evil_scs'",
+    assert not _exec_pg(
+        real_pg_url, "SELECT rolname FROM pg_roles WHERE rolname = 'evil_scs'"
     )
-    assert not evil_scs_rows
 
 
 @pytest.mark.parametrize(
-    ("bad_statement", "expected_hint"),
+    ("bad_statement", "expected_fragment"),
     [
-        ("GRANT {role} TO PUBLIC;", "seed_failed"),
-        ("GRANT {role} TO other_role;", "seed_failed"),
-        ("GRANT {role} TO CURRENT_USER WITH ADMIN OPTION;", "seed_failed"),
-        ("GRANT {role} TO CURRENT_USER GRANTED BY postgres;", "seed_failed"),
-        ("GRANT {role} TO SESSION_USER;", "seed_failed"),
-        ("GRANT {role} TO CURRENT_ROLE;", "seed_failed"),
-        ("CREATE SCHEMA app AUTHORIZATION {role};", "Drop OWNER TO, AUTHORIZATION, and ALTER DEFAULT PRIVILEGES FOR ROLE"),
-        ("SET ROLE {role};", "The seed runs as its own login; the agent switches to the role at run time"),
-        ("ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT SELECT ON TABLES TO PUBLIC;", "Drop ALTER DEFAULT PRIVILEGES FOR ROLE"),
-        ("CREATE ROLE evil_login LOGIN;", "Only CREATE ROLE <name> [WITH] NOLOGIN"),
-        ("CREATE ROLE world_reader NOLOGIN;", "Only CREATE ROLE <name> [WITH] NOLOGIN"),
-        ("CREATE ROLE all NOLOGIN;", "seed_failed"),
-        ('CREATE ROLE "all" NOLOGIN;', "Only CREATE ROLE <name> [WITH] NOLOGIN"),
-        ('CREATE ROLE U&"\\0061ll" NOLOGIN;', "Only CREATE ROLE <name> [WITH] NOLOGIN"),
-        ("ALTER ROLE {role} SET session_replication_role = replica;", "seed_failed"),
-        ("ALTER ROLE {role} RESET ALL;", "seed_failed"),
-        ("ALTER ROLE {role} IN DATABASE postgres SET statement_timeout = '1ms';", "seed_failed"),
-        ("DO $$ BEGIN ALTER ROLE {role} SET statement_timeout = '1ms'; END $$;", "seed_failed"),
-        ("ALTER ROLE {role} SET statement_timeout = '5s'; CREATE ROLE evil_same_line SUPERUSER;", "seed_failed"),
-        ("CREATE ROLE {role} NOLOGIN; CREATE ROLE evil_multi SUPERUSER;", "seed_failed"),
-        ("ALTER ROLE all SET statement_timeout = '1ms';", "seed_failed"),
+        (
+            "CREATE ROLE evil_pw LOGIN PASSWORD 'pw';",
+            "NOLOGIN with no other attributes",
+        ),
+        ("CREATE ROLE evil_byp BYPASSRLS;", "NOLOGIN with no other attributes"),
+        ("CREATE ROLE evil_cr CREATEROLE;", "NOLOGIN with no other attributes"),
+        ("ALTER ROLE {role} LOGIN;", "NOLOGIN with no other attributes"),
+        ("GRANT {role} TO world_reader;", "world_reader is a member of"),
+        ("GRANT {role} TO alk_world_tools;", "alk_world_tools is a member of"),
+        ("GRANT {role} TO alk_world_log;", "alk_world_log is a member of"),
+        ("GRANT {role} TO alk_door;", "alk_door is a member of"),
+        ("GRANT {role} TO alk_w0;", "alk_w0 is a member of"),
+        ("GRANT {role} TO alk_s0;", "alk_s0 is a member of"),
+        ("GRANT {role} TO alk_l0;", "alk_l0 is a member of"),
+        ("GRANT {role} TO alk_d0;", "alk_d0 is a member of"),
+        ("GRANT {role} TO alk_r0;", "alk_r0 is a member of"),
+        ("CREATE ROLE evil_in_role NOLOGIN ROLE alk_w0;", "alk_w0 is a member of"),
+        ("CREATE ROLE evil_admin_role NOLOGIN ADMIN alk_w0;", "alk_w0 is a member of"),
+        (
+            "GRANT {role} TO CURRENT_USER; CREATE SCHEMA evil_schema AUTHORIZATION {role};",
+            "_NO_CREATE_IN_WORLD",
+        ),
+        (
+            "GRANT {role} TO CURRENT_USER; ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT SELECT ON TABLES TO alk_w1;",
+            "ALTER DEFAULT PRIVILEGES",
+        ),
+        ("CREATE ROLE evil_su SUPERUSER;", "seed_failed"),
     ],
 )
-def test_real_pg_refuses_hostile_agent_role_statements_and_hints(
+def test_real_pg_refuses_hostile_seeds_and_leaves_no_membership(
     real_pg_url: str,
     tmp_path: Path,
     bad_statement: str,
-    expected_hint: str,
+    expected_fragment: str,
 ) -> None:
     role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
-    host, port, creds = _pg_creds(real_pg_url)
+    # Ensure every harness role mentioned in the matrix exists before the seed runs.
+    for hrole in (
+        "world_reader",
+        "alk_world_tools",
+        "alk_world_log",
+        "alk_door",
+        "alk_w0",
+        "alk_w1",
+        "alk_s0",
+        "alk_l0",
+        "alk_d0",
+        "alk_r0",
+    ):
+        _exec_pg(
+            real_pg_url,
+            f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{hrole}') "
+            f'THEN CREATE ROLE "{hrole}" NOLOGIN; END IF; END $$',
+        )
     sql_text = (
         "CREATE TABLE orders (id INT PRIMARY KEY);\n"
         f"CREATE ROLE {role} NOLOGIN;\n"
@@ -764,30 +658,124 @@ def test_real_pg_refuses_hostile_agent_role_statements_and_hints(
         with pytest.raises(process_runtime.ProcessRuntimeError) as exc_info:
             _run_seed_against_real_pg(real_pg_url, tmp_path, sql_text)
         assert exc_info.value.code == "seed_failed"
-        if expected_hint != "seed_failed":
-            assert expected_hint in str(exc_info.value)
-        cluster_rows = process_runtime._call_sql(
-            process_runtime.default_sql_runner,
-            stage="baseline",
-            process_name="world-db",
-            host=host,
-            port=port,
-            user=creds.username,
-            password=creds.password,
-            dbname="postgres",
-            statement="SELECT setconfig FROM pg_db_role_setting WHERE setrole = 0",
+        if expected_fragment != "seed_failed":
+            assert expected_fragment in str(exc_info.value)
+        # Re-normalising leaves no rogue membership on any harness role.
+        _exec_pg(real_pg_url, process_runtime._NORMALISE_MEMBERSHIPS)
+        rogue = _exec_pg(
+            real_pg_url,
+            "SELECT m.rolname, g.rolname FROM pg_auth_members a "
+            "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
+            f"WHERE {world_roles.harness_role_sql('m')} "
+            f"AND g.rolname = {process_runtime._literal(role)}",
         )
-        assert not cluster_rows
+        assert not rogue
     finally:
-        for rname in (role, "all", "evil_login", "evil_multi"):
-            process_runtime._call_sql(
-                process_runtime.default_sql_runner,
-                stage="baseline",
-                process_name="world-db",
-                host=host,
-                port=port,
-                user=creds.username,
-                password=creds.password,
-                dbname="postgres",
-                statement=f'DROP ROLE IF EXISTS "{rname}"',
+        _drop_roles(
+            real_pg_url,
+            role,
+            "evil_pw",
+            "evil_byp",
+            "evil_cr",
+            "evil_in_role",
+            "evil_admin_role",
+            "evil_su",
+        )
+
+
+def test_real_pg_migrator_settings_and_createrole_reset_after_seed(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """(e) ALTER ROLE alk_migrator SET statement_timeout = '1ms' succeeds, and 0 settings + NOCREATEROLE remain."""
+    _run_seed_against_real_pg(
+        real_pg_url,
+        tmp_path,
+        "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+        "ALTER ROLE alk_migrator SET statement_timeout = '1ms';\n",
+    )
+    assert _role_settings(real_pg_url, world_roles.MIGRATOR_ROLE) == []
+    attrs = _exec_pg(
+        real_pg_url,
+        "SELECT rolcreaterole, rolbypassrls FROM pg_roles "
+        f"WHERE rolname = '{world_roles.MIGRATOR_ROLE}'",
+    )
+    assert attrs == [(False, False)]
+
+
+def test_real_pg_refuses_preexisting_non_migrator_role_with_clear_message(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """R2: Pre-existing NOLOGIN role not created by alk_migrator and referenced by GRANT is refused."""
+    pre_role = f"pre_nologin_{uuid.uuid4().hex[:6]}"
+    _exec_pg(real_pg_url, f'CREATE ROLE "{pre_role}" NOLOGIN')
+    try:
+        with pytest.raises(process_runtime.ProcessRuntimeError) as exc_info:
+            _run_seed_against_real_pg(
+                real_pg_url,
+                tmp_path,
+                f"CREATE TABLE orders (id INT PRIMARY KEY);\nGRANT SELECT ON orders TO {pre_role};\n",
             )
+        assert exc_info.value.code == "seed_failed"
+        assert (
+            "already exists in this database server and was not created by this store's seed"
+            in str(exc_info.value)
+        )
+    finally:
+        _drop_roles(real_pg_url, pre_role)
+
+
+def test_real_pg_refuses_plain_create_role_collision_with_if_not_exists_hint(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """R7: Plain CREATE ROLE hitting an existing role hints at IF NOT EXISTS."""
+    role = f"dup_role_{uuid.uuid4().hex[:6]}"
+    try:
+        _run_seed_against_real_pg(
+            real_pg_url,
+            tmp_path,
+            f"CREATE TABLE orders (id INT PRIMARY KEY);\nCREATE ROLE {role} NOLOGIN;\nGRANT SELECT ON orders TO {role};\n",
+        )
+        with pytest.raises(process_runtime.ProcessRuntimeError) as exc_info:
+            _run_seed_against_real_pg(
+                real_pg_url,
+                tmp_path,
+                f"CREATE TABLE orders (id INT PRIMARY KEY);\nCREATE ROLE {role} NOLOGIN;\n",
+            )
+        assert exc_info.value.code == "seed_failed"
+        assert "wrap CREATE ROLE in IF NOT EXISTS" in str(exc_info.value)
+    finally:
+        _drop_roles(real_pg_url, role)
+
+
+def test_real_pg_regression_rebuild_preserves_pii_isolation(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """(c) Rebuild must not grant SELECT on public.users (PII) when the seed withheld it."""
+    role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    seed_sql = (
+        "CREATE TABLE public.users (id int PRIMARY KEY, email text);\n"
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') "
+        f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$;\n"
+        f"REVOKE ALL ON public.users FROM {role};\n"
+    )
+    created_dbs: list[str] = []
+    try:
+        for _ in range(2):
+            db, _ = _run_seed_against_real_pg(
+                real_pg_url, tmp_path, seed_sql, keep_db=True
+            )
+            created_dbs.append(db)
+            priv = _exec_pg(
+                real_pg_url,
+                f"SELECT has_table_privilege({process_runtime._literal(role)}, 'public.users', 'SELECT')",
+                dbname=db,
+            )
+            assert priv == [(False,)]
+    finally:
+        for db in created_dbs:
+            _exec_pg(real_pg_url, f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
+        _drop_roles(real_pg_url, role)
