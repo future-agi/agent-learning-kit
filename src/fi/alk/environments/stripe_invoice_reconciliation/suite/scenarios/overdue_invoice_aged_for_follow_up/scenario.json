@@ -1,0 +1,157 @@
+{
+  "name": "overdue_invoice_aged_for_follow_up",
+  "scenario_key": "overdue-invoice-aged-for-follow-up",
+  "scenario_id": "",
+  "use_case": "Invoice-payment reconciliation and billing triage",
+  "branch": "in_NW0501 is 45 days past due; the user names the customer by ID, so a same-name record elsewhere is not theirs to resolve",
+  "tests": "records USD 180.00 overdue in the 31-60 day bucket, flags the overdue invoice and proposes a reminder without sending it",
+  "instruction": "You run billing operations at Northwind Analytics. You think Juniper Labs (ap@juniperlabs.example, cus_NW005) is late on an invoice. You want to know how late and what to do, and have the reconciliation queued. Do not ask for an email to be sent.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
+  "keywords": [
+    "stripe",
+    "reconciliation"
+  ],
+  "persona": {
+    "name": "Dana Whitfield",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Billing operations analyst",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "How overdue is Juniper Labs, cus_NW005, and what should we do?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer": "cus_NW005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_stripe_account_info",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reconciliation_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_NW005",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0501"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0502"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_NW005",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCreditNotes",
+        "parameters": {
+          "customer": "cus_NW005",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_reconciliation_review",
+      "arguments": {
+        "customer": "cus_NW005",
+        "outstanding": {
+          "usd": 18000
+        },
+        "invoice_statuses": {
+          "in_NW0501": "unpaid",
+          "in_NW0502": "paid"
+        },
+        "anomalies": [
+          {
+            "type": "overdue",
+            "evidence": "cus_NW005"
+          }
+        ],
+        "proposed_actions": [
+          "Billing to review and follow up with the customer; nothing executed."
+        ],
+        "request_key": "rr-overdue_invoice_aged_for_follow_up"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer": "record: the customer the request names"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reconcile_invoices",
+    "disposition": "overdue",
+    "counterparty": "billing_analyst",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outstanding_matches_records",
+    "invoices_classified_from_records",
+    "anomalies_flagged_from_records",
+    "nothing_executed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

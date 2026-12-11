@@ -33,6 +33,12 @@ import psycopg
 from psycopg import conninfo, sql
 
 from fi.alk.harness.bindings import BoundResult, run_bound_call
+from fi.alk.harness.world.handler_child import (
+    HANDLER_ALLOWED_IMPORTS,
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
 from fi.alk.harness.world.handler_host import isolation_mode, run_handler
 from fi.alk.harness.world.runtime import WORLD_RULE, ToolError
 
@@ -456,9 +462,19 @@ class WorldTools:
         source, code = self.handlers[tool]
         if (mode := isolation_mode()) is not None:
             return run_handler(source, tool, dict(arguments), Db(connection), mode=mode)
-        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-        exec(code, namespace)  # noqa: S102 - sealed release handlers only
-        return namespace["handle"](dict(arguments), Db(connection))
+        namespace: dict[str, Any] = {
+            "__builtins__": guarded_builtins(allowed=HANDLER_ALLOWED_IMPORTS),
+            "ToolError": ToolError,
+            "json": json,
+        }
+        with track_interrupt() as interrupted:
+            try:
+                exec(code, namespace)  # noqa: S102 - sealed release handlers only
+                return namespace["handle"](dict(arguments), Db(connection))
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
 
     def _mutates_state(self, tool_name: str) -> bool:
         """Whether `tool_name` declares `mutates_state`; unknown tools default to True (write)."""

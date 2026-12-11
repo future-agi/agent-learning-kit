@@ -7068,3 +7068,87 @@ def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included
     assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
     other = asyncio.run(sent(None))["call"]
     assert "policy_calls" not in other and "reward_definition" not in other
+
+
+def test_load_simulator_secret_values_normalizes_legacy_fi_and_loads_harness_observability(
+    tmp_path: Path,
+) -> None:
+    legacy_path = tmp_path / "legacy-simulator-secrets.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "FI_BASE_URL": "https://collector.example.test",
+                "FI_HARNESS_PROJECT": "hosted-harness-prod",
+                "FI_API_KEY": "legacy-obs-key",
+                "FI_SECRET_KEY": "legacy-obs-secret",
+                "HARNESS_OBSERVABILITY": "off",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    legacy_values = he.load_simulator_secret_values(legacy_path)
+    assert legacy_values == {
+        "HARNESS_OBSERVABILITY_URL": "https://collector.example.test",
+        "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-prod",
+        "HARNESS_OBSERVABILITY_API_KEY": "legacy-obs-key",
+        "HARNESS_OBSERVABILITY_SECRET_KEY": "legacy-obs-secret",
+        "HARNESS_OBSERVABILITY": "off",
+    }
+    assert not any(k.startswith("FI_") for k in legacy_values)
+
+    canonical_path = tmp_path / "canonical-simulator-secrets.json"
+    canonical_path.write_text(
+        json.dumps(
+            {
+                "HARNESS_OBSERVABILITY_URL": "https://obs.example.test",
+                "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-v2",
+                "HARNESS_OBSERVABILITY": "off",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert he.load_simulator_secret_values(canonical_path) == {
+        "HARNESS_OBSERVABILITY_URL": "https://obs.example.test",
+        "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-v2",
+        "HARNESS_OBSERVABILITY": "off",
+    }
+
+
+def test_run_job_marks_controller_process_so_ambient_fi_cannot_enable_observability(
+    monkeypatch,
+) -> None:
+    from fi.alk.harness import observability
+
+    monkeypatch.setenv("FI_API_KEY", "ambient-fi-key-value")
+    monkeypatch.setenv("FI_SECRET_KEY", "ambient-fi-secret-value")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    for name in (
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert observability.enabled() is True
+
+    observed_states: list[tuple[bool, bool]] = []
+
+    def begin(job_id, run_id, context=None, secret_values=()):
+        observed_states.append(
+            ("ALK_RUNTIME_CONFIGURATION_NAMES" in os.environ, observability.enabled())
+        )
+
+    monkeypatch.setattr(observability, "begin", begin)
+
+    harness = _build_harness(scenarios=[], instances=1)
+    with mock.patch.dict(os.environ):
+        assert _run(harness) == he.EXIT_OK
+
+    assert observed_states == [(True, False)]

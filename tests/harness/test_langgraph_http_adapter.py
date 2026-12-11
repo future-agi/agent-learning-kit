@@ -86,6 +86,112 @@ def _turn(adapter, text: str = "hi") -> str:
     return adapter._invoke({"new_message": {"content": text}})["content"]
 
 
+REAL_CONTEXT_GRAPH = '''
+from dataclasses import dataclass, field
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.runtime import Runtime
+
+@dataclass
+class Context:
+    model: str = "source-default-model"
+    calls: list = field(default_factory=list)
+
+async def call_model(state, runtime: Runtime[Context]):
+    runtime.context.calls.append("call")
+    return {"messages": [{"role": "assistant", "content":
+        f"{runtime.context.model}:{len(runtime.context.calls)}"}]}
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("call_model", call_model)
+builder.add_edge(START, "call_model")
+builder.add_edge("call_model", END)
+graph = builder.compile()
+'''
+
+
+def test_declared_context_defaults_reach_real_langgraph_and_are_fresh_each_turn(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH)
+
+    assert _turn(adapter) == "source-default-model:1"
+    assert _turn(adapter) == "source-default-model:1"
+    assert adapter._invoke({"thread_id": "another", "new_message": {"content": "hi"}}) == {
+        "content": "source-default-model:1"
+    }
+
+
+@pytest.mark.parametrize("binding", ["with_retry()", "bind()", "with_config(tags=['source'])"])
+def test_declared_context_defaults_reach_wrapped_langgraph(load, binding):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH + f"\ngraph = graph.{binding}\n")
+
+    assert _turn(adapter) == "source-default-model:1"
+
+
+def test_source_bound_context_is_preserved(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH + '\ngraph = graph.bind(context=Context(model="bound-model")).with_retry()\n')
+
+    assert _turn(adapter) == "bound-model:1"
+
+
+@pytest.mark.parametrize("schema_kind", ["dataclass", "pydantic"])
+def test_required_context_values_are_not_invented(load, schema_kind):
+    pytest.importorskip("langgraph")
+    source = REAL_CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str')
+    source = source.replace('    runtime.context.calls.append("call")', '''    if runtime.context is None:
+        return {"messages": [{"role": "assistant", "content": "anon"}]}
+    runtime.context.calls.append("call")''')
+    if schema_kind == "pydantic":
+        source = source.replace(
+            '@dataclass\nclass Context:',
+            'from pydantic import BaseModel\nclass Context(BaseModel):',
+        ).replace('calls: list = field(default_factory=list)', 'calls: list = []')
+    adapter = load(source)
+
+    assert _turn(adapter) == "anon"
+    assert _turn(adapter) == "anon"
+
+
+def test_context_constructor_failure_preserves_missing_context_and_is_checked_once(load):
+    pytest.importorskip("langgraph")
+    source = REAL_CONTEXT_GRAPH.replace('@dataclass', 'attempts = []\n\n@dataclass')
+    source = source.replace('async def call_model', '''    def __post_init__(self):
+        attempts.append("construct")
+        raise ValueError("source requires configuration")
+
+async def call_model''')
+    source = source.replace('    runtime.context.calls.append("call")', '''    assert runtime.context is None
+    return {"messages": [{"role": "assistant", "content": str(len(attempts))}]}
+    runtime.context.calls.append("call")''')
+    adapter = load(source)
+
+    assert _turn(adapter) == "1"
+    assert _turn(adapter) == "1"
+
+
+def test_pydantic_context_defaults_reach_real_langgraph(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH.replace(
+        '@dataclass\nclass Context:', 'from pydantic import BaseModel\nclass Context(BaseModel):'
+    ).replace('calls: list = field(default_factory=list)', 'calls: list = []'))
+
+    assert _turn(adapter) == "source-default-model:1"
+    assert _turn(adapter) == "source-default-model:1"
+
+
+def test_unrelated_runnable_context_schema_is_not_interpreted(load):
+    adapter = load('''
+class Graph:
+    context_schema = dict
+    async def ainvoke(self, state):
+        return {"final_report": "unchanged"}
+graph = Graph()
+''')
+
+    assert _turn(adapter) == "unchanged"
+
+
 BOUND_CLIENT_GRAPH = """
 import asyncio
 

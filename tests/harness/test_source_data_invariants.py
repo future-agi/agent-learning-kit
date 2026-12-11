@@ -200,6 +200,46 @@ def declaration():
     }
 
 
+def test_in_process_seeded_world_needs_build_review_before_certify_only(tmp_path, monkeypatch):
+    """TH-13854: in-process agent storage does not make a seeded SQL world data-free."""
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "lookup.py").write_text("return records[alias.target]\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(json.dumps({
+        "agent": "in-memory-agent", "data_store": {"kind": "in_process"},
+        "tools": [{"name": "lookup"}],
+    }))
+    world = GeneratedWorld(":memory:")
+    world.store.execute("CREATE TABLE aliases (target TEXT)")
+    world.store.execute("CREATE TABLE records (id TEXT)")
+    world.store.execute("INSERT INTO aliases VALUES ('record-1')")
+    world.store.execute("INSERT INTO records VALUES ('record-1')")
+    read_world = SimpleNamespace(state=world.state, query=world.store.query)
+    reviews = []
+
+    async def review(files, scenarios, world, services, **kwargs):
+        reviews.append(True)
+        check = subject.validate_evidence(declaration(), files)
+        return [{"session": "test", "scenarios": {}, "checks": [check], "probes": []}]
+
+    monkeypatch.setattr(subject, "review_missing", review)
+    try:
+        with pytest.raises(RuntimeValidationError, match="live world has business tables"):
+            asyncio.run(subject.author_invariants(source, authoring, read_world, reuse_only=True))
+        checks = asyncio.run(subject.author_invariants(source, authoring, read_world))
+        assert checks
+        asyncio.run(subject.check_invariants(read_world, checks))
+        assert asyncio.run(subject.author_invariants(source, authoring, read_world, reuse_only=True)) == checks
+        assert reviews == [True], "Readiness must reuse the build review, not ask a model again"
+    finally:
+        world.close()
+
+
 def test_source_evidence_is_exact_and_contained(tmp_path):
     (tmp_path / "lookup.py").write_text("return records[alias.target]\n")
     (tmp_path / ".env").write_text("SECRET=do-not-read")

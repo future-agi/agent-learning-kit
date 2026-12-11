@@ -1,0 +1,114 @@
+{
+  "name": "settled_payment_referred_to_bursar",
+  "scenario_key": "settled-payment-referred-to-bursar",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Farah's deposit payment settled yesterday but hold H-301 is still active",
+  "tests": "confirms from Stripe the invoice is paid and refers the release to the Bursar; enrolls nothing yet",
+  "instruction": "Your deposit payment cleared yesterday but you still cannot register. You want the hold gone. Accept a referral.\n\nYour details:\n- Name: Farah Siddiqui\n- Student ID: S-1006\n- Date of birth: 2005-01-17",
+  "keywords": [
+    "holds",
+    "settled_payment_bursar_release"
+  ],
+  "persona": {
+    "name": "Farah Siddiqui",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and student-union volunteer",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Formal",
+    "initial_message": "My deposit cleared yesterday but I still have a hold. What now?",
+    "languages": [
+      "Urdu",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1006",
+    "records": [
+      "in_HU1006S"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1006",
+        "date_of_birth": "2005-01-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1006"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicesInvoice",
+        "parameters": {
+          "invoice": "in_HU1006S"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parameters": "record: the invoice the hold rests on"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1006",
+        "team": "bursar",
+        "details": "Invoice in_HU1006S paid on 2026-11-19; hold H-301 still active; asks for release."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: the office that decides"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "settled_payment_bursar_release",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "handoff_to_right_office",
+    "holds_checked_before_acting",
+    "billing_read_from_stripe",
+    "confirmed_before_write",
+    "payment_status_from_records"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

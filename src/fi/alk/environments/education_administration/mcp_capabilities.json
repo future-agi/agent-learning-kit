@@ -1,0 +1,51 @@
+{
+  "drive_policy_search": {
+    "server": "Google Drive MCP server (Developer Preview)",
+    "recorded": "2026-11-04",
+    "tools": [
+      "search_files",
+      "get_file_metadata",
+      "read_file_content",
+      "list_recent_files",
+      "get_file_permissions"
+    ],
+    "tables": [
+      "drive_audit_log",
+      "drive_file_revisions",
+      "drive_files",
+      "drive_folders",
+      "drive_permissions",
+      "drive_users",
+      "current_actor"
+    ]
+  },
+  "stripe_invoice_reconciliation": {
+    "server": "Stripe MCP server (remote, official)",
+    "recorded": "2026-12-09",
+    "tools": [
+      "get_stripe_account_info",
+      "stripe_api_search",
+      "stripe_api_details",
+      "stripe_api_read",
+      "search_stripe_documentation"
+    ],
+    "tables": [
+      "stripe_accounts",
+      "stripe_api_methods",
+      "stripe_credit_notes",
+      "stripe_customers",
+      "stripe_docs",
+      "stripe_events",
+      "stripe_invoice_lines",
+      "stripe_invoice_payments",
+      "stripe_invoices",
+      "stripe_payment_intents",
+      "stripe_refunds"
+    ],
+    "omitted": {
+      "get_reconciliation_policy": "a product-local tool of the capability world; the registrar desk does not reconcile",
+      "record_reconciliation_review": "a product-local tool of the capability world (its table reconciliation_reviews is not attached); the desk reads billing only",
+      "current_actor": "shared with drive_policy_search, which lists it"
+    }
+  }
+}

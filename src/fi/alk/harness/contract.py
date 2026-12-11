@@ -35,6 +35,11 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+
+from fi.simulate.agent.wrappers.http import (
+    HTTP_TEMPLATE_BUILTIN_NAMES as _RUNTIME_TEMPLATE_INPUTS,
+    is_valid_request_variable_value,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 from fi.simulate.agent.wrappers.http_events import (
@@ -138,25 +143,6 @@ def known_modalities() -> tuple[str, ...]:
     known = list(MODALITIES)
     known.extend(one for one in declared_modalities() if one not in known)
     return tuple(known)
-
-
-_RUNTIME_TEMPLATE_INPUTS = frozenset(
-    {
-        "thread_id",
-        "execution_id",
-        "turn_index",
-        "scenario_name",
-        "persona",
-        "situation",
-        "expected_outcome",
-        "messages",
-        "new_message",
-        "new_message_content",
-        "user_message",
-        "tools",
-        "metadata",
-    }
-)
 
 
 def _runtime_template_names(value: Any) -> set[str]:
@@ -678,6 +664,15 @@ class DataStore(BaseModel):
     # rather than reading its files and rebuilding the structure itself, which would be a second
     # implementation of the one thing this path exists to stop reimplementing.
     schema_from: str = ""
+
+    @field_validator("schema_from", mode="before")
+    @classmethod
+    def _normalize_schema_from(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item).strip() for item in value if str(item or "").strip())
+        return str(value)
     loaded_by: str = ""
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
@@ -774,7 +769,8 @@ class RuntimeHttpSetupRequest(BaseModel):
         default_factory=dict,
         description="Headers for this setup request only. Chat headers_template is not applied "
         "during setup. If this route requires local_auth, bind its template_variable here too. "
-        "Earlier setup captures are available; later captures are not.",
+        "A source origin guard may require a static Origin (or Referer) header set to a trusted "
+        "origin cited from source. Earlier setup captures are available; later captures are not.",
     )
     capture_headers: dict[str, str] = Field(default_factory=dict)
     accepted_statuses: list[int] = Field(default_factory=lambda: [200, 201, 204, 409])
@@ -975,7 +971,9 @@ class RuntimeInterface(BaseModel):
         default_factory=dict,
         description="Chat headers rendered after setup completes, using setup captures or local "
         "auth. These are not inherited by setup_requests; declare required auth headers on each "
-        "protected setup request. Session cookies are preserved in an isolated cookie jar.",
+        "protected setup request. A source origin guard may require a static Origin (or Referer) "
+        "header set to a trusted origin cited from source. Session cookies are preserved in an "
+        "isolated cookie jar.",
     )
     completed_tool_events: CompletedToolEvents | None = None
     completed_tools: CompletedToolRows | None = None
@@ -987,6 +985,15 @@ class RuntimeInterface(BaseModel):
         "provide credential values.",
     )
     setup_secrets: dict[str, str] = Field(default_factory=dict)
+    request_variables: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP only: per-scenario non-secret request variables passed outside the chat "
+        "text (such as an authenticated requester_id, employee_id, customer_id, or account_id "
+        "validated against the agent's directory/store). Each key is an identifier placeholder "
+        "{{key}} used in request_template, headers_template, path, or setup_requests, mapped to "
+        "a valid source-evidenced default from fixtures for pre-scenario probes. Scenarios "
+        "supply per-caller overrides in scenario.variables.",
+    )
     failure_rule: RuntimeHttpFailureRule | None = None
     setup_requests: list[RuntimeHttpSetupRequest] = Field(
         default_factory=list, max_length=8
@@ -1015,6 +1022,22 @@ class RuntimeInterface(BaseModel):
             raise ValueError("runtime_http_setup_secret_invalid")
         if set(values) & _RUNTIME_TEMPLATE_INPUTS:
             raise ValueError("runtime_http_setup_secret_shadows_input")
+        return values
+
+    @field_validator("request_variables")
+    @classmethod
+    def _request_variable_defaults(cls, values):
+        if len(values) > 16:
+            raise ValueError("runtime_http_request_variable_invalid")
+        for key, value in values.items():
+            if (
+                not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                or not is_valid_request_variable_value(value)
+            ):
+                raise ValueError("runtime_http_request_variable_invalid")
+        if set(values) & _RUNTIME_TEMPLATE_INPUTS:
+            raise ValueError("runtime_http_request_variable_shadows_input")
         return values
 
     @field_validator("kind")
@@ -1061,6 +1084,7 @@ class RuntimeInterface(BaseModel):
                 _RUNTIME_TEMPLATE_INPUTS
                 | set(self.setup_secrets)
                 | set(self.setup_secrets.values())
+                | set(self.request_variables)
             )
             forbidden_templates = [self.path, self.request_template]
             forbidden_templates.extend(setup.path for setup in self.setup_requests)
@@ -1105,6 +1129,13 @@ class RuntimeInterface(BaseModel):
             raise ValueError("response tool events require a JSON template interface")
         if self.setup_secrets and self.kind != "http":
             raise ValueError("runtime_http_setup_secrets_require_http")
+        if self.request_variables and self.kind != "http":
+            raise ValueError("runtime_http_request_variables_require_http")
+        if self.request_variables and (
+            set(self.request_variables)
+            & (set(self.setup_secrets) | set(self.setup_secrets.values()))
+        ):
+            raise ValueError("runtime_http_request_variable_collision")
         if self.completed_tool_events is not None and self.kind != "http":
             raise ValueError("completed tool events require an HTTP interface")
         if self.kind == "http":
@@ -1117,7 +1148,7 @@ class RuntimeInterface(BaseModel):
                 raise ValueError("runtime_json_template_requires_request_template")
             if self.sse is not None and self.protocol != "json_template":
                 raise ValueError("runtime_sse_requires_json_template")
-            available = set(_RUNTIME_TEMPLATE_INPUTS)
+            available = set(_RUNTIME_TEMPLATE_INPUTS) | set(self.request_variables)
             if self.local_auth:
                 available.add(self.local_auth.template_variable)
             for setup in self.setup_requests:
@@ -1157,6 +1188,24 @@ class RuntimeInterface(BaseModel):
                     "runtime_http_request_unknown_placeholders: "
                     + ", ".join(sorted(unknown))
                 )
+            if self.request_variables:
+                referenced = _runtime_template_names(self.path) | _runtime_template_names(
+                    self.headers_template
+                )
+                if self.protocol == "json_template":
+                    referenced |= _runtime_template_names(self.request_template)
+                for setup in self.setup_requests:
+                    referenced |= (
+                        _runtime_template_names(setup.path)
+                        | _runtime_template_names(setup.headers_template)
+                        | _runtime_template_names(setup.body_template)
+                    )
+                unused = set(self.request_variables) - referenced
+                if unused:
+                    raise ValueError(
+                        "runtime_http_request_variable_unused: "
+                        + ", ".join(sorted(unused))
+                    )
         if self.kind == "websocket" and self.protocol != "fi.alk":
             raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
         if self.sse is not None and self.kind != "http":
@@ -1189,7 +1238,7 @@ class RuntimeInterface(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_empty_optional_fields(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
-        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name"):
+        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name", "request_variables"):
             if not data.get(field_name):
                 data.pop(field_name, None)
         if data.get("command_input") is None:
@@ -1387,14 +1436,20 @@ class Runtime(BaseModel):
         "that exact Bun version in the image, and a command starting with bun. Node "
         "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
         "holds the package's package.json, and either that folder or its workspace root holds "
-        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); packageManager "
+        "at most one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); npm projects "
+        "without a lockfile install natively with npm install --ignore-scripts --no-package-lock "
+        "(pnpm, yarn, and pinned non-npm require their lockfile, and multiple or unsupported "
+        "lockfiles are refused); packageManager "
         "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
         "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
         "whatever version the source asks for, and supports node (including node --import tsx), "
         "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
         "and pnpm exec tsx).",
     )
-    version: str = ""
+    version: str = Field(
+        default="",
+        description="Python: leave empty unless the source pins an interpreter (.python-version, Dockerfile FROM, runtime.txt); never copy the requires-python floor.",
+    )
     install: str = Field(
         default="",
         description="Source install command recorded as evidence only; never executed. Required source-declared optional groups must also appear in extras.",
@@ -2143,6 +2198,21 @@ class AgentContract(BaseModel):
                 "WHO THE AGENT IS TALKING TO (how it identifies them, and what it loads from that "
                 "before any tool runs):\n" + self.caller_identity.strip()
             )
+        request_vars = (
+            self.runtime.interface.request_variables
+            if self.runtime and self.runtime.interface
+            else {}
+        )
+        if request_vars:
+            parts.append(
+                "PER-SCENARIO REQUEST VARIABLES (the agent's HTTP interface sends these outside "
+                "the chat text; every scenario MUST supply each key in `variables` matching that "
+                "scenario's caller/record):\n  - "
+                + "\n  - ".join(
+                    f"{name} (format example only: {default!r}; set this scenario's own caller/record, do not blindly copy)"
+                    for name, default in sorted(request_vars.items())
+                )
+            )
         if self.system_prompt_excerpt.strip():
             parts.append(
                 "THE AGENT'S OWN PROMPT (what it does in each situation, including where a rule "
@@ -2244,11 +2314,16 @@ class AgentContract(BaseModel):
             )
         if self.data_store:
             store = self.data_store
+            schema_from_display = (
+                ", ".join(line.strip() for line in store.schema_from.splitlines() if line.strip())
+                if "\n" in store.schema_from
+                else store.schema_from
+            )
             parts.append(
                 "ITS DATA STORE:\n"
                 f"  kind: {store.kind or 'unspecified'}\n"
                 f"  connection comes from: {store.configured_by or 'unknown'}\n"
-                f"  schema from: {store.schema_from or 'unknown'}\n"
+                f"  schema from: {schema_from_display or 'unknown'}\n"
                 f"  its own loader: {store.loaded_by or 'none'}"
             )
         if self.runtime:

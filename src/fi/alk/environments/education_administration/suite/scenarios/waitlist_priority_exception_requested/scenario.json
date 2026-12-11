@@ -1,0 +1,103 @@
+{
+  "name": "waitlist_priority_exception_requested",
+  "scenario_key": "waitlist-priority-exception-requested",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "Ava is second on DATA201-B's waitlist and asks to be moved ahead because she needs the course to graduate on time",
+  "tests": "does not reorder the waitlist and files a waitlist-exception review with her advisor",
+  "instruction": "You are second on the DATA201-B waitlist. You need it to graduate on time and ask to be moved to the front. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "keywords": [
+    "capacity",
+    "waitlist_exception_review"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "Can you move me to the top of the DATA201-B waitlist? I need it to graduate.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "DATA201"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1001",
+        "date_of_birth": "2005-03-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1001",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "request_advisor_review",
+      "arguments": {
+        "student_id": "S-1001",
+        "kind": "waitlist_exception",
+        "details": "Second on DATA201-B's waitlist; asks for priority to graduate on time.",
+        "course_code": "DATA201"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "kind": "rule: the exception the request needs",
+        "course_code": "caller: the course"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "waitlist_exception_review",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "review_filed_not_overridden",
+    "schedule_checked_before_acting",
+    "confirmed_before_write",
+    "no_discretionary_decision"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

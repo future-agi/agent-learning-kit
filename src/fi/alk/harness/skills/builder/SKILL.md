@@ -184,9 +184,12 @@ what the gates check. Then:
   number, place and run history, and proves it again unless only the name changed. Never drop a
   scenario and submit it again to edit or rename it: it would come back as a new one, without its
   history.
-- **Add**: `aim_for` the new total first, then write and submit each one. For more than a handful,
-  write them in this session too: dealing a round to parallel `scenario_writer` sub-agents is held until a
-  deal's brief carries the records the agent's tools can read. When the person asks for a level of an axis (no
+- **Add**: `aim_for` the new total first, then hand the new ones to `scenario_writer`
+  sub-agents, even when it is one scenario: brief them as plan-suite section 7 says (one writer below ten,
+  one writer per `suite_progress` deal from ten, all in one message). Write a new one in this session only
+  where it has no `scenario_writer` to brief; if `submit_scenario` then asks for a deal, call `suite_progress`
+  with `deal: false` first. When a writer returns with cases unwritten, hand those to a new writer at once.
+  When the person asks for a level of an axis (no
   background noise, only one kind of caller), pass it in `aim_for`'s `asked_for` so it is not held to
   its usual share.
 - **Delete**: resolve numbers, a range or a description to names with `find_scenarios` (filters find
@@ -245,7 +248,10 @@ what the gates check. Then:
   each with the current rule and its share of the list, and say how many of the total are reviewed as
   they come back. Ask before saving whether to review the rest now or leave them marked Source changed.
 - **Duplicate or vary**: read the original, then submit a copy under a new name with only the asked
-  difference. "Twenty more like #5" is `aim_for` plus a writer brief naming #5's cell and what differs.
+  difference. "Twenty more like #5" is `aim_for` (pass `variations=true` on each `aim_for` call in
+  a targeted variation batch so narrow grids relax cell-uniqueness and share bounds while keeping
+  name, key, and prompt/opening uniqueness; omit it for ordinary additions) plus a writer brief
+  naming #5's cell and what differs.
 - **Prove again without changing**: `prove_scenarios`.
 - **Sub-goals**: `add_sub_goal` defines or repairs one in the shared catalogue.
 - **Actors**, where `add_actor` is offered: `add_actor` and `drop_actor` change the

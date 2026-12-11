@@ -127,3 +127,12 @@ def test_diagnostic_source_path_must_be_portable() -> None:
         ValidationError, match="diagnostic_source_path_must_be_relative"
     ):
         DiagnosticLocation(source_path="/tmp/private/agent.py", line=2)
+
+
+def test_simulator_failed_policy_is_retryable_infrastructure() -> None:
+    policy = diagnostic_policy("simulator_failed")
+
+    assert policy.domain is FailureDomain.INFRASTRUCTURE
+    assert policy.owner is RepairOwner.INFRASTRUCTURE
+    assert policy.retryable is True
+    assert policy.repair_strategy == "retry_simulator_model_request"

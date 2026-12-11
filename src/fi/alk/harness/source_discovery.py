@@ -43,6 +43,68 @@ _INSERT_SQL_RE = re.compile(r"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\b", re.IGNORECASE)
 _CONVENTIONAL_SCHEMA_FILES = ("schema.sql", "db/schema.sql", "db/init.sql")
 _CONVENTIONAL_SQL_DIRS = ("sql", "db/init")
 _CONVENTIONAL_SEED_PREFIXES = ("", "db", "data")
+_MULTI_PATH_SEPARATOR_RE = re.compile(r"\s+and\s+|[,;]")
+
+
+def _looks_like_multi_path_string(value: str) -> bool:
+    """Return True when a single schema_from string bundles multiple paths."""
+    parts = [
+        part.strip()
+        for part in _MULTI_PATH_SEPARATOR_RE.split(value)
+        if part.strip()
+    ]
+    if len(parts) < 2:
+        return False
+    path_like = sum(
+        1
+        for part in parts
+        if "/" in part
+        or "\\" in part
+        or part.lower().endswith((".sql", ".py"))
+    )
+    return path_like >= 2
+
+
+def parse_schema_from_entries(raw: object) -> list[str]:
+    """Normalize data_store.schema_from into an ordered list of single path entries.
+
+    Accepts a single string or a list/tuple of strings. Refuses a single string
+    that joins multiple paths with ' and ', ',', or ';' with an actionable error.
+    """
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, (list, tuple)):
+        entries: list[str] = []
+        for item in raw:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if _looks_like_multi_path_string(text):
+                raise ValueError(
+                    f"source_schema_invalid: {text!r}: one path per entry; give a list"
+                )
+            entries.append(text)
+        return entries
+    text = str(raw).strip()
+    if not text:
+        return []
+    if "\n" in text:
+        entries = []
+        for line in text.splitlines():
+            part = line.strip()
+            if not part:
+                continue
+            if _looks_like_multi_path_string(part):
+                raise ValueError(
+                    f"source_schema_invalid: {part!r}: one path per entry; give a list"
+                )
+            entries.append(part)
+        return entries
+    if _looks_like_multi_path_string(text):
+        raise ValueError(
+            f"source_schema_invalid: {text!r}: one path per entry; give a list"
+        )
+    return [text]
 
 
 def _digest(path: Path) -> str:
@@ -267,13 +329,11 @@ def discover_source_schema_and_seed_evidence(
         else:
             record(rel, path, bucket="migrations", kind="compose_init")
 
-    # 2. Declared data_store.schema_from (file or directory).
-    schema_from = (
-        str(data_store.get("schema_from") or "").strip()
-        if isinstance(data_store, dict)
-        else ""
+    # 2. Declared data_store.schema_from (file, directory, or ordered list of paths).
+    raw_schema_from = (
+        data_store.get("schema_from") if isinstance(data_store, dict) else ""
     )
-    if schema_from:
+    for schema_from in parse_schema_from_entries(raw_schema_from):
         raw_schema = resolved_root / schema_from
         if folder and not raw_schema.is_symlink() and not raw_schema.exists():
             alt = resolved_root / folder / schema_from

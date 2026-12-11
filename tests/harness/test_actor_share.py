@@ -59,6 +59,8 @@ def _stage(tmp_path: Path, kept: list[Scenario], wanted: int = 10, **plan: Any) 
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=wanted, can_save=False, start_from=kept)
     tools = {one.name: one.handler for one in server.tools}
     asyncio.run(tools["aim_for"]({"count": wanted, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}, **plan}))
+    # One session writes these suites, so no case is refused for lacking a deal.
+    asyncio.run(tools["suite_progress"]({"deal": False}))
     return tools
 
 
