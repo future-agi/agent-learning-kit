@@ -456,3 +456,36 @@ def test_read_tool_logs_effect_read_and_leaves_no_change_true(dsn) -> None:
     assert agent["committed"] == 0
     assert agent["committed_actions"] == []
     assert agent["no_change"] is True
+
+
+def test_stdio_mcp_tools_handles_missing_config_and_start_folder(tmp_path: Path) -> None:
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools
+
+    empty_root = tmp_path / "no_mcp"
+    empty_root.mkdir()
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message"}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    assert _stdio_mcp_tools(contract, str(empty_root)) == set()
+
+    sub_root = tmp_path / "with_subdir"
+    (sub_root / "app").mkdir(parents=True)
+    (sub_root / "app" / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack"]}}}),
+        encoding="utf-8",
+    )
+    sub_contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message"}],
+            "runtime": {
+                "language": "python",
+                "workdir": "app",
+                "command": ["python", "agent.py"],
+            },
+        }
+    )
+    assert _stdio_mcp_tools(sub_contract, str(sub_root)) == {"slack_post_message"}

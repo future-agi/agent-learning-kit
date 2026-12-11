@@ -1530,6 +1530,42 @@ def _requires_simulated_site(contract: AgentContract) -> bool:
     )
 
 
+def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
+    """Return tools served through a stdio MCP stand-in rather than the agent's own process.
+
+    Those tools execute against the world's own handlers via the MCP endpoint, so they must
+    not be marked runtime-owned (which skips solution replay in prove()).
+    """
+    names: set[str] = set()
+    root = Path(source_root) if source_root else None
+    if root is not None and root.is_dir():
+        from ..bundle_author_v2 import in_process_door_bindings
+        from ..mcp_stdio_plan import plan_process_stdio_servers
+
+        entrypoints = [
+            entry.model_dump() if hasattr(entry, "model_dump") else entry
+            for entry in (getattr(contract, "tool_entrypoints", None) or ())
+        ]
+        runtime = getattr(contract, "runtime", None)
+        language = str(getattr(runtime, "language", "python") or "python")
+        command = list(getattr(runtime, "command", ()) or ())
+        workdir = str(getattr(runtime, "workdir", ".") or ".")
+        result = plan_process_stdio_servers(
+            root,
+            command,
+            working_directory=workdir,
+            agent_tools=contract.tool_names(),
+            in_process=in_process_door_bindings(entrypoints, language),
+            language=language,
+        )
+        if result.plan is not None and not result.plan.unreadable:
+            names |= result.plan.tools
+    for dep in getattr(contract, "dependencies", ()) or ():
+        if str(getattr(dep, "engine", "") or "") == "mcp":
+            names.update(str(n) for n in (getattr(dep, "used_by", ()) or ()) if n)
+    return names
+
+
 def world_tools(
     contract: AgentContract,
     destination: Path,
@@ -1573,7 +1609,9 @@ def world_tools(
         world = restore(destination)
     elif native_runtime:
         world = GeneratedWorld(kind="in_process")
-        world.runtime_tools = set(contract.tool_names())
+        world.runtime_tools = set(contract.tool_names()) - _stdio_mcp_tools(
+            contract, source_root
+        )
     elif (destination / "environment.json").exists():
         from ..provision import ProvisionedEnvironment, attached_postgres_store
 
@@ -1614,7 +1652,9 @@ def world_tools(
             # These tools execute only through a real call to the submitted worker. They need no
             # harness-authored handler and must not be smoke-called outside their captured RTC
             # session state while the world is being constructed.
-            world.runtime_tools = set(contract.tool_names())
+            world.runtime_tools = set(contract.tool_names()) - _stdio_mcp_tools(
+                contract, source_root
+            )
     elif deferred_runtime or external_runtime:
         # Hosted authoring runs on a control-plane worker without Docker. The repository's
         # exact processes and declared datastore are compiled into Bundle V2 and started in
@@ -1628,7 +1668,9 @@ def world_tools(
         # runtime-owned instead: process_runtime installs the repository dependencies in its
         # writable build tree, starts the target as svc-agent, and the real scenario calls prove
         # the tool behavior and capture its tool trace there.
-        world.runtime_tools = set(contract.tool_names())
+        world.runtime_tools = set(contract.tool_names()) - _stdio_mcp_tools(
+            contract, source_root
+        )
     else:
         world = GeneratedWorld(":memory:", kind=named)
     native_runtime = native_runtime or bool(getattr(world, "native_runtime", False))
@@ -1712,10 +1754,12 @@ def world_tools(
         )
 
     def _runtime_owned() -> set[str]:
-        # The submitted runtime owns exactly the contract's tools: tools declared since a
-        # restore join them, and tools the contract no longer has leave.
+        # The submitted runtime owns the contract's in-process tools, excluding stdio MCP
+        # stand-in tools that run against the world's own handlers.
         if deferred_runtime or external_runtime:
-            world.runtime_tools = set(contract.tool_names())
+            world.runtime_tools = set(contract.tool_names()) - _stdio_mcp_tools(
+                contract, source_root
+            )
         return set(getattr(world, "runtime_tools", set()))
 
     gaps = (

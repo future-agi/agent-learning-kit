@@ -2756,14 +2756,13 @@ def _code_agent_stdio_plan(
 ) -> StdioPlan | None:
     """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
     its tools each serves; None when it has none."""
-    if not _is_python(language):
-        return None
     return plan_process_stdio_servers(
         source,
         control.run_command,
         working_directory=control.working_directory,
         agent_tools=agent_tools,
         in_process=bound,
+        language=language,
     ).plan
 
 

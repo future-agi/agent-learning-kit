@@ -8315,6 +8315,7 @@ def author_bundle_v2(
             TOOL_SERVER_DIRECTORY,
             TOOLS as RELEASE_TOOLS_FILE,
             WORLD_MCP,
+            ToolDefinition,
             _copy_site_assets,
             load_site_manifest,
             site_runtime,
@@ -8332,12 +8333,6 @@ def author_bundle_v2(
                 shutil.copytree(handlers_src, handlers_dest, dirs_exist_ok=True)
             else:
                 handlers_dest.mkdir(parents=True, exist_ok=True)
-            compiled_handlers = temporary / "handlers"
-            if compiled_handlers.is_dir():
-                for handler_file in compiled_handlers.glob("*.py"):
-                    dest_file = handlers_dest / handler_file.name
-                    if not dest_file.exists():
-                        shutil.copyfile(handler_file, dest_file)
             tools_src = authoring_root / RELEASE_TOOLS_FILE
             if tools_src.is_file():
                 shutil.copyfile(tools_src, site_server_dir / RELEASE_TOOLS_FILE)
@@ -8356,25 +8351,27 @@ def author_bundle_v2(
                         continue
                     seen_names.add(tname)
                     tool_defs.append(
-                        {
-                            "name": tname,
-                            "description": str(t.get("description") or ""),
-                            "parameters": {
+                        ToolDefinition(
+                            name=tname,
+                            description=str(t.get("description") or "").strip() or tname,
+                            mutates_state=bool(t.get("mutates_state", True)),
+                            parameters={
                                 "type": "object",
                                 "properties": {
                                     str(a): {"type": "string"}
                                     for a in (t.get("args") or [])
                                 },
                             },
-                        }
+                        ).model_dump(mode="json", exclude_none=True)
                     )
                 for hname in sorted(handler_files - seen_names):
                     tool_defs.append(
-                        {
-                            "name": hname,
-                            "description": hname,
-                            "parameters": {"type": "object", "properties": {}},
-                        }
+                        ToolDefinition(
+                            name=hname,
+                            description=hname,
+                            mutates_state=True,
+                            parameters={"type": "object", "properties": {}},
+                        ).model_dump(mode="json", exclude_none=True)
                     )
                 (site_server_dir / RELEASE_TOOLS_FILE).write_text(
                     json.dumps(tool_defs, indent=2, sort_keys=True) + "\n",
