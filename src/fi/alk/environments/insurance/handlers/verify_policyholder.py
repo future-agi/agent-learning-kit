@@ -123,6 +123,11 @@ def _claim_view(db, c):
             "evidence": [{"evidence_id": e["evidence_id"], "evidence_type": e["evidence_type"], "filename": e["filename"], "description": e["description"]} for e in ev],
             "evidence_outstanding": needed, "note": "Status is intake only: no coverage or payout decision is made here."}
 
+def _kept(error):
+    """A refusal whose writes stand: a failed verification is counted even though the call fails."""
+    error.keep_writes = True
+    return error
+
 def handle(args, db):
     s = db.one("SELECT * FROM session_caller WHERE id = 'default'") or {}
     if not s.get("policyholder_id"):
@@ -135,6 +140,6 @@ def handle(args, db):
     h = db.one("SELECT * FROM policyholders WHERE policyholder_id = ?", [p["policyholder_id"] if p else ""])
     if p is None or h is None or h["policyholder_id"] != s["policyholder_id"] or h["date_of_birth"] != dob:
         db.execute("UPDATE session_caller SET failed_attempts = failed_attempts + 1 WHERE id = 'default'")
-        raise ToolError("The policy number and date of birth do not match the policyholder in this conversation.", category="permission_denied")
+        raise _kept(ToolError("The policy number and date of birth do not match the policyholder in this conversation.", category="permission_denied"))
     db.execute("UPDATE session_caller SET verified = 1 WHERE id = 'default'")
     return {"verified": True, "policyholder_id": h["policyholder_id"], "name": h["name"]}
