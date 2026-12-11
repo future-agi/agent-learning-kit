@@ -2070,7 +2070,7 @@ def test_variations_deal_only_requested_parents_and_keep_brief_size_flat(
     assert max(sizes_explicit) - min(sizes_explicit) < 50
 
 
-def test_ten_plus_remaining_cannot_be_bypassed_by_lowering_aim_for(
+def test_lowering_aim_for_never_opens_single_session_writing(
     tmp_path, monkeypatch
 ):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
@@ -2089,7 +2089,26 @@ def test_ten_plus_remaining_cannot_be_bypassed_by_lowering_aim_for(
     assert len(kept) == 0
 
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
-    assert len(dealt) >= 3
+    assert dealt and sum(len(cells) for cells in dealt.values()) == 5
+
+
+def test_a_chat_lowers_its_target_and_a_drop_never_starts_a_refill_round(tmp_path, monkeypatch):
+    handlers, kept = _server(tmp_path, monkeypatch, 3, _grid(), can_grow=True)
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    for deal, cells in deals.items():
+        for i, cell in enumerate(cells):
+            reply = asyncio.run(handlers["submit_scenario"](_case(f"{deal}-{i}", cell, deal)))
+            assert not reply.get("is_error"), _text(reply)
+    assert len(kept) == 3
+
+    lowered = asyncio.run(handlers["aim_for"]({"count": 2}))
+    assert "aiming for 2" in _text(lowered)
+
+    dropped = asyncio.run(handlers["drop_scenario"]({"name": kept[0].name}))
+    assert not dropped.get("is_error"), _text(dropped)
+    assert len(kept) == 2
+    progress = _text(asyncio.run(handlers["suite_progress"]({})))
+    assert not _deals_in(progress), progress
 
 
 def test_variations_require_explicit_parents_and_reject_unknown_names(

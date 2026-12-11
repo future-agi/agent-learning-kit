@@ -4723,7 +4723,6 @@ def scenario_tools(
     protected_goals = catalogue.names() if protect_catalogue else set()
     simulator_prompt = load_simulator_prompt(destination)
     target = {"count": wanted}
-    max_target = wanted
     # The job's actors switch: off, no scenario takes actors, a pre-run, a first speaker or faults.
     switch = current_actors_switch()
     with_actors = actors_on(switch)
@@ -4750,19 +4749,11 @@ def scenario_tools(
             else asked_count()
         )
 
-    def _intended_target() -> int:
-        """Highest suite target ever set (never lowered by a later aim_for), bounded only by supports."""
-        return (
-            min(max_target, int(target["supports"]))
-            if target.get("supports") and not target.get("variations")
-            else max_target
-        )
-
     def _must_deal() -> bool:
         """One invariant: once intended size leaves > deal_above() cases to write, every submit must be dealt."""
         if allow_direct_submit:
             return False
-        return (_intended_target() - len(kept)) > deal_above()
+        return (cap() - len(kept)) > deal_above()
 
     # The round of writers out now, by deal: its cells, how many each, what it has written, and whether it is open.
     deals: dict[str, dict[str, Any]] = {}
@@ -5696,7 +5687,7 @@ def scenario_tools(
                     "or suite_progress with end_round once every writer has reported."
                 )
             if held is None and coverage is not None and _must_deal():
-                remaining = _intended_target() - len(kept)
+                remaining = cap() - len(kept)
                 return (
                     f"A suite with {remaining} cases left to write (more than {deal_above()}) must be dealt to "
                     "scenario_writer sub-agents first: call suite_progress to deal a round and brief one "
@@ -6308,7 +6299,6 @@ def scenario_tools(
         ),
     )
     async def aim_for(args: dict[str, Any]) -> dict[str, Any]:
-        nonlocal max_target
         count = int(args.get("count") or 0)
         if count < 1:
             return _err("that is not a number of scenarios worth writing")
@@ -6318,11 +6308,7 @@ def scenario_tools(
                 "variations is not taken: this session has a fixed target and cannot switch to "
                 "targeted variations mode."
             )
-        if can_grow:
-            max_target = max(max_target, count)
-            target["count"] = max_target
-        else:
-            target["count"] = count
+        target["count"] = count
         said = f"aiming for {target['count']}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
         if people in ("varied", "alike"):
@@ -6748,7 +6734,7 @@ def scenario_tools(
         if args.get("deal") is False and _must_deal():
             return _err(
                 "\n".join(lines)
-                + f"\n\nNot dealt: dealing to scenario_writer sub-agents is mandatory when more than {deal_above()} cases remain ({_intended_target() - len(kept)} remaining); deal=False is refused. Call suite_progress and brief one scenario_writer per deal."
+                + f"\n\nNot dealt: dealing to scenario_writer sub-agents is mandatory when more than {deal_above()} cases remain ({cap() - len(kept)} remaining); deal=False is refused. Call suite_progress and brief one scenario_writer per deal."
             )
         dealing = args.get("deal") is True or (
             args.get("deal") is not False
@@ -7018,6 +7004,9 @@ def scenario_tools(
         discard_proofs(destination, {key})
         if not kept:
             return _ok(_EMPTIED)
+        if can_grow and not deal and int(target["count"] or 0) > len(kept):
+            # A drop in the chat shrinks the suite; it never asks for a replacement round.
+            target["count"] = len(kept)
         write_scenarios(kept, destination, catalogue)
         return _ok(
             f"{name} dropped (scenario_key {key}). {len(kept)} left. To restore it as it was, submit it with that "
