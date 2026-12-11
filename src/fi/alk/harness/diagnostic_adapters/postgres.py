@@ -62,9 +62,9 @@ def diagnose_postgres_error(
 ) -> HarnessDiagnostic:
     """Produce a persistable diagnosis without retaining the raw exception."""
 
-    written_table = None
+    written_table = written_row = None
     if isinstance(error, PostgresApplyError):
-        written_table, error = error.table, error.error
+        written_table, written_row, error = error.table, error.row_identity, error.error
     sqlstate = _text(getattr(error, "sqlstate", None))
     diag = getattr(error, "diag", None)
     datatype = _text(getattr(diag, "datatype_name", None)) if diag else None
@@ -82,6 +82,9 @@ def diagnose_postgres_error(
         message = _ARRAY_REFUSED if array else _VALUE_REFUSED
         if datatype:
             message += f" (type {datatype})"
+    elif (sqlstate or "").startswith("23") and written_row:
+        # A refused constraint names its table and itself; the row is the one being written.
+        message += f" (world row {written_row})"
     return HarnessDiagnostic.create(
         stage=stage,
         component=component,

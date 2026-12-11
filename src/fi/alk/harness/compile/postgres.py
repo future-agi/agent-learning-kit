@@ -152,9 +152,21 @@ def compile_postgres(
         for row in world_table.rows:
             columns: list[str] = []
             params: list[Any] = []
+            # Named by the row with no value (a NULL cell of a SQLite world imports so) and stored
+            # as NULL by an insert: a reconciled row gets NULL too. A column the row does not
+            # name at all keeps what the row already there holds.
+            cleared: list[str] = []
             for column in source_table.columns:
                 authored = row.values.get(column.name)
                 if authored is None or authored.state is ValueState.ABSENT:
+                    if (
+                        authored is not None
+                        and column.nullable
+                        and not column.has_default
+                        and not column.generated
+                        and not column.identity
+                    ):
+                        cleared.append(column.name)
                     if column.has_default:
                         decisions.append(
                             CompileDecision(
@@ -200,10 +212,16 @@ def compile_postgres(
                     for column in columns
                     if column not in source_table.primary_key
                 ]
-                if mutable_columns:
+                if mutable_columns or cleared:
+                    # A row already there ends as an insert of this row would leave it. Keeping
+                    # its old value in a column the row leaves out can break a constraint across
+                    # columns (a CHECK that exactly one of two is set).
                     assignments = ", ".join(
-                        f"{_identifier(column)} = EXCLUDED.{_identifier(column)}"
-                        for column in mutable_columns
+                        [
+                            f"{_identifier(column)} = EXCLUDED.{_identifier(column)}"
+                            for column in mutable_columns
+                        ]
+                        + [f"{_identifier(column)} = NULL" for column in cleared]
                     )
                     statement += (
                         f" ON CONFLICT ({conflict_columns}) DO UPDATE SET {assignments}"
@@ -255,12 +273,15 @@ def compile_postgres(
 
 
 class PostgresApplyError(Exception):
-    """A compiled statement PostgreSQL refused, with the table it was writing and the driver's own error."""
+    """A compiled statement PostgreSQL refused, with the table and row it was writing and the driver's own error."""
 
-    def __init__(self, table: str | None, error: BaseException) -> None:
+    def __init__(
+        self, table: str | None, error: BaseException, row_identity: str | None = None
+    ) -> None:
         super().__init__(str(error))
         self.table = table
         self.error = error
+        self.row_identity = row_identity
 
 
 def apply_postgres(connection: Any, compiled: PostgresCompileResult) -> None:
@@ -273,7 +294,9 @@ def apply_postgres(connection: Any, compiled: PostgresCompileResult) -> None:
             except Exception as error:
                 # PostgreSQL names no table for a value it cannot parse (22P02): carry the
                 # table being written so the diagnosis can point the repair at it.
-                raise PostgresApplyError(operation.table, error) from error
+                raise PostgresApplyError(
+                    operation.table, error, operation.row_identity
+                ) from error
         for reset in compiled.sequence_resets:
             qualified = f"{_identifier(reset.schema_name)}.{_identifier(reset.table)}"
             column = _identifier(reset.column)
