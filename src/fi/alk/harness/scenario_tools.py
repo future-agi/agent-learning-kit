@@ -22,6 +22,7 @@ import math
 import os
 import re
 import stat
+import tempfile
 import threading
 import logging
 import textwrap
@@ -1319,16 +1320,31 @@ def writer_brief(deal: str, where: Path) -> str:
     return f"Read {where} first, then write deal {deal}, passing deal={deal!r} on every submit_scenario."
 
 
+def round_file(destination: Path) -> Path:
+    """Where a build's round file is kept: beside the authoring tree, never inside it, so it is not sealed, hashed
+    or shipped with the environment."""
+    tree = Path(destination).resolve()
+    return tree.parent / f".{tree.name}-round" / WRITERS_FILE
+
+
 def write_round_file(destination: Path, shared: str, summary: str, briefs: Sequence[str]) -> Path:
     """Write what the builder says every writer needs, the suite summary and each deal's cells to one file."""
-    where = Path(destination) / WRITERS_FILE
+    where = round_file(destination)
+    try:
+        where.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Nowhere to write beside the tree: the machine's scratch space, so a round is still dealt.
+        where = Path(tempfile.mkdtemp(prefix="alk-round-")) / WRITERS_FILE
     parts = [
         "# For every writer of this round",
         shared.strip(),
         "## The suite so far\n\n" + summary,
         "## The deals: write only yours\n\n" + "\n\n".join(briefs),
     ]
-    where.write_text("\n\n".join(part for part in parts if part) + "\n", encoding="utf-8")
+    # Rewritten while writers of the round may be reading it, so it is replaced whole, never half-written.
+    draft = where.with_suffix(".draft")
+    draft.write_text("\n\n".join(part for part in parts if part) + "\n", encoding="utf-8")
+    os.replace(draft, where)
     return where
 
 

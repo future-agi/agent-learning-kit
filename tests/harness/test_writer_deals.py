@@ -629,16 +629,20 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     is a line naming that file and its deal, so a round of any size is briefed in one message."""
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
     monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 48)
-    handlers, kept = _server(tmp_path, monkeypatch, 1000, _grid(), can_grow=True)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    handlers, kept = _server(authoring, monkeypatch, 1000, _grid(), can_grow=True)
     shared = "Records live in the agent's own process: leave setup_code empty.\nhurried: the person has two minutes."
 
     said = _text(asyncio.run(handlers["suite_progress"]({"writers": 48, "for_writers": shared})))
 
-    where = tmp_path / tools_module.WRITERS_FILE
+    where = tools_module.round_file(authoring)
     written = where.read_text(encoding="utf-8")
     deals = _deals_in(said)
     assert len(deals) == 48 and str(where) in said
-    assert shared in written and "The suite holds 0." in written
+    # Outside the authoring tree, which is sealed and shipped; nothing of the round is left inside it.
+    assert authoring.resolve() not in where.parents and not list(authoring.rglob(tools_module.WRITERS_FILE))
+    assert shared in written and suite_summary([], _grid()).splitlines()[0] in written
     assert _deals_in(written) == deals
     briefs = [tools_module.writer_brief(name, where) for name in deals]
     assert all(name in brief and str(where) in brief for name, brief in zip(deals, briefs))
