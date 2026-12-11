@@ -46,6 +46,16 @@ class RepairAction(str, Enum):
     REJECT = "reject"
 
 
+_NON_TERMINAL_ACTIONS = frozenset(
+    {
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.RECOMPILE,
+        RepairAction.PATCH_ENVIRONMENT,
+        RepairAction.PATCH_SCENARIOS,
+    }
+)
+
+
 class RepairPhase(str, Enum):
     RUNTIME = "runtime"
     ENVIRONMENT = "environment"
@@ -188,6 +198,7 @@ class RepairController:
         self._repair_signatures: set[tuple[str, tuple[str, ...]]] = set()
         self._history: list[RepairDecision] = []
         self._results: list[RepairAttemptResult] = []
+        self._reopened: set[int] = set()
 
     @property
     def history(self) -> RepairHistory:
@@ -230,6 +241,25 @@ class RepairController:
         self._history.append(decision)
         return decision
 
+    def reopen(self, sequence: int) -> None:
+        """Allow a terminal non-CERTIFY decision without a result yet to record a kit-adaptation result."""
+        if sequence < 1:
+            raise ValueError("repair_decision_sequence_unknown")
+        try:
+            decision = self._history[sequence - 1]
+        except IndexError as exc:
+            raise ValueError("repair_decision_sequence_unknown") from exc
+        if decision.sequence != sequence:
+            raise ValueError("repair_decision_sequence_unknown")
+        if (
+            decision.action is RepairAction.CERTIFY
+            or decision.action in _NON_TERMINAL_ACTIONS
+        ):
+            raise ValueError("only_terminal_decision_can_be_reopened")
+        if any(item.decision_sequence == sequence for item in self._results):
+            raise ValueError("repair_decision_result_already_recorded")
+        self._reopened.add(sequence)
+
     def record_result(
         self,
         decision_sequence: int,
@@ -239,6 +269,8 @@ class RepairController:
     ) -> RepairAttemptResult:
         """Attach the immutable result of executing one selected repair action."""
 
+        if decision_sequence < 1:
+            raise ValueError("repair_decision_sequence_unknown")
         try:
             decision = self._history[decision_sequence - 1]
         except IndexError as exc:
@@ -247,17 +279,23 @@ class RepairController:
             raise ValueError("repair_decision_sequence_unknown")
         if any(item.decision_sequence == decision_sequence for item in self._results):
             raise ValueError("repair_decision_result_already_recorded")
-        if decision.action in {RepairAction.CERTIFY, RepairAction.REJECT}:
+        if decision.action is RepairAction.CERTIFY or (
+            decision.action is RepairAction.REJECT
+            and decision_sequence not in self._reopened
+        ):
             raise ValueError("terminal_repair_decision_has_no_execution_result")
         if (
             outcome is RepairOutcome.APPLIED
             and after_candidate_hash == decision.candidate_hash
-            and decision.action
-            in {
-                RepairAction.RECOMPILE,
-                RepairAction.PATCH_ENVIRONMENT,
-                RepairAction.PATCH_SCENARIOS,
-            }
+            and (
+                decision.action
+                in {
+                    RepairAction.RECOMPILE,
+                    RepairAction.PATCH_ENVIRONMENT,
+                    RepairAction.PATCH_SCENARIOS,
+                }
+                or decision_sequence in self._reopened
+            )
         ):
             outcome = RepairOutcome.NO_MATERIAL_CHANGE
         result = RepairAttemptResult(

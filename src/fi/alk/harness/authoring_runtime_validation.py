@@ -32,8 +32,10 @@ from . import (
     bundle_v2,
     call_runner,
     failure_record,
+    features,
     hosted_entrypoint,
     judge,
+    kit_adapt,
     live_proof,
     outbound,
     process_runtime,
@@ -56,7 +58,46 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+from .repair_controller import RepairAction, RepairOutcome
 from .voice_transport import detect_unsupported_voice_transport
+
+_KIT_TERMINAL = frozenset({RepairAction.REJECT})
+_MAX_KIT_ADAPTATIONS = 8
+_GENERIC_CANDIDATE_FILES = frozenset(
+    {
+        "generic-harness/source-model.json",
+        "generic-harness/world-ir.json",
+        "generic-harness/live-source-schema.sql",
+        "generic-harness/live-source-schema.json",
+        "generic-harness/install-ladder.json",
+        "generic-harness/install-tiers.json",
+        "generic-harness/observed.json",
+    }
+)
+# Non-candidate bookkeeping, spend, event, and session files written under authoring/
+# during live turns and stages. Mutating these must never change the candidate hash.
+_NON_CANDIDATE_AUTHORING_FILES = frozenset(
+    {
+        "runtime-validation.json",
+        "cost.json",
+        "harness-events.jsonl",
+        "harness-events.acked.json",
+        "harness-events.acked.tmp",
+        "failure.json",
+        "session.json",
+        "chat.jsonl",
+        "adjustments.jsonl",
+        "adjustment-status.jsonl",
+        "written.jsonl",
+        "proofs.json",
+        "scenario-proofs.json",
+        "coverage.json",
+    }
+)
+_NON_CANDIDATE_AUTHORING_PREFIXES = (
+    ".spend-",
+    ".futureagi-",
+)
 
 if TYPE_CHECKING:
     from .diagnostics import UnsupportedTargetRefusal
@@ -596,12 +637,13 @@ def _generic_candidate_hash(source: Path, authoring: Path) -> str:
     digest.update(source_fingerprint(source).encode("ascii"))
     for path in sorted(item for item in authoring.rglob("*") if item.is_file()):
         relative = path.relative_to(authoring).as_posix()
-        if relative == "runtime-validation.json":
+        if relative in _NON_CANDIDATE_AUTHORING_FILES or path.name.startswith(
+            _NON_CANDIDATE_AUTHORING_PREFIXES
+        ):
             continue
-        if relative.startswith("generic-harness/") and relative not in {
-            "generic-harness/source-model.json",
-            "generic-harness/world-ir.json",
-        }:
+        if relative.startswith("generic-harness/") and (
+            relative not in _GENERIC_CANDIDATE_FILES
+        ):
             continue
         digest.update(f"authoring/{relative}\n".encode("utf-8"))
         digest.update(path.read_bytes())
@@ -4058,6 +4100,8 @@ _RUN_RECORDS = (
     YIELD_FILE,
     "source-data-review-",
     "runtime-plan-repair-",
+    "kit-adapt.json",
+    ".kit-adapt.",
 )
 
 
@@ -4685,10 +4729,8 @@ async def _validate_and_repair(
         from .certification import GenericHarnessArtifactStore
         from .repair_controller import (
             CandidateObservation,
-            RepairAction,
             RepairBudgets,
             RepairController,
-            RepairOutcome,
             RepairPhase,
             held_case_repair_seconds,
         )
@@ -4759,13 +4801,21 @@ async def _validate_and_repair(
         )
         candidate_hash = _generic_candidate_hash(source, authoring)
         held_rounds = 0
+        kit_adapt_rounds = 0
         yield_rounds: list[dict[str, Any]] = []
         asked = int(getattr(job, "scenario_count", 0) or 0)
         held_since: float | None = None
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
-        for _attempt in range(decision_bound + budgets.held_case_rounds):
+        attempt = 0
+        while (
+            attempt
+            < decision_bound
+            + budgets.held_case_rounds
+            + kit_adapt_rounds * (1 + budgets.infrastructure_retries_per_candidate)
+        ):
+            attempt += 1
             # A record left by an earlier attempt must never speak for this one.
             failure_record.clear()
             try:
@@ -4826,11 +4876,60 @@ async def _validate_and_repair(
                     )
                 )
                 write_history()
+                attempt_seconds = max(0.0, _held_clock() - validation_started)
+                if (
+                    decision.action in _KIT_TERMINAL
+                    and kit_adapt_rounds < _MAX_KIT_ADAPTATIONS
+                    and (readiness_only or not _is_soft_only_error(exc))
+                    and any(features.enabled(name, job) for name in features.FEATURES)
+                ):
+                    adapt_estimate = max(last_validation, attempt_seconds)
+                    pre_adapt_hash = _generic_candidate_hash(source, authoring)
+                    adapted = await kit_adapt.adapt(
+                        kit_adapt.AdaptContext(
+                            job=job,
+                            source=source,
+                            authoring=authoring,
+                            exc=exc,
+                            diagnostics=tuple(diagnostics),
+                            validate=validate,
+                            headroom=lambda: deadline_headroom(adapt_estimate),
+                        )
+                    )
+                    if adapted is not None:
+                        remaining = deadline_headroom(adapt_estimate)
+                        if remaining is not None and remaining <= 0:
+                            print(
+                                "runtime validation: build deadline headroom exhausted after kit adaptation",
+                                flush=True,
+                            )
+                            raise exc
+                        after_hash = _generic_candidate_hash(source, authoring)
+                        if after_hash == pre_adapt_hash and adapted.job is None:
+                            print(
+                                f"kit adaptation: {adapted.adapter} made no material change",
+                                flush=True,
+                            )
+                        else:
+                            repair_controller.reopen(decision.sequence)
+                            repair_controller.record_result(
+                                decision.sequence,
+                                after_candidate_hash=after_hash,
+                                outcome=RepairOutcome.APPLIED,
+                            )
+                            write_history()
+                            print(
+                                f"kit adaptation: {adapted.adapter} applied",
+                                flush=True,
+                            )
+                            job = adapted.job or job
+                            candidate_hash = after_hash
+                            kit_adapt_rounds += 1
+                            continue
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
                     raise
-                attempt_seconds = max(0.0, _held_clock() - validation_started)
                 # For PATCH_* actions, typical model repair-session time is covered by
                 # DEADLINE_MARGIN_SECONDS; RETRY_INFRASTRUCTURE also reserves its explicit backoff.
                 needed = (
@@ -4911,6 +5010,9 @@ async def _validate_and_repair(
 
                     scenarios_before = load_scenarios(authoring)
                 before_repair_hash = _generic_candidate_hash(source, authoring)
+                repair_failed = False
+                repair_failed_from_exception = False
+                after_hash = candidate_hash
                 try:
                     repair_result = await repair(repair_phase, guidance)
                 except Exception as repair_error:
@@ -4924,173 +5026,236 @@ async def _validate_and_repair(
                         outcome=RepairOutcome.FAILED,
                     )
                     write_history()
-                    if (sealed := seal_soft_outcome(exc)) is not None:
-                        return sealed
-                    raise exc from None
-                if repair_phase == "environment":
-                    from .repair_patch import (
-                        RepairPatchRejected,
-                        WorldIRRepairPatch,
-                        apply_world_ir_repair_patch,
-                    )
-                    from .runtime_repair import (
-                        RuntimePlanPatch,
-                        UnsupportedChatIngressRefusal,
-                        apply_runtime_plan_patch,
-                        validate_unsupported_chat_ingress_refusal,
-                    )
-
-                    from .repair_controller import is_chat_setup_investigation
-
-                    if isinstance(repair_result, UnsupportedChatIngressRefusal):
-                        from .contract import AgentContract
-
-                        current_contract = AgentContract.model_validate_json(
-                            (authoring / "contract.json").read_text(encoding="utf-8")
+                    repair_failed = True
+                    repair_failed_from_exception = True
+                if not repair_failed:
+                    if repair_phase == "environment":
+                        from .repair_patch import (
+                            RepairPatchRejected,
+                            WorldIRRepairPatch,
+                            apply_world_ir_repair_patch,
                         )
-                        validated_refusal = validate_unsupported_chat_ingress_refusal(
-                            source,
-                            current_contract,
-                            repair_result,
-                            allowed_diagnostic_codes={
-                                item.code for item in diagnostics
-                            },
-                            allow_ingress_repair=readiness_only,
+                        from .runtime_repair import (
+                            RuntimePlanPatch,
+                            UnsupportedChatIngressRefusal,
+                            apply_runtime_plan_patch,
+                            validate_unsupported_chat_ingress_refusal,
                         )
-                        refusal_error = _unsupported_chat_ingress_error(validated_refusal)
-                        failure_record.record(refusal_error.phase, refusal_error)
-                        repair_controller.record_result(
-                            decision.sequence,
-                            after_candidate_hash=candidate_hash,
-                            outcome=RepairOutcome.FAILED,
-                        )
-                        write_history()
-                        raise refusal_error
-                    if is_chat_setup_investigation(diagnostics) and not isinstance(
-                        repair_result, RuntimePlanPatch
-                    ):
-                        status = 1
-                    elif isinstance(repair_result, WorldIRRepairPatch):
-                        if _active_soft_cua_certification:
-                            print(
-                                "runtime validation: refusing world_ir_patch for soft CUA certification failure",
-                                flush=True,
+
+                        from .repair_controller import is_chat_setup_investigation
+
+                        if isinstance(repair_result, UnsupportedChatIngressRefusal):
+                            from .contract import AgentContract
+
+                            current_contract = AgentContract.model_validate_json(
+                                (authoring / "contract.json").read_text(encoding="utf-8")
                             )
+                            validated_refusal = validate_unsupported_chat_ingress_refusal(
+                                source,
+                                current_contract,
+                                repair_result,
+                                allowed_diagnostic_codes={
+                                    item.code for item in diagnostics
+                                },
+                                allow_ingress_repair=readiness_only,
+                            )
+                            refusal_error = _unsupported_chat_ingress_error(
+                                validated_refusal
+                            )
+                            failure_record.record(refusal_error.phase, refusal_error)
+                            repair_controller.record_result(
+                                decision.sequence,
+                                after_candidate_hash=candidate_hash,
+                                outcome=RepairOutcome.FAILED,
+                            )
+                            write_history()
+                            raise refusal_error
+                        if is_chat_setup_investigation(diagnostics) and not isinstance(
+                            repair_result, RuntimePlanPatch
+                        ):
                             status = 1
-                        else:
-                            source_model = artifacts.read_source_model()
-                            world_ir = artifacts.read_world_ir()
-                            artifacts.write_repair_patch(
-                                repair_result, sequence=decision.sequence
-                            )
-                            try:
-                                repaired_world = _stored_in_world(
-                                    authoring,
-                                    apply_world_ir_repair_patch(
-                                        world_ir,
-                                        source_model,
-                                        repair_result,
-                                        allowed_reason_codes={
-                                            item.code for item in diagnostics
-                                        },
-                                    ),
-                                    source_model,
-                                )
-                            except RepairPatchRejected as rejected:
+                        elif isinstance(repair_result, WorldIRRepairPatch):
+                            if _active_soft_cua_certification:
                                 print(
-                                    f"runtime validation: repair rejected: {rejected}",
+                                    "runtime validation: refusing world_ir_patch for soft CUA certification failure",
                                     flush=True,
                                 )
                                 status = 1
                             else:
-                                artifacts.write_world_ir(repaired_world)
-                                still_broken = _invariants_the_ir_still_breaks(
-                                    repaired_world, authoring
+                                source_model = artifacts.read_source_model()
+                                world_ir = artifacts.read_world_ir()
+                                artifacts.write_repair_patch(
+                                    repair_result, sequence=decision.sequence
                                 )
-                                if still_broken:
+                                try:
+                                    repaired_world = _stored_in_world(
+                                        authoring,
+                                        apply_world_ir_repair_patch(
+                                            world_ir,
+                                            source_model,
+                                            repair_result,
+                                            allowed_reason_codes={
+                                                item.code for item in diagnostics
+                                            },
+                                        ),
+                                        source_model,
+                                    )
+                                except RepairPatchRejected as rejected:
                                     print(
-                                        "runtime validation: patch did not close the "
-                                        "invariants, repairing again without rebuilding: "
-                                        + "; ".join(still_broken)[:400],
+                                        f"runtime validation: repair rejected: {rejected}",
                                         flush=True,
                                     )
-                                status = 0
-                    elif isinstance(repair_result, RuntimePlanPatch):
-                        apply_runtime_plan_patch(
-                            source,
-                            authoring / "contract.json",
-                            repair_result,
-                            allowed_diagnostic_codes={
-                                item.code for item in diagnostics
-                            },
-                            available_secret_aliases=available_secret_aliases,
-                            allow_ingress_repair=readiness_only,
-                        )
-                        patch_path = (
-                            authoring
-                            / "generic-harness"
-                            / f"runtime-plan-repair-{decision.sequence}.json"
-                        )
-                        patch_path.write_text(
-                            repair_result.model_dump_json(indent=2) + "\n",
-                            encoding="utf-8",
-                        )
-                        status = 0
-                    else:
-                        status = repair_result
-                else:
-                    from .scenario_repair import certify_scenario_repair
-                    from .scenario_tools import load_scenarios, write_scenarios
-
-                    status = repair_result
-                    for correction in range(budgets.scenario_patches + 1):
-                        if status:
-                            break
-                        assert scenarios_before is not None
-                        scenarios_after = load_scenarios(authoring)
-                        try:
-                            receipt = certify_scenario_repair(
-                                scenarios_before,
-                                scenarios_after,
-                                expected_count=job.scenario_count,
-                                diagnostic_codes={item.code for item in diagnostics},
-                            )
-                        except Exception as rejected:
-                            # Restore the last certified candidate; a rejected patch never becomes
-                            # the input to another repair attempt.
-                            write_scenarios(scenarios_before, authoring)
-                            if correction == budgets.scenario_patches:
-                                if not readiness_only and _is_soft_only_error(exc):
                                     status = 1
-                                    break
-                                raise
+                                else:
+                                    artifacts.write_world_ir(repaired_world)
+                                    still_broken = _invariants_the_ir_still_breaks(
+                                        repaired_world, authoring
+                                    )
+                                    if still_broken:
+                                        print(
+                                            "runtime validation: patch did not close the "
+                                            "invariants, repairing again without rebuilding: "
+                                            + "; ".join(still_broken)[:400],
+                                            flush=True,
+                                        )
+                                    status = 0
+                        elif isinstance(repair_result, RuntimePlanPatch):
+                            apply_runtime_plan_patch(
+                                source,
+                                authoring / "contract.json",
+                                repair_result,
+                                allowed_diagnostic_codes={
+                                    item.code for item in diagnostics
+                                },
+                                available_secret_aliases=available_secret_aliases,
+                                allow_ingress_repair=readiness_only,
+                            )
+                            patch_path = (
+                                authoring
+                                / "generic-harness"
+                                / f"runtime-plan-repair-{decision.sequence}.json"
+                            )
+                            patch_path.write_text(
+                                repair_result.model_dump_json(indent=2) + "\n",
+                                encoding="utf-8",
+                            )
+                            status = 0
+                        else:
+                            status = repair_result
+                    else:
+                        from .scenario_repair import certify_scenario_repair
+                        from .scenario_tools import load_scenarios, write_scenarios
+
+                        status = repair_result
+                        for correction in range(budgets.scenario_patches + 1):
+                            if status:
+                                break
+                            assert scenarios_before is not None
+                            scenarios_after = load_scenarios(authoring)
+                            try:
+                                receipt = certify_scenario_repair(
+                                    scenarios_before,
+                                    scenarios_after,
+                                    expected_count=job.scenario_count,
+                                    diagnostic_codes={item.code for item in diagnostics},
+                                )
+                            except Exception as rejected:
+                                # Restore the last certified candidate; a rejected patch never becomes
+                                # the input to another repair attempt.
+                                write_scenarios(scenarios_before, authoring)
+                                if correction == budgets.scenario_patches:
+                                    if not readiness_only and _is_soft_only_error(exc):
+                                        status = 1
+                                        break
+                                    raise
+                                print(
+                                    f"runtime validation: scenario repair rejected, repairing again: {rejected}",
+                                    flush=True,
+                                )
+                                status = await repair(
+                                    repair_phase,
+                                    guidance
+                                    + "\nThe previous repair was rejected and undone: "
+                                    + f"{rejected}. Repair again within these rules.",
+                                )
+                                continue
+                            artifacts.write_scenario_repair(
+                                receipt, sequence=decision.sequence
+                            )
+                            break
+                    after_hash = _generic_candidate_hash(source, authoring)
+                    if status or after_hash == before_repair_hash:
+                        after_hash = candidate_hash
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=after_hash,
+                        outcome=(
+                            RepairOutcome.FAILED if status else RepairOutcome.APPLIED
+                        ),
+                    )
+                    write_history()
+                    repair_failed = bool(status)
+                if repair_failed:
+                    if (
+                        kit_adapt_rounds < _MAX_KIT_ADAPTATIONS
+                        and (readiness_only or not _is_soft_only_error(exc))
+                        and any(
+                            features.enabled(name, job) for name in features.FEATURES
+                        )
+                    ):
+                        adapt_estimate = max(last_validation, attempt_seconds)
+                        pre_adapt_hash = _generic_candidate_hash(source, authoring)
+                        if pre_adapt_hash != before_repair_hash:
                             print(
-                                f"runtime validation: scenario repair rejected, repairing again: {rejected}",
+                                "kit adaptation: skipped; failed repair left the candidate modified",
                                 flush=True,
                             )
-                            status = await repair(
-                                repair_phase,
-                                guidance
-                                + "\nThe previous repair was rejected and undone: "
-                                + f"{rejected}. Repair again within these rules.",
+                            adapted = None
+                        else:
+                            adapted = await kit_adapt.adapt(
+                                kit_adapt.AdaptContext(
+                                    job=job,
+                                    source=source,
+                                    authoring=authoring,
+                                    exc=exc,
+                                    diagnostics=tuple(diagnostics),
+                                    validate=validate,
+                                    headroom=lambda: deadline_headroom(adapt_estimate),
+                                )
                             )
-                            continue
-                        artifacts.write_scenario_repair(
-                            receipt, sequence=decision.sequence
-                        )
-                        break
-                after_hash = _generic_candidate_hash(source, authoring)
-                if status or after_hash == before_repair_hash:
-                    after_hash = candidate_hash
-                repair_controller.record_result(
-                    decision.sequence,
-                    after_candidate_hash=after_hash,
-                    outcome=(RepairOutcome.FAILED if status else RepairOutcome.APPLIED),
-                )
-                write_history()
-                if status:
+                        if adapted is not None:
+                            remaining = deadline_headroom(adapt_estimate)
+                            if remaining is not None and remaining <= 0:
+                                print(
+                                    "runtime validation: build deadline headroom exhausted after kit adaptation",
+                                    flush=True,
+                                )
+                                if repair_failed_from_exception:
+                                    raise exc from None
+                                raise
+                            after_adapt_hash = _generic_candidate_hash(
+                                source, authoring
+                            )
+                            if after_adapt_hash == pre_adapt_hash and (
+                                adapted.job is None
+                            ):
+                                print(
+                                    f"kit adaptation: {adapted.adapter} made no material change",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"kit adaptation: {adapted.adapter} applied",
+                                    flush=True,
+                                )
+                                job = adapted.job or job
+                                candidate_hash = after_adapt_hash
+                                kit_adapt_rounds += 1
+                                continue
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    if repair_failed_from_exception:
+                        raise exc from None
                     raise
                 candidate_hash = after_hash
             else:

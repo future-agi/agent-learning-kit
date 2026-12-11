@@ -1534,9 +1534,13 @@ def _writer_helpers_from_facts(facts_by_path: dict[Path, _FileFacts]) -> _Helper
         slots = helpers.get(callee_key)
         if not slots:
             continue
-        for caller_key, derived, pos_names, kw_names, star_names in callers_by_callee.get(
-            callee_key, ()
-        ):
+        for (
+            caller_key,
+            derived,
+            pos_names,
+            kw_names,
+            star_names,
+        ) in callers_by_callee.get(callee_key, ()):
             written = set(star_names)
             for s in slots:
                 if isinstance(s, int):
@@ -1726,7 +1730,9 @@ def _exported_markers_from_facts(
                 bound_targets |= _names_in(target)
             for target_mod, _ in attr_deps:
                 dep_sources.add(target_mod)
-            edges.append((rhs_names, bound_targets, static_seed, import_deps, attr_deps))
+            edges.append(
+                (rhs_names, bound_targets, static_seed, import_deps, attr_deps)
+            )
         for src in dep_sources:
             dependents_by_source.setdefault(src, set()).add(mod_name)
         prepared[mod_name] = (facts, edges)
@@ -1744,13 +1750,25 @@ def _exported_markers_from_facts(
             changed = True
             while changed:
                 changed = False
-                for rhs_names, bound_targets, static_seed, import_deps, attr_deps in edges:
+                for (
+                    rhs_names,
+                    bound_targets,
+                    static_seed,
+                    import_deps,
+                    attr_deps,
+                ) in edges:
                     if not (bound_targets - marked):
                         continue
                     seeded = (
                         static_seed
-                        or any(name in exported.get(src, frozenset()) for src, name in import_deps)
-                        or any(attr in exported.get(mod, frozenset()) for mod, attr in attr_deps)
+                        or any(
+                            name in exported.get(src, frozenset())
+                            for src, name in import_deps
+                        )
+                        or any(
+                            attr in exported.get(mod, frozenset())
+                            for mod, attr in attr_deps
+                        )
                     )
                     if seeded or (rhs_names & marked):
                         marked |= bound_targets
@@ -2081,6 +2099,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
+        "adapt",
+    ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair",
         "_seal_soft_cua_outcome",
     ): (
         2,
@@ -2093,8 +2116,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "write_text",
     ): (
         3,
-        _READS
-        + " (diagnostics and runtime-validation records)",
+        _READS + " (diagnostics and runtime-validation records)",
     ),
     (
         "fi.alk.harness.cli",
@@ -2229,14 +2251,28 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         _READS + " (its digest); copies another artifact",
     ),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "shutil.copytree"): (
-        1, _READS + " (its digest); copies a bundle folder"),
-    ("fi.alk.harness.cli", "_auto_stages", "_write_adjustment_status"): (2, _READS + " (the status)"),
-    ("fi.alk.harness.cli", "_auto_stages", "seal_artifacts"): (1, _READS + " (the seal)"),
+        1,
+        _READS + " (its digest); copies a bundle folder",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "_write_adjustment_status"): (
+        2,
+        _READS + " (the status)",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "seal_artifacts"): (
+        1,
+        _READS + " (the seal)",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "write_text"): (1, _READS + " (job.json)"),
-    ("fi.alk.harness.compose_integration", "validate_native", "_freeze_certified_bundle"): (
-        1, _READS + " (the frozen bundle)"),
-    ("fi.alk.harness.compose_integration", "validate_native", "_probe_runtime_readiness"): (
-        1, _READS + " (the readiness record)"),
+    (
+        "fi.alk.harness.compose_integration",
+        "validate_native",
+        "_freeze_certified_bundle",
+    ): (1, _READS + " (the frozen bundle)"),
+    (
+        "fi.alk.harness.compose_integration",
+        "validate_native",
+        "_probe_runtime_readiness",
+    ): (1, _READS + " (the readiness record)"),
     ("fi.alk.harness.compose_integration", "validate_native", "probe_chat_ingress"): (
         1,
         _READS + " (the ingress probe record)",
@@ -2343,7 +2379,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_replay_assets"): (
         1,
-        _COPIES + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
+        _COPIES
+        + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
     ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copy2"): (
         6,
@@ -2351,7 +2388,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copyfile"): (
         2,
-        _COPIES + " (copies site_server.py and site_routes.json into the bundle, not the contract)",
+        _COPIES
+        + " (copies site_server.py and site_routes.json into the bundle, not the contract)",
     ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copytree"): (
         1,
@@ -2638,20 +2676,34 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "reads contract.json to detect CUA/live sites; writes generic-harness/procedural-coverage.json, not the contract",
     ),
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
-        1, "writes the stage's failure file, not the contract"),
+        1,
+        "writes the stage's failure file, not the contract",
+    ),
     # Recording a run and the platform round trip (TH-11282) write their own files, never a contract.
     ("fi.alk.harness.cli", "_auto_stages", "record_run"): (
-        1, "sessions.record_run writes the session's own record (session.json)"),
+        1,
+        "sessions.record_run writes the session's own record (session.json)",
+    ),
     ("fi.alk.harness.hosted_agent_reading", "_read", "main"): (
-        1, "runs the understand stage through cli.main, whose contract goes through write_contract"),
+        1,
+        "runs the understand stage through cli.main, whose contract goes through write_contract",
+    ),
     ("fi.alk.harness.submit", "_upload_bundle", "Path.open"): (
-        1, "reads contract.json and the other authoring inputs into the upload archive"),
+        1,
+        "reads contract.json and the other authoring inputs into the upload archive",
+    ),
     ("fi.alk.harness.submit", "submit", "Path.replace"): (
-        1, "publishes the staged download folder of a platform run, which holds no contract"),
+        1,
+        "publishes the staged download folder of a platform run, which holds no contract",
+    ),
     ("fi.alk.harness.submit", "submit", "_download"): (
-        1, "writes a platform run's results, transcripts and job.json, not the contract"),
+        1,
+        "writes a platform run's results, transcripts and job.json, not the contract",
+    ),
     ("fi.alk.harness.submit", "submit", "record_run"): (
-        1, "sessions.record_run writes the session's own record (session.json)"),
+        1,
+        "sessions.record_run writes the session's own record (session.json)",
+    ),
 }
 
 
@@ -3163,7 +3215,9 @@ def test_no_file_the_amend_chain_writes_holds_the_password(tmp_path: Path) -> No
         assert PASSWORD not in text and KEY not in text, path
 
 
-def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path) -> None:
+def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.contract import AgentContract as Contract
     from fi.alk.harness.contract import write_contract as write
 
@@ -3182,18 +3236,24 @@ def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path)
     saved = (tmp_path / "contract.json").read_text(encoding="utf-8")
     assert "hunter2pass" not in saved
     body = json.loads(saved)
-    for text in (body["system_prompt_from"][0]["text"], body["workers"][0]["instructions"]):
+    for text in (
+        body["system_prompt_from"][0]["text"],
+        body["workers"][0]["instructions"],
+    ):
         url = re.search(r"https?://\S+", text)
         assert url is not None
         assert urlsplit(url.group(0)).hostname == "api.example.com"
 
 
-
-def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: Path) -> None:
+def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.contract import AgentContract as Contract
     from fi.alk.harness.tools import _copy_prompt
 
-    (tmp_path / "main.py").write_text('PROMPT = """You help with billing."""\n', encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        'PROMPT = """You help with billing."""\n', encoding="utf-8"
+    )
     contract = Contract.model_validate(
         {
             "agent": "a",
@@ -3204,7 +3264,12 @@ def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: 
                 {
                     "id": "w",
                     "prompt_from": [
-                        {"path": "main.py", "start_line": 1, "end_line": 1, "text": "Invented."}
+                        {
+                            "path": "main.py",
+                            "start_line": 1,
+                            "end_line": 1,
+                            "text": "Invented.",
+                        }
                     ],
                 }
             ],
