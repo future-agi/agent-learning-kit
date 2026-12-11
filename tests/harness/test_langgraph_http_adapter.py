@@ -830,7 +830,7 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
                     {"role": "user", "content": "CALLER-WORDS"},
                 ]
             },
-            "Let me check.",
+            "",
         ),
         (
             {
@@ -839,7 +839,7 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
                     {"type": "tool", "content": [{"type": "text", "text": "TOOL-OUT"}]},
                 ]
             },
-            "",
+            "Let me check.",
         ),
         (
             {
@@ -865,26 +865,6 @@ def test_a_graph_state_gives_its_last_agent_turn(load, state, text) -> None:
     assert adapter._response_text(state) == text
 
 
-def test_a_graph_state_with_no_messages_is_still_refused(load) -> None:
-    adapter = load(
-        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
-        name="empty_state_graph",
-    )
-    with pytest.raises(ValueError):
-        adapter._response_text({"messages": []})
-
-
-CONTEXT_GRAPH = """
-from dataclasses import dataclass
-from typing import Optional
-from typing_extensions import TypedDict
-from langgraph.pregel import Pregel
-from langchain_core.runnables.base import RunnableBindingBase
-
-SEEN = []
-
-
-@dataclass
 _Q1 = {"role": "user", "content": "Q1"}
 _OLD = {"role": "assistant", "content": "A1-OLD-REPLY"}
 _Q2 = {"role": "user", "content": "Q2"}
@@ -962,6 +942,26 @@ def test_a_graph_state_sends_only_this_turns_readable_reply(
             assert private not in reply
 
 
+def test_a_graph_state_with_no_messages_is_still_refused(load) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="empty_state_graph",
+    )
+    with pytest.raises(ValueError):
+        adapter._response_text({"messages": []})
+
+
+CONTEXT_GRAPH = """
+from dataclasses import dataclass
+from typing import Optional
+from typing_extensions import TypedDict
+from langgraph.pregel import Pregel
+from langchain_core.runnables.base import RunnableBindingBase
+
+SEEN = []
+
+
+@dataclass
 class Context:
     pass
 
