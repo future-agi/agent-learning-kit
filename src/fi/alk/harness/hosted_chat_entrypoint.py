@@ -95,6 +95,14 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+_BUILD_PARKED = (
+    "The build is paused until the person answers. End your turn now: say nothing more and "
+    "call nothing else."
+)
+_CREDENTIAL_QUESTION_REFUSAL = (
+    "A credential is never asked for in a question. Leave it unset and name the "
+    "variable in your summary: validation asks the person for missing settings itself."
+)
 # finish_build refusing the same things this many times, with nothing in the environment changed in between, ends
 # the build with those things as its blocker: each further attempt costs a full re-prove and changes nothing.
 _FINISH_REFUSALS_BEFORE_STOP = 3
@@ -3998,6 +4006,18 @@ class HostedChatRuntime:
             else str(option)
             for option in (payload.get("options") or (asked[0].get("options") if asked else None) or [])
         ]
+        from .input_needed import asks_for_credential
+
+        if (
+            self._from_platform
+            and not self._designing()
+            and asks_for_credential("\n".join([question, *options]))
+        ):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=None,
+                from_the_cli=bool(asked),
+            )
         pending_path = self.workspace / _PENDING_QUESTION
         try:
             pending = json.loads(pending_path.read_text(encoding="utf-8"))
@@ -4164,23 +4184,25 @@ class HostedChatRuntime:
     async def _park_build(
         self, question: str, options: Sequence[str], asked: list[dict[str, Any]]
     ) -> Any:
-        """Checkpoint an interactive build waiting on a user answer and write the structured
-        ``.futureagi-input-needed.json`` marker so the platform can park and later resume."""
+        """Checkpoint an interactive build waiting on an answer, write the input request the
+        platform parks it on, then finish the build's turn."""
         from .input_needed import (
             BuildInputRequest,
             MissingInputField,
             MissingInputOption,
+            asks_for_credential,
+            checkpoint_resume_point,
             write_input_needed,
         )
 
+        if asks_for_credential("\n".join([question, *options])):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=True,
+                from_the_cli=bool(asked),
+            )
         await self._checkpoint()
-        has_contract, has_world = self._what_exists()
-        resume_stage = "scenarios" if has_world else ("world" if has_contract else "start")
-        failed_stage = (
-            "generating_scenarios"
-            if has_world
-            else ("building_environment" if has_contract else "reading_agent")
-        )
+        resume_stage, failed_stage = checkpoint_resume_point(self.workspace)
         field_options = [
             MissingInputOption(label=str(opt), value=str(opt))
             for opt in options
@@ -4205,8 +4227,15 @@ class HostedChatRuntime:
             ],
         )
         write_input_needed(request, self.workspace)
-        parked_note = "Build paused awaiting user input; resume once answered."
-        return self._ask_reply(parked_note, is_error=True, from_the_cli=bool(asked))
+        (self.workspace / _BUILD_FINISHED).write_text(
+            json.dumps({"status": "waiting", "reason_code": request.reason_code}),
+            encoding="utf-8",
+        )
+        if asked and self.backend_name == "claude":
+            from claude_agent_sdk.types import PermissionResultDeny
+
+            return PermissionResultDeny(message=_BUILD_PARKED, interrupt=True)
+        return {"content": [{"type": "text", "text": _BUILD_PARKED}], "is_error": True}
 
     async def _park_design(self, asked: list[dict[str, Any]]) -> Any:
         """Checkpoint the design with its open question, then finish the job as waiting: the

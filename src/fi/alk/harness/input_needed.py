@@ -22,6 +22,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .credentials import _HARNESS_PROVIDED, _NON_USER_CONFIGURATION, sensitive_name
+
 INPUT_NEEDED_FILE = ".futureagi-input-needed.json"
 EXIT_NEEDS_INPUT = 79
 INPUT_REQUEST_SCHEMA_VERSION = "futureagi.build-input-request.v1"
@@ -36,12 +38,6 @@ VALID_RESUME_STAGES: tuple[ResumeStage, ...] = (
     "scenarios",
     "validation",
     "checks",
-)
-
-_SENSITIVE_TOKEN_RE = re.compile(
-    r"(?:^|_)(?:KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASS|PASSPHRASE|PWD|CREDENTIALS?|AUTH|PRIVATE|CERT|CERTIFICATE|DSN|COOKIE|APIKEYS?|APITOKENS?|SECRETKEY|ACCESS_KEY|CLIENT_SECRET|SERVICE_ROLE)(?:$|_)"
-    r"|_(?:URL|URI|WEBHOOK|CONNECTION_STRING|SK)$",
-    re.IGNORECASE,
 )
 
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
@@ -69,33 +65,6 @@ _KNOWN_ENV_LABELS: dict[str, str] = {
     "AWS_SECRET_ACCESS_KEY": "AWS secret access key",
 }
 
-# Environment variables owned by the runtime/OS/platform that should never be requested from a user
-# based on startup log heuristics.
-_NON_USER_ENV_NAMES = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "PWD",
-        "SHELL",
-        "TERM",
-        "LANG",
-        "LC_ALL",
-        "PORT",
-        "HOST",
-        "BIND_HOST",
-        "PYTHONPATH",
-        "VIRTUAL_ENV",
-        "NODE_ENV",
-        "NODE_OPTIONS",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "TZ",
-        "CI",
-        "DEBUG",
-    }
-)
 _NON_USER_ENV_PREFIXES = (
     "SIMULATOR_",
     "ALK_",
@@ -200,9 +169,24 @@ def normalize_resume_stage(stage: str | None) -> ResumeStage:
 def is_sensitive_env_name(name: str) -> bool:
     """Whether an environment variable name likely holds a secret or credential."""
     cleaned = str(name or "").strip()
-    if not cleaned:
-        return False
-    return bool(_SENSITIVE_TOKEN_RE.search(cleaned))
+    return bool(cleaned) and sensitive_name(cleaned)
+
+
+_CREDENTIAL_QUESTION_RE = re.compile(
+    r"\b(?:(?:api|access|private|secret|signing|master|encryption)[\s_-]?keys?"
+    r"|(?:access|auth|bearer|refresh|api|bot|oauth)[\s_-]?tokens?"
+    r"|secrets?|passwords?|passphrases?|credentials?|connection[\s_-]?strings?)\b",
+    re.IGNORECASE,
+)
+
+
+def asks_for_credential(text: str) -> bool:
+    """Whether a question asks the person for a credential rather than a plain answer."""
+    cleaned = str(text or "")
+    return bool(_CREDENTIAL_QUESTION_RE.search(cleaned)) or any(
+        sensitive_name(token)
+        for token in re.findall(r"\b[A-Z][A-Z0-9_]{2,}\b", cleaned)
+    )
 
 
 def is_user_supplyable_env_name(name: str) -> bool:
@@ -210,7 +194,7 @@ def is_user_supplyable_env_name(name: str) -> bool:
     cleaned = str(name or "").strip()
     if not _ENV_NAME_RE.match(cleaned):
         return False
-    if cleaned in _NON_USER_ENV_NAMES:
+    if cleaned in _NON_USER_CONFIGURATION or cleaned in _HARNESS_PROVIDED:
         return False
     return not any(cleaned.startswith(prefix) for prefix in _NON_USER_ENV_PREFIXES)
 
@@ -243,9 +227,7 @@ def env_field(
     label = _KNOWN_ENV_LABELS.get(cleaned, cleaned)
     if not description:
         if source_location and process:
-            description = (
-                f"Required by process '{process}' ({source_location})."
-            )
+            description = f"Required by process '{process}' ({source_location})."
         elif source_location:
             description = f"Required by {source_location}."
         elif process:
@@ -266,12 +248,9 @@ def env_field(
 
 
 def _redact_text(text: str) -> str:
-    try:
-        from .outbound import redact_outbound_text
+    from .outbound import redact_outbound_text
 
-        return redact_outbound_text(text)
-    except Exception:  # noqa: BLE001 - best-effort redaction in minimal test envs
-        return text
+    return redact_outbound_text(text)
 
 
 def write_input_needed(request: BuildInputRequest, output: Path) -> Path:
@@ -293,9 +272,7 @@ def write_input_needed(request: BuildInputRequest, output: Path) -> Path:
     )
     path = output / INPUT_NEEDED_FILE
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(
-        sanitized.model_dump_json(indent=2) + "\n", encoding="utf-8"
-    )
+    temporary.write_text(sanitized.model_dump_json(indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
     return path
 
@@ -404,10 +381,12 @@ def _fields_from_obligations(obligations: Sequence[Any]) -> list[MissingInputFie
     fields: list[MissingInputField] = []
     for item in obligations:
         env_name = str(getattr(item, "environment_name", "") or "").strip()
-        if not env_name:
+        if not is_user_supplyable_env_name(env_name):
             continue
         process = str(getattr(item, "process", "") or "").strip() or None
-        source_location = str(getattr(item, "source_location", "") or "").strip() or None
+        source_location = (
+            str(getattr(item, "source_location", "") or "").strip() or None
+        )
         fields.append(
             env_field(env_name, process=process, source_location=source_location)
         )
@@ -461,6 +440,28 @@ def _extract_startup_missing_env_fields(text: str) -> list[MissingInputField]:
                     )
                 )
     return _dedupe_fields(found)
+
+
+def _provider_secret_name(provider: str | None) -> str | None:
+    return {"vapi": "VAPI_API_KEY", "retell": "RETELL_API_KEY"}.get(
+        str(provider or "").strip().lower()
+    )
+
+
+def checkpoint_resume_point(output: Path) -> tuple[ResumeStage, str]:
+    """The stage a build parked now resumes at, and the stage it stopped in, from what is saved."""
+    from .understand import load as load_contract
+    from .world.snapshot import saved as world_saved
+
+    if world_saved(output):
+        return "scenarios", "generating_scenarios"
+    try:
+        has_contract = load_contract(output) is not None
+    except (OSError, ValueError):
+        has_contract = False
+    if has_contract:
+        return "world", "building_environment"
+    return "start", "reading_agent"
 
 
 def _summary_for_fields(prefix: str, fields: Sequence[MissingInputField]) -> str:
@@ -573,7 +574,12 @@ def missing_inputs_from_exception(
         detail = cleaned.split("target_runtime_configuration_missing:", 1)[1].strip()
         fields = _parse_target_runtime_missing_detail(detail)
         if "credential_choice:google_model_auth" in detail and not any(
-            f.key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS_JSON")
+            f.key
+            in (
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+            )
             for f in fields
         ):
             fields.append(
@@ -595,20 +601,23 @@ def missing_inputs_from_exception(
                 fields=fields,
             )
 
-    if "provider_api_error:" in cleaned and ("HTTP 401" in cleaned or "HTTP 403" in cleaned):
-        provider = str(default_provider or "").strip().lower()
-        secret_name = "VAPI_API_KEY" if provider == "vapi" else "RETELL_API_KEY"
+    provider_secret = _provider_secret_name(default_provider)
+    if (
+        "provider_api_error:" in cleaned
+        and "HTTP 401" in cleaned
+        and provider_secret is not None
+    ):
         fields = [
             env_field(
-                secret_name,
-                description="The provider rejected the current API key (HTTP 401/403). Enter a valid key.",
+                provider_secret,
+                description="The provider rejected the current API key (HTTP 401). Enter a valid key.",
             )
         ]
         return BuildInputRequest(
             reason_code="provider_credentials_invalid",
             failed_stage=failed_stage,
             resume_stage=resume_stage,
-            summary=f"The provider rejected {secret_name}. Enter a valid API key to resume.",
+            summary=f"The provider rejected {provider_secret}. Enter a valid API key to resume.",
             fields=fields,
         )
 
@@ -657,12 +666,13 @@ def missing_inputs_from_exception(
                 fields=fields,
             )
 
-    if cleaned.startswith("provider_import_authoring_secrets_missing"):
-        provider = str(default_provider or "").strip().lower()
-        secret_name = "VAPI_API_KEY" if provider == "vapi" else "RETELL_API_KEY"
+    if (
+        cleaned.startswith("provider_import_authoring_secrets_missing")
+        and provider_secret is not None
+    ):
         fields = [
             env_field(
-                secret_name,
+                provider_secret,
                 description="Required to inspect the connected provider agent during the build.",
             )
         ]
@@ -670,7 +680,7 @@ def missing_inputs_from_exception(
             reason_code="provider_import_authoring_secrets_missing",
             failed_stage=failed_stage,
             resume_stage=resume_stage,
-            summary=f"Provide {secret_name} to inspect your connected provider agent.",
+            summary=f"Provide {provider_secret} to inspect your connected provider agent.",
             fields=fields,
         )
 
@@ -738,16 +748,18 @@ def manifest_target_secret_names(manifest: Any) -> list[str]:
 
 
 __all__ = [
-    "BuildInputRequest",
     "EXIT_NEEDS_INPUT",
     "INPUT_NEEDED_FILE",
     "INPUT_REQUEST_SCHEMA_VERSION",
+    "USER_INPUTS_DEFAULT_PATH",
+    "VALID_RESUME_STAGES",
+    "BuildInputRequest",
     "InputFieldKind",
     "MissingInputField",
     "MissingInputOption",
     "ResumeStage",
-    "USER_INPUTS_DEFAULT_PATH",
-    "VALID_RESUME_STAGES",
+    "asks_for_credential",
+    "checkpoint_resume_point",
     "classify_env_input_kind",
     "clear_input_needed",
     "env_field",

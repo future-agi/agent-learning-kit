@@ -60,6 +60,7 @@ from .voice_transport import detect_unsupported_voice_transport
 
 if TYPE_CHECKING:
     from .diagnostics import UnsupportedTargetRefusal
+    from .input_needed import BuildInputRequest
     from .job import FailureCause, HarnessFailure
     from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
@@ -733,10 +734,6 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
 
 
 _SECRET_MATERIAL_MARKER = "generated_runtime_secret_material_detected:"
-_EXCLUDABLE_SECRET_SUFFIXES = frozenset(
-    {".env", ".pem", ".key", ".crt", ".p12", ".pfx", ".jks"}
-)
-_PRIVATE_KEY_NAME_RE = re.compile(r"id_(?:rsa|dsa|ecdsa|ed25519)")
 _MISSING_MODULE_RE = re.compile(
     r"No module named ['\"]([\w.\-]+)['\"]"
     r"|Cannot find (?:module|package) ['\"]([@\w./\-]+)['\"]"
@@ -744,49 +741,30 @@ _MISSING_MODULE_RE = re.compile(
 
 
 def missing_module_names(detail: str) -> set[str]:
-    """Top-level names of modules or packages the agent failed to import."""
-    names: set[str] = set()
-    for python_name, node_name in _MISSING_MODULE_RE.findall(detail):
-        name = python_name or node_name
-        if name.startswith((".", "/")):
-            continue
-        parts = name.split("/")
-        names.add("/".join(parts[:2]) if name.startswith("@") else parts[0].split(".")[0])
-    return names
-
-
-def _excludable_secret_file(relative: str) -> bool:
-    name = Path(relative).name.lower()
-    return (
-        name == ".env"
-        or name.startswith(".env.")
-        or Path(name).suffix in _EXCLUDABLE_SECRET_SUFFIXES
-        or _PRIVATE_KEY_NAME_RE.fullmatch(name) is not None
-    )
+    """Full names of modules or packages the agent failed to import."""
+    return {
+        python_name or node_name
+        for python_name, node_name in _MISSING_MODULE_RE.findall(detail)
+        if not (python_name or node_name).startswith((".", "/"))
+    }
 
 
 def unexcludable_secret_files(detail: str) -> list[str]:
-    """Secret-flagged files a repair may not drop from the runtime context."""
+    """Secret-flagged files the runtime requires, which a repair cannot exclude from its context."""
     marker = detail.find(_SECRET_MATERIAL_MARKER)
     if marker < 0:
         return []
     start = detail.find("{", marker + len(_SECRET_MATERIAL_MARKER))
     if start < 0:
-        return ["unparsed file list"]
+        return []
     try:
         payload, _ = json.JSONDecoder().raw_decode(detail, start)
-        flagged = payload["files"]
-        total = int(payload.get("total", len(flagged)))
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return ["unparsed file list"]
-    if not isinstance(flagged, list) or not flagged:
-        return ["unparsed file list"]
-    blocked = [
-        str(relative) for relative in flagged if not _excludable_secret_file(str(relative))
-    ]
-    if total > len(flagged):
-        blocked.append(f"{total - len(flagged)} unlisted")
-    return blocked
+    except ValueError:
+        return []
+    required = payload.get("required") if isinstance(payload, dict) else None
+    if not isinstance(required, list):
+        return []
+    return [str(relative) for relative in required]
 
 
 def _repair_guidance(diagnostics) -> str:
@@ -918,7 +896,7 @@ class RuntimeValidationError(RuntimeError):
         failure: HarnessFailure | None = None,
         severity: Literal["hard", "soft"] = "hard",
         soft_problems: Sequence[RepairProblem] = (),
-        input_request: Any = None,
+        input_request: BuildInputRequest | None = None,
         blocked_egress_notes: Sequence[str] = (),
         unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
         retryable_probe_candidate: bool = False,
@@ -930,7 +908,7 @@ class RuntimeValidationError(RuntimeError):
         self.failure = failure
         self.severity: Literal["hard", "soft"] = severity
         self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
-        self.input_request: Any = input_request
+        self.input_request: BuildInputRequest | None = input_request
         self.blocked_egress_notes: tuple[str, ...] = tuple(blocked_egress_notes)
         self.unconfirmed_proxy_blocked_hosts: tuple[str, ...] = tuple(
             unconfirmed_proxy_blocked_hosts
@@ -4747,7 +4725,7 @@ async def _validate_and_repair(
                 # How long one more validation takes, so a held-case round leaves room for it before the deadline.
                 last_validation = _held_clock() - validation_started
             except RuntimeValidationError as exc:
-                if getattr(exc, "input_request", None) is not None:
+                if exc.input_request is not None:
                     # Missing user-supplied credentials/configuration cannot be invented
                     # by automated LLM repair; surface immediately so the platform can park
                     # and ask the user.
@@ -4768,8 +4746,8 @@ async def _validate_and_repair(
                 failure_record.record(exc.phase, exc)
                 if blocked := unexcludable_secret_files(str(exc)):
                     print(
-                        "runtime validation: secret material is in files a repair cannot "
-                        f"exclude ({', '.join(blocked)}); not repairable",
+                        "runtime validation: secret material is in files the runtime "
+                        f"requires ({', '.join(blocked)}); not repairable",
                         flush=True,
                     )
                     raise
@@ -5200,6 +5178,8 @@ async def _validate_and_repair(
             count = int(result)
             last_drivable = getattr(result, "drivable", None)
         except RuntimeValidationError as exc:
+            if exc.input_request is not None:
+                raise
             print(f"runtime validation: {exc.phase}: {exc}", flush=True)
             failure_record.record(exc.phase, exc)
             _active_soft_cua_certification = _is_cua_certification_soft_error(exc)

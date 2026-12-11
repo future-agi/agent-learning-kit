@@ -23,7 +23,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -164,6 +164,9 @@ from .node_workspace_compile import (
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 
+if TYPE_CHECKING:
+    from .credentials import EnvironmentObligation
+
 
 class BundleAuthorError(RuntimeError):
     """A source cannot be compiled into an honest hosted process bundle."""
@@ -172,11 +175,13 @@ class BundleAuthorError(RuntimeError):
         self,
         message: str,
         *,
-        missing_inputs: Sequence[Any] = (),
+        missing_inputs: Sequence[EnvironmentObligation | str] = (),
         reason_code: str = "",
     ) -> None:
         super().__init__(message)
-        self.missing_inputs: tuple[Any, ...] = tuple(missing_inputs)
+        self.missing_inputs: tuple[EnvironmentObligation | str, ...] = tuple(
+            missing_inputs
+        )
         self.reason_code: str = reason_code
 
 
@@ -7440,7 +7445,11 @@ def _package_process_sources(
     plan: EnvironmentPlanV2,
     runtime: Runtime,
 ) -> EnvironmentPlanV2:
-    from .generated_runtime import _context_excludes, _copy_sanitized_context
+    from .generated_runtime import (
+        _context_excludes,
+        _copy_sanitized_context,
+        _required_context_paths,
+    )
 
     processes = []
     for process in plan.processes:
@@ -7606,7 +7615,24 @@ def _package_process_sources(
         context = staging / relative
         context.mkdir(parents=True)
         try:
-            _copy_sanitized_context(component, context, exclusions)
+            _copy_sanitized_context(
+                component,
+                context,
+                exclusions,
+                {
+                    *_required_context_paths(
+                        component,
+                        (prefix / "requirements.txt").as_posix(),
+                        workspace_required,
+                    ),
+                    *(
+                        prefix / path
+                        for path in _required_context_paths(
+                            declared_component, "requirements.txt", required
+                        )
+                    ),
+                },
+            )
         except GeneratedRuntimeError as exc:
             raise GeneratedRuntimeError(
                 f"{exc}; process={process.name}; component={process.working_directory}"

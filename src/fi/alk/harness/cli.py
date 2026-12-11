@@ -1164,6 +1164,29 @@ def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
         )
 
 
+_AUTO_RESUME_STAGES = (None, "start", "world", "scenarios")
+
+
+def _resume_index(
+    stages: list[tuple[str, Any, Any]], destination: Path, resume_stage: str | None
+) -> int:
+    """Where a resumed automatic run starts: the world, or readiness/scenarios when a world is saved."""
+    if resume_stage not in ("world", "scenarios"):
+        return 0
+    if not (destination / "contract.json").is_file():
+        raise FileNotFoundError(
+            f"resume_stage={resume_stage!r} requires {destination / 'contract.json'}"
+        )
+    from .world.snapshot import saved as world_saved
+
+    labels = [label for label, *_ in stages]
+    if resume_stage == "world" or not world_saved(destination):
+        return labels.index("environment")
+    if "runtime_readiness" in labels:
+        return labels.index("runtime_readiness")
+    return labels.index("scenarios")
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1294,6 +1317,8 @@ async def _auto(args: argparse.Namespace) -> int:
         )
         return 0 if result.stage is HarnessStage.COMPLETED else 1
     resume_stage = getattr(args, "resume_stage", None)
+    if resume_stage not in _AUTO_RESUME_STAGES:
+        raise ValueError(f"an automatic run cannot resume at {resume_stage!r}")
     # A chat started beside this run may already have put its hidden state here; a resumed
     # build intentionally starts from a populated checkpoint directory.
     if resume_stage in (None, "start") and destination.is_dir() and any(
@@ -1646,8 +1671,9 @@ async def _auto_stages(
     from .provision import ProvisionError, stop
 
     cleanup_failed: ProvisionError | None = None
+    resume_stage = getattr(args, "resume_stage", None)
     try:
-        if is_website_job:
+        if is_website_job and resume_stage in (None, "start"):
             from .url_gym.blueprint import CaptureFailureError
             from .url_gym.pipeline import run_website_capture_pipeline
 
@@ -1697,30 +1723,7 @@ async def _auto_stages(
                 )
                 _report_failure_file(destination)
                 return EXIT_REFUSED
-        stage_index = 0
-        if resume_stage == "world":
-            if not (destination / "contract.json").is_file():
-                raise FileNotFoundError(
-                    f"resume_stage='world' requires {destination / 'contract.json'}"
-                )
-            stage_index = next(
-                (i for i, (lbl, _, _) in enumerate(stages) if lbl == "environment"),
-                0,
-            )
-        elif resume_stage == "scenarios":
-            if not (destination / "contract.json").is_file():
-                raise FileNotFoundError(
-                    f"resume_stage='scenarios' requires {destination / 'contract.json'}"
-                )
-            stage_index = next(
-                (i for i, (lbl, _, _) in enumerate(stages) if lbl == "scenarios"),
-                0,
-            )
-        elif resume_stage == "validation":
-            stage_index = next(
-                (i for i, (lbl, _, _) in enumerate(stages) if lbl == "runtime_readiness"),
-                len(stages),
-            )
+        stage_index = _resume_index(stages, destination, resume_stage)
         adjustment_cursor = 0
         applying: dict[str, list[str]] = {label: [] for label, *_ in stages}
         scenario_adjustment_guidance: dict[str, str] = {}

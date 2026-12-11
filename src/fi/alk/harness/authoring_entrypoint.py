@@ -1530,7 +1530,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     if resume_stage is not None:
         clear_input_needed(output_dir)
         (output_dir / FAILURE_FILE).unlink(missing_ok=True)
-        if resume_stage in ("world", "scenarios"):
+        if resume_stage in ("start", "world", "scenarios"):
             (output_dir / ".futureagi-build-finished.json").unlink(missing_ok=True)
     resumed_user_inputs = load_user_inputs(args.user_inputs)
     extra_user_guidance = user_inputs_guidance(resumed_user_inputs)
@@ -1602,20 +1602,39 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 daemon=True,
             )
             reviewer.start()
+        skipped_authoring = False
         try:
             try:
                 if resume_stage == "validation":
-                    # Resuming directly into validation/certification from a verified checkpoint:
-                    # contract, world, and scenarios are already on disk, so skip authoring completely.
+                    from .authoring_runtime_validation import supported_count
+                    from .world.snapshot import saved as world_saved
+
                     if not (output_dir / "contract.json").is_file():
                         raise RuntimeError(
                             "resume_stage=validation requires contract.json in the checkpoint"
                         )
-                    if not load_written(output_dir):
+                    written = len(load_written(output_dir))
+                    wanted = max(1, supported_count(output_dir, job.scenario_count))
+                    if written >= wanted:
+                        skipped_authoring = True
+                        status = 0
+                    elif args.await_harness:
                         raise RuntimeError(
-                            "resume_stage=validation requires authored scenarios in the checkpoint"
+                            f"resume_stage=validation requires {wanted} authored scenarios "
+                            f"in the checkpoint; {written} are saved"
                         )
-                    status = 0
+                    else:
+                        fallback_stage = (
+                            "scenarios" if world_saved(output_dir) else "world"
+                        )
+                        print(
+                            f"resume_stage=validation: {written}/{wanted} authored scenarios "
+                            f"saved; resuming authoring from {fallback_stage}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        namespace.resume_stage = fallback_stage
+                        status = asyncio.run(_auto(namespace))
                 else:
                     status = (
                         _await_harness(output_dir)
@@ -1671,7 +1690,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     }
                 if (
                     reviewed is None
-                    and (args.await_harness or resume_stage == "validation")
+                    and (args.await_harness or skipped_authoring)
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
                 ):
