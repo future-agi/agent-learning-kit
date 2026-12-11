@@ -7,8 +7,10 @@ import json
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from fi._diagnostics import _SECRET_FIELD, sanitize_diagnostic
@@ -37,9 +39,12 @@ from .egress_failure import (
     runtime_proxy_blocked_hosts,
     strip_egress_blocked_note,
 )
-from .job import FailureCause, HarnessStage
+from .job import FailureCause, HarnessFailure, HarnessStage
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
+
+if TYPE_CHECKING:
+    from .hosted_scheduler import CallOutcome
 
 logger = logging.getLogger(__name__)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
@@ -412,6 +417,47 @@ class _PrivateWorkflowArtifacts:
 
 # A conversation's turns when its scenario does not say (`Scenario.max_turns`).
 _DEFAULT_TURNS = 10
+_SIMULATOR_FAILED_CODE = "simulator_failed"
+_DEFAULT_SIMULATOR_FAILED_MESSAGE = (
+    "The simulated customer's model failed during chat readiness validation."
+)
+# Matches the platform HarnessFailureSerializer message cap so failure.json is never rejected.
+_FAILURE_MESSAGE_MAX_CHARS = 2000
+
+
+def _simulator_failed_notice(notices: object) -> str | None:
+    if not isinstance(notices, (list, tuple)):
+        return None
+    for notice in notices:
+        if (
+            isinstance(notice, Mapping)
+            and notice.get("code") == _SIMULATOR_FAILED_CODE
+        ):
+            detail = str(notice.get("message") or "").strip()
+            return detail or _DEFAULT_SIMULATOR_FAILED_MESSAGE
+    return None
+
+
+def _simulator_failed_message(
+    outcome: CallOutcome, transcript_text: str = ""
+) -> str | None:
+    """Return the simulator failure detail when the simulated customer model failed."""
+    from .run.conversation import SIMULATOR_FAILED
+
+    # Stub runners in tests may return minimal SimpleNamespace outcomes without notices.
+    if (detail := _simulator_failed_notice(getattr(outcome, "notices", ()))) is not None:
+        return detail
+    if transcript_text:
+        try:
+            parsed = json.loads(transcript_text)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            if (detail := _simulator_failed_notice(parsed.get("notices"))) is not None:
+                return detail
+            if str(parsed.get("ended") or "") == SIMULATOR_FAILED:
+                return _DEFAULT_SIMULATOR_FAILED_MESSAGE
+    return None
 
 
 async def probe_chat_workflow(
@@ -555,6 +601,40 @@ async def probe_chat_workflow(
             retryable_probe_candidate=retryable_probe_candidate,
         )
 
+    def simulator_failure(message: str) -> RuntimeValidationError:
+        from .outbound import redact_outbound_text
+
+        sanitized = sanitize_diagnostic(str(message), redactions)
+        cleaned = redact_outbound_text(sanitized).strip()
+        failure_message = (
+            cleaned[:_FAILURE_MESSAGE_MAX_CHARS].strip()
+            or _DEFAULT_SIMULATOR_FAILED_MESSAGE
+        )
+        diagnostic = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="chat_simulator",
+            code=_SIMULATOR_FAILED_CODE,
+            message=failure_message,
+        )
+        bounded_message = (
+            diagnostic.redacted_message[:_FAILURE_MESSAGE_MAX_CHARS].strip()
+            or _DEFAULT_SIMULATOR_FAILED_MESSAGE
+        )
+        sim_failure = HarnessFailure(
+            domain=diagnostic.domain,
+            stage=diagnostic.stage,
+            code=diagnostic.code,
+            message=bounded_message,
+            retryable=diagnostic.retryable,
+        )
+        receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+        return RuntimeValidationError(
+            "environment",
+            diagnostic.redacted_message,
+            diagnostics=(diagnostic,),
+            failure=sim_failure,
+        )
+
     async def retain_interrupted_conversation(exc):
         from .call_runner import collect_seam_calls, declared_worker_ids
         from .outbound import ArtifactKind
@@ -608,6 +688,11 @@ async def probe_chat_workflow(
         requires_tool_evidence = getattr(job, "require_tool_workflow", False) or (
             has_executable_tool_workflow(runner._contract, include_construct=False)
         )
+        simulator_error = _simulator_failed_message(outcome, artifacts.transcript)
+        if simulator_error is not None and (
+            outcome.turns == 0 or (not graded and requires_tool_evidence)
+        ):
+            raise simulator_failure(simulator_error)
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",
