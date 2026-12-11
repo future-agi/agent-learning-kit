@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import socket
+import subprocess
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -404,3 +410,208 @@ def test_sql_role_scanning_ignores_comments_and_pg_prefix_and_handles_multi_gran
     outer_end_if_idx = stmt.index("END IF;", inner_end_if_idx)
     assert "END IF;" not in stmt[not_exists_idx + len(not_exists_prefix) : world_grant_idx]
     assert not_exists_idx < world_grant_idx < inner_end_if_idx < outer_end_if_idx
+
+
+def test_without_safe_create_roles_strips_self_grant_and_keeps_onward_grants(
+    tmp_path: Path,
+) -> None:
+    sql_path = tmp_path / "source-schema.sql"
+    sql_path.write_text(
+        "CREATE ROLE analyst_ro NOLOGIN;\n"
+        "GRANT analyst_ro TO CURRENT_USER;\n"
+        'GRANT "analyst_ro" TO CURRENT_USER; -- keep comment\n'
+        "GRANT analyst_ro TO PUBLIC;\n"
+        "GRANT analyst_ro TO other_role;\n"
+        "GRANT analyst_ro TO CURRENT_USER WITH ADMIN OPTION;\n"
+        "CREATE SCHEMA app AUTHORIZATION analyst_ro;\n"
+        "SET ROLE analyst_ro;\n",
+        encoding="utf-8",
+    )
+    out_path, skipped = process_runtime._without_safe_create_roles(
+        sql_path,
+        pre_existing_roles={"analyst_ro"},
+        agent_roles={"analyst_ro"},
+    )
+    assert skipped == 2
+    rendered = out_path.read_text(encoding="utf-8")
+    assert "-- left out by the harness (agent role): GRANT analyst_ro TO CURRENT_USER;" in rendered
+    assert '-- left out by the harness (agent role): GRANT "analyst_ro" TO CURRENT_USER; -- keep comment' in rendered
+    assert "GRANT analyst_ro TO PUBLIC;" in rendered
+    assert "GRANT analyst_ro TO other_role;" in rendered
+    assert "GRANT analyst_ro TO CURRENT_USER WITH ADMIN OPTION;" in rendered
+    assert "CREATE SCHEMA app AUTHORIZATION analyst_ro;" in rendered
+    assert "SET ROLE analyst_ro;" in rendered
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.fixture(scope="module")
+def real_pg_url(tmp_path_factory: pytest.TempPathFactory):
+    env_url = os.environ.get("ALK_TEST_POSTGRES_URL", "").strip()
+    if env_url:
+        yield env_url
+        return
+    initdb = shutil.which("initdb") or "/opt/homebrew/bin/initdb"
+    pg_ctl = shutil.which("pg_ctl") or "/opt/homebrew/bin/pg_ctl"
+    postgres_bin = shutil.which("postgres") or str(Path(initdb).resolve().parent / "postgres")
+    if not (Path(initdb).exists() and Path(pg_ctl).exists() and Path(postgres_bin).exists()):
+        pytest.skip("No ALK_TEST_POSTGRES_URL and no local postgres server binaries")
+    data_dir = tmp_path_factory.mktemp("pg_cluster")
+    port = _pick_free_port()
+    subprocess.run(
+        [initdb, "-D", str(data_dir), "-U", "postgres", "-A", "trust", "--no-locale", "-E", "UTF8"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [pg_ctl, "-D", str(data_dir), "-o", f"-p {port} -k {data_dir}", "-l", str(data_dir / "pg.log"), "start"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        yield f"postgresql://postgres@127.0.0.1:{port}/postgres"
+    finally:
+        subprocess.run([pg_ctl, "-D", str(data_dir), "-m", "immediate", "stop"], capture_output=True)
+
+
+def _run_seed_against_real_pg(real_pg_url: str, tmp_path: Path, sql_text: str, *, role_name: str) -> None:
+    parts = urlsplit(real_pg_url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 5432
+    creds = process_runtime.EngineCredentials(parts.username or "postgres", parts.password or "", world_secret=uuid.uuid4().hex)
+    dbname = f"alk_agent_role_test_{uuid.uuid4().hex[:8]}"
+    process_runtime._call_sql(
+        process_runtime.default_sql_runner,
+        stage="baseline",
+        process_name="world-db",
+        host=host,
+        port=port,
+        user=creds.username,
+        password=creds.password,
+        dbname="postgres",
+        statement=f'CREATE DATABASE "{dbname}"',
+    )
+    try:
+        bundle_dir = tmp_path / f"bundle_{dbname}"
+        (bundle_dir / "seed").mkdir(parents=True)
+        (bundle_dir / "seed" / "source-schema.sql").write_text(sql_text, encoding="utf-8")
+        store = SimpleNamespace(
+            name="world-db",
+            engine=process_runtime.ManagedEngine.POSTGRES,
+            migrations=("seed/source-schema.sql",),
+            seed_files=(),
+            sentinel="",
+        )
+        process_runtime.seed_store_safely(
+            store,
+            engine=process_runtime.ManagedEngine.POSTGRES,
+            bundle_dir=bundle_dir,
+            port=port,
+            dbname=dbname,
+            credentials=creds,
+            process_name="world-db",
+            sync_run=subprocess.run,
+            sql_runner=process_runtime.default_sql_runner,
+        )
+    finally:
+        process_runtime._call_sql(
+            process_runtime.default_sql_runner,
+            stage="baseline",
+            process_name="world-db",
+            host=host,
+            port=port,
+            user=creds.username,
+            password=creds.password,
+            dbname="postgres",
+            statement=f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)',
+        )
+
+
+def test_real_pg_accepts_grant_agent_role_to_current_user_on_first_and_rebuild(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    parts = urlsplit(real_pg_url)
+    creds = process_runtime.EngineCredentials(parts.username or "postgres", parts.password or "")
+    try:
+        _run_seed_against_real_pg(
+            real_pg_url,
+            tmp_path,
+            (
+                "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+                f"CREATE ROLE {role} NOLOGIN;\n"
+                f"GRANT SELECT ON orders TO {role};\n"
+                f"GRANT {role} TO CURRENT_USER;\n"
+            ),
+            role_name=role,
+        )
+        # Rebuild in same cluster where role pre-exists: GRANT <role> TO CURRENT_USER still succeeds.
+        _run_seed_against_real_pg(
+            real_pg_url,
+            tmp_path,
+            (
+                "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+                f"GRANT SELECT ON orders TO {role};\n"
+                f"GRANT {role} TO CURRENT_USER;\n"
+            ),
+            role_name=role,
+        )
+    finally:
+        process_runtime._call_sql(
+            process_runtime.default_sql_runner,
+            stage="baseline",
+            process_name="world-db",
+            host=parts.hostname or "127.0.0.1",
+            port=parts.port or 5432,
+            user=creds.username,
+            password=creds.password,
+            dbname="postgres",
+            statement=f'DROP ROLE IF EXISTS "{role}"',
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_statement",
+    [
+        "GRANT {role} TO PUBLIC;",
+        "CREATE SCHEMA app AUTHORIZATION {role};",
+        "SET ROLE {role};",
+    ],
+)
+def test_real_pg_refuses_hostile_agent_role_statements(
+    real_pg_url: str,
+    tmp_path: Path,
+    bad_statement: str,
+) -> None:
+    role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    parts = urlsplit(real_pg_url)
+    creds = process_runtime.EngineCredentials(parts.username or "postgres", parts.password or "")
+    sql_text = (
+        "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+        f"CREATE ROLE {role} NOLOGIN;\n"
+        f"GRANT SELECT ON orders TO {role};\n"
+        f"{bad_statement.format(role=role)}\n"
+    )
+    try:
+        with pytest.raises(process_runtime.ProcessRuntimeError) as exc_info:
+            _run_seed_against_real_pg(real_pg_url, tmp_path, sql_text, role_name=role)
+        assert exc_info.value.code == "seed_failed"
+    finally:
+        process_runtime._call_sql(
+            process_runtime.default_sql_runner,
+            stage="baseline",
+            process_name="world-db",
+            host=parts.hostname or "127.0.0.1",
+            port=parts.port or 5432,
+            user=creds.username,
+            password=creds.password,
+            dbname="postgres",
+            statement=f'DROP ROLE IF EXISTS "{role}"',
+        )

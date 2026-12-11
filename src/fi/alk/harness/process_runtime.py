@@ -5821,19 +5821,29 @@ _SAFE_ALTER_ROLE_RE = re.compile(
     r"\s*;\s*(?:--.*)?$",
     re.IGNORECASE,
 )
+_SAFE_GRANT_TO_CURRENT_USER_RE = re.compile(
+    r"^\s*GRANT\s+(?!U&)(?:\"([a-zA-Z_][a-zA-Z0-9_]*)\"|([a-zA-Z_][a-zA-Z0-9_]*))"
+    r"\s+TO\s+CURRENT_USER\s*;\s*(?:--.*)?$",
+    re.IGNORECASE,
+)
 
 
 def _without_safe_create_roles(
-    file: Path, *, pre_existing_roles: Iterable[str] = ()
+    file: Path,
+    *,
+    pre_existing_roles: Iterable[str] = (),
+    agent_roles: Iterable[str] = (),
 ) -> tuple[Path, int]:
-    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE and allowlisted ALTER ROLE SET/RESET lines
-    before running as the restricted login.
+    """Comment out safe non-privileged NOLOGIN agent CREATE ROLE, allowlisted ALTER ROLE SET/RESET,
+    and self-grant (`GRANT <agent_role> TO CURRENT_USER`) lines before running as the restricted login.
 
-    Privileged, LOGIN, membership, attribute-changing, rename, non-allowlisted settings (e.g.
-    `session_replication_role`, `RESET ALL`), pre-existing roles, and harness/ignored/reserved-role
-    statements stay untouched so Postgres refuses them as intended.
+    Privileged, LOGIN, membership/onward grants (`TO PUBLIC`, `TO <other>`, `WITH ADMIN OPTION`),
+    attribute-changing, rename, non-allowlisted settings (e.g. `session_replication_role`, `RESET ALL`),
+    pre-existing roles, and harness/ignored/reserved-role statements stay untouched so Postgres refuses
+    them as intended.
     """
     pre_existing = {str(role).strip().lower() for role in pre_existing_roles if role}
+    allowed_grant_roles = {str(role).strip().lower() for role in agent_roles if role}
 
     def _transform(line: str, state: str | None) -> str | None:
         if state is not None:
@@ -5846,6 +5856,17 @@ def _without_safe_create_roles(
                 or role_name in pre_existing
                 or _is_reserved_or_harness_pg_role(role_name)
             ):
+                return None
+            return "-- left out by the harness (agent role): " + line.strip() + "\n"
+        grant_match = _SAFE_GRANT_TO_CURRENT_USER_RE.match(line)
+        if grant_match:
+            role_name = (grant_match.group(1) or grant_match.group(2) or "").strip().lower()
+            if not role_name or _is_reserved_or_harness_pg_role(role_name):
+                return None
+            if allowed_grant_roles:
+                if role_name not in allowed_grant_roles:
+                    return None
+            elif role_name in pre_existing:
                 return None
             return "-- left out by the harness (agent role): " + line.strip() + "\n"
         alter_match = _SAFE_ALTER_ROLE_RE.match(line)
@@ -5992,6 +6013,7 @@ def apply_store_seed(
     after_migrations: Callable[[], None] | None = None,
     migration_credentials: EngineCredentials | None = None,
     pre_existing_roles: Iterable[str] = (),
+    agent_roles: Iterable[str] = (),
 ) -> None:
     """§2c: "migrations then seed_files... applied in listed order" — migrations always precede
     seed_files, regardless of how many files either list holds, and each list keeps its own
@@ -6022,7 +6044,9 @@ def apply_store_seed(
                     )
             if as_login:
                 path, skipped_roles = _without_safe_create_roles(
-                    path, pre_existing_roles=pre_existing_roles
+                    path,
+                    pre_existing_roles=pre_existing_roles,
+                    agent_roles=agent_roles,
                 )
                 if skipped_roles:
                     logger.info(
@@ -8291,11 +8315,18 @@ def _ensure_agent_postgres_roles(
                 + ")"
             ),
         )
-        existing = {
-            line.strip().lower()
-            for line in (existing_raw or "").splitlines()
-            if line.strip()
-        }
+        if isinstance(existing_raw, str):
+            existing = {
+                line.strip().lower()
+                for line in existing_raw.splitlines()
+                if line.strip()
+            }
+        else:
+            existing = {
+                str(row[0] if isinstance(row, (tuple, list)) else row).strip().lower()
+                for row in (existing_raw or ())
+                if row and (not isinstance(row, (tuple, list)) or row[0])
+            }
         if pre_existing_out is not None:
             pre_existing_out.update(existing)
         created: set[str] = set()
@@ -8505,6 +8536,7 @@ def seed_store_safely(
             after_migrations=after_migrations,
             migration_credentials=login,
             pre_existing_roles=pre_existing_roles,
+            agent_roles=pre_created_roles | pre_existing_roles,
         )
         if login is not None:
             _call_sql(
