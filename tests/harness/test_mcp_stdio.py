@@ -2064,34 +2064,6 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
                     "bank": {"command": "python", "args": ["bank.py"]},
                     "local": {"command": "python", "args": ["local_helper.py"]},
                 }
-
-def test_user_built_bundle_unreadable_mcp_json_falls_back_to_base_behaviour(
-    tmp_path: Path,
-) -> None:
-    """B4: an unreadable `.mcp.json` in user-built Bundle V2 falls back to base behaviour without raising."""
-    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
-    from fi.alk.harness.job import HarnessJob
-
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / ".mcp.json").write_text("{not json", encoding="utf-8")
-    (source / "agent.py").write_text("", encoding="utf-8")
-    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
-    authoring = tmp_path / "authoring"
-    authoring.mkdir()
-    (authoring / "scenarios" / "s1").mkdir(parents=True)
-    (authoring / "contract.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "agent_contract.v1",
-                "modality": "chat",
-                "runtime": {
-                    "language": "python",
-                    "command": ["python", "agent.py"],
-                    "interface": {"kind": "command", "protocol": "fi.alk"},
-                },
-                "tools": [],
-                "tool_entrypoints": [],
             }
         ),
         encoding="utf-8",
@@ -2240,6 +2212,38 @@ def test_world_mcp_imports_construct_handler_from_tool_server_dir_and_never_leak
         assert "this environment has" not in err_text
         assert "ping" not in err_text
 
+
+def test_user_built_bundle_unreadable_mcp_json_falls_back_to_base_behaviour(
+    tmp_path: Path,
+) -> None:
+    """B4: an unreadable `.mcp.json` in user-built Bundle V2 falls back to base behaviour without raising."""
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text("{not json", encoding="utf-8")
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
     job = HarnessJob(
         job_id="j",
         run_id="r",
