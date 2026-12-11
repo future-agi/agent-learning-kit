@@ -14,13 +14,9 @@ from pathlib import Path
 # pg_dump's own restriction lines are skipped, and a psql command (a backslash where a statement would start) fails
 # the build. A misread can only fail the build: whatever reaches the server is SQL, as the same login.
 _PG_DUMP_RESTRICT = re.compile(r"\\(?:un)?restrict [A-Za-z0-9]+[ \t]*$")
-_COPY_FROM_STDIN = re.compile(
-    r"^\s*COPY\b.*\bFROM\s+STDIN\b", re.IGNORECASE | re.DOTALL
-)
+_COPY_FROM_STDIN = re.compile(r"^\s*COPY\b.*\bFROM\s+STDIN\b", re.IGNORECASE | re.DOTALL)
 # As psql reads them: a byte past ASCII is part of a name, and a dollar-quote tag is a name without a `$`.
-_DOLLAR = re.compile(
-    r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$"
-)
+_DOLLAR = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 _WORD = re.compile(r"[A-Za-z_]\w*")
 
 
@@ -92,9 +88,7 @@ def bundle_statements(
             elif char.isalpha() or char == "_":
                 word = _WORD.match(text, i)
                 token = word.group().upper()
-                if token == "ATOMIC" and re.search(
-                    r"\bBEGIN\s*$", text[start:i], re.IGNORECASE
-                ):
+                if token == "ATOMIC" and re.search(r"\bBEGIN\s*$", text[start:i], re.IGNORECASE):
                     atomic += 1
                 elif atomic and token == "CASE":
                     atomic += 1
@@ -114,9 +108,7 @@ def bundle_statements(
                     position = data_start
                     while True:
                         if position >= n:
-                            raise ValueError(
-                                f"line {start_line}: a COPY ... FROM STDIN has no \\. line to end its data"
-                            )
+                            raise ValueError(f"line {start_line}: a COPY ... FROM STDIN has no \\. line to end its data")
                         end = text.find("\n", position)
                         end = n if end < 0 else end
                         row = text[position:end]
@@ -201,18 +193,11 @@ def run_bundle_sql(
 
     text = file.read_text(encoding="utf-8-sig")
     with psycopg.connect(
-        host="localhost",
-        port=port,
-        user=user,
-        password=password,
-        dbname=dbname,
-        autocommit=True,
+        host="localhost", port=port, user=user, password=password, dbname=dbname, autocommit=True
     ) as connection:
 
         def reads_escapes() -> bool:
-            return (
-                connection.info.parameter_status("standard_conforming_strings") == "off"
-            )
+            return connection.info.parameter_status("standard_conforming_strings") == "off"
 
         at = 0
         if on_warning is not None:
@@ -241,7 +226,5 @@ def run_bundle_sql(
         except ValueError as error:
             raise BundleSqlRefused(str(error)) from error
         except psycopg.Error as error:
-            said = getattr(
-                getattr(error, "diag", None), "message_primary", None
-            ) or str(error)
+            said = getattr(getattr(error, "diag", None), "message_primary", None) or str(error)
             raise BundleSqlRefused(f"line {at}: {said}" if at else said) from error
