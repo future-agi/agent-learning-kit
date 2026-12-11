@@ -7,10 +7,13 @@ Instrumentors automatically add tracing to LLM client libraries.
 
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Set
+import copy
 import functools
 import logging
+from threading import RLock
 
 from .. import content_policy
+from ..tracer import _start_span
 from ..processors import OTEL_AVAILABLE
 from ..conventions import GenAIAttributes, normalize_system_name
 
@@ -19,6 +22,27 @@ if OTEL_AVAILABLE:
     from opentelemetry.trace import Status, StatusCode
 
 logger = logging.getLogger(__name__)
+
+
+_patch_lock = RLock()
+
+
+def _serialized_patch(method):
+    """Keep ownership checks, class patching and restoration in one critical section."""
+    @functools.wraps(method)
+    def locked(*args, **kwargs):
+        with _patch_lock:
+            return method(*args, **kwargs)
+
+    return locked
+
+
+class _PatchConflictError(RuntimeError):
+    """Capture options cannot be applied while a different instance owns the patch."""
+
+
+class _CaptureOptionError(TypeError):
+    """An invalid capture option, not an unavailable client library."""
 
 
 class BaseInstrumentor(ABC):
@@ -52,13 +76,47 @@ class BaseInstrumentor(ABC):
     system_name: str = "custom"
     library_name: str = "unknown"
 
-    def __init__(self):
+    def __init__(
+        self,
+        capture_prompts: Optional[bool] = None,
+        capture_completions: Optional[bool] = None,
+        capture_streaming: bool = True,
+    ):
         self._instrumented = False
         self._original_methods: Dict[str, Callable] = {}
         self._tracer: Optional[Any] = None
-        # None follows the content policy published by setup_tracing.
-        self._capture_prompts: Optional[bool] = None
-        self._capture_completions: Optional[bool] = None
+        self._capture_defaults = dict(
+            capture_prompts=capture_prompts,
+            capture_completions=capture_completions,
+            capture_streaming=capture_streaming,
+        )
+        self._configure_capture()
+
+    def _configure_capture(self, **options) -> None:
+        # A fresh installation starts from the constructor options. Already-active
+        # wrappers read these flags when each call starts (see _for_request), so there
+        # is no need to patch twice.
+        if not self._instrumented:
+            options = {**self._capture_defaults, **options}
+        for name, value in options.items():
+            if name not in self._capture_defaults:
+                raise _CaptureOptionError(f"Unsupported instrumentation option: {name!r}")
+            if value is None and name != "capture_streaming":
+                continue  # inherit the published content policy
+            if not isinstance(value, bool):
+                allowed = "a bool" if name == "capture_streaming" else "a bool or None"
+                raise _CaptureOptionError(f"{name} must be {allowed}")
+        for name, value in options.items():
+            setattr(self, f"_{name}", value)
+
+    def _wrap_primary_create(self, original: Callable, wrap: Callable) -> Callable:
+        # All installs for a provider patch this method first. Restoring the
+        # original method also releases the installation for the next owner.
+        if isinstance(getattr(original, "_fi_evals_patch_owner", None), BaseInstrumentor):
+            raise _PatchConflictError(f"{self.library_name} is already patched by another instrumentor")
+        wrapper = wrap(original, is_async=False)
+        wrapper._fi_evals_patch_owner = self
+        return wrapper
 
     def _prompt_value(self, text: Any) -> Optional[str]:
         """Prompt text as the content policy allows it, or None to omit it."""
@@ -89,6 +147,23 @@ class BaseInstrumentor(ABC):
                 from ..tracer import _NoOpTracer
                 self._tracer = _NoOpTracer()
         return self._tracer
+
+    def _for_request(self) -> "BaseInstrumentor":
+        """A copy whose capture flags stay fixed for one call.
+
+        instrument(**options) can reconfigure an active installation. A call that has
+        already started keeps the prompt, completion, streaming and error-text
+        decisions it began with, so it never mixes two configurations.
+        """
+        self.get_tracer()  # cache the tracer on this instance, not only on the copy
+        with _patch_lock:  # _configure_capture runs under this lock via instrument()
+            return copy.copy(self)
+
+    def _span(self, name: str, attributes: Dict[str, Any]):
+        return _start_span(
+            self.get_tracer(), name, attributes=attributes,
+            capture_prompts=self._capture_prompts, capture_completions=self._capture_completions,
+        )
 
     @abstractmethod
     def instrument(self, **kwargs) -> None:
@@ -143,8 +218,7 @@ class BaseInstrumentor(ABC):
 
         @functools.wraps(original)
         def wrapper(*args, **kwargs):
-            tracer = instrumentor.get_tracer()
-
+            bound = instrumentor._for_request()
             # Build initial attributes
             attributes = {
                 GenAIAttributes.SYSTEM: normalize_system_name(system or instrumentor.system_name),
@@ -163,60 +237,52 @@ class BaseInstrumentor(ABC):
             # Extract input if possible
             if extract_input:
                 try:
-                    input_text = instrumentor._prompt_value(extract_input(args, kwargs))
+                    input_text = bound._prompt_value(extract_input(args, kwargs))
                     if input_text:
                         attributes[GenAIAttributes.prompt_content(0)] = input_text
                 except Exception as e:
                     logger.debug(f"Failed to extract input: {e}")
 
-            with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-                try:
-                    # Call original method
-                    result = original(*args, **kwargs)
+            with bound._span(span_name, attributes) as span:
+                result = original(*args, **kwargs)
 
-                    # Extract response data
-                    if extract_output:
-                        try:
-                            output = instrumentor._completion_value(extract_output(result))
-                            if output:
-                                span.set_attribute(
-                                    GenAIAttributes.completion_content(0),
-                                    output
-                                )
-                        except Exception as e:
-                            logger.debug(f"Failed to extract output: {e}")
+                # Extract response data
+                if extract_output:
+                    try:
+                        output = bound._completion_value(extract_output(result))
+                        if output:
+                            span.set_attribute(
+                                GenAIAttributes.completion_content(0),
+                                output
+                            )
+                    except Exception as e:
+                        logger.debug(f"Failed to extract output: {e}")
 
-                    if extract_tokens:
-                        try:
-                            tokens = extract_tokens(result)
-                            if tokens.get("input_tokens"):
-                                span.set_attribute(
-                                    GenAIAttributes.USAGE_INPUT_TOKENS,
-                                    tokens["input_tokens"]
-                                )
-                            if tokens.get("output_tokens"):
-                                span.set_attribute(
-                                    GenAIAttributes.USAGE_OUTPUT_TOKENS,
-                                    tokens["output_tokens"]
-                                )
-                            if tokens.get("input_tokens") and tokens.get("output_tokens"):
-                                span.set_attribute(
-                                    GenAIAttributes.USAGE_TOTAL_TOKENS,
-                                    tokens["input_tokens"] + tokens["output_tokens"]
-                                )
-                        except Exception as e:
-                            logger.debug(f"Failed to extract tokens: {e}")
+                if extract_tokens:
+                    try:
+                        tokens = extract_tokens(result)
+                        if tokens.get("input_tokens"):
+                            span.set_attribute(
+                                GenAIAttributes.USAGE_INPUT_TOKENS,
+                                tokens["input_tokens"]
+                            )
+                        if tokens.get("output_tokens"):
+                            span.set_attribute(
+                                GenAIAttributes.USAGE_OUTPUT_TOKENS,
+                                tokens["output_tokens"]
+                            )
+                        if tokens.get("input_tokens") and tokens.get("output_tokens"):
+                            span.set_attribute(
+                                GenAIAttributes.USAGE_TOTAL_TOKENS,
+                                tokens["input_tokens"] + tokens["output_tokens"]
+                            )
+                    except Exception as e:
+                        logger.debug(f"Failed to extract tokens: {e}")
 
-                    if OTEL_AVAILABLE:
-                        span.set_status(Status(StatusCode.OK))
+                if OTEL_AVAILABLE:
+                    span.set_status(Status(StatusCode.OK))
 
-                    return result
-
-                except Exception as e:
-                    if OTEL_AVAILABLE:
-                        span.set_status(Status(StatusCode.ERROR, str(e)))
-                        span.record_exception(e)
-                    raise
+                return result
 
         return wrapper
 
@@ -240,8 +306,7 @@ class BaseInstrumentor(ABC):
 
         @functools.wraps(original)
         async def wrapper(*args, **kwargs):
-            tracer = instrumentor.get_tracer()
-
+            bound = instrumentor._for_request()
             attributes = {
                 GenAIAttributes.SYSTEM: normalize_system_name(system or instrumentor.system_name),
                 GenAIAttributes.OPERATION_NAME: operation,
@@ -257,58 +322,51 @@ class BaseInstrumentor(ABC):
 
             if extract_input:
                 try:
-                    input_text = instrumentor._prompt_value(extract_input(args, kwargs))
+                    input_text = bound._prompt_value(extract_input(args, kwargs))
                     if input_text:
                         attributes[GenAIAttributes.prompt_content(0)] = input_text
                 except Exception as e:
                     logger.debug(f"Failed to extract input: {e}")
 
-            with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-                try:
-                    result = await original(*args, **kwargs)
+            with bound._span(span_name, attributes) as span:
+                result = await original(*args, **kwargs)
 
-                    if extract_output:
-                        try:
-                            output = instrumentor._completion_value(extract_output(result))
-                            if output:
-                                span.set_attribute(
-                                    GenAIAttributes.completion_content(0),
-                                    output
-                                )
-                        except Exception as e:
-                            logger.debug(f"Failed to extract output: {e}")
+                if extract_output:
+                    try:
+                        output = bound._completion_value(extract_output(result))
+                        if output:
+                            span.set_attribute(
+                                GenAIAttributes.completion_content(0),
+                                output
+                            )
+                    except Exception as e:
+                        logger.debug(f"Failed to extract output: {e}")
 
-                    if extract_tokens:
-                        try:
-                            tokens = extract_tokens(result)
-                            if tokens.get("input_tokens"):
-                                span.set_attribute(
-                                    GenAIAttributes.USAGE_INPUT_TOKENS,
-                                    tokens["input_tokens"]
-                                )
-                            if tokens.get("output_tokens"):
-                                span.set_attribute(
-                                    GenAIAttributes.USAGE_OUTPUT_TOKENS,
-                                    tokens["output_tokens"]
-                                )
-                            if tokens.get("input_tokens") and tokens.get("output_tokens"):
-                                span.set_attribute(
-                                    GenAIAttributes.USAGE_TOTAL_TOKENS,
-                                    tokens["input_tokens"] + tokens["output_tokens"]
-                                )
-                        except Exception as e:
-                            logger.debug(f"Failed to extract tokens: {e}")
+                if extract_tokens:
+                    try:
+                        tokens = extract_tokens(result)
+                        if tokens.get("input_tokens"):
+                            span.set_attribute(
+                                GenAIAttributes.USAGE_INPUT_TOKENS,
+                                tokens["input_tokens"]
+                            )
+                        if tokens.get("output_tokens"):
+                            span.set_attribute(
+                                GenAIAttributes.USAGE_OUTPUT_TOKENS,
+                                tokens["output_tokens"]
+                            )
+                        if tokens.get("input_tokens") and tokens.get("output_tokens"):
+                            span.set_attribute(
+                                GenAIAttributes.USAGE_TOTAL_TOKENS,
+                                tokens["input_tokens"] + tokens["output_tokens"]
+                            )
+                    except Exception as e:
+                        logger.debug(f"Failed to extract tokens: {e}")
 
-                    if OTEL_AVAILABLE:
-                        span.set_status(Status(StatusCode.OK))
+                if OTEL_AVAILABLE:
+                    span.set_status(Status(StatusCode.OK))
 
-                    return result
-
-                except Exception as e:
-                    if OTEL_AVAILABLE:
-                        span.set_status(Status(StatusCode.ERROR, str(e)))
-                        span.record_exception(e)
-                    raise
+                return result
 
         return wrapper
 
@@ -360,9 +418,13 @@ class InstrumentorManager:
         instrumented = []
         for name, instrumentor in self._instrumentors.items():
             try:
-                if not instrumentor.is_instrumented:
+                was_active = instrumentor.is_instrumented
+                if not was_active or kwargs:
                     instrumentor.instrument(**kwargs)
-                    instrumented.append(name)
+                    if not was_active and instrumentor.is_instrumented:
+                        instrumented.append(name)
+            except (_CaptureOptionError, _PatchConflictError):
+                raise
             except Exception as e:
                 logger.warning(f"Failed to instrument {name}: {e}")
         return instrumented
@@ -378,7 +440,8 @@ class InstrumentorManager:
             try:
                 if instrumentor.is_instrumented:
                     instrumentor.uninstrument(**kwargs)
-                    uninstrumented.append(name)
+                    if not instrumentor.is_instrumented:
+                        uninstrumented.append(name)
             except Exception as e:
                 logger.warning(f"Failed to uninstrument {name}: {e}")
         return uninstrumented

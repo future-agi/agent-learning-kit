@@ -12,6 +12,7 @@ import logging
 import time
 
 from . import content_policy
+from .tracer import _start_span
 from .processors import OTEL_AVAILABLE
 from .conventions import EvaluationAttributes, GenAIAttributes
 
@@ -82,7 +83,7 @@ def enrich_span_with_evaluation(
         reason: Explanation for the score
         latency_ms: Time taken to evaluate
         span: Specific span to enrich, or None for current span
-        metadata: Additional metadata to add
+        metadata: Result metadata; output_type="error" identifies a diagnostic rather than a score
 
     Returns:
         True if enrichment succeeded, False otherwise
@@ -100,6 +101,16 @@ def enrich_span_with_evaluation(
         return False
 
     try:
+        if metadata and metadata.get("output_type") == "error":
+            if not target_span.is_recording():
+                return False
+            attributes = {EvaluationAttributes.NAME: metric_name}
+            message = content_policy.apply_error(reason)
+            if message is not None:
+                attributes["error"] = message
+            target_span.add_event("eval.failed", attributes=attributes)
+            return True
+
         # Normalize score to float
         if isinstance(score, bool):
             normalized_score = 1.0 if score else 0.0
@@ -165,7 +176,8 @@ def enrich_span_with_eval_result(
         reason = getattr(eval_result, 'reason', None)
         runtime = getattr(eval_result, 'runtime', None)
 
-        if score is None:
+        output_type = getattr(eval_result, 'output_type', None)
+        if score is None and output_type != 'error':
             return False
 
         return enrich_span_with_evaluation(
@@ -174,6 +186,7 @@ def enrich_span_with_eval_result(
             reason=reason,
             latency_ms=float(runtime) if runtime else None,
             span=span,
+            metadata={"output_type": output_type},
         )
     except Exception as e:
         logger.warning(f"Failed to enrich span with EvalResult: {e}")
@@ -229,8 +242,8 @@ def create_evaluation_span(
 
     try:
         tracer = trace.get_tracer("fi.evals.evaluation")
-        return tracer.start_as_current_span(
-            f"eval.{metric_name}",
+        return _start_span(
+            tracer, f"eval.{metric_name}",
             attributes={
                 GenAIAttributes.SPAN_KIND: "EVALUATOR",
                 EvaluationAttributes.NAME: metric_name,
@@ -275,16 +288,14 @@ class EvaluationSpanContext:
             try:
                 self._parent_span = get_current_span()
                 tracer = trace.get_tracer("fi.evals.evaluation")
-                self._span = tracer.start_span(
-                    f"eval.{self.metric_name}",
+                self._token = _start_span(
+                    tracer, f"eval.{self.metric_name}",
                     attributes={
                         GenAIAttributes.SPAN_KIND: "EVALUATOR",
                         EvaluationAttributes.NAME: self.metric_name,
                     }
                 )
-                # Make it the current span
-                self._token = trace.use_span(self._span, end_on_exit=False)
-                self._token.__enter__()
+                self._span = self._token.__enter__()
             except Exception as e:
                 logger.debug(f"Failed to create evaluation span: {e}")
 
@@ -295,20 +306,17 @@ class EvaluationSpanContext:
 
         if self._span:
             try:
-                if exc_type:
-                    self._span.set_status(Status(StatusCode.ERROR, str(exc_val)))
-                    self._span.record_exception(exc_val)
-                else:
+                if exc_type is None:
                     self._span.set_status(Status(StatusCode.OK))
 
                 self._span.set_attribute(
                     EvaluationAttributes.latency(self.metric_name),
                     latency_ms
                 )
-                self._token.__exit__(exc_type, exc_val, exc_tb)
-                self._span.end()
             except Exception as e:
-                logger.debug(f"Error closing evaluation span: {e}")
+                logger.debug(f"Error updating evaluation span: {type(e).__name__}")
+            finally:
+                self._token.__exit__(exc_type, exc_val, exc_tb)
 
         return False
 
