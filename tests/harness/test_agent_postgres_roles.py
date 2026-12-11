@@ -1021,3 +1021,37 @@ def test_real_pg_migrator_loses_createrole_and_settings_when_seed_fails(
         assert not mig_memberships
     finally:
         _drop_roles(real_pg_url, role)
+
+
+def test_real_pg_failed_seed_then_fixed_seed_builds_in_same_cluster(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """B4: a seed that fails after creating its roles (a typo) must not orphan them. The roles are recorded on the
+    marker before the failure path revokes the migrator's ADMIN, so the same seed, fixed, builds again in the same
+    cluster, as on dev."""
+    ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    rw_role = f"analyst_rw_{uuid.uuid4().hex[:6]}"
+    seed_sql = _data_analyst_seed_sql(ro_role, rw_role)
+    try:
+        with pytest.raises(process_runtime.ProcessRuntimeError):
+            _run_seed_against_real_pg(
+                real_pg_url,
+                tmp_path,
+                seed_sql + "SELEC 1;\n",
+            )
+        recorded = {
+            row[0]
+            for row in _exec_pg(
+                real_pg_url,
+                "SELECT g.rolname FROM pg_auth_members a "
+                "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
+                f"WHERE m.rolname = '{world_roles.DECLARED_ROLES_MARKER}'",
+            )
+        }
+        assert {ro_role, rw_role} <= recorded
+
+        _dbname, declared = _run_seed_against_real_pg(real_pg_url, tmp_path, seed_sql)
+        assert {ro_role, rw_role} <= set(declared)
+    finally:
+        _drop_roles(real_pg_url, ro_role, rw_role)

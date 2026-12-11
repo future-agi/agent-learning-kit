@@ -8201,17 +8201,7 @@ def seed_store_safely(
                     dbname="postgres",
                     statement=(
                         "DO $$ DECLARE r record; kept jsonb; BEGIN "
-                        f"IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{DECLARED_ROLES_MARKER}') THEN "
-                        f'CREATE ROLE "{DECLARED_ROLES_MARKER}" NOLOGIN; END IF; '
-                        "FOR r IN SELECT role.rolname AS grp FROM pg_auth_members a "
-                        "JOIN pg_authid role ON role.oid = a.roleid "
-                        "JOIN pg_roles m ON m.oid = a.member "
-                        "JOIN pg_roles gr ON gr.oid = a.grantor "
-                        f"WHERE m.rolname = {_literal(login.username)} AND a.admin_option "
-                        f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
-                        "AND role.rolname NOT LIKE 'pg\\_%' LOOP "
-                        f"EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET FALSE', r.grp, '{DECLARED_ROLES_MARKER}'); "
-                        "END LOOP; "
+                        f"{_record_declared_roles_plpgsql(login.username)}"
                         "SELECT coalesce(jsonb_agg(jsonb_build_object("
                         "'grp', role.rolname, 'mbr', m.rolname, "
                         "'inh', a.inherit_option, 'can_set', a.set_option)), '[]'::jsonb) "
@@ -8285,6 +8275,27 @@ def seed_store_safely(
     return login
 
 
+def _record_declared_roles_plpgsql(login_username: str) -> str:
+    """PL/pgSQL statements (inside a DO block declaring `r record`) that record on the harness marker every
+    non-harness role the migrator `login_username` holds ADMIN on, granted by the current (harness) user: the
+    roles this store's seed created. Run before any revoke of the migrator's memberships."""
+    return (
+        f"IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{DECLARED_ROLES_MARKER}') THEN "
+        f'CREATE ROLE "{DECLARED_ROLES_MARKER}" NOLOGIN; END IF; '
+        "FOR r IN SELECT role.rolname AS grp FROM pg_auth_members a "
+        "JOIN pg_authid role ON role.oid = a.roleid "
+        "JOIN pg_roles m ON m.oid = a.member "
+        "JOIN pg_roles gr ON gr.oid = a.grantor "
+        f"WHERE m.rolname = {_literal(login_username)} AND a.admin_option "
+        f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
+        "AND role.rolname NOT LIKE 'pg\\_%' "
+        "AND NOT EXISTS (SELECT FROM pg_auth_members d JOIN pg_roles dm ON dm.oid = d.member "
+        f"WHERE d.roleid = role.oid AND dm.rolname = '{DECLARED_ROLES_MARKER}') LOOP "
+        f"EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET FALSE', r.grp, '{DECLARED_ROLES_MARKER}'); "
+        "END LOOP; "
+    )
+
+
 def retire_login(
     login: EngineCredentials | None,
     *,
@@ -8310,6 +8321,9 @@ def retire_login(
             f'ALTER ROLE "{login.username}" NOLOGIN NOCREATEROLE NOBYPASSRLS PASSWORD NULL; '
             f"{_without_settings(login.username)}; "
             "DO $$ DECLARE r record; BEGIN "
+            # Record the roles this store's seed created before the revoke below drops the migrator's
+            # ADMIN on them, so a corrected seed can build again in the same cluster after a failed one.
+            f"{_record_declared_roles_plpgsql(login.username)}"
             "FOR r IN SELECT role.rolname AS grp, gr.rolname AS grantor FROM pg_auth_members a "
             "JOIN pg_authid role ON role.oid = a.roleid "
             "JOIN pg_roles m ON m.oid = a.member "
