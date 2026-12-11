@@ -32,7 +32,12 @@ from .backends.files import SECRET_REFUSAL, above_secrets, secret_path
 from .config import chosen_model, load_skill
 from .framework_detection import _ALWAYS_SKIPPED, _TOP_ONLY_SKIPS
 from .reading_entry import MaskSecrets
-from .scan_walk import fits_path_rule
+from .scan_walk import (
+    ENV_NAMES_KEPT,
+    _is_never_agent_path,
+    fits_path_rule,
+    sanitize_required_env_names,
+)
 from .session import Stage, StageIdleTimeout, Turn
 
 logger = logging.getLogger(__name__)
@@ -98,10 +103,11 @@ _SECRET_NAMES = (
 )
 
 _OPENING = (
-    "Find the runnable AI agents in this repository and submit them with "
-    "mcp__scan__submit_agents, as your instructions say. A plain code check found none outside "
-    "test and example folders, apart from any files that only call a model, which it has "
-    "already listed. What it counted: "
+    "Determine whether any runnable AI agents exist in this repository and submit ONLY real "
+    "runnable agents with mcp__scan__submit_agents, as your instructions say. A plain code check "
+    "found no definite agent outside example folders. Any ambiguous files it notes below are NOT "
+    "kept unless you verify and submit them, and if the repository only holds scripts, CLI tools, "
+    "one-shot LLM helpers, or non-agent code, submit {\"agents\": []}. What it found: "
 )
 
 
@@ -116,6 +122,8 @@ class AiOutcome:
     # Real files the model named whose path the platform's rule can't carry, counted once each
     # over every submit: they are left out, so the list is not whole.
     uncarried: int = 0
+    # Optional LLM-classified required env variable names per submitted entry.
+    required_envs: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 class _Refused(Exception):
@@ -136,6 +144,7 @@ class _Answer:
 
     called: bool = False
     pairs: tuple[tuple[str, str], ...] = ()
+    required_envs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     refused: int = 0
     uncarried: set[str] = field(default_factory=set)
 
@@ -271,7 +280,14 @@ def _outcome(
     complete = bool(stage.done) and not stopped
     if answer.pairs:
         return AiOutcome(
-            "pairs", answer.pairs, answer.refused, complete, False, "", len(answer.uncarried)
+            "pairs",
+            answer.pairs,
+            answer.refused,
+            complete,
+            False,
+            "",
+            len(answer.uncarried),
+            dict(answer.required_envs),
         )
     if stage.forbidden_models():
         return AiOutcome(
@@ -839,7 +855,7 @@ def _checked_pair(
         return None
     if folder and (not fits_path_rule(folder) or not entry.startswith(folder + "/")):
         return None
-    if _in_skipped_folder(entry.split("/")[:-1]):
+    if _in_skipped_folder(entry.split("/")[:-1]) or _is_never_agent_path(entry):
         return None
     path = os.path.join(root, entry)
     try:
@@ -880,6 +896,28 @@ def _uncarried_entry(root: str, prefixes: tuple[str, ...], item: Any) -> str | N
     return entry
 
 
+def _required_envs_for_kept(
+    root: str,
+    prefixes: tuple[str, ...],
+    agents: list[Any],
+    kept: tuple[tuple[str, str], ...],
+) -> dict[str, tuple[str, ...]]:
+    kept_entries = {entry for _, entry in kept}
+    required_envs: dict[str, tuple[str, ...]] = {}
+    for item in agents:
+        if not isinstance(item, dict) or "required_env_names" not in item:
+            continue
+        raw_entry = item.get("entry")
+        if not isinstance(raw_entry, str):
+            continue
+        entry = _stripped(raw_entry, prefixes)
+        if entry in kept_entries and entry not in required_envs:
+            raw = item.get("required_env_names")
+            if isinstance(raw, list):
+                required_envs[entry] = sanitize_required_env_names(raw)
+    return required_envs
+
+
 def _checked_pairs(
     root: str, prefixes: tuple[str, ...], agents: list[Any]
 ) -> tuple[tuple[tuple[str, str], ...], int, tuple[str, ...]]:
@@ -916,6 +954,7 @@ def _submit_server(source: Path, answer: _Answer) -> ToolServer:
             kept, refused, uncarried = await _in_thread(
                 _checked_pairs, root, prefixes, agents
             )
+            required_envs = _required_envs_for_kept(root, prefixes, agents, kept)
             # Another call may have finished while this one was checking. Nothing awaits
             # between this check and the set below, so two calls of one reply, run at once,
             # can never both keep their pairs.
@@ -925,6 +964,7 @@ def _submit_server(source: Path, answer: _Answer) -> ToolServer:
             answer.uncarried.update(uncarried)
             if kept:
                 answer.pairs = kept
+                answer.required_envs = required_envs
                 answer.refused = refused
                 return _ok(
                     f"Recorded {len(kept)}; {refused} refused. "
@@ -954,9 +994,9 @@ def _submit_server(source: Path, answer: _Answer) -> ToolServer:
             ToolSpec(
                 name="submit_agents",
                 description=(
-                    "Submit the agents you found, once: each a folder (\"\" for the root) and "
-                    "the entry file inside it, both relative to the repository's root. An empty "
-                    "list means there are none."
+                    "Submit the agents you found, once: each a folder (\"\" for the root), "
+                    "the entry file inside it, and optional required_env_names (env vars strictly "
+                    "required to run that agent). An empty list means there are none."
                 ),
                 input_schema={
                     "type": "object",
@@ -969,6 +1009,11 @@ def _submit_server(source: Path, answer: _Answer) -> ToolServer:
                                 "properties": {
                                     "folder": {"type": "string"},
                                     "entry": {"type": "string"},
+                                    "required_env_names": {
+                                        "type": "array",
+                                        "maxItems": ENV_NAMES_KEPT,
+                                        "items": {"type": "string"},
+                                    },
                                 },
                                 "required": ["folder", "entry"],
                             },
