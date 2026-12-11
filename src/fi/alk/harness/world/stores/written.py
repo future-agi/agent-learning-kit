@@ -17,6 +17,11 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..handler_child import (
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
 from . import Snapshot, StoreError, register_store
 from .container import ContainerStore
 
@@ -48,16 +53,21 @@ API = (
 
 def _compile(code: str, engine: str) -> dict[str, Callable[..., Any]]:
     """Turn the written code into its five functions, or say precisely what is missing."""
-    namespace: dict[str, Any] = {}
-    try:
-        exec(compile(code, f"<store:{engine}>", "exec"), namespace)  # nosec B102
-    except ImportError as exc:
-        raise StoreError(
-            f"{engine} ops import something that is not installed: {exc}. Install the driver "
-            f"this engine needs, or use an engine whose driver is already present."
-        ) from exc
-    except SyntaxError as exc:
-        raise StoreError(f"{engine} ops do not parse: {exc}") from exc
+    namespace: dict[str, Any] = {"__builtins__": guarded_builtins()}
+    with track_interrupt() as interrupted:
+        try:
+            exec(compile(code, f"<store:{engine}>", "exec"), namespace)  # nosec B102
+        except ImportError as exc:
+            raise StoreError(
+                f"{engine} ops import something that is not installed: {exc}. Install the driver "
+                f"this engine needs, or use an engine whose driver is already present."
+            ) from exc
+        except SyntaxError as exc:
+            raise StoreError(f"{engine} ops do not parse: {exc}") from exc
+        except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            raise StoreError(f"{engine} ops raised {type(exc).__name__}: {exc}") from exc
 
     missing = [name for name in REQUIRED if not callable(namespace.get(name))]
     if missing:
