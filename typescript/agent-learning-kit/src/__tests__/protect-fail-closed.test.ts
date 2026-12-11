@@ -158,6 +158,88 @@ describe('pass/fail checks pass only on an explicit pass verdict', () => {
         expect((await protect.protect('input', rules, undefined, true, 10, flash)).status).toBe('passed');
     });
 
+    describe('live v1 row shape: output only, no data array and no failure flag', () => {
+        // Raw rows go through the real response parser, as the route does.
+        const v1 = (row: Record<string, unknown>) => EvalResponseHandler._parseSuccess(
+            { data: { status: true, result: [{ evaluations: [{ output_type: 'text', runtime: 0, ...row }] }] } } as any);
+        const run = async (row: Record<string, unknown>, flash: boolean, ruleSet: Record<string, any>[] = rules) => {
+            request.mockResolvedValue(v1(row));
+            return protect.protect('input', flash ? null : ruleSet, undefined, true, 10, flash);
+        };
+        const tone = [{ metric: 'Tone', contains: ['anger'] }];
+
+        test('the parsed row really lacks data and failure', () => {
+            const parsed = v1({ output: 'Passed' });
+            expect(parsed.eval_results[0]?.data).toBeUndefined();
+            expect(parsed.eval_results[0]?.failure).toBeUndefined();
+        });
+        test('standard: Passed passes and Failed fails', async () => {
+            expect((await run({ output: 'Passed' }, false)).status).toBe('passed');
+            expect((await run({ output: 'Failed' }, false)).status).toBe('failed');
+        });
+        test('flash: Passed passes and Failed fails', async () => {
+            expect((await run({ output: 'Passed' }, true)).status).toBe('passed');
+            expect((await run({ output: 'Failed' }, true)).status).toBe('failed');
+        });
+        test('Tone: a matching output label fails the rule, a non-matching one passes', async () => {
+            expect((await run({ output: 'anger' }, false, tone)).status).toBe('failed');
+            expect((await run({ output: 'neutral' }, false, tone)).status).toBe('passed');
+        });
+        test('an unknown output label is incomplete on both routes', async () => {
+            for (const flash of [false, true]) {
+                const result = await run({ output: 'Not Toxic' }, flash);
+                expect(result.status).toBe('incomplete');
+                expect(result.reasons).not.toBe('All checks passed');
+            }
+        });
+        test('Tone with neither labels nor a text output is incomplete', async () => {
+            expect((await run({ output: 1, output_type: 'score' }, false, tone)).status).toBe('incomplete');
+        });
+        test('output Passed with failure true is never a pass', async () => {
+            for (const flash of [false, true]) {
+                expect((await run({ output: 'Passed', failure: true }, flash)).status).toBe('failed');
+            }
+        });
+        test('output Passed with a non-pass data label is never a pass', async () => {
+            for (const flash of [false, true]) {
+                const result = await run({ output: 'Passed', data: ['Toxic'] }, flash);
+                expect(result.status).not.toBe('passed');
+                expect(result.status).toBe('incomplete');
+            }
+        });
+        test('output Passed with a Failed data label fails', async () => {
+            for (const flash of [false, true]) {
+                expect((await run({ output: 'Passed', data: ['Failed'] }, flash)).status).toBe('failed');
+            }
+        });
+        test('standard: a bare score with no label is incomplete; Flash keeps 1/0', async () => {
+            for (const output of [1, 0]) {
+                expect((await run({ output, output_type: 'score' }, false)).status).toBe('incomplete');
+            }
+            expect((await run({ output: 1, output_type: 'score' }, true)).status).toBe('passed');
+            expect((await run({ output: 0, output_type: 'score' }, true)).status).toBe('failed');
+        });
+        test("Tone 'all' on the live shape triggers when its one label is listed", async () => {
+            const toneAll = [{ metric: 'Tone', contains: ['anger', 'fear'], type: 'all' }];
+            expect((await run({ output: 'anger' }, false, toneAll)).status).toBe('failed');
+            expect((await run({ output: 'neutral' }, false, toneAll)).status).toBe('passed');
+        });
+        test('a supplied but malformed data field is still rejected', async () => {
+            for (const flash of [false, true]) {
+                expect((await run({ output: 'Passed', data: [] }, flash)).status).not.toBe('passed');
+                expect((await run({ output: 'Passed', data: 'Passed' }, flash)).status).not.toBe('passed');
+            }
+        });
+    });
+
+    test("Tone 'all' on legacy labels still needs every listed value", async () => {
+        const toneAll = [{ metric: 'Tone', contains: ['anger', 'fear'], type: 'all' }];
+        request.mockResolvedValue({ eval_results: [{ data: ['anger'], failure: false }] });
+        expect((await protect.protect('input', toneAll, undefined, true)).status).toBe('passed');
+        request.mockResolvedValue({ eval_results: [{ data: ['anger', 'fear'], failure: false }] });
+        expect((await protect.protect('input', toneAll, undefined, true)).status).toBe('failed');
+    });
+
     test('a Tone rule still matches its own tone labels', async () => {
         const tone = [{ metric: 'Tone', contains: ['anger'] }];
         request.mockResolvedValue({ eval_results: [{ data: ['neutral'], failure: false }] });
