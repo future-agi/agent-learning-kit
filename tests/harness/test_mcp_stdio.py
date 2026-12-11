@@ -1815,8 +1815,11 @@ def test_user_built_bundle_rewrites_npx_stdio_server_and_reaches_world(
 
 
 def _spawn_world_two_source_processes(
-    tmp_path: Path, *, runtime_validation: bool
+    tmp_path: Path, *, runtime_validation: bool, worlds: tuple[int, ...] = (0,)
 ) -> tuple[pr.WorldSpawnResult, dict[str, dict[str, Any]]]:
+    """Spawn the world once for each index in `worlds`, in order (an index given twice is started again, as a
+    reset or a retry does). Returns the last result, each process's last launch, and under `"control launches"`
+    every launch of the control process."""
     from fi.alk.harness.bundle_author_v2 import author_bundle_v2
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
     from fi.alk.harness.job import HarnessJob
@@ -1919,6 +1922,9 @@ def _spawn_world_two_source_processes(
     def _runner(argv, *, cwd, env, log_path, user=None, group=None):
         key = "helper" if "helper.py" in " ".join(argv) else control_name
         spawned_cmds[key] = {"cwd": Path(cwd), "env": dict(env)}
+        if key == control_name:
+            config = json.loads((Path(cwd) / ".mcp.json").read_text(encoding="utf-8"))
+            spawned_cmds.setdefault("control launches", []).append(config["mcpServers"]["slack"])
         return type("_H", (), {"pid": 1, "is_running": lambda _self: True})()
 
     ordinals = {p.name: i for i, p in enumerate(manifest.processes)}
@@ -1928,7 +1934,7 @@ def _spawn_world_two_source_processes(
         ordinals=ordinals,
         job_shared=frozenset(),
         fixed_ports={},
-        effective_instances=1,
+        effective_instances=max(worlds) + 1,
         degraded_reason=None,
     )
     context = pr.SpawnContext(
@@ -1940,7 +1946,23 @@ def _spawn_world_two_source_processes(
         runner=_runner,
         runtime_validation=runtime_validation,
     )
-    return pr.spawn_world(manifest, world_index=0, context=context), spawned_cmds
+    for world_index in worlds:
+        result = pr.spawn_world(manifest, world_index=world_index, context=context)
+    return result, spawned_cmds
+
+
+def test_every_start_of_a_world_reads_the_sealed_plan_again(tmp_path: Path) -> None:
+    """Every run kind starts the agent through `spawn_world` from the same sealed manifest: a world's first start,
+    its start again (a reset between scenarios or trials, a retry), and a second world beside it. Each one starts
+    the stand-in, never `npx`, pointed at its own world's endpoint."""
+    _, spawned = _spawn_world_two_source_processes(tmp_path, runtime_validation=False, worlds=(0, 0, 1))
+    first, again, second_world = spawned["control launches"]
+    for slack in (first, again, second_world):
+        assert slack["command"] != "npx"
+        assert slack["args"][1].endswith("world_mcp_stdio.py")
+        assert slack["env"][WORLD_MCP_URL_ENV]
+    assert again["env"][WORLD_MCP_URL_ENV] == first["env"][WORLD_MCP_URL_ENV]
+    assert second_world["env"][WORLD_MCP_URL_ENV] != first["env"][WORLD_MCP_URL_ENV]
 
 
 def test_spawn_world_default_context_rewrites_only_control_service(tmp_path: Path) -> None:
