@@ -588,3 +588,241 @@ def test_sunset_quiet_block_restores_warnings_after_it():
         _sunset.warn_legacy_simulate(_sunset.CLOUD_TEST_RUNNER)
 
     assert len(_legacy_warnings(caught)) == 1
+
+
+# --- `fi run` counts an evaluation with no result as a failure -------------------------------
+# Kept in this file because CI runs it (see test_ci_runs_this_file); the CLI imports are local
+# so this file's existing tests never depend on them.
+
+
+def _no_result_rows(count, name="g"):
+    return [{"name": name, "output": None, "runtime": 0} for _ in range(count)]
+
+
+def _assert_on(results, *conditions, template="g"):
+    from fi.cli.assertions import AssertionEvaluator
+
+    config = {"assertions": [{"template": template, "conditions": list(conditions)}]}
+    return AssertionEvaluator({"eval_results": results}, config).evaluate_all()
+
+
+def test_rows_with_no_result_fail_a_score_assertion_instead_of_leaving_the_average():
+    rows = _no_result_rows(9) + [{"name": "g", "output": 0.9, "runtime": 5}]
+
+    report = _assert_on(rows, "avg_score >= 0.8")
+
+    assert report.failed == 1
+    assert "9 of 10" in report.outcomes[0].message
+
+
+def test_a_template_with_no_results_fails_its_assertions_instead_of_skipping():
+    from fi.cli.assertions import AssertionEvaluator, AssertionResult
+
+    only_errors = _assert_on(_no_result_rows(3), "avg_score >= 0.8", "runtime_avg < 100")
+    never_ran = _assert_on([], "pass_rate >= 0.5")
+
+    assert [o.result for o in only_errors.outcomes] == [AssertionResult.FAILED] * 2
+    assert all("produced no result" in o.message for o in only_errors.outcomes)
+    assert [o.result for o in never_ran.outcomes] == [AssertionResult.FAILED]
+    # on_fail still applies, and rows that ran but are not scores still skip a score assertion.
+    warned = AssertionEvaluator(
+        {"eval_results": _no_result_rows(2)},
+        {"assertions": [{"template": "g", "conditions": ["avg_score >= 0.8"], "on_fail": "warn"}]},
+    ).evaluate_all()
+    labels = _assert_on([{"name": "g", "output": "yes", "runtime": 1}], "avg_score >= 0.8")
+    assert (warned.failed, warned.warnings) == (0, 1)
+    assert labels.outcomes[0].result == AssertionResult.SKIPPED
+
+
+def test_hybrid_run_without_keys_exits_non_zero_for_a_cloud_only_template(tmp_path, monkeypatch):
+    import json
+
+    from typer.testing import CliRunner
+
+    from fi.cli.assertions import ExitCode
+    from fi.cli.main import app
+
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps([{"input": "q", "output": "a", "context": "c"}]), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        ["run", "--mode", "hybrid", "-e", "groundedness", "-d", str(data), "--no-save", "-q"],
+    )
+
+    # A crash also exits 1; the CLI must have chosen the code itself.
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == ExitCode.EVALUATION_ERROR, result.output
+
+
+@pytest.mark.parametrize("quiet", [[], ["-q"]], ids=["default", "quiet"])
+def test_an_evaluation_that_raises_exits_non_zero(tmp_path, monkeypatch, quiet):
+    import json
+
+    from typer.testing import CliRunner
+
+    from fi.cli.assertions import ExitCode
+    from fi.cli.main import app
+    from fi.evals.local import HybridEvaluator
+
+    def evaluate(self, **kwargs):
+        raise RuntimeError("metric exploded")
+
+    monkeypatch.setattr(HybridEvaluator, "evaluate", evaluate)
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps([{"response": "hello world"}]), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, ["run", "--mode", "local", "-e", "contains", "-d", str(data), "--no-save", *quiet]
+    )
+
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == ExitCode.EVALUATION_ERROR, result.output
+    summary = "1 of 1 evaluation(s) produced no result"
+    if quiet:
+        # Quiet mode still says why it failed, on stderr only.
+        assert summary in result.stderr
+        assert "metric exploded" in result.stderr
+        assert "produced no result" not in result.stdout
+    else:
+        # Otherwise the error and the summary panel go to the console, on stdout.
+        assert summary in result.stdout
+        assert "metric exploded" in result.stdout
+        assert "produced no result" not in result.stderr
+
+
+class _FailingJudge:
+    """A local LLM whose judge fails: it raises, or returns OllamaLLM.judge's own error result."""
+
+    def __init__(self, fails_by: str):
+        self.fails_by = fails_by
+        self.calls = 0
+
+    def is_available(self):
+        return True
+
+    def judge(self, **kwargs):
+        self.calls += 1
+        if self.fails_by == "raises":
+            raise RuntimeError("judge exploded")
+        return {
+            "score": 0.0,
+            "passed": False,
+            "reason": "Evaluation failed: judge exploded",
+            "error": True,
+        }
+
+
+@pytest.mark.parametrize("fails_by", ["raises", "error-result"])
+def test_a_local_judge_error_is_no_result_and_exits_non_zero(tmp_path, monkeypatch, fails_by):
+    import json
+
+    from typer.testing import CliRunner
+
+    from fi.cli.assertions import ExitCode
+    from fi.cli.main import app
+    from fi.evals.local import HybridEvaluator, LocalLLMFactory
+
+    judge = _FailingJudge(fails_by)
+    monkeypatch.setattr(LocalLLMFactory, "from_string", classmethod(lambda cls, spec: judge))
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps([{"input": "q", "output": "a", "context": "c"}]), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run", "--mode", "local", "--local-llm", "ollama/test", "-e", "groundedness",
+            "-d", str(data), "--no-save", "-q",
+        ],
+    )
+
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == ExitCode.EVALUATION_ERROR, result.output
+    # The judge ran, so the exit came from its error, not from routing or a missing LLM.
+    assert judge.calls == 1
+    assert "1 of 1 evaluation(s) produced no result" in result.stderr
+
+    # The row carries no score (not 0.0) and keeps the error.
+    rows = HybridEvaluator(local_llm=judge, offline_mode=True).evaluate(
+        "groundedness", [{"input": "q", "output": "a"}]
+    ).results.eval_results
+    assert judge.calls == 2
+    assert [row.output for row in rows] == [None]
+    assert rows[0].reason.startswith("Local LLM error: ")
+    assert "judge exploded" in rows[0].reason
+
+
+def test_an_invalid_metric_input_has_no_score_and_keeps_its_reason():
+    from fi.evals.metrics.base_metric import BaseMetric
+    from fi.evals.types import TextMetricInput
+
+    class Length(BaseMetric[TextMetricInput]):
+        @property
+        def metric_name(self):
+            return "length"
+
+        def compute_one(self, inputs):
+            return {"output": float(len(inputs.response)), "reason": "counted"}
+
+    rows = Length().evaluate(
+        [{"response": "abc"}, {"expected_response": "abc"}, "not a dict"]
+    ).eval_results
+
+    assert (rows[0].output, rows[0].reason) == (3.0, "counted")
+    assert [row.output for row in rows[1:]] == [None, None]
+    assert all(row.reason.startswith("Input validation failed: ") for row in rows[1:])
+    assert "invalid type 'str'" in rows[2].reason
+
+
+def test_an_evaluation_that_returns_no_rows_exits_non_zero(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from fi.cli.assertions import AssertionEvaluator, ExitCode
+    from fi.cli.main import app
+    from fi.evals.local import HybridEvaluator
+
+    def evaluate(self, **kwargs):
+        return SimpleNamespace(results=SimpleNamespace(eval_results=[]), executed_locally=[])
+
+    monkeypatch.setattr(HybridEvaluator, "evaluate", evaluate)
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps([{"response": "hello world"}]), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, ["run", "--mode", "local", "-e", "contains", "-d", str(data), "--no-save", "-q"]
+    )
+
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == ExitCode.EVALUATION_ERROR, result.output
+    assert "1 of 1 evaluation(s) produced no result" in result.stderr
+    # The row recorded for it fails the threshold shortcut instead of leaving the template out.
+    thresholds = {"thresholds": {"default_pass_rate": 0.5}}
+    report = AssertionEvaluator({"eval_results": _no_result_rows(1)}, thresholds).evaluate_all()
+    assert (report.total_assertions, report.failed) == (1, 1)
+
+
+def test_history_and_junit_count_rows_with_no_result_as_failures(tmp_path):
+    from fi.cli.commands.export import _export_junit
+    from fi.cli.storage import RunHistory
+    from fi.evals.types import BatchRunResult, EvalResult
+
+    history = RunHistory(storage_dir=tmp_path / "runs")
+    rows = [EvalResult(name="g", output=None, reason="Cloud unavailable") for _ in range(3)]
+
+    record = history.save_run(BatchRunResult(eval_results=rows), templates=["g"])
+    output = tmp_path / "r.xml"
+    _export_junit(record, history.load_results(record.run_id), output)
+    xml = output.read_text(encoding="utf-8")
+
+    assert (record.failed, record.successful) == (3, 0)
+    assert xml.count("<error ") == 3
+    assert 'errors="3"' in xml
