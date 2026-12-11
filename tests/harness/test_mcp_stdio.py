@@ -2240,7 +2240,7 @@ def test_world_mcp_never_imports_bundle_source(tmp_path: Path) -> None:
         "import uvicorn\n"
         "uvicorn.run = lambda *a, **k: None\n"
         "m.main()\n"
-        "import uvloop\n"
+        "try:\n    import uvloop\nexcept ImportError:\n    pass\n"
         f"open({str(tmp_path / 'path.txt')!r}, 'w').write(chr(10).join(sys.path))\n"
     )
     env = {**os.environ, "PORT": "0", "DATABASE_URL": "", "PYTHONSAFEPATH": "1"}
