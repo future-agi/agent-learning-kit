@@ -55,13 +55,7 @@ WORLD_DATABASE_PARTS: tuple[str, str, str, str, str] = (
 )
 # Standard split-setting families for PostgreSQL, in the exact order of `WORLD_DATABASE_PARTS`.
 SPLIT_DATABASE_SETTINGS: tuple[tuple[str, str, str, str, str], ...] = (
-    (
-        "POSTGRES_HOST",
-        "POSTGRES_PORT",
-        "POSTGRES_DB",
-        "POSTGRES_USER",
-        "POSTGRES_PASSWORD",
-    ),
+    ("POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"),
     ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"),
     ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"),
 )
@@ -196,7 +190,7 @@ _HARNESS_NUMBERED_ROLE_RE = re.compile(
 
 
 def is_harness_role(
-    name: str, world_group: str = WORLD_ROLE_GROUP, *, include_migrator: bool = True
+    name: str, world_group: str = WORLD_ROLE_GROUP, *, include_migrator: bool = False
 ) -> bool:
     """Whether ``name`` is one of the harness's own PostgreSQL roles."""
     fixed = (
@@ -306,9 +300,7 @@ def seed_escalation_queries(world_group: str) -> SeedEscalationQueries:
     return SeedEscalationQueries(our_roles, other_roles, code, HARNESS_TABLES_WITH_CODE)
 
 
-def seed_escalation_reason(
-    process_name: str, found: Iterable[str], made_by: str = "seed"
-) -> str:
+def seed_escalation_reason(process_name: str, found: Iterable[str], made_by: str = "seed") -> str:
     """Why the build is refused, and what to change in the seed or the migrations (``made_by``)."""
     return (
         f"{process_name}: the {made_by} gave rights no world may have: "

@@ -7917,6 +7917,10 @@ def _adopt_harness_tables(
     )
 
 
+# A seed may create roles only where a CREATEROLE login needs ADMIN OPTION to grant a role (Postgres 16 and later).
+_SEED_ROLES_SERVER = "current_setting('server_version_num')::int >= 160000"
+
+
 def migrator_credentials(
     *,
     port: int,
@@ -7926,8 +7930,9 @@ def migrator_credentials(
     process_name: str,
 ) -> EngineCredentials:
     """Make (or refresh) the migrations' login with a new password and let it create in the superuser's baseline and
-    its `public`, and create NOLOGIN roles checked after the seed. It is no superuser and can make no database or
-    superuser/createdb/replication role: a migration that needs more is refused by Postgres itself."""
+    its `public`, and (Postgres 16 and later) create NOLOGIN roles checked after the seed. It is no superuser and can
+    make no database or superuser/createdb/replication role: a migration that needs more is refused by Postgres
+    itself."""
     password = secrets.token_hex(24)
 
     def run(dbname: str, statement: str) -> None:
@@ -7957,9 +7962,9 @@ def migrator_credentials(
     run("postgres", _without_settings(MIGRATOR_ROLE))
     run(
         "postgres",
-        # BYPASSRLS and CREATEROLE while the store's files run: a table that forces row security still takes the
-        # seed's rows, and the seed can create NOLOGIN roles. Both are taken away again right after (`seed_store_safely`).
-        f'ALTER ROLE "{MIGRATOR_ROLE}" LOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION BYPASSRLS '
+        # BYPASSRLS while the store's files run, as the superuser's load did: a table that forces row security still
+        # takes the seed's rows. Taken away again before anything is checked (`seed_store_safely`).
+        f'ALTER ROLE "{MIGRATOR_ROLE}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS '
         f"PASSWORD {_literal(password)}",
     )
     # The database and its `public` stay the superuser's (since Postgres 15 `public` belongs to whoever owns the
@@ -7977,11 +7982,14 @@ def migrator_credentials(
         f"EXECUTE 'GRANT SET ON PARAMETER session_replication_role TO \"{MIGRATOR_ROLE}\"'; END IF; END $$",
     )
     run(baseline_db, f'GRANT USAGE, CREATE ON SCHEMA public TO "{MIGRATOR_ROLE}"')
-    # On a rebuild in the same cluster, roles created by an earlier build's migrator are recorded on
-    # DECLARED_ROLES_MARKER; give the migrator ADMIN OPTION on them for the seed only (revoked right after).
+    # Postgres 16 and later only: CREATEROLE while the migrations and the seed run, so they can create NOLOGIN roles
+    # (taken away again in `seed_store_safely`). Before 16 CREATEROLE can grant itself any non-superuser role, so
+    # the login stays NOCREATEROLE there. On a rebuild in the same cluster, roles created by an earlier build's
+    # migrator are recorded on DECLARED_ROLES_MARKER; the migrator gets ADMIN OPTION on them for the same window.
     run(
         "postgres",
-        "DO $$ DECLARE r record; BEGIN FOR r IN "
+        f"DO $$ DECLARE r record; BEGIN IF {_SEED_ROLES_SERVER} THEN "
+        f'ALTER ROLE "{MIGRATOR_ROLE}" CREATEROLE; FOR r IN '
         "SELECT role.rolname AS grp FROM pg_auth_members a "
         "JOIN pg_authid role ON role.oid = a.roleid "
         "JOIN pg_roles m ON m.oid = a.member "
@@ -7989,7 +7997,7 @@ def migrator_credentials(
         f"WHERE m.rolname = '{DECLARED_ROLES_MARKER}' AND gr.rolname = current_user "
         f"AND NOT {harness_role_sql('role')} AND role.rolname NOT LIKE 'pg\\_%' LOOP "
         f"EXECUTE format('GRANT %I TO %I WITH ADMIN OPTION', r.grp, '{MIGRATOR_ROLE}'); "
-        "END LOOP; END $$",
+        "END LOOP; END IF; END $$",
     )
     return EngineCredentials(MIGRATOR_ROLE, password)
 
@@ -8265,7 +8273,8 @@ def seed_store_safely(
                     password=credentials.password,
                     dbname="postgres",
                     statement=(
-                        "DO $$ DECLARE r record; kept jsonb; BEGIN "
+                        # Below Postgres 16 the migrator created no role, and the columns read here do not exist.
+                        f"DO $$ DECLARE r record; kept jsonb; BEGIN IF NOT {_SEED_ROLES_SERVER} THEN RETURN; END IF; "
                         f"{_record_declared_roles_plpgsql(login.username)}"
                         "SELECT coalesce(jsonb_agg(jsonb_build_object("
                         "'grp', role.rolname, 'mbr', m.rolname, "
@@ -8389,7 +8398,10 @@ def retire_login(
             "JOIN pg_roles gr ON gr.oid = a.grantor "
             f"WHERE m.rolname = {_literal(login.username)} AND a.admin_option "
             f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
-            "AND role.rolname NOT LIKE 'pg\\_%' LOOP "
+            "AND role.rolname NOT LIKE 'pg\\_%' "
+            # Not a role an earlier build or another bundle recorded: this attempt's are not recorded yet.
+            "AND NOT EXISTS (SELECT FROM pg_auth_members d JOIN pg_roles dm ON dm.oid = d.member "
+            f"WHERE d.roleid = role.oid AND dm.rolname = '{DECLARED_ROLES_MARKER}') LOOP "
             "BEGIN "
             "EXECUTE format('DROP OWNED BY %I', r.grp); "
             "EXECUTE format('DROP ROLE %I', r.grp); "
@@ -9156,6 +9168,7 @@ def _reset_template_database(
                 f'GRANT CONNECT ON DATABASE "{world_db}" TO "{role.username}"',
                 *_only_member_of(role.username, WORLD_ROLE_GROUP),
             ]
+            # Postgres 16 and later only: below that no seed can create a role, so none is ever declared.
             declared_list = [name for name in declared_roles if name]
             if declared_list:
                 from psycopg import sql

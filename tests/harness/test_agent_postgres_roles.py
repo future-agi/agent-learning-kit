@@ -22,7 +22,6 @@ def test_is_harness_role_and_sql_predicate_share_one_list() -> None:
         world_roles.DOOR_ROLE_GROUP,
         world_roles.LOG_ROLE_GROUP,
         world_roles.READER_ROLE,
-        world_roles.MIGRATOR_ROLE,
         "alk_w0",
         "alk_d12",
         "alk_s3",
@@ -36,6 +35,11 @@ def test_is_harness_role_and_sql_predicate_share_one_list() -> None:
     sql_pred = world_roles.harness_role_sql("r")
     assert world_roles.READER_ROLE in sql_pred
     assert world_roles.WORLD_ROLE_GROUP in sql_pred
+    # The migrator is in both only when asked for: one default.
+    assert not world_roles.is_harness_role(world_roles.MIGRATOR_ROLE)
+    assert world_roles.is_harness_role(world_roles.MIGRATOR_ROLE, include_migrator=True)
+    assert f"'{world_roles.MIGRATOR_ROLE}'" not in sql_pred
+    assert f"'{world_roles.MIGRATOR_ROLE}'" in world_roles.harness_role_sql("r", include_migrator=True)
 
 
 def _pick_free_port() -> int:
@@ -1106,3 +1110,61 @@ def test_real_pg_refused_login_seed_leaves_no_role_and_the_fixed_seed_builds(
         assert {ro_role, rw_role} <= set(declared)
     finally:
         _drop_roles(real_pg_url, role, ro_role, rw_role)
+
+
+def test_real_pg_failed_seed_keeps_a_role_an_earlier_build_recorded(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """A failed seed drops only the roles that attempt created: a group role an earlier build recorded (no object
+    grants of its own, so nothing stops a DROP ROLE) survives it."""
+    group_role = f"team_{uuid.uuid4().hex[:6]}"
+    new_role = f"fresh_{uuid.uuid4().hex[:6]}"
+    try:
+        _run_seed_against_real_pg(real_pg_url, tmp_path, f"CREATE ROLE {group_role} NOLOGIN;\n")
+        with pytest.raises(process_runtime.ProcessRuntimeError):
+            _run_seed_against_real_pg(real_pg_url, tmp_path, f"CREATE ROLE {new_role} NOLOGIN;\nSELEC 1;\n")
+        left = _exec_pg(
+            real_pg_url, f"SELECT rolname FROM pg_roles WHERE rolname IN ('{group_role}', '{new_role}')"
+        )
+        assert left == [(group_role,)]
+    finally:
+        _drop_roles(real_pg_url, group_role, new_role)
+
+
+def test_real_pg_below_the_role_floor_the_migrator_never_holds_createrole(
+    real_pg_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a server below the floor (Postgres 16) the build is dev's: the migrator stays NOCREATEROLE, a seed's
+    CREATE ROLE is refused by Postgres, a plain seed still builds, and no role is declared."""
+    statements: list[str] = []
+    real_runner = process_runtime.default_sql_runner
+
+    def recording(**kwargs):
+        statements.append(kwargs["statement"])
+        return real_runner(**kwargs)
+
+    monkeypatch.setattr(process_runtime, "default_sql_runner", recording)
+    floor = process_runtime._SEED_ROLES_SERVER
+    assert floor.endswith(">= 160000")
+    # No real server is at version 99: every statement behind the floor is skipped, as on Postgres 15.
+    monkeypatch.setattr(process_runtime, "_SEED_ROLES_SERVER", floor.replace("160000", "990000"))
+    role = f"no_role_{uuid.uuid4().hex[:6]}"
+    try:
+        _dbname, declared = _run_seed_against_real_pg(
+            real_pg_url, tmp_path, "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+        )
+        assert declared == []
+        with pytest.raises(process_runtime.ProcessRuntimeError) as refused:
+            _run_seed_against_real_pg(real_pg_url, tmp_path, f"CREATE ROLE {role} NOLOGIN;\n")
+        assert "permission denied to create role" in str(refused.value)
+        assert not _exec_pg(real_pg_url, f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'")
+    finally:
+        _drop_roles(real_pg_url, role)
+    # CREATEROLE is given, and the 16-only catalog columns read, only behind the floor.
+    assert any(f'"{world_roles.MIGRATOR_ROLE}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE' in s for s in statements)
+    for statement in statements:
+        if " CREATEROLE" in statement or "inherit_option" in statement:
+            assert "990000" in statement
