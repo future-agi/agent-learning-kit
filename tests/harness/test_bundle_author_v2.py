@@ -8104,8 +8104,14 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
         ({"packageManager": "npm@latest"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "npm@10"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "bun@1.3.14"}, ["bun.lock"], {}, "package_manager_unpinned"),
-        ({"packageManager": "npm@10.9.2"}, [], {}, "lock_required"),
+        ({"packageManager": "pnpm@9.15.4"}, [], {}, "lock_required"),
+        ({"packageManager": "yarn@4.5.0"}, [], {}, "lock_required"),
+        ({"packageManager": "pnpm@9.15.4"}, ["pnpm-workspace.yaml"], {}, "lock_required"),
+        ({}, ["pnpm-workspace.yaml"], {}, "layout_unsupported"),
+        ({"packageManager": "npm@10.9.2"}, ["pnpm-workspace.yaml"], {}, "layout_unsupported"),
         ({"packageManager": "npm@10.9.2"}, ["npm-shrinkwrap.json"], {}, "lock_required"),
+        ({}, ["bun.lock"], {}, "lock_required"),
+        ({}, ["bun.lockb"], {}, "lock_required"),
         (
             {"packageManager": "npm@10.9.2"},
             ["package-lock.json", "bun.lock"],
@@ -12314,6 +12320,158 @@ def test_native_node_rejects_symlinked_pnpm_or_yarn_lock(tmp_path: Path, lock_na
         _plan_source_process(repo, **_node_plan_kwargs(repo))
 
 
+@pytest.mark.parametrize("entry_rel", ["src/run.mjs", "server.mjs", "src/main.ts"])
+def test_native_node_unpinned_unlocked_omega_bundle_plans_and_seals(
+    tmp_path: Path, entry_rel: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_UNLOCKED,
+        _node_control,
+        _plan_source_process,
+    )
+
+    source = tmp_path / "source"
+    entry_path = source / entry_rel
+    entry_path.parent.mkdir(parents=True, exist_ok=True)
+    entry_path.write_text("console.log('ready')\n", encoding="utf-8")
+    vendor_dir = source / "vendor"
+    vendor_dir.mkdir(parents=True, exist_ok=True)
+    (vendor_dir / "omega-core-0.0.1.tgz").write_bytes(b"tarball-bytes")
+    (source / ".npmrc").write_text("package-lock=false\n", encoding="utf-8")
+    (source / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "omega-agent",
+                "type": "module",
+                "dependencies": {"@omega/core": "file:vendor/omega-core-0.0.1.tgz"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    command = ["node", entry_rel]
+    planned = _plan_source_process(
+        source, **_node_plan_kwargs(source, run_override=command)
+    )
+    assert planned.build_commands[-1] == _NPM_INSTALL_UNLOCKED
+    assert planned.run_command == command
+    assert _node_control([planned], planned.name)
+
+    authoring = _authoring(tmp_path)
+    interface = (
+        {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "argv"},
+        }
+        if entry_rel == "src/run.mjs"
+        else _NODE_JSON_INTERFACE
+    )
+    runtime_command = (
+        [*command, "{{new_message_content}}"] if entry_rel == "src/run.mjs" else command
+    )
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [],
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": runtime_command,
+                    "interface": interface,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", scenario_count=1),
+        authoring=authoring,
+        output=bundle_dir,
+    )
+    loaded = load_bundle_v2(bundle_dir)
+    assert loaded.metadata["packaging"] == "generated_node"
+    assert _node_control(loaded.processes, loaded.runtime.control_service or "")
+    agent_proc = next(
+        p for p in loaded.processes if p.name == loaded.runtime.control_service
+    )
+    assert agent_proc.build_commands[-1] == _NPM_INSTALL_UNLOCKED
+    sealed_dir = bundle_dir / agent_proc.working_directory
+    assert (sealed_dir / "package.json").is_file()
+    assert (sealed_dir / "vendor" / "omega-core-0.0.1.tgz").is_file()
+    assert (sealed_dir / entry_rel).is_file()
+
+
+def test_native_node_pinned_npm_without_lockfile_uses_pinned_unlocked_install(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_PINNED_UNLOCKED,
+        _node_control,
+        _plan_source_process,
+    )
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "npm@10.9.2"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+    process = _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path))
+    assert process.build_commands[-1] == _NPM_INSTALL_PINNED_UNLOCKED
+    assert process.run_command == ["node", "server.js"]
+    assert _node_control([process], process.name)
+
+    with pytest.raises(BundleAuthorError, match="runtime_node_launcher_mismatch"):
+        _plan_source_process(
+            tmp_path, **_node_plan_kwargs(tmp_path, run_override=["pnpm", "start"])
+        )
+
+
+def test_native_node_unlocked_rejects_dangling_symlink_lockfile_and_excluding_manifest(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text(json.dumps({"name": "app"}), encoding="utf-8")
+    (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+    (source / "package-lock.json").symlink_to(tmp_path / "missing.lock")
+    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+        _plan_source_process(source, **_node_plan_kwargs(source))
+    (source / "package-lock.json").unlink()
+
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [],
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["node", "server.js"],
+                    "context_excludes": ["package.json"],
+                    "interface": _NODE_JSON_INTERFACE,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        (BundleAuthorError, GeneratedRuntimeError), match="context_exclude_required"
+    ):
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto", scenario_count=1),
+            authoring=authoring,
+            output=tmp_path / "bundle-excluded",
+        )
+
+
 def test_native_node_pnpm_workspace_yaml_settings_vs_packages_and_config_deps(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
@@ -12598,6 +12756,7 @@ def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Pat
 
 def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_UNLOCKED,
         _NPM_INSTALL_UNPINNED,
         _PNPM_INSTALL,
         _YARN1_INSTALL,
@@ -12622,6 +12781,7 @@ def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> N
     }
     for argv, expected_flag in [
         (_NPM_INSTALL_UNPINNED, "--ignore-scripts"),
+        (_NPM_INSTALL_UNLOCKED, "--no-package-lock"),
         (_PNPM_INSTALL, "--ignore-pnpmfile"),
         (_YARN1_INSTALL, "--frozen-lockfile"),
         (_YARN_BERRY_INSTALL, "--mode=skip-build"),
@@ -14773,3 +14933,148 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
             ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
             list(ba._PNPM_INSTALL),
         ]
+
+
+@pytest.mark.parametrize(
+    ("health_path_entry", "expected_path"),
+    [
+        ({"health_path": ""}, None),
+        ({}, None),
+        ({"health_path": "   "}, None),
+        ({"health_path": "/health"}, "/health"),
+        ({"health_path": "healthz"}, "/healthz"),
+        ({"health_path": "/"}, "/"),
+    ],
+)
+def test_native_http_agent_respects_optional_health_path(
+    tmp_path: Path,
+    health_path_entry: dict[str, str],
+    expected_path: str | None,
+) -> None:
+    """TH-14692: an HTTP agent without a declared GET readiness path must emit path=None
+    (TCP readiness) instead of silently synthesizing GET /health."""
+    (tmp_path / "server.py").write_text("import os\nport = int(os.environ['PORT'])\n")
+    (tmp_path / "requirements.txt").write_text("\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "server.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+                **health_path_entry,
+            },
+        },
+    )
+    probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert probe.path == expected_path
+
+
+def test_langgraph_graph_adapter_retains_health_readiness_probe(tmp_path: Path) -> None:
+    """ALK's own LangGraph HTTP adapter serves GET /health and must retain path='/health'
+    even though the graph contract leaves interface.health_path empty."""
+    (tmp_path / "graph.py").write_text("graph = object()\n")
+    (tmp_path / "langgraph.json").write_text(json.dumps({"graphs": {"agent": "./graph.py:graph"}}))
+    (tmp_path / "requirements.txt").write_text("\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="callable",
+        contract_runtime={
+            "language": "python",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "path": "",
+                "health_path": "",
+                "include_tools": False,
+            },
+        },
+    )
+    probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert probe.path == "/health"
+
+
+def test_compose_http_agent_without_health_path_emits_tcp_readiness_probe(
+    tmp_path: Path,
+) -> None:
+    """Compose-compiled declared control service with empty health_path emits path=None,
+    while auxiliary tools-api keeps its default /health probe."""
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent" / "server.py").write_text("print('post only')\n")
+    (tmp_path / "agent" / "requirements.txt").write_text("\n")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "agent.py").write_text("print('tools')\n")
+    (tmp_path / "tools" / "requirements.txt").write_text("\n")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build: ./agent\n"
+        "    command: ['python', 'server.py']\n"
+        "    ports: ['8080:8080']\n"
+        "    depends_on: [tools-api]\n"
+        "  tools-api:\n"
+        "    build: ./tools\n"
+        "    command: ['python', 'agent.py']\n"
+        "    ports: ['8081:8081']\n",
+        encoding="utf-8",
+    )
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "compose",
+            "compose_file": "docker-compose.yml",
+            "service": "agent",
+            "command": ["python", "server.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "health_path": "",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+            },
+        },
+    )
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"
+
+
+def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() -> None:
+    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    runtime = {
+        "language": "python", "execution": "native", "command": ["python", "agent.py"],
+        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
+                      "path": "/v1/chat/completions", "health_path": ""},
+    }
+    entrypoints = [
+        {"tool": "get_order", "mode": "service", "service": "tools-api", "endpoint": "orders/get", "method": "POST"},
+    ]
+
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="http", contract_runtime=runtime, tool_entrypoints=entrypoints,
+    )
+
+    assert plan.packaging == "compose"
+    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    assert target_probe.path is None
+    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    assert tools_probe.path == "/health"

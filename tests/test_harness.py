@@ -5962,6 +5962,8 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         "build-environment": set(world_tools.TOOL_NAMES)
         | set(world_tools.SITE_TOOL_NAMES),
         "write-scenarios": set(scenario_tools.TOOL_NAMES),
+        "write-variations": set(scenario_tools.TOOL_NAMES)
+        | {"read_skill", "save_changes", "change_world", "drop_scenarios"},
         "run-scenarios": set(run_tools.TOOL_NAMES),
     }
     # A skill also backticks the names of fields it is telling the model to fill in. Those are
@@ -6008,19 +6010,20 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         if isinstance(one, type) and issubclass(one, BaseModel)
     ]
     # Each skill may name the fields of the models it writes, and no others.
+    write_fields = fields_of(
+        Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
+    )
     stage_fields = {
         "understand-agent": fields_of(AgentContract, ToolSpec, *contract_models),
         "build-environment": fields_of(
             AgentContract, ToolSpec, SubGoal, Scenario, Step, *contract_models
         ),
-        "write-scenarios": fields_of(
-            Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
-        ),
-        "run-scenarios": fields_of(
-            Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
-        ),
+        "write-scenarios": write_fields,
+        "write-variations": write_fields,
+        "run-scenarios": write_fields,
     }
     # The sub-agent a stage briefs is named by its own constant.
+    from fi.alk.harness.scenarios import WRITER
     from fi.alk.harness.simulator_voice import _CALLER_PHONE_KEYS
     from fi.alk.harness.understand import READER
 
@@ -6139,7 +6142,7 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         unknown = {
             name
             for name in mentioned - tools - ignore - stage_fields[stage]
-            if name not in {"route_to_stage", "AskUserQuestion", READER}
+            if name not in {"route_to_stage", "AskUserQuestion", READER, WRITER}
         }
         assert not unknown, (
             f"{stage}/SKILL.md names tools that do not exist: {sorted(unknown)}"

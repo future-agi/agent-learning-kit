@@ -46,6 +46,7 @@ from .trainer import (
     _headers,
     _is_transient_http,
     _is_transient_transport,
+    _label_headers,
     _refuse_stream,
     _root,
     _starting,
@@ -498,6 +499,9 @@ async def async_episode(
     split: str = "train",
     index: int | None = None,
     task: str | None = None,
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -514,7 +518,11 @@ async def async_episode(
     if keepalive_seconds is not None and keepalive_seconds <= 0:
         raise ValueError("keepalive_seconds must be positive or None")
     base = _root(base_url)
-    headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
+    headers = {
+        **_headers(api_key, secret_key),
+        "X-Deployment": environment,
+        **_label_headers(training_run, round, checkpoint),
+    }
     # A transport made here is closed here, after the release; one passed in belongs to the caller.
     owned = (
         HttpxAsyncTransport(create_timeout=create_timeout)

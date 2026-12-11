@@ -1648,11 +1648,6 @@ class HTTPAgentWrapper(AgentWrapper):
             arguments = _select_response_value(item, spec.arguments_path)
             result = _select_response_value(item, spec.result_path)
             key = _select_response_value(item, spec.id_path) if spec.id_path else None
-            error = (
-                _select_response_value(item, spec.error_path)
-                if spec.error_path
-                else False
-            )
             if isinstance(arguments, str):
                 arguments = json.loads(arguments)
             if spec.id_path and (
@@ -1667,12 +1662,17 @@ class HTTPAgentWrapper(AgentWrapper):
                 identities.add(key)
             if spec.id_path and identity in self._observed_event_ids:
                 continue
+            error = _select_optional_error(
+                item,
+                spec.error_path,
+                invalid_path_message="invalid completed tool row",
+                invalid_value_message="invalid completed tool row",
+            )
             if (
                 not isinstance(name, str)
                 or not name.strip()
                 or len(name) > 256
                 or not isinstance(arguments, dict)
-                or type(error) is not bool
             ):
                 raise ValueError("invalid completed tool row")
             result_error = _tool_result_error(result, spec.result_error_path)
@@ -1833,21 +1833,27 @@ class HTTPAgentWrapper(AgentWrapper):
             result = _select_response_value(
                 observation, failure.result_path if failure else spec.result_path
             )
-            error = (
-                True
-                if failure
-                else (
-                    _select_response_value(observation, spec.error_path)
-                    if spec.error_path
-                    else False
-                )
-            )
+            if failure:
+                error = True
+            else:
+                try:
+                    error = _select_optional_error(
+                        observation,
+                        spec.error_path,
+                        invalid_path_message="invalid completed tool data",
+                        invalid_value_message="invalid completed tool data",
+                    )
+                except ValueError as exc:
+                    raise _ResponseFailure(
+                        "tool_events",
+                        self._response_status,
+                        "invalid completed tool data",
+                    ) from exc
             if (
                 not isinstance(name, str)
                 or not name.strip()
                 or len(name) > 256
                 or not isinstance(arguments, dict)
-                or type(error) is not bool
                 or (failure is not None and result is None)
             ):
                 raise _ResponseFailure(
@@ -2126,13 +2132,22 @@ def _decode_json_or_sse(text: str) -> Any:
         )
 
 
-def _tool_result_error(result: Any, path: str) -> bool:
+def _select_optional_error(
+    source: Any,
+    path: str,
+    *,
+    invalid_path_message: str,
+    invalid_value_message: str,
+) -> bool:
+    """Resolve an optional missing, null, boolean, or string error flag."""
     if not path:
         return False
-    current = json.loads(result) if isinstance(result, str) else result
-    json.dumps(current, allow_nan=False)
-    segments = path.removeprefix("$.").split(".")
-    for segment in segments:
+    if path.startswith("$") and not path.startswith("$."):
+        raise ValueError(invalid_path_message)
+    current = source
+    for segment in path.removeprefix("$.").split("."):
+        if not segment:
+            raise ValueError(invalid_path_message)
         if isinstance(current, Mapping):
             if segment not in current:
                 return False
@@ -2141,14 +2156,27 @@ def _tool_result_error(result: Any, path: str) -> bool:
             try:
                 current = current[int(segment)]
             except IndexError as exc:
-                raise ValueError("invalid tool result error path") from exc
+                raise ValueError(invalid_path_message) from exc
         else:
-            raise ValueError("invalid tool result error path")
+            raise ValueError(invalid_path_message)
     if current is None:
         return False
     if type(current) is bool or isinstance(current, str):
         return bool(current)
-    raise ValueError("tool result error must be null, boolean or string")
+    raise ValueError(invalid_value_message)
+
+
+def _tool_result_error(result: Any, path: str) -> bool:
+    if not path:
+        return False
+    current = json.loads(result) if isinstance(result, str) else result
+    json.dumps(current, allow_nan=False)
+    return _select_optional_error(
+        current,
+        path,
+        invalid_path_message="invalid tool result error path",
+        invalid_value_message="tool result error must be null, boolean or string",
+    )
 
 
 def _select_response_value(payload: Any, path: str, *, text: bool = False) -> Any:
