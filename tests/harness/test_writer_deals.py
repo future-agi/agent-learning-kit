@@ -265,18 +265,14 @@ def test_a_plan_too_thin_for_the_count_stops_at_what_it_holds_and_says_so(
     # Only once it cannot vary further, with why, does the suite stop at what it holds.
     why = "the agent has one tool and one kind of caller"
     said = _text(
-        asyncio.run(
-            handlers["aim_for"]({"count": 50, "axes": thin, "cannot_widen": why})
-        )
+        asyncio.run(handlers["aim_for"]({"count": 50, "axes": thin, "cannot_widen": why}))
     )
     line = f"this agent supports about {supports} distinct scenarios; wrote 0 of 50"
     assert line in said and why in said
     record = json.loads(
         (tmp_path / "generic-harness" / "yield.json").read_text(encoding="utf-8")
     )
-    assert (
-        record["supports"]["line"] == line and record["supports"]["cases"] == supports
-    )
+    assert record["supports"]["line"] == line and record["supports"]["cases"] == supports
     assert record["supports"]["why"] == why
     assert supported_count(tmp_path, 50) == supports
 
@@ -335,16 +331,9 @@ def test_a_bad_setting_never_stops_the_kit_importing():
     import subprocess
     import sys
 
-    env = {
-        **os.environ,
-        "ALK_HARNESS_CASES_PER_CELL": "four",
-        "ALK_HARNESS_CASES_PER_WRITER": "0",
-    }
+    env = {**os.environ, "ALK_HARNESS_CASES_PER_CELL": "four", "ALK_HARNESS_CASES_PER_WRITER": "0"}
     ran = subprocess.run(
-        [sys.executable, "-c", "import fi.alk.harness.scenario_tools"],
-        env=env,
-        capture_output=True,
-        text=True,
+        [sys.executable, "-c", "import fi.alk.harness.scenario_tools"], env=env, capture_output=True, text=True
     )
     assert ran.returncode == 0, ran.stderr[-500:]
 
@@ -363,24 +352,16 @@ def _one_round(tmp_path, monkeypatch):
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     assert sorted(deals) == ["d1", "d2"]
     for name, cells in deals.items():
-        said = _text(
-            asyncio.run(handlers["submit_scenario"](_case(f"{name}-0", cells[0], name)))
-        )
+        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"{name}-0", cells[0], name))))
         assert "kept" in said, said
     return handlers, kept, deals
 
 
-def _case(
-    name: str, cell: tuple[str, str], deal: str = "", **more: Any
-) -> dict[str, Any]:
+def _case(name: str, cell: tuple[str, str], deal: str = "", **more: Any) -> dict[str, Any]:
     return {
         "name": name,
         "instruction": "Keep a note.",
-        "coverage": {
-            **{axis: "plain" for axis in CANONICAL_AXES},
-            "task": cell[0],
-            "disposition": cell[1],
-        },
+        "coverage": {**{axis: "plain" for axis in CANONICAL_AXES}, "task": cell[0], "disposition": cell[1]},
         "deal": deal,
         **more,
     }
@@ -390,17 +371,13 @@ def _key(kept: list[Scenario], name: str) -> str:
     return next(one.scenario_key for one in kept if one.name == name)
 
 
-def test_a_deal_never_replaces_another_deal_s_case_by_name_or_key(
-    tmp_path, monkeypatch
-):
+def test_a_deal_never_replaces_another_deal_s_case_by_name_or_key(tmp_path, monkeypatch):
     # Dealing is on only above its threshold; these test a round once one is dealt.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
     handlers, kept, deals = _one_round(tmp_path, monkeypatch)
     theirs = deals["d2"][0]
 
-    by_name = _text(
-        asyncio.run(handlers["submit_scenario"](_case("d2-0", theirs, "d1")))
-    )
+    by_name = _text(asyncio.run(handlers["submit_scenario"](_case("d2-0", theirs, "d1"))))
     by_key = _text(
         asyncio.run(
             handlers["submit_scenario"](
@@ -409,9 +386,7 @@ def test_a_deal_never_replaces_another_deal_s_case_by_name_or_key(
         )
     )
 
-    assert (
-        "not written under deal d1" in by_name and "not written under deal d1" in by_key
-    )
+    assert "not written under deal d1" in by_name and "not written under deal d1" in by_key
     assert {one.name for one in kept} == {"d1-0", "d2-0"}
 
 
@@ -422,27 +397,17 @@ def test_a_deal_moves_its_own_case_only_onto_its_own_cells(tmp_path, monkeypatch
     off = next(cell for cell in deals["d2"] if cell not in deals["d1"])
 
     moved = _text(asyncio.run(handlers["submit_scenario"](_case("d1-0", off, "d1"))))
-    kept_on = _text(
-        asyncio.run(handlers["submit_scenario"](_case("d1-0", deals["d1"][1], "d1")))
-    )
+    kept_on = _text(asyncio.run(handlers["submit_scenario"](_case("d1-0", deals["d1"][1], "d1"))))
 
     assert "is not a cell of deal d1" in moved and "kept" in kept_on
     # Moving its own case frees the cell it left and keeps the deal's count: it still has two to write.
     for index in (0, 2):
-        said = _text(
-            asyncio.run(
-                handlers["submit_scenario"](
-                    _case(f"d1-new-{index}", deals["d1"][index], "d1")
-                )
-            )
-        )
+        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"d1-new-{index}", deals["d1"][index], "d1"))))
         assert "kept" in said, said
     assert sum(1 for one in kept if one.name.startswith("d1-")) == 3
 
 
-def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrote_the_case(
-    tmp_path, monkeypatch
-):
+def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrote_the_case(tmp_path, monkeypatch):
     # Dealing is on only above its threshold; these test a round once one is dealt.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
     handlers, kept, deals = _one_round(tmp_path, monkeypatch)
@@ -464,28 +429,16 @@ def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrot
         asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d1"}))
     )
     plain_drop = _text(asyncio.run(handlers["drop_scenario"]({"name": "d2-0"})))
-    everything = _text(
-        asyncio.run(handlers["drop_scenario"]({"name": "*", "everything": True}))
-    )
-    plain_resubmit = _text(
-        asyncio.run(handlers["submit_scenario"](_case("d2-0", deals["d2"][0])))
-    )
+    everything = _text(asyncio.run(handlers["drop_scenario"]({"name": "*", "everything": True})))
+    plain_resubmit = _text(asyncio.run(handlers["submit_scenario"](_case("d2-0", deals["d2"][0]))))
 
-    assert (
-        "not written under deal d1" in unowned_edit
-        and "not written under deal d1" in unowned_drop
-    )
-    assert (
-        "A round of writers is out" in plain_edit
-        and "A round of writers is out" in plain_drop
-    )
+    assert "not written under deal d1" in unowned_edit and "not written under deal d1" in unowned_drop
+    assert "A round of writers is out" in plain_edit and "A round of writers is out" in plain_drop
     assert "A round of writers is out" in plain_resubmit and "Not dropped" in everything
     assert {one.name for one in kept} == {"d1-0", "d2-0"}
 
     # The deal that wrote it may drop it, and that frees its place.
-    owned = _text(
-        asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d2"}))
-    )
+    owned = _text(asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d2"})))
     assert "dropped" in owned and {one.name for one in kept} == {"d1-0"}
 
     # Once the round ends, whoever dealt it changes the suite freely.
@@ -493,9 +446,7 @@ def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrot
     assert "dropped" in _text(asyncio.run(handlers["drop_scenario"]({"name": "d1-0"})))
 
 
-def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(
-    tmp_path, monkeypatch
-):
+def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 40, _grid(), can_grow=True)
@@ -545,10 +496,7 @@ def test_one_case_suite_deals_single_writer_cleanly(tmp_path, monkeypatch):
     )
     assert len(kept) == 1
 
-
-def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(
-    tmp_path, monkeypatch
-):
+def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(tmp_path, monkeypatch):
     from fi.alk.harness import pre_run
 
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
@@ -558,9 +506,7 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(
     assert "kept" in _text(asyncio.run(handlers["submit_scenario"](first)))
 
     async def never(*_args, **_kwargs):
-        raise AssertionError(
-            "a pre-run conversation was written for a case with a taken name"
-        )
+        raise AssertionError("a pre-run conversation was written for a case with a taken name")
 
     monkeypatch.setattr(pre_run, "written", never)
     again = {
@@ -570,25 +516,11 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(
     }
     said = _text(asyncio.run(handlers["submit_scenario"](again)))
 
-    assert "'Priya Raman' is taken by 'first'" in said and [
-        one.name for one in kept
-    ] == ["first"]
+    assert "'Priya Raman' is taken by 'first'" in said and [one.name for one in kept] == ["first"]
     # The same case resubmitted under its own name keeps its name.
-    assert "kept" in _text(
-        asyncio.run(
-            handlers["submit_scenario"](
-                {**first, "instruction": "Keep a note, please."}
-            )
-        )
-    )
-    checked = _text(
-        asyncio.run(
-            handlers["names_taken"]({"names": ["Priya Raman", "Tomas Herrera"]})
-        )
-    )
-    assert (
-        "Priya Raman: taken by 'first'" in checked and "Tomas Herrera: free" in checked
-    )
+    assert "kept" in _text(asyncio.run(handlers["submit_scenario"]({**first, "instruction": "Keep a note, please."})))
+    checked = _text(asyncio.run(handlers["names_taken"]({"names": ["Priya Raman", "Tomas Herrera"]})))
+    assert "Priya Raman: taken by 'first'" in checked and "Tomas Herrera: free" in checked
 
 
 def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatch):
@@ -598,15 +530,11 @@ def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatc
 
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     for index, cell in enumerate(dealt["d1"]):
-        said = _text(
-            asyncio.run(handlers["submit_scenario"](_case(f"mine-{index}", cell, "d1")))
-        )
+        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"mine-{index}", cell, "d1"))))
         assert "kept" in said, said
     assert len(kept) == len(dealt["d1"])
     assert "Deal d1 is written" in _text(
-        asyncio.run(
-            handlers["submit_scenario"](_case("one-more", dealt["d1"][0], "d1"))
-        )
+        asyncio.run(handlers["submit_scenario"](_case("one-more", dealt["d1"][0], "d1")))
     )
 
 

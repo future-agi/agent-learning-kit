@@ -2381,9 +2381,7 @@ def test_a_build_started_from_the_agents_reading_keeps_its_modality(tmp_path):
     assert load(tmp_path).modality == "chat"
     assert not any("modality" in one for one in load(tmp_path).amendments)
 
-    same, said = set_modality(
-        contract, tmp_path, modality="chat", why="it is a chat agent"
-    )
+    same, said = set_modality(contract, tmp_path, modality="chat", why="it is a chat agent")
     assert not same and "already says chat" in said
 
 
@@ -8081,9 +8079,7 @@ def _run_converse_with_turns(monkeypatch, turns, replies=("Sure, checking.",)):
     return transcript, agent_heard
 
 
-def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(
-    monkeypatch,
-):
+def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(monkeypatch):
     from types import SimpleNamespace
 
     from fi.alk.harness.run.conversation import SIMULATOR_FAILED
@@ -10308,7 +10304,7 @@ def test_an_edit_sends_only_what_changes_and_keeps_the_rest(tmp_path):
             "communication_style": "Direct and concise",
             "initial_message": "Hi, I want a Big Mac.",
             "languages": ["English"],
-        },
+        }
     }
     said = asyncio.run(submit.handler(_delta(**person)))
     assert not said.get("is_error"), said
@@ -13363,10 +13359,7 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(
         ]
 
     # No workers: nothing about them.
-    assert all(
-        "worker:refund" not in text and "worker:order_lookup" not in text
-        for text in descriptions()
-    )
+    assert all("worker:refund" not in text and "worker:order_lookup" not in text for text in descriptions())
     # Undeclared binding defaults to shared (no worker:<id> subject); separate workers get worker:<id>.
     contract.workers = [
         DeclaredWorker(

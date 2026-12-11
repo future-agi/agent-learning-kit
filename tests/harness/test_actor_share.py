@@ -44,30 +44,19 @@ def _environment(root: Path) -> AgentContract:
         CallActorList(
             call_actors=[
                 CallActor.model_validate(
-                    {
-                        "id": "second",
-                        "name": "Rowan",
-                        "role": "someone who takes over",
-                        "channel": "audio_handoff",
-                    }
+                    {"id": "second", "name": "Rowan", "role": "someone who takes over", "channel": "audio_handoff"}
                 )
             ]
         ),
     )
-    contract = AgentContract(
-        agent="notes", real_use_cases=["keep a note"], tools=[ToolSpec(name="put")]
-    )
+    contract = AgentContract(agent="notes", real_use_cases=["keep a note"], tools=[ToolSpec(name="put")])
     contract.modality = "voice"
     return contract
 
 
-def _stage(
-    tmp_path: Path, kept: list[Scenario], wanted: int = 10, **plan: Any
-) -> dict[str, Any]:
+def _stage(tmp_path: Path, kept: list[Scenario], wanted: int = 10, **plan: Any) -> dict[str, Any]:
     contract = _environment(tmp_path)
-    server, _ = scenario_tools(
-        contract, tmp_path, tmp_path, wanted=wanted, can_save=False, start_from=kept
-    )
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=wanted, can_save=False, start_from=kept)
     tools = {one.name: one.handler for one in server.tools}
     asyncio.run(
         tools["aim_for"](
@@ -94,9 +83,7 @@ def _submit(tools: dict[str, Any], name: str, with_actor: bool) -> str:
 
 
 def _written(count: int, with_actor: bool) -> list[Scenario]:
-    return [
-        Scenario(name=f"s{n}", actors=ACTOR if with_actor else []) for n in range(count)
-    ]
+    return [Scenario(name=f"s{n}", actors=ACTOR if with_actor else []) for n in range(count)]
 
 
 @pytest.fixture(autouse=True)
@@ -105,25 +92,19 @@ def _no_job(monkeypatch):
 
 
 def test_all_lets_every_scenario_carry_an_actor_and_refuses_nothing(tmp_path):
-    tools = _stage(
-        tmp_path, _written(9, with_actor=True), actor_share={"min": 1, "max": 1}
-    )
+    tools = _stage(tmp_path, _written(9, with_actor=True), actor_share={"min": 1, "max": 1})
     assert SHARE_REFUSAL not in _submit(tools, "s9", with_actor=True)
     assert SHARE_REFUSAL not in _submit(tools, "alone", with_actor=False)
 
 
 def test_none_needs_no_actor_and_refuses_nothing(tmp_path):
-    tools = _stage(
-        tmp_path, _written(9, with_actor=False), actor_share={"min": 0, "max": 0}
-    )
+    tools = _stage(tmp_path, _written(9, with_actor=False), actor_share={"min": 0, "max": 0})
     assert SHARE_REFUSAL not in _submit(tools, "s9", with_actor=False)
     assert SHARE_REFUSAL not in _submit(tools, "with-one", with_actor=True)
 
 
 def test_a_range_from_the_request_refuses_nothing(tmp_path):
-    tools = _stage(
-        tmp_path, _written(9, with_actor=False), actor_share={"min": 0.5, "max": 0.6}
-    )
+    tools = _stage(tmp_path, _written(9, with_actor=False), actor_share={"min": 0.5, "max": 0.6})
     assert SHARE_REFUSAL not in _submit(tools, "s9", with_actor=False)
 
 
@@ -152,13 +133,7 @@ def test_the_share_a_request_set_holds_in_a_later_session(tmp_path):
     aim = next(one.handler for one in first.tools if one.name == "aim_for")
     asyncio.run(aim({"count": 10, "actor_share": {"min": 0, "max": 0}}))
     assert load_actors(tmp_path).actor_share == ActorShare(min=0, max=0)
-    server, _ = scenario_tools(
-        contract,
-        tmp_path,
-        tmp_path,
-        wanted=10,
-        start_from=_written(9, with_actor=False),
-    )
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=10, start_from=_written(9, with_actor=False))
     tools = {one.name: one.handler for one in server.tools}
     assert SHARE_REFUSAL not in _submit(tools, "s9", with_actor=False)
 
@@ -217,29 +192,20 @@ def _with_an_approver(root: Path) -> None:
     from fi.alk.harness.actors import Actor
 
     listing = load_actors(root)
-    approver = Actor(
-        id="lead",
-        name="Morgan Hale",
-        role="the lead who approves",
-        permitted_actions=["approval.put"],
-    )
-    save_actors(
-        root, listing.model_copy(update={"actors": [*listing.actors, approver]})
-    )
+    approver = Actor(id="lead", name="Morgan Hale", role="the lead who approves", permitted_actions=["approval.put"])
+    save_actors(root, listing.model_copy(update={"actors": [*listing.actors, approver]}))
 
 
-def test_the_plan_spreads_actor_scenarios_across_every_kind_the_environment_supports(
-    tmp_path,
-):
+
+
+
+
+def test_the_plan_spreads_actor_scenarios_across_every_kind_the_environment_supports(tmp_path):
     contract = _environment(tmp_path)
     _with_an_approver(tmp_path)
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_save=False)
     tools = {one.name: one.handler for one in server.tools}
-    aim = {
-        "count": 40,
-        "axes": {axis: ["plain"] for axis in CANONICAL_AXES},
-        "actor_share": {"min": 0.5, "max": 0.5},
-    }
+    aim = {"count": 40, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}, "actor_share": {"min": 0.5, "max": 0.5}}
     said = asyncio.run(tools["aim_for"](aim))["content"][0]["text"]
     assert "no one kind on more than 50% of them" in said
     assert "an actor who speaks (second)" in said

@@ -3257,7 +3257,9 @@ def _reads_name_in_body(
 
     def _bound_args(args: ast.arguments) -> set[str]:
         bound = {
-            a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs) if a.arg
+            a.arg
+            for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            if a.arg
         }
         if args.vararg and args.vararg.arg:
             bound.add(args.vararg.arg)
@@ -3340,12 +3342,9 @@ def _setup_code_string_literals(setup_code: str) -> tuple[str, ...]:
         return ()
     docstrings: set[int] = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(
-                node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-            )
-            and node.body
-        ):
+        if isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ) and node.body:
             first = node.body[0]
             if (
                 isinstance(first, ast.Expr)
@@ -3527,7 +3526,10 @@ def _url_verifier_spec_problems(spec: Mapping[str, Any], spec_name: str) -> list
         )
     if "match" in spec and spec.get("match") is not None:
         raw_match = spec.get("match")
-        if not isinstance(raw_match, str) or raw_match not in _URL_VERIFIER_MATCH_MODES:
+        if (
+            not isinstance(raw_match, str)
+            or raw_match not in _URL_VERIFIER_MATCH_MODES
+        ):
             problems.append(
                 f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
                 f"has invalid `match` {raw_match!r}; expected 'final' or 'visited'"
@@ -3597,7 +3599,9 @@ def _surface_scenario_problems(
             pass
 
     declared_site_hosts = frozenset(
-        h for h in (*(_bare_host(x) for x in site_hosts if x), *extra_site_hosts) if h
+        h
+        for h in (*(_bare_host(x) for x in site_hosts if x), *extra_site_hosts)
+        if h
     )
     declared_live_hosts = frozenset(
         h for h in (_bare_host(x) for x in live_hosts if x) if h
@@ -3811,9 +3815,9 @@ def _surface_scenario_problems(
                 )
         from .public_material import SECRET_CONTENT_PATTERNS
 
-        scenario_blob = json.dumps(
-            scenario.model_dump(mode="json"), ensure_ascii=False
-        ).encode("utf-8", errors="ignore")
+        scenario_blob = json.dumps(scenario.model_dump(mode="json"), ensure_ascii=False).encode(
+            "utf-8", errors="ignore"
+        )
         if any(pattern.search(scenario_blob) for pattern in SECRET_CONTENT_PATTERNS):
             problems.append(
                 "scenario_secret_pattern: scenario text or negative_controls contains a "
@@ -4470,14 +4474,12 @@ def rule_coverage_problems(
     untestable_ids = {
         str(entry.get("rule_id") or "").strip()
         for entry in entries
-        if str(entry.get("reason") or "").strip()
-        and str(entry.get("rule_id") or "").strip()
+        if str(entry.get("reason") or "").strip() and str(entry.get("rule_id") or "").strip()
     }
     untestable_texts = {
         str(entry.get("rule") or "").strip().casefold()
         for entry in entries
-        if str(entry.get("reason") or "").strip()
-        and str(entry.get("rule") or "").strip()
+        if str(entry.get("reason") or "").strip() and str(entry.get("rule") or "").strip()
     }
 
     def _is_untestable(rule_or_ref: str) -> bool:
@@ -4502,9 +4504,7 @@ def rule_coverage_problems(
         if _is_untestable(rule):
             continue
         rid = rule_id(rule)
-        covering = [
-            sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)
-        ]
+        covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
         if not covering:
             problems.append(
                 f"edited/added rule {rid} ({rule}) has no sub-goal covering it; "
@@ -4527,7 +4527,11 @@ def worker_without_task_problem(
     names = [str(one).strip() for one in sub_goals if str(one).strip()]
     if not names:
         return ""
-    worker_names = {sg.name for sg in catalogue.sub_goals if getattr(sg, "worker", "")}
+    worker_names = {
+        sg.name
+        for sg in catalogue.sub_goals
+        if getattr(sg, "worker", "")
+    }
     if not any(sg in worker_names for sg in names):
         return ""
     return task_sub_goal_problem(name, names, catalogue, prefix="Not kept. ")
@@ -5170,9 +5174,7 @@ def scenario_tools(
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
         if sub_goal.covers_rules:
-            normalized_rules, rules_err = normalize_covers_rules(
-                contract, sub_goal.covers_rules
-            )
+            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
             if rules_err:
                 return _err(rules_err)
             sub_goal.covers_rules = normalized_rules
@@ -5931,8 +5933,7 @@ def scenario_tools(
                 kept=kept,
                 simulator_prompt=simulator_prompt,
                 hard_constraints=contract.hard_constraints,
-                allow_empty_solution=tool_free_target
-                or (
+                allow_empty_solution=tool_free_target or (
                     reviewed is not None
                     and SOURCE_FIXTURE in (args.get("fixture") or {})
                     and bool(args.get("sub_goals"))
@@ -6637,18 +6638,12 @@ def scenario_tools(
                 for e in untestable
                 if str(e.get("reason") or "").strip()
             }
-            testable_edited = [
-                r for r in edited_rules if rule_id(r) not in untestable_ids
-            ]
+            testable_edited = [r for r in edited_rules if rule_id(r) not in untestable_ids]
             if testable_edited:
                 summary_parts = []
                 for rule in testable_edited:
                     rid = rule_id(rule)
-                    covering = [
-                        sg.name
-                        for sg in catalogue.sub_goals
-                        if sub_goal_covers_rule(sg, rule)
-                    ]
+                    covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
                     summary_parts.append(
                         f"{rid} ({', '.join(covering) if covering else 'no covering sub-goal'})"
                     )
@@ -6967,13 +6962,9 @@ def scenario_tools(
                 "use cases written: "
                 + ", ".join(f"{name} ({n})" for name, n in by_worker.most_common(12))
             )
-        rule_gaps = rule_coverage_problems(
-            kept, catalogue, contract, load_untestable_rules(world_root)
-        )
+        rule_gaps = rule_coverage_problems(kept, catalogue, contract, load_untestable_rules(world_root))
         if rule_gaps:
-            lines.append(
-                "edited/added rule coverage still missing: " + "; ".join(rule_gaps)
-            )
+            lines.append("edited/added rule coverage still missing: " + "; ".join(rule_gaps))
         return _ok("\n".join(lines))
 
     @tool(
@@ -7193,9 +7184,7 @@ def scenario_tools(
             noted.extend(suite_diversity)
             diversity = controls_off_their_case(written, kept, world_root)
         else:
-            diversity = (
-                controls_off_their_case(written, kept, world_root) + suite_diversity
-            )
+            diversity = controls_off_their_case(written, kept, world_root) + suite_diversity
         if settled:
             noted.append(
                 f"{settled} scenarios had a keyword rewritten: one spelling per word across the "

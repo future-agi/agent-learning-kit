@@ -379,9 +379,7 @@ def provision_tools(
         if problems:
             return _err(f"{one.name} not added:\n  - " + "\n  - ".join(problems))
         if one.covers_rules:
-            normalized_rules, rules_err = normalize_covers_rules(
-                contract, one.covers_rules
-            )
+            normalized_rules, rules_err = normalize_covers_rules(contract, one.covers_rules)
             if rules_err:
                 return _err(rules_err)
             one.covers_rules = normalized_rules

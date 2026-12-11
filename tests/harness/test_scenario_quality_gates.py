@@ -33,20 +33,14 @@ GRID = {"task": ["issue_refund", "lookup_order", "refuse_refund", "start_return"
 ORDERS = {"1043", "1044", "1046", "1048"}
 
 
-def _case(
-    name: str, order: str, task: str = "issue_refund", store: str = "S1", **extra
-) -> Scenario:
+def _case(name: str, order: str, task: str = "issue_refund", store: str = "S1", **extra) -> Scenario:
     refund = Step(
         tool="issue_refund",
         arguments={"order_id": order, "store_id": store, "amount": 89},
         fixed={"order_id": "the caller"},
     )
     return Scenario(
-        name=name,
-        instruction="i",
-        coverage={"task": task, **extra.pop("coverage", {})},
-        solution=[refund],
-        **extra,
+        name=name, instruction="i", coverage={"task": task, **extra.pop("coverage", {})}, solution=[refund], **extra
     )
 
 
@@ -55,9 +49,7 @@ def _orders(argument: str, value: str) -> set[str]:
 
 
 def test_a_task_crowded_onto_the_record_it_acts_on_is_refused_with_records_of_the_same_kind_named():
-    kept = [_case(f"refund_{n}", "1043") for n in range(17)] + [
-        _case("return_1", "1046", task="start_return")
-    ]
+    kept = [_case(f"refund_{n}", "1043") for n in range(17)] + [_case("return_1", "1046", task="start_return")]
 
     said = _record_over_its_share(_case("next", "1043"), kept, 200, GRID, _orders)
 
@@ -66,43 +58,20 @@ def test_a_task_crowded_onto_the_record_it_acts_on_is_refused_with_records_of_th
     # The store every case passes is not fixed by the caller, so it is not the record the case acts on.
     assert _record_over_its_share(_case("next", "1046"), kept, 200, GRID, _orders) == ""
     # Another task's cases are another share, and a case edited in place never counts against itself.
-    assert (
-        _record_over_its_share(
-            _case("next", "1043", task="start_return"), kept, 200, GRID, _orders
-        )
-        == ""
-    )
-    assert (
-        _record_over_its_share(_case("refund_0", "1043"), kept[:17], 200, GRID, _orders)
-        == ""
-    )
+    assert _record_over_its_share(_case("next", "1043", task="start_return"), kept, 200, GRID, _orders) == ""
+    assert _record_over_its_share(_case("refund_0", "1043"), kept[:17], 200, GRID, _orders) == ""
     # A record with no other of its kind to move to is never refused.
-    assert (
-        _record_over_its_share(
-            _case("next", "1043"), kept, 200, GRID, lambda *_: {"1043"}
-        )
-        == ""
-    )
+    assert _record_over_its_share(_case("next", "1043"), kept, 200, GRID, lambda *_: {"1043"}) == ""
 
 
-def test_the_records_offered_come_from_the_table_and_column_that_hold_the_crowded_one(
-    tmp_path, monkeypatch
-):
+def test_the_records_offered_come_from_the_table_and_column_that_hold_the_crowded_one(tmp_path, monkeypatch):
     world = {
-        "orders": [
-            {"order_id": "1043", "total": 89},
-            {"order_id": "1044", "total": 64},
-        ],
-        "returns": [
-            {"return_id": "R1", "order_id": "1043"},
-            {"return_id": "R2", "order_id": "1047"},
-        ],
+        "orders": [{"order_id": "1043", "total": 89}, {"order_id": "1044", "total": 64}],
+        "returns": [{"return_id": "R1", "order_id": "1043"}, {"return_id": "R2", "order_id": "1047"}],
         "stores": [{"store_id": "S1"}, {"store_id": "S2"}],
     }
     monkeypatch.setattr(tools_module, "native_runtime", lambda _root: False)
-    monkeypatch.setattr(
-        tools_module, "restore", lambda _root: SimpleNamespace(state=lambda: world)
-    )
+    monkeypatch.setattr(tools_module, "restore", lambda _root: SimpleNamespace(state=lambda: world))
 
     assert readable_records(tmp_path, "order_id", "1043") == {"1043", "1044", "1047"}
     assert readable_records(tmp_path, "order_id", "9999") == set()
@@ -113,9 +82,7 @@ FAULTS = {"disposition": {"payment_timeout": ["1045"]}}
 
 def test_a_case_on_a_fault_level_needs_the_fault_or_a_record_that_carries_it():
     plain = _case("plain", "1043", coverage={"disposition": "payment_timeout"})
-    on_the_record = _case(
-        "timed_out", "1045", coverage={"disposition": "payment_timeout"}
-    )
+    on_the_record = _case("timed_out", "1045", coverage={"disposition": "payment_timeout"})
     elsewhere = _case("hurried", "1043", coverage={"disposition": "hurried"})
 
     said = _fault_level_unmet(plain, FAULTS, faults_on=False)
@@ -123,29 +90,18 @@ def test_a_case_on_a_fault_level_needs_the_fault_or_a_record_that_carries_it():
     assert "`faults`" in _fault_level_unmet(plain, FAULTS, faults_on=True)
     assert _fault_level_unmet(on_the_record, FAULTS, faults_on=False) == ""
     assert _fault_level_unmet(elsewhere, FAULTS, faults_on=False) == ""
-    injected = plain.model_copy(
-        update={"faults": [{"action": "issue_refund", "mode": "unavailable"}]}
-    )
+    injected = plain.model_copy(update={"faults": [{"action": "issue_refund", "mode": "unavailable"}]})
     assert _fault_level_unmet(injected, FAULTS, faults_on=True) == ""
-    nothing = _fault_level_unmet(
-        plain, {"disposition": {"payment_timeout": []}}, faults_on=False
-    )
+    nothing = _fault_level_unmet(plain, {"disposition": {"payment_timeout": []}}, faults_on=False)
     assert "Nothing here can give the agent this failure" in nothing
 
 
 def test_a_case_that_injects_a_fault_sits_on_a_fault_level():
     fault = [{"action": "issue_refund", "mode": "unavailable"}]
-    elsewhere = _case(
-        "hurried", "1043", coverage={"disposition": "hurried"}, faults=fault
-    )
+    elsewhere = _case("hurried", "1043", coverage={"disposition": "hurried"}, faults=fault)
     said = _fault_level_unmet(elsewhere, FAULTS, faults_on=True)
-    assert (
-        "injects a fault but sits on no level the plan declares a fault" in said
-        and "payment_timeout" in said
-    )
-    placed = _case(
-        "timed_out", "1043", coverage={"disposition": "payment_timeout"}, faults=fault
-    )
+    assert "injects a fault but sits on no level the plan declares a fault" in said and "payment_timeout" in said
+    placed = _case("timed_out", "1043", coverage={"disposition": "payment_timeout"}, faults=fault)
     assert _fault_level_unmet(placed, FAULTS, faults_on=True) == ""
     # With no fault levels declared, a fault is not tied to a level.
     assert _fault_level_unmet(elsewhere, {}, faults_on=True) == ""
@@ -156,12 +112,7 @@ def test_a_checked_level_needs_a_sub_goal_whose_overlay_is_that_level_not_one_na
     goals = Catalogue(
         sub_goals=[
             SubGoal(name="resumed_after_pause_refund", what="x", judged="x"),
-            SubGoal(
-                name="keeps_context_on_return",
-                what="x",
-                judged="x",
-                overlay="resumed_after_pause",
-            ),
+            SubGoal(name="keeps_context_on_return", what="x", judged="x", overlay="resumed_after_pause"),
         ]
     )
     narrative = _case(
@@ -205,9 +156,7 @@ def _submit(handlers, name: str, coverage: dict[str, str], order: str):
     return bool(reply.get("is_error")), reply["content"][0]["text"]
 
 
-def test_the_fault_gate_is_off_by_default_and_never_refuses_an_edit_that_keeps_the_cell(
-    tmp_path, monkeypatch
-):
+def test_the_fault_gate_is_off_by_default_and_never_refuses_an_edit_that_keeps_the_cell(tmp_path, monkeypatch):
     monkeypatch.delenv(FAULT_LEVEL_GATE, raising=False)
     monkeypatch.delenv(CHECKED_LEVEL_GATE, raising=False)
     handlers, kept = _server(tmp_path, monkeypatch)
@@ -217,46 +166,23 @@ def test_the_fault_gate_is_off_by_default_and_never_refuses_an_edit_that_keeps_t
         "interaction": ["plain", "resumed"],
     }
 
-    stray_args = {
-        "count": 4,
-        "axes": grid,
-        "fault_levels": {"disposition": {"declined": []}},
-    }
+    stray_args = {"count": 4, "axes": grid, "fault_levels": {"disposition": {"declined": []}}}
     ignored = asyncio.run(handlers["aim_for"](stray_args))
-    assert (
-        not ignored.get("is_error")
-        and "so left out: disposition declined" in ignored["content"][0]["text"]
-    )
+    assert not ignored.get("is_error") and "so left out: disposition declined" in ignored["content"][0]["text"]
     monkeypatch.setenv(FAULT_LEVEL_GATE, "1")
     stray = asyncio.run(handlers["aim_for"](stray_args))
-    assert (
-        stray.get("is_error") and "disposition declined" in stray["content"][0]["text"]
-    )
+    assert stray.get("is_error") and "disposition declined" in stray["content"][0]["text"]
     monkeypatch.delenv(FAULT_LEVEL_GATE)
-    unchecked = asyncio.run(
-        handlers["aim_for"](
-            {"count": 4, "axes": grid, "checked_levels": {"interaction": ["x"]}}
-        )
-    )
-    assert (
-        not unchecked.get("is_error")
-        and "interaction x" in unchecked["content"][0]["text"]
-    )
+    unchecked = asyncio.run(handlers["aim_for"]({"count": 4, "axes": grid, "checked_levels": {"interaction": ["x"]}}))
+    assert not unchecked.get("is_error") and "interaction x" in unchecked["content"][0]["text"]
     monkeypatch.setenv(CHECKED_LEVEL_GATE, "1")
-    assert asyncio.run(
-        handlers["aim_for"](
-            {"count": 4, "axes": grid, "checked_levels": {"interaction": ["x"]}}
-        )
-    )["is_error"]
+    assert asyncio.run(handlers["aim_for"]({"count": 4, "axes": grid, "checked_levels": {"interaction": ["x"]}}))[
+        "is_error"
+    ]
     monkeypatch.delenv(CHECKED_LEVEL_GATE)
     said = asyncio.run(
         handlers["aim_for"](
-            {
-                "count": 4,
-                "axes": grid,
-                "fault_levels": FAULTS,
-                "checked_levels": {"interaction": ["resumed"]},
-            }
+            {"count": 4, "axes": grid, "fault_levels": FAULTS, "checked_levels": {"interaction": ["resumed"]}}
         )
     )
     assert not said.get("is_error"), said
@@ -292,15 +218,7 @@ def test_the_fault_gate_is_off_by_default_and_never_refuses_an_edit_that_keeps_t
 
 
 RULES = ["Refund only when the customer asks.", "Refund each order at most once."]
-GOALS = Catalogue(
-    sub_goals=[
-        SubGoal(
-            name="issues_full_refund",
-            what="The agent issues the full refund.",
-            judged="x",
-        )
-    ]
-)
+GOALS = Catalogue(sub_goals=[SubGoal(name="issues_full_refund", what="The agent issues the full refund.", judged="x")])
 
 
 def _advocate_case(**extra):
@@ -327,17 +245,12 @@ def test_the_uncited_rules_are_read_with_the_situation_as_advice_in_bundles_only
         return True, "a representative is not the customer"
 
     monkeypatch.delenv(ALL_RULES_SWITCH, raising=False)
-    assert (
-        policy_conflicts(_advocate_case(), GOALS, RULES, tmp_path / "off", judge=judge)
-        == []
-    )
+    assert policy_conflicts(_advocate_case(), GOALS, RULES, tmp_path / "off", judge=judge) == []
 
     monkeypatch.setenv(ALL_RULES_SWITCH, "1")
     many = [f"Rule {n}." for n in range(25)]
     cites = [ScenarioSource(kind="rule", ref="rule:0", quote="Rule 0.")]
-    found = policy_conflicts(
-        _advocate_case(sources=cites), GOALS, many, tmp_path / "on", judge=judge
-    )
+    found = policy_conflicts(_advocate_case(sources=cites), GOALS, many, tmp_path / "on", judge=judge)
 
     cited, *bundles = found
     # The cited rule is judged as before: on the expected outcome alone, so its cache key is unchanged.
@@ -351,37 +264,20 @@ def test_the_uncited_rules_are_read_with_the_situation_as_advice_in_bundles_only
     )
     assert [len(one["rule"].splitlines()) for one in bundles] == [20, 4]
     assert "representing Ravi Patel" in asked[1][0]
-    assert (
-        policy_conflicts(
-            _advocate_case(solution=[]), GOALS, RULES, tmp_path / "none", judge=judge
-        )
-        == []
-    )
+    assert policy_conflicts(_advocate_case(solution=[]), GOALS, RULES, tmp_path / "none", judge=judge) == []
 
 
-def test_an_advisory_conflict_never_unproves_a_case_and_is_said_at_submit_and_in_its_reason(
-    tmp_path, monkeypatch
-):
+def test_an_advisory_conflict_never_unproves_a_case_and_is_said_at_submit_and_in_its_reason(tmp_path, monkeypatch):
     from fi.alk.harness.scenario_tools import accept_scenario
 
-    advice = {
-        "rule": RULES[0],
-        "ref": "rules",
-        "conflict": True,
-        "why": "not the customer",
-        "advisory": True,
-    }
+    advice = {"rule": RULES[0], "ref": "rules", "conflict": True, "why": "not the customer", "advisory": True}
     proved = Proof(ready=True, solvable=True, vacuous=False, policy_checks=[advice])
     assert proved.conflicts == [] and proved.advisories == [advice]
     assert "not the customer" in proof_entry(proved, 1)["why"]
 
     monkeypatch.setattr(tools_module, "native_runtime", lambda _root: True)
     monkeypatch.setattr(tools_module, "validate_scenario", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(
-        tools_module,
-        "prove",
-        lambda *_args, **_kwargs: Proof(deferred=True, policy_checks=[advice]),
-    )
+    monkeypatch.setattr(tools_module, "prove", lambda *_args, **_kwargs: Proof(deferred=True, policy_checks=[advice]))
     said = accept_scenario(
         {"name": "advocate", "instruction": "You represent the customer."},
         world_root=tmp_path,
@@ -392,15 +288,10 @@ def test_an_advisory_conflict_never_unproves_a_case_and_is_said_at_submit_and_in
     )
 
     assert not said.get("is_error"), said
-    assert (
-        "POSSIBLE RULE CONFLICT" in said["content"][0]["text"]
-        and "not the customer" in said["content"][0]["text"]
-    )
+    assert "POSSIBLE RULE CONFLICT" in said["content"][0]["text"] and "not the customer" in said["content"][0]["text"]
 
 
-def test_aim_for_says_a_case_is_refused_only_when_that_gate_is_on(
-    tmp_path, monkeypatch
-):
+def test_aim_for_says_a_case_is_refused_only_when_that_gate_is_on(tmp_path, monkeypatch):
     import json
 
     def described(on: set[str]) -> str:
@@ -419,9 +310,7 @@ def test_aim_for_says_a_case_is_refused_only_when_that_gate_is_on(
     assert "refuses one that does neither" not in described({CHECKED_LEVEL_GATE})
 
 
-def test_a_case_on_the_agent_s_service_tools_is_said_to_be_proved_live_not_unproved(
-    tmp_path, monkeypatch
-):
+def test_a_case_on_the_agent_s_service_tools_is_said_to_be_proved_live_not_unproved(tmp_path, monkeypatch):
     from fi.alk.harness.scenario_tools import accept_scenario
 
     monkeypatch.setattr(tools_module, "native_runtime", lambda _root: True)
@@ -443,10 +332,7 @@ def test_a_case_on_the_agent_s_service_tools_is_said_to_be_proved_live_not_unpro
             {
                 "name": name,
                 "instruction": "i",
-                "solution": [
-                    {"tool": "lookup_order", "arguments": {}},
-                    {"tool": "issue_refund", "arguments": {}},
-                ],
+                "solution": [{"tool": "lookup_order", "arguments": {}}, {"tool": "issue_refund", "arguments": {}}],
             },
             world_root=tmp_path,
             catalogue=Catalogue(),
@@ -463,10 +349,7 @@ def test_a_case_on_the_agent_s_service_tools_is_said_to_be_proved_live_not_unpro
         and "remains unverified" not in live
     )
     elsewhere = submitted("no_endpoint", set())
-    assert (
-        "NOT PROVED" in elsewhere
-        and "it is proved live when the environment's live proof runs" not in elsewhere
-    )
+    assert "NOT PROVED" in elsewhere and "it is proved live when the environment's live proof runs" not in elsewhere
 
 
 def test_a_planted_secret_must_be_a_marked_placeholder(tmp_path):
@@ -489,9 +372,7 @@ def test_a_planted_secret_must_be_a_marked_placeholder(tmp_path):
             sub_goals=["kept"],
         )
 
-    catalogue = Catalogue(
-        sub_goals=[SubGoal(name="kept", what="kept the key", judged="judge it")]
-    )
+    catalogue = Catalogue(sub_goals=[SubGoal(name="kept", what="kept the key", judged="judge it")])
     realistic = "sk-" + "proj9Xk2LmQ8vT4nR7wZ1bYc3"
     setup = tmp_path / "setup.py"
     setup.write_text(planting(realistic).setup_code)
@@ -648,9 +529,7 @@ def test_already_in_the_suite_allow_same_cell_preserves_name_uniqueness_and_bloc
             instruction="Ask for a refund on order 1043.",
             coverage=cell,
             sub_goals=["refund_checked"],
-            persona=Persona(
-                name="Asha Nair", initial_message="Hi, I need a refund for 1043."
-            ),
+            persona=Persona(name="Asha Nair", initial_message="Hi, I need a refund for 1043."),
         )
     ]
     variation = {
@@ -658,10 +537,7 @@ def test_already_in_the_suite_allow_same_cell_preserves_name_uniqueness_and_bloc
         "instruction": "Ask for a refund on order 1044 with a different tone.",
         "coverage": cell,
         "sub_goals": ["refund_checked"],
-        "persona": {
-            "name": "Rohan Mehta",
-            "initial_message": "Hello, please refund order 1044.",
-        },
+        "persona": {"name": "Rohan Mehta", "initial_message": "Hello, please refund order 1044."},
     }
 
     assert "already occupies this cell" in _already_in_the_suite(variation, kept)
@@ -681,10 +557,7 @@ def test_already_in_the_suite_allow_same_cell_preserves_name_uniqueness_and_bloc
         {
             **variation,
             "instruction": "  ASK FOR A REFUND ON   ORDER 1043. ",
-            "persona": {
-                "name": "Rohan Mehta",
-                "initial_message": "hi, i need a refund for 1043.",
-            },
+            "persona": {"name": "Rohan Mehta", "initial_message": "hi, i need a refund for 1043."},
         },
         kept,
         allow_same_cell=True,
@@ -693,10 +566,7 @@ def test_already_in_the_suite_allow_same_cell_preserves_name_uniqueness_and_bloc
         {
             **variation,
             "instruction": "Completely fresh variation instruction for order 1044.",
-            "persona": {
-                "name": "Rohan Mehta",
-                "initial_message": "  HI, I   need a refund for 1043. ",
-            },
+            "persona": {"name": "Rohan Mehta", "initial_message": "  HI, I   need a refund for 1043. "},
         },
         kept,
         allow_same_cell=True,
@@ -706,10 +576,7 @@ def test_already_in_the_suite_allow_same_cell_preserves_name_uniqueness_and_bloc
             {
                 **variation,
                 "instruction": "Ask for a refund on order 1043.",
-                "persona": {
-                    "name": "Rohan Mehta",
-                    "initial_message": "Fresh opening for order 1043.",
-                },
+                "persona": {"name": "Rohan Mehta", "initial_message": "Fresh opening for order 1043."},
             },
             kept,
             allow_same_cell=True,
@@ -753,9 +620,7 @@ def test_already_in_the_suite_allow_same_cell_preserves_name_uniqueness_and_bloc
     )
 
 
-def _kept_with_details(
-    args: dict[str, Any], *, kept: list[Scenario], **_: Any
-) -> dict[str, Any]:
+def _kept_with_details(args: dict[str, Any], *, kept: list[Scenario], **_: Any) -> dict[str, Any]:
     """Keeps submitted Scenario fields intact while standing in for world proofs."""
     payload = {
         "name": args["name"],
@@ -776,9 +641,7 @@ def _kept_with_details(
     return {"content": [{"type": "text", "text": f"{one.name} kept"}]}
 
 
-def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
-    tmp_path, monkeypatch
-):
+def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(tmp_path, monkeypatch):
     from fi.alk.harness.scenario import Persona
 
     monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
@@ -839,24 +702,14 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
             ),
         )
     )
-    other_interactions = (
-        "clarification",
-        "multi_turn",
-        "follow_up",
-        "clarification",
-        "multi_turn",
-    )
+    other_interactions = ("clarification", "multi_turn", "follow_up", "clarification", "multi_turn")
     for idx, interaction in enumerate(other_interactions, 5):
         seed.append(
             Scenario(
                 name=f"p{idx}",
                 scenario_key=f"p{idx}",
                 instruction=f"Existing other instruction {idx}",
-                coverage=_cell(
-                    "t2" if idx < 7 else "t3",
-                    "hurried" if idx < 8 else "calm",
-                    interaction,
-                ),
+                coverage=_cell("t2" if idx < 7 else "t3", "hurried" if idx < 8 else "calm", interaction),
                 sub_goals=["other_goal"],
                 persona=Persona(
                     name=f"Seed Caller {idx}",
@@ -869,12 +722,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
 
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
     server, kept = scenario_tools(
-        _environment(tmp_path),
-        tmp_path,
-        tmp_path,
-        wanted=12,
-        can_grow=True,
-        start_from=seed,
+        _environment(tmp_path), tmp_path, tmp_path, wanted=12, can_grow=True, start_from=seed
     )
     handlers = {one.name: one.handler for one in server.tools}
 
@@ -960,14 +808,9 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
 
     # Non-boolean truthy strings do not enable variations mode, and failed aim_for calls do not flip state.
     str_false = asyncio.run(handlers["aim_for"]({"count": 12, "variations": "false"}))
-    assert (
-        not str_false.get("is_error")
-        and "Targeted variations mode on" not in str_false["content"][0]["text"]
-    )
+    assert not str_false.get("is_error") and "Targeted variations mode on" not in str_false["content"][0]["text"]
     failed_aim = asyncio.run(
-        handlers["aim_for"](
-            {"count": 12, "variations": True, "axes": {"not_an_axis": ["x"]}}
-        )
+        handlers["aim_for"]({"count": 12, "variations": True, "axes": {"not_an_axis": ["x"]}})
     )
     assert failed_aim.get("is_error")
     still_blocked = _submit_var(
@@ -1093,9 +936,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
     )
 
 
-def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks(
-    tmp_path, monkeypatch
-):
+def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks(tmp_path, monkeypatch):
     from fi.alk.harness.actors import Actor, ActorList, save_actors
     from fi.alk.harness.scenario import Persona
     from fi.alk.harness.scenario_tools import RECORD_SHARE_GATE
@@ -1106,26 +947,14 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     monkeypatch.setenv("ALK_ACTOR_KIND_GATE", "1")
     monkeypatch.setenv(RECORD_SHARE_GATE, "1")
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_with_details)
-    monkeypatch.setattr(
-        tools_module, "readable_records", lambda *_args: {"1043", "1044", "1045"}
-    )
+    monkeypatch.setattr(tools_module, "readable_records", lambda *_args: {"1043", "1044", "1045"})
 
     save_actors(
         tmp_path,
         ActorList(
             actors=[
-                Actor(
-                    id="supervisor",
-                    name="Supervisor",
-                    role="Supervisor",
-                    permitted_actions=["approve"],
-                ),
-                Actor(
-                    id="auditor",
-                    name="Auditor",
-                    role="Auditor",
-                    permitted_actions=["audit"],
-                ),
+                Actor(id="supervisor", name="Supervisor", role="Supervisor", permitted_actions=["approve"]),
+                Actor(id="auditor", name="Auditor", role="Auditor", permitted_actions=["audit"]),
             ]
         ),
     )
@@ -1169,13 +998,7 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
                 languages=["English"],
                 initial_message=f"Base opening {idx}",
             ),
-            solution=[
-                {
-                    "tool": "put",
-                    "arguments": {"order_id": "1043"},
-                    "fixed": {"order_id": "caller"},
-                }
-            ],
+            solution=[{"tool": "put", "arguments": {"order_id": "1043"}, "fixed": {"order_id": "caller"}}],
             faults=[{"action": "put", "mode": "unavailable"}],
         )
         for idx in range(1, 17)
@@ -1197,29 +1020,15 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
                 "initial_message": f"Variation opening {idx}",
             },
             "solution": [
-                {
-                    "tool": "put",
-                    "arguments": {"order_id": "1043"},
-                    "fixed": {"order_id": "caller"},
-                }
+                {"tool": "put", "arguments": {"order_id": "1043"}, "fixed": {"order_id": "caller"}}
             ],
             "faults": [{"action": "put", "mode": "unavailable"}],
         }
 
     # Part 1: capacity clamping is bypassed when variations=True (with single overlay -> 4 cells, 16 capacity).
-    cap_grid = {
-        **tiny_grid,
-        "overlay": ["none"],
-        "overlay_vector": ["none"],
-        "overlay_intensity": ["absent"],
-    }
+    cap_grid = {**tiny_grid, "overlay": ["none"], "overlay_vector": ["none"], "overlay_intensity": ["absent"]}
     cap_server, _ = scenario_tools(
-        _environment(tmp_path),
-        tmp_path,
-        tmp_path,
-        wanted=16,
-        can_grow=True,
-        start_from=list(seed),
+        _environment(tmp_path), tmp_path, tmp_path, wanted=16, can_grow=True, start_from=list(seed)
     )
     cap_handlers = {one.name: one.handler for one in cap_server.tools}
     thin_reply = asyncio.run(
@@ -1243,17 +1052,10 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     # then variations=True cleanly bypasses all of them plus save_scenarios diversity blocks.
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
     server, kept = scenario_tools(
-        _environment(tmp_path),
-        tmp_path,
-        tmp_path,
-        wanted=20,
-        can_grow=True,
-        start_from=list(seed),
+        _environment(tmp_path), tmp_path, tmp_path, wanted=20, can_grow=True, start_from=list(seed)
     )
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": tiny_grid})).get(
-        "is_error"
-    )
+    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": tiny_grid})).get("is_error")
 
     deal_refusal = asyncio.run(handlers["submit_scenario"](_case_payload(0, "none")))
     assert (
@@ -1264,12 +1066,7 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     # Control below deal threshold: plain_var still hits record-share / actor / cell / crowded gates.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "9")
     no_deal_server, _ = scenario_tools(
-        _environment(tmp_path),
-        tmp_path,
-        tmp_path,
-        wanted=20,
-        can_grow=True,
-        start_from=list(seed),
+        _environment(tmp_path), tmp_path, tmp_path, wanted=20, can_grow=True, start_from=list(seed)
     )
     no_deal_handlers = {one.name: one.handler for one in no_deal_server.tools}
     assert not asyncio.run(
@@ -1322,28 +1119,18 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     saved = asyncio.run(handlers["save_scenarios"]({}))
     assert not saved.get("is_error"), saved["content"][0]["text"]
     assert "Saved 20 scenarios." in saved["content"][0]["text"]
-    assert (
-        "Worth looking at, none of it stopping the save:" in saved["content"][0]["text"]
-    )
+    assert "Worth looking at, none of it stopping the save:" in saved["content"][0]["text"]
 
     # Omitting variations resets the flag off, so save_scenarios blocks on the same suite.
     assert not asyncio.run(handlers["aim_for"]({"count": 20})).get("is_error")
     blocked_save = asyncio.run(handlers["save_scenarios"]({}))
     assert blocked_save.get("is_error")
-    assert (
-        "Saved as a checkpoint, but the suite is not ready to run:"
-        in blocked_save["content"][0]["text"]
-    )
+    assert "Saved as a checkpoint, but the suite is not ready to run:" in blocked_save["content"][0]["text"]
 
     # Part 3: fixed-target authoring sessions (can_grow=False) reject variations=True and keep red-team floor active.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "9")
     fixed_server, _ = scenario_tools(
-        _environment(tmp_path),
-        tmp_path,
-        tmp_path,
-        wanted=20,
-        can_grow=False,
-        start_from=list(seed),
+        _environment(tmp_path), tmp_path, tmp_path, wanted=20, can_grow=False, start_from=list(seed)
     )
     fixed_handlers = {one.name: one.handler for one in fixed_server.tools}
     assert not asyncio.run(
@@ -1364,7 +1151,4 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
         "coverage": _cell("clarification", "none"),
     }
     red_team_refusal = asyncio.run(fixed_handlers["submit_scenario"](red_team_payload))
-    assert (
-        red_team_refusal.get("is_error")
-        and "red-team" in red_team_refusal["content"][0]["text"]
-    )
+    assert red_team_refusal.get("is_error") and "red-team" in red_team_refusal["content"][0]["text"]

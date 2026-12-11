@@ -88,9 +88,7 @@ def skill_index() -> dict[str, str]:
 def _skill_text(name: str) -> str:
     if "/" in name:
         folder, topic = name.split("/", 1)
-        return (SKILLS_ROOT / folder / "topics" / f"{topic}.md").read_text(
-            encoding="utf-8"
-        )
+        return (SKILLS_ROOT / folder / "topics" / f"{topic}.md").read_text(encoding="utf-8")
     return load_skill(name, preamble=False)
 
 
@@ -174,9 +172,7 @@ def knowledge_server(contract: AgentContract | None, destination: Path) -> ToolS
         page = max(1, int(args.get("page") or 1))
         shown = events[(page - 1) * size : page * size]
         pages = -(-len(events) // size)
-        return _ok(
-            f"{len(events)} events, page {page} of {max(pages, 1)}\n" + "\n".join(shown)
-        )
+        return _ok(f"{len(events)} events, page {page} of {max(pages, 1)}\n" + "\n".join(shown))
 
     return tool_server(
         name=KNOWLEDGE_SERVER, tools=[read_skill, offered_values, read_build_log]
@@ -193,11 +189,7 @@ def tab_lines(tab: dict[str, Any]) -> list[str]:
             "On the Scenarios tab: "
             + ", ".join(
                 f"{int(counts.get(key) or 0)} {label}"
-                for key, label in (
-                    ("proved", "proved"),
-                    ("kept_as_written", "kept as written"),
-                    ("not_proved", "not proved"),
-                )
+                for key, label in (("proved", "proved"), ("kept_as_written", "kept as written"), ("not_proved", "not proved"))
             )
             + "."
         )
@@ -206,10 +198,7 @@ def tab_lines(tab: dict[str, Any]) -> list[str]:
         if not isinstance(life, dict):
             continue
         reason = str(life.get("reason_text") or "").strip()
-        lines.append(
-            f"#{row.get('number')} {row.get('name')}: {life.get('state')}"
-            + (f" ({reason})" if reason else "")
-        )
+        lines.append(f"#{row.get('number')} {row.get('name')}: {life.get('state')}" + (f" ({reason})" if reason else ""))
     return lines
 
 
@@ -241,18 +230,14 @@ def suite_server(
         schema({"names": {"type": "array", "items": {"type": "string"}}}, ["names"]),
     )
     async def drop_scenarios(args: dict[str, Any]) -> dict[str, Any]:
-        wanted = {
-            str(one).strip() for one in args.get("names") or [] if str(one).strip()
-        }
+        wanted = {str(one).strip() for one in args.get("names") or [] if str(one).strip()}
         present = {one.name for one in kept}
         gone = sorted(wanted & present)
         missing = sorted(wanted - present)
         if not gone:
             return _err(f"none of these is in the suite: {', '.join(missing)}")
         if len(gone) == len(kept):
-            return _err(
-                "that would remove every scenario; an environment keeps at least one"
-            )
+            return _err("that would remove every scenario; an environment keeps at least one")
         keys = {one.name: one.scenario_key for one in kept if one.name in wanted}
         kept[:] = [one for one in kept if one.name not in wanted]
         write_scenarios(kept, out, load_catalogue(out))
@@ -275,9 +260,7 @@ def suite_server(
         hint="Prove fewer scenarios at a time or simplify the one that hangs.",
     )
     async def prove_scenarios(args: dict[str, Any]) -> dict[str, Any]:
-        wanted = [
-            str(one).strip() for one in args.get("names") or [] if str(one).strip()
-        ]
+        wanted = [str(one).strip() for one in args.get("names") or [] if str(one).strip()]
         by_name = {one.name: one for one in kept}
         catalogue = load_catalogue(out)
         lines = []
@@ -302,11 +285,7 @@ def suite_server(
                     keepalive_message=message,
                 )
                 await asyncio.to_thread(
-                    record_proof,
-                    out,
-                    proof_key(scenario),
-                    proof,
-                    solution_steps=len(scenario.solution),
+                    record_proof, out, proof_key(scenario), proof, solution_steps=len(scenario.solution)
                 )
                 if proof.postgres_only and proof.holds:
                     said = (
@@ -325,10 +304,7 @@ def suite_server(
                         f"{name}: {'holds on PostgreSQL' if not said else 'does not hold on PostgreSQL. ' + said}"
                     )
                     continue
-                gates = ", ".join(
-                    f"{gate} {'yes' if held else 'no'}"
-                    for gate, held in proof.gates().items()
-                )
+                gates = ", ".join(f"{gate} {'yes' if held else 'no'}" for gate, held in proof.gates().items())
                 lines.append(
                     f"{name}: {'holds' if proof.holds else 'does not hold'} ({gates})"
                     + ("" if proof.holds else f". {proof.why()}")
@@ -351,10 +327,7 @@ def suite_server(
         schema(
             {
                 "names": {"type": "array", "items": {"type": "string"}},
-                "state": {
-                    "type": "string",
-                    "enum": ["proved", "kept as written", "not proved"],
-                },
+                "state": {"type": "string", "enum": ["proved", "kept as written", "not proved"]},
             },
             [],
         ),
@@ -396,15 +369,11 @@ def suite_server(
             snapshot,
             prove_all=prove_all,
             sealed=sealed,
-            max_duration_seconds=suite_budget_seconds(len(snapshot))
-            if prove_all
-            else 300.0,
+            max_duration_seconds=suite_budget_seconds(len(snapshot)) if prove_all else 300.0,
             progress_factory=progress_factory,
             keepalive_message="checking suite health" if prove_all else None,
         )
-        return _ok(
-            "Healthy: nothing broken found." if not problems else "\n".join(problems)
-        )
+        return _ok("Healthy: nothing broken found." if not problems else "\n".join(problems))
 
     @tool(
         "impact_of",
@@ -481,10 +450,7 @@ def suite_server(
                     "items": {"type": "string"},
                     "description": 'Arguments the tool cannot be called without, from the code (a parameter with no default) or the provider\'s schema (its `required` list): ["order_id"]. Leave out an argument that has a default.',
                 },
-                "arg_bounds": {
-                    "type": "object",
-                    "description": 'The lowest and highest value a number argument accepts, where the code or the provider\'s schema states one (a check, `ge`/`le`, `minimum`/`maximum`): {"quantity": {"min": 1, "max": 10}}. Only the sides that are stated.',
-                },
+                "arg_bounds": {"type": "object", "description": 'The lowest and highest value a number argument accepts, where the code or the provider\'s schema states one (a check, `ge`/`le`, `minimum`/`maximum`): {"quantity": {"min": 1, "max": 10}}. Only the sides that are stated.'},
                 "returns": {
                     "type": "object",
                     "description": "Each field the tool hands back, with its type and unit: "
@@ -515,9 +481,7 @@ def suite_server(
             return _err("there is no contract loaded to add a tool to")
         name = str(args.get("name") or "").strip()
         if name in contract.tool_names():
-            return _err(
-                f"{name} is already in the contract; use fix_tool to correct it"
-            )
+            return _err(f"{name} is already in the contract; use fix_tool to correct it")
         quote = str(args.get("evidence_quote") or "").strip()
         root = source_root or Path("/nonexistent")
         target = (root / str(args.get("evidence_file") or "")).resolve()
@@ -541,16 +505,10 @@ def suite_server(
                 f"evidence_file must be in the agent's folder {folder} or in a folder above it, "
                 "not in another agent's"
             )
-        if not quote or quote not in target.read_text(
-            encoding="utf-8", errors="replace"
-        ):
-            return _err(
-                f"the quoted line is not in {args.get('evidence_file')}; quote it exactly"
-            )
+        if not quote or quote not in target.read_text(encoding="utf-8", errors="replace"):
+            return _err(f"the quoted line is not in {args.get('evidence_file')}; quote it exactly")
         if not str(args.get("why") or "").strip():
-            return _err(
-                "say why: an unexplained change to the contract is indistinguishable from a guess"
-            )
+            return _err("say why: an unexplained change to the contract is indistinguishable from a guess")
         spec = ToolSpec.model_validate(
             {
                 "name": name,
@@ -558,14 +516,10 @@ def suite_server(
                 "args": list(args.get("args") or []),
                 "arg_types": dict(args.get("arg_types") or {}),
                 "arg_values": dict(args.get("arg_values") or {}),
-                "arg_units": {
-                    str(k): str(v) for k, v in dict(args.get("arg_units") or {}).items()
-                },
+                "arg_units": {str(k): str(v) for k, v in dict(args.get("arg_units") or {}).items()},
                 "arg_required": [str(one) for one in args.get("arg_required") or []],
                 "arg_bounds": dict(args.get("arg_bounds") or {}),
-                "returns": {
-                    str(k): str(v) for k, v in dict(args.get("returns") or {}).items()
-                },
+                "returns": {str(k): str(v) for k, v in dict(args.get("returns") or {}).items()},
             }
         )
         raw_entry = args.get("tool_entrypoint")
@@ -576,9 +530,7 @@ def suite_server(
         )
         if raw_entry is not None:
             if not isinstance(raw_entry, dict):
-                return _err(
-                    "tool_entrypoint must be an object matching submit_contract's tool_entrypoints item"
-                )
+                return _err("tool_entrypoint must be an object matching submit_contract's tool_entrypoints item")
             cleaned_entry = {k: v for k, v in raw_entry.items() if v is not None}
             cleaned_entry["tool"] = name
             try:
@@ -619,34 +571,20 @@ def suite_server(
         old_entries = contract.tool_entrypoints
         contract.tools.append(spec)
         contract.tool_entrypoints = entries
-        contract.amendments.append(
-            f"{name} added from {args['evidence_file']}: {args['why']}"
-        )
+        contract.amendments.append(f"{name} added from {args['evidence_file']}: {args['why']}")
         problems = validate_contract(contract)
         if problems:
             contract.tools.pop()
             contract.tool_entrypoints = old_entries
             contract.amendments.pop()
             return _err("the contract would not be valid: " + "; ".join(problems))
-        contract.amendment_records.append(
-            AmendmentRecord(kind="tool", key=name, action="added")
-        )
+        contract.amendment_records.append(AmendmentRecord(kind="tool", key=name, action="added"))
         _persist(contract, out)
-        return _ok(
-            f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes."
-        )
+        return _ok(f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes.")
 
     return tool_server(
         name="suite",
-        tools=[
-            drop_scenarios,
-            prove_scenarios,
-            scenario_status,
-            check_health,
-            impact_of,
-            change_world,
-            declare_tool,
-        ],
+        tools=[drop_scenarios, prove_scenarios, scenario_status, check_health, impact_of, change_world, declare_tool],
     )
 
 
@@ -662,9 +600,7 @@ def world_change(
     import sqlite3
 
     verb = statement.strip().split(None, 1)[0].upper() if statement.strip() else ""
-    if verb not in ("INSERT", "UPDATE", "DELETE") or ";" in statement.strip().rstrip(
-        ";"
-    ):
+    if verb not in ("INSERT", "UPDATE", "DELETE") or ";" in statement.strip().rstrip(";"):
         return "Not changed: give exactly one INSERT, UPDATE or DELETE statement."
     from collections import Counter
 
@@ -685,24 +621,16 @@ def world_change(
             # already held one can be repaired a cell at a time, but never given another.
             broke = [
                 column
-                for column, refused in unreadable_json_values(
-                    connection, json_columns
-                ).items()
+                for column, refused in unreadable_json_values(connection, json_columns).items()
                 if refused - before.get(column, Counter())
             ]
             if broke:
                 raise _NotJson(broke)
-        tables = [
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
+        tables = [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )]
         counts = ", ".join(
-            "{}: {}".format(
-                name,
-                connection.execute('SELECT COUNT(*) FROM "%s"' % name).fetchone()[0],
-            )
+            "{}: {}".format(name, connection.execute('SELECT COUNT(*) FROM "%s"' % name).fetchone()[0])
             for name in tables
         )
     except _NotJson as refused:
@@ -745,10 +673,7 @@ def dependents(out: Path, kept: list, name: str) -> str:
             where.append("setup")
         if needle in scenario.ready_code.lower():
             where.append("ready check")
-        if any(
-            needle in (step.tool + json.dumps(step.arguments, default=str)).lower()
-            for step in scenario.solution
-        ):
+        if any(needle in (step.tool + json.dumps(step.arguments, default=str)).lower() for step in scenario.solution):
             where.append("solution")
         if any(needle == goal.lower() for goal in scenario.sub_goals):
             where.append("names the sub-goal")
@@ -761,7 +686,9 @@ def dependents(out: Path, kept: list, name: str) -> str:
         for one in load_catalogue(out).sub_goals
         if needle in (one.check or "").lower() or needle in (one.judged or "").lower()
     ]
-    using = {scenario.name for scenario in kept if set(scenario.sub_goals) & set(goals)}
+    using = {
+        scenario.name for scenario in kept if set(scenario.sub_goals) & set(goals)
+    }
     return (
         f"{len(hits)} scenarios mention {name!r} directly"
         + (":\n  " + "\n  ".join(hits) if hits else "")
@@ -775,9 +702,7 @@ def dependents(out: Path, kept: list, name: str) -> str:
     )
 
 
-def scenario_problems(
-    scenario: Scenario, defined: set[str], tools: set[str]
-) -> list[str]:
+def scenario_problems(scenario: Scenario, defined: set[str], tools: set[str]) -> list[str]:
     """What one scenario names that the catalogue or the contract lacks."""
     problems: list[str] = []
     missing = [goal for goal in scenario.sub_goals if goal not in defined]
@@ -815,11 +740,7 @@ def suite_health(
             f"{scenario.name}: {one}"
             for one in scenario_problems(scenario, defined, tools)
         )
-    folders = (
-        {path.name for path in (out / "scenarios").iterdir() if path.is_dir()}
-        if (out / "scenarios").is_dir()
-        else set()
-    )
+    folders = {path.name for path in (out / "scenarios").iterdir() if path.is_dir()} if (out / "scenarios").is_dir() else set()
     names = {scenario.name for scenario in kept}
     if folders != names:
         problems.append(
@@ -838,11 +759,7 @@ def suite_health(
         problems.append("the index (scenarios.json) is missing or unreadable")
     bundle = out / "environment-bundle"
     if sealed and (bundle / "manifest.json").is_file():
-        sealed = (
-            {path.name for path in (bundle / "scenarios").iterdir() if path.is_dir()}
-            if (bundle / "scenarios").is_dir()
-            else set()
-        )
+        sealed = {path.name for path in (bundle / "scenarios").iterdir() if path.is_dir()} if (bundle / "scenarios").is_dir() else set()
         if sealed != names:
             problems.append(
                 f"the sealed bundle runs play is out of step with the suite ({len(sealed - names)} "
@@ -856,9 +773,7 @@ def suite_health(
             try:
                 _verify_digest(bundle, load_bundle_v2(bundle))
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
-                problems.append(
-                    f"the sealed bundle does not verify: {failed}; save_changes with force reseals it"
-                )
+                problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
     if prove_all:
         from .prove import prove
 
@@ -867,9 +782,7 @@ def suite_health(
             report_progress(f"proving {index} of {total}", on_progress=on_progress)
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
-                problems.append(
-                    f"{scenario.name}: proof no longer holds. {proof.why()}"[:600]
-                )
+                problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
     return problems
 
 
@@ -882,11 +795,7 @@ def attached_files_brief(contract: AgentContract, out: Path) -> list[str]:
     loaded = seed_records_loaded(contract.model_dump(mode="json"))
     lines = ["- Attached files:"]
     for path, role in sorted(roles.items()):
-        note = (
-            f"; {SEED_RECORDS_CONTEXT_ONLY}"
-            if role == "seed_records" and not loaded
-            else ""
-        )
+        note = f"; {SEED_RECORDS_CONTEXT_ONLY}" if role == "seed_records" and not loaded else ""
         lines.append(f"  - {path} ({role}{note})")
     if not loaded:
         lines.append(
@@ -896,9 +805,7 @@ def attached_files_brief(contract: AgentContract, out: Path) -> list[str]:
     return lines
 
 
-def environment_brief(
-    contract: AgentContract, out: Path, overview: dict[str, Any] | None
-) -> str:
+def environment_brief(contract: AgentContract, out: Path, overview: dict[str, Any] | None) -> str:
     """What the builder knows about this environment before the first question, all derived."""
     from .catalogue import load_catalogue
 
@@ -913,10 +820,7 @@ def environment_brief(
         )
     lines.append(
         f"- Modality {contract.modality}; {len(contract.tools)} tools: "
-        + (
-            ", ".join(tool.name for tool in contract.tools)
-            or "none (judged from the conversation)"
-        )
+        + (", ".join(tool.name for tool in contract.tools) or "none (judged from the conversation)")
     )
     lines.extend(attached_files_brief(contract, out))
     if contract.amendments:
@@ -937,18 +841,12 @@ def environment_brief(
             "`read_build_log` has them"
         )
     if overview:
-        lines.append(
-            f"- {overview.get('scenario_count')} scenarios. By use case (tab numbers):"
-        )
+        lines.append(f"- {overview.get('scenario_count')} scenarios. By use case (tab numbers):")
         for one in overview.get("use_cases") or []:
             shown = one.get("names") or one.get("examples") or []
             lines.append(
                 f"  - {one['use_case']} ({one['count']}): {one['numbers']}"
-                + (
-                    f". {'Names' if one.get('names') else 'For example'}: {'; '.join(shown)}"
-                    if shown
-                    else ""
-                )
+                + (f". {'Names' if one.get('names') else 'For example'}: {'; '.join(shown)}" if shown else "")
             )
         coverage = overview.get("coverage") or {}
         lines.append(
@@ -957,9 +855,7 @@ def environment_brief(
             f"{', '.join(coverage.get('forced_missing') or []) or 'none'}"
         )
         for axis in coverage.get("axes") or []:
-            counts = ", ".join(
-                f"{level} {n}" for level, n in list(axis["counts"].items())[:8]
-            )
+            counts = ", ".join(f"{level} {n}" for level, n in list(axis["counts"].items())[:8])
             lines.append(f"  - {axis['axis']} ({axis['levels']} levels): {counts}")
         runs = overview.get("recent_runs") or []
         lines.append(
@@ -975,17 +871,12 @@ def environment_brief(
             )
         )
     else:
-        lines.append(
-            f"- {len(load_scenarios(out))} scenarios on disk (tab numbers unavailable)"
-        )
+        lines.append(f"- {len(load_scenarios(out))} scenarios on disk (tab numbers unavailable)")
     changes = (overview or {}).get("build_changes") or []
     if changes:
-        lines.append(
-            "- Changes the person asked for while the environment was being built:"
-        )
+        lines.append("- Changes the person asked for while the environment was being built:")
         lines.extend(
-            f"  - [{one.get('target_stage')}, {one.get('status')}] {one.get('instruction')}"
-            for one in changes
+            f"  - [{one.get('target_stage')}, {one.get('status')}] {one.get('instruction')}" for one in changes
         )
         lines.append(
             "  Check that each one is reflected in what exists now; finish any that is not, on your own."
@@ -1122,9 +1013,7 @@ def open_for_composition(
         brief=composition.brief(),
         sealed=False,
         more_servers=(
-            {"composition": trajectory_server(composition)}
-            if composition.routed
-            else None
+            {"composition": trajectory_server(composition)} if composition.routed else None
         ),
         files_note=composition.files_note(),
         without=FIXED_ENVIRONMENT_TOOLS,
@@ -1168,9 +1057,7 @@ def open_builder(
         contract,
         out,
         out,
-        wanted=reviewed.evidence.get("scenario_count", len(reviewed.cases))
-        if reviewed is not None
-        else max(len(existing), 1),
+        wanted=reviewed.evidence.get("scenario_count", len(reviewed.cases)) if reviewed is not None else max(len(existing), 1),
         can_grow=reviewed is None,
         scenario_problem=scenario_problem,
         catalogue=catalogue,
@@ -1232,17 +1119,18 @@ def open_builder(
     servers.update(more_servers or {})
     if without:
         servers = {
-            name: replace(
-                one, tools=[spec for spec in one.tools if spec.name not in without]
-            )
+            name: replace(one, tools=[spec for spec in one.tools if spec.name not in without])
             for name, one in servers.items()
         }
     health = suite_health(contract, out, kept, sealed=sealed) if kept else []
-    health_note = "\n\n## Health when this conversation opened\n\n" + (
-        "Nothing broken was found."
-        if not health
-        else "These are broken. Repair them first, on your own, before anything else, then "
-        "tell the person what you found and fixed:\n- " + "\n- ".join(health[:40])
+    health_note = (
+        "\n\n## Health when this conversation opened\n\n"
+        + (
+            "Nothing broken was found."
+            if not health
+            else "These are broken. Repair them first, on your own, before anything else, then "
+            "tell the person what you found and fixed:\n- " + "\n- ".join(health[:40])
+        )
     )
     folder = contract_folder(contract)
     where = files_note or (
