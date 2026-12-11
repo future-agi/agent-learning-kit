@@ -193,6 +193,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SCENARIO_SERVER = "scenarios"
+# The writers' own name for the same scenario tools. Sessions join MCP servers by name, so a separate name keeps the
+# main session's guarded submit_scenario from standing in for the writers' one; both run on the same state.
+WRITER_SERVER = "scenario_writing"
 
 
 def _is_external_runtime(world_root: Path) -> bool:

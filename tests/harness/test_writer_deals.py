@@ -2439,42 +2439,50 @@ def test_restore_dropped_case_stays_allowed_without_deal(tmp_path, monkeypatch):
 def test_builder_main_session_refuses_dealt_submit_while_writer_allows_it(
     tmp_path, monkeypatch
 ):
+    """The hosted builder's real spec, as the claude backend runs it: servers are joined by name and each agent is held
+    to its own tools. The writer's submit is its own (unguarded) tool on the same state, the main session cannot call
+    it, and the main session's own submit refuses a dealt case."""
     from fi.alk.harness.builder import open_builder
-    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+    from fi.alk.harness.config import gate_hooks
+    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER, WRITER_SERVER
 
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
     contract = _seeded_environment(tmp_path, ["ORD-101"])
     stage = open_builder(contract, out=tmp_path, source_root=None)
-    main_tools = {
-        one.name: one.handler for one in stage.spec.servers[SCENARIO_SERVER].tools
-    }
-    writer_tools = {
-        one.name: one.handler
-        for one in stage.spec.workers[WRITER].servers[SCENARIO_SERVER].tools
-    }
-    assert not asyncio.run(main_tools["aim_for"]({"count": 10, "axes": _grid()})).get(
-        "is_error"
-    )
-    deals = _deals_in(_text(asyncio.run(main_tools["suite_progress"]({}))))
+    spec, worker = stage.spec, stage.spec.workers[WRITER]
+    assert SCENARIO_SERVER in spec.servers and WRITER_SERVER in worker.servers
+
+    gate = gate_hooks(spec.granted(), {WRITER: worker.granted(spec)})["PreToolUse"][0].hooks[0]
+
+    def decision(payload):
+        said = asyncio.run(gate(payload, None, None))
+        return said.get("hookSpecificOutput", {}).get("permissionDecision", "allow")
+
+    writer_submit = f"mcp__{WRITER_SERVER}__submit_scenario"
+    assert decision({"tool_name": writer_submit}) == "deny"
+    assert decision({"tool_name": writer_submit, "agent_id": "a1", "agent_type": WRITER}) == "allow"
+
+    main = {one.name: one.handler for one in spec.servers[SCENARIO_SERVER].tools}
+    writer = {one.name: one.handler for one in worker.servers[WRITER_SERVER].tools}
+    assert not asyncio.run(main["aim_for"]({"count": 10, "axes": _grid()})).get("is_error")
+    deals = _deals_in(_text(asyncio.run(main["suite_progress"]({}))))
     first_deal = next(iter(deals))
-    case = _case("main_bypass", deals[first_deal][0], first_deal)
+    case = _case("dealt_case", deals[first_deal][0], first_deal)
 
-    main_refusal = asyncio.run(main_tools["submit_scenario"](case))
-    assert main_refusal.get("is_error")
-    assert "scenario_writer sub-agent" in _text(main_refusal)
+    refused = asyncio.run(main["submit_scenario"](case))
+    assert refused.get("is_error") and "scenario_writer sub-agent" in _text(refused)
+    kept = asyncio.run(writer["submit_scenario"](case))
+    assert not kept.get("is_error"), _text(kept)
+    assert [one.name for one in stage.kept] == ["dealt_case"]
+    assert (tmp_path / "scenarios" / "dealt_case" / "scenario.json").is_file()
 
-    writer_reply = asyncio.run(writer_tools["submit_scenario"](case))
-    assert not writer_reply.get("is_error"), _text(writer_reply)
-
-
-@pytest.mark.parametrize("count", [1, 10])
 def test_a_suite_nudge_writes_new_cases_through_writers_and_edits_directly(
     tmp_path, monkeypatch, count
 ):
     from fi.alk.harness import nudge
     from fi.alk.harness.backends import DELEGATE_TOOL
     from fi.alk.harness.builder import open_builder
-    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER, WRITER_SERVER
 
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
     contract = _seeded_environment(tmp_path, ["ORD-101"])
@@ -2483,7 +2491,7 @@ def test_a_suite_nudge_writes_new_cases_through_writers_and_edits_directly(
     assert WRITER in suite.workers and DELEGATE_TOOL in suite.builtins
     assert not nudge.filtered_spec(stage.spec, nudge.ENVIRONMENT_TOOLS).workers
     main = {one.name: one.handler for one in suite.servers[SCENARIO_SERVER].tools}
-    writer = {one.name: one.handler for one in suite.workers[WRITER].servers[SCENARIO_SERVER].tools}
+    writer = {one.name: one.handler for one in suite.workers[WRITER].servers[WRITER_SERVER].tools}
     assert "suite_progress" in main
 
     assert not asyncio.run(main["aim_for"]({"count": count, "axes": _grid()})).get("is_error")

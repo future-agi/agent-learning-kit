@@ -196,7 +196,7 @@ def _load_world(workspace):
 
 async def _dealt_submit(stage, args):
     """Submit an approved case as the build does: deal a round, then the writer whose deal names the case writes it."""
-    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+    from fi.alk.harness.scenarios import WRITER, WRITER_SERVER
 
     said = await _tool(stage.spec.servers, "scenarios", "suite_progress")({})
     text = "".join(part.get("text", "") for part in said.get("content", []))
@@ -210,8 +210,8 @@ async def _dealt_submit(stage, args):
         "",
     )
     assert deal, text
-    writer = stage.spec.workers[WRITER].servers[SCENARIO_SERVER]
-    return await _tool({SCENARIO_SERVER: writer}, SCENARIO_SERVER, "submit_scenario")({**args, "deal": deal})
+    writer = stage.spec.workers[WRITER].servers
+    return await _tool(writer, WRITER_SERVER, "submit_scenario")({**args, "deal": deal})
 
 
 def _arguments(case, name="Track a shipment"):

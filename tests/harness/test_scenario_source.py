@@ -2584,7 +2584,7 @@ def test_a_writer_is_offered_only_the_tools_it_writes_with(monkeypatch) -> None:
         AgentContract(agent="a"), _Path("/tmp"), server, budget=40
     )[stage.WRITER]
 
-    offered = {spec.name for spec in worker.servers[stage.SCENARIO_SERVER].tools}
+    offered = {spec.name for spec in worker.servers[stage.WRITER_SERVER].tools}
     assert offered == set(stage.WRITER_TOOLS)
     assert not offered & {
         "inspect_scenario",

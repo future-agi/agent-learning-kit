@@ -44,6 +44,7 @@ from .scenario import (
 )
 from .scenario_tools import (
     SCENARIO_SERVER,
+    WRITER_SERVER,
     TOOL_NAMES,
     _service_tools,
     load_scenarios,
@@ -305,8 +306,8 @@ def writer_worker(
             ),
             servers={
                 **(reviewed.tool_servers() if reviewed is not None else {}),
-                SCENARIO_SERVER: ToolServer(
-                    name=server.name,
+                WRITER_SERVER: ToolServer(
+                    name=WRITER_SERVER,
                     version=server.version,
                     tools=[spec for spec in server.tools if spec.name in WRITER_TOOLS],
                 ),
