@@ -484,7 +484,7 @@ def test_a_pause_reads_each_sealed_scenario_only_once(bench, monkeypatch):
 
 
 @pytest.mark.parametrize("value", [{"const": "A123"}, {"fixture": "approval"}])
-def test_sealing_and_capability_checks_reject_the_same_fabricated_token(
+def test_fixture_seals_but_cannot_make_a_missing_approval_repairable(
     bench, monkeypatch, value
 ):
     from fi.alk.harness.bindings import AgentTool, Value, binding_problems
@@ -493,6 +493,7 @@ def test_sealing_and_capability_checks_reject_the_same_fabricated_token(
     bench.binding.tools[0].steps[0].arguments["approval_id"] = Value.model_validate(
         value
     )
+    bench.binding.fixtures = {"approval": "A123"}
     problems = binding_problems(
         agent_tools=[
             AgentTool(
@@ -507,5 +508,8 @@ def test_sealing_and_capability_checks_reject_the_same_fabricated_token(
         aliases={},
         environment_tools=bench.environment_tools,
     )
-    assert any("approval_id" in problem for problem in problems)
+    if "const" in value:
+        assert any("approval_id" in problem for problem in problems)
+    else:
+        assert problems == []
     assert bench.capability_gaps()

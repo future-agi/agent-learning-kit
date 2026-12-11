@@ -517,10 +517,11 @@ def _nodes(value: Value) -> list[Value]:
 def supplied_required_value(
     value: Value, schema: Mapping[str, Any], *, fixtures: Mapping[str, Any]
 ) -> bool:
-    """Required inputs need caller/step evidence, or a schema-defined fixed value.
+    """Repair needs caller/step evidence, or a schema-defined fixed value.
 
     Binding fixtures are authored constants, not independent approval evidence.
-    Optional arguments are intentionally outside this restriction.
+    This capability check does not change which bindings can seal. Proofs judge
+    fixture-backed outcomes; optional arguments are outside this restriction.
     """
     if not isinstance(schema, Mapping):
         schema = {}
@@ -544,7 +545,7 @@ def required_input_gaps(
     fixtures: Mapping[str, Any],
     failure_reason: str = "",
 ) -> list[str]:
-    """Missing capabilities in an existing mapping, using the sealing rules.
+    """Missing capabilities when deciding whether a failed mapping is repairable.
 
     Declared same-name inputs remain repairable even if their mapping was omitted.
     A proof can additionally identify an optional field it needed by name.
@@ -642,14 +643,16 @@ def binding_problems(
                         problems.append(
                             f"{where}: required argument {name!r} is missing"
                         )
-                    elif not supplied_required_value(
-                        value,
-                        (tool.parameters.get("properties") or {}).get(name, {}),
-                        fixtures=fixtures,
+                    elif any(node.form == "const" for node in _nodes(value)):
+                        problems.append(
+                            f"{where}: required argument {name!r} uses a const"
+                        )
+                    elif not any(
+                        leaf.form in {"arg", "step", "fixture"}
+                        for leaf in value.leaves()
                     ):
                         problems.append(
-                            f"{where}: required argument {name!r} needs an arg or step; "
-                            "a const or fixture must match its schema default or sole enum value"
+                            f"{where}: required argument {name!r} has no arg, step or fixture"
                         )
             for name, value in step.arguments.items():
                 problems.extend(
