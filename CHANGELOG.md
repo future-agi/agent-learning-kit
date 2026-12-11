@@ -15,6 +15,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
     returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
     `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+- TRL adapter (`fi.alk.trainer_adapters.trl`): a tool whose parameters carry `enum` or `items` is now shown to
+  the model as its `/task_tools?format=openai` schema, so the allowed values and the item types reach the prompt
+  as they do in verl and in the evaluation. Every other tool renders exactly as before. The typed tool methods
+  (the stock `trl.GRPOTrainer` path) gain `Literal` and typed `list` annotations for the same tools.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
   clipped at `max_completion_length` or producing no action never re-run their last turn.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,

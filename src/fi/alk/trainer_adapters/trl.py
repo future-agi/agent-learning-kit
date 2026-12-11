@@ -369,6 +369,7 @@ class FutureAgiEnvironment:
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
     _tool_name_map: Mapping[str, str] = {}
+    _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
     _terminal_tool: str | None = None
 
@@ -400,10 +401,12 @@ class FutureAgiEnvironment:
 
     @classmethod
     def _tool_schemas(cls) -> list[Any]:
-        schemas = getattr(cls, "_tool_schemas_list", ())
-        if schemas:
-            return [dict(s) for s in schemas]
-        return cls._tool_methods()
+        """Tools for the chat template: each typed method, or the listed openai schema for a tool whose
+        parameters carry ``enum`` or ``items``, which the typed method cannot express in full."""
+        return [
+            cls._listed_tool_schemas.get(method.__name__) or method
+            for method in cls._tool_methods()
+        ]
 
     @classmethod
     def rollout_func(cls, prompts: list[Any], trainer: Any) -> dict[str, Any]:
@@ -601,18 +604,27 @@ def _sanitize_tool_name(name: str, used: set[str]) -> str:
     return candidate
 
 
+def _function_part(spec: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The function body of an openai tool entry, or the spec itself for an ORS tool spec."""
+    fn = spec.get("function")
+    return fn if isinstance(fn, Mapping) else spec
+
+
 def _schema_to_annotation(pdef: Mapping[str, Any]) -> Any:
-    """Map a JSON Schema property definition to a Python type annotation for TRL/transformers."""
+    """Map a JSON Schema property definition to a Python type annotation for TRL/transformers.
+
+    Used by the typed tool methods. The stock ``trl.GRPOTrainer`` path renders every tool from its method through
+    ``transformers.get_json_schema``, so this is what gives that path ``enum`` and typed ``items``. An enum holding
+    anything but scalars keeps the plain type, as ``typing.Literal`` cannot hold it.
+    """
     enum_vals = pdef.get("enum")
     if (
         isinstance(enum_vals, Sequence)
         and not isinstance(enum_vals, (str, bytes))
         and enum_vals
+        and all(v is None or isinstance(v, (str, int, float, bool)) for v in enum_vals)
     ):
-        try:
-            return Literal[tuple(enum_vals)]  # type: ignore[valid-type]
-        except TypeError:
-            pass
+        return Literal[tuple(enum_vals)]  # type: ignore[valid-type]
     raw_type = str(pdef.get("type") or "")
     if raw_type == "array":
         items = pdef.get("items")
@@ -623,12 +635,33 @@ def _schema_to_annotation(pdef: Mapping[str, Any]) -> Any:
     return _JSON_TYPES.get(raw_type, str)
 
 
+def _has_enum_or_items(schema: Any) -> bool:
+    """Whether a JSON Schema, or any schema nested in it, carries ``enum`` or ``items``."""
+    if not isinstance(schema, Mapping):
+        return False
+    if "enum" in schema or "items" in schema:
+        return True
+    nested: list[Any] = []
+    for key in ("properties", "$defs", "definitions"):
+        if isinstance(schema.get(key), Mapping):
+            nested.extend(schema[key].values())
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(schema.get(key), list):
+            nested.extend(schema[key])
+    return any(_has_enum_or_items(sub) for sub in nested)
+
+
 def _openai_tool_schema(
     spec: Mapping[str, Any], method_name: str | None = None
 ) -> dict[str, Any]:
-    """Normalize an ORS or OpenAI tool spec into the OpenAI tool dict accepted by apply_chat_template."""
-    fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+    """Normalize an ORS or OpenAI tool spec into the OpenAI tool dict accepted by apply_chat_template.
+
+    An openai ``function`` entry is kept as listed, renamed to ``method_name`` when given.
+    """
+    fn = _function_part(spec)
     name = method_name or str(fn.get("name") or "")
+    if spec.get("type") == "function" and fn is not spec:
+        return {**spec, "function": {**fn, "name": name}}
     description = str(fn.get("description") or f"Call {name}.")
     parameters = (
         fn.get("parameters")
@@ -698,7 +731,7 @@ def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any
 def _speech_tool_from_specs(tools: Iterable[Mapping[str, Any]]) -> str | None:
     """Fallback speech-tool detection from tool specs, matching ``rl_test_trials._speech_of``."""
     for spec in reversed(list(tools)):
-        fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+        fn = _function_part(spec)
         name = str(fn.get("name") or "")
         if not _SPEECH_NAME.match(name):
             continue
@@ -749,12 +782,7 @@ def environment_factory(
             openai_listing = probe._listing(format="openai")
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
-                    fn = (
-                        entry.get("function")
-                        if isinstance(entry.get("function"), Mapping)
-                        else entry
-                    )
-                    ename = str(fn.get("name") or "")
+                    ename = str(_function_part(entry).get("name") or "")
                     if ename:
                         openai_by_name[ename] = entry
             if terminal and not any(
@@ -785,10 +813,10 @@ def environment_factory(
     }
     tool_names: list[str] = []
     tool_name_map: dict[str, str] = {}
-    tool_schemas: list[dict[str, Any]] = []
+    listed_tool_schemas: dict[str, dict[str, Any]] = {}
     used = set(namespace) | _RESERVED | set(dir(FutureAgiEnvironment))
     for spec in tools:
-        fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+        fn = _function_part(spec)
         name = str(fn.get("name") or "")
         if not name:
             continue
@@ -798,29 +826,14 @@ def environment_factory(
             namespace[method_name] = method
             tool_names.append(method_name)
             tool_name_map[method_name] = name
-            oai_entry = openai_by_name.get(name)
-            if (
-                oai_entry is not None
-                and oai_entry.get("type") == "function"
-                and isinstance(oai_entry.get("function"), Mapping)
-            ):
-                if method_name == name:
-                    tool_schemas.append(dict(oai_entry))
-                else:
-                    tool_schemas.append(
-                        {
-                            **dict(oai_entry),
-                            "function": {
-                                **dict(oai_entry["function"]),
-                                "name": method_name,
-                            },
-                        }
-                    )
-            else:
-                tool_schemas.append(_openai_tool_schema(spec, method_name=method_name))
+            listed = _openai_tool_schema(
+                openai_by_name.get(name) or spec, method_name=method_name
+            )
+            if _has_enum_or_items(listed["function"].get("parameters")):
+                listed_tool_schemas[method_name] = listed
     namespace["_tool_names"] = tuple(tool_names)
     namespace["_tool_name_map"] = tool_name_map
-    namespace["_tool_schemas_list"] = tuple(tool_schemas)
+    namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
     namespace["_terminal_tool"] = terminal
     return type(
@@ -1138,9 +1151,9 @@ def _drop_rollout(env: FutureAgiEnvironment, reason: str, detail: str) -> None:
 
 def _ensure_tool_chat_template(trainer: Any, env_factory: Any) -> None:
     if isinstance(env_factory, Mapping):
-        has_tools = any(cls._tool_schemas() for cls in env_factory.values())
+        has_tools = any(cls._tool_methods() for cls in env_factory.values())
     else:
-        has_tools = bool(env_factory._tool_schemas())
+        has_tools = bool(env_factory._tool_methods())
     if not has_tools:
         return
     processing = getattr(trainer, "processing_class", None)
