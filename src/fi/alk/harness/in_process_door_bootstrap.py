@@ -87,14 +87,23 @@ _UNRECORDED_LOCK = threading.Lock()
 def _begin(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
     with _UNRECORDED_LOCK:
         missed = _UNRECORDED.pop(tool, 0)
-    decision = _post("/begin", {"name": tool, "arguments": arguments, **({"unrecorded": missed} if missed else {})})
+    decision = _post(
+        "/begin",
+        {
+            "name": tool,
+            "arguments": arguments,
+            **({"unrecorded": missed} if missed else {}),
+        },
+    )
     if decision is None:
         with _UNRECORDED_LOCK:
             _UNRECORDED[tool] = _UNRECORDED.get(tool, 0) + missed + 1
     return decision
 
 
-def _arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+def _arguments(
+    function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
     try:
         sig = inspect.signature(function)
         bound = sig.bind_partial(*args, **kwargs)
@@ -139,7 +148,9 @@ def _delay(answer: dict[str, Any]) -> float:
 
 def _report_in_background(call_id: str, exc: BaseException) -> None:
     threading.Thread(
-        target=_post, args=("/end", {"id": call_id, "ok": False, "error": repr(exc)}), daemon=True
+        target=_post,
+        args=("/end", {"id": call_id, "ok": False, "error": repr(exc)}),
+        daemon=True,
     ).start()
 
 
@@ -156,26 +167,39 @@ def _resolved_annotations(function: Any) -> dict[str, Any]:
 def _world_call(tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
     """One call on the world's MCP endpoint: whether the world answered it, and its text. A world out of reach is an
     error the agent sees, never a call of the agent's own backend, which is not in this world."""
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    }
     try:
         outgoing = request.Request(
             URL + "/mcp",
             data=json.dumps(body, default=str).encode(),
             method="POST",
-            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json, text/event-stream",
+            },
         )
         with request.urlopen(outgoing, timeout=_TIMEOUT_SECONDS) as response:
             raw = response.read().decode("utf-8", "replace")
     except Exception as exc:  # noqa: BLE001 - told to the agent as the tool's failure
         return False, f"the service is unavailable: {exc}"
     if raw.lstrip().startswith("event:") or raw.lstrip().startswith("data:"):
-        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+        raw = "\n".join(
+            line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
+        )
     try:
         answer = json.loads(raw)
     except ValueError:
         return False, "the service answered with something that is not JSON"
     if not isinstance(answer, dict):
-        return False, "the service answered with something that is not a JSON-RPC response"
+        return (
+            False,
+            "the service answered with something that is not a JSON-RPC response",
+        )
     if "error" in answer:
         error = answer.get("error")
         return False, str(error.get("message") if isinstance(error, dict) else error)
@@ -188,7 +212,9 @@ def _world_call(tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
     return not result.get("isError"), text
 
 
-def _routed_arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+def _routed_arguments(
+    function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
     named = _arguments(function, args, kwargs)
     if FRAMEWORK == "claude_agent_sdk" and len(named) == 1:
         # An SDK tool's handler takes the model's arguments as one dict.
@@ -200,7 +226,10 @@ def _routed_arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, An
 
 def _routed_answer(ok: bool, text: str) -> Any:
     if FRAMEWORK == "claude_agent_sdk":
-        return {"content": [{"type": "text", "text": text}], **({} if ok else {"is_error": True})}
+        return {
+            "content": [{"type": "text", "text": text}],
+            **({} if ok else {"is_error": True}),
+        }
     if not ok:
         raise ToolRefused(text)
     try:
@@ -216,7 +245,9 @@ def _routed(tool: str, function: Any) -> Any:
         @functools.wraps(function)
         async def routed_async(*args: Any, **kwargs: Any) -> Any:
             arguments = _routed_arguments(function, args, kwargs)
-            return _routed_answer(*(await asyncio.to_thread(_world_call, tool, arguments)))
+            return _routed_answer(
+                *(await asyncio.to_thread(_world_call, tool, arguments))
+            )
 
         routed_async.__annotations__ = _resolved_annotations(function)
         routed_async.__alk_world_door__ = True  # type: ignore[attr-defined]
@@ -224,7 +255,9 @@ def _routed(tool: str, function: Any) -> Any:
 
     @functools.wraps(function)
     def routed(*args: Any, **kwargs: Any) -> Any:
-        return _routed_answer(*_world_call(tool, _routed_arguments(function, args, kwargs)))
+        return _routed_answer(
+            *_world_call(tool, _routed_arguments(function, args, kwargs))
+        )
 
     routed.__annotations__ = _resolved_annotations(function)
     routed.__alk_world_door__ = True  # type: ignore[attr-defined]
@@ -302,13 +335,17 @@ def _wrap_factory_result(result: Any, tool_names: Sequence[str]) -> Any:
         return type(result)(out)
     if len(tool_names) == 1:
         item_name = getattr(result, "name", None) or getattr(result, "__name__", None)
-        if isinstance(item_name, str) and item_name != "<lambda>" and item_name != tool_names[0]:
+        if (
+            isinstance(item_name, str)
+            and item_name != "<lambda>"
+            and item_name != tool_names[0]
+        ):
             return result
         return _wrap_tool_object(tool_names[0], result)
     return result
 
 
-def door(tool: str | Sequence[str]) -> Any:
+def door(tool: str | list[str]) -> Any:
     """The decorator that puts the world's door in front of one tool or a factory's returned tools."""
     if isinstance(tool, list):
         tool_names = tuple(str(t) for t in tool if t)
@@ -324,7 +361,9 @@ def door(tool: str | Sequence[str]) -> Any:
 
                 @functools.wraps(function)
                 async def factory_async(*args: Any, **kwargs: Any) -> Any:
-                    return _wrap_factory_result(await function(*args, **kwargs), tool_names)
+                    return _wrap_factory_result(
+                        await function(*args, **kwargs), tool_names
+                    )
 
                 setattr(factory_async, DECORATOR, True)
                 return factory_async
@@ -338,94 +377,6 @@ def door(tool: str | Sequence[str]) -> Any:
 
         return wrap_factory
 
-    if isinstance(tool, tuple):
-        multi_names = tuple(str(t) for t in tool if t)
-        if not multi_names:
-            return lambda function: function
-        if len(multi_names) == 1:
-            return door(multi_names[0])
-
-        def wrap_multi(function: Any) -> Any:
-            if (
-                getattr(function, "__alk_world_door__", False)
-                or not callable(function)
-                or inspect.isclass(function)
-            ):
-                return function
-            if ROUTE == "mcp":
-                if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
-                    return _refused_stream(multi_names[0], function)
-                return _routed(multi_names[0], function)
-            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
-                return function
-            if inspect.iscoroutinefunction(function):
-
-                @functools.wraps(function)
-                async def held_multi_async(*args: Any, **kwargs: Any) -> Any:
-                    arguments = _arguments(function, args, kwargs)
-                    call_ids: list[str] = []
-                    for name in multi_names:
-                        decision = await asyncio.to_thread(_begin, name, arguments)
-                        if decision is not None and decision.get("run") is False:
-                            if decision.get("mode") == "timeout_before_commit":
-                                await asyncio.sleep(_delay(decision))
-                            raise _held(decision)
-                        call_id = str((decision or {}).get("id") or "")
-                        if call_id:
-                            call_ids.append(call_id)
-                    try:
-                        result = await function(*args, **kwargs)
-                    except Exception as exc:
-                        for call_id in call_ids:
-                            await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": False, "error": repr(exc)})
-                        raise
-                    except BaseException as exc:
-                        for call_id in call_ids:
-                            _report_in_background(call_id, exc)
-                        raise
-                    for call_id in call_ids:
-                        answer = await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": True, "result": result})
-                        if answer is not None and answer.get("lost"):
-                            await asyncio.sleep(_delay(answer))
-                            raise ToolTimedOut("the request timed out")
-                    return result
-
-                held_multi_async.__annotations__ = _resolved_annotations(function)
-                held_multi_async.__alk_world_door__ = True  # type: ignore[attr-defined]
-                return held_multi_async
-
-            @functools.wraps(function)
-            def held_multi(*args: Any, **kwargs: Any) -> Any:
-                arguments = _arguments(function, args, kwargs)
-                call_ids: list[str] = []
-                for name in multi_names:
-                    decision = _begin(name, arguments)
-                    if decision is not None and decision.get("run") is False:
-                        if decision.get("mode") == "timeout_before_commit":
-                            time.sleep(_delay(decision))
-                        raise _held(decision)
-                    call_id = str((decision or {}).get("id") or "")
-                    if call_id:
-                        call_ids.append(call_id)
-                try:
-                    result = function(*args, **kwargs)
-                except BaseException as exc:
-                    for call_id in call_ids:
-                        _post("/end", {"id": call_id, "ok": False, "error": repr(exc)})
-                    raise
-                for call_id in call_ids:
-                    answer = _post("/end", {"id": call_id, "ok": True, "result": result})
-                    if answer is not None and answer.get("lost"):
-                        time.sleep(_delay(answer))
-                        raise ToolTimedOut("the request timed out")
-                return result
-
-            held_multi.__annotations__ = _resolved_annotations(function)
-            held_multi.__alk_world_door__ = True  # type: ignore[attr-defined]
-            return held_multi
-
-        return wrap_multi
-
     def wrap(function: Any) -> Any:
         if (
             getattr(function, "__alk_world_door__", False)
@@ -435,19 +386,25 @@ def door(tool: str | Sequence[str]) -> Any:
             # A class keeps its identity: wrapping it breaks isinstance, subclassing and its classmethods.
             return function
         if ROUTE == "mcp":
-            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(
+                function
+            ):
                 # A tool that streams has no one answer the world can give, and its own body must
                 # never run against the customer's systems: it is refused.
                 return _refused_stream(tool, function)
             return _routed(tool, function)
-        if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+        if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(
+            function
+        ):
             # A tool that streams has no one answer to hold or lose; it runs as without a door.
             return function
         if inspect.iscoroutinefunction(function):
 
             @functools.wraps(function)
             async def held_async(*args: Any, **kwargs: Any) -> Any:
-                decision = await asyncio.to_thread(_begin, tool, _arguments(function, args, kwargs))
+                decision = await asyncio.to_thread(
+                    _begin, tool, _arguments(function, args, kwargs)
+                )
                 if decision is not None and decision.get("run") is False:
                     if decision.get("mode") == "timeout_before_commit":
                         await asyncio.sleep(_delay(decision))
@@ -457,7 +414,11 @@ def door(tool: str | Sequence[str]) -> Any:
                     result = await function(*args, **kwargs)
                 except Exception as exc:
                     if call_id:
-                        await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": False, "error": repr(exc)})
+                        await asyncio.to_thread(
+                            _post,
+                            "/end",
+                            {"id": call_id, "ok": False, "error": repr(exc)},
+                        )
                     raise
                 except BaseException as exc:
                     # Cancelled (or interrupted): told without awaiting, or the door waits out the call for minutes.
@@ -465,7 +426,9 @@ def door(tool: str | Sequence[str]) -> Any:
                         _report_in_background(call_id, exc)
                     raise
                 if call_id:
-                    answer = await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": True, "result": result})
+                    answer = await asyncio.to_thread(
+                        _post, "/end", {"id": call_id, "ok": True, "result": result}
+                    )
                     if answer is not None and answer.get("lost"):
                         await asyncio.sleep(_delay(answer))
                         raise ToolTimedOut("the request timed out")
@@ -510,7 +473,9 @@ def decorate_source(source: str, targets: dict[str, Any]) -> ast.Module | None:
     return _decorate(source, targets)[0]
 
 
-def _decorate(source: str, targets: dict[str, Any]) -> tuple[ast.Module | None, set[str]]:
+def _decorate(
+    source: str, targets: dict[str, Any]
+) -> tuple[ast.Module | None, set[str]]:
     """`decorate_source`, and which target paths got the decorator."""
     tree = ast.parse(source)
     decorated: set[str] = set()
@@ -528,14 +493,13 @@ def _decorate(source: str, targets: dict[str, Any]) -> tuple[ast.Module | None, 
                         elts=[ast.Constant(value=str(one)) for one in tool],
                         ctx=ast.Load(),
                     )
-                elif isinstance(tool, tuple):
-                    arg_node = ast.Tuple(
-                        elts=[ast.Constant(value=str(one)) for one in tool],
-                        ctx=ast.Load(),
-                    )
                 else:
                     arg_node = ast.Constant(value=tool)
-                call = ast.Call(func=ast.Name(id=DECORATOR, ctx=ast.Load()), args=[arg_node], keywords=[])
+                call = ast.Call(
+                    func=ast.Name(id=DECORATOR, ctx=ast.Load()),
+                    args=[arg_node],
+                    keywords=[],
+                )
                 # Last in the list is applied first: the framework's decorators receive the wrapped function.
                 node.decorator_list.append(ast.copy_location(call, node))
                 decorated.add(f"{prefix}{node.name}")
@@ -557,7 +521,11 @@ def _patch_attributes(module: Any, targets: dict[str, str]) -> set[str]:
             for part in parents:
                 owner = getattr(owner, part)
             # On a class, read the attribute as stored so classmethod/staticmethod keep their kind once wrapped.
-            raw = inspect.getattr_static(owner, name) if inspect.isclass(owner) else getattr(owner, name)
+            raw = (
+                inspect.getattr_static(owner, name)
+                if inspect.isclass(owner)
+                else getattr(owner, name)
+            )
         except AttributeError:
             continue
         kind = type(raw) if isinstance(raw, (classmethod, staticmethod)) else None
@@ -567,14 +535,18 @@ def _patch_attributes(module: Any, targets: dict[str, str]) -> set[str]:
             continue
         try:
             wrapped = door(tool)(function)
-            if wrapped is function:  # a class, a non-callable, or a generator left as it is
+            if (
+                wrapped is function
+            ):  # a class, a non-callable, or a generator left as it is
                 continue
             value = kind(wrapped) if kind else wrapped
             try:
                 setattr(owner, name, value)
             except (AttributeError, ValueError):
                 # Pydantic v1 builds dict()/json()/repr/== from __dict__; skip rather than leak the wrapper into fields.
-                if not hasattr(type(owner), "model_fields") and hasattr(type(owner), "__fields__"):
+                if not hasattr(type(owner), "model_fields") and hasattr(
+                    type(owner), "__fields__"
+                ):
                     continue
                 # Pydantic v2 models refuse non-field names and frozen models/dataclasses refuse all assignment;
                 # on an instance, store the wrapper in __dict__ like a plain object.
@@ -591,13 +563,19 @@ class _DoorLoader(importlib.abc.Loader):
         self.targets = targets
 
     def create_module(self, spec: Any) -> Any:
-        return self.original.create_module(spec) if hasattr(self.original, "create_module") else None
+        return (
+            self.original.create_module(spec)
+            if hasattr(self.original, "create_module")
+            else None
+        )
 
     def exec_module(self, module: Any) -> None:
         name = module.__spec__.name if module.__spec__ else module.__name__
         try:
             source = self.original.get_source(name)
-            tree, decorated = _decorate(source, self.targets) if source else (None, set())
+            tree, decorated = (
+                _decorate(source, self.targets) if source else (None, set())
+            )
         except Exception:  # noqa: BLE001 - unreadable or unparseable: patched by attribute instead
             tree, decorated = None, set()
         if ROUTE == "mcp" and decorated != set(self.targets):
@@ -614,7 +592,14 @@ class _DoorLoader(importlib.abc.Loader):
         filename = getattr(module, "__file__", None) or name
         exec(compile(tree, filename, "exec"), module.__dict__)  # noqa: S102 - the module's own code, one decorator more
         # A tool not written as a plain `def` (made by a factory, defined under `try`) is wrapped by attribute.
-        _patch_attributes(module, {path: tool for path, tool in self.targets.items() if path not in decorated})
+        _patch_attributes(
+            module,
+            {
+                path: tool
+                for path, tool in self.targets.items()
+                if path not in decorated
+            },
+        )
 
     def get_source(self, name: str) -> Any:
         return self.original.get_source(name)
@@ -718,8 +703,8 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
-def bindings() -> dict[str, dict[str, str | list[str] | tuple[str, ...]]]:
-    """The bound tools by module: `{module: {callable path: tool name, [construct names], or (import names,)}}`."""
+def bindings() -> dict[str, dict[str, str | list[str]]]:
+    """The bound tools by module: `{module: {callable path: tool name or [construct names]}}`."""
     try:
         listed = json.loads(os.environ.get("ALK_WORLD_DOOR_BINDINGS", "[]"))
     except ValueError:
@@ -736,16 +721,14 @@ def bindings() -> dict[str, dict[str, str | list[str] | tuple[str, ...]]]:
                 bucket.append(name)
             if item.get("mode") == "construct":
                 is_factory[(module, path)] = True
-    modules: dict[str, dict[str, str | list[str] | tuple[str, ...]]] = {}
+    modules: dict[str, dict[str, str | list[str]]] = {}
     for module, paths in grouped.items():
-        mod_map: dict[str, str | list[str] | tuple[str, ...]] = {}
+        mod_map: dict[str, str | list[str]] = {}
         for path, names in paths.items():
             if is_factory.get((module, path), False):
                 mod_map[path] = list(names)
-            elif len(names) > 1:
-                mod_map[path] = tuple(names)
             else:
-                mod_map[path] = names[0]
+                mod_map[path] = names[-1]
         modules[module] = mod_map
     return modules
 
@@ -774,7 +757,9 @@ def workers() -> dict[str, str]:
     return {str(name): str(worker) for name, worker in named.items() if name and worker}
 
 
-def stop_at_deadline(run: Any, agent_argument: str, named: dict[str, str], unnamed: str = "") -> Any:
+def stop_at_deadline(
+    run: Any, agent_argument: str, named: dict[str, str], unnamed: str = ""
+) -> Any:
     """`run` with a worker's run cancelled once the worker passes its deadline; any other agent's run, and one under
     the framework's default name `unnamed`, is unchanged."""
     signature = inspect.signature(run)
@@ -782,22 +767,32 @@ def stop_at_deadline(run: Any, agent_argument: str, named: dict[str, str], unnam
     @functools.wraps(run)
     async def stopping(*args: Any, **kwargs: Any) -> Any:
         try:
-            agent = signature.bind_partial(*args, **kwargs).arguments.get(agent_argument)
+            agent = signature.bind_partial(*args, **kwargs).arguments.get(
+                agent_argument
+            )
         except TypeError:
             agent = None
         name = str(getattr(agent, "name", "") or "")
         worker = named.get(name) if name != unnamed else None
-        answer = await asyncio.to_thread(_post, "/worker_deadline", {"worker": worker}) if worker else None
+        answer = (
+            await asyncio.to_thread(_post, "/worker_deadline", {"worker": worker})
+            if worker
+            else None
+        )
         remaining = (answer or {}).get("remaining")
         if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
             return await run(*args, **kwargs)
         if remaining <= 0:
             # Already past its deadline: the stop is claimed before the run is scheduled, so a run with no await in it
             # never finishes first. Nothing ran, so it is stopped.
-            claim = await asyncio.to_thread(_post, "/worker_stop", {"worker": worker}) or {}
+            claim = (
+                await asyncio.to_thread(_post, "/worker_stop", {"worker": worker}) or {}
+            )
             if claim.get("stop") is not True:
                 return await run(*args, **kwargs)
-            await asyncio.to_thread(_post, "/worker_stop_end", {"id": claim.get("id"), "stopped": True})
+            await asyncio.to_thread(
+                _post, "/worker_stop_end", {"id": claim.get("id"), "stopped": True}
+            )
             raise WorkerStopped(f"{worker} was stopped at its deadline")
         task = asyncio.ensure_future(run(*args, **kwargs))
         try:
@@ -805,13 +800,17 @@ def stop_at_deadline(run: Any, agent_argument: str, named: dict[str, str], unnam
             if task in done:
                 return task.result()
             # Claimed before the cancel: once the call has sealed its stops, the worker runs on.
-            claim = await asyncio.to_thread(_post, "/worker_stop", {"worker": worker}) or {}
+            claim = (
+                await asyncio.to_thread(_post, "/worker_stop", {"worker": worker}) or {}
+            )
             if claim.get("stop") is not True:
                 return await task
             task.cancel()
             await asyncio.wait({task}, timeout=_CANCEL_SECONDS)
             stopped = task.cancelled()
-            await asyncio.to_thread(_post, "/worker_stop_end", {"id": claim.get("id"), "stopped": stopped})
+            await asyncio.to_thread(
+                _post, "/worker_stop_end", {"id": claim.get("id"), "stopped": stopped}
+            )
         except asyncio.CancelledError:
             task.cancel()
             raise
@@ -832,7 +831,9 @@ def _stop_workers_in(module: Any, named: dict[str, str]) -> None:
         raw = inspect.getattr_static(owner, method, None) if owner is not None else None
         bound = isinstance(raw, (classmethod, staticmethod))
         function = raw.__func__ if isinstance(raw, (classmethod, staticmethod)) else raw
-        if not inspect.iscoroutinefunction(function) or getattr(function, _STOPS, False):
+        if not inspect.iscoroutinefunction(function) or getattr(
+            function, _STOPS, False
+        ):
             continue
         stopping = stop_at_deadline(function, agent_argument, named, unnamed)
         setattr(owner, method, type(raw)(stopping) if bound else stopping)
@@ -846,7 +847,11 @@ class _AfterLoad(importlib.abc.Loader):
         self.named = named
 
     def create_module(self, spec: Any) -> Any:
-        return self.original.create_module(spec) if hasattr(self.original, "create_module") else None
+        return (
+            self.original.create_module(spec)
+            if hasattr(self.original, "create_module")
+            else None
+        )
 
     def exec_module(self, module: Any) -> None:
         self.original.exec_module(module)

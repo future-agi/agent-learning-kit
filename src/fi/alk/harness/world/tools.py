@@ -38,7 +38,6 @@ from ..actors import (
     Actor,
     ActorList,
     actor_input_schema,
-    declares_channel_mcp_server,
     load_actors,
     save_actors,
     environment_actions,
@@ -954,19 +953,12 @@ def world_actor_tools(
 
     modality = str(getattr(contract, "modality", "") or "")
     speaking = available_channels(modality)
-    channel_mcp = declares_channel_mcp_server(destination, contract)
 
     # Known before the call when the world is already built (the builder chat), so one request is one confirmation.
     listed = world_actions()
     records = world_records()
     input_schema = actor_input_schema()
     if sourced:
-        mcp_hint = (
-            " For a shared-channel MCP agent, citing `.mcp.json` (`ref` `file:.mcp.json`) places channel teammates, "
-            "requesters, and approvers."
-            if channel_mcp
-            else ""
-        )
         input_schema["properties"]["named_in"] = {
             "type": "array",
             "items": {
@@ -980,8 +972,7 @@ def world_actor_tools(
             },
             "description": "Where this person or their part is named, needed to add a new actor, each with `quote` "
             "the exact words: the agent's `prompt`, a `rule` of the agent, a `file` of its source or attached files "
-            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor"
-            + mcp_hint,
+            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor",
         }
 
     @tool(
@@ -1014,14 +1005,7 @@ def world_actor_tools(
         '"Sometimes remembers the pickup differently from the caller" does. An actor is the same in every '
         "scenario, so neither names one scenario's people."
         + (f" The world's actions: {', '.join(listed)}." if listed else "")
-        + (f" Record changes: {', '.join(records)}." if records else "")
-        + (
-            " Shared-channel MCP is declared: this agent may share a workspace or channel with teammates, requesters, "
-            "or approvers who may be added with `add_actor` (`channel='chat_message'` or `permitted_actions` with "
-            "`identities={<service>: ...}`), citing `.mcp.json` or MCP tool definitions."
-            if channel_mcp
-            else ""
-        ),
+        + (f" Record changes: {', '.join(records)}." if records else ""),
         input_schema,
     )
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
@@ -2510,7 +2494,9 @@ def world_tools(
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
         if sub_goal.covers_rules:
-            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            normalized_rules, rules_err = normalize_covers_rules(
+                contract, sub_goal.covers_rules
+            )
             if rules_err:
                 return _err(rules_err)
             sub_goal.covers_rules = normalized_rules
@@ -2995,7 +2981,12 @@ def world_tools(
                         for seg in (bare_host or site_name.lower() or "app").split(".")
                     ]
                     parts = [p for p in parts if p]
-                    if parts and parts[-1] in {"test", "example", "invalid", "localhost"}:
+                    if parts and parts[-1] in {
+                        "test",
+                        "example",
+                        "invalid",
+                        "localhost",
+                    }:
                         parts = parts[:-1]
                     slug = "-".join((parts or ["app"])[:2])[:50].strip("-") or "app"
                     site_host = f"{slug}.test"
@@ -3065,7 +3056,11 @@ def world_tools(
         alias_note = (
             f" (normalized from {raw_site_host!r} and aliased {aliased_from!r} -> {site_host!r})"
             if aliased_from
-            else (f" (normalized from {raw_site_host!r})" if site_host != raw_site_host else "")
+            else (
+                f" (normalized from {raw_site_host!r})"
+                if site_host != raw_site_host
+                else ""
+            )
         )
         return _ok(
             f"Scaffolded site {site_name!r} at {site_host}{alias_note}: {', '.join(written)}. "
@@ -3203,7 +3198,9 @@ def world_tools(
             if (
                 app_js_path.is_file()
                 and EMPTY_ACTIONS_PLACEHOLDER not in index_html
-                and re.search(r"<script\b[^>]*\bsrc\s*=", index_clean, flags=re.IGNORECASE)
+                and re.search(
+                    r"<script\b[^>]*\bsrc\s*=", index_clean, flags=re.IGNORECASE
+                )
             ):
                 app_js = app_js_path.read_text(encoding="utf-8", errors="replace")
                 js_renders_ui = bool(
@@ -3247,7 +3244,7 @@ def world_tools(
                     return _err(
                         f"site_api_method_not_post: site/{js_file.relative_to(site_dir).as_posix()} "
                         "references /api/ without HTTP POST. site_server ONLY accepts POST "
-                        '/api/<tool> with Content-Type: application/json and returns '
+                        "/api/<tool> with Content-Type: application/json and returns "
                         '{"ok": true, "result": <handler_dict>}. Update fetch() calls to use '
                         'method: "POST" and unwrap data.result.'
                     )
@@ -3385,18 +3382,23 @@ def world_tools(
                 for rule in required_rules
                 if not any(sub_goal_covers_rule(sg, rule) for sg in catalogue.sub_goals)
                 and not (
-                    (entry := untestable_rules.get(rule_id(rule)) or untestable_rules.get(rule.strip()))
+                    (
+                        entry := untestable_rules.get(rule_id(rule))
+                        or untestable_rules.get(rule.strip())
+                    )
                     and str(entry.get("reason") or "").strip()
                 )
             ]
             if uncovered_rules:
-                listed = "\n  - ".join(f"{rule_id(rule)}: {rule}" for rule in uncovered_rules)
+                listed = "\n  - ".join(
+                    f"{rule_id(rule)}: {rule}" for rule in uncovered_rules
+                )
                 return _err(
                     "Not saved. These edited or added contract rules have no grading sub-goal yet:\n"
                     f"  - {listed}\n"
-                    "Add a grading sub-goal for each with add_sub_goal(..., covers_rules=[\"rule-...\"]), "
+                    'Add a grading sub-goal for each with add_sub_goal(..., covers_rules=["rule-..."]), '
                     "or if a rule genuinely cannot be tested on this agent's channel/tools, record why "
-                    "with mark_rule_untestable(rule=\"rule-...\", reason=\"...\")."
+                    'with mark_rule_untestable(rule="rule-...", reason="...").'
                 )
         if contract.conversational and not load_simulator_prompt(destination):
             return _err(
@@ -3492,7 +3494,10 @@ def world_tools(
         active_untestable = [
             entry
             for entry in untestable_rules.values()
-            if (entry.get("rule_id") in active_rule_ids or entry.get("rule") in contract.hard_constraints)
+            if (
+                entry.get("rule_id") in active_rule_ids
+                or entry.get("rule") in contract.hard_constraints
+            )
             and entry.get("rule_id") not in covered_rule_ids
             and str(entry.get("reason") or "").strip()
         ]
@@ -3527,7 +3532,10 @@ def world_tools(
             "detail would pass.\n"
             + (
                 f"Untestable rules recorded ({len(active_untestable)}): "
-                + ", ".join(entry.get("rule_id") or entry.get("rule") or "" for entry in active_untestable)
+                + ", ".join(
+                    entry.get("rule_id") or entry.get("rule") or ""
+                    for entry in active_untestable
+                )
                 + ".\n"
                 if active_untestable
                 else ""
@@ -3550,7 +3558,9 @@ def world_tools(
     async def mark_rule_untestable(args: dict[str, Any]) -> dict[str, Any]:
         reason = str(args.get("reason") or "").strip()
         if not reason:
-            return _err("Not recorded: provide a clear reason why this rule cannot be tested.")
+            return _err(
+                "Not recorded: provide a clear reason why this rule cannot be tested."
+            )
         matched = resolve_contract_rule(contract, str(args.get("rule") or ""))
         if matched is None:
             available = "\n  - ".join(

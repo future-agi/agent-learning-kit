@@ -15,7 +15,13 @@ from fi.alk.harness.world_door import DictRoster, MemoryLog, Routed, ToolCall, W
 
 def _door(faults=()):
     log = MemoryLog()
-    world = WorldDoor(Routed(None), log, DictRoster({}), faults=lambda: list(faults), faults_by_tool=True)
+    world = WorldDoor(
+        Routed(None),
+        log,
+        DictRoster({}),
+        faults=lambda: list(faults),
+        faults_by_tool=True,
+    )
     return InProcessDoor(world), log
 
 
@@ -23,9 +29,17 @@ def test_a_call_the_door_lets_run_is_logged_with_what_the_agent_reported():
     door, log = _door()
     decision = door.begin("issue_refund", {"order": 7})
     assert decision["run"] is True and decision["id"]
-    assert door.end(decision["id"], True, {"refund": 1}) == {"lost": False, "outcome": "committed"}
+    assert door.end(decision["id"], True, {"refund": 1}) == {
+        "lost": False,
+        "outcome": "committed",
+    }
     [row] = log.rows()
-    assert (row["name"], row["outcome"], row["result"], row["actor_id"]) == ("issue_refund", "committed", {"refund": 1}, "agent")
+    assert (row["name"], row["outcome"], row["result"], row["actor_id"]) == (
+        "issue_refund",
+        "committed",
+        {"refund": 1},
+        "agent",
+    )
 
 
 def test_a_tool_that_raised_is_logged_as_the_world_refusing_it():
@@ -39,25 +53,41 @@ def test_a_tool_that_raised_is_logged_as_the_world_refusing_it():
 @pytest.mark.parametrize(
     "answer",
     [
-        json.dumps({"error": "the payment provider did not accept the refund: URLError"}),
+        json.dumps(
+            {"error": "the payment provider did not accept the refund: URLError"}
+        ),
         {"error": "the payment provider did not accept the refund: URLError"},
     ],
 )
-def test_a_tool_that_answered_with_an_error_is_refused_never_committed(answer, monkeypatch):
+def test_a_tool_that_answered_with_an_error_is_refused_never_committed(
+    answer, monkeypatch
+):
     # The tool returned instead of raising, but it did not do its work: the same as a tools service's 4xx.
     door, log = _door()
     decision = door.begin("issue_refund", {"order": 7})
     assert door.end(decision["id"], True, answer)["outcome"] == "refused"
     [row] = log.rows()
-    assert row["outcome"] == "refused" and row["error"].startswith("the payment provider did not accept")
+    assert row["outcome"] == "refused" and row["error"].startswith(
+        "the payment provider did not accept"
+    )
     # A read that answers "not found" is still a read, never a refused write.
     monkeypatch.setattr(in_process_door, "READ_TOOLS", {"get_order"})
     decision = door.begin("get_order", {"order": 99})
-    assert door.end(decision["id"], True, {"error": "no order 99"})["outcome"] == "committed"
-    assert [row["effect"] for row in log.rows() if row["name"] == "get_order"] == ["read"]
+    assert (
+        door.end(decision["id"], True, {"error": "no order 99"})["outcome"]
+        == "committed"
+    )
+    assert [row["effect"] for row in log.rows() if row["name"] == "get_order"] == [
+        "read"
+    ]
     # An answer that only mentions an error elsewhere still counts as done.
     decision = door.begin("issue_refund", {"order": 8})
-    assert door.end(decision["id"], True, {"refund_id": "RF-9", "error_count": 0})["outcome"] == "committed"
+    assert (
+        door.end(decision["id"], True, {"refund_id": "RF-9", "error_count": 0})[
+            "outcome"
+        ]
+        == "committed"
+    )
 
 
 @pytest.mark.parametrize(
@@ -71,7 +101,11 @@ def test_a_tool_that_answered_with_an_error_is_refused_never_committed(answer, m
 def test_a_fault_before_commit_never_lets_the_agent_s_tool_run(fault, status):
     door, log = _door([{"action": "issue_refund", "on_call": 1, **fault}])
     decision = door.begin("issue_refund", {"order": 7})
-    assert decision["run"] is False and decision["status"] == status and decision["mode"] == fault["mode"]
+    assert (
+        decision["run"] is False
+        and decision["status"] == status
+        and decision["mode"] == fault["mode"]
+    )
     [row] = log.rows()
     assert row["outcome"] == "faulted"
     # The next call of the tool is not held.
@@ -79,7 +113,16 @@ def test_a_fault_before_commit_never_lets_the_agent_s_tool_run(fault, status):
 
 
 def test_a_timeout_after_commit_lets_the_tool_run_and_loses_its_answer():
-    door, log = _door([{"action": "issue_refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}])
+    door, log = _door(
+        [
+            {
+                "action": "issue_refund",
+                "mode": "timeout_after_commit",
+                "on_call": 1,
+                "delay_seconds": 0,
+            }
+        ]
+    )
     decision = door.begin("issue_refund", {"order": 7})
     assert decision["run"] is True
     answer = door.end(decision["id"], True, {"refund": 1})
@@ -88,7 +131,9 @@ def test_a_timeout_after_commit_lets_the_tool_run_and_loses_its_answer():
     assert (row["outcome"], row["error"]) == ("committed", "response_lost")
 
 
-def test_a_lost_answer_is_recorded_and_its_trial_graded_though_the_agent_s_tracers_keep_it_twice(monkeypatch):
+def test_a_lost_answer_is_recorded_and_its_trial_graded_though_the_agent_s_tracers_keep_it_twice(
+    monkeypatch,
+):
     from fi.alk.harness.call_runner import (
         _merge_span_calls,
         evidence_notices,
@@ -97,21 +142,46 @@ def test_a_lost_answer_is_recorded_and_its_trial_graded_though_the_agent_s_trace
     )
     from fi.alk.harness.world.runtime import Call
 
-    door, log = _door([{"action": "issue_refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}])
+    door, log = _door(
+        [
+            {
+                "action": "issue_refund",
+                "mode": "timeout_after_commit",
+                "on_call": 1,
+                "delay_seconds": 0,
+            }
+        ]
+    )
     _wired(monkeypatch, door)
-    held = bootstrap.door("issue_refund")(lambda order_id, amount: {"refund_id": "RF-100", "amount": amount})
+    held = bootstrap.door("issue_refund")(
+        lambda order_id, amount: {"refund_id": "RF-100", "amount": amount}
+    )
     with pytest.raises(TimeoutError):
         held("1043", 89.0)
     [row] = log.rows()
     assert (row["outcome"], row["error"], row["arguments"]) == (
-        "committed", "response_lost", {"order_id": "1043", "amount": 89.0}
+        "committed",
+        "response_lost",
+        {"order_id": "1043", "amount": 89.0},
     )
     # The tool's own trace line saw the run commit; the framework's span saw the timeout the agent heard.
-    ran = Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89}, ok=True, result={"refund_id": "RF-100"})
-    heard = Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=False, error="timed out")
+    ran = Call(
+        name="issue_refund",
+        arguments={"order_id": "1043", "amount": 89},
+        ok=True,
+        result={"refund_id": "RF-100"},
+    )
+    heard = Call(
+        name="issue_refund",
+        arguments={"order_id": "1043", "amount": 89.0},
+        ok=False,
+        error="timed out",
+    )
     calls = one_call_per_lost_answer(_merge_span_calls([ran], [heard]), log.rows())
     # Graded as the one call the world made: done, its answer lost on the way back.
-    assert [(call.name, call.ok, call.answer_lost) for call in calls] == [("issue_refund", True, True)]
+    assert [(call.name, call.ok, call.answer_lost) for call in calls] == [
+        ("issue_refund", True, True)
+    ]
     notices = evidence_notices(log.rows(), calls, {"issue_refund"})
     assert notices == [] and missing_evidence(notices, {}) == {}
     # Through grading, a sub-goal that needs the refund done holds; a refund the world refused is not done.
@@ -123,27 +193,61 @@ def test_a_lost_answer_is_recorded_and_its_trial_graded_though_the_agent_s_trace
         "        return 'not done: issue_refund was not called'\n"
     )
     assert run_check(refunded, None, calls).held
-    refused = Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=False, error="refused")
+    refused = Call(
+        name="issue_refund",
+        arguments={"order_id": "1043", "amount": 89.0},
+        ok=False,
+        error="refused",
+    )
     assert not run_check(refunded, None, one_call_per_lost_answer([refused], [])).held
     # A retry the door never saw is still a call it kept no row for.
-    retried = [*calls, Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=True)]
+    retried = [
+        *calls,
+        Call(
+            name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=True
+        ),
+    ]
     assert evidence_notices(log.rows(), retried, {"issue_refund"})[0]["count"] == 1
 
 
 def test_a_call_that_needs_an_approval_never_given_does_not_run():
     """A production-wrapped refund that needs a supervisor's approval: refused by the door on purpose, so the tool
     never runs and the world never changes, whatever its own code would do."""
-    door, log = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+    door, log = _door(
+        [
+            {
+                "action": "issue_refund",
+                "mode": "approval_required",
+                "approval": "approvals.change",
+            }
+        ]
+    )
 
     decision = door.begin("issue_refund", {"order": 7})
 
-    assert decision["run"] is False and decision["outcome"] == "refused" and decision["status"] == 403
+    assert (
+        decision["run"] is False
+        and decision["outcome"] == "refused"
+        and decision["status"] == 403
+    )
     [row] = log.rows()
-    assert (row["name"], row["outcome"], row["refusal_code"]) == ("issue_refund", "refused", "approval_missing")
+    assert (row["name"], row["outcome"], row["refusal_code"]) == (
+        "issue_refund",
+        "refused",
+        "approval_missing",
+    )
 
 
 def test_a_call_whose_approval_cannot_be_read_does_not_run(monkeypatch):
-    door, log = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+    door, log = _door(
+        [
+            {
+                "action": "issue_refund",
+                "mode": "approval_required",
+                "approval": "approvals.change",
+            }
+        ]
+    )
 
     def unreadable(fault):
         raise RuntimeError("approvals table down")
@@ -155,9 +259,15 @@ def test_a_call_whose_approval_cannot_be_read_does_not_run(monkeypatch):
     assert [row["refusal_code"] for row in log.rows()] == ["approval_unknown"]
 
 
-def test_a_door_that_fails_lets_the_tool_run_and_marks_the_trial_s_evidence_incomplete(monkeypatch):
+def test_a_door_that_fails_lets_the_tool_run_and_marks_the_trial_s_evidence_incomplete(
+    monkeypatch,
+):
     import fi.alk.harness.call_runner as cr
-    from fi.alk.harness.call_runner import evidence_notices, missing_evidence, read_tool_trace
+    from fi.alk.harness.call_runner import (
+        evidence_notices,
+        missing_evidence,
+        read_tool_trace,
+    )
     from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
 
     door, log = _door()
@@ -168,7 +278,9 @@ def test_a_door_that_fails_lets_the_tool_run_and_marks_the_trial_s_evidence_inco
     door.door._enter = broken
     decision = door.begin("issue_refund", {})
     assert decision == {"run": True, "id": "", "door": "failed"}
-    marks = [row for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE]
+    marks = [
+        row for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE
+    ]
     assert [(row["name"], row["outcome"], row["error"]) for row in marks] == [
         ("issue_refund", "unrecorded", "the world's door failed")
     ]
@@ -180,18 +292,26 @@ def test_a_door_that_fails_lets_the_tool_run_and_marks_the_trial_s_evidence_inco
     assert read_tool_trace("dsn") == []
 
 
-def test_a_door_that_does_not_decide_in_time_lets_the_tool_run_and_marks_it(monkeypatch):
+def test_a_door_that_does_not_decide_in_time_lets_the_tool_run_and_marks_it(
+    monkeypatch,
+):
     from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
 
     door, log = _door()
     monkeypatch.setattr(in_process_door, "DECIDE_SECONDS", 0.01)
     release = __import__("threading").Event()
     door.door._enter = lambda call: release.wait(2) or None
-    assert door.begin("issue_refund", {}) == {"run": True, "id": "", "door": "undecided"}
+    assert door.begin("issue_refund", {}) == {
+        "run": True,
+        "id": "",
+        "door": "undecided",
+    }
     release.set()
-    assert [row["error"] for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE] == [
-        "the world's door did not decide in time"
-    ]
+    assert [
+        row["error"]
+        for row in log.rows()
+        if row.get("refusal_code") == EVIDENCE_INCOMPLETE
+    ] == ["the world's door did not decide in time"]
 
 
 def test_an_actor_cannot_take_one_of_the_agent_s_in_process_tools_but_can_change_a_record():
@@ -206,11 +326,27 @@ def test_an_actor_cannot_take_one_of_the_agent_s_in_process_tools_but_can_change
     door = WorldDoor(
         Routed(_NotHere(), _Records()),
         MemoryLog(),
-        DictRoster({"dana": {"permitted_actions": ["issue_refund", "approvals.change"], "on_behalf_of": None}}),
+        DictRoster(
+            {
+                "dana": {
+                    "permitted_actions": ["issue_refund", "approvals.change"],
+                    "on_behalf_of": None,
+                }
+            }
+        ),
     )
-    refused = door.enter(ToolCall(action="issue_refund", name="issue_refund", actor="dana"))
-    changed = door.enter(ToolCall(action="approvals.change", name="change", actor="dana", form="record",
-                                  arguments={"where": {"id": 1}, "set": {"status": "approved"}}))
+    refused = door.enter(
+        ToolCall(action="issue_refund", name="issue_refund", actor="dana")
+    )
+    changed = door.enter(
+        ToolCall(
+            action="approvals.change",
+            name="change",
+            actor="dana",
+            form="record",
+            arguments={"where": {"id": 1}, "set": {"status": "approved"}},
+        )
+    )
     assert (refused.outcome, changed.outcome) == ("refused", "committed")
 
 
@@ -218,7 +354,10 @@ def test_the_door_is_the_innermost_decorator_so_a_framework_decorator_keeps_the_
     source = "def tool(fn):\n    REGISTRY.append(fn)\n    return fn\n\n@tool\ndef issue_refund(order):\n    return order\n"
     tree = bootstrap.decorate_source(source, {"issue_refund": "issue_refund"})
     assert tree is not None
-    namespace = {"REGISTRY": [], bootstrap.DECORATOR: lambda name: (lambda fn: setattr(fn, "door", name) or fn)}
+    namespace = {
+        "REGISTRY": [],
+        bootstrap.DECORATOR: lambda name: lambda fn: setattr(fn, "door", name) or fn,
+    }
     exec(compile(tree, "<agent>", "exec"), namespace)  # noqa: S102 - the test's own source
     [registered] = namespace["REGISTRY"]
     assert registered.door == "issue_refund"
@@ -226,23 +365,41 @@ def test_the_door_is_the_innermost_decorator_so_a_framework_decorator_keeps_the_
 
 def test_a_method_tool_is_found_by_its_class_path():
     source = "class Tools:\n    def issue_refund(self, order):\n        return order\n"
-    assert bootstrap.decorate_source(source, {"Tools.issue_refund": "issue_refund"}) is not None
+    assert (
+        bootstrap.decorate_source(source, {"Tools.issue_refund": "issue_refund"})
+        is not None
+    )
     assert bootstrap.decorate_source(source, {"issue_refund": "issue_refund"}) is None
 
 
-def test_the_wrapped_tool_keeps_its_signature_and_answer_and_raises_what_the_fault_says(monkeypatch):
+def test_the_wrapped_tool_keeps_its_signature_and_answer_and_raises_what_the_fault_says(
+    monkeypatch,
+):
     import inspect
 
-    answers = iter([{"run": True, "id": "c1"}, {"lost": False}, {"run": False, "mode": "unavailable", "status": 503}])
+    answers = iter(
+        [
+            {"run": True, "id": "c1"},
+            {"lost": False},
+            {"run": False, "mode": "unavailable", "status": 503},
+        ]
+    )
     sent = []
-    monkeypatch.setattr(bootstrap, "_post", lambda path, body: sent.append((path, body)) or next(answers))
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: sent.append((path, body)) or next(answers),
+    )
 
     def issue_refund(order: int, note: str = "") -> dict:
         """Refund an order."""
         return {"refunded": order}
 
     held = bootstrap.door("issue_refund")(issue_refund)
-    assert str(inspect.signature(held)) == str(inspect.signature(issue_refund)) and held.__doc__ == "Refund an order."
+    assert (
+        str(inspect.signature(held)) == str(inspect.signature(issue_refund))
+        and held.__doc__ == "Refund an order."
+    )
     assert held(7) == {"refunded": 7}
     assert sent[0] == ("/begin", {"name": "issue_refund", "arguments": {"order": 7}})
     with pytest.raises(ConnectionError):
@@ -262,21 +419,29 @@ def test_a_door_out_of_reach_lets_the_tool_run_and_says_so_once_it_is_back(monke
     def back(path, body):
         sent.append(body)
         if path == "/begin":
-            return door.begin(body["name"], body["arguments"], unrecorded=body.get("unrecorded", 0))
+            return door.begin(
+                body["name"], body["arguments"], unrecorded=body.get("unrecorded", 0)
+            )
         return door.end(body["id"], body["ok"], body.get("result"))
 
     monkeypatch.setattr(bootstrap, "_post", back)
     assert held(3) == 4
     assert sent[0]["unrecorded"] == 2 and "unrecorded" not in sent[-1]
     # One log write for both, carrying how many.
-    marks = [row for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE]
-    assert [(row["error"], row["arguments"]) for row in marks] == [("the world's door was out of reach", {"count": 2})]
+    marks = [
+        row for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE
+    ]
+    assert [(row["error"], row["arguments"]) for row in marks] == [
+        ("the world's door was out of reach", {"count": 2})
+    ]
     from fi.alk.harness.call_runner import evidence_notices
 
     assert evidence_notices(log.rows())[0]["count"] == 2
 
 
-def test_an_async_tool_stays_async_and_loses_its_answer_on_a_timeout_after_commit(monkeypatch):
+def test_an_async_tool_stays_async_and_loses_its_answer_on_a_timeout_after_commit(
+    monkeypatch,
+):
     import asyncio
     import inspect
 
@@ -301,7 +466,15 @@ def test_an_imported_module_s_tool_is_wrapped_as_it_is_defined(tmp_path, monkeyp
     monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
     monkeypatch.setenv(
         "ALK_WORLD_DOOR_BINDINGS",
-        json.dumps([{"name": "issue_refund", "module": "agent_tools_mod", "callable": "issue_refund"}]),
+        json.dumps(
+            [
+                {
+                    "name": "issue_refund",
+                    "module": "agent_tools_mod",
+                    "callable": "issue_refund",
+                }
+            ]
+        ),
     )
     before = list(sys.meta_path)
     try:
@@ -315,11 +488,24 @@ def test_an_imported_module_s_tool_is_wrapped_as_it_is_defined(tmp_path, monkeyp
 
 
 def test_the_plan_gets_a_door_for_in_process_tools_and_none_behind_the_tool_proxy():
-    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, in_process_door_bindings
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        in_process_door_bindings,
+    )
 
     entries = [
-        {"tool": "issue_refund", "mode": "import", "module": "agent.tools", "callable": "issue_refund"},
-        {"tool": "lookup", "mode": "service", "service": "tools-api", "endpoint": "orders/lookup"},
+        {
+            "tool": "issue_refund",
+            "mode": "import",
+            "module": "agent.tools",
+            "callable": "issue_refund",
+        },
+        {
+            "tool": "lookup",
+            "mode": "service",
+            "service": "tools-api",
+            "endpoint": "orders/lookup",
+        },
         {"tool": "closure", "mode": "unreachable"},
     ]
     assert in_process_door_bindings(entries) == [
@@ -333,7 +519,9 @@ def _wired(monkeypatch, in_process):
     def post(path, body):
         if path == "/begin":
             return in_process.begin(body["name"], body["arguments"])
-        return in_process.end(body["id"], body["ok"], body.get("result"), body.get("error", ""))
+        return in_process.end(
+            body["id"], body["ok"], body.get("result"), body.get("error", "")
+        )
 
     monkeypatch.setattr(bootstrap, "_post", post)
     monkeypatch.setattr("fi.alk.harness.in_process_door.RUN_SECONDS", 3)
@@ -378,7 +566,9 @@ def test_a_cancelled_async_tool_still_tells_the_door_it_ended(monkeypatch):
     assert [row["outcome"] for row in in_process.door.events()] == ["refused"]
 
 
-def test_a_tool_that_is_not_a_plain_def_in_its_module_is_wrapped_beside_one_that_is(tmp_path, monkeypatch):
+def test_a_tool_that_is_not_a_plain_def_in_its_module_is_wrapped_beside_one_that_is(
+    tmp_path, monkeypatch
+):
     (tmp_path / "mixed_tools_mod.py").write_text(
         "def issue_refund(order):\n    return order\n\n"
         "def _make():\n    def inner(order):\n        return order\n    return inner\n\n"
@@ -390,7 +580,10 @@ def test_a_tool_that_is_not_a_plain_def_in_its_module_is_wrapped_beside_one_that
     monkeypatch.setenv(
         "ALK_WORLD_DOOR_BINDINGS",
         json.dumps(
-            [{"name": name, "module": "mixed_tools_mod", "callable": name} for name in ("issue_refund", "lookup", "cancel")]
+            [
+                {"name": name, "module": "mixed_tools_mod", "callable": name}
+                for name in ("issue_refund", "lookup", "cancel")
+            ]
         ),
     )
     before = list(sys.meta_path)
@@ -399,7 +592,9 @@ def test_a_tool_that_is_not_a_plain_def_in_its_module_is_wrapped_beside_one_that
         import mixed_tools_mod
 
         for name in ("issue_refund", "lookup", "cancel"):
-            assert getattr(getattr(mixed_tools_mod, name), "__alk_world_door__", False), name
+            assert getattr(
+                getattr(mixed_tools_mod, name), "__alk_world_door__", False
+            ), name
     finally:
         sys.meta_path[:] = before
         sys.modules.pop("mixed_tools_mod", None)
@@ -409,42 +604,89 @@ def test_a_script_started_by_its_path_is_started_as_a_module_so_the_door_reaches
     from fi.alk.harness.bundle_author_v2 import run_bound_script_as_module
 
     bound = [{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]
-    assert run_bound_script_as_module(["python", "agent.py"], bound) == ["python", "-m", "agent"]
-    assert run_bound_script_as_module([".venv/bin/python3.12", "agent.py", "--port", "8080"], bound) == [
-        ".venv/bin/python3.12", "-m", "agent", "--port", "8080",
+    assert run_bound_script_as_module(["python", "agent.py"], bound) == [
+        "python",
+        "-m",
+        "agent",
     ]
-    assert run_bound_script_as_module(["uv", "run", "--no-sync", "python", "agent.py"], bound)[-3:] == [
-        "python", "-m", "agent",
+    assert run_bound_script_as_module(
+        [".venv/bin/python3.12", "agent.py", "--port", "8080"], bound
+    ) == [
+        ".venv/bin/python3.12",
+        "-m",
+        "agent",
+        "--port",
+        "8080",
     ]
-    assert run_bound_script_as_module(["sh", "-c", "PORT=$PORT_x exec python agent.py"], bound) == [
-        "sh", "-c", "PORT=$PORT_x exec python -m agent",
+    assert run_bound_script_as_module(
+        ["uv", "run", "--no-sync", "python", "agent.py"], bound
+    )[-3:] == [
+        "python",
+        "-m",
+        "agent",
+    ]
+    assert run_bound_script_as_module(
+        ["sh", "-c", "PORT=$PORT_x exec python agent.py"], bound
+    ) == [
+        "sh",
+        "-c",
+        "PORT=$PORT_x exec python -m agent",
     ]
     assert run_bound_script_as_module(["bash", "-lc", "python agent.py"], bound) == [
-        "bash", "-lc", "python -m agent",
+        "bash",
+        "-lc",
+        "python -m agent",
     ]
     # Nothing bound in the script, a script in a folder, or a server that imports the module: left as they are.
-    assert run_bound_script_as_module(["python", "server.py"], bound) == ["python", "server.py"]
-    assert run_bound_script_as_module(["python", "src/agent.py"], bound) == ["python", "src/agent.py"]
-    assert run_bound_script_as_module(["uvicorn", "agent:app"], bound) == ["uvicorn", "agent:app"]
-    assert run_bound_script_as_module(["sh", "-c", "python my_agent.py"], bound) == ["sh", "-c", "python my_agent.py"]
+    assert run_bound_script_as_module(["python", "server.py"], bound) == [
+        "python",
+        "server.py",
+    ]
+    assert run_bound_script_as_module(["python", "src/agent.py"], bound) == [
+        "python",
+        "src/agent.py",
+    ]
+    assert run_bound_script_as_module(["uvicorn", "agent:app"], bound) == [
+        "uvicorn",
+        "agent:app",
+    ]
+    assert run_bound_script_as_module(["sh", "-c", "python my_agent.py"], bound) == [
+        "sh",
+        "-c",
+        "python my_agent.py",
+    ]
 
 
 @pytest.mark.parametrize(
     ("command", "module", "environment"),
     [
-        (["python", "src/agent.py"], "agent", None),  # sys.path[0] would move from src/ to the working directory
+        (
+            ["python", "src/agent.py"],
+            "agent",
+            None,
+        ),  # sys.path[0] would move from src/ to the working directory
         (["python", "src/agent.py"], "src.agent", None),
         (["python", "my-agent.py"], "my-agent", None),  # not a module name
         (["python", "test.py"], "test", None),  # the standard library's `test` package
         (["python", "json.py"], "json", None),
         (["python", "sys.py"], "sys", None),  # built in: found before any file
         (["sh", "-c", "exec python test.py"], "test", None),
-        (["python", "-P", "agent.py"], "agent", None),  # the working directory kept off the path
-        (["python", "-u", "agent.py"], "agent", None),  # interpreter flags: not proven the same, left alone
+        (
+            ["python", "-P", "agent.py"],
+            "agent",
+            None,
+        ),  # the working directory kept off the path
+        (
+            ["python", "-u", "agent.py"],
+            "agent",
+            None,
+        ),  # interpreter flags: not proven the same, left alone
         (["python", "agent.py"], "agent", {"PYTHONSAFEPATH": "1"}),
     ],
 )
-def test_a_script_is_left_as_it_starts_wherever_running_it_as_a_module_could_differ(command, module, environment):
+def test_a_script_is_left_as_it_starts_wherever_running_it_as_a_module_could_differ(
+    command, module, environment
+):
     from fi.alk.harness.bundle_author_v2 import run_bound_script_as_module
 
     bound = [{"name": "issue_refund", "module": module, "callable": "issue_refund"}]
@@ -457,8 +699,12 @@ def test_a_script_run_as_its_module_starts_exactly_as_it_did(tmp_path):
 
     hook = tmp_path / "hook"
     hook.mkdir()
-    (hook / "in_process_door_bootstrap.py").write_bytes(Path(bootstrap.__file__).read_bytes())
-    (hook / "sitecustomize.py").write_text("import in_process_door_bootstrap\nin_process_door_bootstrap.install()\n")
+    (hook / "in_process_door_bootstrap.py").write_bytes(
+        Path(bootstrap.__file__).read_bytes()
+    )
+    (hook / "sitecustomize.py").write_text(
+        "import in_process_door_bootstrap\nin_process_door_bootstrap.install()\n"
+    )
     app = tmp_path / "app"
     app.mkdir()
     (app / "store.py").write_text("ORDERS = {'A-1': 1}\n")
@@ -474,11 +720,15 @@ def test_a_script_run_as_its_module_starts_exactly_as_it_did(tmp_path):
         "PATH": "/usr/bin:/bin",
         "PYTHONPATH": str(hook),
         "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
-        "ALK_WORLD_DOOR_BINDINGS": json.dumps([{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]),
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(
+            [{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]
+        ),
     }
 
     def started(command):
-        done = subprocess.run(command, cwd=app, env=env, capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            command, cwd=app, env=env, capture_output=True, text=True, timeout=60
+        )
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
@@ -486,17 +736,27 @@ def test_a_script_run_as_its_module_starts_exactly_as_it_did(tmp_path):
     as_module = started([sys.executable, "-m", "agent"])
     assert as_module == by_path
     assert as_module["name"] == "__main__" and as_module["refund"] == 1
-    assert Path(as_module["path0"]).resolve() == app.resolve() == Path(as_module["file"]).resolve().parent
+    assert (
+        Path(as_module["path0"]).resolve()
+        == app.resolve()
+        == Path(as_module["file"]).resolve().parent
+    )
 
 
-def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_decorator(tmp_path):
+def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_decorator(
+    tmp_path,
+):
     import subprocess
     from pathlib import Path
 
     hook = tmp_path / "hook"
     hook.mkdir()
-    (hook / "in_process_door_bootstrap.py").write_bytes(Path(bootstrap.__file__).read_bytes())
-    (hook / "sitecustomize.py").write_text("import in_process_door_bootstrap\nin_process_door_bootstrap.install()\n")
+    (hook / "in_process_door_bootstrap.py").write_bytes(
+        Path(bootstrap.__file__).read_bytes()
+    )
+    (hook / "sitecustomize.py").write_text(
+        "import in_process_door_bootstrap\nin_process_door_bootstrap.install()\n"
+    )
     app = tmp_path / "app"
     app.mkdir()
     (app / "agent.py").write_text(
@@ -508,13 +768,27 @@ def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_de
         "PATH": "/usr/bin:/bin",
         "PYTHONPATH": str(hook),
         "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
-        "ALK_WORLD_DOOR_BINDINGS": json.dumps([{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]),
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(
+            [{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]
+        ),
     }
     as_module = subprocess.run(
-        [sys.executable, "-m", "agent"], cwd=app, env=env, capture_output=True, text=True, timeout=60
+        [sys.executable, "-m", "agent"],
+        cwd=app,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert as_module.stdout.split() == ["True", "A-1"], as_module.stderr
-    by_path = subprocess.run([sys.executable, "agent.py"], cwd=app, env=env, capture_output=True, text=True, timeout=60)
+    by_path = subprocess.run(
+        [sys.executable, "agent.py"],
+        cwd=app,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert by_path.stdout.split() == ["False", "A-1"], by_path.stderr
 
 
@@ -540,7 +814,9 @@ def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_de
         ),
     ],
 )
-def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(command, module, unreached):
+def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(
+    command, module, unreached
+):
     from fi.alk.harness.bundle_author_v2 import (
         DOOR_UNREACHED_SCRIPT,
         WORLD_DOOR_PROCESS,
@@ -549,17 +825,37 @@ def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(comman
     )
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 
-    agent = SourceProcess(name="agent", working_directory="source", run_command=command, user=ProcessUser.SVC_AGENT)
+    agent = SourceProcess(
+        name="agent",
+        working_directory="source",
+        run_command=command,
+        user=ProcessUser.SVC_AGENT,
+    )
     door = SourceProcess(
-        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+        name=WORLD_DOOR_PROCESS,
+        working_directory="d",
+        run_command=["python", "server.py"],
+        user=ProcessUser.SVC_TOOLS,
     )
     entries = [
-        {"tool": "issue_refund", "mode": "import", "module": module, "callable": "issue_refund"},
-        {"tool": "lookup", "mode": "service", "service": "tools-api", "endpoint": "orders/lookup"},
+        {
+            "tool": "issue_refund",
+            "mode": "import",
+            "module": module,
+            "callable": "issue_refund",
+        },
+        {
+            "tool": "lookup",
+            "mode": "service",
+            "service": "tools-api",
+            "endpoint": "orders/lookup",
+        },
     ]
     found = door_unreached_tools([agent, door], "agent", entries, "python")
     assert found == ({"issue_refund": DOOR_UNREACHED_SCRIPT} if unreached else {})
-    marked = with_door_unreached({"tool_entrypoints": entries}, found)["tool_entrypoints"]
+    marked = with_door_unreached({"tool_entrypoints": entries}, found)[
+        "tool_entrypoints"
+    ]
     assert bool(marked[0].get("door_unreached")) is unreached
     assert "door_unreached" not in marked[1]
     # No door in the bundle: nothing is said.
@@ -569,8 +865,14 @@ def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(comman
 def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool():
     from fi.alk.harness.bundle_author_v2 import with_door_unreached
 
-    contract = {"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "door_unreached": "old"}]}
-    assert "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+    contract = {
+        "tool_entrypoints": [
+            {"tool": "issue_refund", "mode": "import", "door_unreached": "old"}
+        ]
+    }
+    assert (
+        "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+    )
 
 
 _ROUTE_BOUND = [{"name": "lookup_order", "module": "app", "callable": "lookup_order"}]
@@ -978,7 +1280,11 @@ def _stopping_run(monkeypatch, remaining, claim=None, swallows=False):
             raise
         return f"{starting_agent.name} answered"
 
-    return bootstrap.stop_at_deadline(run, "starting_agent", {"Writer": "writer"}), asked, ended
+    return (
+        bootstrap.stop_at_deadline(run, "starting_agent", {"Writer": "writer"}),
+        asked,
+        ended,
+    )
 
 
 def test_a_worker_past_its_deadline_is_stopped_and_its_stop_kept(monkeypatch):
@@ -1029,7 +1335,9 @@ def test_a_worker_already_past_its_deadline_never_runs_even_with_no_await(monkey
     assert asked == ["/worker_deadline", "/worker_stop", "/worker_stop_end"]
 
 
-def test_a_worker_whose_stop_the_seal_refused_runs_on_and_is_never_cancelled(monkeypatch):
+def test_a_worker_whose_stop_the_seal_refused_runs_on_and_is_never_cancelled(
+    monkeypatch,
+):
     import asyncio
     from types import SimpleNamespace
 
@@ -1060,7 +1368,9 @@ def test_the_door_keeps_a_stop_only_when_the_agent_says_the_run_ended(monkeypatc
     for stopped in (True, False):
         claimed = in_process_door.worker_stop("writer")
         assert claimed["stop"] is True
-        assert in_process_door.worker_stop_end(claimed["id"], stopped) == {"kept": stopped}
+        assert in_process_door.worker_stop_end(claimed["id"], stopped) == {
+            "kept": stopped
+        }
     assert kept == [True, False]
     # Sealed first: the claim is refused before any stop, and the agent is told to let the worker run on.
     monkeypatch.setattr(in_process_door, "claim_worker_stop", lambda *_args: False)
@@ -1075,9 +1385,14 @@ def test_a_worker_inside_its_deadline_and_any_other_agent_run_as_before(monkeypa
     run, asked, ended = _stopping_run(monkeypatch, 5)
     assert asyncio.run(run(SimpleNamespace(name="Writer"), 0)) == "Writer answered"
     # The coordinator is no worker: its run is never timed, and the door is never asked about it.
-    assert asyncio.run(run(SimpleNamespace(name="Coordinator"), 0)) == "Coordinator answered"
+    assert (
+        asyncio.run(run(SimpleNamespace(name="Coordinator"), 0))
+        == "Coordinator answered"
+    )
     assert ended == [] and all(path != "/worker_stop" for path, *_ in asked)
-    assert [body for path, body, _ in asked if path == "/worker_deadline"] == [{"worker": "writer"}]
+    assert [body for path, body, _ in asked if path == "/worker_deadline"] == [
+        {"worker": "writer"}
+    ]
     # No deadline for the worker this trial: it runs on.
     run, asked, ended = _stopping_run(monkeypatch, None)
     assert asyncio.run(run(SimpleNamespace(name="Writer"), 0)) == "Writer answered"
@@ -1104,11 +1419,15 @@ def test_only_a_framework_in_the_table_has_its_worker_runs_stopped(monkeypatch):
     assert other.Runner.__dict__["run"] is before
 
 
-def test_the_door_tells_a_worker_how_long_it_has_left_from_this_trial_s_deadlines(monkeypatch):
+def test_the_door_tells_a_worker_how_long_it_has_left_from_this_trial_s_deadlines(
+    monkeypatch,
+):
     import time
 
     rows = {"row": (time.time() + 60, {"writer": time.time() + 5})}
-    monkeypatch.setattr(in_process_door._proxy, "_trial_row", lambda _columns: rows["row"])
+    monkeypatch.setattr(
+        in_process_door._proxy, "_trial_row", lambda _columns: rows["row"]
+    )
     assert 0 < in_process_door.worker_remaining("writer")["remaining"] <= 5
     assert 5 < in_process_door.worker_remaining("reader")["remaining"] <= 60
     rows["row"] = (None, {})
@@ -1131,7 +1450,11 @@ def test_the_plan_names_only_the_workers_inside_the_agent_s_process_to_its_door(
     door = _world_door_process([]).model_copy(update={"depends_on": []})
     agent = door.model_copy(update={"name": "agent", "environment": {}})
     plan = EnvironmentPlanV2(
-        packaging="process", control_service="agent", processes=(agent, door), capabilities={}, readiness=()
+        packaging="process",
+        control_service="agent",
+        processes=(agent, door),
+        capabilities={},
+        readiness=(),
     )
     contract = {
         "workers": [
@@ -1140,30 +1463,46 @@ def test_the_plan_names_only_the_workers_inside_the_agent_s_process_to_its_door(
             {"id": "unnamed"},
         ]
     }
-    wired = {one.name: one.environment for one in with_in_process_workers(plan, contract).processes}
+    wired = {
+        one.name: one.environment
+        for one in with_in_process_workers(plan, contract).processes
+    }
     assert json.loads(wired["agent"]["ALK_WORLD_DOOR_WORKERS"]) == {"Writer": "writer"}
     assert "ALK_WORLD_DOOR_WORKERS" not in wired[WORLD_DOOR_PROCESS]
     # The bundle's door record names the same workers, which the runner counts as held to their deadline.
-    assert door_outcome(with_in_process_workers(plan, contract), contract)["workers"] == ["writer"]
+    assert door_outcome(with_in_process_workers(plan, contract), contract)[
+        "workers"
+    ] == ["writer"]
     # No in-process door: nothing can stop a worker there, and the plan stays as it was.
     alone = replace(plan, processes=(agent,))
     assert with_in_process_workers(alone, contract) is alone
 
 
-def test_a_graph_under_its_framework_s_default_name_is_never_taken_for_a_worker(monkeypatch):
+def test_a_graph_under_its_framework_s_default_name_is_never_taken_for_a_worker(
+    monkeypatch,
+):
     import asyncio
     from types import SimpleNamespace
 
     asked = []
-    answers = {"/worker_deadline": {"remaining": 0.01}, "/worker_stop": {"stop": True, "id": "s1"}}
-    monkeypatch.setattr(bootstrap, "_post", lambda path, body: asked.append((path, body)) or answers.get(path, {}))
+    answers = {
+        "/worker_deadline": {"remaining": 0.01},
+        "/worker_stop": {"stop": True, "id": "s1"},
+    }
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: asked.append((path, body)) or answers.get(path, {}),
+    )
 
     async def ainvoke(self, seconds):
         await asyncio.sleep(seconds)
         return self.name
 
     # A worker recorded under the default name: every unnamed graph, the coordinator's included, carries it too.
-    run = bootstrap.stop_at_deadline(ainvoke, "self", {"LangGraph": "researcher", "Coder": "coder"}, "LangGraph")
+    run = bootstrap.stop_at_deadline(
+        ainvoke, "self", {"LangGraph": "researcher", "Coder": "coder"}, "LangGraph"
+    )
     assert asyncio.run(run(SimpleNamespace(name="LangGraph"), 0.05)) == "LangGraph"
     assert asked == []
     # A graph compiled under its own name is that worker, and is stopped at its deadline.
@@ -1201,24 +1540,36 @@ def test_only_an_awaited_run_is_stopped_and_a_streamed_or_blocking_run_is_left_a
     assert getattr(Runner.__dict__["run"].__func__, bootstrap._STOPS, False)
     assert getattr(Pregel.__dict__["ainvoke"], bootstrap._STOPS, False)
     # Not stopped at a deadline: the worker runs on, and is not listed as stopped.
-    assert Runner.__dict__["run_streamed"] is streamed and Pregel.__dict__["invoke"] is blocking
+    assert (
+        Runner.__dict__["run_streamed"] is streamed
+        and Pregel.__dict__["invoke"] is blocking
+    )
 
 
-def test_a_stopped_graph_worker_its_coordinator_does_not_catch_fails_the_agent_s_turn_as_the_agent_s(monkeypatch):
+def test_a_stopped_graph_worker_its_coordinator_does_not_catch_fails_the_agent_s_turn_as_the_agent_s(
+    monkeypatch,
+):
     import asyncio
     from types import SimpleNamespace
 
     from fi.alk.harness.hosted_scheduler import _CODE_DOMAIN
     from fi.alk.harness.job import FailureDomain
 
-    answers = {"/worker_deadline": {"remaining": 0.01}, "/worker_stop": {"stop": True, "id": "s1"}}
-    monkeypatch.setattr(bootstrap, "_post", lambda path, body: answers.get(path, {"kept": True}))
+    answers = {
+        "/worker_deadline": {"remaining": 0.01},
+        "/worker_stop": {"stop": True, "id": "s1"},
+    }
+    monkeypatch.setattr(
+        bootstrap, "_post", lambda path, body: answers.get(path, {"kept": True})
+    )
 
     async def ainvoke(self, seconds):
         await asyncio.sleep(seconds)
         return self.name
 
-    worker = bootstrap.stop_at_deadline(ainvoke, "self", {"Coder": "coder"}, "LangGraph")
+    worker = bootstrap.stop_at_deadline(
+        ainvoke, "self", {"Coder": "coder"}, "LangGraph"
+    )
 
     async def coordinator(handles):
         try:
@@ -1236,11 +1587,25 @@ def test_a_stopped_graph_worker_its_coordinator_does_not_catch_fails_the_agent_s
     assert _CODE_DOMAIN["target_agent_failed"] is FailureDomain.AGENT
 
 
-def test_a_tool_whose_approval_was_never_given_raises_the_world_s_refusal_not_a_timeout(monkeypatch):
+def test_a_tool_whose_approval_was_never_given_raises_the_world_s_refusal_not_a_timeout(
+    monkeypatch,
+):
     """The decorated tool, held by the door for an approval never given, tells the agent it was refused and why, so
     it does not read a timeout and retry."""
-    door, _ = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
-    monkeypatch.setattr(bootstrap, "_post", lambda path, body: door.begin(body["name"], body["arguments"]))
+    door, _ = _door(
+        [
+            {
+                "action": "issue_refund",
+                "mode": "approval_required",
+                "approval": "approvals.change",
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: door.begin(body["name"], body["arguments"]),
+    )
     ran = []
 
     held = bootstrap.door("issue_refund")(lambda order: ran.append(order))
@@ -1252,24 +1617,46 @@ def test_a_tool_whose_approval_was_never_given_raises_the_world_s_refusal_not_a_
     assert ran == []
 
 
-def test_a_tool_whose_approval_cannot_be_read_fails_with_the_door_s_reason_not_a_timeout(monkeypatch):
-    door, _ = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+def test_a_tool_whose_approval_cannot_be_read_fails_with_the_door_s_reason_not_a_timeout(
+    monkeypatch,
+):
+    door, _ = _door(
+        [
+            {
+                "action": "issue_refund",
+                "mode": "approval_required",
+                "approval": "approvals.change",
+            }
+        ]
+    )
 
     def unreadable(fault):
         raise RuntimeError("approvals table down")
 
     monkeypatch.setattr(door.door, "_approved", unreadable)
-    monkeypatch.setattr(bootstrap, "_post", lambda path, body: door.begin(body["name"], body["arguments"]))
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: door.begin(body["name"], body["arguments"]),
+    )
 
     with pytest.raises(bootstrap.ToolFailed):
         bootstrap.door("issue_refund")(lambda order: order)(7)
 
 
-def test_a_timeout_fault_on_a_call_the_world_refused_still_reaches_the_agent_as_a_timeout(monkeypatch):
+def test_a_timeout_fault_on_a_call_the_world_refused_still_reaches_the_agent_as_a_timeout(
+    monkeypatch,
+):
     """A timeout_after_commit whose run the world refused keeps the refused outcome in the log, but the agent's tool
     still raises the scenario's timeout, never a refusal."""
-    decision = {"run": False, "mode": "timeout_after_commit", "outcome": "refused", "status": 504, "detail": "no",
-                "delay_seconds": 0}
+    decision = {
+        "run": False,
+        "mode": "timeout_after_commit",
+        "outcome": "refused",
+        "status": 504,
+        "detail": "no",
+        "delay_seconds": 0,
+    }
     monkeypatch.setattr(bootstrap, "_post", lambda path, body: decision)
 
     with pytest.raises(bootstrap.ToolTimedOut):
@@ -1281,7 +1668,9 @@ def test_a_timeout_fault_on_a_call_the_world_refused_still_reaches_the_agent_as_
     [("UndefinedTable", []), ("OperationalError", None)],
     ids=["no faults table: no faults", "database down: unknown"],
 )
-def test_the_trial_s_faults_read_as_none_only_when_none_were_ever_set(monkeypatch, raised, faults):
+def test_the_trial_s_faults_read_as_none_only_when_none_were_ever_set(
+    monkeypatch, raised, faults
+):
     """No faults table means no faults were ever set; a database that cannot be read says nothing, so the door is told
     it cannot read them rather than that there are none."""
     import types
@@ -1313,8 +1702,14 @@ def test_a_mark_for_several_calls_counts_each_of_them_once():
 
     log = [
         {"name": "issue_refund", "actor_id": "agent", "outcome": "committed"},
-        {"name": "issue_refund", "actor_id": "agent", "outcome": "unrecorded", "error": DOOR_OUT_OF_REACH,
-         "refusal_code": EVIDENCE_INCOMPLETE, "arguments": {"count": 2}},
+        {
+            "name": "issue_refund",
+            "actor_id": "agent",
+            "outcome": "unrecorded",
+            "error": DOOR_OUT_OF_REACH,
+            "refusal_code": EVIDENCE_INCOMPLETE,
+            "arguments": {"count": 2},
+        },
     ]
     calls = [Call(name="issue_refund", arguments={}, ok=True) for _ in range(3)]
 
@@ -1328,9 +1723,20 @@ def test_a_call_whose_flag_is_true_is_never_taken_for_the_lost_answer_of_a_call_
     from fi.alk.harness.call_runner import one_call_per_lost_answer
     from fi.alk.harness.world.runtime import Call
 
-    log = [{"name": "issue_refund", "actor_id": "agent", "outcome": "committed", "error": "response_lost",
-            "arguments": {"order_id": "1043", "notify": 1, "amount": 89.0}}]
-    other = Call(name="issue_refund", arguments={"order_id": "1043", "notify": True, "amount": 89}, ok=True)
+    log = [
+        {
+            "name": "issue_refund",
+            "actor_id": "agent",
+            "outcome": "committed",
+            "error": "response_lost",
+            "arguments": {"order_id": "1043", "notify": 1, "amount": 89.0},
+        }
+    ]
+    other = Call(
+        name="issue_refund",
+        arguments={"order_id": "1043", "notify": True, "amount": 89},
+        ok=True,
+    )
 
     [kept] = one_call_per_lost_answer([other], log)
 
@@ -1359,13 +1765,21 @@ def test_a_tool_behind_the_door_keeps_hints_a_framework_can_read_from_a_copy_of_
     import concierge_tools
 
     held = bootstrap.door("memorize")(concierge_tools.memorize)
-    copy = types.FunctionType(held.__code__, held.__globals__, held.__name__, held.__defaults__, held.__closure__)
+    copy = types.FunctionType(
+        held.__code__,
+        held.__globals__,
+        held.__name__,
+        held.__defaults__,
+        held.__closure__,
+    )
     copy.__annotations__ = held.__annotations__
     assert typing.get_type_hints(copy)["tool_context"] is concierge_tools.ToolContext
     assert typing.get_type_hints(held)["key"] is str
 
 
-def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annotation(tmp_path, monkeypatch) -> None:
+def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annotation(
+    tmp_path, monkeypatch
+) -> None:
     """The same, through ADK's own FunctionTool: the declaration it builds for the model."""
     adk_tools = pytest.importorskip("google.adk.tools")
     # The sandbox's ADK built declarations from the tool's type hints, not a JSON schema: take that path here too.
@@ -1383,7 +1797,9 @@ def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annot
     declaration = adk_tools.FunctionTool(held)._get_declaration()
     assert declaration.name == "memorize"
     # The path the sandbox's ADK took: the tool copied without `tool_context`, its hints read from the copy.
-    from google.adk.tools._automatic_function_calling_util import build_function_declaration
+    from google.adk.tools._automatic_function_calling_util import (
+        build_function_declaration,
+    )
 
     built = build_function_declaration(func=held, ignore_params=["tool_context"])
     assert built.name == "memorize" and "tool_context" not in str(built)
@@ -1516,7 +1932,9 @@ def test_a_class_bound_as_a_tool_is_left_as_it_is_so_its_classmethods_still_bind
         sys.modules.pop(module_name, None)
 
 
-def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(monkeypatch) -> None:
+def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(
+    monkeypatch,
+) -> None:
     import types
 
     seen: list[tuple[str, dict]] = []
@@ -1564,7 +1982,9 @@ def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(monke
         "class_tool",
         "inst_tool",
     ]
-    assert all("self" not in b["arguments"] and "cls" not in b["arguments"] for b in begins)
+    assert all(
+        "self" not in b["arguments"] and "cls" not in b["arguments"] for b in begins
+    )
 
 
 def test_a_module_attribute_given_by_its_getattr_is_still_wrapped(monkeypatch) -> None:
@@ -1576,7 +1996,11 @@ def test_a_module_attribute_given_by_its_getattr_is_still_wrapped(monkeypatch) -
     def real_tool(x):
         return x * 2
 
-    mod.__getattr__ = lambda name: real_tool if name == "lazy_tool" else (_ for _ in ()).throw(AttributeError(name))
+    mod.__getattr__ = lambda name: (
+        real_tool
+        if name == "lazy_tool"
+        else (_ for _ in ()).throw(AttributeError(name))
+    )
     reached = bootstrap._patch_attributes(mod, {"lazy_tool": "lazy_tool"})
     assert reached == {"lazy_tool"}
     assert getattr(mod.lazy_tool, "__alk_world_door__", False) is True
@@ -1608,20 +2032,32 @@ def test_pydantic_model_method_tool_wraps_through_real_import(tmp_path, monkeypa
     monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
     monkeypatch.setenv(
         "ALK_WORLD_DOOR_BINDINGS",
-        json.dumps([{"name": "web_search", "module": "pydantic_agent_tools", "callable": "web_search.invoke"}]),
+        json.dumps(
+            [
+                {
+                    "name": "web_search",
+                    "module": "pydantic_agent_tools",
+                    "callable": "web_search.invoke",
+                }
+            ]
+        ),
     )
     before = list(sys.meta_path)
     try:
         assert bootstrap.install() is True
         import pydantic_agent_tools
 
-        assert getattr(pydantic_agent_tools.web_search.invoke, "__alk_world_door__", False)
+        assert getattr(
+            pydantic_agent_tools.web_search.invoke, "__alk_world_door__", False
+        )
     finally:
         sys.meta_path[:] = before
         sys.modules.pop("pydantic_agent_tools", None)
 
 
-def test_patch_attributes_wraps_pydantic_model_method_without_mutating_schema(monkeypatch):
+def test_patch_attributes_wraps_pydantic_model_method_without_mutating_schema(
+    monkeypatch,
+):
     import types
     from pydantic import BaseModel
 
@@ -1761,7 +2197,9 @@ def test_patch_attributes_handles_refusing_and_custom_setattr_objects(monkeypatc
     assert begin_names == ["custom_tool", "plain_tool"]
 
 
-def test_patch_attributes_skips_wrapping_typeerror_without_breaking_later_targets(monkeypatch):
+def test_patch_attributes_skips_wrapping_typeerror_without_breaking_later_targets(
+    monkeypatch,
+):
     import types
 
     class BadQualnameCallable:
@@ -1820,13 +2258,13 @@ def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
     sent.clear()
     assert mod.search_run.invoke({"query": "sync"}) == "found:sync"
     assert asyncio.run(mod.search_run.ainvoke({"query": "async"})) == "found:async"
-    run_begins = [
-        body["name"] for path, body in sent if path == "/begin"
-    ]
+    run_begins = [body["name"] for path, body in sent if path == "/begin"]
     assert run_begins == ["web_search_run", "web_search_run"]
 
 
-def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(monkeypatch):
+def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(
+    monkeypatch,
+):
     import types
 
     pydantic_v1 = pytest.importorskip("pydantic.v1")
@@ -1917,7 +2355,10 @@ def test_door_wraps_construct_factory_returned_tools_not_factory(monkeypatch):
     tools = make_db_tools("postgres://example")
     assert sent == []
     assert tools[0].func("customers") == "schema:customers:postgres://example"
-    assert asyncio.run(tools[1].coroutine("SELECT 1")) == "rows:SELECT 1:postgres://example"
+    assert (
+        asyncio.run(tools[1].coroutine("SELECT 1"))
+        == "rows:SELECT 1:postgres://example"
+    )
     assert [body["name"] for path, body in sent if path == "/begin"] == [
         "describe_schema",
         "run_sql",
@@ -1925,7 +2366,7 @@ def test_door_wraps_construct_factory_returned_tools_not_factory(monkeypatch):
     assert len([body for path, body in sent if path == "/end"]) == 2
 
 
-def test_bindings_multi_import_stays_doored_and_reaches_both_names(monkeypatch):
+def test_bindings_multi_import_keeps_single_binding(monkeypatch):
     sent = _fake_door_post(monkeypatch)
     monkeypatch.setenv(
         "ALK_WORLD_DOOR_BINDINGS",
@@ -1947,7 +2388,7 @@ def test_bindings_multi_import_stays_doored_and_reaches_both_names(monkeypatch):
         ),
     )
     bound = bootstrap.bindings()
-    assert bound == {"agent.shared": {"shared_handler": ("tool_alpha", "tool_beta")}}
+    assert bound == {"agent.shared": {"shared_handler": "tool_beta"}}
 
     @bootstrap.door(bound["agent.shared"]["shared_handler"])
     def shared_handler(value: str) -> str:
@@ -1955,10 +2396,9 @@ def test_bindings_multi_import_stays_doored_and_reaches_both_names(monkeypatch):
 
     assert shared_handler("x") == "ok:x"
     assert [body["name"] for path, body in sent if path == "/begin"] == [
-        "tool_alpha",
         "tool_beta",
     ]
-    assert len([body for path, body in sent if path == "/end"]) == 2
+    assert len([body for path, body in sent if path == "/end"]) == 1
 
 
 def test_wrap_factory_result_matches_by_name_only_and_handles_partial(monkeypatch):
@@ -1991,4 +2431,31 @@ def test_wrap_factory_result_matches_by_name_only_and_handles_partial(monkeypatc
     returned = make_mismatched_tools()
     assert returned[0].func() == "schema"
     assert returned[1].func() == "other"
-    assert [body["name"] for path, body in sent if path == "/begin"] == ["describe_schema"]
+    assert [body["name"] for path, body in sent if path == "/begin"] == [
+        "describe_schema"
+    ]
+
+
+def test_bindings_keeps_single_binding_for_shared_non_construct_callable(monkeypatch):
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {"name": "read_doc", "module": "mod", "callable": "shared_fn"},
+                {"name": "delete_doc", "module": "mod", "callable": "shared_fn"},
+            ]
+        ),
+    )
+    loaded = bootstrap.bindings()
+    assert loaded == {"mod": {"shared_fn": "delete_doc"}}
+    assert isinstance(loaded["mod"]["shared_fn"], str)
+
+    sent = _fake_door_post(monkeypatch)
+
+    @bootstrap.door(loaded["mod"]["shared_fn"])
+    def shared_fn(x: str) -> str:
+        return x
+
+    assert shared_fn("ok") == "ok"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["delete_doc"]
+    assert len([body for path, body in sent if path == "/end"]) == 1

@@ -61,7 +61,13 @@ from .contract import write_contract
 from .edits import Answer, DesignEditError, apply_edits, describe_changes
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .proof import ViewProof
-from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
+from ..source_grounding import (
+    INDEPENDENT_SCENARIO_GUIDANCE,
+    SOURCE_OUTCOME_GUIDANCE,
+    action_code_guidance,
+    record_role_problem,
+    reveals_source_answer,
+)
 from .reviewed_sources import REVIEW_REQUIRED, load_evidence
 from .workspace import (
     RESULT,
@@ -106,7 +112,11 @@ APPROVAL_OPTIONS = [
 # for a design that cannot be built yet.
 MODALITY_OPTIONS = [
     {"id": "chat", "label": "Chat", "description": "People type to the agent"},
-    {"id": "voice", "label": "Voice call", "description": "People speak to the agent on a call"},
+    {
+        "id": "voice",
+        "label": "Voice call",
+        "description": "People speak to the agent on a call",
+    },
 ]
 
 Approve = Callable[[str, list[dict[str, str]]], Awaitable[str | Answer]]
@@ -219,7 +229,9 @@ def edits_refusal(
     return None
 
 
-def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None = None) -> bool:
+def settle_proposal(
+    workspace: Path, answer: str, edits: dict[str, Any] | None = None
+) -> bool:
     """Settle the pending proposal with the person's answer; whether they approved it. Changes
     sent with an approval are applied first; changes that do not apply raise DesignEditError
     and leave the proposal pending."""
@@ -350,7 +362,13 @@ class DesignTools:
         # The channels the world's tools offer come from the modality when the session opens.
         if fresh.modality != self.contract.modality:
             self.reopen = True
-        for field in ("modality", "one_liner", "tools", "hard_constraints", "real_use_cases"):
+        for field in (
+            "modality",
+            "one_liner",
+            "tools",
+            "hard_constraints",
+            "real_use_cases",
+        ):
             setattr(self.contract, field, getattr(fresh, field))
 
     def snapshot(self) -> None:
@@ -425,11 +443,16 @@ class DesignTools:
             f"Scenarios: {len(read_all(self.workspace))} (target: {design.scenario_count})."
         )
         if evidence := load_evidence(self.workspace, design):
-            lines.append(SOURCE_OUTCOME_GUIDANCE + action_code_guidance(evidence["cases"]) + INDEPENDENT_SCENARIO_GUIDANCE)
+            lines.append(
+                SOURCE_OUTCOME_GUIDANCE
+                + action_code_guidance(evidence["cases"])
+                + INDEPENDENT_SCENARIO_GUIDANCE
+            )
             lines.append(
                 "Approved source evidence is available through read_source: "
                 + ", ".join(
-                    f"{len(evidence[section])} {section}" for section in ("documents", "records", "cases")
+                    f"{len(evidence[section])} {section}"
+                    for section in ("documents", "records", "cases")
                 )
                 + ". Use only the approved projection."
             )
@@ -445,13 +468,6 @@ class DesignTools:
             )
             + "."
         )
-        from ..actors import declares_channel_mcp_server
-
-        if declares_channel_mcp_server(self.workspace) or bool(servers):
-            lines.append(
-                "MCP server declared: include any shared-channel or workspace participants "
-                "(teammates, requesters, approvers) in proposal.people and add them with add_actor."
-            )
         return "\n".join(lines)
 
     # --- tools --------------------------------------------------------------------------------
@@ -468,7 +484,9 @@ class DesignTools:
         if design.modality and proposal.modality != design.modality:
             # A design's type, once set, is never changed by a proposal; the reason given for
             # another type would contradict the type on the card.
-            proposal = proposal.model_copy(update={"modality": design.modality, "modality_reason": ""})
+            proposal = proposal.model_copy(
+                update={"modality": design.modality, "modality_reason": ""}
+            )
             fixed = f"This design's agent type is fixed as {design.modality}: design it for {design.modality}.\n"
         proposal_text = "\n".join(
             [
@@ -485,9 +503,11 @@ class DesignTools:
         headings = "\n".join(proposal.use_cases)
         for case in load_evidence(self.workspace, design).get("cases", []):
             if reveals_source_answer(headings, case):
-                return _err("Revise the use-case headings before requesting approval. Describe the situation "
-                            "without disclosing the expected code, queue, priority, or score in the heading; "
-                            "retain the complete approved policy and its outcomes in the rules.")
+                return _err(
+                    "Revise the use-case headings before requesting approval. Describe the situation "
+                    "without disclosing the expected code, queue, priority, or score in the heading; "
+                    "retain the complete approved policy and its outcomes in the rules."
+                )
             if problem := record_role_problem(proposal_text, case):
                 return _err(
                     "Revise the proposal before requesting approval. " + problem
@@ -501,7 +521,11 @@ class DesignTools:
         )
         if (self.workspace / PENDING_QUESTION).is_file():
             return _err(PARKED)
-        said, edits = (answer.text, answer.edits) if isinstance(answer, Answer) else (answer, None)
+        said, edits = (
+            (answer.text, answer.edits)
+            if isinstance(answer, Answer)
+            else (answer, None)
+        )
         try:
             approved = self.answer_proposal(said, edits)
         except DesignEditError as exc:
@@ -514,7 +538,9 @@ class DesignTools:
             )
         if edits and edits.get("edits"):
             built = self.design().proposal or proposal
-            return _ok(fixed + approved_with_changes(design.name, proposal, built, edits))
+            return _ok(
+                fixed + approved_with_changes(design.name, proposal, built, edits)
+            )
         return _ok(fixed + "Approved. " + BUILD_IT_NOW)
 
     @staticmethod
@@ -802,7 +828,9 @@ class DesignTools:
                 await self.validation_update(update)
                 sent = update
 
-        def progress(phase: str = "preparing", completed: int = 0, total: int = 0) -> None:
+        def progress(
+            phase: str = "preparing", completed: int = 0, total: int = 0
+        ) -> None:
             nonlocal latest
             if stopped.is_set():
                 raise CancelledError("design validation canceled")
@@ -833,7 +861,9 @@ class DesignTools:
 
         task = self._seal_task = asyncio.create_task(validate())
         # A canceled caller no longer awaits the worker's eventual exception.
-        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        task.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception()
+        )
         try:
             await publish()
             while not task.done():
@@ -1214,7 +1244,10 @@ class DesignTools:
                         {
                             "one_liner": str,
                             "summary": str,
-                            "modality": {"type": "string", "enum": list(get_args(Modality))},
+                            "modality": {
+                                "type": "string",
+                                "enum": list(get_args(Modality)),
+                            },
                             "modality_reason": str,
                             **{
                                 key: {"type": "array", "items": {"type": "string"}}
