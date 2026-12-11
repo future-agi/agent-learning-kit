@@ -4805,6 +4805,13 @@ def scenario_tools(
             world.close()
         verdict = "broken" if outcome.broken else ("held" if outcome.held else "failed")
         unrun = sorted({step.tool for step in steps if not executes(world, step.tool)})
+        if unrun and not outcome.broken:
+            return _ok(
+                f"DEFERRED: NOT RUN: {', '.join(unrun)} (they run only inside the agent). "
+                "This trial cannot establish whether the check holds or fails because the "
+                "requested calls did not execute. Keep the check for live validation; do not "
+                "weaken it or fabricate records to make this authoring probe pass."
+            )
         return _ok(
             f"{verdict}: {outcome.said or 'nothing wrong'}"
             + (

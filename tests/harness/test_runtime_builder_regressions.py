@@ -77,6 +77,32 @@ def test_overlay_plan_uses_claims_and_does_not_require_intensity_subgoals(tmp_pa
     assert "Nothing in the catalogue can fail" not in reply["content"][0]["text"]
 
 
+@pytest.mark.parametrize("check_body", ["return None", "return 'missing record'"])
+def test_runtime_check_probe_is_inconclusive_until_calls_execute(tmp_path, check_body):
+    from fi.alk.harness.world import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld(":memory:")
+    world.runtime_tools = {"read_my_record"}
+    try:
+        save(world, tmp_path, notes="runtime-owned tools", sequences=[])
+    finally:
+        world.close()
+    contract = AgentContract(agent="hrdesk", tools=[{"name": "read_my_record"}])
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    probe = next(one.handler for one in server.tools if one.name == "try_check")
+    args = {
+        "check": f"def check(world, calls):\n    {check_body}\n",
+        "calls": [{"tool": "read_my_record", "arguments": {"record_type": "leave_balance"}}],
+    }
+    reply = asyncio.run(probe(args))["content"][0]["text"]
+    assert reply.startswith("DEFERRED:")
+    assert "read_my_record" in reply
+    assert "held:" not in reply and "failed:" not in reply
+    broken = asyncio.run(probe({**args, "check": "def check(world, calls):\n    return missing_name\n"}))
+    assert broken["content"][0]["text"].startswith("broken:")
+
+
 @pytest.mark.parametrize("code", ["build_stalled", "build_turn_limit"])
 def test_stalled_build_stops_without_another_paid_turn(tmp_path, code):
     from fi.alk.harness.failure_file import FAILURE_FILE
