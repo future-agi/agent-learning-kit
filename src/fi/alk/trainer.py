@@ -734,6 +734,22 @@ class _Keepalive:
             self._thread.join(timeout=5.0)
 
 
+def speech_tool_name(listing: Mapping[str, Any]) -> str | None:
+    """The speech tool a tools listing names; ``None`` when it names none or the environment has no conversation."""
+    entry = listing.get("speech_tool")
+    name = entry.get("name") if isinstance(entry, Mapping) else None
+    return str(name) if name else None
+
+
+def _note_listing(episode: Any, listing: Mapping[str, Any]) -> None:
+    """Keep what a tools listing says on a sync or async episode: its terminal tool, and its speech tool when the
+    listing carries the key (only the provider-shaped ones do; the plain ORS one never does)."""
+    episode._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
+    if "speech_tool" in listing:
+        episode._speech_tool = speech_tool_name(listing)
+        episode._listed = True
+
+
 class Episode:
     """One open episode. Obtained from ``episode()``, which closes it for you."""
 
@@ -754,6 +770,8 @@ class Episode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
+        self._speech_tool: str | None = None
+        self._listed = False
         # Set when an action came back finished, e.g. the simulated person ended the conversation.
         self._ended: EpisodeResult | None = None
 
@@ -770,6 +788,21 @@ class Episode:
         if self._terminal_tool is None:
             self._listing()
         return self._terminal_tool
+
+    @property
+    def speech_tool(self) -> str | None:
+        """The tool that speaks to the simulated person, as the environment advertises it; ``None`` when it has none.
+
+        Only the provider-shaped listings name it, so the first read asks for the ``openai`` one, once per episode.
+        The name is that listing's (a tool called ``say`` can be listed as ``say_``); ``call`` takes either.
+        """
+        if not self._listed:
+            terminal = self._terminal_tool
+            self._listing("openai")
+            # Keep the terminal tool's own name if it was already read; the provider alias is not needed here.
+            self._terminal_tool = terminal or self._terminal_tool
+            self._listed = True
+        return self._speech_tool
 
     @staticmethod
     def _parse_prompt(body: Any) -> str:
@@ -865,7 +898,7 @@ class Episode:
         query = self._tools_query(format)
         body = self._get_once(f"{self._base}/{self._environment}/task_tools{query}")
         listing = body if isinstance(body, Mapping) else {}
-        self._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
+        _note_listing(self, listing)
         return listing
 
     # --- acting ------------------------------------------------------------------------
@@ -897,9 +930,14 @@ class Episode:
             self._ended = self._episode_result(payload)
         return result
 
-    def say(self, message: str, *, tool: str = "say") -> ToolResult:
-        """Speak to the simulated person. Dialogue is an action, so its order is preserved."""
-        return self.call(tool, message=message)
+    def say(self, message: str, *, tool: str | None = None) -> ToolResult:
+        """Speak to the simulated person. Dialogue is an action, so its order is preserved.
+
+        With no ``tool`` it speaks through the environment's ``speech_tool`` once that is known (after reading
+        ``speech_tool`` or ``tools(format=...)``), and through ``"say"`` otherwise. It never makes a call of its own to
+        find out.
+        """
+        return self.call(tool or self._speech_tool or "say", message=message)
 
     def reconnect(self) -> ToolResult | None:
         """Re-send the last action under its own id, to recover from a dropped connection.
@@ -1362,8 +1400,11 @@ def start_run(
     policy_base_url: str,
     policy_api_key: str,
     policy_url_mode: str | None = None,
+    policy_model: str | None = None,
     tasks: list[str] | None = None,
     trials: int = 1,
+    parallelism: int | None = None,
+    release_digest: str | None = None,
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
     checkpoint: str | None = None,
@@ -1375,7 +1416,12 @@ def start_run(
 ) -> dict[str, Any]:
     """Start a train-split run of the environment's own agent, whose model calls go to your
     OpenAI-compatible endpoint. Returns the run (``run_id``, ``state``, ``episodes``). The model
-    key is sent once and never returned. Pass ``idempotency_key`` to make a retry safe."""
+    key is sent once and never returned. Pass ``idempotency_key`` to make a retry safe.
+
+    ``policy_model`` names the model your endpoint serves, ``parallelism`` (1 to 8) is how many
+    episodes run at once. ``release_digest`` pins the version you trained on: give the environment's or the
+    suite's ``digest`` from ``check_key(environment)["environment"]["release"]``, and the run is refused with
+    ``lock_mismatch`` if the environment is no longer on it."""
     base = _root(base_url)
     headers = _headers(api_key, secret_key)
     if idempotency_key:
@@ -1386,6 +1432,8 @@ def start_run(
     }
     if policy_url_mode is not None:
         policy["url_mode"] = policy_url_mode
+    if policy_model is not None:
+        policy["model"] = policy_model
     body: dict[str, Any] = {
         "env_name": environment,
         "trials": trials,
@@ -1394,6 +1442,10 @@ def start_run(
     }
     if tasks is not None:
         body["task_specs"] = list(tasks)
+    if parallelism is not None:
+        body["parallelism"] = parallelism
+    if release_digest is not None:
+        body["release_digest"] = release_digest
     client = _Patient(transport or RequestsTransport())
     status, answer = client.request(
         "POST", f"{base}/runs", headers=headers, json_body=body
@@ -1450,23 +1502,33 @@ def finish_training_run(
 def run_episodes(
     run_id: str,
     *,
+    finished: bool | None = None,
+    include_tool_calls: bool = False,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
     transport: Transport | None = None,
 ) -> dict[str, Any]:
-    """A run and its episodes so far: each with its task, ``reward`` (1, 0 or None) and grading."""
+    """A run and its episodes so far: each with its task, ``reward`` (1, 0 or None) and grading.
+
+    ``finished=True`` (or ``False``) keeps only the episodes that have (or have not) ended, and
+    ``include_tool_calls=True`` adds each transcript line's tool calls and tool outputs."""
     base = _root(base_url)
     client = _Patient(transport or RequestsTransport())
     headers = _headers(api_key, secret_key)
     limit = 500
     offset = 0
+    filters = ""
+    if finished is not None:
+        filters += f"&finished={'true' if finished else 'false'}"
+    if include_tool_calls:
+        filters += "&include_tool_calls=true"
     combined: dict[str, Any] | None = None
     all_episodes: list[Any] = []
     while True:
         status, answer = client.request(
             "GET",
-            f"{base}/runs/{run_id}/episodes?limit={limit}&offset={offset}",
+            f"{base}/runs/{run_id}/episodes?limit={limit}&offset={offset}{filters}",
             headers=headers,
         )
         Episode._raise_for(status, answer)
@@ -1513,6 +1575,300 @@ def session_record(
     return dict(answer or {})
 
 
+# --- the calls around a training loop: what the key reaches, what ran, stopping it ------------
+
+# A hosted run stops changing once it reaches one of these.
+RUN_TERMINAL_STATES = frozenset({"completed", "failed", "canceled"})
+
+# Older or hand-written answers spell an end state differently; each is read as one of the three above.
+_STATE_ALIASES = {"complete": "completed", "cancelled": "canceled", "stopped": "failed", "error": "failed"}
+
+
+def _end_state(answer: Mapping[str, Any]) -> Any:
+    """The answer's state, read from ``state`` or ``status`` in any case; ``done: true`` counts as completed."""
+    raw = answer.get("state") or answer.get("status")
+    if isinstance(raw, str):
+        state = raw.strip().lower()
+        return _STATE_ALIASES.get(state, state)
+    return "completed" if answer.get("done") is True else raw
+
+
+def _check_wait_interval(poll_interval: Any, sleep_fn: Callable[[float], None] | None) -> None:
+    # With the real sleep, 0 would ask the service without pause; a caller's own sleep_fn may use 0.
+    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or poll_interval < 0:
+        raise ValueError("poll_interval must be a number of seconds, zero or more")
+    if poll_interval == 0 and sleep_fn is None:
+        raise ValueError("poll_interval must be above zero: a wait of 0 seconds asks the service without pause")
+
+
+def _ask(
+    method: str,
+    path: str,
+    *,
+    json_body: Any = None,
+    extra_headers: Mapping[str, str] | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> Any:
+    """One plain front-door call, waited out while the service is starting or full."""
+    client = _Patient(transport or RequestsTransport())
+    headers = {**_headers(api_key, secret_key), **(extra_headers or {})}
+    status, answer = client.request(
+        method, f"{_root(base_url)}{path}", headers=headers, json_body=json_body
+    )
+    Episode._raise_for(status, answer)
+    return answer
+
+
+def _env_query(environment: str | None) -> str:
+    return f"?env_name={quote(environment, safe='')}" if environment else ""
+
+
+def check_key(
+    environment: str | None = None,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """What this key can train on, without opening a session or spending anything.
+
+    Returns ``ok`` and ``environments`` (every name the key reaches). With ``environment`` it also
+    returns that environment's ``train_tasks`` count, its ``lock``, its ``release`` and its
+    ``reward_version`` under ``environment``. A key that cannot train raises ``TrainerError``."""
+    answer = _ask(
+        "GET",
+        f"/check_key{_env_query(environment)}",
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return dict(answer or {})
+
+
+def environments(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> list[str]:
+    """The names of every environment this key may train on."""
+    answer = _ask(
+        "GET",
+        "/list_environments",
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return [str(name) for name in (answer if isinstance(answer, list) else [])]
+
+
+def sessions(
+    environment: str | None = None,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> list[dict[str, Any]]:
+    """Your latest sessions (one per episode you drove), newest first, without their moves.
+
+    Each carries its task, status, ``reward``, grading and labels; ``session_record`` adds the moves."""
+    answer = _ask(
+        "GET",
+        f"/sessions{_env_query(environment)}",
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return [dict(row) for row in (answer or {}).get("sessions") or []]
+
+
+def runs(
+    environment: str | None = None,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> list[dict[str, Any]]:
+    """The hosted runs ``start_run`` started, each with its ``run_id``, ``state`` and labels."""
+    answer = _ask(
+        "GET",
+        f"/runs{_env_query(environment)}",
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return [dict(row) for row in (answer or {}).get("runs") or []]
+
+
+def cancel_run(
+    run_id: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """Stop a hosted run. Safe to repeat: a run already stopping or ended is returned as it is."""
+    answer = _ask(
+        "POST",
+        f"/runs/{quote(run_id, safe='')}/cancel",
+        json_body={},
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return dict(answer or {})
+
+
+def wait_for_run(
+    run_id: str,
+    *,
+    poll_interval: float = 5.0,
+    timeout: float | None = None,
+    include_tool_calls: bool = False,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Poll a hosted run until it ends, and return it with all its episodes, as ``run_episodes`` does.
+
+    A run that failed or was cancelled is returned, not raised, because its finished episodes still carry rewards:
+    read ``state``, ``cancel_reason`` and ``error``. (``wait_for_evaluation`` raises instead: a failed evaluation
+    has no score.) Past ``timeout`` seconds this raises ``TimeoutError`` and leaves the run running; call
+    ``cancel_run`` to stop it. There is no route for a run without its episodes, so every poll reads all the
+    episode pages: keep ``poll_interval`` at a few seconds for a large run. It must be above zero unless you pass
+    your own ``sleep_fn``."""
+    _check_wait_interval(poll_interval, sleep_fn)
+    owned = RequestsTransport() if transport is None else None
+    try:
+        return _poll(
+            lambda: run_episodes(
+                run_id,
+                include_tool_calls=include_tool_calls,
+                base_url=base_url,
+                api_key=api_key,
+                secret_key=secret_key,
+                transport=transport or owned,
+            ),
+            lambda state: state in RUN_TERMINAL_STATES,
+            what=f"run {run_id}",
+            poll_interval=poll_interval,
+            timeout=timeout,
+            sleep=sleep_fn or time.sleep,
+        )
+    finally:
+        if owned is not None:
+            owned.close()
+
+
+def _poll(
+    read: Callable[[], Mapping[str, Any]],
+    ended: Callable[[Any], bool],
+    *,
+    what: str,
+    poll_interval: float,
+    timeout: float | None,
+    sleep: Callable[[float], None],
+) -> dict[str, Any]:
+    """Read until the answer's end state (see ``_end_state``) has ended; past ``timeout`` seconds raise
+    ``TimeoutError``."""
+    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or poll_interval < 0:
+        raise ValueError("poll_interval must be a number of seconds, zero or more")
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    while True:
+        answer = dict(read() or {})
+        state = _end_state(answer)
+        if ended(state):
+            return answer
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"{what} still {state!r} after {timeout}s")
+        sleep(poll_interval)
+
+
+def start_evaluation(
+    environment: str,
+    checkpoint_id: str,
+    *,
+    mode: str,
+    policy_base_url: str,
+    policy_api_key: str,
+    policy_model: str | None = None,
+    trials: int = 1,
+    agent_prompt: str | None = None,
+    idempotency_key: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """Score a checkpoint on the environment's whole held-out test split, blind.
+
+    ``mode`` is ``"policy_only"`` when your model was trained by driving episodes itself (it needs
+    ``policy_model``), or ``"hosted_agent"`` when it was trained through ``start_run``. Returns the
+    evaluation (``evaluation_id``, ``state``); pass its id to ``wait_for_evaluation``. You get counts
+    and a pass rate back, never a test task. Keep the model endpoint up until the state is
+    ``completed``."""
+    policy: dict[str, Any] = {"base_url": policy_base_url, "api_key": policy_api_key}
+    if policy_model is not None:
+        policy["model"] = policy_model
+    body: dict[str, Any] = {
+        "env_name": environment,
+        "checkpoint_id": checkpoint_id,
+        "mode": mode,
+        "policy": policy,
+        "trials": trials,
+    }
+    if agent_prompt is not None:
+        body["agent_prompt"] = agent_prompt
+    answer = _ask(
+        "POST",
+        "/evaluations",
+        json_body=body,
+        extra_headers={"Idempotency-Key": idempotency_key} if idempotency_key else None,
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return dict(answer or {})
+
+
+def evaluation(
+    evaluation_id: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """One held-out evaluation as it stands now: ``state``, counts, ``pass_rate`` and its 95% range.
+
+    This reads once and never raises on a failed or cancelled evaluation; ``wait_for_evaluation`` polls."""
+    answer = _ask(
+        "GET",
+        f"/evaluations/{quote(evaluation_id, safe='')}",
+        base_url=base_url,
+        api_key=api_key,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    return dict(answer or {})
+
+
 def wait_for_evaluation(
     evaluation_id: str,
     *,
@@ -1524,37 +1880,43 @@ def wait_for_evaluation(
     transport: Transport | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Poll ``GET /evaluations/{evaluation_id}`` until the evaluation leaves pending/running."""
-    base = _root(base_url)
-    client = _Patient(transport or RequestsTransport())
-    headers = _headers(api_key, secret_key)
-    sleep = sleep_fn or time.sleep
-    deadline = time.monotonic() + timeout if timeout is not None else None
-    while True:
-        status, answer = client.request(
-            "GET", f"{base}/evaluations/{evaluation_id}", headers=headers
+    """Poll ``evaluation(evaluation_id)`` until the evaluation leaves pending/running, and return it.
+
+    An evaluation that ends in any state but ``completed`` raises ``RuntimeError``: it has no score to read.
+    (``wait_for_run`` returns a failed run instead, because its finished episodes still carry rewards.)
+    ``poll_interval`` must be above zero unless you pass your own ``sleep_fn``."""
+    _check_wait_interval(poll_interval, sleep_fn)
+    owned = RequestsTransport() if transport is None else None
+    try:
+        ev = _poll(
+            lambda: evaluation(
+                evaluation_id,
+                base_url=base_url,
+                api_key=api_key,
+                secret_key=secret_key,
+                transport=transport or owned,
+            ),
+            lambda state: state not in ("pending", "running"),
+            what=f"evaluation {evaluation_id}",
+            poll_interval=poll_interval,
+            timeout=timeout,
+            sleep=sleep_fn or time.sleep,
         )
-        Episode._raise_for(status, answer)
-        ev = dict(answer or {})
-        state = ev.get("state")
-        if state not in ("pending", "running"):
-            if state != "completed":
-                raise RuntimeError(
-                    f"evaluation {evaluation_id} ended in state={state!r}: {ev}"
-                )
-            unreach = (ev.get("ungraded_by") or {}).get("checkpoint_unreachable", 0)
-            if unreach:
-                warnings.warn(
-                    f"evaluation {evaluation_id} recorded checkpoint_unreachable={unreach}; "
-                    "keep the eval server and tunnel alive until state == 'completed'",
-                    stacklevel=2,
-                )
-            return ev
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"evaluation {evaluation_id} still {state!r} after {timeout}s"
-            )
-        sleep(poll_interval)
+    finally:
+        if owned is not None:
+            owned.close()
+    if ev.get("state") != "completed":
+        raise RuntimeError(
+            f"evaluation {evaluation_id} ended in state={ev.get('state')!r}: {ev}"
+        )
+    unreach = (ev.get("ungraded_by") or {}).get("checkpoint_unreachable", 0)
+    if unreach:
+        warnings.warn(
+            f"evaluation {evaluation_id} recorded checkpoint_unreachable={unreach}; "
+            "keep the eval server and tunnel alive until state == 'completed'",
+            stacklevel=2,
+        )
+    return ev
 
 
 class EvalServerSession:

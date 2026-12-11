@@ -16,8 +16,11 @@ from ..trainer import (
     EpisodeResult,
     TrainerError,
     ToolResult,
+    _validate_label_str,
+    _validate_round,
     drop_reason,
     is_connect_error,
+    speech_tool_name,
 )
 
 # Live sessions an organisation holds across all its processes (HTTP 429 rl_session_limit past it).
@@ -86,13 +89,52 @@ def speech_tool_from_listing(listing: Mapping[str, Any]) -> str | None:
         raise TrainerError(
             "harness too old, update the environment template: task_tools listing is missing 'speech_tool'"
         )
-    entry = listing["speech_tool"]
-    if entry is None:
-        return None
-    if isinstance(entry, Mapping):
-        name = entry.get("name")
-        return str(name) if name else None
-    return None
+    return speech_tool_name(listing)
+
+
+@dataclass(eq=False)
+class LabelState:
+    """The training run, round and checkpoint the next episodes or hosted runs carry; ``FutureAGILabels`` updates it."""
+
+    training_run: str | None = None
+    round: int | None = None
+    checkpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def set_labels(
+        self,
+        *,
+        training_run: str | None = None,
+        round: int | None = None,  # noqa: A002
+        checkpoint: str | None = None,
+    ) -> None:
+        """Change the labels given; ``None`` leaves one as it is. A label the service would refuse raises here."""
+        if training_run is not None:
+            training_run = _validate_label_str("training_run", training_run)
+        if round is not None:
+            round = _validate_round(round)  # noqa: A001
+        if checkpoint is not None:
+            checkpoint = _validate_label_str("checkpoint", checkpoint)
+        with self._lock:
+            if training_run is not None:
+                self.training_run = training_run
+            if round is not None:
+                self.round = round
+            if checkpoint is not None:
+                self.checkpoint = checkpoint
+
+    def as_kwargs(self) -> dict[str, Any]:
+        with self._lock:
+            out: dict[str, Any] = {}
+            if self.training_run is not None:
+                out["training_run"] = self.training_run
+            if self.round is not None:
+                out["round"] = self.round
+            if self.checkpoint is not None:
+                out["checkpoint"] = self.checkpoint
+            return out
 
 
 def label(
@@ -407,6 +449,7 @@ __all__ = [
     "ORG_SESSION_LIMIT",
     "RunStopped",
     "TRAINING_SESSION_SHARE",
+    "LabelState",
     "SessionGate",
     "act",
     "classify",

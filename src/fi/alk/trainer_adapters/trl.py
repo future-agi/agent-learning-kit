@@ -54,6 +54,7 @@ from ._core import (
     ORG_SESSION_LIMIT,
     TRAINING_SESSION_SHARE,
     Dropped,
+    LabelState,
     RewardFn,
     SessionGate,
     classify,
@@ -63,8 +64,8 @@ from ._core import (
     resolve_pad_id,
     speech_tool_from_listing,
 )
-from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
 from .policy_capture import PathBRolloutFunc, make_path_b_rollout_func
+from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
 from .trl_callbacks import (
     DEFAULT_WEIGHT_SYNC_PROMPT as DEFAULT_WEIGHT_SYNC_PROMPT,
 )
@@ -97,44 +98,6 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPEECH_NAME = re.compile(r"^say_*$")
 
 
-@dataclass(eq=False)
-class _LabelState:
-    """Mutable per-environment label state shared between ``FutureAGILabels`` and opened episodes."""
-
-    training_run: str | None = None
-    round: int | None = None
-    checkpoint: str | None = None
-
-    def __post_init__(self) -> None:
-        self._lock = threading.Lock()
-
-    def set_labels(
-        self,
-        *,
-        training_run: str | None = None,
-        round: int | None = None,  # noqa: A002
-        checkpoint: str | None = None,
-    ) -> None:
-        with self._lock:
-            if training_run is not None:
-                self.training_run = training_run
-            if round is not None:
-                self.round = round
-            if checkpoint is not None:
-                self.checkpoint = checkpoint
-
-    def as_kwargs(self) -> dict[str, Any]:
-        with self._lock:
-            out: dict[str, Any] = {}
-            if self.training_run is not None:
-                out["training_run"] = self.training_run
-            if self.round is not None:
-                out["round"] = self.round
-            if self.checkpoint is not None:
-                out["checkpoint"] = self.checkpoint
-            return out
-
-
 class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
     """TRL ``TrainerCallback`` that updates ``round`` on each step and ``checkpoint`` on each save."""
 
@@ -153,7 +116,7 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
         )
         self.round: int | None = None
         self.checkpoint: str | None = None
-        self._bound: list[_LabelState] = []
+        self._bound: list[LabelState] = []
         if environment is not None:
             self.bind(environment)
 
@@ -168,7 +131,7 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
                 self.bind(env_cls)
             return
         state = getattr(environment, "_label_state", None)
-        if isinstance(state, _LabelState) and state not in self._bound:
+        if isinstance(state, LabelState) and state not in self._bound:
             self._bound.append(state)
             state.set_labels(
                 training_run=self.training_run,
@@ -366,7 +329,7 @@ class FutureAgiEnvironment:
     sdk_options: Mapping[str, Any] = {}
     reward_fn: RewardFn | None = None
     gate: SessionGate
-    _label_state: _LabelState | None = None
+    _label_state: LabelState | None = None
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
     _tool_name_map: Mapping[str, str] = {}
@@ -766,7 +729,7 @@ def environment_factory(
         sdk._validate_round(round)
     if checkpoint is not None:
         checkpoint = sdk._validate_label_str("checkpoint", checkpoint)
-    label_state = _LabelState(
+    label_state = LabelState(
         training_run=training_run,
         round=round,
         checkpoint=checkpoint,
@@ -855,6 +818,18 @@ def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any)
             for handle in handles
         ]
     )
+
+
+def path_b_train_dataset(environment: str, **sdk_options: Any) -> Any:
+    """One row per train task for a Path B ``rollout_func``, as a ``datasets.Dataset`` (a hosted run is train-only).
+
+    The hosted agent gets its prompt from the environment, so a row's ``prompt`` is the task handle itself: it is what
+    ``path_b_rollout_func`` reads to know which tasks a step runs.
+    """
+    from datasets import Dataset  # lazy: an extra of ``trainer-trl``
+
+    handles = sdk.tasks(environment, **sdk_options)
+    return Dataset.from_list([{"prompt": handle, "task": handle} for handle in handles])
 
 
 def rollout_reward_func(
@@ -1551,6 +1526,8 @@ def make_rollout_func(
             for cls in distinct_classes:
                 cls.close_round()
 
+    # Tells ``GRPOTrainer`` this rollout is ours, so it keeps each batch on ``last_rollout``.
+    rollout_func._alk_rollout = True  # type: ignore[attr-defined]
     return rollout_func
 
 
@@ -1588,13 +1565,19 @@ def _get_grpo_trainer_class() -> type:
             **kwargs: Any,
         ) -> None:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
-            if (
-                environment_factory is not None
-                and _is_futureagi_environment(environment_factory)
-            ):
+            # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
+            # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle.
+            self.last_rollout: dict[str, Any] | None = None
+            # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
+            label_target = (
+                environment_factory
+                if environment_factory is not None and _is_futureagi_environment(environment_factory)
+                else rollout_func
+            )
+            if label_target is not None:
                 for cb in kwargs.get("callbacks") or ():
                     if isinstance(cb, FutureAGILabels):
-                        cb.bind(environment_factory)
+                        cb.bind(label_target)
             train_args = kwargs.get("args")
             if (
                 train_args is not None
@@ -1635,7 +1618,7 @@ def _get_grpo_trainer_class() -> type:
                     reward_funcs = [rollout_reward_func, reward_funcs]
                 super().__init__(
                     *args,
-                    rollout_func=rollout_func,
+                    rollout_func=self._remembering(rollout_func),
                     reward_funcs=reward_funcs,
                     **kwargs,
                 )
@@ -1644,10 +1627,25 @@ def _get_grpo_trainer_class() -> type:
                 super().__init__(
                     *args,
                     environment_factory=environment_factory,
-                    rollout_func=rollout_func,
+                    rollout_func=self._remembering(rollout_func),
                     reward_funcs=reward_funcs,
                     **kwargs,
                 )
+
+        def _remembering(self, rollout_func: Any) -> Any:
+            """One of our rollouts (Path A or Path B), with each batch it returns kept on ``last_rollout``; any other
+            ``rollout_func`` is passed through untouched. TRL calls it as ``rollout_func(prompts, trainer)``."""
+            if not getattr(rollout_func, "_alk_rollout", False):
+                return rollout_func
+
+            def remembered(prompts: list[Any], trainer: Any) -> dict[str, Any]:
+                output = rollout_func(prompts, trainer)
+                rows = self._alk_batch_inputs or []
+                tasks = [row.get("task") if isinstance(row, Mapping) else None for row in rows]
+                self.last_rollout = {**output, "tasks": tasks}
+                return output
+
+            return remembered
 
         def _configure_tool_chat_template(self, env_factory: Any) -> None:
             _ensure_tool_chat_template(self, env_factory)
@@ -1679,6 +1677,8 @@ def path_b_rollout_func(
     trials: int = 1,
     poll_interval: float = 2.0,
     timeout: float = 1800.0,
+    training_run: str | None = None,
+    checkpoint: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -1686,7 +1686,12 @@ def path_b_rollout_func(
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
 ) -> PathBRolloutFunc:
-    """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``."""
+    """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``.
+
+    ``training_run`` labels every step's hosted run as one training, with the trainer's step as its ``round``. Pass
+    the returned callable to ``FutureAGILabels(training_run, environment=rollout_func)`` to also label each saved
+    checkpoint.
+    """
     return make_path_b_rollout_func(
         environment,
         proxy=proxy,
@@ -1696,6 +1701,8 @@ def path_b_rollout_func(
         trials=trials,
         poll_interval=poll_interval,
         timeout=timeout,
+        training_run=training_run,
+        checkpoint=checkpoint,
         base_url=base_url,
         api_key=api_key,
         secret_key=secret_key,

@@ -47,6 +47,7 @@ from .trainer import (
     _is_transient_http,
     _is_transient_transport,
     _label_headers,
+    _note_listing,
     _refuse_stream,
     _root,
     _starting,
@@ -255,6 +256,8 @@ class AsyncEpisode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
+        self._speech_tool: str | None = None
+        self._listed = False
         self._ended: EpisodeResult | None = None
 
     @property
@@ -266,6 +269,15 @@ class AsyncEpisode:
         if self._terminal_tool is None:
             await self._listing()
         return self._terminal_tool
+
+    async def speech_tool(self) -> str | None:
+        """The tool that speaks to the simulated person, as the environment advertises it; ``None`` when it has none."""
+        if not self._listed:
+            terminal = self._terminal_tool
+            await self._listing("openai")
+            self._terminal_tool = terminal or self._terminal_tool
+            self._listed = True
+        return self._speech_tool
 
     async def _get_once(self, url: str) -> Any:
         """Idempotent GET with one retry on a transient transport or uncoded 500/502/503/504 error."""
@@ -302,7 +314,7 @@ class AsyncEpisode:
             f"{self._base}/{self._environment}/task_tools{query}"
         )
         listing = body if isinstance(body, Mapping) else {}
-        self._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
+        _note_listing(self, listing)
         return listing
 
     async def call(self, tool: str, /, **arguments: Any) -> ToolResult:
@@ -328,9 +340,9 @@ class AsyncEpisode:
             self._ended = Episode._episode_result(payload)
         return result
 
-    async def say(self, message: str, *, tool: str = "say") -> ToolResult:
-        """Speak to the simulated person."""
-        return await self.call(tool, message=message)
+    async def say(self, message: str, *, tool: str | None = None) -> ToolResult:
+        """Speak to the simulated person: through ``tool``, else the ``speech_tool`` once known, else ``"say"``."""
+        return await self.call(tool or self._speech_tool or "say", message=message)
 
     async def reconnect(self) -> ToolResult | None:
         """Re-send the last action under its own id; the service replays it or runs it, once."""
