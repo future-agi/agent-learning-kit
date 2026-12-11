@@ -566,6 +566,51 @@ def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(comman
     assert door_unreached_tools([agent], "agent", entries, "python") == {}
 
 
+def test_two_tools_on_one_callable_are_not_bound_and_no_call_of_theirs_reads_as_unrecorded():
+    """A reading named one factory as the callable of two tools it builds. The door holds a callable under one tool's
+    name, so it logged the factory's own call as one of them and never recorded the other, and every trial read as
+    missing a call. Neither is bound, the sealed contract says why, and a trial whose calls of them the door never
+    held is not short of evidence. A tool with a callable of its own is bound as before."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_SHARED,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        in_process_door_bindings,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.world.runtime import Call
+
+    entries = [
+        {"tool": "describe_records", "mode": "construct", "module": "app.graph", "callable": "make_tools",
+         "factory": "from app.graph import make_tools; return make_tools('', 200)[0]"},
+        {"tool": "query_records", "mode": "construct", "module": "app.graph", "callable": "make_tools",
+         "factory": "from app.graph import make_tools; return make_tools('', 200)[1]"},
+        {"tool": "send_note", "mode": "import", "module": "app.notes", "callable": "send_note"},
+    ]
+    assert in_process_door_bindings(entries) == [{"name": "send_note", "module": "app.notes", "callable": "send_note"}]
+
+    agent = SourceProcess(
+        name="agent", working_directory="source", run_command=["python", "-m", "app.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools([agent, door], "agent", entries, "python")
+    assert found == {"describe_records": DOOR_UNREACHED_SHARED, "query_records": DOOR_UNREACHED_SHARED}
+    contract = with_door_unreached({"tool_entrypoints": entries}, found)
+    held = in_process_tools(contract, {"world_door": object()})
+    assert held == {"send_note": {"action": "send_note"}}
+    # The trial as it ran: the agent called both tools (its spans say so) and the door has a row for the note only.
+    calls = [Call(name=name, arguments={}, ok=True) for name in ("describe_records", "query_records", "send_note")]
+    log = [{"name": "send_note", "ok": True, "outcome": "committed", "arguments": {}}]
+    assert evidence_notices(log, calls, held) == []
+    # Before, both were held, and the one the door never recorded left the trial's evidence incomplete.
+    held_before = in_process_tools({"tool_entrypoints": entries}, {"world_door": object()})
+    assert [one["code"] for one in evidence_notices(log, calls, held_before)] == ["evidence_incomplete"]
+
+
 def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool():
     from fi.alk.harness.bundle_author_v2 import with_door_unreached
 
