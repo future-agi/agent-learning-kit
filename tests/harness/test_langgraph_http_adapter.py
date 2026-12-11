@@ -86,7 +86,7 @@ def _turn(adapter, text: str = "hi") -> str:
     return adapter._invoke({"new_message": {"content": text}})["content"]
 
 
-CONTEXT_GRAPH = '''
+REAL_CONTEXT_GRAPH = '''
 from dataclasses import dataclass, field
 from langgraph.graph import StateGraph, MessagesState, START, END
 from langgraph.runtime import Runtime
@@ -111,7 +111,7 @@ graph = builder.compile()
 
 def test_declared_context_defaults_reach_real_langgraph_and_are_fresh_each_turn(load):
     pytest.importorskip("langgraph")
-    adapter = load(CONTEXT_GRAPH)
+    adapter = load(REAL_CONTEXT_GRAPH)
 
     assert _turn(adapter) == "source-default-model:1"
     assert _turn(adapter) == "source-default-model:1"
@@ -123,14 +123,14 @@ def test_declared_context_defaults_reach_real_langgraph_and_are_fresh_each_turn(
 @pytest.mark.parametrize("binding", ["with_retry()", "bind()", "with_config(tags=['source'])"])
 def test_declared_context_defaults_reach_wrapped_langgraph(load, binding):
     pytest.importorskip("langgraph")
-    adapter = load(CONTEXT_GRAPH + f"\ngraph = graph.{binding}\n")
+    adapter = load(REAL_CONTEXT_GRAPH + f"\ngraph = graph.{binding}\n")
 
     assert _turn(adapter) == "source-default-model:1"
 
 
 def test_source_bound_context_is_preserved(load):
     pytest.importorskip("langgraph")
-    adapter = load(CONTEXT_GRAPH + '\ngraph = graph.bind(context=Context(model="bound-model")).with_retry()\n')
+    adapter = load(REAL_CONTEXT_GRAPH + '\ngraph = graph.bind(context=Context(model="bound-model")).with_retry()\n')
 
     assert _turn(adapter) == "bound-model:1"
 
@@ -138,7 +138,7 @@ def test_source_bound_context_is_preserved(load):
 @pytest.mark.parametrize("schema_kind", ["dataclass", "pydantic"])
 def test_required_context_values_are_not_invented(load, schema_kind):
     pytest.importorskip("langgraph")
-    source = CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str')
+    source = REAL_CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str')
     source = source.replace('    runtime.context.calls.append("call")', '''    if runtime.context is None:
         return {"messages": [{"role": "assistant", "content": "anon"}]}
     runtime.context.calls.append("call")''')
@@ -155,7 +155,7 @@ def test_required_context_values_are_not_invented(load, schema_kind):
 
 def test_context_constructor_failure_preserves_missing_context_and_is_checked_once(load):
     pytest.importorskip("langgraph")
-    source = CONTEXT_GRAPH.replace('@dataclass', 'attempts = []\n\n@dataclass')
+    source = REAL_CONTEXT_GRAPH.replace('@dataclass', 'attempts = []\n\n@dataclass')
     source = source.replace('async def call_model', '''    def __post_init__(self):
         attempts.append("construct")
         raise ValueError("source requires configuration")
@@ -172,7 +172,7 @@ async def call_model''')
 
 def test_pydantic_context_defaults_reach_real_langgraph(load):
     pytest.importorskip("langgraph")
-    adapter = load(CONTEXT_GRAPH.replace(
+    adapter = load(REAL_CONTEXT_GRAPH.replace(
         '@dataclass\nclass Context:', 'from pydantic import BaseModel\nclass Context(BaseModel):'
     ).replace('calls: list = field(default_factory=list)', 'calls: list = []'))
 
