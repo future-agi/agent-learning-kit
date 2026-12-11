@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 
-from fi.alk.harness import js_scan
+from fi.alk.harness import framework_detection, js_scan
 
 
 def test_lexer_handles_regexes_template_nesting_generics_and_comments() -> None:
@@ -85,6 +86,26 @@ def test_lexer_handles_regexes_template_nesting_generics_and_comments() -> None:
             (),
         ),
         (
+            "import { createDeepAgent } from 'deepagents';\n"
+            "export const agent = createDeepAgent({ model });\n",
+            (("deepagents", 2),),
+        ),
+        (
+            "import { query } from '@anthropic-ai/claude-agent-sdk';\n"
+            "export const run = () => query({ prompt: 'hi' });\n",
+            (("claude_agent_sdk", 2),),
+        ),
+        (
+            "import { defineAgent } from '@livekit/agents';\n"
+            "export default defineAgent({ entry: async () => {} });\n",
+            (("livekit", 2),),
+        ),
+        (
+            "import { LlmAgent } from '@google/adk';\n"
+            "export const root = new LlmAgent({ name: 'desk' });\n",
+            (("google_adk", 2),),
+        ),
+        (
             "import type { StateGraph } from '@langchain/langgraph';\n"
             "export type AppGraph = StateGraph<unknown>;\n",
             (),
@@ -100,6 +121,10 @@ def test_lexer_handles_regexes_template_nesting_generics_and_comments() -> None:
         "langchain_chat_model_bind_tools",
         "langchain_chat_model_with_tool",
         "bare_chat_model_not_an_agent",
+        "deepagents_create_deep_agent",
+        "claude_agent_sdk_query",
+        "livekit_define_agent",
+        "google_adk_llm_agent",
         "import_type_ignored",
     ],
 )
@@ -260,6 +285,85 @@ def test_parse_package_json_entries_maps_dist_and_enforces_safety(
     broken = tmp_path / "broken.json"
     broken.write_text("{not-json", encoding="utf-8")
     assert js_scan.parse_package_json_entries(str(broken), "") == ()
+
+    # Subfolder prefix, dict bin entries, and traversal/absolute path rejection.
+    sub_pkg = tmp_path / "sub_pkg.json"
+    sub_pkg.write_text(
+        json.dumps(
+            {
+                "main": "../escape.js",
+                "module": "/abs/path.js",
+                "bin": {"cli": "./bin/run.js", "bad": "../../etc/passwd"},
+                "scripts": {"start": "node dist/main.js"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sub_entries = js_scan.parse_package_json_entries(str(sub_pkg), "apps/bot")
+    assert "apps/bot/bin/run.js" in sub_entries
+    assert "apps/bot/src/main.ts" in sub_entries
+    assert all(not entry.startswith(("../", "/")) for entry in sub_entries)
+    assert not any("escape.js" in entry or "passwd" in entry for entry in sub_entries)
+
+
+def test_semicolon_free_import_meta_and_property_do_not_swallow_trailing_imports() -> (
+    None
+):
+    code = (
+        "import { fileURLToPath } from 'node:url'\n"
+        "const __dirname = dirname(fileURLToPath(import.meta.url))\n"
+        "const cfg = { import: true }\n"
+        "export async function initTracing() {\n"
+        "  const { LangChainInstrumentation } = await import('@traceai/langchain')\n"
+        "  const { register } = require('@traceai/fi-core')\n"
+        "  return [__dirname, cfg, LangChainInstrumentation, register]\n"
+        "}\n"
+    )
+    raw = code.encode("utf-8")
+    result = js_scan.scan_js_file(raw, "src/tracing.ts")
+    assert "@traceai/langchain" in result.instrumentation_packages
+    assert "@traceai/fi-core" in result.instrumentation_packages
+    assert js_scan.scan_js_instrumentation_imports(raw) == (
+        "@traceai/langchain",
+        "@traceai/fi-core",
+    )
+
+
+def test_ts_multi_arg_generic_param_types_preserve_positional_slots() -> None:
+    code = (
+        "export function initApp(\n"
+        "  opts: Record<string, Map<string, number>>,\n"
+        "  env: Record<string, string | undefined>,\n"
+        ") {\n"
+        "  return env.AFTER_GENERIC_KEY;\n"
+        "}\n"
+        "initApp({}, process.env);\n"
+    )
+    result = js_scan.scan_js_file(code.encode("utf-8"), "src/app.ts")
+    assert ("initApp", 1, "AFTER_GENERIC_KEY", "unclear", 5) in result.env_param_reads
+    assert ("initApp", 1) in result.env_call_sites
+
+
+def test_deeply_nested_calls_and_functions_stay_linear_and_bounded() -> None:
+    depth = 10_000
+    nested = ("f(\n" * depth + "process.env.DEEP_KEY\n" + ")\n" * depth).encode("utf-8")
+    started = time.monotonic()
+    result = js_scan.scan_js_file(nested, "src/nested.ts")
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0, f"expected linear-time scan, took {elapsed:.2f}s"
+    assert ("DEEP_KEY", "unclear", depth + 1) in result.env_reads
+    assert js_scan.scan_js_instrumentation_imports(nested) == ()
+
+    # Tight `_Work` budget trips `_OverBudget` inside nested function scope scanning.
+    nested_fns = (
+        "".join(f"function f{i}(a) {{\n" for i in range(200))
+        + "return a.KEY;\n"
+        + "}\n" * 200
+    ).encode("utf-8")
+    with pytest.raises(framework_detection._OverBudget):
+        js_scan.scan_js_file(
+            nested_fns, "src/deep_fns.ts", work=framework_detection._Work(5_000)
+        )
 
 
 def test_is_js_test_and_built_or_config_path() -> None:

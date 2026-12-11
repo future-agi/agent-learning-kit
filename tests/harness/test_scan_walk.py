@@ -4535,7 +4535,8 @@ def test_js_cross_file_env_layers_and_security_invariants(tmp_path: Path) -> Non
                 "AGENTCC_BASE_URL=\n"
                 "VOUCHED_CUSTOM_FLAG=1\n"
                 "UNUSED_TEMPLATE_ONLY=never_read\n"
-                "FI_API_KEY=reserved\n"
+                "HARNESS_OBSERVABILITY_API_KEY=reserved\n"
+                "FI_API_KEY=customer_key\n"
                 'PEM_BLOB="-----BEGIN '
                 'PRIVATE KEY-----\n'
                 'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk=\n'
@@ -4560,8 +4561,9 @@ def test_js_cross_file_env_layers_and_security_invariants(tmp_path: Path) -> Non
                 "  const model = src.AGENTCC_MODEL?.trim() || 'gpt-4o-mini';\n"
                 "  if (!src.AGENTCC_API_KEY) throw new Error('missing');\n"
                 "  const base = src.AGENTCC_BASE_URL ?? '';\n"
-                "  const ignored = src.FI_API_KEY || src.NODE_OPTIONS || src.HARNESS_WEBHOOK_URL;\n"
-                "  return { model, base, ignored };\n"
+                "  const fiKey = src.FI_API_KEY;\n"
+                "  const ignored = src.HARNESS_OBSERVABILITY_API_KEY || src.NODE_OPTIONS || src.HARNESS_WEBHOOK_URL;\n"
+                "  return { model, base, fiKey, ignored };\n"
                 "}\n"
                 "export function loadShorthand({ env }: { env: Record<string, string> }) {\n"
                 "  return env.SHORTHAND_TOKEN;\n"
@@ -4585,6 +4587,7 @@ def test_js_cross_file_env_layers_and_security_invariants(tmp_path: Path) -> Non
         "AGENTCC_MODEL",
         "DESTRUCTURED_KEY",
         "DESTRUCTURED_OPT",
+        "FI_API_KEY",
         "SHORTHAND_TOKEN",
         "VOUCHED_CUSTOM_FLAG",
         "WORKER_A_KEY",
@@ -4597,7 +4600,7 @@ def test_js_cross_file_env_layers_and_security_invariants(tmp_path: Path) -> Non
         "PEM_BLOB",
         "PI",
         "KEYS",
-        "FI_API_KEY",
+        "HARNESS_OBSERVABILITY_API_KEY",
         "NODE_OPTIONS",
         "HARNESS_WEBHOOK_URL",
     ):

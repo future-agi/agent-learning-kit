@@ -310,6 +310,7 @@ def detect_script_instrumentation(
     files_read = 0
     bytes_read = 0
     otel_packages: set[str] = set()
+    stopped = False
     for directory, subdirectories, files in os.walk(top, followlinks=False):
         subdirectories[:] = sorted(
             name
@@ -327,20 +328,23 @@ def detect_script_instrumentation(
             if is_js_built_or_config_path(rel_path) or is_js_test_path(rel_path):
                 continue
             if files_read >= _SCRIPT_INST_MAX_FILES:
-                return manifest_answer
+                stopped = True
+                break
             files_read += 1
             remaining = min(
                 _SCRIPT_INST_MAX_FILE_BYTES + 1,
                 _SCRIPT_INST_MAX_TOTAL_BYTES - bytes_read + 1,
             )
             if remaining <= 0:
-                return manifest_answer
+                stopped = True
+                break
             data = _read_regular_bytes(os.path.join(directory, file_name), remaining)
             if data is None or len(data) > _SCRIPT_INST_MAX_FILE_BYTES:
                 continue
             bytes_read += len(data)
             if bytes_read > _SCRIPT_INST_MAX_TOTAL_BYTES:
-                return manifest_answer
+                stopped = True
+                break
             if _script_has_long_line(data):
                 continue
             for spec in scan_js_instrumentation_imports(data):
@@ -350,6 +354,8 @@ def detect_script_instrumentation(
                     parts = spec.split("/")
                     if len(parts) >= 2:
                         otel_packages.add(f"{parts[0]}/{parts[1]}")
+        if stopped:
+            break
     if otel_packages & _NODE_OTEL_SDKS and _NODE_JSON_EXPORTER in otel_packages:
         return "opentelemetry"
     return manifest_answer

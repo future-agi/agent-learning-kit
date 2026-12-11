@@ -511,14 +511,54 @@ def _tokenize_js(text: str, work: Any | None = None) -> list[tuple[str, str, int
     return tokens
 
 
+_BRACKET_CLOSE = {"(": ")", "[": "]", "{": "}", "${": "}"}
+
+
+def _match_brackets(tokens: list[tuple[str, str, int]]) -> dict[int, int]:
+    """Precompute O(n) bidirectional matching indices for ``()``, ``[]``, and ``{}``/``${}``."""
+    matches: dict[int, int] = {}
+    stack: list[tuple[int, str]] = []
+    for idx, (kind, val, _) in enumerate(tokens):
+        if kind != "OP":
+            continue
+        expected = _BRACKET_CLOSE.get(val)
+        if expected is not None:
+            stack.append((idx, expected))
+        elif val in (")", "]", "}"):
+            if stack and stack[-1][1] == val:
+                open_idx, _ = stack.pop()
+                matches[open_idx] = idx
+                matches[idx] = open_idx
+            else:
+                # Tolerate small local mismatches without losing O(n) bounds.
+                for back in range(len(stack) - 2, max(-1, len(stack) - 5), -1):
+                    if stack[back][1] == val:
+                        open_idx, _ = stack[back]
+                        del stack[back:]
+                        matches[open_idx] = idx
+                        matches[idx] = open_idx
+                        break
+    return matches
+
+
 def _skip_balanced(
-    tokens: list[tuple[str, str, int]], idx: int, open_ch: str, close_ch: str
+    tokens: list[tuple[str, str, int]],
+    idx: int,
+    open_ch: str,
+    close_ch: str,
+    matches: dict[int, int] | None = None,
+    *,
+    max_tokens: int | None = None,
 ) -> int:
     """Given ``tokens[idx]`` is ``open_ch``, return the index immediately after its matching ``close_ch``."""
     n = len(tokens)
+    if matches is not None and open_ch in ("(", "[", "{"):
+        close_idx = matches.get(idx)
+        return close_idx + 1 if close_idx is not None else n
     depth = 0
     j = idx
-    while j < n:
+    limit = n if max_tokens is None else min(n, idx + max_tokens)
+    while j < limit:
         kind, val, _ = tokens[j]
         if kind == "OP":
             if val == open_ch or (open_ch == "{" and val == "${"):
@@ -528,7 +568,7 @@ def _skip_balanced(
                 if depth == 0:
                     return j + 1
         j += 1
-    return n
+    return limit
 
 
 def _skip_generic(tokens: list[tuple[str, str, int]], idx: int) -> int:
@@ -558,7 +598,10 @@ def _skip_generic(tokens: list[tuple[str, str, int]], idx: int) -> int:
 
 
 def _split_top_level_args(
-    tokens: list[tuple[str, str, int]], open_paren: int, close_paren: int
+    tokens: list[tuple[str, str, int]],
+    open_paren: int,
+    close_paren: int,
+    matches: dict[int, int] | None = None,
 ) -> list[tuple[int, int]]:
     """Return ``(start, end)`` index slices of comma-separated arguments inside ``(...)``."""
     args: list[tuple[int, int]] = []
@@ -569,6 +612,11 @@ def _split_top_level_args(
         kind, val, _ = tokens[j]
         if kind == "OP":
             if val in ("(", "[", "{", "${"):
+                if matches is not None and depth == 0:
+                    close_idx = matches.get(j)
+                    if close_idx is not None and close_idx < close_paren:
+                        j = close_idx + 1
+                        continue
                 depth += 1
             elif val in (")", "]", "}"):
                 depth = max(depth - 1, 0)
@@ -582,8 +630,57 @@ def _split_top_level_args(
     return args
 
 
+def _split_param_slices(
+    tokens: list[tuple[str, str, int]],
+    open_paren: int,
+    close_paren: int,
+    matches: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
+    """Split function parameters inside ``(...)`` without splitting inside TS generic ``<K, V>`` types."""
+    params: list[tuple[int, int]] = []
+    start = open_paren + 1
+    depth = 0
+    in_type = False
+    angle_depth = 0
+    j = start
+    while j < close_paren:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                if matches is not None and depth == 0:
+                    close_idx = matches.get(j)
+                    if close_idx is not None and close_idx < close_paren:
+                        j = close_idx + 1
+                        continue
+                depth += 1
+            elif val in (")", "]", "}"):
+                depth = max(depth - 1, 0)
+            elif depth == 0:
+                if val == ":" and angle_depth == 0:
+                    in_type = True
+                elif val == "=" and angle_depth == 0:
+                    in_type = False
+                elif in_type and val == "<":
+                    angle_depth += 1
+                elif in_type and val == ">":
+                    angle_depth = max(angle_depth - 1, 0)
+                elif val == "," and angle_depth == 0:
+                    if start < j:
+                        params.append((start, j))
+                    start = j + 1
+                    in_type = False
+        j += 1
+    if start < close_paren:
+        params.append((start, close_paren))
+    return params
+
+
 def _object_literal_str_prop(
-    tokens: list[tuple[str, str, int]], start: int, end: int, wanted: str
+    tokens: list[tuple[str, str, int]],
+    start: int,
+    end: int,
+    wanted: str,
+    matches: dict[int, int] | None = None,
 ) -> str | None:
     """Top-level ``wanted: "str"`` property in an object literal slice ``[start, end)``."""
     if start >= end or tokens[start][:2] != ("OP", "{"):
@@ -594,6 +691,11 @@ def _object_literal_str_prop(
         kind, val, _ = tokens[j]
         if kind == "OP":
             if val in ("(", "[", "{", "${"):
+                if matches is not None and depth == 1:
+                    close_idx = matches.get(j)
+                    if close_idx is not None and close_idx < end:
+                        j = close_idx + 1
+                        continue
                 depth += 1
             elif val in (")", "]", "}"):
                 depth -= 1
@@ -609,7 +711,11 @@ def _object_literal_str_prop(
 
 
 def _object_literal_has_any_prop(
-    tokens: list[tuple[str, str, int]], start: int, end: int, names: frozenset[str]
+    tokens: list[tuple[str, str, int]],
+    start: int,
+    end: int,
+    names: frozenset[str],
+    matches: dict[int, int] | None = None,
 ) -> bool:
     if start >= end or tokens[start][:2] != ("OP", "{"):
         return False
@@ -619,6 +725,11 @@ def _object_literal_has_any_prop(
         kind, val, _ = tokens[j]
         if kind == "OP":
             if val in ("(", "[", "{", "${"):
+                if matches is not None and depth == 1:
+                    close_idx = matches.get(j)
+                    if close_idx is not None and close_idx < end:
+                        j = close_idx + 1
+                        continue
                 depth += 1
             elif val in (")", "]", "}"):
                 depth -= 1
@@ -636,7 +747,10 @@ def _object_literal_has_any_prop(
 
 
 def _array_literal_idents(
-    tokens: list[tuple[str, str, int]], start: int, end: int
+    tokens: list[tuple[str, str, int]],
+    start: int,
+    end: int,
+    matches: dict[int, int] | None = None,
 ) -> list[str]:
     if start >= end or tokens[start][:2] != ("OP", "["):
         return []
@@ -648,6 +762,11 @@ def _array_literal_idents(
         kind, val, _ = tokens[j]
         if kind == "OP":
             if val in ("(", "[", "{", "${"):
+                if matches is not None and depth == 1:
+                    close_idx = matches.get(j)
+                    if close_idx is not None and close_idx < end:
+                        j = close_idx + 1
+                        continue
                 depth += 1
             elif val in (")", "]", "}"):
                 depth -= 1
@@ -696,7 +815,12 @@ def _keep_read(
         reads[name] = (kind, line)
 
 
-def _env_read_kind(tokens: list[tuple[str, str, int]], start: int, end: int) -> EnvKind:
+def _env_read_kind(
+    tokens: list[tuple[str, str, int]],
+    start: int,
+    end: int,
+    matches: dict[int, int] | None = None,
+) -> EnvKind:
     """Classify an env read spanning ``tokens[start:end]`` as required, optional, or unclear."""
     n = len(tokens)
     negated = start > 0 and tokens[start - 1][:2] == ("OP", "!")
@@ -722,7 +846,7 @@ def _env_read_kind(tokens: list[tuple[str, str, int]], start: int, end: int) -> 
                     break
             j -= 1
         if if_open >= 0:
-            after_cond = _skip_balanced(tokens, if_open, "(", ")")
+            after_cond = _skip_balanced(tokens, if_open, "(", ")", matches)
             body_idx = after_cond
             if body_idx < n and tokens[body_idx][:2] == ("OP", "{"):
                 body_idx += 1
@@ -783,7 +907,10 @@ def _is_bare_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
 
 
 def _parse_destructure_keys(
-    tokens: list[tuple[str, str, int]], open_brace: int, close_brace: int
+    tokens: list[tuple[str, str, int]],
+    open_brace: int,
+    close_brace: int,
+    matches: dict[int, int] | None = None,
 ) -> list[tuple[str, str, bool, int]]:
     """Return ``(prop_name, local_name, has_default, line)`` for top-level keys in ``{ ... }``."""
     items: list[tuple[str, str, bool, int]] = []
@@ -793,6 +920,11 @@ def _parse_destructure_keys(
         kind, val, ln = tokens[j]
         if kind == "OP":
             if val in ("(", "[", "{", "${"):
+                if matches is not None and depth == 0:
+                    close_idx = matches.get(j)
+                    if close_idx is not None and close_idx < close_brace:
+                        j = close_idx + 1
+                        continue
                 depth += 1
             elif val in (")", "]", "}"):
                 depth = max(depth - 1, 0)
@@ -817,6 +949,11 @@ def _parse_destructure_keys(
                 tk, tv, _ = tokens[k]
                 if tk == "OP":
                     if tv in ("(", "[", "{", "${"):
+                        if matches is not None and sub_depth == 0:
+                            close_idx = matches.get(k)
+                            if close_idx is not None and close_idx < close_brace:
+                                k = close_idx + 1
+                                continue
                         sub_depth += 1
                     elif tv in (")", "]", "}"):
                         sub_depth = max(sub_depth - 1, 0)
@@ -928,6 +1065,7 @@ def _is_env_type_after_colon(
 
 def _collect_imports(
     tokens: list[tuple[str, str, int]],
+    matches: dict[int, int] | None = None,
 ) -> tuple[
     dict[str, tuple[str, str]],
     dict[str, str],
@@ -956,7 +1094,9 @@ def _collect_imports(
                 package_imports.append((spec, line))
 
     def bind_destructure(open_b: int, close_b: int, spec: str) -> None:
-        for prop, local, _, _ in _parse_destructure_keys(tokens, open_b, close_b):
+        for prop, local, _, _ in _parse_destructure_keys(
+            tokens, open_b, close_b, matches
+        ):
             named_aliases[local] = (spec, prop)
 
     i = 0
@@ -965,6 +1105,10 @@ def _collect_imports(
         # Static ES `import ... from "spec"` or `import "spec"` or dynamic `import("spec")`
         if kind == "ID" and val == "import":
             if i > 0 and tokens[i - 1][:2] in (("OP", "."), ("OP", "?.")):
+                i += 1
+                continue
+            # Ignore `import.meta.*` and object property `{ import: ... }`.
+            if i + 1 < n and tokens[i + 1][:2] in (("OP", "."), ("OP", ":")):
                 i += 1
                 continue
             # Dynamic `import("spec")`
@@ -1008,7 +1152,7 @@ def _collect_imports(
                     break
                 if tk == "OP" and tv == "{":
                     brace_open = j
-                    brace_close = _skip_balanced(tokens, j, "{", "}") - 1
+                    brace_close = _skip_balanced(tokens, j, "{", "}", matches) - 1
                     j = brace_close + 1
                     continue
                 if (
@@ -1083,7 +1227,7 @@ def _collect_imports(
                     i = j + 2
                     continue
             elif j < n and tokens[j][:2] == ("OP", "{"):
-                after_b = _skip_balanced(tokens, j, "{", "}")
+                after_b = _skip_balanced(tokens, j, "{", "}", matches)
                 if (
                     after_b + 1 < n
                     and tokens[after_b][:2] == ("ID", "from")
@@ -1108,19 +1252,9 @@ def _collect_imports(
                 eq_idx = i - 1
                 if eq_idx >= 1 and tokens[eq_idx][:2] == ("OP", "="):
                     if tokens[eq_idx - 1][:2] == ("OP", "}"):
-                        # Find matching `{`
                         b_close = eq_idx - 1
-                        b_depth = 0
-                        b_open = -1
-                        for k in range(b_close, max(-1, b_close - 256), -1):
-                            if tokens[k][:2] == ("OP", "}"):
-                                b_depth += 1
-                            elif tokens[k][:2] == ("OP", "{"):
-                                b_depth -= 1
-                                if b_depth == 0:
-                                    b_open = k
-                                    break
-                        if b_open >= 0:
+                        b_open = matches.get(b_close, -1) if matches is not None else -1
+                        if b_open >= 0 and tokens[b_open][:2] == ("OP", "{"):
                             bind_destructure(b_open, b_close, spec)
                     elif tokens[eq_idx - 1][0] == "ID":
                         namespace_aliases[tokens[eq_idx - 1][1]] = spec
@@ -1141,17 +1275,8 @@ def _collect_imports(
             spec = tokens[i + 4][1]
             if i >= 1 and tokens[i - 1][:2] == ("OP", "}"):
                 b_close = i - 1
-                b_depth = 0
-                b_open = -1
-                for k in range(b_close, max(-1, b_close - 256), -1):
-                    if tokens[k][:2] == ("OP", "}"):
-                        b_depth += 1
-                    elif tokens[k][:2] == ("OP", "{"):
-                        b_depth -= 1
-                        if b_depth == 0:
-                            b_open = k
-                            break
-                if b_open >= 0:
+                b_open = matches.get(b_close, -1) if matches is not None else -1
+                if b_open >= 0 and tokens[b_open][:2] == ("OP", "{"):
                     bind_destructure(b_open, b_close, spec)
             elif i >= 1 and tokens[i - 1][0] == "ID":
                 namespace_aliases[tokens[i - 1][1]] = spec
@@ -1231,7 +1356,10 @@ def _collect_env_aliases(tokens: list[tuple[str, str, int]]) -> set[str]:
 
 
 def _parse_function_params(
-    tokens: list[tuple[str, str, int]], open_paren: int, close_paren: int
+    tokens: list[tuple[str, str, int]],
+    open_paren: int,
+    close_paren: int,
+    matches: dict[int, int] | None = None,
 ) -> tuple[dict[str, int], dict[str, str], list[tuple[str, int, EnvKind, int]]]:
     """Parse JS/TS function parameters inside ``(...)``.
 
@@ -1243,7 +1371,7 @@ def _parse_function_params(
     pos_params: dict[str, int] = {}
     obj_prop_params: dict[str, str] = {}
     direct_upper_params: list[tuple[str, int, EnvKind, int]] = []
-    args = _split_top_level_args(tokens, open_paren, close_paren)
+    args = _split_param_slices(tokens, open_paren, close_paren, matches)
     for idx, (a_start, a_end) in enumerate(args):
         p = a_start
         while p < a_end and tokens[p][:2] in (
@@ -1259,10 +1387,10 @@ def _parse_function_params(
         if tokens[p][0] == "ID":
             pos_params[tokens[p][1]] = idx
         elif tokens[p][:2] == ("OP", "{"):
-            b_end = _skip_balanced(tokens, p, "{", "}") - 1
+            b_end = _skip_balanced(tokens, p, "{", "}", matches) - 1
             if b_end < a_end:
                 for prop, local, has_default, ln in _parse_destructure_keys(
-                    tokens, p, b_end
+                    tokens, p, b_end, matches
                 ):
                     if _CANDIDATE_UPPER_RE.fullmatch(prop):
                         direct_upper_params.append(
@@ -1275,12 +1403,16 @@ def _parse_function_params(
 
 def _scan_function_scopes(
     tokens: list[tuple[str, str, int]],
+    matches: dict[int, int],
     aliases: set[str],
     param_reads_out: list[tuple[str, int | str, str, EnvKind, int]],
     candidate_props: dict[str, tuple[EnvKind, int]],
+    work: Any | None = None,
 ) -> None:
     """Extract parameter env reads for named functions, arrow functions, and methods."""
     n = len(tokens)
+    if work is not None:
+        work.charge(n)
     seen_entries: dict[tuple[str, int | str, str], int] = {}
 
     def record_param_read(
@@ -1304,6 +1436,8 @@ def _scan_function_scopes(
     ) -> None:
         if not pos_params and not obj_prop_params:
             return
+        if work is not None:
+            work.charge(max(body_end - body_start, 1))
         k = body_start
         while k < body_end:
             tk, tv, _ = tokens[k]
@@ -1321,7 +1455,7 @@ def _scan_function_scopes(
                     if prop is not None:
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
-                            ek = _env_read_kind(tokens, k, end_i)
+                            ek = _env_read_kind(tokens, k, end_i, matches)
                             slot: int | str = (
                                 pos_params[tv]
                                 if tv in pos_params
@@ -1351,24 +1485,15 @@ def _scan_function_scopes(
                     ("OP", "?."),
                 ):
                     b_close = k - 1
-                    b_depth = 0
-                    b_open = -1
-                    for m in range(b_close, max(body_start - 1, b_close - 256), -1):
-                        if tokens[m][:2] == ("OP", "}"):
-                            b_depth += 1
-                        elif tokens[m][:2] == ("OP", "{"):
-                            b_depth -= 1
-                            if b_depth == 0:
-                                b_open = m
-                                break
-                    if b_open >= body_start:
+                    b_open = matches.get(b_close, -1)
+                    if b_open >= body_start and tokens[b_open][:2] == ("OP", "{"):
                         slot = (
                             pos_params[p_name]
                             if p_name in pos_params
                             else obj_prop_params[p_name]
                         )
                         for prop_n, _, has_def, ln in _parse_destructure_keys(
-                            tokens, b_open, b_close
+                            tokens, b_open, b_close, matches
                         ):
                             if _CANDIDATE_UPPER_RE.fullmatch(prop_n):
                                 record_param_read(
@@ -1404,7 +1529,7 @@ def _scan_function_scopes(
     )
 
     def _find_block_body_open(after_paren: int) -> int:
-        """Find the `{` starting a function/method body after `)`, skipping TS return types."""
+        """Find the `{` starting a function/method body after `)`, skipping bounded TS return types."""
         j = after_paren
         if j < n and tokens[j][:2] == ("OP", "{"):
             return j
@@ -1412,15 +1537,23 @@ def _scan_function_scopes(
             return -1
         j += 1
         t_depth = 0
-        while j < n:
+        steps = 0
+        while j < n and steps < _MAX_GENERIC_TOKENS:
+            steps += 1
             tk, tv, _ = tokens[j]
             if tk == "OP":
-                if tv in ("(", "[", "<"):
+                if tv in ("(", "["):
+                    close_idx = matches.get(j)
+                    if close_idx is not None:
+                        j = close_idx + 1
+                        continue
+                    t_depth += 1
+                elif tv == "<":
                     t_depth += 1
                 elif tv in (")", "]", ">"):
                     t_depth = max(t_depth - 1, 0)
                 elif tv == "{" and t_depth == 0:
-                    after_b = _skip_balanced(tokens, j, "{", "}")
+                    after_b = _skip_balanced(tokens, j, "{", "}", matches)
                     # Inline TS object return type (`: { a: string } {` or `: { a: string } | null {`)
                     if after_b < n and tokens[after_b][:2] in (
                         ("OP", "{"),
@@ -1452,7 +1585,7 @@ def _scan_function_scopes(
             if idx_name < n and tokens[idx_name][0] == "ID":
                 p = _skip_generic(tokens, idx_name + 1)
                 if p < n and tokens[p][:2] == ("OP", "("):
-                    p_end = _skip_balanced(tokens, p, "(", ")")
+                    p_end = _skip_balanced(tokens, p, "(", ")", matches)
                     b_open = _find_block_body_open(p_end)
                     if b_open >= 0:
                         fn_name = tokens[idx_name][1]
@@ -1466,16 +1599,24 @@ def _scan_function_scopes(
                     p += 1
                 p = _skip_generic(tokens, p)
                 if p < n and tokens[p][:2] == ("OP", "("):
-                    after_p = _skip_balanced(tokens, p, "(", ")")
-                    # Skip optional return type `: ReturnType` before `=>`
+                    after_p = _skip_balanced(tokens, p, "(", ")", matches)
+                    # Skip optional bounded return type `: ReturnType` before `=>`
                     arrow_idx = after_p
                     if arrow_idx < n and tokens[arrow_idx][:2] == ("OP", ":"):
                         t_depth = 0
                         arrow_idx += 1
-                        while arrow_idx < n:
+                        steps = 0
+                        while arrow_idx < n and steps < _MAX_GENERIC_TOKENS:
+                            steps += 1
                             tk, tv, _ = tokens[arrow_idx]
                             if tk == "OP":
-                                if tv in ("(", "[", "{", "<"):
+                                if tv in ("(", "[", "{"):
+                                    close_idx = matches.get(arrow_idx)
+                                    if close_idx is not None:
+                                        arrow_idx = close_idx + 1
+                                        continue
+                                    t_depth += 1
+                                elif tv == "<":
                                     t_depth += 1
                                 elif tv in (")", "]", "}", ">"):
                                     t_depth = max(t_depth - 1, 0)
@@ -1498,7 +1639,7 @@ def _scan_function_scopes(
             ):
                 p = _skip_generic(tokens, i + 1)
                 if p < n and tokens[p][:2] == ("OP", "("):
-                    p_end = _skip_balanced(tokens, p, "(", ")")
+                    p_end = _skip_balanced(tokens, p, "(", ")", matches)
                     b_open = _find_block_body_open(p_end)
                     if b_open >= 0:
                         fn_name = val
@@ -1506,21 +1647,21 @@ def _scan_function_scopes(
                         block_open = b_open
 
         if fn_name is not None and paren_open >= 0:
-            paren_close = _skip_balanced(tokens, paren_open, "(", ")") - 1
+            paren_close = _skip_balanced(tokens, paren_open, "(", ")", matches) - 1
             pos_params, obj_prop_params, direct_upper = _parse_function_params(
-                tokens, paren_open, paren_close
+                tokens, paren_open, paren_close, matches
             )
             for prop_n, slot_i, ek, ln in direct_upper:
                 record_param_read(fn_name, slot_i, prop_n, ek, ln)
                 _keep_read(candidate_props, prop_n, ek, ln)
             if block_open >= 0:
-                body_end = _skip_balanced(tokens, block_open, "{", "}")
+                body_end = _skip_balanced(tokens, block_open, "{", "}", matches)
                 scan_body(
                     fn_name, pos_params, obj_prop_params, block_open + 1, body_end - 1
                 )
             elif arrow_pos >= 0:
                 if arrow_pos + 1 < n and tokens[arrow_pos + 1][:2] == ("OP", "{"):
-                    body_end = _skip_balanced(tokens, arrow_pos + 1, "{", "}")
+                    body_end = _skip_balanced(tokens, arrow_pos + 1, "{", "}", matches)
                     scan_body(
                         fn_name,
                         pos_params,
@@ -1535,6 +1676,10 @@ def _scan_function_scopes(
                         ek2, ev2, _ = tokens[e_end]
                         if ek2 == "OP":
                             if ev2 in ("(", "[", "{", "${"):
+                                close_idx = matches.get(e_end)
+                                if close_idx is not None and e_depth == 0:
+                                    e_end = close_idx + 1
+                                    continue
                                 e_depth += 1
                             elif ev2 in (")", "]", "}"):
                                 if e_depth == 0:
@@ -1557,6 +1702,7 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
     tokens = _tokenize_js(text, work=work)
     if not tokens:
         return JsFileResult()
+    matches = _match_brackets(tokens)
 
     (
         named_aliases,
@@ -1564,8 +1710,11 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
         default_aliases,
         package_imports,
         local_imports,
-    ) = _collect_imports(tokens)
+    ) = _collect_imports(tokens, matches)
     aliases = _collect_env_aliases(tokens)
+    has_env_pass_target = bool(aliases) or any(
+        tk == "ID" and tv == "process" for tk, tv, _ in tokens
+    )
 
     builds: dict[str, int] = {}
     invokes: dict[str, int] = {}
@@ -1672,9 +1821,13 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                 return spec, tok_v, p, tok_l
         return None
 
-    _scan_function_scopes(tokens, aliases, env_param_reads, candidate_props)
+    _scan_function_scopes(
+        tokens, matches, aliases, env_param_reads, candidate_props, work=work
+    )
 
     n = len(tokens)
+    if work is not None:
+        work.charge(n)
     i = 0
     while i < n:
         kind, val, line = tokens[i]
@@ -1684,8 +1837,10 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
             cls_name = tokens[i + 1][1]
             ext_idx = i + 2
             if ext_idx < n and tokens[ext_idx][:2] == ("OP", "<"):
-                # Skip class type params
-                ext_idx = _skip_balanced(tokens, ext_idx, "<", ">")
+                # Skip bounded class type params
+                ext_idx = _skip_balanced(
+                    tokens, ext_idx, "<", ">", max_tokens=_MAX_GENERIC_TOKENS
+                )
             if ext_idx + 1 < n and tokens[ext_idx][:2] == ("ID", "extends"):
                 base = tokens[ext_idx + 1]
                 is_tool_base = False
@@ -1704,20 +1859,33 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                     body_search = ext_idx + 4
                 if is_tool_base:
                     b_open = body_search
-                    while b_open < n and tokens[b_open][:2] != ("OP", "{"):
+                    steps = 0
+                    while (
+                        b_open < n
+                        and steps < _MAX_GENERIC_TOKENS
+                        and tokens[b_open][:2] != ("OP", "{")
+                    ):
                         if tokens[b_open][:2] == ("OP", ";"):
                             b_open = n
                             break
                         b_open += 1
+                        steps += 1
+                    if b_open < n and tokens[b_open][:2] != ("OP", "{"):
+                        b_open = n
                     tool_name = cls_name
                     if b_open < n:
-                        b_end = _skip_balanced(tokens, b_open, "{", "}") - 1
+                        b_end = _skip_balanced(tokens, b_open, "{", "}", matches) - 1
                         k = b_open + 1
                         depth = 1
                         while k < b_end and depth > 0:
                             tk, tv, _ = tokens[k]
                             if tk == "OP":
                                 if tv in ("(", "[", "{", "${"):
+                                    if depth == 1:
+                                        close_idx = matches.get(k)
+                                        if close_idx is not None and close_idx < b_end:
+                                            k = close_idx + 1
+                                            continue
                                     depth += 1
                                 elif tv in (")", "]", "}"):
                                     depth -= 1
@@ -1737,7 +1905,7 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
             prop = _read_prop_or_subscript(tokens, i + 2, require_upper=False)
             if prop is not None:
                 name, end_i, ln = prop
-                ek = _env_read_kind(tokens, i, end_i)
+                ek = _env_read_kind(tokens, i, end_i, matches)
                 _keep_read(env_reads, name, ek, ln)
                 i = end_i
                 continue
@@ -1756,17 +1924,8 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                         rhs_candidate = cand_id
             if rhs_is_process_env or rhs_alias or rhs_candidate:
                 b_close = i - 1
-                b_depth = 0
-                b_open = -1
-                for k in range(b_close, max(-1, b_close - 256), -1):
-                    if tokens[k][:2] == ("OP", "}"):
-                        b_depth += 1
-                    elif tokens[k][:2] == ("OP", "{"):
-                        b_depth -= 1
-                        if b_depth == 0:
-                            b_open = k
-                            break
-                if b_open >= 0:
+                b_open = matches.get(b_close, -1)
+                if b_open >= 0 and tokens[b_open][:2] == ("OP", "{"):
                     # Require `(const|let|var)` immediately before `{` to avoid arbitrary blocks.
                     if b_open > 0 and tokens[b_open - 1][:2] in (
                         ("ID", "const"),
@@ -1774,7 +1933,7 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                         ("ID", "var"),
                     ):
                         for prop_n, _, has_def, ln in _parse_destructure_keys(
-                            tokens, b_open, b_close
+                            tokens, b_open, b_close, matches
                         ):
                             ek: EnvKind = "optional" if has_def else "unclear"
                             if rhs_is_process_env:
@@ -1793,14 +1952,14 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                     prop = _read_prop_or_subscript(tokens, i, require_upper=True)
                     if prop is not None:
                         name, end_i, ln = prop
-                        ek = _env_read_kind(tokens, i, end_i)
+                        ek = _env_read_kind(tokens, i, end_i, matches)
                         _keep_read(env_reads, name, ek, ln)
                 elif val not in _JS_BUILTIN_GLOBALS:
                     prop = _read_prop_or_subscript(tokens, i, require_upper=True)
                     if prop is not None:
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
-                            ek = _env_read_kind(tokens, i, end_i)
+                            ek = _env_read_kind(tokens, i, end_i, matches)
                             _keep_read(candidate_props, name, ek, ln)
 
         # 5. `.bindTools(...)`
@@ -1813,11 +1972,11 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
             and tokens[i + 1][:2] == ("OP", "(")
         ):
             has_bind_tools = True
-            p_close = _skip_balanced(tokens, i + 1, "(", ")") - 1
-            call_args = _split_top_level_args(tokens, i + 1, p_close)
+            p_close = _skip_balanced(tokens, i + 1, "(", ")", matches) - 1
+            call_args = _split_top_level_args(tokens, i + 1, p_close, matches)
             if call_args:
                 for tname in _array_literal_idents(
-                    tokens, call_args[0][0], call_args[0][1]
+                    tokens, call_args[0][0], call_args[0][1], matches
                 ):
                     add_fallback_tool(tname)
 
@@ -1825,8 +1984,8 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
         resolved = resolve_callee(i) if kind == "ID" else None
         if resolved is not None:
             spec, sym, open_p, call_line = resolved
-            close_p = _skip_balanced(tokens, open_p, "(", ")") - 1
-            call_args = _split_top_level_args(tokens, open_p, close_p)
+            close_p = _skip_balanced(tokens, open_p, "(", ")", matches) - 1
+            call_args = _split_top_level_args(tokens, open_p, close_p, matches)
 
             row = _match_framework_row(spec)
             if row is not None:
@@ -1846,7 +2005,7 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                     a0_s, a0_e = call_args[0]
                     if tokens[a0_s][:2] == ("OP", "{"):
                         if _object_literal_has_any_prop(
-                            tokens, a0_s, a0_e, _API_KEY_PROPS
+                            tokens, a0_s, a0_e, _API_KEY_PROPS, matches
                         ):
                             suppress = True
                     else:
@@ -1861,11 +2020,11 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                 tname: str | None = None
                 if len(call_args) >= 2:
                     tname = _object_literal_str_prop(
-                        tokens, call_args[1][0], call_args[1][1], "name"
+                        tokens, call_args[1][0], call_args[1][1], "name", matches
                     )
                 if not tname and call_args:
                     tname = _object_literal_str_prop(
-                        tokens, call_args[0][0], call_args[0][1], "name"
+                        tokens, call_args[0][0], call_args[0][1], "name", matches
                     )
                 if not tname:
                     tname = _assigned_var_before(tokens, i) or f"{path}:{call_line}"
@@ -1877,7 +2036,7 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                 tname = None
                 if call_args:
                     tname = _object_literal_str_prop(
-                        tokens, call_args[0][0], call_args[0][1], "name"
+                        tokens, call_args[0][0], call_args[0][1], "name", matches
                     )
                 if not tname:
                     tname = _assigned_var_before(tokens, i) or f"{path}:{call_line}"
@@ -1886,7 +2045,7 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
             # Fallback tool lists: `new ToolNode([...])`, `createReactAgent({ tools: [...] })`
             if spec in _TOOL_NODE_PACKAGES and sym == "ToolNode" and call_args:
                 for tname in _array_literal_idents(
-                    tokens, call_args[0][0], call_args[0][1]
+                    tokens, call_args[0][0], call_args[0][1], matches
                 ):
                     add_fallback_tool(tname)
             elif sym == "createReactAgent" and call_args:
@@ -1898,42 +2057,54 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                         tk, tv, _ = tokens[k]
                         if tk == "OP":
                             if tv in ("(", "[", "{", "${"):
+                                if depth == 1:
+                                    close_idx = matches.get(k)
+                                    if close_idx is not None and close_idx < a0_e:
+                                        k = close_idx + 1
+                                        continue
                                 depth += 1
                             elif tv in (")", "]", "}"):
                                 depth -= 1
                         elif depth == 1 and tk == "ID" and tv == "tools":
                             if k + 2 < a0_e and tokens[k + 1][:2] == ("OP", ":"):
                                 if tokens[k + 2][:2] == ("OP", "["):
-                                    arr_end = _skip_balanced(tokens, k + 2, "[", "]")
+                                    arr_end = _skip_balanced(
+                                        tokens, k + 2, "[", "]", matches
+                                    )
                                     for tname in _array_literal_idents(
-                                        tokens, k + 2, min(arr_end, a0_e)
+                                        tokens, k + 2, min(arr_end, a0_e), matches
                                     ):
                                         add_fallback_tool(tname)
                         k += 1
 
         # 7. Env call sites: `callee(process.env)` / `obj.callee(process.env)` / `callee({ env })`
-        if kind == "ID" and val not in (
-            "if",
-            "for",
-            "while",
-            "switch",
-            "catch",
-            "function",
-            "import",
-            "require",
+        if (
+            has_env_pass_target
+            and kind == "ID"
+            and val
+            not in (
+                "if",
+                "for",
+                "while",
+                "switch",
+                "catch",
+                "function",
+                "import",
+                "require",
+            )
         ):
             p = _skip_generic(tokens, i + 1)
             if p < n and tokens[p][:2] == ("OP", "("):
                 # Skip function definitions (`function foo(...)`, `foo(...) {`).
                 is_def = i > 0 and tokens[i - 1][:2] == ("ID", "function")
                 if not is_def:
-                    close_p = _skip_balanced(tokens, p, "(", ")") - 1
+                    close_p = _skip_balanced(tokens, p, "(", ")", matches) - 1
                     after_call = close_p + 1
                     if after_call < n and tokens[after_call][:2] == ("OP", "{"):
                         is_def = True
                     if not is_def:
                         callee_name = val
-                        call_args = _split_top_level_args(tokens, p, close_p)
+                        call_args = _split_top_level_args(tokens, p, close_p, matches)
                         for arg_idx, (a_s, a_e) in enumerate(call_args):
                             if _is_bare_process_env(tokens, a_s) and (
                                 a_s + 3 == a_e
@@ -1963,6 +2134,14 @@ def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFile
                                     tk, tv, _ = tokens[k]
                                     if tk == "OP":
                                         if tv in ("(", "[", "{", "${"):
+                                            if depth == 1:
+                                                close_idx = matches.get(k)
+                                                if (
+                                                    close_idx is not None
+                                                    and close_idx < a_e
+                                                ):
+                                                    k = close_idx + 1
+                                                    continue
                                             depth += 1
                                         elif tv in (")", "]", "}"):
                                             depth -= 1
@@ -2049,9 +2228,34 @@ def scan_js_framework(
     return found
 
 
-def scan_js_instrumentation_imports(data: bytes) -> tuple[str, ...]:
+def scan_js_instrumentation_imports(
+    data: bytes, work: Any | None = None
+) -> tuple[str, ...]:
     """Static, dynamic, and CommonJS tracing package specifiers imported by JS/TS bytes."""
-    return scan_js_file(data).instrumentation_packages
+    if (
+        b"@traceai/" not in data
+        and b"@future-agi/omega-runtime" not in data
+        and b"@opentelemetry/" not in data
+    ):
+        return ()
+    text = data.decode("utf-8", errors="replace")
+    tokens = _tokenize_js(text, work=work)
+    if not tokens:
+        return ()
+    matches = _match_brackets(tokens)
+    _, _, _, package_imports, _ = _collect_imports(tokens, matches)
+    found: list[str] = []
+    seen: set[str] = set()
+    for spec, _ in package_imports:
+        if (
+            spec.startswith("@traceai/")
+            or spec == "@future-agi/omega-runtime"
+            or spec.startswith("@opentelemetry/")
+        ):
+            if spec not in seen and len(found) < _NAMES_PER_FILE:
+                seen.add(spec)
+                found.append(spec)
+    return tuple(found)
 
 
 _START_SCRIPT_TARGET_RE = re.compile(
@@ -2101,14 +2305,17 @@ def parse_package_json_entries(path: str, folder: str) -> tuple[str, ...]:
             cleaned = cleaned[2:]
         if not cleaned or cleaned.startswith("/"):
             return
-        joined = f"{folder}/{cleaned}" if folder else cleaned
+        norm_rel = posixpath.normpath(cleaned)
+        if norm_rel in (".", "..") or norm_rel.startswith(("../", "/")):
+            return
+        joined = f"{folder}/{norm_rel}" if folder else norm_rel
         norm = posixpath.normpath(joined)
         if norm in (".", "..") or norm.startswith(("../", "/")):
             return
         if norm not in candidates and len(candidates) < 16:
             candidates.append(norm)
         # Map compiled `dist/main.js` back to `src/main.ts` / `main.ts` as an entry hint.
-        parts = cleaned.split("/")
+        parts = norm_rel.split("/")
         if len(parts) >= 2 and parts[0] in ("dist", "build"):
             stem, ext = posixpath.splitext("/".join(parts[1:]))
             if ext.lower() in (".js", ".mjs", ".cjs"):

@@ -1260,3 +1260,20 @@ def test_detect_script_instrumentation(
         instrumentation_evidence.detect_script_instrumentation(repo, subfolder=subfolder)
         == expected
     )
+
+
+def test_detect_script_instrumentation_keeps_otel_found_before_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_FILES", 2)
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_sdk.ts": "import { NodeSDK } from '@opentelemetry/sdk-node';\n",
+            "b_exp.ts": "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n",
+            "c_extra.ts": "export const x = 1;\n",
+        },
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(repo) == "opentelemetry"
+    )

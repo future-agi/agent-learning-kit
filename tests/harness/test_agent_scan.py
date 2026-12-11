@@ -1800,6 +1800,7 @@ def test_upload_scan_recognises_recruiting_screener_langchain_js_without_ai(
                 "AGENTCC_API_KEY=\n"
                 "AGENTCC_BASE_URL=\n"
                 "UNUSED_DOC_ONLY=ignore_me\n"
+                "HARNESS_OBSERVABILITY_API_KEY=\n"
                 "FI_API_KEY=\n"
                 "NODE_OPTIONS=--max-old-space-size=4096\n"
             ),
@@ -1904,6 +1905,7 @@ def test_upload_scan_recognises_recruiting_screener_langchain_js_without_ai(
     assert {"AGENTCC_MODEL", "AGENTCC_API_KEY", "AGENTCC_BASE_URL"} <= set(agent["env_names"])
     assert "OPENAI_API_KEY" not in agent["env_names"]
     assert "UNUSED_DOC_ONLY" not in agent["env_names"]
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in agent["env_names"]
     assert "FI_API_KEY" not in agent["env_names"]
     assert "NODE_OPTIONS" not in agent["env_names"]
     assert agent["required_env_names"] == ["AGENTCC_API_KEY"]
