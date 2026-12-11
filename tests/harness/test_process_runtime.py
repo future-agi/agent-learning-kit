@@ -12449,6 +12449,24 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
     assert asyncio.run(provider.clone_world_database(runtime, "lane0")) is None
     assert statements == []
+
+
+def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
+    assert provider.can_snapshot_world_database(runtime) is True
+    # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
+    provider._context.require_declared_user = True
+    assert provider.can_snapshot_world_database(runtime) is True
+
+    for strategies, shared in (
+        ([pr.BaselineStrategy.DATADIR_COPY], True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE] * 2, True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE], False),
+    ):
+        other_provider, other_runtime, _ = _clone_provider(strategies, shared=shared)
+        assert other_provider.can_snapshot_world_database(other_runtime) is False
+
+
 def test_build_failure_retains_redacted_output_and_late_error(tmp_path: Path) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     retained = []

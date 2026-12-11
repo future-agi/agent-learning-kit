@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ JOURNAL_ALIAS = "ALK_SPEND_JOURNAL"
 
 logger = logging.getLogger(__name__)
 
+_lock = threading.RLock()
 _stages: dict[str, dict[str, Any]] = {}
 _path: Path | None = None
 _complete: bool | None = None
@@ -36,9 +38,10 @@ def journal_to(path: str | os.PathLike[str] | None, *, complete: bool | None = N
     turn's spend is in it, and a build's ledger has no such key. ``True`` when the file was written.
     """
     global _path, _complete
-    _path = Path(path) if path else None
-    _complete = complete
-    return _flush() if _path is not None else False
+    with _lock:
+        _path = Path(path) if path else None
+        _complete = complete
+        return _flush() if _path is not None else False
 
 
 def _destination() -> Path | None:
@@ -68,63 +71,67 @@ def record(
     them; ``turns`` counts the main loop's replies only. ``call_limit`` is the session's budget of
     model calls when it had one, kept beside ``calls`` so the record says what limit was in force.
     """
-    name = (stage or "stage").strip() or "stage"
-    entry = _stages.setdefault(
-        name,
-        {
-            "usd": 0.0,
-            "turns": 0,
-            "calls": 0,
-            "models": [],
-            "priced": 0,
-            "unpriced": 0,
-            "tokens_in": 0,
-            "tokens_out": 0,
-            "tokens_cached": 0,
-            "tools": {},
-            "refusals": {},
-            "model_turns": {},
-        },
-    )
-    if usd is None:
-        entry["unpriced"] += 1
-    else:
-        entry["usd"] = round(entry["usd"] + float(usd), 6)
-        entry["priced"] += 1
-    entry["turns"] += int(turns or 0)
-    entry["calls"] += int(calls or 0)
-    if call_limit:
-        entry["call_limit"] = int(call_limit)
-    entry["tokens_in"] += int(tokens_in or 0)
-    entry["tokens_out"] += int(tokens_out or 0)
-    entry["tokens_cached"] += int(tokens_cached or 0)
-    for field, counted in (("tools", tools), ("refusals", refusals)):
-        for name, times in (counted or {}).items():
-            entry[field][name] = entry[field].get(name, 0) + int(times or 0)
-    for model in sorted(models or set()):
-        if model not in entry["models"]:
-            entry["models"].append(model)
-        # Counted per model, so one turn's spend names only the models that turn called; a
-        # report that names a model counts once even when it reports no turns.
-        entry["model_turns"][model] = entry["model_turns"].get(model, 0) + max(
-            int(turns or 0), 1
+    with _lock:
+        name = (stage or "stage").strip() or "stage"
+        entry = _stages.setdefault(
+            name,
+            {
+                "usd": 0.0,
+                "turns": 0,
+                "calls": 0,
+                "models": [],
+                "priced": 0,
+                "unpriced": 0,
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "tokens_cached": 0,
+                "tools": {},
+                "refusals": {},
+                "model_turns": {},
+            },
         )
-    _flush()
+        if usd is None:
+            entry["unpriced"] += 1
+        else:
+            entry["usd"] = round(entry["usd"] + float(usd), 6)
+            entry["priced"] += 1
+        entry["turns"] += int(turns or 0)
+        entry["calls"] += int(calls or 0)
+        if call_limit:
+            entry["call_limit"] = int(call_limit)
+        entry["tokens_in"] += int(tokens_in or 0)
+        entry["tokens_out"] += int(tokens_out or 0)
+        entry["tokens_cached"] += int(tokens_cached or 0)
+        for field, counted in (("tools", tools), ("refusals", refusals)):
+            for name, times in (counted or {}).items():
+                entry[field][name] = entry[field].get(name, 0) + int(times or 0)
+        for model in sorted(models or set()):
+            if model not in entry["models"]:
+                entry["models"].append(model)
+            # Counted per model, so one turn's spend names only the models that turn called; a
+            # report that names a model counts once even when it reports no turns.
+            entry["model_turns"][model] = entry["model_turns"].get(model, 0) + max(
+                int(turns or 0), 1
+            )
+        _flush()
 
 
 def total_usd() -> float:
-    return round(sum(float(entry["usd"]) for entry in _stages.values()), 6)
+    with _lock:
+        return round(sum(float(entry["usd"]) for entry in _stages.values()), 6)
 
 
 def unpriced_turns() -> int:
     """Turns whose backend reported no price. Nonzero means the total is a floor, not the answer."""
-    return sum(int(entry["unpriced"]) for entry in _stages.values())
+    with _lock:
+        return sum(int(entry["unpriced"]) for entry in _stages.values())
 
 
 def snapshot() -> dict[str, Any]:
     """The ledger now, copied: a reading taken at a turn's start must not change as the turn
     spends."""
-    return copy.deepcopy(_reading())
+    with _lock:
+        return copy.deepcopy(_reading())
 
 
 def _reading() -> dict[str, Any]:

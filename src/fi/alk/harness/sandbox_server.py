@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -2901,6 +2902,50 @@ class ServeRequest(BaseModel):
     desktop_environment: dict[str, Any] | bool | None = None
 
 
+def _lock_owner_only(path: Path, *, skip_names: frozenset[str] = frozenset()) -> None:
+    """Force a staged bundle tree to owner-only modes (0o700 dirs, 0o600 files) without following symlinks."""
+    if path.is_symlink() or not path.exists():
+        return
+    if path.is_dir():
+        path.chmod(0o700)
+        for root_dir, dirs, files in os.walk(path, followlinks=False):
+            if root_dir == str(path) and skip_names:
+                dirs[:] = [name for name in dirs if name not in skip_names]
+            root_path = Path(root_dir)
+            for name in dirs:
+                sub = root_path / name
+                if not sub.is_symlink():
+                    sub.chmod(0o700)
+            for name in files:
+                item = root_path / name
+                if not item.is_symlink():
+                    mode = item.stat(follow_symlinks=False).st_mode
+                    item.chmod(0o700 if (mode & 0o100) else 0o600)
+    else:
+        mode = path.stat(follow_symlinks=False).st_mode
+        path.chmod(0o700 if (mode & 0o100) else 0o600)
+
+
+def _open_source_tree(path: Path) -> None:
+    """Ensure bundle/source is readable and traversable (a+rx dirs, a+r files, never group/world-writable)."""
+    if path.is_symlink() or not path.is_dir():
+        return
+    mode = stat.S_IMODE(path.stat(follow_symlinks=False).st_mode)
+    path.chmod((mode & ~0o022) | 0o555)
+    for root_dir, dirs, files in os.walk(path, followlinks=False):
+        root_path = Path(root_dir)
+        for name in dirs:
+            sub = root_path / name
+            if not sub.is_symlink():
+                sub_mode = stat.S_IMODE(sub.stat(follow_symlinks=False).st_mode)
+                sub.chmod((sub_mode & ~0o022) | 0o555)
+        for name in files:
+            item = root_path / name
+            if not item.is_symlink():
+                item_mode = stat.S_IMODE(item.stat(follow_symlinks=False).st_mode)
+                item.chmod((item_mode & ~0o022) | 0o444)
+
+
 class _ServedReleases:
     """The trainer protocol over whatever `/rl/serve` loaded: nothing until then, one after.
 
@@ -3048,7 +3093,7 @@ class _ServedReleases:
 
         from .episode_customer import StageCustomer
         from .joint_judge import judge_sub_goals_jointly
-        from .lane_releases import LaneReleases, provision_lanes, redact
+        from .lane_releases import BUNDLE, LaneReleases, provision_lanes, redact
         from .process_runtime import ProcessRuntimeError
         from .releases import ReleaseError
 
@@ -3058,6 +3103,25 @@ class _ServedReleases:
                 "source_missing",
                 "a built environment needs the agent's source in source/",
             )
+        # Runtime children execute as svc-* users and must traverse sandbox_root (and bundle
+        # when it holds source/) to reach their chowned trees and bundle/source; lock staged
+        # bundles owner-only first so opening those parents to 0o711 never exposes held-out cases.
+        staged_bundle = sandbox_root / "bundle"
+        _lock_owner_only(staged_bundle, skip_names=frozenset({"source"}))
+        _open_source_tree(staged_bundle / "source")
+        if (staged_bundle / "source").is_dir():
+            staged_bundle.chmod(0o711)
+        if bundle != sandbox_root:
+            if bundle != staged_bundle:
+                _lock_owner_only(bundle, skip_names=frozenset({"source"}))
+                _open_source_tree(bundle / "source")
+            if (bundle / "source").is_dir():
+                bundle.chmod(0o711)
+        else:
+            for name in (BUNDLE, "environment", "suite"):
+                _lock_owner_only(bundle / name)
+            _open_source_tree(bundle / "source")
+        sandbox_root.chmod(0o711)
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))
         # Passed only when given, so a request without secrets starts lanes exactly as before.
         secrets = {

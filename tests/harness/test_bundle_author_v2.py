@@ -8160,8 +8160,14 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
         ({"packageManager": "npm@latest"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "npm@10"}, ["package-lock.json"], {}, "package_manager_unpinned"),
         ({"packageManager": "bun@1.3.14"}, ["bun.lock"], {}, "package_manager_unpinned"),
-        ({"packageManager": "npm@10.9.2"}, [], {}, "lock_required"),
+        ({"packageManager": "pnpm@9.15.4"}, [], {}, "lock_required"),
+        ({"packageManager": "yarn@4.5.0"}, [], {}, "lock_required"),
+        ({"packageManager": "pnpm@9.15.4"}, ["pnpm-workspace.yaml"], {}, "lock_required"),
+        ({}, ["pnpm-workspace.yaml"], {}, "layout_unsupported"),
+        ({"packageManager": "npm@10.9.2"}, ["pnpm-workspace.yaml"], {}, "layout_unsupported"),
         ({"packageManager": "npm@10.9.2"}, ["npm-shrinkwrap.json"], {}, "lock_required"),
+        ({}, ["bun.lock"], {}, "lock_required"),
+        ({}, ["bun.lockb"], {}, "lock_required"),
         (
             {"packageManager": "npm@10.9.2"},
             ["package-lock.json", "bun.lock"],
@@ -12386,6 +12392,158 @@ def test_native_node_rejects_symlinked_pnpm_or_yarn_lock(tmp_path: Path, lock_na
         _plan_source_process(repo, **_node_plan_kwargs(repo))
 
 
+@pytest.mark.parametrize("entry_rel", ["src/run.mjs", "server.mjs", "src/main.ts"])
+def test_native_node_unpinned_unlocked_omega_bundle_plans_and_seals(
+    tmp_path: Path, entry_rel: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_UNLOCKED,
+        _node_control,
+        _plan_source_process,
+    )
+
+    source = tmp_path / "source"
+    entry_path = source / entry_rel
+    entry_path.parent.mkdir(parents=True, exist_ok=True)
+    entry_path.write_text("console.log('ready')\n", encoding="utf-8")
+    vendor_dir = source / "vendor"
+    vendor_dir.mkdir(parents=True, exist_ok=True)
+    (vendor_dir / "omega-core-0.0.1.tgz").write_bytes(b"tarball-bytes")
+    (source / ".npmrc").write_text("package-lock=false\n", encoding="utf-8")
+    (source / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "omega-agent",
+                "type": "module",
+                "dependencies": {"@omega/core": "file:vendor/omega-core-0.0.1.tgz"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    command = ["node", entry_rel]
+    planned = _plan_source_process(
+        source, **_node_plan_kwargs(source, run_override=command)
+    )
+    assert planned.build_commands[-1] == _NPM_INSTALL_UNLOCKED
+    assert planned.run_command == command
+    assert _node_control([planned], planned.name)
+
+    authoring = _authoring(tmp_path)
+    interface = (
+        {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "argv"},
+        }
+        if entry_rel == "src/run.mjs"
+        else _NODE_JSON_INTERFACE
+    )
+    runtime_command = (
+        [*command, "{{new_message_content}}"] if entry_rel == "src/run.mjs" else command
+    )
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [],
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": runtime_command,
+                    "interface": interface,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", scenario_count=1),
+        authoring=authoring,
+        output=bundle_dir,
+    )
+    loaded = load_bundle_v2(bundle_dir)
+    assert loaded.metadata["packaging"] == "generated_node"
+    assert _node_control(loaded.processes, loaded.runtime.control_service or "")
+    agent_proc = next(
+        p for p in loaded.processes if p.name == loaded.runtime.control_service
+    )
+    assert agent_proc.build_commands[-1] == _NPM_INSTALL_UNLOCKED
+    sealed_dir = bundle_dir / agent_proc.working_directory
+    assert (sealed_dir / "package.json").is_file()
+    assert (sealed_dir / "vendor" / "omega-core-0.0.1.tgz").is_file()
+    assert (sealed_dir / entry_rel).is_file()
+
+
+def test_native_node_pinned_npm_without_lockfile_uses_pinned_unlocked_install(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_PINNED_UNLOCKED,
+        _node_control,
+        _plan_source_process,
+    )
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "npm@10.9.2"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+    process = _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path))
+    assert process.build_commands[-1] == _NPM_INSTALL_PINNED_UNLOCKED
+    assert process.run_command == ["node", "server.js"]
+    assert _node_control([process], process.name)
+
+    with pytest.raises(BundleAuthorError, match="runtime_node_launcher_mismatch"):
+        _plan_source_process(
+            tmp_path, **_node_plan_kwargs(tmp_path, run_override=["pnpm", "start"])
+        )
+
+
+def test_native_node_unlocked_rejects_dangling_symlink_lockfile_and_excluding_manifest(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text(json.dumps({"name": "app"}), encoding="utf-8")
+    (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+    (source / "package-lock.json").symlink_to(tmp_path / "missing.lock")
+    with pytest.raises(BundleAuthorError, match="runtime_node_manifest_unsafe"):
+        _plan_source_process(source, **_node_plan_kwargs(source))
+    (source / "package-lock.json").unlink()
+
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [],
+                "runtime": {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["node", "server.js"],
+                    "context_excludes": ["package.json"],
+                    "interface": _NODE_JSON_INTERFACE,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        (BundleAuthorError, GeneratedRuntimeError), match="context_exclude_required"
+    ):
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto", scenario_count=1),
+            authoring=authoring,
+            output=tmp_path / "bundle-excluded",
+        )
+
+
 def test_native_node_pnpm_workspace_yaml_settings_vs_packages_and_config_deps(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
@@ -12670,6 +12828,7 @@ def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Pat
 
 def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import (
+        _NPM_INSTALL_UNLOCKED,
         _NPM_INSTALL_UNPINNED,
         _PNPM_INSTALL,
         _YARN1_INSTALL,
@@ -12694,6 +12853,7 @@ def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> N
     }
     for argv, expected_flag in [
         (_NPM_INSTALL_UNPINNED, "--ignore-scripts"),
+        (_NPM_INSTALL_UNLOCKED, "--no-package-lock"),
         (_PNPM_INSTALL, "--ignore-pnpmfile"),
         (_YARN1_INSTALL, "--frozen-lockfile"),
         (_YARN_BERRY_INSTALL, "--mode=skip-build"),

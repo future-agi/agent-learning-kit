@@ -107,6 +107,7 @@ from .policy_relay import (
     is_unsupported_policy_sdk_env,
     strip_non_policy_llm_env,
 )
+from .world.stores.postgres import template_db_lock as _template_db_lock
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -8676,21 +8677,7 @@ def _reader_login_statements(
     ]
 
 
-_TEMPLATE_DB_LOCKS_GUARD = threading.Lock()
-_TEMPLATE_DB_LOCKS: dict[tuple[str, int], threading.Lock] = {}
-
-
-def _template_db_lock(host: str, port: int) -> threading.Lock:
-    """Serialize template-database resets per `(host, port)` so parallel world resets do not
-    contend on cluster-wide PostgreSQL catalogs (e.g. `pg_parameter_acl` during `REVOKE SET ON
-    PARAMETER`) with `tuple concurrently updated`."""
-    key = (host, port)
-    with _TEMPLATE_DB_LOCKS_GUARD:
-        lock = _TEMPLATE_DB_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _TEMPLATE_DB_LOCKS[key] = lock
-        return lock
+# Shared per-(host, port) lock lives in `world.stores.postgres.template_db_lock`.
 
 
 def _reset_template_database(
@@ -12091,6 +12078,32 @@ class ProcessRuntimeProvider:
                     ),
                 }
             }
+        )
+
+    def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
+        """Whether ``runtime``'s Postgres runs on a job-shared ``template_database`` engine that
+        survives per-world resets (so a cloned scratch database stays readable after world release)."""
+        manifest = self._manifest
+        if (
+            manifest is None
+            or self._context is None
+            or not _stores_reset_in_place(manifest)
+        ):
+            return False
+        stores = _store_by_process_name(manifest)
+        endpoints = [
+            endpoint
+            for endpoint in runtime.endpoints.values()
+            if endpoint.protocol == "postgres"
+        ]
+        if len(stores) != 1 or len(endpoints) != 1:
+            return False
+        process_name = next(iter(stores))
+        capability = manifest.capabilities.get(endpoints[0].capability)
+        return (
+            capability is not None
+            and capability.service == process_name
+            and process_name in self._job_shared_handles
         )
 
     def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
