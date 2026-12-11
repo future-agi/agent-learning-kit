@@ -3642,6 +3642,8 @@ class BrowserSession:
             ttype = str(info.get("type") or "")
             if not tid or ttype not in _AUTO_ATTACH_TARGET_TYPES:
                 continue
+            if self._context_id and info.get("browserContextId") != self._context_id:
+                continue
             with self._guarded_sessions_lock:
                 if tid == self._target_id or tid in self._guarded_targets:
                     continue

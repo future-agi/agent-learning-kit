@@ -465,11 +465,51 @@ class CdpWebSocketTransport:
         self._send_lock = asyncio.Lock()
         connector: aiohttp.TCPConnector | None = None
         if not self._allow_private_network:
+            import ipaddress
+            from urllib.parse import urlsplit as _urlsplit
+
             from .egress_proxy import (
                 is_forbidden_host_name,
                 is_forbidden_ip,
                 is_numeric_ipv4_host,
             )
+
+            # Validate literal IP / forbidden hostname upfront because aiohttp skips its
+            # custom resolver for IP-literal hosts.
+            ws_host = (
+                (_urlsplit(self._ws_url).hostname or "")
+                .strip()
+                .strip("[]")
+                .lower()
+                .rstrip(".")
+            )
+            if not ws_host or is_forbidden_host_name(
+                ws_host, include_non_public_suffixes=True
+            ):
+                self._connect_error = ConnectionError(
+                    f"SSRF blocked: forbidden WebSocket host {ws_host!r}"
+                )
+                self._closed = True
+                self._ready.set()
+                return
+            try:
+                ipaddress.ip_address(ws_host)
+            except ValueError:
+                if is_numeric_ipv4_host(ws_host):
+                    self._connect_error = ConnectionError(
+                        f"SSRF blocked: numeric IPv4 WebSocket host {ws_host!r}"
+                    )
+                    self._closed = True
+                    self._ready.set()
+                    return
+            else:
+                if is_forbidden_ip(ws_host, allow_loopback=False):
+                    self._connect_error = ConnectionError(
+                        f"SSRF blocked: forbidden WebSocket IP {ws_host!r}"
+                    )
+                    self._closed = True
+                    self._ready.set()
+                    return
 
             class _SsrfValidatingResolver(aiohttp.abc.AbstractResolver):
                 def __init__(self, inner: aiohttp.abc.AbstractResolver) -> None:

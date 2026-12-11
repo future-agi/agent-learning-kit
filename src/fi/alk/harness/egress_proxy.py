@@ -259,9 +259,13 @@ FORBIDDEN_SSRF_HOSTS: frozenset[str] = frozenset(
         "localhost.localdomain",
         "localhost6.localdomain6",
         "metadata",
+        "metadata.goog",
         "metadata.google.internal",
         "metadata.azure.internal",
         "metadata.aws.internal",
+        "metadata.tencentyun.com",
+        "metadata.packet.net",
+        "metadata.platformequinix.com",
         "instance-data",
         "instance-data.ec2.internal",
     }

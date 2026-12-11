@@ -676,8 +676,14 @@ class ScrubContext:
         for secret in self._secret_values:
             if _is_generic_short_word(secret):
                 continue
-            placeholder = self._secret_placeholder_unlocked(secret)
-            placeholder_bytes = placeholder.encode("ascii")
+            already = _ALREADY_SCRUBBED_SECRET_RE.fullmatch(secret)
+            if already is not None:
+                token_num = int(already.group(1))
+            else:
+                token_num = len(self._secret_map) + 1
+                self._secret_map[secret] = f"alk_sim_secret_{token_num}"
+            placeholder = f"alk_sim_secret_{token_num}"
+            placeholder_bytes = f"alk_sim_secret_{token_num}".encode("ascii")
             for form in _secret_encoded_forms(secret):
                 self._secret_replacements.append((form, placeholder))
                 self._binary_secret_replacements.append(

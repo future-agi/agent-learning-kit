@@ -505,7 +505,7 @@ class SurfaceTask(BaseModel):
                 )
         if is_blocked_metadata:
             raise ValueError(
-                f"surface_task.start_url {value!r} targets a blocked metadata host"
+                f"surface_task.start_url {value!r} targets a blocked private or metadata host"
             )
         return cleaned
 

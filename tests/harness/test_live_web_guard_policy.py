@@ -1318,11 +1318,17 @@ def test_is_forbidden_ip_blocks_ipv6_compat_nat64_teredo_and_special_ranges(
 
 
 def test_realtime_guard_script_blocks_websocket_webrtc_and_private_hosts() -> None:
+    import shutil
+    import subprocess
     from fi.alk.harness.live_web_guard import build_realtime_guard_js
+
+    assert egress_proxy.is_forbidden_host_name("fcm.googleapis.com") is False
+    assert egress_proxy.is_forbidden_host_name("metadata.google.internal") is True
+    assert egress_proxy.is_forbidden_host_name("metadata") is True
 
     policy = LiveWebPolicy(
         egress_policy=BrowserEgressPolicy.STRICT,
-        allowed_sites=("app.example.com",),
+        allowed_sites=("*.example.com", "fcm.googleapis.com"),
         read_only_writes=True,
     )
     js = build_realtime_guard_js(policy)
@@ -1330,5 +1336,44 @@ def test_realtime_guard_script_blocks_websocket_webrtc_and_private_hosts() -> No
     assert "GuardedWebTransport" in js
     assert "GuardedRTCPeerConnection" in js
     assert "GuardedEventSource" in js
-    assert "write_blocked" in js
-    assert "ssrf_blocked" in js
+
+    node = shutil.which("node")
+    if node is not None:
+        harness = (
+            "const opened = [];\n"
+            "function FakeWS(u) { opened.push(['ws', u]); }\n"
+            "FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3;\n"
+            "function FakeES(u) { opened.push(['es', u]); }\n"
+            "FakeES.CONNECTING = 0; FakeES.OPEN = 1; FakeES.CLOSED = 2;\n"
+            "function FakeRTC() { opened.push(['rtc']); }\n"
+            "globalThis.WebSocket = FakeWS;\n"
+            "globalThis.EventSource = FakeES;\n"
+            "globalThis.RTCPeerConnection = FakeRTC;\n"
+            "globalThis.webkitRTCPeerConnection = FakeRTC;\n"
+            + js
+            + "\n"
+            "const mustThrow = (fn, substr) => {\n"
+            "  let err = null;\n"
+            "  try { fn(); } catch (e) { err = String(e); }\n"
+            "  if (!err || !err.includes(substr)) throw new Error('expected ' + substr + ', got ' + err);\n"
+            "};\n"
+            # Public hostnames starting with fc/fd/ff must NOT trigger IPv6 ssrf_blocked!
+            "new EventSource('https://fcm.googleapis.com/events');\n"
+            "mustThrow(() => new WebSocket('wss://fcm.googleapis.com/ws'), 'write_blocked');\n"
+            # Wildcard *.example.com admits sub.example.com but NOT apex example.com.
+            "new EventSource('https://sub.example.com/stream');\n"
+            "mustThrow(() => new EventSource('https://example.com/stream'), 'egress_blocked');\n"
+            # Private IPv4 & IPv6 literals are ssrf_blocked.
+            "mustThrow(() => new WebSocket('wss://127.0.0.1/ws'), 'ssrf_blocked');\n"
+            "mustThrow(() => new WebSocket('wss://[fd00::1]/ws'), 'ssrf_blocked');\n"
+            # Prototype constructor bypass is closed.
+            "mustThrow(() => new WebSocket.prototype.constructor('wss://127.0.0.1/ws'), 'ssrf_blocked');\n"
+            # Both RTCPeerConnection and webkitRTCPeerConnection are blocked.
+            "mustThrow(() => new RTCPeerConnection(), 'write_blocked');\n"
+            "mustThrow(() => new webkitRTCPeerConnection(), 'write_blocked');\n"
+            "if (opened.length !== 2) throw new Error('unexpected opened: ' + JSON.stringify(opened));\n"
+        )
+        proc = subprocess.run(
+            [node, "-e", harness], capture_output=True, text=True, timeout=10, check=False
+        )
+        assert proc.returncode == 0, f"node guard test failed: {proc.stderr}"

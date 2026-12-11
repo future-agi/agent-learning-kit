@@ -2653,25 +2653,6 @@ def _run_vite_build(
                 raise RuntimeError(
                     "site_bundle_sandbox_unavailable: Linux Landlock LSM is required to run build_site_bundle safely"
                 )
-            if landlock_abi < 4:
-                unshare_bin = shutil.which("unshare")
-                netns_ok = False
-                if unshare_bin:
-                    try:
-                        probe = subprocess.run(
-                            [unshare_bin, "-rn", "/bin/true"],
-                            capture_output=True,
-                            timeout=5,
-                            check=False,
-                        )
-                        netns_ok = probe.returncode == 0
-                    except OSError:
-                        netns_ok = False
-                if not netns_ok or not unshare_bin:
-                    raise RuntimeError(
-                        "site_bundle_sandbox_unavailable: Linux Landlock ABI >= 4 or unshare -rn network isolation is required"
-                    )
-                run_cmd = [unshare_bin, "-rn", *run_cmd]
             ro_paths = tuple(
                 dict.fromkeys(
                     (
@@ -2689,10 +2670,46 @@ def _run_vite_build(
                     )
                 )
             )
-            def _enter_landlock() -> None:
-                _apply_linux_landlock_sandbox(ro_paths, rw_paths)
+            effective_rw_paths = rw_paths
+            if landlock_abi < 4:
+                unshare_bin = shutil.which("unshare")
+                # `unshare -rn` writes uid/gid mappings to /proc/self/{setgroups,uid_map,gid_map}
+                # inside the child process after preexec_fn enters Landlock.
+                effective_rw_paths = (
+                    *rw_paths,
+                    "/proc/self/setgroups",
+                    "/proc/self/uid_map",
+                    "/proc/self/gid_map",
+                )
 
-            preexec_fn = _enter_landlock
+                def _enter_landlock() -> None:
+                    _apply_linux_landlock_sandbox(ro_paths, effective_rw_paths)
+
+                netns_ok = False
+                if unshare_bin:
+                    try:
+                        probe = subprocess.run(
+                            [unshare_bin, "-rn", "/bin/true"],
+                            capture_output=True,
+                            timeout=5,
+                            check=False,
+                            preexec_fn=_enter_landlock,
+                        )
+                        netns_ok = probe.returncode == 0
+                    except (OSError, subprocess.TimeoutExpired):
+                        netns_ok = False
+                if not netns_ok or not unshare_bin:
+                    raise RuntimeError(
+                        "site_bundle_sandbox_unavailable: Linux Landlock ABI >= 4 or unshare -rn network isolation is required"
+                    )
+                run_cmd = [unshare_bin, "-rn", *run_cmd]
+                preexec_fn = _enter_landlock
+            else:
+
+                def _enter_landlock() -> None:
+                    _apply_linux_landlock_sandbox(ro_paths, effective_rw_paths)
+
+                preexec_fn = _enter_landlock
         elif sys.platform == "darwin":
             sandbox_exec = "/usr/bin/sandbox-exec"
             if not os.path.exists(sandbox_exec):
