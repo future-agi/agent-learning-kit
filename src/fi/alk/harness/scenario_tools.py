@@ -73,7 +73,6 @@ from .catalogue import (
     SUB_GOAL_RULES,
     already_claimed,
     authored_sub_goal,
-    suite_wide_sub_goals,
     unused_sub_goals,
     Catalogue,
     load_catalogue,
@@ -1032,7 +1031,6 @@ def write_scenarios(
             len(load_scenarios(destination)),
         )
         return Path(destination) / INDEX
-    suite_goals = suite_wide_sub_goals(catalogue)
     for one in scenarios:
         if suite_goals:
             missing = [name for name in suite_goals if name not in one.sub_goals]
@@ -5131,10 +5129,6 @@ def scenario_tools(
         )
         + (
             " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades."
-        )
-        + (
-            " `suite_wide`: set true for basic checks that apply to every scenario in the suite; "
-            "every scenario attaches them automatically and they stay in the catalogue."
         ),
         schema(
             {
@@ -5147,7 +5141,6 @@ def scenario_tools(
                 "actor": str,
                 "subject": str,
                 "covers_rules": list,
-                "suite_wide": bool,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -5586,15 +5579,6 @@ def scenario_tools(
             args = {**record, "scenario_key": key, "restored_from": {"key": key}}
         else:
             await read_removed_case(args)
-        if not restoring_as_saved and (suite_goals := suite_wide_sub_goals(catalogue)):
-            existing_goals = [
-                str(one) for one in (args.get("sub_goals") or []) if str(one).strip()
-            ]
-            missing_suite_goals = [
-                name for name in suite_goals if name not in existing_goals
-            ]
-            if missing_suite_goals:
-                args = {**args, "sub_goals": [*existing_goals, *missing_suite_goals]}
         # Checked on what would be kept, a restored record included.
         if not with_actors and (sent := actors_off_fields(args)):
             return _err(actors_off_refusal(sent))

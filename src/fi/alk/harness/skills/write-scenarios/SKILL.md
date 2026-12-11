@@ -404,9 +404,10 @@ nothing can fill.
 settles what the world must still hold; a completed task settles the call and the state it left.
 **Whatever your reference solution does last is the outcome the scenario exists for, and a sub-goal
 has to assert it.** Scenarios whose solution ended on a final lookup named sub-goals only for the
-step before it, so an agent that skipped the lookup passed them all. Any suite-wide basic checks
-(`suite_wide: true`) attach to every scenario automatically; name every difficulty and outcome
-sub-goal this scenario settles in addition to them. Before naming one, say in
+step before it, so an agent that skipped the lookup passed them all. Name every sub-goal this
+scenario settles, including the basic checks it depends on (the lookup before acting, the rule it
+must follow, what it must not invent), as many as it really settles: there is no fixed number, and
+two is rarely enough. Before naming one, say in
 a line what a wrong agent would do in this scenario to fail it; if you cannot, it does not belong,
 and a sub-goal whose situation never comes up here is filler that passes for nothing. When the
 catalogue has no sub-goal for what this caller came for, add one rather than naming a filler.

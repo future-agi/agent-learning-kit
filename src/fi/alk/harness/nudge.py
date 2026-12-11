@@ -113,7 +113,6 @@ ENVIRONMENT_TOOLS = frozenset(
 SUITE_TOOLS = frozenset(
     {
         "aim_for",
-        "suite_progress",
         "submit_scenario",
         "drop_scenario",
         "drop_scenarios",

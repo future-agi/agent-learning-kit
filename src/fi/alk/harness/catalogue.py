@@ -25,7 +25,6 @@ from .json_file import write_json_atomic
 
 CATALOGUE = "sub_goals.json"
 
-
 class SubGoal(BaseModel):
     """One named thing the agent can be checked on, shared across every scenario that needs it.
 
@@ -61,8 +60,6 @@ class SubGoal(BaseModel):
     subject: str = "task"
     # Contract hard-constraint rules (by `rule_id` or exact text) this sub-goal explicitly grades.
     covers_rules: list[str] = Field(default_factory=list)
-    # True when this basic check applies to every scenario in the suite and stays in the catalogue.
-    suite_wide: bool = False
 
     @field_validator("subject")
     @classmethod
@@ -463,11 +460,6 @@ def authored_sub_goal(
         subject=kept("subject", "task"),
         actor=kept("actor", ""),
         covers_rules=covers_rules,
-        suite_wide=(
-            bool(args.get("suite_wide"))
-            if "suite_wide" in args
-            else (bool(previous.suite_wide) if previous is not None else False)
-        ),
         **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
     )
     # Labelled by what runs: a check makes it code, criteria a judge, both makes it both.
@@ -601,21 +593,10 @@ def already_claimed(sub_goal: SubGoal, catalogue: "Catalogue") -> str:
     )
 
 
-def suite_wide_sub_goals(catalogue: "Catalogue") -> list[str]:
-    """Sub-goal names marked ``suite_wide`` that attach to every scenario in the suite."""
-    return [one.name for one in catalogue.sub_goals if one.suite_wide]
-
-
 def unused_sub_goals(catalogue: "Catalogue", scenarios: Sequence[Any]) -> list[str]:
     """Catalogue entries no kept scenario names: probes, drafts and superseded duplicates."""
-    named = {
-        name for one in scenarios for name in (getattr(one, "sub_goals", None) or [])
-    }
-    return [
-        one.name
-        for one in catalogue.sub_goals
-        if one.name not in named and not one.suite_wide
-    ]
+    named = {name for one in scenarios for name in (getattr(one, "sub_goals", None) or [])}
+    return [one.name for one in catalogue.sub_goals if one.name not in named]
 
 
 def sub_goal_covers_rule(sub_goal: SubGoal, rule: str) -> bool:

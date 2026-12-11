@@ -621,9 +621,8 @@ reference fixes, as above.
 so assert the behaviour and where its rule comes from ("what its instructions require it to say"),
 never today's wording, amounts or names copied from the prompt, unless the instructions demand that
 exact text. A quality of every call (turn length, tone, varied phrasing) is not a sub-goal: the suite
-evals grade it on every call. Basic checks that every call in the suite must pass (such as greeting,
-required disclosure, or not inventing unverified facts) are sub-goals when defined with
-`suite_wide: true`: they attach to every scenario automatically and stay in the catalogue. An agent
+evals grade it on every call. Basic checks a scenario depends on (a required disclosure, not
+inventing unverified facts) are sub-goals: name them on every scenario that settles them. An agent
 reached only by conversation has no world and no calls to read: then every sub-goal is judged.
 
 ### A judged sub-goal is an eval: write its criteria

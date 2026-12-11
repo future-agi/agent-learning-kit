@@ -1418,9 +1418,7 @@ class HostedChatRuntime:
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
             progress_factory=self._make_progress_bridge,
-            require_tool_entrypoints=job_requires_tool_entrypoints(
-                parsed_job, source_root
-            ),
+            require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
             allow_direct_submit=self._nudge is not None,
         )
         if self._nudge is not None:

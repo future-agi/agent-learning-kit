@@ -2470,10 +2470,6 @@ def world_tools(
         + (
             " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades, "
             "required for every edited or added contract rule that is testable on this channel."
-        )
-        + (
-            " `suite_wide`: set true for basic checks that apply to every scenario in the suite; "
-            "every scenario attaches them automatically and they stay in the catalogue."
         ),
         schema(
             {
@@ -2486,7 +2482,6 @@ def world_tools(
                 "subject": str,
                 "actor": str,
                 "covers_rules": list,
-                "suite_wide": bool,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -3250,7 +3245,7 @@ def world_tools(
                     return _err(
                         f"site_api_method_not_post: site/{js_file.relative_to(site_dir).as_posix()} "
                         "references /api/ without HTTP POST. site_server ONLY accepts POST "
-                        "/api/<tool> with Content-Type: application/json and returns "
+                        '/api/<tool> with Content-Type: application/json and returns '
                         '{"ok": true, "result": <handler_dict>}. Update fetch() calls to use '
                         'method: "POST" and unwrap data.result.'
                     )
@@ -3397,9 +3392,9 @@ def world_tools(
                 return _err(
                     "Not saved. These edited or added contract rules have no grading sub-goal yet:\n"
                     f"  - {listed}\n"
-                    'Add a grading sub-goal for each with add_sub_goal(..., covers_rules=["rule-..."]), '
+                    "Add a grading sub-goal for each with add_sub_goal(..., covers_rules=[\"rule-...\"]), "
                     "or if a rule genuinely cannot be tested on this agent's channel/tools, record why "
-                    'with mark_rule_untestable(rule="rule-...", reason="...").'
+                    "with mark_rule_untestable(rule=\"rule-...\", reason=\"...\")."
                 )
         if contract.conversational and not load_simulator_prompt(destination):
             return _err(
