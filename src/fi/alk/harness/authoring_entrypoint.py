@@ -1274,6 +1274,34 @@ def _refuse_reviewed(output: Path, error: ReleaseError) -> int:
     return EXIT_REFUSED
 
 
+def _validation_resume_fallback(
+    output_dir: Path, scenario_count: int, *, await_harness: bool
+) -> tuple[str | None, int, int]:
+    """Decide whether a ``validation`` resume can skip authoring or must finish authoring first.
+
+    Returns ``(fallback_stage, written, wanted)``.  ``fallback_stage`` is ``None`` when the
+    checkpoint already holds enough authored scenarios to enter validation directly; otherwise
+    ``"scenarios"`` or ``"world"`` depending on whether a world snapshot is saved.
+    """
+    from .authoring_runtime_validation import supported_count
+    from .world.snapshot import saved as world_saved
+
+    if not (output_dir / "contract.json").is_file():
+        raise RuntimeError(
+            "resume_stage=validation requires contract.json in the checkpoint"
+        )
+    written = len(load_written(output_dir))
+    wanted = max(1, supported_count(output_dir, scenario_count))
+    if written >= wanted:
+        return None, written, wanted
+    if await_harness:
+        raise RuntimeError(
+            f"resume_stage=validation requires {wanted} authored scenarios "
+            f"in the checkpoint; {written} are saved"
+        )
+    return ("scenarios" if world_saved(output_dir) else "world"), written, wanted
+
+
 def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> int:
     started = time.time()
     parser = argparse.ArgumentParser()
@@ -1606,27 +1634,15 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         try:
             try:
                 if resume_stage == "validation":
-                    from .authoring_runtime_validation import supported_count
-                    from .world.snapshot import saved as world_saved
-
-                    if not (output_dir / "contract.json").is_file():
-                        raise RuntimeError(
-                            "resume_stage=validation requires contract.json in the checkpoint"
-                        )
-                    written = len(load_written(output_dir))
-                    wanted = max(1, supported_count(output_dir, job.scenario_count))
-                    if written >= wanted:
+                    fallback_stage, written, wanted = _validation_resume_fallback(
+                        output_dir,
+                        job.scenario_count,
+                        await_harness=args.await_harness,
+                    )
+                    if fallback_stage is None:
                         skipped_authoring = True
                         status = 0
-                    elif args.await_harness:
-                        raise RuntimeError(
-                            f"resume_stage=validation requires {wanted} authored scenarios "
-                            f"in the checkpoint; {written} are saved"
-                        )
                     else:
-                        fallback_stage = (
-                            "scenarios" if world_saved(output_dir) else "world"
-                        )
                         print(
                             f"resume_stage=validation: {written}/{wanted} authored scenarios "
                             f"saved; resuming authoring from {fallback_stage}",
