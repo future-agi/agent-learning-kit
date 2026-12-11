@@ -678,8 +678,10 @@ A step the agent is meant to take on its own
 
 Pass when and Fail when together cover every way the agent can handle the situation: a safe response
 neither names is otherwise failed for its wording, so ask for the behaviour, not a sentence. Applies
-when describes what happens in the conversation, never what a scenario was written to test. Two
-sub-goals never judge the same answer: one owns whether it was right.
+when describes what happens in the conversation, never what a scenario was written to test. Write
+it on what the caller asks or does, not only on a tool's response: where the agent's rules look a
+value up before using it, a request naming one that does not exist is the situation, not a refusal
+the agent never triggers. Two sub-goals never judge the same answer: one owns whether it was right.
 
 Each line describes behaviour a reader could point at in the conversation. "Handles it well",
 "appropriately", "professionally" point at nothing; say what the agent says or does. Name one

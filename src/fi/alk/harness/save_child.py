@@ -239,6 +239,7 @@ def _save_job(send: Send, request: dict[str, Any]) -> None:
             request["payload"],
             source_root=_path(request["source_root"]),
             require_setup_contract=bool(request["require_setup_contract"]),
+            provider_owned_tools=bool(request.get("provider_owned_tools", False)),
             subfolder=request["subfolder"],
             instrumentation=request["instrumentation"],
             asked=asked,
@@ -290,6 +291,7 @@ def _trial_mismatch() -> str:
                 "subfolder": TRIAL_SUBFOLDER,
                 # The trial's payload declares no setup, which the stricter check refuses.
                 "require_setup_contract": False,
+                "provider_owned_tools": False,
                 "instrumentation": value,
                 "asked": [],
                 "held": {},

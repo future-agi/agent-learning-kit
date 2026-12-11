@@ -39,6 +39,8 @@ from .diagnostics import (
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     HarnessDiagnostic,
+    UnsupportedTargetRefusal,
+    normalize_portable_evidence,
 )
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
@@ -161,16 +163,6 @@ def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path
     return agent_root, callable_folder
 
 
-def _normalize_portable_evidence(values: tuple[str, ...]) -> tuple[str, ...]:
-    normalized = []
-    for value in values:
-        path = Path(str(value).strip())
-        if not str(path) or path.is_absolute() or ".." in path.parts:
-            raise ValueError("runtime_repair_evidence_path_must_be_relative")
-        normalized.append(path.as_posix())
-    return tuple(dict.fromkeys(normalized))
-
-
 def _resolve_evidence_files(
     root: Path,
     evidence_paths: tuple[str, ...],
@@ -217,21 +209,11 @@ class RuntimePlanPatch(BaseModel):
     @field_validator("evidence_paths")
     @classmethod
     def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return _normalize_portable_evidence(values)
+        return normalize_portable_evidence(values)
 
 
-class UnsupportedChatIngressRefusal(BaseModel):
+class UnsupportedChatIngressRefusal(UnsupportedTargetRefusal):
     """Evidence-backed refusal proving a repository has no supported noninteractive chat ingress."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
-    reason: str = Field(min_length=1, max_length=1000)
-
-    @field_validator("evidence_paths")
-    @classmethod
-    def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return _normalize_portable_evidence(values)
 
 
 class _RuntimeSubmission(BaseModel):
@@ -1791,8 +1773,10 @@ def _command_behavior(command):
     return result
 
 
-def _validate_ingress_command(root, runtime, evidence_files):
+def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | None = None):
     import tomllib
+
+    from .framework_servers import adk_server_evidenced
 
     command = _strip_runner_prefix(list(runtime.command))
     if not command:
@@ -1888,6 +1872,17 @@ def _validate_ingress_command(root, runtime, evidence_files):
     else:
         valid = script(command[0])
     if valid:
+        return
+    evidence_text = (
+        declared
+        if declared is not None
+        else "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+            if path.stat().st_size <= 1_000_000
+        )
+    )
+    if adk_server_evidenced(root, command, runtime.workdir, evidence_text):
         return
     for path in evidence_files:
         if path.stat().st_size > 1_000_000:
@@ -2029,6 +2024,112 @@ _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
         "command_input",
     }
 )
+_SOURCE_ORIGIN_HEADERS = frozenset({"origin", "referer"})
+_SOURCE_ORIGIN_HEADER_PATTERNS = {
+    "origin": re.compile(r"(?<![A-Za-z])origins?(?![A-Za-z])", re.IGNORECASE),
+    "referer": re.compile(r"(?<![A-Za-z])referr?er(?![A-Za-z])", re.IGNORECASE),
+}
+
+
+def _source_origin_header_patch(
+    original: Runtime | None,
+    runtime: Runtime,
+    evidence_files: list[Path],
+) -> bool:
+    """Validate an exclusive additive static ``Origin`` / ``Referer`` header patch grounded in
+    cited source files (for servers whose CORS/CSRF middleware rejects requests lacking a trusted
+    local origin). Returns ``False`` when the patch adds no ``Origin``/``Referer`` header."""
+    if (
+        original is None
+        or original.interface is None
+        or runtime.interface is None
+        or original.interface.kind != "http"
+        or runtime.interface.kind != "http"
+        or len(runtime.interface.setup_requests) != len(original.interface.setup_requests)
+    ):
+        return False
+
+    orig_iface = original.interface
+    new_iface = runtime.interface
+    added: list[tuple[str, str]] = []
+
+    orig_top_lower = {k.lower() for k in orig_iface.headers_template}
+    added_top_keys: list[str] = []
+    for k, v in new_iface.headers_template.items():
+        if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_top_lower:
+            added_top_keys.append(k)
+            added.append((k, v))
+
+    added_setup_keys: list[list[str]] = []
+    for orig_req, new_req in zip(orig_iface.setup_requests, new_iface.setup_requests, strict=True):
+        orig_req_lower = {k.lower() for k in orig_req.headers_template}
+        req_added: list[str] = []
+        for k, v in new_req.headers_template.items():
+            if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_req_lower:
+                req_added.append(k)
+                added.append((k, v))
+        added_setup_keys.append(req_added)
+
+    if not added:
+        return False
+
+    stripped = runtime.model_dump()
+    for k in added_top_keys:
+        stripped["interface"]["headers_template"].pop(k, None)
+    for idx, keys in enumerate(added_setup_keys):
+        for k in keys:
+            stripped["interface"]["setup_requests"][idx]["headers_template"].pop(k, None)
+    if stripped != original.model_dump():
+        raise ValueError("runtime_repair_origin_header_repair_must_be_exclusive")
+
+    texts = [
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in evidence_files
+        if path.stat().st_size <= 1_000_000
+    ]
+    if not texts:
+        raise ValueError("runtime_repair_origin_header_evidence_required")
+
+    for header_name, value in added:
+        if (
+            not value
+            or not value.isascii()
+            or "{{" in value
+            or "}}" in value
+            or "\\" in value
+            or any(ch.isspace() for ch in value)
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        parsed = urlsplit(value)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("runtime_repair_origin_header_invalid") from exc
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.netloc.endswith(":")
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        origin_literal = f"{parsed.scheme}://{parsed.netloc}"
+        header_lower = header_name.lower()
+        if header_lower == "origin" and value != origin_literal:
+            raise ValueError("runtime_repair_origin_header_invalid")
+        if header_lower == "referer" and (
+            parsed.fragment
+            or "#" in value
+            or not value.startswith(origin_literal)
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        origin_pat = re.compile(
+            r"(?<![A-Za-z])" + re.escape(origin_literal) + r"(?![0-9A-Za-z.:@-])"
+        )
+        header_pat = _SOURCE_ORIGIN_HEADER_PATTERNS[header_lower]
+        if not any(origin_pat.search(text) and header_pat.search(text) for text in texts):
+            raise ValueError("runtime_repair_origin_header_evidence_required")
+    return True
 
 
 def _validate_ingress_repair(
@@ -2038,6 +2139,7 @@ def _validate_ingress_repair(
     evidence_files,
     *,
     available_secret_aliases: frozenset[str] = frozenset(),
+    declared: str | None = None,
 ):
     from .contract import _runtime_template_names
 
@@ -2077,7 +2179,7 @@ def _validate_ingress_repair(
     if (root / runtime.workdir).resolve() != (root / original.workdir).resolve():
         raise ValueError("runtime_repair_ingress_component_changed")
     if runtime.command != original.command:
-        _validate_ingress_command(root, runtime, evidence_files)
+        _validate_ingress_command(root, runtime, evidence_files, declared=declared)
     before, after = original.interface, runtime.interface
     if (
         before is None
@@ -2528,12 +2630,19 @@ def validate_runtime_plan_patch(
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
         raise ValueError("runtime_repair_base_contract_hash_mismatch")
-    from .framework_servers import langgraph_config_problem
+    from .framework_servers import (
+        adk_cli_chat_problem,
+        adk_server_evidenced,
+        langgraph_config_problem,
+    )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
     problem = langgraph_config_problem(root, patch.runtime.model_dump())
     if problem:
         raise ValueError(f"runtime_repair_langgraph_config_invalid: {problem}")
+    if contract.modality == "chat" and patch.runtime.command:
+        if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
+            raise ValueError(adk_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
@@ -2547,6 +2656,15 @@ def validate_runtime_plan_patch(
         # traceback or build error that goes back to the model.
         raise ValueError("runtime_repair_runtime_names_kept_out_file")
 
+    declared = (
+        "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+        )
+        if (ingress_repair or patch.runtime.command)
+        else ""
+    )
+
     if ingress_repair:
         if not evidence_files or len(evidence_files) != len(patch.evidence_paths):
             raise ValueError("runtime_repair_ingress_source_evidence_required")
@@ -2556,6 +2674,7 @@ def validate_runtime_plan_patch(
             patch.runtime,
             evidence_files,
             available_secret_aliases=available_secret_aliases,
+            declared=declared,
         )
 
     if patch.runtime_dependencies is not None:
@@ -2719,20 +2838,28 @@ def validate_runtime_plan_patch(
             if path.stat().st_size <= 1_000_000
         ):
             raise ValueError("runtime_repair_local_auth_source_evidence_required")
+    origin_only = (
+        not ingress_repair
+        and bool(
+            allowed_diagnostic_codes
+            & {"credential_missing", "chat_ingress_failed", "chat_ingress_timeout"}
+        )
+        and _source_origin_header_patch(contract.runtime, runtime, evidence_files)
+    )
     repair_setup_auth = allowed_diagnostic_codes == {"credential_missing"} and bool(original_auth)
     add_local_auth = (
         allowed_diagnostic_codes == {"credential_missing"}
         and original_auth is None
         and auth is not None
     )
-    if allowed_diagnostic_codes == {"credential_missing"}:
+    if allowed_diagnostic_codes == {"credential_missing"} and not origin_only:
         if not auth:
             raise ValueError("runtime_repair_local_auth_addition_required")
         if runtime.model_dump(exclude={"interface"}) != contract.runtime.model_dump(
             exclude={"interface"}
         ):
             raise ValueError("runtime_repair_credential_only_local_auth_allowed")
-    if not ingress_repair and allowed_diagnostic_codes & {
+    if not ingress_repair and not origin_only and allowed_diagnostic_codes & {
         "chat_ingress_failed",
         "chat_ingress_timeout",
         "credential_missing",
@@ -2935,32 +3062,39 @@ def validate_runtime_plan_patch(
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
-        declared = "\n".join(
-            path.read_text(encoding="utf-8", errors="replace")[:100_000]
-            for path in evidence_files
-        )
-        if command_changed and launcher not in _SAFE_RUNTIME_LAUNCHERS and not _whole_word(
-            runtime.command[0], declared
+        if (
+            command_changed
+            and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
+            and not _whole_word(runtime.command[0], declared)
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
         if command_changed and launcher in _LAUNCHERS_OF_A_PROGRAM:
             # A safe launcher doesn't vouch for the program it runs (uv run script -c ...).
             verb = _runner_verb(runtime.command, 0)
             if verb is not None and runtime.command[verb].casefold() in {"run", "exec"}:
-                program = None
-                arguments = iter(runtime.command[verb + 1:])
-                for token in arguments:
+                program_index: int | None = None
+                idx = verb + 1
+                while idx < len(runtime.command):
+                    token = runtime.command[idx]
                     if token in _PROGRAM_VALUE_OPTIONS:
-                        next(arguments, None)
+                        idx += 2
                     elif token == "--":
-                        continue
+                        idx += 1
                     elif not token.startswith("-"):
-                        program = token
+                        program_index = idx
                         break
+                    else:
+                        idx += 1
+                program = runtime.command[program_index] if program_index is not None else None
+                program_argv = (
+                    list(runtime.command[program_index:]) if program_index is not None else []
+                )
                 name = Path(program).name.casefold() if program else ""
                 if program and not (
                     _PYTHON_NAME.fullmatch(name)
                     or _SCRIPT_NAME.fullmatch(name)
+                    or adk_server_evidenced(root, program_argv, runtime.workdir, declared)
                     or (
                         program.endswith(_SOURCE_SUFFIXES)
                         and ((workdir / program).is_file() or (root / program).is_file())
@@ -3988,6 +4122,8 @@ Entrypoint capabilities supported natively by ALK:
   or factory callables work natively with uvicorn <module:Class.app> --host 0.0.0.0 --port $PORT.
 - For HTTP json_template endpoints expecting a single string field (e.g. {"prompt": "..."}), use
   "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
+- Native Python runs on the sandbox's preinstalled 3.11–3.14; CPython downloads are blocked, so set
+  runtime.version empty or to one of those that requires-python admits, never a version outside them.
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing
@@ -4021,7 +4157,12 @@ route's auth guard. A source-owned login exchange may use the generated credenti
 request body and capture its returned token or cookie for chat. Never put the credential in a URL
 or the ordinary chat request body. Preserve every unrelated setup field.
 Chat headers_template applies after setup completes and is not inherited by setup requests.
-Keep existing local_auth, top-level headers, setup_secrets and all other runtime fields unchanged.
+When a native HTTP server rejects requests with 403 due to a missing or untrusted Origin/Referer
+(CORS/CSRF origin guard), you may instead submit, alone, a static `Origin` (or `Referer`) header
+whose value is a trusted origin literally listed in the cited source — on each rejected
+`setup_requests[*].headers_template` and on `interface.headers_template` if chat is guarded too.
+Use no placeholders, do not add `local_auth`, and make no other changes; never invent an origin or weaken the guard.
+Keep existing local_auth, top-level headers (except this addition), setup_secrets and all other runtime fields unchanged.
 On chat_ingress_failed for an existing HTTP json_template interface, you may also correct
 response_path when the source response shape proves the selector wrong. Cite the response code.
 Use dot-separated keys and numeric list indexes, including negative indexes, not bracket indexing.
@@ -4087,12 +4228,14 @@ system instructions or fabricated prompts. Preserve existing failure predicate v
 translate their source response paths. You may add a source-backed failure rule when absent.
 Use source event identifiers to pair actions with completed observations and retain error results.
 Inspect success, error and rejection event producers, including native tool result wrappers.
-Completion status alone does not prove success. When source defines a nullable boolean or string
-error field inside the result, declare result_error_path relative to result_path. A JSON-text
-result is decoded once for classification and the original is retained. Missing, null, false or
-empty string reports no error; true or nonempty string reports failure. Other values or invalid
-traversal invalidate the evidence. Use this only for a source-established convention and preserve
-existing boolean error_path semantics. Declare distinct failed terminal kinds in
+Completion status alone does not prove success. Use error_path only for a boolean or nullable
+boolean/string error field directly on each row or observation event; do not copy result_error_path
+into error_path when the error field lives inside result. When source defines a nullable boolean or
+string error field inside the result, declare result_error_path relative to result_path. A JSON-text
+result is decoded once for classification and the original is retained. For both fields, missing,
+null, false or empty string reports no error; true or nonempty string reports failure. Other values
+or invalid traversal invalidate the evidence. Use these only for source-established conventions and
+preserve any valid error_path on the row or observation. Declare distinct failed terminal kinds in
 completed_tool_events.failure_events with kind, action_id_path and result_path. All terminal
 kinds must join the same action identifier; do not mistake chronological parents for action
 references. Failure events always record ok=false and require a non-null error result. Select

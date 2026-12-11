@@ -9,6 +9,7 @@ the transport.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -692,3 +693,299 @@ def test_the_speech_tool_is_renamed_as_its_provider_name() -> None:
     listing = ors_adapter.tools_response(tools, "openai", speech_tool="crm.say to")
     names = {tool["function"]["name"] for tool in listing["tools"]}
     assert listing["speech_tool"]["name"] in names and listing["speech_tool"]["name"] != "crm.say to"
+
+
+def test_episode_log_returns_door_rows_and_terminal_call_omits_reasons() -> None:
+    class _FakeLog:
+        def rows(self) -> list[dict[str, Any]]:
+            return [{"tool": "refund", "ok": True, "outcome": "committed"}]
+
+    class _DoorWithLog:
+        log = _FakeLog()
+        sub_goal_reasons = {"rule_a": "wrong amount"}
+
+    class _ReleasesWithLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithLog()
+            return opened
+
+    client = _client(_ReleasesWithLog(Decision(status=Status.FAILED, sub_goals={"rule_a": False})))
+    assert client.get("/episode_log").status_code == 400
+    assert client.get("/episode_log", headers={"X-Session-ID": "missing"}).status_code == 404
+
+    sid = _open(client)
+    finished = _finish(client, sid)
+    observations = finished["output"]["metadata"]["futureagi_grading"]["observations"]
+    assert "sub_goal_reasons" not in observations
+
+    log_resp = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert log_resp.status_code == 200
+    assert log_resp.json() == {
+        "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
+        "sub_goal_reasons": {"rule_a": "wrong amount"},
+    }
+
+
+def test_episode_log_survives_delete_after_terminal_call() -> None:
+    """`/episode_log` serves the snapshotted rows and reasons after `/delete`, until `/delete_session`."""
+
+    class _FakeLog:
+        def __init__(self) -> None:
+            self._rows = [{"tool": "refund", "ok": True, "outcome": "committed"}]
+
+        def rows(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _DoorWithLog:
+        def __init__(self) -> None:
+            self.log = _FakeLog()
+            self.sub_goal_reasons = {"rule_a": "wrong amount"}
+
+    class _ReleasesWithLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithLog()
+            return opened
+
+    client = _client(_ReleasesWithLog(Decision(status=Status.FAILED, sub_goals={"rule_a": False})))
+
+    # 1. Terminal call -> /delete -> /episode_log still returns 200 with snapshot.
+    sid = _open(client)
+    _finish(client, sid)
+    assert client.post("/delete", headers={"X-Session-ID": sid}).status_code == 200
+    log_resp = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert log_resp.status_code == 200
+    assert log_resp.json() == {
+        "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
+        "sub_goal_reasons": {"rule_a": "wrong amount"},
+    }
+
+    # 2. /delete_session forgets the session -> /episode_log returns 404.
+    assert client.post("/delete_session", headers={"X-Session-ID": sid}).status_code == 200
+    assert client.get("/episode_log", headers={"X-Session-ID": sid}).status_code == 404
+
+    # 3. /delete before any terminal grade still returns 404 on /episode_log.
+    ungraded_sid = _open(client)
+    assert client.post("/delete", headers={"X-Session-ID": ungraded_sid}).status_code == 200
+    assert client.get("/episode_log", headers={"X-Session-ID": ungraded_sid}).status_code == 404
+
+
+def test_slow_episode_log_does_not_block_concurrent_requests() -> None:
+    """Blocking I/O inside episode_log must run off the event loop so sibling routes do not stall."""
+    import asyncio
+    import threading
+    import httpx
+
+    entered_log = threading.Event()
+    ping_finished = threading.Event()
+
+    class _SlowLog:
+        def rows(self) -> list[dict[str, Any]]:
+            entered_log.set()
+            assert ping_finished.wait(timeout=2.0), "episode_log blocked the event loop"
+            return [{"tool": "refund", "ok": True}]
+
+    class _DoorWithSlowLog:
+        log = _SlowLog()
+        sub_goal_reasons = None
+
+    class _ReleasesWithSlowLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithSlowLog()
+            return opened
+
+    app = FastAPI()
+    app.include_router(ors_router(_ReleasesWithSlowLog()))
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as async_client:
+            events_text = (await async_client.post("/create_session")).text
+            sid = _events(events_text)[0][1]
+            create_resp = await async_client.post(
+                "/create",
+                json={"env_name": "retail-returns", "task_spec": "ORD-1041"},
+                headers={"X-Session-ID": sid},
+            )
+            assert create_resp.status_code == 200
+
+            async def _fetch_log() -> httpx.Response:
+                return await async_client.get("/episode_log", headers={"X-Session-ID": sid})
+
+            async def _ping_while_blocked() -> httpx.Response:
+                while not entered_log.is_set():
+                    await asyncio.sleep(0.01)
+                resp = await async_client.post("/ping", headers={"X-Session-ID": sid})
+                ping_finished.set()
+                return resp
+
+            log_resp, ping_resp = await asyncio.gather(_fetch_log(), _ping_while_blocked())
+            assert log_resp.status_code == 200
+            assert log_resp.json() == {"rows": [{"tool": "refund", "ok": True}]}
+            assert ping_resp.status_code == 200
+            assert ping_resp.json() == {"status": "ok"}
+
+    asyncio.run(_run())
+
+
+def test_terminal_call_succeeds_and_keeps_reward_when_episode_log_read_fails(caplog) -> None:
+    """A failing log read in `_finish` must not fail the terminal call or drop the reward."""
+    import logging
+
+    class _BrokenLog:
+        def rows(self) -> list[dict[str, Any]]:
+            raise RuntimeError("pg read failed")
+
+    class _DoorWithBrokenLog:
+        log = _BrokenLog()
+        sub_goal_reasons = {"rule_a": "missed step"}
+
+    class _ReleasesWithBrokenLog(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.door = _DoorWithBrokenLog()
+            return opened
+
+    client = _client(_ReleasesWithBrokenLog(Decision(status=Status.PASSED)))
+    sid = _open(client)
+    with caplog.at_level(logging.ERROR):
+        finished = _finish(client, sid)
+
+    assert finished["output"]["finished"] is True
+    assert finished["output"]["reward"] == 1.0
+    assert any("failed to snapshot episode log" in rec.message for rec in caplog.records)
+
+    log_resp = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert log_resp.status_code == 200
+    assert log_resp.json() == {"rows": [], "sub_goal_reasons": {"rule_a": "missed step"}}
+
+
+def test_fork_clears_episode_log_snapshot_so_forked_session_does_not_serve_parent_log() -> None:
+    """Forking a finished session clears the frozen snapshot so `/episode_log` reflects the new branch."""
+
+    class _BranchLog:
+        def __init__(self) -> None:
+            self._rows = [{"tool": "parent_action", "ok": True}]
+
+        def rows(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _BranchDoor:
+        def __init__(self) -> None:
+            self.log = _BranchLog()
+            self.sub_goal_reasons = {"rule_a": "parent reason"}
+
+    class _ForkableEpisode(Episode):
+        def checkpoint(self, *, label: str = "") -> dict[str, Any]:
+            return {"checkpoint_id": "ckpt-1", "label": label}
+
+        def fork(self, checkpoint_id: str) -> dict[str, Any]:
+            if checkpoint_id != "ckpt-1":
+                raise KeyError(checkpoint_id)
+            self.door.log._rows = [{"tool": "forked_action", "ok": True}]
+            self.door.sub_goal_reasons = None
+            return {"checkpoint_id": checkpoint_id, "step_count": 0}
+
+    class _ForkableReleases(_Releases):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.__class__ = _ForkableEpisode
+            opened.door = _BranchDoor()
+            return opened
+
+    client = _client(_ForkableReleases(Decision(status=Status.FAILED, sub_goals={"rule_a": False})))
+    sid = _open(client)
+    ckpt = client.post("/retail-returns/checkpoint", json={"label": "start"}, headers={"X-Session-ID": sid})
+    assert ckpt.status_code == 200
+
+    _finish(client, sid)
+    parent_log = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert parent_log.status_code == 200
+    assert parent_log.json() == {
+        "rows": [{"tool": "parent_action", "ok": True}],
+        "sub_goal_reasons": {"rule_a": "parent reason"},
+    }
+
+    forked = client.post(
+        "/retail-returns/fork",
+        json={"checkpoint_id": "ckpt-1"},
+        headers={"X-Session-ID": sid},
+    )
+    assert forked.status_code == 200
+
+    forked_log = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert forked_log.status_code == 200
+    assert forked_log.json() == {"rows": [{"tool": "forked_action", "ok": True}]}
+
+
+def test_fork_clears_trial_door_episode_log_snapshot_so_forked_session_reads_new_log() -> None:
+    """Forking a finished session also clears `door.episode_log_snapshot` on trial doors."""
+
+    class _BranchLog:
+        def __init__(self) -> None:
+            self._rows = [{"tool": "parent_action", "ok": True}]
+
+        def rows(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _TrialDoor:
+        def __init__(self) -> None:
+            self.log = _BranchLog()
+            self.sub_goal_reasons: dict[str, str] | None = {"rule_a": "parent reason"}
+            self.episode_log_snapshot: dict[str, Any] | None = None
+
+    class _ForkableTrialEpisode(Episode):
+        def checkpoint(self, *, label: str = "") -> dict[str, Any]:
+            return {"checkpoint_id": "ckpt-1", "label": label}
+
+        def fork(self, checkpoint_id: str) -> dict[str, Any]:
+            if checkpoint_id != "ckpt-1":
+                raise KeyError(checkpoint_id)
+            self.door.log._rows = [{"tool": "forked_action", "ok": True}]
+            self.door.sub_goal_reasons = None
+            return {"checkpoint_id": checkpoint_id, "step_count": 0}
+
+    class _ForkableTrialReleases(_Releases):
+        def __init__(self, decision: Decision | None = None) -> None:
+            super().__init__(decision)
+            self.trial_door = _TrialDoor()
+
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.__class__ = _ForkableTrialEpisode
+            opened.door = self.trial_door
+            return opened
+
+        def grade(self, episode):
+            episode.door.episode_log_snapshot = {
+                "rows": episode.door.log.rows(),
+                "sub_goal_reasons": dict(episode.door.sub_goal_reasons or {}),
+            }
+            return self.decision
+
+    releases = _ForkableTrialReleases(Decision(status=Status.FAILED, sub_goals={"rule_a": False}))
+    client = _client(releases)
+    sid = _open(client)
+    ckpt = client.post("/retail-returns/checkpoint", json={"label": "start"}, headers={"X-Session-ID": sid})
+    assert ckpt.status_code == 200
+
+    _finish(client, sid)
+    assert releases.trial_door.episode_log_snapshot == {
+        "rows": [{"tool": "parent_action", "ok": True}],
+        "sub_goal_reasons": {"rule_a": "parent reason"},
+    }
+
+    forked = client.post(
+        "/retail-returns/fork",
+        json={"checkpoint_id": "ckpt-1"},
+        headers={"X-Session-ID": sid},
+    )
+    assert forked.status_code == 200
+    assert releases.trial_door.episode_log_snapshot is None
+
+    forked_log = client.get("/episode_log", headers={"X-Session-ID": sid})
+    assert forked_log.status_code == 200
+    assert forked_log.json() == {"rows": [{"tool": "forked_action", "ok": True}]}

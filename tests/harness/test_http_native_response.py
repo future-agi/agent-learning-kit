@@ -753,3 +753,133 @@ def test_a_streamed_value_other_than_the_reply_text_is_its_latest_event(
     body, path, value
 ):
     assert _select_response_value(_decode_json_or_sse(body), path) == value
+
+
+def _invoke_error_path_case(
+    native_app,
+    *,
+    paired: bool,
+    error_path: str,
+    row_patch: dict,
+    tool_result=None,
+    result_error_path: str = "",
+):
+    base, state = native_app
+    payload = copy.deepcopy(PAIR_PAYLOAD if paired else PAYLOAD)
+    if paired:
+        observation = {
+            key: value for key, value in payload["output"][1].items() if key != "failed"
+        }
+        if tool_result is not None:
+            observation["output"] = tool_result
+        observation.update(row_patch)
+        payload["output"][1] = observation
+        config = interface(
+            completed_tools=None,
+            completed_tool_events={
+                **EVENTS,
+                "error_path": error_path,
+                "result_error_path": result_error_path,
+            },
+        )
+    else:
+        if tool_result is not None:
+            payload["tool_calls"][0]["tool_result"] = tool_result
+        payload["tool_calls"][0].update(row_patch)
+        config = interface(
+            completed_tools={
+                **ROWS,
+                "error_path": error_path,
+                "result_error_path": result_error_path,
+            },
+            failure_rule=None,
+        )
+    state["payload"] = payload
+    return invoke(create_chat_wrapper(config, base, secret_values={}))
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("error_path", ["reason", "$.reason"])
+def test_completed_tool_error_path_accepts_optional_bool_or_string(
+    native_app, paired, error_path
+):
+    expected_error = (
+        "Completed tool evidence collection failed: "
+        + ("invalid completed tool data" if paired else "invalid completed tool row")
+    )
+    for row_patch, expected_ok in [
+        ({}, True),
+        ({"reason": None}, True),
+        ({"reason": False}, True),
+        ({"reason": ""}, True),
+        ({"reason": True}, False),
+        ({"reason": "not found"}, False),
+        ({"reason": 0}, None),
+        ({"reason": 1}, None),
+        ({"reason": {}}, None),
+        ({"reason": []}, None),
+        ({"reason": float("nan")}, None),
+    ]:
+        response = _invoke_error_path_case(
+            native_app, paired=paired, error_path=error_path, row_patch=row_patch
+        )
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is (expected_ok is not None), row_patch
+        if expected_ok is None:
+            assert trace["failure_stage"] == "tool_events"
+            assert trace["error"] == expected_error
+            assert trace["response_excerpt"] == ""
+            assert not response.metadata.get("native_completed_tools")
+        else:
+            assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("error_path", ["outcome.error", "$.outcome.error"])
+def test_nested_completed_tool_error_path_distinguishes_missing_from_invalid_shape(
+    native_app, paired, error_path
+):
+    expected_error = (
+        "Completed tool evidence collection failed: "
+        + ("invalid completed tool data" if paired else "invalid completed tool row")
+    )
+    for row_patch, expected_ok in [
+        ({}, True),
+        ({"outcome": {"status": "ok"}}, True),
+        ({"outcome": {"error": None}}, True),
+        ({"outcome": {"error": ""}}, True),
+        ({"outcome": {"error": "blocked"}}, False),
+        ({"outcome": None}, None),
+        ({"outcome": []}, None),
+        ({"outcome": "not-an-object"}, None),
+    ]:
+        response = _invoke_error_path_case(
+            native_app, paired=paired, error_path=error_path, row_patch=row_patch
+        )
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is (expected_ok is not None), row_patch
+        if expected_ok is None:
+            assert trace["failure_stage"] == "tool_events"
+            assert trace["error"] == expected_error
+            assert not response.metadata.get("native_completed_tools")
+        else:
+            assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_optional_error_path_combines_with_result_error_path(native_app, paired):
+    for row_patch, tool_result, expected_ok in [
+        ({}, {"error": None}, True),
+        ({}, {"error": "result failure"}, False),
+        ({"reason": "row failure"}, {"error": None}, False),
+    ]:
+        response = _invoke_error_path_case(
+            native_app,
+            paired=paired,
+            error_path="reason",
+            row_patch=row_patch,
+            tool_result=tool_result,
+            result_error_path="error",
+        )
+        assert response.metadata["external_agent"]["success"] is True
+        assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok

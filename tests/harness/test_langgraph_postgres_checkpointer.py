@@ -687,3 +687,286 @@ def test_real_postgres_with_actual_postgres_saver() -> None:
             )
             admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
             admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+
+
+def test_langgraph_checkpoint_ddl_custom_schema_and_public_byte_identity() -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        LANGGRAPH_CHECKPOINT_DDL,
+        langgraph_checkpoint_ddl,
+    )
+
+    assert langgraph_checkpoint_ddl() == LANGGRAPH_CHECKPOINT_DDL
+    assert langgraph_checkpoint_ddl("public") == LANGGRAPH_CHECKPOINT_DDL
+
+    custom = langgraph_checkpoint_ddl("planner_internal")
+    assert custom.startswith('\nCREATE SCHEMA IF NOT EXISTS "planner_internal";\n')
+    assert "public." not in custom
+    assert 'CREATE TABLE IF NOT EXISTS "planner_internal".checkpoint_migrations' in custom
+    assert 'CREATE TABLE IF NOT EXISTS "planner_internal".checkpoints' in custom
+    assert 'INSERT INTO "planner_internal".checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, 9)' in custom
+    # Mixed-case unquoted identifiers fold to lowercase before quoting, matching Postgres semantics.
+    assert langgraph_checkpoint_ddl("Planner_Internal") == custom
+
+    for bad in (
+        "pg_catalog",
+        "information_schema",
+        "alk_w0",
+        "default",
+        "user",
+        "select",
+        "current_user",
+        "bad; DROP TABLE x",
+    ):
+        with pytest.raises(ValueError, match="unsafe_langgraph_checkpoint_schema"):
+            langgraph_checkpoint_ddl(bad)
+
+
+def test_author_bundle_preseeds_detected_custom_checkpoint_schema(tmp_path: Path) -> None:
+    from test_bundle_author_v2 import _authoring, _job
+
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "trip-planner"\nversion = "0.1.0"\n'
+        'dependencies = ["langgraph-checkpoint-postgres"]\n',
+        encoding="utf-8",
+    )
+    (source / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (source / "agent.py").write_text(
+        "from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver\n"
+        "async def init(connection):\n"
+        '    await connection.execute("SET search_path TO planner_internal")\n'
+        '    await connection.execute("SET search_path TO DEFAULT")\n'
+        "    saver = AsyncPostgresSaver(connection)\n"
+        "    await saver.setup()\n"
+        "def agent_callback(msg):\n"
+        "    return msg\n",
+        encoding="utf-8",
+    )
+    (source / "schema.sql").write_text(
+        "CREATE TABLE IF NOT EXISTS public.trips (id TEXT PRIMARY KEY);\n",
+        encoding="utf-8",
+    )
+    authoring = _authoring(tmp_path / "auth")
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["python", "-m", "uvicorn", "agent:app"],
+                    "interface": {
+                        "kind": "callable",
+                        "entrypoint": "agent:agent_callback",
+                    },
+                },
+                "data_store": {"kind": "postgres"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "bundle"
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="auto"),
+        authoring=authoring,
+        output=output,
+    )
+
+    seed_sql = (output / "seed" / "world.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS public.checkpoint_migrations" in seed_sql
+    assert 'CREATE SCHEMA IF NOT EXISTS "planner_internal";' in seed_sql
+    assert 'CREATE TABLE IF NOT EXISTS "planner_internal".checkpoint_migrations' in seed_sql
+    assert 'INSERT INTO "planner_internal".checkpoint_migrations (v) SELECT pg_catalog.generate_series(0, 9)' in seed_sql
+    assert 'CREATE SCHEMA IF NOT EXISTS "default";' not in seed_sql
+    assert "CREATE SCHEMA IF NOT EXISTS default;" not in seed_sql
+
+    # Also verify generic_harness_v1 seed path (seed/source-schema.sql).
+    authoring2 = _authoring(tmp_path / "auth_generic")
+    (authoring2 / "contract.json").write_text(
+        (authoring / "contract.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    gh_dir = authoring2 / "generic-harness"
+    gh_dir.mkdir(parents=True, exist_ok=True)
+    (gh_dir / "world-ir.json").write_text(json.dumps({"tables": {}}), encoding="utf-8")
+    output2 = tmp_path / "bundle_generic"
+    generic_job = _job(connector="auto").model_copy(
+        update={"metadata": {"generic_harness_v1": True}}
+    )
+    author_bundle_v2(
+        source=source,
+        job=generic_job,
+        authoring=authoring2,
+        output=output2,
+    )
+    generic_sql = (output2 / "seed" / "source-schema.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS public.checkpoint_migrations" in generic_sql
+    assert 'CREATE SCHEMA IF NOT EXISTS "planner_internal";' in generic_sql
+    assert 'CREATE TABLE IF NOT EXISTS "planner_internal".checkpoint_migrations' in generic_sql
+
+
+def test_live_postgres_custom_schema_grants_and_no_create_privilege() -> None:
+    """Runs against real PostgreSQL without requiring langgraph installed: proves production
+    ``_grant_world_role_group`` + ``_NO_CREATE_IN_WORLD`` let a world role read/write checkpoints
+    under ``SET search_path TO planner_internal`` while still rejecting ``CREATE TABLE``."""
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("ALK_TEST_POSTGRES_DSN not set")
+    psycopg = pytest.importorskip("psycopg")
+    from urllib.parse import urlsplit
+
+    from fi.alk.harness.bundle_author_v2 import langgraph_checkpoint_ddl
+    from fi.alk.harness.langgraph_postgres_bootstrap import _EXISTS_SQL, _LATEST_SQL
+    from fi.alk.harness.process_runtime import (
+        _NO_CREATE_IN_WORLD,
+        WORLD_ROLE_GROUP,
+        EngineCredentials,
+        _grant_world_role_group,
+    )
+
+    db_name = "alk_a39_grants_db"
+    migrator = "alk_a39_migrator"
+    role_name = "alk_a39_world_role"
+    parsed = urlsplit(dsn)
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+        admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+        admin.execute(f'DROP ROLE IF EXISTS "{migrator}"')
+        admin.execute(f'CREATE ROLE "{migrator}" LOGIN PASSWORD \'migpass\'')
+        admin.execute(f'CREATE ROLE "{role_name}" LOGIN PASSWORD \'testpass\'')
+        admin.execute(f'CREATE DATABASE "{db_name}"')
+        admin.execute(f'REVOKE ALL ON DATABASE "{db_name}" FROM PUBLIC')
+        admin.execute(f'GRANT CONNECT, CREATE, TEMPORARY ON DATABASE "{db_name}" TO "{migrator}"')
+        admin.execute(f'GRANT CONNECT ON DATABASE "{db_name}" TO "{role_name}"')
+    try:
+        db_dsn = dsn.rsplit("/", 1)[0] + f"/{db_name}"
+        host_and_db = db_dsn.split("://", 1)[1].split("@", 1)[1]
+        mig_dsn = f"postgresql://{migrator}:migpass@{host_and_db}"
+        with psycopg.connect(mig_dsn, autocommit=True) as mconn:
+            for stmt in langgraph_checkpoint_ddl("planner_internal").strip().split(";"):
+                s = stmt.strip()
+                if s:
+                    mconn.execute(s)
+
+        def _pg_sql_runner(*, dbname: str, statement: str, **_kwargs: object) -> list[tuple[object, ...]]:
+            target_dsn = dsn.rsplit("/", 1)[0] + f"/{dbname}"
+            with psycopg.connect(target_dsn, autocommit=True) as c:
+                c.execute(statement)
+            return []
+
+        _grant_world_role_group(
+            port=parsed.port or 5432,
+            credentials=EngineCredentials(
+                username=parsed.username or "postgres",
+                password=parsed.password or "",
+            ),
+            baseline_db=db_name,
+            sql_runner=_pg_sql_runner,
+            process_name="db",
+        )
+        with psycopg.connect(db_dsn, autocommit=True) as conn:
+            conn.execute(_NO_CREATE_IN_WORLD)
+            conn.execute(f'GRANT "{WORLD_ROLE_GROUP}" TO "{role_name}"')
+            assert conn.execute(
+                "SELECT has_schema_privilege(%s, 'planner_internal', 'USAGE')", (role_name,)
+            ).fetchone()[0]
+            assert not conn.execute(
+                "SELECT has_schema_privilege(%s, 'planner_internal', 'CREATE')", (role_name,)
+            ).fetchone()[0]
+            assert not conn.execute(
+                "SELECT has_schema_privilege(%s, 'planner_internal', 'CREATE')", (migrator,)
+            ).fetchone()[0]
+            assert not conn.execute(
+                "SELECT has_database_privilege(%s, current_database(), 'CREATE')", (role_name,)
+            ).fetchone()[0]
+
+        role_dsn = f"postgresql://{role_name}:testpass@{host_and_db}"
+        with psycopg.connect(role_dsn, autocommit=True) as rconn:
+            rconn.execute("SET search_path TO planner_internal")
+            assert rconn.execute(_EXISTS_SQL).fetchone()[0] is True
+            assert rconn.execute(_LATEST_SQL).fetchone()[0] == 9
+            rconn.execute(
+                "INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, checkpoint) "
+                "VALUES ('t1', '', 'c1', '{}'::jsonb)"
+            )
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                rconn.execute("CREATE TABLE planner_internal.forbidden (id int)")
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(
+                f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
+            )
+            admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+            admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+            admin.execute(f'DROP ROLE IF EXISTS "{migrator}"')
+
+
+def test_live_postgres_custom_schema_search_path_without_create_privilege() -> None:
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("ALK_TEST_POSTGRES_DSN not set")
+    psycopg = pytest.importorskip("psycopg")
+    rows_mod = pytest.importorskip("psycopg.rows")
+    lg_pg = pytest.importorskip("langgraph.checkpoint.postgres")
+    from fi.alk.harness.bundle_author_v2 import langgraph_checkpoint_ddl
+    from fi.alk.harness.langgraph_postgres_bootstrap import patch_sync
+
+    db_name = "alk_a39_custom_schema_db"
+    role_name = "alk_a39_custom_schema_role"
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+        admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+        admin.execute(f'CREATE ROLE "{role_name}" LOGIN PASSWORD \'testpass\'')
+        admin.execute(f'CREATE DATABASE "{db_name}"')
+    try:
+        db_dsn = dsn.rsplit("/", 1)[0] + f"/{db_name}"
+        with psycopg.connect(db_dsn, autocommit=True) as conn:
+            conn.execute("SELECT pg_catalog.set_config('search_path', '', false)")
+            for stmt in langgraph_checkpoint_ddl("planner_internal").strip().split(";"):
+                s = stmt.strip()
+                if s:
+                    conn.execute(s)
+            conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            conn.execute("REVOKE CREATE ON SCHEMA planner_internal FROM PUBLIC")
+            conn.execute(f'GRANT USAGE ON SCHEMA planner_internal TO "{role_name}"')
+            conn.execute(
+                f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA planner_internal TO "{role_name}"'
+            )
+
+        parts = db_dsn.split("://", 1)[1]
+        host_and_db = parts.split("@", 1)[1]
+        role_dsn = f"postgresql://{role_name}:testpass@{host_and_db}"
+        with psycopg.connect(role_dsn, autocommit=True, row_factory=rows_mod.dict_row) as rconn:
+            rconn.execute("SET search_path TO planner_internal")
+            # Confirm world role truly has NO CREATE privilege on planner_internal.
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                rconn.execute("CREATE TABLE planner_internal.forbidden (id int)")
+            patch_sync(lg_pg)
+            saver = lg_pg.PostgresSaver(rconn)
+            saver.setup()
+            config = {"configurable": {"thread_id": "t-custom", "checkpoint_ns": ""}}
+            checkpoint = {
+                "v": 1,
+                "id": "ckpt-custom-1",
+                "ts": "2026-01-01T00:00:00+00:00",
+                "channel_values": {"messages": ["plan a trip"]},
+                "channel_versions": {"messages": 1},
+                "versions_seen": {},
+                "pending_sends": [],
+            }
+            saver.put(config, checkpoint, {"source": "input", "step": 0, "writes": {}}, {})
+            loaded = saver.get_tuple(config)
+            assert loaded is not None
+            assert loaded.checkpoint["id"] == "ckpt-custom-1"
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(
+                f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
+            )
+            admin.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+            admin.execute(f'DROP ROLE IF EXISTS "{role_name}"')

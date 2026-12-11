@@ -2622,6 +2622,7 @@ class _Opened(Exception):
             {
                 "available_evals": _EVALS,
                 "require_setup_contract": True,
+                "provider_owned_tools": False,
                 "max_turns": 140,
             },
         ),
@@ -2631,19 +2632,30 @@ class _Opened(Exception):
             {
                 "available_evals": _EVALS,
                 "require_setup_contract": False,
+                "provider_owned_tools": False,
                 "max_turns": 70,
             },
         ),
         (
             {"generic_harness_v1": True},
             True,
-            {"available_evals": None, "require_setup_contract": False, "max_turns": 70},
+            {
+                "available_evals": None,
+                "require_setup_contract": False,
+                "provider_owned_tools": False,
+                "max_turns": 70,
+            },
         ),
         (
             # Only the flag itself, not a value that merely reads as true.
             {"generic_harness_v1": "true"},
             False,
-            {"available_evals": None, "require_setup_contract": False, "max_turns": 70},
+            {
+                "available_evals": None,
+                "require_setup_contract": False,
+                "provider_owned_tools": False,
+                "max_turns": 70,
+            },
         ),
     ],
     ids=["generic", "not_generic", "generic_with_an_operator", "flag_as_text"],

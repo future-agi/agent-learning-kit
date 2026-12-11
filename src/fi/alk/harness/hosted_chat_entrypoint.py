@@ -95,6 +95,30 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+# finish_build refusing the same things this many times, with nothing in the environment changed in between, ends
+# the build with those things as its blocker: each further attempt costs a full re-prove and changes nothing.
+_FINISH_REFUSALS_BEFORE_STOP = 3
+
+
+# What the chat shows of a tool's result is for the person: the harness's own instructions, its install
+# paths and a tool host's wrapping of an error stay in the sandbox's logs and the model's transcript.
+_HOOK_ERROR = re.compile(r"PreToolUse:\w+ hook error:\s*")
+_TOOL_ERROR_TAGS = re.compile(r"</?tool_use_error>")
+_INTERNAL_PATH = re.compile(
+    r"(?:/opt/alk-venv|/work/alk-src|/work/alk-chat-src|/home/svc-control|/usr/local/bin/e2b-)[^\s'\"`)\]]*"
+)
+_SKILL_NAME = re.compile(r"^name:\s*(\S+)", re.MULTILINE)
+
+
+def _result_for_the_person(tool: str, said: str) -> str:
+    """A tool result as the chat shows it: a skill read is named, not quoted."""
+    if tool == "read_skill":
+        named = _SKILL_NAME.search(said or "")
+        return f"Read the {named.group(1)} guidance." if named else "Read the build guidance."
+    shown = _TOOL_ERROR_TAGS.sub("", _HOOK_ERROR.sub("", said or ""))
+    return _INTERNAL_PATH.sub("[harness internals]", shown)
+
+
 # A failed turn (model, gateway, or tool error) is retried after these waits, then the build fails.
 _FAILED_TURN_BACKOFF_SECONDS = (5, 10, 20, 40, 60, 60)
 # A turn that changed the workspace before failing doesn't count against the zero-progress
@@ -926,6 +950,7 @@ class HostedChatRuntime:
         self.transcript_store = PlatformSessionStore(client)
         self.stopping = asyncio.Event()
         self._from_platform = False
+        self._land_on_turn_complete = False
         self._turn_acknowledged_through = 0
         self._tool_names: dict[str, str] = {}
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
@@ -961,6 +986,9 @@ class HostedChatRuntime:
         self._last_progress: Any = None
         self._last_finish_progress = 0.0
         self._idle_turns = 0
+        # finish_build's last refusal (the environment it saw and what it said was missing) and how often in a row.
+        self._finish_refused: tuple[str, tuple[str, ...]] | None = None
+        self._finish_refusals = 0
         self._failed_turns = 0
         self._partial_turns = 0
         self._retry_at = 0.0
@@ -1358,8 +1386,15 @@ class HostedChatRuntime:
 
     def _open_built(self, contract: Any, overview: Any) -> Stage:
         from .builder import environment_brief, open_builder
+        from .job import HarnessJob
         from .nudge import ENVIRONMENT
+        from .understand import job_requires_tool_entrypoints
 
+        try:
+            parsed_job = HarnessJob.model_validate(self.job)
+        except Exception:  # noqa: BLE001
+            parsed_job = None
+        source_root = self.source if self.source.is_dir() else None
         # A rebuild's servers share one catalogue, so a retired sub-goal stays retired.
         catalogue = load_catalogue(self.workspace) if self._nudge is not None else None
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
@@ -1367,7 +1402,7 @@ class HostedChatRuntime:
             contract,
             brief=environment_brief(contract, self.workspace, overview),
             out=self.workspace,
-            source_root=self.source if self.source.is_dir() else None,
+            source_root=source_root,
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
@@ -1381,6 +1416,7 @@ class HostedChatRuntime:
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
             progress_factory=self._make_progress_bridge,
+            require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
@@ -1839,6 +1875,21 @@ class HostedChatRuntime:
             schema({"force": bool}, []),
         )
         async def save_changes(args: dict[str, Any]) -> dict[str, Any]:
+            if self._control_only() and not self._side_chat():
+                # While building, the bundle is the build's own (sealed by finish_build), not a published
+                # environment a chat edit reseals: resealing it here fails on its schema and teaches nothing.
+                return text(
+                    "Nothing is saved by hand while the environment is being built: finish_build checks, seals "
+                    "and saves it. Call finish_build when the build is complete."
+                )
+            if getattr(self, "_land_on_turn_complete", False):
+                return text(
+                    {
+                        "applied": True,
+                        "deferred_to_turn_end": True,
+                        "message": "Kept in this workspace; the platform takes these scenarios when this turn finishes.",
+                    }
+                )
             result = await self._save_changes(force=bool(args.get("force")))
             return text(result, error=not result.get("applied"))
 
@@ -1986,7 +2037,7 @@ class HostedChatRuntime:
                 except ReleaseError as exc:
                     missing = [str(exc)]
             if missing:
-                return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
+                return text(await self._refuse_finish(missing), error=True)
             # Record the source model if it is still missing; runtime validation seals the v2 bundle.
             try:
                 await run_blocking_with_progress(
@@ -2048,6 +2099,41 @@ class HostedChatRuntime:
         if self._control_only():
             tools.append(finish_build)
         return tool_server(name="platform", version="0.1.0", tools=tools)
+
+    async def _refuse_finish(self, missing: list[str]) -> str:
+        """finish_build's refusal. The same refusal over an unchanged environment is counted, and at
+        _FINISH_REFUSALS_BEFORE_STOP the build ends with what is missing as its blocker instead of being
+        re-proved again: the refusal is never waived, only stopped from repeating."""
+        listed = "\n- ".join(missing[:60])
+        seen = (await asyncio.to_thread(self._environment_fingerprint), tuple(missing[:60]))
+        self._finish_refusals = self._finish_refusals + 1 if seen == self._finish_refused else 1
+        self._finish_refused = seen
+        if self._finish_refusals < _FINISH_REFUSALS_BEFORE_STOP:
+            return "Not finished:\n- " + listed
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_SCENARIOS
+        message = (
+            f"The build stopped: finish_build refused it {self._finish_refusals} times in a row for the same "
+            "reasons with nothing changed in between. Still missing: " + "; ".join(missing[:5])
+            + ("; and more" if len(missing) > 5 else "")
+        )
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.ENVIRONMENT,
+                stage=stage,
+                code="build_finish_blocked",
+                message=message[:2000],
+            ),
+            self.workspace,
+        )
+        print(f"build_finish_blocked refusals={self._finish_refusals} missing={missing[:60]!r}", file=sys.stderr, flush=True)
+        return (
+            "Not finished, and the build has now stopped: this is the same refusal as the last "
+            f"{self._finish_refusals - 1} times, with nothing changed in between. Do not call finish_build again. "
+            "Tell the person, in one short message, what is still missing:\n- " + listed
+        )
 
     def _note_health(self, problems: str) -> None:
         self._last_health = problems
@@ -2142,6 +2228,10 @@ class HostedChatRuntime:
     def _closing_status(self, overview: Mapping[str, Any] | None = None) -> str:
         """The code-written status line for the end of this reply, or "" before the environment has a suite. With the
         platform's `overview`, the counts and whether the page holds Unsaved changes are its own."""
+        if getattr(self, "_land_on_turn_complete", False):
+            # Variations written in this turn land privately with the platform at turn_completed,
+            # never under the environment's Unsaved changes; omit the environment status line.
+            return ""
         kept = self._suite_here()
         if kept is None:
             return ""
@@ -2361,6 +2451,10 @@ class HostedChatRuntime:
             return "", False
         if self._control_only():
             # While building, the build's own sealing publishes; there is nothing to save yet.
+            return "", False
+        if getattr(self, "_land_on_turn_complete", False):
+            # The platform lands this turn's checkpoint at turn_completed; publishing here would
+            # run a redundant reseal and collide with a 409 right before the final checkpoint.
             return "", False
         if self._environment_fingerprint() == self._published_fingerprint():
             return "", False
@@ -3211,7 +3305,24 @@ class HostedChatRuntime:
             return
         # The build and its check are sent by the platform; nobody is there to answer during them.
         self._from_platform = bool(payload.get("from_platform"))
+        self._land_on_turn_complete = bool(payload.get("land_on_turn_complete"))
+        if self._land_on_turn_complete:
+            # Variations live only in this turn's checkpoint until the platform lands them; exit
+            # once the turn ends so a follow-up turn starts from a fresh workspace instead of
+            # seeing unpublished files on disk.
+            self._restart_after_turn = True
+        try:
+            await self._run_command(
+                sequence=sequence, message_id=message_id, payload=payload
+            )
+        finally:
+            self._land_on_turn_complete = False
+            if getattr(self, "_restart_after_turn", False):
+                self.stopping.set()
 
+    async def _run_command(
+        self, *, sequence: int, message_id: str, payload: dict[str, Any]
+    ) -> None:
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
         if state == "completed":
@@ -3516,8 +3627,6 @@ class HostedChatRuntime:
             payload=ending,
             acknowledge_through=self._turn_acknowledged_through,
         )
-        if self._restart_after_turn:
-            self.stopping.set()
 
     def _progress_mark(self) -> tuple[str, str | None] | None:
         """Published workspace bytes (and workbench state when adapting), or None if a file moved mid-read."""
@@ -3736,8 +3845,12 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={"tool": tool, "label": event.detail.get("label")},
                     )
-                    if tool in _WRITING_TOOLS or not isinstance(
-                        self.conversation, BuilderConversation
+                    if (
+                        tool in _WRITING_TOOLS
+                        or not isinstance(self.conversation, BuilderConversation)
+                    ) and not (
+                        getattr(self, "_land_on_turn_complete", False)
+                        and tool == "submit_scenario"
                     ):
                         checkpoint = await self._checkpoint()
                         await self.client.emit(
@@ -3763,7 +3876,7 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={
                             "tool": tool,
-                            "text": _redact(event.text),
+                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
                             "is_error": failed,
                         },
                     )

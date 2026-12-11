@@ -14,6 +14,8 @@ A tool is assigned, in this order, when:
    `python -m tools.server`); that module never loads in the agent's process, so the door could not reach it;
 3. it is not a function of the agent's own process and the file lists exactly one tool server, a stdio one.
 
+When the agent declares no tools statically (`not agent_tools and not in_process`) and `.mcp.json` lists
+exactly one stdio server, that server is marked `passthrough` so the stand-in forwards the world's tools.
 Anything else is left to the caller, which refuses a tool nobody routes."""
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ MCP_CONFIG_FILE = ".mcp.json"
 # The process environment that carries the plan from compose to spawn (`process_runtime`), and the world endpoint's
 # address the stand-in calls. Neither reaches the agent: spawn takes both off before the agent starts.
 STDIO_PLAN_ENV = "ALK_MCP_STDIO_PLAN"
+STDIO_VALIDATION_ENV = "ALK_MCP_STDIO_VALIDATION"
 WORLD_MCP_URL_ENV = "ALK_WORLD_MCP_URL"
 _PREFIXED = re.compile(r"^mcp__(?P<rest>.+)$")
 
@@ -44,6 +47,8 @@ class StdioPlan:
 
     config: str
     servers: dict[str, dict[str, str]]
+    # Stdio servers in passthrough mode (only when the agent declares no static tools and has one stdio server).
+    passthrough: frozenset[str] = field(default_factory=frozenset)
     # Tools the reading recorded as functions in a server's module: the door is not put in front of them.
     moved: frozenset[str] = field(default_factory=frozenset)
     # Why the file could not be read, when it could not; nothing is assigned then.
@@ -54,7 +59,10 @@ class StdioPlan:
         return {world for tools in self.servers.values() for world in tools.values()}
 
     def as_environment(self) -> str:
-        return json.dumps({"config": self.config, "servers": self.servers}, sort_keys=True)
+        payload: dict[str, Any] = {"config": self.config, "servers": self.servers}
+        if self.passthrough:
+            payload["passthrough"] = sorted(self.passthrough)
+        return json.dumps(payload, sort_keys=True)
 
 
 def read_config(path: Path) -> dict[str, Any]:
@@ -349,8 +357,18 @@ def plan_stdio_servers(
     stdio = {name: entry for name, entry in entries.items() if is_stdio(entry)}
     if not stdio:
         return None
-    modules = {name: server_modules(entry) for name, entry in stdio.items()}
     door = {str(item["name"]): str(item.get("module") or "") for item in in_process}
+    if not agent_tools and not door:
+        # The agent names no tools statically (e.g., MultiServerMCPClient discovering tools at
+        # runtime from `.mcp.json`): allow passthrough only for a single stdio server so multi-server
+        # configs do not duplicate tools or expose third-party servers.
+        only = next(iter(stdio)) if len(stdio) == 1 else None
+        return StdioPlan(
+            config=config_path,
+            servers={name: {} for name in stdio},
+            passthrough=frozenset({only}) if only is not None else frozenset(),
+        )
+    modules = {name: server_modules(entry) for name, entry in stdio.items()}
     servers: dict[str, dict[str, str]] = {name: {} for name in stdio}
     moved: set[str] = set()
     # Longest server name first, so `mcp__a__b__c` goes to server `a__b` when both `a` and `a__b` exist.
@@ -387,7 +405,9 @@ def rewrite_config(
     *,
     interpreter: str,
     stand_in: str,
-    world_url: str,
+    world_url: str = "",
+    validation: bool = False,
+    passthrough: Iterable[str] = (),
 ) -> dict[str, Any]:
     """`.mcp.json`'s content with each stdio server's entry replaced by our stand-in, given the world's address and
     the tools it lists in the entry's own environment (the MCP client passes a stdio server almost none of the
@@ -395,17 +415,27 @@ def rewrite_config(
     servers = data.get("mcpServers")
     if not isinstance(servers, Mapping):
         raise ValueError("no mcpServers object")
+    passthrough_set = {str(one) for one in passthrough}
     rewritten = dict(servers)
     for name, entry in servers.items():
         if not is_stdio(entry):
             continue
+        tools_value = (
+            "*"
+            if name in passthrough_set
+            else json.dumps(dict(plan_servers.get(name) or {}), sort_keys=True)
+        )
+        env = {
+            "ALK_MCP_STDIO_SERVER": str(name),
+            "ALK_MCP_STDIO_TOOLS": tools_value,
+        }
+        if validation and not world_url:
+            env[STDIO_VALIDATION_ENV] = "1"
+        else:
+            env[WORLD_MCP_URL_ENV] = world_url
         rewritten[name] = {
             "command": interpreter,
             "args": ["-I", stand_in],
-            "env": {
-                WORLD_MCP_URL_ENV: world_url,
-                "ALK_MCP_STDIO_SERVER": str(name),
-                "ALK_MCP_STDIO_TOOLS": json.dumps(dict(plan_servers.get(name) or {}), sort_keys=True),
-            },
+            "env": env,
         }
     return {**data, "mcpServers": rewritten}

@@ -243,6 +243,29 @@ def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -
     assert result.stopped == ""
 
 
+def test_macos_metadata_files_in_an_upload_are_not_unread(tmp_path: Path) -> None:
+    _write(tmp_path, {"agent/graph.py": GRAPH})
+    (tmp_path / "agent" / "._graph.py").write_bytes(
+        b"\x00\x05\x16\x07\x00\x02\x00\x00\xff\xfe"
+    )
+
+    result = _walk(tmp_path, upload=True)
+
+    assert _entries(result) == ["agent/graph.py"]
+    assert result.unread_files == 0
+
+
+def test_a_dot_underscore_python_file_without_the_metadata_header_is_still_read(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "._graph.py").write_bytes(b"\xff\xfe not python")
+    _write(tmp_path, {"graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    assert result.unread_files == 1
+
+
 def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
     _write(
         tmp_path,
@@ -490,14 +513,14 @@ def test_a_weak_candidate_does_not_swallow_a_strong_one(tmp_path: Path) -> None:
             "app/pyproject.toml": "",
             "app/graph.py": GRAPH + "from llm import ask\n",
             "app/llm.py": CLIENT,
-            "evaluation/pyproject.toml": "",
-            "evaluation/run.py": CLIENT + "from app.graph import graph\n",
+            "reporter/pyproject.toml": "",
+            "reporter/run.py": CLIENT + "from app.graph import graph\n",
         },
     )
 
     result = _walk(tmp_path)
 
-    assert sorted(_entries(result)) == ["app/graph.py", "evaluation/run.py"]
+    assert sorted(_entries(result)) == ["app/graph.py", "reporter/run.py"]
 
 
 def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None:
@@ -505,7 +528,7 @@ def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None
         tmp_path,
         {
             "app/graph.py": GRAPH,
-            "evals/run.py": GRAPH + "from app.graph import graph\n",
+            "examples/run.py": GRAPH + "from app.graph import graph\n",
         },
     )
 
@@ -513,7 +536,7 @@ def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None
 
     assert [(agent.entry, agent.side) for agent in result.agents] == [
         ("app/graph.py", False),
-        ("evals/run.py", True),
+        ("examples/run.py", True),
     ]
     assert result.candidate_outside_side
 
@@ -572,7 +595,7 @@ def test_the_project_folder_rule(tmp_path: Path) -> None:
     one = tmp_path / "one"
     _write(
         one,
-        {"pyproject.toml": "", "app/graph.py": GRAPH, "scripts/run.py": GRAPH},
+        {"pyproject.toml": "", "app/graph.py": GRAPH, "examples/run.py": GRAPH},
     )
     two = tmp_path / "two"
     _write(
@@ -592,7 +615,7 @@ def test_the_project_folder_rule(tmp_path: Path) -> None:
 
     assert {agent.entry: agent.subfolder for agent in first.agents} == {
         "app/graph.py": "",
-        "scripts/run.py": "scripts",
+        "examples/run.py": "examples",
     }
     assert ("project pyproject.toml", "pyproject.toml", 0) in _agent(
         first, "app/graph.py"
@@ -742,14 +765,14 @@ def test_an_upload_keeps_one_agent_at_the_root_counted_for_the_root(
     _write(
         side_only,
         {
-            "scripts/run.py": CLIENT + "import os\nos.getenv('SIDE_KEY')\n",
+            "examples/run.py": CLIENT + "import os\nos.getenv('SIDE_KEY')\n",
             "main.py": "import os\nos.getenv('MAIN_KEY')\n",
         },
     )
 
     [side] = _walk(side_only, upload=True).agents
 
-    assert (side.entry, side.subfolder, side.side) == ("scripts/run.py", "", True)
+    assert (side.entry, side.subfolder, side.side) == ("examples/run.py", "", True)
     assert side.env_names == ("MAIN_KEY", "SIDE_KEY", "OPENAI_API_KEY")
 
 
@@ -2100,7 +2123,13 @@ def test_a_rows_setting_names_are_its_first_fifty(tmp_path: Path, names: int) ->
     walk.run()
     full = _all_names(walk, "")
     sdk = sorted(SDK_NAMES - set(full))
-    expected = (*full, *sdk)[: scan_walk.ENV_NAMES_KEPT]
+    listed = [*full, *sdk]
+    first = [name for name in listed if name != "OPENAI_API_KEY"][
+        : scan_walk.ENV_NAMES_KEPT - 1
+    ]
+    expected = tuple(
+        name for name in listed if name in first or name == "OPENAI_API_KEY"
+    )
 
     row = _agent(walk.result(upload=False), "bot.py")
     described = describe_entry(tmp_path, "bot.py", "", deadline=FOREVER)
@@ -2112,9 +2141,9 @@ def test_a_rows_setting_names_are_its_first_fifty(tmp_path: Path, names: int) ->
         # With no code names, a template fills at most the 47 SDK names, sorted.
         assert row.env_names == tuple(sorted(SDK_NAMES))
     if names == 49:
-        # One SDK name fills the 50th place.
+        # The key the client reads for itself fills the 50th place, ahead of a template's names.
         assert len(row.env_names) == scan_walk.ENV_NAMES_KEPT
-        assert row.env_names[-1] == sdk[0]
+        assert row.env_names[-1] == "OPENAI_API_KEY"
     assert scan_walk.ENV_NAMES_KEPT == 50
     from fi.alk.harness import scan_document
 
@@ -3842,3 +3871,443 @@ def test_the_async_deep_agents_reference_scans_as_one_parent(
     result = _walk(tmp_path)
     assert _entries(result) == ["graphs/python/src/agent.py"]
     assert result.agents[0].subfolder == "graphs/python"
+
+
+def _kinds(candidate: Candidate) -> dict[str, str]:
+    return {name: kind for name, kind, _, _ in candidate.env_reads}
+
+
+def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\n"
+            "def create_model(env=None):\n"
+            "    env = dict(os.environ if env is None else env)\n"
+            "    return env.get('LIVE_MODEL'), env.get('AGENT_FAKE_MODEL', '')\n",
+            "settings.py": "import os\n"
+            "from typing import Any\n"
+            "def live_settings(env: Any = os.environ):\n"
+            "    return (env.get('AGENTCC_MODEL') or '').strip(), env['GATEWAY_URL']\n"
+            "COPY = os.environ.copy()\n"
+            "COPY.get('COPIED_FLAG', '0')\n",
+            "other.py": "def build(env):\n    return env.get('NOT_THE_ENVIRONMENT')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert set(agent.env_names) == {
+        "AGENTCC_MODEL",
+        "AGENT_FAKE_MODEL",
+        "COPIED_FLAG",
+        "GATEWAY_URL",
+        "LIVE_MODEL",
+    }
+    assert _kinds(agent) == {
+        "AGENTCC_MODEL": "optional",
+        "AGENT_FAKE_MODEL": "optional",
+        "COPIED_FLAG": "optional",
+        "GATEWAY_URL": "required",
+        "LIVE_MODEL": "unclear",
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("x = os.environ['KEY']\n", "required"),
+        ("x = os.getenv('KEY', 'fallback')\n", "optional"),
+        ("x = os.environ.get('KEY') or 'fallback'\n", "optional"),
+        ("x = os.environ.get('KEY') == '1'\n", "optional"),
+        ("x = os.getenv('KEY')\n", "unclear"),
+        ("x = os.getenv('KEY')\nif not x:\n    raise SystemExit('set KEY')\n", "required"),
+        ("x = os.getenv('KEY')\nassert x\n", "required"),
+        ("if os.getenv('KEY') is None:\n    sys.exit(1)\n", "required"),
+        ("client = Client(api_key=os.environ.get('KEY'))\n", "required"),
+        ("client = Client(token=os.getenv('KEY'))\n", "required"),
+        ("client = Client(model=os.getenv('KEY'))\n", "unclear"),
+        ("if mode:\n    x = os.environ['KEY']\n", "unclear"),
+        ("try:\n    x = os.environ['KEY']\nexcept KeyError:\n    x = None\n", "optional"),
+        (
+            "def f(fake):\n    if fake:\n        return None\n"
+            "    return Client(api_key=os.getenv('KEY'))\n",
+            "unclear",
+        ),
+        ("os.environ['KEY'] = 'set-by-the-code'\n", "optional"),
+    ],
+)
+def test_each_read_kind_is_decided_from_the_code(
+    tmp_path: Path, code: str, kind: str
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os, sys\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"KEY": kind}
+    assert agent.required_env == (("KEY",) if kind == "required" else ())
+    assert agent.unclear_env == (("KEY",) if kind == "unclear" else ())
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("x = os.getenv('{name}', 'fallback')\n", "optional"),
+        ("x = os.environ.get('{name}') or ''\n", "optional"),
+        ("x = os.getenv('{name}')\n", "unclear"),
+        ("if mode:\n    x = os.environ['{name}']\n", "unclear"),
+        (
+            "def f(fake):\n    if fake:\n        return None\n"
+            "    return Client(api_key=os.getenv('{name}'))\n",
+            "unclear",
+        ),
+    ],
+)
+@pytest.mark.parametrize("name", ["OPENAI_API_KEY", "AGENTCC_API_KEY", "LIVEKIT_URL"])
+def test_a_key_the_platform_validates_keeps_the_kind_its_read_gives(
+    tmp_path: Path, code: str, kind: str, name: str
+) -> None:
+    validated = tmp_path / "validated"
+    other = tmp_path / "other"
+    script = tmp_path / "script"
+    _write(validated, {"agent.py": GRAPH + "import os\n" + code.format(name=name)})
+    _write(
+        other, {"agent.py": GRAPH + "import os\n" + code.format(name="GROQ_API_KEY")}
+    )
+    _write(
+        script,
+        {
+            "web/agent.ts": f"const a = process.env.{name} ?? '';\n"
+            "const b = process.env.GROQ_API_KEY ?? '';\n",
+        },
+    )
+
+    [kept] = _walk(validated).agents
+    [plain] = _walk(other).agents
+    described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert _kinds(kept) == {name: kind}
+    assert _kinds(plain) == {"GROQ_API_KEY": kind}
+    assert kept.required_env == ()
+    assert kept.unclear_env == ((name,) if kind == "unclear" else ())
+    assert described is not None
+    assert _kinds(described) == {name: "optional", "GROQ_API_KEY": "optional"}
+
+
+def test_validated_keys_read_with_a_fallback_and_a_branch_are_not_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\nfrom openai import OpenAI\nfrom anthropic import Anthropic\n"
+            "OPENAI = os.getenv('OPENAI_API_KEY', '')\n"
+            "ANTHROPIC = os.getenv('ANTHROPIC_API_KEY', '')\n"
+            "if OPENAI:\n    client = OpenAI(api_key=OPENAI)\n"
+            "else:\n    client = Anthropic(api_key=ANTHROPIC)\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.required_env == ()
+    assert _kinds(agent) == {
+        "ANTHROPIC_API_KEY": "optional",
+        "OPENAI_API_KEY": "optional",
+    }
+
+
+def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\n"
+            "def data_dir():\n"
+            "    if os.environ.get('HR_DATA_DIR'):\n"
+            "        return os.environ['HR_DATA_DIR']\n"
+            "    return 'data'\n"
+            "HOST = '0.0.0.0' if os.environ.get('HOST') is None else os.environ['HOST']\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"HOST": "optional", "HR_DATA_DIR": "optional"}
+    assert agent.required_env == ()
+
+
+def test_keys_an_sdk_reads_for_itself_are_required_unless_vertex_mode_drops_them(
+    tmp_path: Path,
+) -> None:
+    livekit = tmp_path / "livekit"
+    _write(
+        livekit,
+        {
+            "agent.py": "import os\n"
+            "from livekit.agents import Agent, AgentSession, WorkerOptions, cli\n"
+            "from livekit.plugins import anthropic\n"
+            "async def entrypoint(ctx):\n"
+            "    session = AgentSession(\n"
+            "        llm=anthropic.LLM(model=os.environ.get('ANTHROPIC_MODEL', 'm'),\n"
+            "                          api_key=os.environ.get('ANTHROPIC_API_KEY')),\n"
+            "    )\n"
+            "    await session.start(room=ctx.room, agent=Agent(instructions='hi'))\n"
+            "cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))\n",
+        },
+    )
+    vertex = tmp_path / "vertex"
+    _write(
+        vertex,
+        {
+            "bot.py": "import os\nfrom google import genai\n"
+            "os.getenv('GOOGLE_GENAI_USE_VERTEXAI', 'true')\ngenai.Client()\n",
+        },
+    )
+
+    [voice] = _walk(livekit).agents
+    [google] = _walk(vertex).agents
+
+    assert set(voice.required_env) == {
+        "ANTHROPIC_API_KEY",
+        "LIVEKIT_API_KEY",
+        "LIVEKIT_API_SECRET",
+        "LIVEKIT_URL",
+    }
+    assert _kinds(voice)["ANTHROPIC_MODEL"] == "optional"
+    assert google.required_env == ()
+
+
+def test_script_reads_with_a_fallback_are_optional_and_asserted_ones_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const a = process.env.GATEWAY_KEY!;\n"
+            "const b = process.env.PORT ?? '8080';\n"
+            "const c = process.env.MODEL_NAME;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "GATEWAY_KEY": ("required", 1),
+        "MODEL_NAME": ("unclear", 3),
+        "PORT": ("optional", 2),
+    }
+
+
+def test_genai_client_requires_the_gemini_key_and_leaves_the_google_one_optional(
+    tmp_path: Path,
+) -> None:
+    implied = tmp_path / "implied"
+    read = tmp_path / "read"
+    client = "from google import genai\ngenai.Client()\n"
+    _write(implied, {"agent.py": GRAPH + client})
+    _write(
+        read, {"agent.py": GRAPH + client + "import os\nos.environ['GOOGLE_API_KEY']\n"}
+    )
+
+    [only_implied] = _walk(implied).agents
+    [also_read] = _walk(read).agents
+    described = describe_entry(implied, "agent.py", "", deadline=FOREVER)
+
+    assert _kinds(only_implied) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+    assert described is not None
+    assert _kinds(described) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+    assert _kinds(also_read)["GOOGLE_API_KEY"] == "required"
+
+
+@pytest.mark.parametrize("in_entry", [True, False])
+def test_a_local_agents_package_adds_no_openai_key(
+    tmp_path: Path, in_entry: bool
+) -> None:
+    local = "from agents import Agent\nhelper = Agent()\n"
+    graph = (
+        "from langgraph.graph import StateGraph\n"
+        "from langchain_anthropic import ChatAnthropic\n"
+        "llm = ChatAnthropic(model='m')\n"
+        "graph = StateGraph(dict)\n"
+    )
+    files = {"agents/__init__.py": "class Agent:\n    pass\n"}
+    if in_entry:
+        files["graph.py"] = local + graph
+    else:
+        files.update({"graph.py": graph, "helper.py": local})
+    _write(tmp_path, files)
+
+    agent = _agent(_walk(tmp_path), "graph.py")
+    described = describe_entry(tmp_path, "graph.py", "", deadline=FOREVER)
+
+    assert "ANTHROPIC_API_KEY" in agent.required_env
+    assert "OPENAI_API_KEY" not in agent.env_names
+    assert described is not None and "OPENAI_API_KEY" not in described.env_names
+
+
+def test_a_local_agents_package_keeps_the_frameworks_an_entry_absorbs(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agents/__init__.py": "class Agent:\n    pass\n",
+            "agent.py": "from agents import Agent\n"
+            "from openai import OpenAI\n"
+            "from sub_agents.worker import graph\n"
+            "local = Agent()\n"
+            "OpenAI()\n",
+            "sub_agents/worker.py": GRAPH,
+        },
+    )
+
+    agent = _agent(_walk(tmp_path), "agent.py")
+
+    assert "openai_agents" not in agent.builds
+    assert "langgraph" in agent.builds
+
+
+def test_required_and_implied_names_survive_fifty_optional_ones(tmp_path: Path) -> None:
+    optional = "".join(
+        f'OPT_{n:02d} = os.getenv("APP_OPT_{n:02d}", "default")\n'
+        for n in range(scan_walk.ENV_NAMES_KEPT)
+    )
+    _write(
+        tmp_path,
+        {
+            "config.py": "import os\n" + optional,
+            "agent.py": "import os\n"
+            + CLIENT
+            + GRAPH
+            + "STRIPE = os.environ['STRIPE_API_KEY']\n"
+            "DB = os.getenv('SUPPORT_DB_URL')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    described = describe_entry(tmp_path, "agent.py", "", deadline=FOREVER)
+
+    for row in (agent, described):
+        assert row is not None
+        assert len(row.env_names) == scan_walk.ENV_NAMES_KEPT
+        assert {"OPENAI_API_KEY", "STRIPE_API_KEY"} <= set(row.required_env)
+        assert "SUPPORT_DB_URL" in row.unclear_env
+
+
+def test_implied_keys_win_the_last_places_over_a_templates_names(
+    tmp_path: Path,
+) -> None:
+    optional = "".join(
+        f'OPT_{n:02d} = os.getenv("APP_OPT_{n:02d}", "x")\n'
+        for n in range(scan_walk.ENV_NAMES_KEPT - 2)
+    )
+    _write(
+        tmp_path,
+        {
+            ".env.example": "ANTHROPIC_BASE_URL=\nAWS_ACCESS_KEY_ID=\nAWS_REGION=\n",
+            "config.py": "import os\n" + optional,
+            "agent.py": "from livekit.agents import Agent, AgentSession\n"
+            "session = AgentSession()\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    for key in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
+        assert key in agent.env_names
+        assert key in agent.required_env
+
+
+@pytest.mark.parametrize(
+    ("code", "kinds"),
+    [
+        (
+            "assert os.getenv('FIRST_KEY') and os.getenv('SECOND_KEY')\n",
+            {"FIRST_KEY": "required", "SECOND_KEY": "required"},
+        ),
+        ("assert not os.getenv('DISABLE_AUTH')\n", {"DISABLE_AUTH": "unclear"}),
+        ("x = os.getenv('DEBUG_FLAG')\nassert x is None\n", {"DEBUG_FLAG": "unclear"}),
+        (
+            "x = os.getenv('APP_MODE')\nassert x in (None, 'dev')\n",
+            {"APP_MODE": "unclear"},
+        ),
+        ("x = os.getenv('KEY')\nassert x is not None\n", {"KEY": "required"}),
+        ("assert os.getenv('KEY') != ''\n", {"KEY": "required"}),
+        ("x = os.getenv('KEY') and build()\n", {"KEY": "unclear"}),
+    ],
+    ids=["and", "not", "is_none", "in_none", "is_not_none", "not_empty", "and_value"],
+)
+def test_only_or_is_a_fallback_and_only_a_presence_assert_requires(
+    tmp_path: Path, code: str, kinds: dict[str, str]
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == kinds
+
+
+def _env_reads_work(reads: int) -> int:
+    data = (
+        "import os\n"
+        "def build(fake):\n"
+        "    if fake:\n"
+        "        return None\n" + "    x = os.environ['KEY']\n" * reads
+    ).encode()
+    work = fd._Work(ALLOWANCE)
+    found = scan_walk._python_env_reads(data, ("KEY",), work)
+    assert found == {"KEY": ("unclear", 5)}
+    return work._spent
+
+
+def test_python_env_reads_charge_the_file_budget_and_grow_linearly() -> None:
+    assert 0 < _env_reads_work(1_000)
+    assert _env_reads_work(2_000) < 3 * _env_reads_work(1_000)
+    with pytest.raises(fd._OverBudget):
+        scan_walk._python_env_reads(
+            ("import os\n" + "os.environ['KEY']\n" * 50).encode(),
+            ("KEY",),
+            fd._Work(10),
+        )
+
+
+def test_script_reads_keep_checks_and_destructured_names(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const db = process.env.SUPPORT_DB_URL?.trim();\n"
+            "if (!process.env.AUTH_SECRET || !process.env.WEBHOOK_TOKEN) {\n"
+            "  throw new Error('missing');\n"
+            "}\n"
+            "if (!process.env.FEATURE_FLAG || other) return;\n"
+            "const {\n  STRIPE_SECRET_KEY,\n  REGION = 'us',\n  LABEL: label,\n  ...rest\n}"
+            " = process.env;\n"
+            "const port = process.env.PORT ?? '8080';\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "AUTH_SECRET": ("required", 2),
+        "FEATURE_FLAG": ("unclear", 5),
+        "LABEL": ("unclear", 9),
+        "PORT": ("optional", 12),
+        "REGION": ("optional", 8),
+        "STRIPE_SECRET_KEY": ("unclear", 7),
+        "SUPPORT_DB_URL": ("unclear", 1),
+        "WEBHOOK_TOKEN": ("required", 2),
+    }

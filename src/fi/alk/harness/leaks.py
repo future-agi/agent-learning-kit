@@ -9,6 +9,7 @@ that the world does not hold, or a sub-goal's multi-word name. Whether the agent
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -71,14 +72,15 @@ def _returned(value: ast.expr) -> list[ast.expr]:
     return [value]
 
 
-def _check_literals(source: str) -> set[str]:
+@functools.lru_cache(maxsize=4096)
+def _check_literals_cached(source: str) -> frozenset[str]:
     """String literals with a digit or 3+ tokens, and decimal numbers, from comparison and argument
     positions of a check. Never from a return, a raise or an f-string: a check returns a sentence
     saying what was wrong, and that sentence is ordinary instruction text."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return set()
+        return frozenset()
     excluded: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Raise, ast.JoinedStr)):
@@ -111,7 +113,11 @@ def _check_literals(source: str) -> set[str]:
                     found.add(value)
             elif isinstance(value, float):
                 found.add(f"{value:.2f}" if round(value, 2) == value else repr(value))
-    return found
+    return frozenset(found)
+
+
+def _check_literals(source: str) -> set[str]:
+    return set(_check_literals_cached(source))
 
 
 def _solution_literals(scenario: Scenario) -> set[str]:
@@ -156,9 +162,47 @@ def _strings(value: Any) -> Iterable[str]:
         yield str(value)
 
 
-def _in_world(literal: str, world_text: list[str]) -> bool:
-    needle = _tokens(literal)
-    return any(_contains(_tokens(text), needle) >= 0 for text in world_text)
+class TextIndex:
+    """Pre-tokenized inverted index over immutable text strings (e.g. a world's base state)."""
+
+    def __init__(self, texts: Iterable[str]) -> None:
+        self._entries: list[list[str]] = []
+        self._posting: dict[str, list[int]] = {}
+        seen: set[str] = set()
+        for raw in texts:
+            if not raw or raw in seen:
+                continue
+            seen.add(raw)
+            tokens = _tokens(raw)
+            if not tokens:
+                continue
+            idx = len(self._entries)
+            self._entries.append(tokens)
+            for token in set(tokens):
+                self._posting.setdefault(token, []).append(idx)
+
+    @classmethod
+    def from_world_state(cls, world_state: Mapping[str, Any] | None) -> "TextIndex | None":
+        if world_state is None:
+            return None
+        return cls(_strings(world_state))
+
+    def contains_tokens(self, needle: list[str]) -> bool:
+        if not needle:
+            return False
+        posting = self._posting
+        if len(needle) == 1:
+            return needle[0] in posting
+        lists = [posting.get(token) for token in needle]
+        if any(bucket is None for bucket in lists):
+            return False
+        candidates = min((bucket for bucket in lists if bucket is not None), key=len)
+        entries = self._entries
+        return any(_contains(entries[idx], needle) >= 0 for idx in candidates)
+
+
+def _contains_in_tokens(needle: list[str], tokenized_texts: Sequence[list[str]]) -> bool:
+    return bool(needle) and any(_contains(tokens, needle) >= 0 for tokens in tokenized_texts)
 
 
 def _evaluator_only_texts(world_root: Path | None) -> list[tuple[str, str]]:
@@ -191,6 +235,7 @@ def leaks(
     actors: Sequence[Mapping[str, Any]] | None = None,
     *,
     world_root: Path | None = None,
+    world_index: TextIndex | None = None,
 ) -> list[Leak]:
     """Every place a visible field repeats grader-only material. `world_state` None skips rule (b)."""
     grader: list[tuple[str, str]] = []
@@ -206,7 +251,7 @@ def leaks(
             if text.strip():
                 grader.append((f"sub_goal:{name}.{field_name}", text))
         if sub_goal.check:
-            literals |= _check_literals(sub_goal.check)
+            literals |= _check_literals_cached(sub_goal.check)
     if str(getattr(scenario, "tests", "") or "").strip():
         grader.append(("tests", scenario.tests))
     for control in getattr(scenario, "negative_controls", None) or []:
@@ -214,9 +259,20 @@ def leaks(
     grader.extend(_evaluator_only_texts(world_root))
 
     rule_b = world_state is not None
+    setup_tokens: list[str] = []
     if rule_b:
-        world_text = list(_strings(world_state)) + [str(getattr(scenario, "setup_code", "") or "")]
-        literals = {one for one in literals if not _in_world(one, world_text)}
+        if world_index is None:
+            world_index = TextIndex.from_world_state(world_state)
+        setup_tokens = _tokens(str(getattr(scenario, "setup_code", "") or ""))
+
+    def _in_world_state(needle: list[str]) -> bool:
+        return bool(rule_b and needle) and (
+            (world_index is not None and world_index.contains_tokens(needle))
+            or _contains(setup_tokens, needle) >= 0
+        )
+
+    if rule_b:
+        literals = {one for one in literals if not _in_world_state(_tokens(one))}
 
     persona = getattr(scenario, "persona", None)
     persona_values = persona.model_dump() if hasattr(persona, "model_dump") else (persona or {})
@@ -225,13 +281,19 @@ def leaks(
     initial = str((persona_values or {}).get("initial_message") or "")
     # The simulated person's own facts (their variables, persona, instruction and the records the world holds)
     # are theirs to say; any other value the reference sends is the answer.
-    person_text = [instruction, *_strings(variables)]
-    person_text += [
+    person_only_text = [instruction, *_strings(variables)]
+    person_only_text += [
         text for key, value in (persona_values or {}).items() if key != "initial_message" for text in _strings(value)
     ]
-    if rule_b:
-        person_text += world_text
-    answers = {one for one in _solution_literals(scenario) if not _in_world(one, person_text)}
+    person_only_tokens = [_tokens(text) for text in dict.fromkeys(person_only_text) if text]
+
+    def _in_person_or_world(literal: str) -> bool:
+        needle = _tokens(literal)
+        if not needle:
+            return False
+        return _contains_in_tokens(needle, person_only_tokens) or _in_world_state(needle)
+
+    answers = {one for one in _solution_literals(scenario) if not _in_person_or_world(one)}
     visible: list[tuple[str, str, str]] = [("simulated person", "instruction", instruction)]
     visible += [("simulated person", f"variables.{key}", text) for key, value in variables.items() for text in _strings(value)]
     visible += [
@@ -261,33 +323,36 @@ def leaks(
             seen.add((who, field_name, grader_field))
             found.append(Leak(who, field_name, grader_field, excerpt))
 
+    grader_tokenized = [(grader_field, _tokens(grader_text)) for grader_field, grader_text in grader]
+    instruction_tokens = _tokens(instruction) if conversational else []
+    literal_needles = [_tokens(literal) for literal in sorted(literals)] if rule_b else []
+    answer_needles = [_tokens(answer) for answer in sorted(answers)]
+    name_needles = [(name, needle) for name in names if len(needle := _tokens(name)) >= 2]
+
     for who, field_name, text in visible:
         tokens = _tokens(text)
         if not tokens:
             continue
-        sources = list(grader)
+        sources = grader_tokenized
         if who == "tested agent" and conversational and field_name == "persona.initial_message":
             # On a conversational agent the instruction is the simulated person's; repeating it as the
             # opening message hands the whole hidden instruction to the tested agent.
-            sources.append(("instruction", instruction))
-        for grader_field, grader_text in sources:
-            grader_tokens = _tokens(grader_text)
-            for at in range(len(grader_tokens) - SHINGLE + 1):
-                span = grader_tokens[at : at + SHINGLE]
-                if _contains(tokens, span) >= 0:
-                    add(who, field_name, grader_field, _excerpt(span))
-                    break
-        if rule_b:
-            for literal in sorted(literals):
-                needle = _tokens(literal)
-                if _contains(tokens, needle) >= 0:
-                    add(who, field_name, "check literal", _excerpt(needle))
-        for answer in sorted(answers):
-            needle = _tokens(answer)
+            sources = [*grader_tokenized, ("instruction", instruction_tokens)]
+        if len(tokens) >= SHINGLE:
+            visible_shingles = {tuple(tokens[i : i + SHINGLE]) for i in range(len(tokens) - SHINGLE + 1)}
+            for grader_field, grader_tokens in sources:
+                for at in range(len(grader_tokens) - SHINGLE + 1):
+                    span = grader_tokens[at : at + SHINGLE]
+                    if tuple(span) in visible_shingles:
+                        add(who, field_name, grader_field, _excerpt(span))
+                        break
+        for needle in literal_needles:
+            if _contains(tokens, needle) >= 0:
+                add(who, field_name, "check literal", _excerpt(needle))
+        for needle in answer_needles:
             if _contains(tokens, needle) >= 0:
                 add(who, field_name, "scenario.solution", _excerpt(needle))
-        for name in names:
-            needle = _tokens(name)
-            if len(needle) >= 2 and _contains(tokens, needle) >= 0:
+        for name, needle in name_needles:
+            if _contains(tokens, needle) >= 0:
                 add(who, field_name, f"sub_goal:{name}.name", _excerpt(needle))
     return found
