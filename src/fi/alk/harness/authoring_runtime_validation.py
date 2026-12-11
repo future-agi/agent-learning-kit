@@ -18,11 +18,13 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import fi.alk
 
@@ -37,6 +39,16 @@ from . import (
     process_runtime,
     tool_routing,
 )
+from .egress_failure import (
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    clear_runtime_proxy_blocked_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_diagnostic,
+    egress_blocked_failure,
+    runtime_endpoint_hosts,
+    strip_egress_blocked_note,
+)
 from .contract import AgentContract
 from .prove import JUDGED_CODES
 from .world.snapshot import world_state_digest
@@ -44,9 +56,12 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+from .voice_transport import detect_unsupported_voice_transport
 
 if TYPE_CHECKING:
-    from .job import FailureCause
+    from .diagnostics import UnsupportedTargetRefusal
+    from .job import FailureCause, HarnessFailure
+    from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
     from .world_ir import WorldIR
 
@@ -78,8 +93,35 @@ def _runtime_snapshot(job) -> str | None:
     return os.environ.get("ALK_DAYTONA_SNAPSHOT") or None
 
 
-def _representative_chat_scenario(scenarios, bundle: Path):
-    """Prefer the generated workflow that exercises the broadest real tool surface."""
+def _scenario_mentions_external_url(document: Mapping[str, Any]) -> bool:
+    """Whether a scenario prompt/instruction references an external http(s) URL (not *.test / localhost)."""
+    import re
+
+    persona = document.get("persona")
+    texts = [
+        str(document.get("instruction") or ""),
+        str(persona.get("initial_message") or "") if isinstance(persona, Mapping) else "",
+    ]
+    for match in re.finditer(r"https?://([A-Za-z0-9.-]+)", "\n".join(texts)):
+        host = match.group(1).lower()
+        if not (
+            host == "localhost"
+            or host.startswith("127.")
+            or host.endswith(".test")
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+        ):
+            return True
+    return False
+
+
+def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
+    """Rank representative scenarios for seal chat verification.
+
+    Prefers scenarios that exercise a broad real tool surface while deprioritizing
+    scenarios whose prompt references an external (non-.test) URL that egress isolation
+    will block during single-scenario seal verification.
+    """
 
     from .chat_call_runner import _scenario_document
 
@@ -89,21 +131,29 @@ def _representative_chat_scenario(scenarios, bundle: Path):
         if getattr(scenario, "requires_tool_evidence", False)
     ]
     if not candidates:
-        return scenarios[0]
+        return list(scenarios[:3])
 
     def workflow_strength(scenario):
         source_key = (
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
         )
-        solution = _scenario_document(bundle, source_key).get("solution", [])
+        doc = _scenario_document(bundle, source_key)
+        solution = doc.get("solution", [])
         tools = [
             step.get("tool")
             for step in solution
             if isinstance(step, dict) and isinstance(step.get("tool"), str)
         ]
-        return len(set(tools)), len(tools)
+        no_external = 0 if _scenario_mentions_external_url(doc) else 1
+        return no_external, len(set(tools)), len(tools)
 
-    return max(candidates, key=workflow_strength)
+    return sorted(candidates, key=workflow_strength, reverse=True)
+
+
+def _representative_chat_scenario(scenarios, bundle: Path):
+    """Prefer the generated workflow that exercises the broadest real tool surface."""
+
+    return _representative_chat_candidates(scenarios, bundle)[0]
 
 
 def _world_isolation_status(build_output: dict):
@@ -124,7 +174,11 @@ def _world_isolation_status(build_output: dict):
 def _door_user(manifest) -> str | None:
     """The OS user the bundle's door processes are declared to run as; None when the bundle has no door or its door
     processes do not agree on one user."""
-    users = {process.user.value for process in getattr(manifest, "processes", ()) if process.name in bundle_v2.DOOR_PROCESSES}
+    users = {
+        process.user.value
+        for process in getattr(manifest, "processes", ())
+        if process.name in bundle_v2.DOOR_PROCESSES
+    }
     return users.pop() if len(users) == 1 else None
 
 
@@ -133,6 +187,8 @@ def _write_runtime_evidence(
     job,
     authoring: Path,
     manifest,
+    source: Path | None = None,
+    stubbed_stdio_mcp: bool = False,
     count: int,
     external_provider: bool,
     tool_report,
@@ -141,6 +197,9 @@ def _write_runtime_evidence(
     world_isolation,
     chat_ingress,
     native_observation: bool = False,
+    invariants_skipped: bool = False,
+    source_invariants_warnings: tuple[str, ...] = (),
+    source_invariants_skipped: bool = False,
 ) -> None:
     """Seal facts which would otherwise disappear with the validation sandbox."""
 
@@ -172,7 +231,9 @@ def _write_runtime_evidence(
             )
     if native_observation:
         compiler_version = "native-compose-observation-v1"
-        limitations.append("Native application state is opaque: schema, seed, source invariants, value-level reset equivalence and state isolation are not certified. Compose lifecycle rebuilds private source copies and volumes; checks may observe only native responses. Source actions are not probed by the harness.")
+        limitations.append(
+            "Native application state is opaque: schema, seed, source invariants, value-level reset equivalence and state isolation are not certified. Compose lifecycle rebuilds private source copies and volumes; checks may observe only native responses. Source actions are not probed by the harness."
+        )
     if not external_provider and not native_observation:
         source_model = store.read_source_model()
         world_ir = store.read_world_ir()
@@ -190,15 +251,36 @@ def _write_runtime_evidence(
         invariant_review = authoring / ARTIFACT
         if (
             invariant_review.is_file()
-            and json.loads(invariant_review.read_text()).get("status") == "not_applicable"
+            and json.loads(invariant_review.read_text()).get("status")
+            == "not_applicable"
         ):
             source_invariants = CheckStatus.NOT_APPLICABLE
             limitations.append(
                 "No runtime SQL business tables were available for source invariants; "
                 "private application state is not certified by this check"
             )
+        elif source_invariants_warnings:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                f"Pre-existing source-data invariant violations ({len(source_invariants_warnings)}) "
+                "were recorded as warnings during candidate agent certification"
+            )
+        elif source_invariants_skipped:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                "No saved source-data invariants applied to this candidate agent version; "
+                "source invariants were not re-authored during certify-only"
+            )
+        if invariants_skipped:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                "source invariants were not re-checked for an uploaded bundle; "
+                "its seed is digest-verified"
+            )
     one_world_at_a_time = (
-        world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation
+        world_isolation is CheckStatus.NOT_APPLICABLE
+        and not external_provider
+        and not native_observation
     )
     if world_isolation is CheckStatus.NOT_RUN:
         limitations.append(
@@ -225,15 +307,56 @@ def _write_runtime_evidence(
 
     proofs = load_proofs(authoring)
     try:
-        declared = AgentContract.model_validate_json(contract.read_text(encoding="utf-8")) if proofs else None
+        declared = (
+            AgentContract.model_validate_json(contract.read_text(encoding="utf-8"))
+            if proofs
+            else None
+        )
     except (OSError, ValueError):
         declared = None
     if declared is not None:
         tool_report, skipped = compare_declared_tables(tool_report, declared, proofs)
         if skipped:
             limitations.append(
-                "declared tables were not compared for proof runs no one tool wrote in: " + "; ".join(skipped)
+                "declared tables were not compared for proof runs no one tool wrote in: "
+                + "; ".join(skipped)
             )
+    from .mcp_stdio_plan import (
+        MCP_CONFIG_FILE,
+        STDIO_PLAN_ENV,
+        STDIO_VALIDATION_ENV,
+        plan_stdio_servers,
+    )
+
+    if stubbed_stdio_mcp or any(
+        getattr(process, "environment", {}).get(STDIO_VALIDATION_ENV) == "1"
+        for process in (getattr(manifest, "processes", ()) or ())
+    ):
+        limitations.append(
+            "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
+        )
+    elif source is not None:
+        from .bundle_author_v2 import _unwrapped_start
+
+        control_service = getattr(getattr(manifest, "runtime", None), "control_service", None)
+        for process in getattr(manifest, "processes", ()) or ():
+            if (
+                getattr(process, "name", None) == control_service
+                and STDIO_PLAN_ENV not in getattr(process, "environment", {})
+            ):
+                root = (source / process.working_directory).resolve()
+                _, folder = _unwrapped_start(list(process.run_command))
+                config_file = root / folder / MCP_CONFIG_FILE
+                if config_file.exists() or config_file.is_symlink():
+                    start = (root / folder).resolve()
+                    if (
+                        not start.is_relative_to(root)
+                        and plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
+                        is not None
+                    ):
+                        limitations.append(
+                            "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
+                        )
     scenarios = authoring / "scenarios"
     if not scenarios.exists():
         scenarios = authoring / "scenario"
@@ -298,7 +421,9 @@ def _freeze_certified_bundle(bundle: Path, authoring: Path) -> None:
     shutil.copytree(bundle, certified_bundle)
 
 
-def _setup_check_keys(bundle: Path, invariants: list, baseline_digest: str) -> list[str]:
+def _setup_check_keys(
+    bundle: Path, invariants: list, baseline_digest: str
+) -> list[str]:
     """One key per scenario folder, in load order, over everything its setup check depends on."""
 
     shared = hashlib.sha256()
@@ -312,7 +437,8 @@ def _setup_check_keys(bundle: Path, invariants: list, baseline_digest: str) -> l
         shared.update(item.read_bytes())
     prefix = shared.hexdigest()
     return [
-        "sha256:" + hashlib.sha256((prefix + _artifact_digest(folder)).encode()).hexdigest()
+        "sha256:"
+        + hashlib.sha256((prefix + _artifact_digest(folder)).encode()).hexdigest()
         for folder in sorted((bundle / "scenarios").iterdir())
         if folder.is_dir()
     ]
@@ -353,7 +479,9 @@ def _with_judge_check(checks, authoring: Path):
     """``checks`` with whether the judge answered, only when a judged sub-goal needs it."""
     if not _has_judged_sub_goals(authoring):
         return checks
-    return checks.model_copy(update={"judge_reachable": CheckStatus(judge.judge_reachable())})
+    return checks.model_copy(
+        update={"judge_reachable": CheckStatus(judge.judge_reachable())}
+    )
 
 
 def _harness_version() -> str | None:
@@ -431,9 +559,7 @@ def _generic_candidate_hash(source: Path, authoring: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _stored_in_world(
-    authoring: Path, world: WorldIR, source: SourceModel
-) -> WorldIR:
+def _stored_in_world(authoring: Path, world: WorldIR, source: SourceModel) -> WorldIR:
     """Keep a repaired World IR in world.sqlite, the world the environment is known by.
 
     Returns the world as it imports back, so the IR stays exactly what world.sqlite
@@ -487,35 +613,57 @@ def _invariants_violated(detail: str) -> tuple:
 def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
+    from .provider_import import PROVIDER_HTTP_STATUS
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
 
-    detail = str(error)
+    detail = strip_egress_blocked_note(str(error))
     normalized = detail.casefold()
-    provider_lifecycle_failure = "provider_lifecycle/" in normalized
-    if (
-        provider_lifecycle_failure
-        and "http error 408" not in normalized
-        and "http error 429" not in normalized
-        and re.search(r"http error 4\d\d\b", normalized)
-    ):
-        # A lifecycle command is submitted source. A definitive external 4xx means
-        # that source/config/credential was rejected; changing generated world data
-        # cannot make it valid. Keep 408 and 429 in the transient bucket below.
+    if f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}:" in normalized:
+        return HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="voice_transport",
+            code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+            message=detail,
+        )
+    lifecycle_failure = "provider_lifecycle/" in normalized
+    import_failure = "provider_import/" in normalized
+    status: int | None = None
+    if import_failure:
+        import_match = PROVIDER_HTTP_STATUS.search(detail)
+        if import_match is not None:
+            status = int(import_match.group(1))
+    elif lifecycle_failure:
+        lifecycle_statuses = [int(s) for s in re.findall(r"http error (\d{3})\b", normalized)]
+        status = next(
+            (s for s in lifecycle_statuses if 400 <= s < 500 and s not in (408, 429)),
+            next(
+                (s for s in lifecycle_statuses if s >= 500 or s in (408, 429)),
+                None,
+            ),
+        )
+    if status is not None and 400 <= status < 500 and status not in (408, 429):
+        # A provider lifecycle command or import request is driven by submitted source and
+        # credentials. A definitive external 4xx means that source/config/credential was
+        # rejected; changing generated world data cannot make it valid. Keep 408 and 429
+        # in the transient bucket below.
         code = "external_service_request_rejected"
         stage = HarnessStage.CONNECTING_AGENT
-    elif provider_lifecycle_failure and (
-        re.search(r"http error 5\d\d\b", normalized)
-        or "http error 408" in normalized
-        or "http error 429" in normalized
-        or any(
-            marker in normalized
-            for marker in (
-                "clientconnectordnserror",
-                "name resolution",
-                "temporary failure in name resolution",
-                "connection reset",
-                "connection refused",
-                "timed out",
-                "timeout",
+    elif (import_failure or lifecycle_failure) and (
+        (status is not None and (status >= 500 or status in (408, 429)))
+        or (import_failure and "provider_api_unavailable" in normalized)
+        or (
+            lifecycle_failure
+            and any(
+                marker in normalized
+                for marker in (
+                    "clientconnectordnserror",
+                    "name resolution",
+                    "temporary failure in name resolution",
+                    "connection reset",
+                    "connection refused",
+                    "timed out",
+                    "timeout",
+                )
             )
         )
     ):
@@ -584,23 +732,6 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
     )
 
 
-def _provider_owns_tool_execution(job) -> bool:
-    from .authoring_entrypoint import PROVIDER_MANAGED_CONNECTORS
-    from .job import ProviderExecutionMode
-
-    agent = getattr(job, "agent", None)
-    return (
-        str(getattr(agent, "connector", "")).lower()
-        in PROVIDER_MANAGED_CONNECTORS
-        and getattr(agent, "mode", None)
-        in {
-            ProviderExecutionMode.CONNECT_ONLY,
-            ProviderExecutionMode.ENVIRONMENT_BACKED,
-            ProviderExecutionMode.PROVIDER_IMPORT,
-        }
-    )
-
-
 def _repair_guidance(diagnostics) -> str:
     """Render the complete secret-safe evidence needed for one constrained repair."""
 
@@ -636,7 +767,9 @@ def _mask_diagnostics(diagnostics, masks):
 
     if masks is None:
         return tuple(
-            item.model_copy(update={"redacted_message": "withheld", "evidence_refs": ()})
+            item.model_copy(
+                update={"redacted_message": "withheld", "evidence_refs": ()}
+            )
             for item in diagnostics
         )
     return tuple(
@@ -644,7 +777,8 @@ def _mask_diagnostics(diagnostics, masks):
             update={
                 "redacted_message": mask_source_secrets(item.redacted_message, masks),
                 "evidence_refs": tuple(
-                    mask_source_secrets(reference, masks) for reference in item.evidence_refs
+                    mask_source_secrets(reference, masks)
+                    for reference in item.evidence_refs
                 ),
             }
         )
@@ -659,15 +793,61 @@ def _needs_runtime_plan_repair(diagnostics) -> bool:
 
     if is_chat_setup_investigation(diagnostics):
         return True
+    for diagnostic in diagnostics or ():
+        blob = " ".join(
+            str(getattr(diagnostic, attr, "") or "")
+            for attr in ("code", "summary", "detail", "message")
+        )
+        if "resource_capacity_unavailable" in blob:
+            return False
     runtime_codes = {
         "generated_runtime_plan_invalid",
         "chat_ingress_configuration_invalid",
+        "chat_ingress_timeout",
         "process_dependency_timeout",
         "tool_endpoint_unreachable",
     }
     return bool(diagnostics) and all(
         diagnostic.code in runtime_codes for diagnostic in diagnostics
     )
+
+
+@dataclass(frozen=True)
+class RepairProblem:
+    """One problem surfaced by runtime validation for bounded repair.
+
+    ``severity="hard"`` blocks sealing when the repair budget runs out (default, preserving all
+    existing behaviour). ``severity="soft"`` attempts repair within the same budget, then seals
+    eval-only with ``rl_eligible=False`` if only soft problems remain.
+    """
+
+    code: str
+    detail: str
+    severity: Literal["hard", "soft"] = "hard"
+
+
+class ValidationRepairOutcome(dict[str, str | None]):
+    """Result returned by ``validate_and_repair`` when validation completes.
+
+    Behaves as the ``drivable`` mapping when present while carrying soft-certification
+    and RL-eligibility metadata.
+    """
+
+    def __init__(
+        self,
+        drivable: Mapping[str, str | None] | None = None,
+        *,
+        soft_failures: tuple[RepairProblem, ...] = (),
+        rl_eligible: bool = True,
+        rl_blocked_reason: str | None = None,
+    ) -> None:
+        super().__init__(drivable or {})
+        self.drivable: dict[str, str | None] | None = (
+            dict(drivable) if drivable is not None else None
+        )
+        self.soft_failures: tuple[RepairProblem, ...] = soft_failures
+        self.rl_eligible: bool = rl_eligible
+        self.rl_blocked_reason: str | None = rl_blocked_reason
 
 
 class RuntimeValidationError(RuntimeError):
@@ -678,21 +858,571 @@ class RuntimeValidationError(RuntimeError):
         *,
         diagnostics=(),
         cause: FailureCause | None = None,
+        failure: HarnessFailure | None = None,
+        severity: Literal["hard", "soft"] = "hard",
+        soft_problems: Sequence[RepairProblem] = (),
+        blocked_egress_notes: Sequence[str] = (),
+        unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
+        retryable_probe_candidate: bool = False,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
         # The closed reason a reader without access to guest text gets; None when unknown.
         self.cause = cause
+        self.failure = failure
+        self.severity: Literal["hard", "soft"] = severity
+        self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
+        self.blocked_egress_notes: tuple[str, ...] = tuple(blocked_egress_notes)
+        self.unconfirmed_proxy_blocked_hosts: tuple[str, ...] = tuple(
+            unconfirmed_proxy_blocked_hosts
+        )
+        self.retryable_probe_candidate = retryable_probe_candidate
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
 
 
+def _with_egress_note(
+    error: RuntimeValidationError,
+    note_hosts: Sequence[str],
+    *,
+    stage,
+) -> RuntimeValidationError:
+    """Attach blocked egress hosts as an advisory note without changing failure identity."""
+    normalized_hosts = tuple(note_hosts)
+    if error.blocked_egress_notes == normalized_hosts:
+        return error
+    updated_detail = append_egress_blocked_note(
+        str(error), normalized_hosts, stage=stage
+    )
+    updated_diagnostics = error.diagnostics
+    if updated_diagnostics:
+        first = updated_diagnostics[0]
+        updated_first = first.model_copy(
+            update={
+                "redacted_message": outbound.redact_outbound_text(
+                    append_egress_blocked_note(
+                        first.redacted_message,
+                        normalized_hosts,
+                        stage=stage,
+                    )
+                )
+            }
+        )
+        updated_diagnostics = (updated_first, *updated_diagnostics[1:])
+    annotated = RuntimeValidationError(
+        error.phase,
+        updated_detail,
+        diagnostics=updated_diagnostics,
+        cause=error.cause,
+        failure=error.failure,
+        severity=error.severity,
+        soft_problems=error.soft_problems,
+        blocked_egress_notes=normalized_hosts,
+        unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
+    )
+    annotated.process_evidence = error.process_evidence
+    annotated.target_process_evidence = error.target_process_evidence
+    return annotated
+
+
+def _is_soft_only_error(exc: RuntimeValidationError) -> bool:
+    """Whether ``exc`` contains only soft problems (no hard failure mixed in)."""
+    if exc.severity != "soft":
+        return False
+    if exc.soft_problems:
+        return all(problem.severity == "soft" for problem in exc.soft_problems)
+    return True
+
+
+def _effective_soft_problems(exc: RuntimeValidationError) -> tuple[RepairProblem, ...]:
+    if exc.soft_problems:
+        return exc.soft_problems
+    return (
+        RepairProblem(
+            code=f"{exc.phase}_soft_failure", detail=str(exc), severity="soft"
+        ),
+    )
+
+
+_SCENARIO_REPAIRABLE_CUA_CERT_CODES = frozenset(
+    {
+        "cua_certification_failed:zero_action_baseline",
+        "cua_certification_failed:reference_rollout",
+        "cua_certification_failed:cheat_spoof_probe",
+    }
+)
+
+
+def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
+    """Whether ``exc`` carries only soft ``cua_certification_failed:*`` problems."""
+    if not _is_soft_only_error(exc):
+        return False
+    problems = _effective_soft_problems(exc)
+    return bool(problems) and all(
+        problem.code.startswith("cua_certification_failed") for problem in problems
+    )
+
+
+def _cua_certification_repair_phase(
+    problems: Sequence[RepairProblem],
+) -> Literal["scenarios", "environment"]:
+    """Route scenario-fixable CUA certification failures away from environment/WorldIR repair."""
+    if not problems:
+        return "environment"
+    for problem in problems:
+        if problem.code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
+            continue
+        if (
+            problem.code == "cua_certification_failed:reset_idempotency"
+            and "world state digest did not change" in problem.detail.lower()
+        ):
+            continue
+        return "environment"
+    return "scenarios"
+
+
+def _seal_soft_cua_outcome(
+    *,
+    job: Any,
+    authoring: Path,
+    source: Path,
+    exc: RuntimeValidationError,
+    attempts: int,
+    generic: bool,
+    repair_history: Any = None,
+) -> ValidationRepairOutcome:
+    """Seal an eval-only validation artifact with ``rl_eligible=False`` for soft-only failures."""
+    from .certification import GenericHarnessArtifactStore
+
+    soft_failures = _effective_soft_problems(exc)
+    reason = "cua_certification_failed"
+    evidence_path = (
+        authoring / "generic-harness" / GenericHarnessArtifactStore.RUNTIME_EVIDENCE
+    )
+    if generic and repair_history is not None and evidence_path.is_file():
+        _write_generic_certificate(job, authoring, repair_history, source)
+    else:
+        payload: dict[str, Any] = {
+            "status": "passed",
+            "attempts": attempts,
+            "setup_ready_scenarios": 0,
+            "reference_tools_proven": False,
+            "rl_eligible": False,
+            "rl_blocked_reason": reason,
+            "soft_failures": [
+                {
+                    "code": p.code,
+                    "detail": p.detail,
+                    "severity": p.severity,
+                }
+                for p in soft_failures
+            ],
+        }
+        if generic:
+            payload["generic_harness"] = "v1"
+        (authoring / "runtime-validation.json").write_text(
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    stamp_certified_bundle_rl_eligibility(
+        authoring, rl_eligible=False, rl_blocked_reason=reason
+    )
+    return ValidationRepairOutcome(
+        soft_failures=soft_failures,
+        rl_eligible=False,
+        rl_blocked_reason=reason,
+    )
+
+
+def _reseal_bundle_manifest(
+    bundle: Path,
+    *,
+    metadata_updates: Mapping[str, Any] | None = None,
+) -> Any:
+    """Recompute bundle ``files`` and ``digest`` after updating scenario docs or metadata."""
+    from .bundle_author_v2 import _files
+    from .bundle_v2 import BUNDLE_V2_MANIFEST, load_bundle_v2, seal_bundle_v2
+
+    manifest = load_bundle_v2(bundle)
+    updated_meta = dict(manifest.metadata)
+    if metadata_updates:
+        updated_meta.update(metadata_updates)
+    updated = manifest.model_copy(
+        update={
+            "files": _files(bundle),
+            "metadata": updated_meta,
+            "digest": "sha256:" + "0" * 64,
+        }
+    )
+    sealed = updated.model_copy(update={"digest": seal_bundle_v2(updated)})
+    (bundle / BUNDLE_V2_MANIFEST).write_text(
+        json.dumps(sealed.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return sealed
+
+
+def stamp_certified_bundle_rl_eligibility(
+    authoring: Path,
+    *,
+    rl_eligible: bool,
+    rl_blocked_reason: str | None = None,
+) -> Path | None:
+    """Ensure ``certified-bundle/`` carries ``cua-certification.json`` and RL eligibility metadata.
+
+    Re-seals ``manifest.json`` and updates ``bundle_digest`` in ``runtime-validation.json`` /
+    ``runtime-evidence.json`` when present so ``_reuse_certified_bundle`` keeps verifying cleanly.
+    """
+    artifact_root = authoring / "generic-harness"
+    certified_bundle = artifact_root / "certified-bundle"
+    if not certified_bundle.is_dir():
+        return None
+    cert_src = artifact_root / "cua-certification.json"
+    copied = False
+    if cert_src.is_file():
+        shutil.copyfile(cert_src, certified_bundle / "cua-certification.json")
+        copied = True
+    meta_updates: dict[str, Any] = {}
+    if not rl_eligible:
+        meta_updates["rl_eligible"] = False
+        if rl_blocked_reason:
+            meta_updates["rl_blocked_reason"] = rl_blocked_reason
+    if not copied and not meta_updates:
+        return certified_bundle
+    sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
+    for record_path in (
+        authoring / "runtime-validation.json",
+        artifact_root / "runtime-evidence.json",
+    ):
+        if not record_path.is_file():
+            continue
+        try:
+            doc = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and "bundle_digest" in doc:
+            doc["bundle_digest"] = sealed.digest
+            record_path.write_text(
+                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+    return certified_bundle
+
+
+def record_proven_input_files(
+    scenario_doc_path: Path,
+    world: Any,
+    *,
+    bundle_doc_path: Path | None = None,
+    scenario_key: str = "",
+) -> list[dict[str, Any]]:
+    """Stat every declared ``surface_task.input_files`` entry after live setup_code succeeds.
+
+    Writes real ``bytes`` and ``sha256`` back into the scenario document (and optional bundle copy)
+    before sealing. Raises a hard ``RuntimeValidationError`` with code
+    ``surface_input_file_missing`` if any declared file is absent from the world workspace.
+    """
+    if not scenario_doc_path.is_file():
+        return []
+    try:
+        doc = json.loads(scenario_doc_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    surface_task = doc.get("surface_task")
+    if not isinstance(surface_task, dict):
+        return []
+    input_files = surface_task.get("input_files")
+    if not isinstance(input_files, list) or not input_files:
+        return []
+
+    proven: list[dict[str, Any]] = []
+    label = scenario_key or str(doc.get("name") or scenario_doc_path.parent.name)
+    for entry in input_files:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        target = str(entry.get("target") or "workspace").strip()
+        workspace_root = "desktop" if target == "workspace" else target
+        try:
+            content = world.read_file(workspace_root, name)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeValidationError(
+                "scenarios",
+                f"surface_input_file_missing: {label}: declared input file {target}/{name} "
+                f"was not found after setup_code ({exc})",
+                severity="hard",
+            ) from exc
+        if content is None:
+            raise RuntimeValidationError(
+                "scenarios",
+                f"surface_input_file_missing: {label}: declared input file {target}/{name} "
+                "returned empty handle",
+                severity="hard",
+            )
+        raw_bytes = (
+            content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        )
+        entry["bytes"] = len(raw_bytes)
+        entry["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+        proven.append(dict(entry))
+
+    serialized = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    scenario_doc_path.write_text(serialized, encoding="utf-8")
+    if bundle_doc_path is not None and bundle_doc_path.is_file():
+        bundle_doc_path.write_text(serialized, encoding="utf-8")
+    return proven
+
+
+def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
+    """Whether this environment targets any live external site (eval-only, never RL-certified)."""
+    surface = getattr(contract, "surface", None)
+    if surface is not None and any(
+        getattr(site, "mode", "simulated") == "live" for site in surface.sites
+    ):
+        return True
+    meta = getattr(job, "metadata", None)
+    if isinstance(meta, Mapping):
+        allowed = meta.get("browser_allowed_sites")
+        sim = meta.get("simulated_sites") or []
+        sim_hosts = {
+            (e.get("host") if isinstance(e, Mapping) else str(e)).strip().lower()
+            for e in (sim if isinstance(sim, list) else [])
+            if e
+        }
+        if isinstance(allowed, list) and any(
+            str(host).strip().lower() not in sim_hosts
+            for host in allowed
+            if str(host).strip()
+        ):
+            return True
+    return False
+
+
+def _bind_certification_world_tools(
+    *,
+    world: Any,
+    runtime: Any,
+    contract: AgentContract,
+    bundle: Path,
+    authoring: Path,
+) -> None:
+    """Bind service/MCP endpoints and simulated-site ``/api/<tool>`` handlers for certification replay."""
+    endpoints = getattr(runtime, "endpoints", None)
+    if not isinstance(endpoints, Mapping) or not endpoints:
+        return
+
+    def _endpoint_address(entry: Any) -> str:
+        if isinstance(entry, str):
+            return entry.strip()
+        return str(getattr(entry, "address", "") or "").strip()
+
+    if hasattr(world, "bind_tools") and getattr(contract, "tools", None):
+        try:
+            bound = live_proof.service_endpoints(
+                contract, endpoints, live_proof.served_by_toolbox(endpoints)
+            )
+            if bound:
+                world.bind_tools(
+                    _endpoint_address(endpoints.get("tool_proxy", "")),
+                    bound,
+                    contract.tool_names(),
+                    mcp_toolbox=_endpoint_address(endpoints.get("mcp_toolbox", "")),
+                )
+        except Exception:  # noqa: BLE001 - best-effort binding for contract tools
+            pass
+
+    if hasattr(world, "bind_site_tools"):
+        from .releases import SITE_CAPABILITY
+        from .scenario_tools import _load_site_handler_specs
+
+        site_addr = _endpoint_address(endpoints.get(SITE_CAPABILITY, ""))
+        site_key = str(getattr(runtime, "_site_key", "") or "").strip()
+        if site_addr and site_key:
+            site_tool_names: set[str] = set()
+            for root in (bundle / "tool-server", authoring):
+                if root.is_dir():
+                    site_tool_names.update(_load_site_handler_specs(root).keys())
+            if site_tool_names:
+                world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
+
+
+async def _certify_surface(
+    *,
+    job: Any,
+    authoring: Path,
+    bundle: Path,
+    manifest: Any,
+    contract: AgentContract,
+    provider: Any,
+    runtime: Any,
+    factory: Any,
+    work: Path,
+    seed: int,
+) -> tuple[bool, str | None, tuple[RepairProblem, ...]]:
+    """Run the 4-check CUA surface certification inside ``validate_once``.
+
+    Returns ``(rl_eligible, rl_blocked_reason, soft_problems)``.
+    No-op for voice/chat bundles (empty ``environment_needs``).
+    """
+    manifest_meta = getattr(manifest, "metadata", None)
+    env_needs = list(
+        (
+            manifest_meta.get("environment_needs")
+            if isinstance(manifest_meta, Mapping)
+            else None
+        )
+        or getattr(contract, "environment_needs", ())
+        or ()
+    )
+    if not env_needs:
+        return True, None, ()
+
+    from .cua_certification import certify_surface, live_site_certification_report
+    from .scenario_tools import load_scenarios as load_authored_scenarios
+    from .world_door import SurfaceExecutor
+
+    surface_kind = "desktop" if "desktop" in env_needs else "browser"
+    cert_output = authoring / "generic-harness" / "cua-certification.json"
+    if _is_live_site_environment(contract, job):
+        live_site_certification_report(
+            environment=manifest.name,
+            surface=surface_kind,
+            output=cert_output,
+        )
+        return False, "live_site", ()
+
+    authored = load_authored_scenarios(authoring)
+    try:
+        await provider.reset(runtime, work_directory=work, keep_processes=True)
+    except TypeError:
+        await provider.reset(runtime, work_directory=work)
+    world = await factory.create(runtime, rng=random.Random(seed))
+    _bind_certification_world_tools(
+        world=world,
+        runtime=runtime,
+        contract=contract,
+        bundle=bundle,
+        authoring=authoring,
+    )
+    browser = getattr(world, "browser_session", None)
+    desktop = getattr(world, "desktop_session", None)
+    surface_executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
+
+    async def _reset_surface() -> None:
+        try:
+            await provider.reset(runtime, work_directory=work, keep_processes=True)
+        except TypeError:
+            await provider.reset(runtime, work_directory=work)
+        _bind_certification_world_tools(
+            world=world,
+            runtime=runtime,
+            contract=contract,
+            bundle=bundle,
+            authoring=authoring,
+        )
+        lookup = getattr(provider, "world_surface", None)
+        if callable(lookup):
+            live_browser, live_desktop = lookup(runtime.world_index)
+            if hasattr(world, "_browser"):
+                world._browser = live_browser
+            if hasattr(world, "_desktop"):
+                world._desktop = live_desktop
+            surface_executor.browser = live_browser
+            surface_executor.desktop = live_desktop
+
+    report = await certify_surface(
+        authored,
+        world=world,
+        executor=surface_executor,
+        reset=_reset_surface,
+        output=cert_output,
+        environment=manifest.name,
+        surface=surface_kind,
+    )
+    if report.certified:
+        return True, None, ()
+    soft_problems = tuple(
+        RepairProblem(
+            code=f"cua_certification_failed:{check.name}",
+            detail=check.detail,
+            severity="soft",
+        )
+        for check in report.checks
+        if not check.passed
+    )
+    return False, "cua_certification_failed", soft_problems
+
+
+def _unsupported_chat_ingress_error(
+    refusal: UnsupportedChatIngressRefusal,
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureCause, HarnessStage
+    from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code=UNSUPPORTED_CHAT_INGRESS_CODE,
+        message=refusal.reason,
+        evidence_refs=refusal.evidence_paths,
+    )
+    return RuntimeValidationError(
+        "environment",
+        f"{UNSUPPORTED_CHAT_INGRESS_CODE}: {diagnostic.redacted_message}",
+        diagnostics=(diagnostic,),
+        cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+    )
+
+
+def unsupported_voice_transport_error(
+    refusal: UnsupportedTargetRefusal,
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureCause, HarnessStage
+    from .voice_transport import UNSUPPORTED_VOICE_TRANSPORT_CODE
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="voice_transport",
+        code=UNSUPPORTED_VOICE_TRANSPORT_CODE,
+        message=refusal.reason,
+        evidence_refs=refusal.evidence_paths,
+    )
+    return RuntimeValidationError(
+        "environment",
+        f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
+        diagnostics=(diagnostic,),
+        cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
+    )
+
+
+def check_unsupported_voice_transport(
+    source: Path,
+    contract: AgentContract,
+    job: Any,
+) -> RuntimeValidationError | None:
+    """Return a non-retryable refusal error when an auto-voice repo uses a non-LiveKit transport."""
+    agent_conn = getattr(job, "agent", None)
+    job_source = getattr(job, "source", None)
+    refusal = detect_unsupported_voice_transport(
+        source,
+        contract,
+        connector=str(getattr(agent_conn, "connector", None) or "auto"),
+        subfolder=getattr(job_source, "subfolder", None),
+    )
+    if refusal is None:
+        return None
+    return unsupported_voice_transport_error(refusal)
 # The largest log the platform keeps from a failed attempt (`process_diagnostics.upload_process_logs`).
 _KEPT_LOG_BYTES = 32768
 
 
-def keep_rejected_certification(process_logs: Path, contract: AgentContract, rejected: Mapping[str, str]) -> None:
+def keep_rejected_certification(
+    process_logs: Path, contract: AgentContract, rejected: Mapping[str, str]
+) -> None:
     """Write each rejected tool's reason and the parts of the contract certification read (its tools, their
     entrypoints, its workers and the runtime's tool service) as a log beside the process logs, which the platform
     keeps with a failed attempt; bounded to what it keeps, credentials masked. Never raises: the failure is reported
@@ -701,21 +1431,31 @@ def keep_rejected_certification(process_logs: Path, contract: AgentContract, rej
         record = {
             "rejected": dict(sorted(rejected.items())),
             "tools": [tool.name for tool in contract.tools],
-            "tool_entrypoints": [entry.model_dump(mode="json") for entry in contract.tool_entrypoints],
+            "tool_entrypoints": [
+                entry.model_dump(mode="json") for entry in contract.tool_entrypoints
+            ],
             "workers": [worker.model_dump(mode="json") for worker in contract.workers],
             "tool_service": (
                 contract.runtime.tool_service.model_dump(mode="json")
-                if contract.runtime is not None and contract.runtime.tool_service is not None
+                if contract.runtime is not None
+                and contract.runtime.tool_service is not None
                 else None
             ),
         }
         text = outbound.redact_outbound_text(json.dumps(record, indent=1, default=str))
         # Cut to what is kept, never through a character: the log reads as text.
-        body = text.encode("utf-8")[: _KEPT_LOG_BYTES - 128].decode("utf-8", errors="ignore")
+        body = text.encode("utf-8")[: _KEPT_LOG_BYTES - 128].decode(
+            "utf-8", errors="ignore"
+        )
         process_logs.mkdir(parents=True, exist_ok=True)
-        (process_logs / "tool-certification-rejected.log").write_text(body, encoding="utf-8")
+        (process_logs / "tool-certification-rejected.log").write_text(
+            body, encoding="utf-8"
+        )
     except Exception as exc:  # noqa: BLE001 - the error message still names each tool and its reason
-        print(f"runtime validation: rejected certification not kept: {type(exc).__name__}", flush=True)
+        print(
+            f"runtime validation: rejected certification not kept: {type(exc).__name__}",
+            flush=True,
+        )
 
 
 class _GeneratedWorldActionAdapter:
@@ -752,34 +1492,105 @@ class _GeneratedWorldActionAdapter:
         self.world.revert(self.baseline)
 
 
+def _baseline_world_digest(world) -> str:
+    """Fingerprint business-world state while ignoring harness-owned ``_alk_*`` tables."""
+    try:
+        return world_state_digest(world, source_only=True)
+    except TypeError:
+        return world_state_digest(world)
+
+
+def _readiness_probe_timeout_and_headers(
+    job, contract, interface
+) -> tuple[float, dict[str, str] | None]:
+    """Compute HTTP readiness deadline and adapter turn-timeout headroom.
+
+    For ``interface.kind == "command"`` targets (subprocess / Streamlit bridges),
+    bound readiness probes to at most 240s with a 30s adapter headroom header
+    (``X-ALK-Turn-Timeout``) so interactive prompts or hanging CLIs surface
+    their partial stdout/stderr quickly and enter ``runtime_repair``.
+    """
+    from .chat_call_runner import (
+        _chat_target_timeout_seconds,
+        agent_chat_timeout_seconds,
+    )
+
+    target_timeout = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(
+        has_surface=bool(contract.environment_needs)
+    )
+    if interface is not None and interface.kind == "command":
+        probe_timeout = min(target_timeout, 240.0)
+        adapter_timeout = max(10.0, probe_timeout - 30.0)
+        return probe_timeout, {"X-ALK-Turn-Timeout": f"{adapter_timeout:g}"}
+    return target_timeout, None
+
+
+def _readiness_probe_opening_message(contract) -> str:
+    """Choose a bounded readiness probe prompt for non-conversational CUA agents.
+
+    Bare ``"Hello"`` works for conversational chat assistants, but task-execution
+    browser/desktop CUA harnesses whose system prompt requires acting on a screen
+    or lab will loop exploring the interface until their turn budget is exhausted
+    when given no bounded instruction.
+    """
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", ()) or ())
+    }
+    if not getattr(contract, "conversational", True) and needs & {"browser", "desktop"}:
+        return (
+            "Readiness check: inspect the current screen or page once, do not move "
+            "or modify any items, and reply briefly confirming what you see."
+        )
+    return "Hello"
+
+
 async def _probe_runtime_readiness(
-    *, job, source, authoring, manifest, contract, provider, runtime, factory,
-    work, values, redactions, compare_baseline=True,
+    *,
+    job,
+    source,
+    authoring,
+    manifest,
+    contract,
+    provider,
+    runtime,
+    factory,
+    work,
+    values,
+    redactions,
+    compare_baseline=True,
 ):
-    from .chat_call_runner import _tools, _chat_target_timeout_seconds, agent_chat_timeout_seconds
+    from .chat_call_runner import _tools
     from .chat_readiness import probe_chat_ingress
     from .process_runtime import ProcessRuntimeError
 
     interface = contract.runtime.interface if contract.runtime else None
     endpoint = runtime.endpoints.get("target_http")
-    if interface is None or interface.kind not in {"http", "callable", "command"} or endpoint is None:
+    if (
+        interface is None
+        or interface.kind not in {"http", "callable", "command", "mcp"}
+        or endpoint is None
+    ):
         raise RuntimeValidationError(
             "runtime", "generated_runtime_plan_invalid: unsupported chat ingress"
         )
     baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-    baseline_digest = world_state_digest(baseline) if compare_baseline else None
+    baseline_digest = _baseline_world_digest(baseline) if compare_baseline else None
     receipt = {
         "status": "failed",
         "candidate_hash": _generic_candidate_hash(source, authoring),
         "bundle_digest": manifest.digest,
         "reset": "failed",
     }
+    probe_timeout, probe_headers = _readiness_probe_timeout_and_headers(
+        job, contract, interface
+    )
     try:
         try:
             await probe_chat_ingress(
                 interface=interface,
                 endpoint=endpoint.address,
-                opening_message="Hello",
+                opening_message=_readiness_probe_opening_message(contract),
                 authoring=authoring,
                 candidate_hash=receipt["candidate_hash"],
                 bundle_digest=manifest.digest,
@@ -787,27 +1598,43 @@ async def _probe_runtime_readiness(
                 redaction_values=redactions,
                 local_auth_values=getattr(runtime, "_local_auth_values", None),
                 tools=_tools(contract) if interface.include_tools else (),
-                timeout=agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(),
+                timeout=probe_timeout,
+                job=job,
+                runtime=runtime,
+                **({"headers": probe_headers} if probe_headers else {}),
             )
-        finally:
+        except BaseException:
             try:
                 await provider.reset(runtime, work_directory=work)
-                if compare_baseline:
-                    restored = await factory.create(runtime, rng=random.Random(job.seed or 0))
-                    if world_state_digest(restored) != baseline_digest:
-                        raise RuntimeValidationError(
-                            "environment", "Readiness reset did not restore the baseline"
-                        )
-            except RuntimeValidationError:
-                raise
-            except Exception as exc:
-                raise RuntimeValidationError(
-                    "environment",
-                    f"Readiness reset failed: {exc}",
-                    diagnostics=tuple(getattr(exc, "diagnostics", ())),
-                    cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                ) from exc
-            receipt["reset"] = "equivalent" if compare_baseline else "restarted"
+            except Exception as exc:  # noqa: BLE001 - the probe's failure is the one reported
+                print(
+                    f"runtime validation: readiness cleanup reset failed: {type(exc).__name__}",
+                    flush=True,
+                )
+            raise
+        try:
+            await provider.reset(runtime, work_directory=work)
+            if compare_baseline:
+                restored = await factory.create(
+                    runtime, rng=random.Random(job.seed or 0)
+                )
+                restored_digest = _baseline_world_digest(restored)
+                if restored_digest != baseline_digest:
+                    raise RuntimeValidationError(
+                        "environment",
+                        f"Readiness reset did not restore the baseline "
+                        f"(baseline={baseline_digest}, restored={restored_digest})",
+                    )
+        except RuntimeValidationError:
+            raise
+        except Exception as exc:
+            raise RuntimeValidationError(
+                "environment",
+                f"Readiness reset failed: {exc}",
+                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+            ) from exc
+        receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
     finally:
         path = authoring / "generic-harness" / "runtime-readiness.json"
@@ -815,20 +1642,25 @@ async def _probe_runtime_readiness(
         path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
-def _prepare_runtime_work(job, work: Path, secrets_path: Path, *, local_runtime: bool) -> Path:
+def _prepare_runtime_work(
+    job, work: Path, secrets_path: Path, *, local_runtime: bool
+) -> Path:
     """Lay out a disposable runtime workspace: the job's sizes and a private copy of the secrets."""
     runtime = getattr(job, "runtime", None)
-    (work / "job.json").write_text(
-        json.dumps(
-            {
-                "job_id": getattr(job, "job_id", ""),
-                "runtime": {
-                    "cpu_units": getattr(runtime, "cpu_units", 1),
-                    "memory_mb": getattr(runtime, "memory_mb", 512),
-                }
-            }
-        )
-    )
+    metadata = getattr(job, "metadata", None)
+    security = getattr(job, "security", None)
+    payload: dict[str, Any] = {
+        "job_id": getattr(job, "job_id", ""),
+        "runtime": {
+            "cpu_units": getattr(runtime, "cpu_units", 1),
+            "memory_mb": getattr(runtime, "memory_mb", 512),
+        },
+    }
+    if isinstance(metadata, Mapping) and metadata:
+        payload["metadata"] = dict(metadata)
+    if security is not None and hasattr(security, "model_dump"):
+        payload["security"] = security.model_dump(mode="json")
+    (work / "job.json").write_text(json.dumps(payload), encoding="utf-8")
     if local_runtime:
         # Child processes drop to svc-* identities. They need search permission on the
         # disposable workspace parent in order to reach their individually chowned trees;
@@ -840,18 +1672,24 @@ def _prepare_runtime_work(job, work: Path, secrets_path: Path, *, local_runtime:
     return secrets
 
 
-def _runtime_provider(job, secrets: Path, authoring: Path, *, local_runtime: bool, generic: bool):
+def _runtime_provider(
+    job, secrets: Path, authoring: Path, *, local_runtime: bool, generic: bool
+):
     """The process runtime provider validation starts the bundle with."""
     capabilities = None if local_runtime else outbound.load_capabilities(unlink=False)
     transport = outbound.RequestsTransport()
     return process_runtime.ProcessRuntimeProvider(
+        check_host_engine_binaries=local_runtime,
         secrets_path=secrets,
         secret_purpose_map=hosted_entrypoint.job_secret_purposes(job),
         # A local parity run shares the host/container process namespace and must resolve
         # the same unprivileged identities installed in its image. A hosted sandbox runs
         # each declared user only when the platform granted per-user isolation.
         **(
-            {"user_resolver": process_runtime.default_user_resolver, "require_declared_user": False}
+            {
+                "user_resolver": process_runtime.default_user_resolver,
+                "require_declared_user": False,
+            }
             if local_runtime and os.environ.get("ALK_FIXED_SANDBOX_USER") != "1"
             else process_runtime.hosted_user_resolution()
         ),
@@ -862,10 +1700,28 @@ def _runtime_provider(job, secrets: Path, authoring: Path, *, local_runtime: boo
                 capabilities, transport, port=port, expires_in_seconds=ttl
             )
         ),
-        provider_attempt_id=(capabilities.attempt_id if capabilities is not None else None),
-        provider_expires_at=(capabilities.expires_at if capabilities is not None else None),
+        provider_attempt_id=(
+            capabilities.attempt_id if capabilities is not None else None
+        ),
+        provider_expires_at=(
+            capabilities.expires_at if capabilities is not None else None
+        ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
+        runtime_validation=True,
     )
+
+
+class ValidationOutcome(int):
+    """Scenario count returned by ``validate_once`` together with the live ``drivable`` map."""
+
+    drivable: dict[str, str | None] | None
+
+    def __new__(
+        cls, count: int, drivable: dict[str, str | None] | None = None
+    ) -> ValidationOutcome:
+        instance = super().__new__(cls, count)
+        instance.drivable = drivable
+        return instance
 
 
 async def validate_once(
@@ -876,21 +1732,24 @@ async def validate_once(
     secrets_path=Path("/run/futureagi/secrets.json"),
     local_runtime: bool = False,
     reuse_invariants_only: bool = False,
+    skip_invariants: bool = False,
+    warn_on_source_invariants: bool = False,
+    invariant_warnings: list[str] | None = None,
     review=None,
     readiness_only: bool = False,
-) -> int:
+) -> ValidationOutcome:
     from .bundle_author_v2 import author_bundle_v2
     from .compose_integration import enabled as compose_enabled
     from .hosted_compose_bootstrap import initialize_hosted_compose
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind
+    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
     from .source_data_invariants import author_invariants, check_invariants
-    from .tool_certification import ToolAvailability, certify_tool_inventory
+    from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
     if not local_runtime:
@@ -915,15 +1774,19 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = _provider_owns_tool_execution(job)
+    provider_owned_tools = provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
     )
     if readiness_only and not generic:
-        raise RuntimeValidationError("runtime", "Early readiness requires the generic runtime")
+        raise RuntimeValidationError(
+            "runtime", "Early readiness requires the generic runtime"
+        )
     if readiness_only:
-        (authoring / "generic-harness" / "runtime-readiness.json").unlink(missing_ok=True)
+        (authoring / "generic-harness" / "runtime-readiness.json").unlink(
+            missing_ok=True
+        )
     if generic:
         from .certification import CheckStatus, GenericHarnessArtifactStore
 
@@ -939,6 +1802,33 @@ async def validate_once(
             missing_ok=True
         )
         (authoring / "runtime-validation.json").unlink(missing_ok=True)
+        if not external_provider and (authoring / "contract.json").is_file():
+            from .runtime_repair import detect_unsupported_chat_ingress
+
+            try:
+                saved_contract = AgentContract.model_validate_json(
+                    (authoring / "contract.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                logger.debug(
+                    "skipping early repl ingress check for unreadable contract",
+                    exc_info=True,
+                )
+                saved_contract = None
+            if saved_contract is not None:
+                unsupported_refusal = detect_unsupported_chat_ingress(
+                    source, saved_contract
+                )
+                if unsupported_refusal is not None:
+                    raise _unsupported_chat_ingress_error(unsupported_refusal)
+                # Primary hosted refusal site: runs before author_bundle_v2, compose compilation,
+                # resolve_environment_plan, and any container provisioning (covering --await-harness,
+                # --certify-only, and full validate_and_repair builds).
+                voice_error = check_unsupported_voice_transport(
+                    source, saved_contract, job
+                )
+                if voice_error is not None:
+                    raise voice_error
 
     # The real execution consumes its credential file. Validation gets a private copy,
     # with the same purpose map, so it cannot destroy the execution handoff.
@@ -958,7 +1848,9 @@ async def validate_once(
         prefix="runtime-validation-", dir=temporary_parent
     ) as root:
         work = Path(root)
-        secrets = _prepare_runtime_work(job, work, secrets_path, local_runtime=local_runtime)
+        secrets = _prepare_runtime_work(
+            job, work, secrets_path, local_runtime=local_runtime
+        )
         redaction_values = json.loads(secrets.read_text())
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
@@ -975,6 +1867,8 @@ async def validate_once(
         provider = _runtime_provider(
             job, secrets, authoring, local_runtime=local_runtime, generic=generic
         )
+        if hasattr(provider, "clear_blocked_egress_hosts"):
+            provider.clear_blocked_egress_hosts()
         # Parallel runtime instances inside the one sandbox, each with its own ports and databases.
         # One setting for a build's validation and a Validate's proof (`live_proof.prove_concurrency`).
         requested_lanes = live_proof.prove_concurrency()
@@ -987,6 +1881,8 @@ async def validate_once(
         )
         started = time.monotonic()
         phase = "runtime"
+        world_hosts: tuple[str, ...] = ()
+        egress_sensitive = False
         try:
             bundle = work / "bundle"
             if not readiness_only:
@@ -1014,15 +1910,31 @@ async def validate_once(
                 manifest,
                 parallelism=validation_parallelism,
                 secret_refs=job_secret_purposes(job),
-                allow_compose=(local_runtime and compose_enabled()) or broker_socket is not None,
+                allow_compose=(local_runtime and compose_enabled())
+                or broker_socket is not None,
             )
             from .bundle_v2 import RuntimeKindV2
+
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
                 from .compose_integration import validate_native
-                return await validate_native(job=job, source=source, authoring=authoring,
-                    bundle=bundle, manifest=manifest, work=work, values=target_secret_values,
-                    redactions=redaction_values, executor=executor, readiness_only=readiness_only)
 
+                egress_sensitive = True
+                return ValidationOutcome(
+                    await validate_native(
+                        job=job,
+                        source=source,
+                        authoring=authoring,
+                        bundle=bundle,
+                        manifest=manifest,
+                        work=work,
+                        values=target_secret_values,
+                        redactions=redaction_values,
+                        executor=executor,
+                        readiness_only=readiness_only,
+                    )
+                )
+
+            egress_sensitive = True
             runtimes = await provider.provision(
                 manifest,
                 source=source,
@@ -1030,17 +1942,28 @@ async def validate_once(
                 work_directory=work,
                 instances=validation_parallelism,
             )
+            world_hosts = tuple(
+                dict.fromkeys(
+                    host
+                    for item in runtimes
+                    for host in runtime_endpoint_hosts(item)
+                )
+            )
+            egress_sensitive = False
             if review is not None:
                 # Only the source data review, against this world, while scenarios are written.
                 await provider.reset(runtimes[0], work_directory=work)
                 surface_lookup = getattr(provider, "world_surface", None)
                 world = await ProcessWorldFactory(
-                    work, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
-                ).create(
-                    runtimes[0], rng=random.Random(job.seed or 0)
-                )
+                    work,
+                    **(
+                        {"surface_lookup": surface_lookup}
+                        if surface_lookup is not None
+                        else {}
+                    ),
+                ).create(runtimes[0], rng=random.Random(job.seed or 0))
                 await review(world.read_only(), runtimes[0].endpoints)
-                return 0
+                return ValidationOutcome(0)
             # From here onward the generated build/start plan has succeeded. Failures belong to
             # the generated world, tool boundary, or scenarios rather than runtime discovery.
             phase = "environment"
@@ -1049,20 +1972,16 @@ async def validate_once(
             world_isolation = None
             if generic:
                 from .action_certification import certify_actions
-                from .bundle_author_v2 import _runtime_component
-                from .source_folder import contract_folder
 
                 contract = AgentContract.model_validate_json(
                     (bundle / "contract.json").read_text(encoding="utf-8")
                 )
-                folder = contract_folder(contract)
+
                 tool_report = certify_tool_inventory(
                     contract,
                     bundle,
                     external_provider=provider_owned_tools,
-                    # What the agent's install can import: its folder, or the project above
-                    # it, shared code included. A tool outside that is not this agent's.
-                    source=_runtime_component(source.resolve(), folder) if folder else source,
+                    source=certification_source(contract, source),
                 )
                 rejected = {
                     item.tool: item.reason
@@ -1085,12 +2004,19 @@ async def validate_once(
                     )
                     # The contract it was certified from, with each tool's reason, kept among the process logs the
                     # platform stores with a failed attempt's diagnostics.
-                    keep_rejected_certification(authoring / "generic-harness" / "process-logs", contract, rejected)
+                    keep_rejected_certification(
+                        authoring / "generic-harness" / "process-logs",
+                        contract,
+                        rejected,
+                    )
                     # Each tool with its reason, in the message the platform keeps: the diagnostics alone are not stored.
                     raise RuntimeValidationError(
                         "environment",
                         "Tool contract certification rejected: "
-                        + "; ".join(f"{name} ({rejected[name][:200]})" for name in sorted(rejected))[:2000],
+                        + "; ".join(
+                            f"{name} ({rejected[name][:200]})"
+                            for name in sorted(rejected)
+                        )[:2000],
                         diagnostics=diagnostics,
                     )
                 source_model = GenericHarnessArtifactStore(
@@ -1117,19 +2043,37 @@ async def validate_once(
                 world_isolation = _world_isolation_status(build_output)
             surface_lookup = getattr(provider, "world_surface", None)
             factory = ProcessWorldFactory(
-                work, bundle, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
+                work,
+                bundle,
+                **(
+                    {"surface_lookup": surface_lookup}
+                    if surface_lookup is not None
+                    else {}
+                ),
             )
             runtime = runtimes[0]
             if readiness_only:
+                clear_runtime_proxy_blocked_hosts(runtime)
+                egress_sensitive = True
                 await _probe_runtime_readiness(
-                    job=job, source=source, authoring=authoring, manifest=manifest,
-                    contract=contract, provider=provider, runtime=runtime, factory=factory,
-                    work=work, values=target_secret_values, redactions=redaction_values,
+                    job=job,
+                    source=source,
+                    authoring=authoring,
+                    manifest=manifest,
+                    contract=contract,
+                    provider=provider,
+                    runtime=runtime,
+                    factory=factory,
+                    work=work,
+                    values=target_secret_values,
+                    redactions=redaction_values,
                 )
+                egress_sensitive = False
                 return 0
             lanes = len(runtimes) or 1
             phase = "scenarios"
-            scenarios = await asyncio.to_thread(load_scenarios, bundle)
+            # Loading must not run uploaded module bodies in this credential-bearing controller.
+            scenarios = await asyncio.to_thread(load_scenarios, bundle, defer_execution=True)
             if len(scenarios) != job.scenario_count:
                 raise RuntimeValidationError(
                     phase, "Runtime scenario count differs from the requested count"
@@ -1148,6 +2092,17 @@ async def validate_once(
 
             baseline_state_digest: str | None = None
             cleared: list = []
+            collected_invariant_warnings: list[str] = []
+            warned_scenario_ids: set[int] = set()
+            input_files_updated = False
+
+            def record_invariant_warning(detail: str) -> str:
+                redacted = outbound.redact_outbound_text(
+                    detail, extra_secret_values=secret_values
+                )
+                if redacted not in collected_invariant_warnings:
+                    collected_invariant_warnings.append(redacted)
+                return redacted
 
             # A failure under an in-place reset is re-checked once against a full restart.
             in_place = os.environ.get("ALK_VALIDATION_RESET_IN_PLACE", "1") != "0"
@@ -1182,9 +2137,16 @@ async def validate_once(
             async def check_setup(scenario, invariants, against=None):
                 try:
                     await check_setup_once(scenario, invariants, against, in_place)
-                except Exception:
+                except Exception as exc:
                     if not in_place:
                         raise
+                    why = outbound.redact_outbound_text(
+                        f"{type(exc).__name__}: {exc}"
+                    ).splitlines()[0][:300]
+                    print(
+                        f"runtime validation: in-place check failed, retrying with a full restart: {why}",
+                        flush=True,
+                    )
                     await check_setup_once(scenario, invariants, against, False)
 
             from .local_certified_runtime import LocalCertifiedSink
@@ -1193,8 +2155,15 @@ async def validate_once(
                 authoring / "generic-harness" / "phase-observations"
             )
 
-            async def check_setup_once(scenario, invariants, against, keep_processes):
-                nonlocal baseline_state_digest
+            async def check_setup_once(
+                scenario,
+                invariants,
+                against,
+                keep_processes,
+                *,
+                require_ready: bool = False,
+            ):
+                nonlocal baseline_state_digest, input_files_updated
                 if isinstance(against, str):
                     against = await provider.clone_world_database(runtime, against)
                 else:
@@ -1202,9 +2171,35 @@ async def validate_once(
                     await provider.reset(
                         against, work_directory=work, keep_processes=keep_processes
                     )
+                    if require_ready:
+                        runtime_state = getattr(against, "state", None)
+                        if (
+                            runtime_state is not None
+                            and runtime_state != process_runtime.RuntimeState.READY
+                        ):
+                            from .diagnostics import HarnessDiagnostic
+                            from .job import HarnessStage
+
+                            state_label = getattr(runtime_state, "value", runtime_state)
+                            detail = (
+                                f"{scenario.scenario_key}: agent did not become healthy "
+                                f"after restart (state={state_label})"
+                            )
+                            raise RuntimeValidationError(
+                                "runtime",
+                                detail,
+                                diagnostics=(
+                                    HarnessDiagnostic.create(
+                                        stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                        component="runtime_validation",
+                                        code="process_dependency_timeout",
+                                        message=detail,
+                                    ),
+                                ),
+                            )
                 world = await factory.create(against, rng=random.Random(job.seed or 0))
                 if generic and not external_provider:
-                    current_digest = world_state_digest(world)
+                    current_digest = _baseline_world_digest(world)
                     if baseline_state_digest is None:
                         baseline_state_digest = current_digest
                     elif current_digest != baseline_state_digest:
@@ -1217,15 +2212,39 @@ async def validate_once(
                     ("ready", scenario.ready, world.read_only(), 15.0),
                 ):
                     result = await _run_phase(
-                        fn, target, timeout=timeout, phase=name, executor=executor,
+                        fn,
+                        target,
+                        timeout=timeout,
+                        phase=name,
+                        executor=executor,
                         audit_log=phase_sink.log,
-                        audit_context={"scenario_key": scenario.scenario_key, "world_index": against.world_index, "stage": "validation"},
+                        audit_context={
+                            "scenario_key": scenario.scenario_key,
+                            "world_index": against.world_index,
+                            "stage": "validation",
+                        },
                     )
                     if result.failure:
                         raise RuntimeValidationError(
                             phase, f"{scenario.scenario_key}: {name}: {result.failure}"
                         )
                     if name == "setup":
+                        source_key = (
+                            getattr(scenario, "source_scenario_key", None)
+                            or scenario.scenario_key
+                        )
+                        proven_files = await asyncio.to_thread(
+                            record_proven_input_files,
+                            authoring / "scenarios" / source_key / "scenario.json",
+                            world,
+                            bundle_doc_path=bundle
+                            / "scenarios"
+                            / source_key
+                            / "scenario.json",
+                            scenario_key=scenario.scenario_key,
+                        )
+                        if proven_files:
+                            input_files_updated = True
                         try:
                             await check_invariants(
                                 world.read_only(),
@@ -1234,13 +2253,21 @@ async def validate_once(
                             )
                         except Exception as exc:
                             detail = f"{scenario.scenario_key}: source data: {exc}"
-                            raise RuntimeValidationError(
-                                phase,
-                                detail,
-                                diagnostics=_invariants_violated(detail)
-                                if reuse_invariants_only and isinstance(exc, ValueError)
-                                else (),
-                            ) from exc
+                            if warn_on_source_invariants and isinstance(exc, ValueError):
+                                warned_scenario_ids.add(id(scenario))
+                                redacted = record_invariant_warning(detail)
+                                print(
+                                    f"runtime validation: warning: {redacted}",
+                                    flush=True,
+                                )
+                            else:
+                                raise RuntimeValidationError(
+                                    phase,
+                                    detail,
+                                    diagnostics=_invariants_violated(detail)
+                                    if reuse_invariants_only and isinstance(exc, ValueError)
+                                    else (),
+                                ) from exc
                     if name == "ready":
                         verdict = _classify_ready(result.value)
                         if verdict.broken or not verdict.held:
@@ -1248,6 +2275,11 @@ async def validate_once(
                                 phase,
                                 f"{scenario.scenario_key}: ready precondition did not hold",
                             )
+
+            async def restart_for_agent_call(scenario) -> None:
+                # The agent is called next: use a full restart so its DB pool never holds
+                # terminated backends, and fail fast if the restarted runtime stays unhealthy.
+                await check_setup_once(scenario, [], None, False, require_ready=True)
 
             print(
                 f"runtime validation: {len(scenarios)} scenarios across {lanes} lane"
@@ -1283,6 +2315,7 @@ async def validate_once(
                         job=job,
                         authoring=authoring,
                         manifest=manifest,
+                        source=source,
                         count=len(scenarios),
                         external_provider=True,
                         tool_report=tool_report,
@@ -1292,21 +2325,24 @@ async def validate_once(
                         chat_ingress=CheckStatus.NOT_APPLICABLE,
                     )
                     _freeze_certified_bundle(bundle, authoring)
-                return len(scenarios)
+                return ValidationOutcome(len(scenarios))
             if generic:
                 from .chat_call_runner import (
                     _scenario_document,
                     _with_scenario_edits,
                     _tools,
-                    _chat_target_timeout_seconds,
-                    agent_chat_timeout_seconds,
                 )
                 from .chat_readiness import probe_chat_ingress, probe_chat_workflow
 
                 chat_ingress = CheckStatus.NOT_APPLICABLE
                 interface = contract.runtime.interface if contract.runtime else None
                 if contract.modality != "voice":
-                    if interface is None or interface.kind not in {"http", "callable", "command"}:
+                    if interface is None or interface.kind not in {
+                        "http",
+                        "callable",
+                        "command",
+                        "mcp",
+                    }:
                         raise RuntimeValidationError(
                             "runtime",
                             "generated_runtime_plan_invalid: unsupported chat ingress",
@@ -1316,33 +2352,91 @@ async def validate_once(
                             "environment",
                             "Chat readiness requires a representative scenario",
                         )
-                    representative = _representative_chat_scenario(scenarios, bundle)
-                    await check_setup(representative, [])
+                    candidates = _representative_chat_candidates(scenarios, bundle)
+                    representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
                         raise RuntimeValidationError(
                             "runtime",
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
-                    source_key = (
-                        getattr(representative, "source_scenario_key", None)
-                        or representative.scenario_key
-                    )
-                    document = _with_scenario_edits(
-                        _scenario_document(bundle, source_key), job.metadata, source_key
-                    )
+                    egress_sensitive = True
                     if getattr(representative, "requires_tool_evidence", False):
-                        await probe_chat_workflow(
-                            job=job, source=source, bundle=bundle, authoring=authoring,
-                            work_directory=work, runtime=runtime, scenario=representative,
-                            candidate_hash=_generic_candidate_hash(source, authoring),
-                            bundle_digest=manifest.digest,
-                            secret_values=target_secret_values,
-                            redaction_values=redaction_values,
-                            evidence_seam=manifest.runtime.evidence_seam,
-                        )
+                        probe_order = list(candidates[:2])
+                        if len(candidates) > 2 and candidates[-1] not in probe_order:
+                            probe_order.append(candidates[-1])
+                        last_workflow_exc: Exception | None = None
+                        for candidate in probe_order:
+                            representative = candidate
+                            await restart_for_agent_call(representative)
+                            clear_runtime_proxy_blocked_hosts(runtime)
+                            try:
+                                await probe_chat_workflow(
+                                    job=job,
+                                    source=source,
+                                    bundle=bundle,
+                                    authoring=authoring,
+                                    work_directory=work,
+                                    runtime=runtime,
+                                    scenario=representative,
+                                    candidate_hash=_generic_candidate_hash(
+                                        source, authoring
+                                    ),
+                                    bundle_digest=manifest.digest,
+                                    secret_values=target_secret_values,
+                                    redaction_values=redaction_values,
+                                    evidence_seam=manifest.runtime.evidence_seam,
+                                )
+                                last_workflow_exc = None
+                                break
+                            except RuntimeValidationError as exc:
+                                last_workflow_exc = exc
+                                diag_codes = {
+                                    getattr(d, "code", "")
+                                    for d in (exc.diagnostics or ())
+                                }
+                                # One prompt answered without tools is the agent's
+                                # choice; every candidate doing so is the failure.
+                                # Binding and tool_events errors share the code and
+                                # fail fast instead of masking their diagnostic.
+                                retryable_candidate = bool(
+                                    diag_codes
+                                    & {
+                                        "chat_ingress_timeout",
+                                        "chat_ingress_failed",
+                                        "chat_target_failed",
+                                    }
+                                ) or exc.retryable_probe_candidate
+                                if (
+                                    not retryable_candidate
+                                    or candidate is probe_order[-1]
+                                ):
+                                    raise
+                                logger.warning(
+                                    "seal chat workflow probe failed on %s (%s); trying next representative scenario",
+                                    representative.scenario_key,
+                                    ", ".join(sorted(diag_codes)) or type(exc).__name__,
+                                )
+                        if last_workflow_exc is not None:
+                            raise last_workflow_exc
                     else:
+                        await restart_for_agent_call(representative)
+                        clear_runtime_proxy_blocked_hosts(runtime)
+                        source_key = (
+                            getattr(representative, "source_scenario_key", None)
+                            or representative.scenario_key
+                        )
+                        document = _with_scenario_edits(
+                            _scenario_document(bundle, source_key),
+                            job.metadata,
+                            source_key,
+                        )
                         since = time.time()
+                        probe_timeout, probe_headers = (
+                            _readiness_probe_timeout_and_headers(
+                                job, contract, interface
+                            )
+                        )
                         await probe_chat_ingress(
                             interface=interface,
                             endpoint=endpoint.address,
@@ -1353,16 +2447,23 @@ async def validate_once(
                             bundle_digest=manifest.digest,
                             secret_values=target_secret_values,
                             redaction_values=redaction_values,
-                            local_auth_values=getattr(runtime, "_local_auth_values", None),
+                            local_auth_values=getattr(
+                                runtime, "_local_auth_values", None
+                            ),
                             tools=_tools(contract) if interface.include_tools else (),
                             scenario_id=representative.scenario_id,
-                            timeout=agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds(),
+                            timeout=probe_timeout,
+                            job=job,
+                            runtime=runtime,
+                            **({"headers": probe_headers} if probe_headers else {}),
                         )
                         # A test message can call tools too; then ask for the rest.
                         try:
                             called = call_runner.collect_file_tool_calls(runtime)
                         except Exception as unread:  # noqa: BLE001 - no trace, nothing observed
-                            logger.warning("agent's tool trace not read: %s", type(unread).__name__)
+                            logger.warning(
+                                "agent's tool trace not read: %s", type(unread).__name__
+                            )
                             logger.debug("the failure in full", exc_info=True)
                             called = ()
                         tool_routing.record_tool_routing(
@@ -1374,6 +2475,7 @@ async def validate_once(
                             reported=called,
                             bundle=bundle,
                         )
+                    egress_sensitive = False
                     # Whichever conversation qualified the agent, each tool it did not show is asked once.
                     await tool_routing.request_uncovered_tools(
                         interface=interface,
@@ -1392,25 +2494,39 @@ async def validate_once(
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-            print("runtime validation: reviewing source data invariants", flush=True)
-            invariants[:] = await author_invariants(
-                source,
-                authoring,
-                baseline.read_only(),
-                endpoints=runtime.endpoints,
-                reuse_only=reuse_invariants_only,
-            )
-            # Review probes may have effects; none belongs in the test baseline.
-            await provider.reset(runtime, work_directory=work)
-            baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
+            if skip_invariants:
+                print(
+                    "source-data invariants: skipped for an uploaded bundle "
+                    "(seed is digest-verified)",
+                    flush=True,
+                )
+                invariants[:] = []
+            else:
+                print("runtime validation: reviewing source data invariants", flush=True)
+                invariants[:] = await author_invariants(
+                    source,
+                    authoring,
+                    baseline.read_only(),
+                    endpoints=runtime.endpoints,
+                    reuse_only=reuse_invariants_only,
+                    allow_empty_on_reuse=warn_on_source_invariants,
+                )
+                # Review probes may have effects; none belongs in the test baseline.
+                await provider.reset(runtime, work_directory=work)
+                baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
             try:
                 await check_invariants(baseline.read_only(), invariants)
             except ValueError as exc:
-                if not reuse_invariants_only:
+                if warn_on_source_invariants:
+                    detail = f"baseline: {exc}"
+                    redacted = record_invariant_warning(detail)
+                    print(f"runtime validation: warning: {redacted}", flush=True)
+                elif not reuse_invariants_only:
                     raise
-                raise RuntimeValidationError(
-                    phase, str(exc), diagnostics=_invariants_violated(str(exc))
-                ) from exc
+                else:
+                    raise RuntimeValidationError(
+                        phase, str(exc), diagnostics=_invariants_violated(str(exc))
+                    ) from exc
             if generic:
                 from .action_certification import certify_actions
 
@@ -1460,7 +2576,7 @@ async def validate_once(
             if generic:
                 # A scenario that already passed against this exact baseline, bundle and
                 # invariants passes again, so a repair re-checks only what failed or changed.
-                baseline_state_digest = world_state_digest(baseline)
+                baseline_state_digest = _baseline_world_digest(baseline)
                 passed_path = authoring / "generic-harness" / "setup-checks-passed.json"
                 passed = (
                     set(json.loads(passed_path.read_text(encoding="utf-8")))
@@ -1478,7 +2594,11 @@ async def validate_once(
                 await check_setups(invariants, pending)
             finally:
                 if generic:
-                    passed.update(key_of[id(item)] for item in cleared)
+                    passed.update(
+                        key_of[id(item)]
+                        for item in cleared
+                        if id(item) not in warned_scenario_ids
+                    )
                     passed_path.write_text(
                         json.dumps(sorted(passed)) + "\n", encoding="utf-8"
                     )
@@ -1505,13 +2625,18 @@ async def validate_once(
                         seed=job.seed or 0,
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
-                    why = outbound.redact_outbound_text(f"{type(exc).__name__}: {exc}").splitlines()[0][:300]
+                    why = outbound.redact_outbound_text(
+                        f"{type(exc).__name__}: {exc}"
+                    ).splitlines()[0][:300]
                     print(f"runtime validation: live proofs not run: {why}", flush=True)
                     # No case was played: those whose steps only the live runtime could run are not proved.
                     from .proofs import proof_key
                     from .scenario_tools import load_scenarios
 
-                    live_proof.write_unplayed(authoring, {proof_key(one): why for one in load_scenarios(authoring)})
+                    live_proof.write_unplayed(
+                        authoring,
+                        {proof_key(one): why for one in load_scenarios(authoring)},
+                    )
             if generic:
                 await provider.reset(runtime, work_directory=work)
                 reset_world = await factory.create(
@@ -1519,16 +2644,46 @@ async def validate_once(
                 )
                 if (
                     baseline_state_digest is None
-                    or world_state_digest(reset_world) != baseline_state_digest
+                    or _baseline_world_digest(reset_world) != baseline_state_digest
                 ):
                     raise RuntimeValidationError(
                         "environment",
                         "Final reset did not restore the certified baseline",
                     )
+                (
+                    rl_eligible,
+                    rl_blocked_reason,
+                    surface_soft_problems,
+                ) = await _certify_surface(
+                    job=job,
+                    authoring=authoring,
+                    bundle=bundle,
+                    manifest=manifest,
+                    contract=contract,
+                    provider=provider,
+                    runtime=runtime,
+                    factory=factory,
+                    work=work,
+                    seed=job.seed or 0,
+                )
+                cert_artifact = authoring / "generic-harness" / "cua-certification.json"
+                meta_updates: dict[str, Any] = {}
+                if cert_artifact.is_file():
+                    shutil.copyfile(cert_artifact, bundle / "cua-certification.json")
+                if not rl_eligible:
+                    meta_updates["rl_eligible"] = False
+                    if rl_blocked_reason:
+                        meta_updates["rl_blocked_reason"] = rl_blocked_reason
+                if input_files_updated or cert_artifact.is_file() or meta_updates:
+                    manifest = _reseal_bundle_manifest(
+                        bundle, metadata_updates=meta_updates
+                    )
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
+                    source=source,
+                    stubbed_stdio_mcp=getattr(provider, "stubbed_stdio_mcp", False),
                     count=len(scenarios),
                     external_provider=False,
                     tool_report=tool_report,
@@ -1536,6 +2691,11 @@ async def validate_once(
                     reset_equivalence=CheckStatus.PASSED,
                     world_isolation=world_isolation,
                     chat_ingress=chat_ingress,
+                    invariants_skipped=skip_invariants,
+                    source_invariants_warnings=tuple(collected_invariant_warnings),
+                    source_invariants_skipped=bool(
+                        warn_on_source_invariants and not invariants
+                    ),
                 )
                 # Freeze the exact bytes that passed the real runtime checks.  Recompiling from
                 # the authoring archive in the execution sandbox can otherwise drift on inputs
@@ -1543,7 +2703,33 @@ async def validate_once(
                 # artifacts are one example).  The consumer re-verifies the certificate and all
                 # authoring fingerprints before accepting this directory.
                 _freeze_certified_bundle(bundle, authoring)
-            return len(scenarios)
+                if surface_soft_problems:
+                    raise RuntimeValidationError(
+                        _cua_certification_repair_phase(surface_soft_problems),
+                        "; ".join(
+                            f"{p.code}: {p.detail}" for p in surface_soft_problems
+                        ),
+                        severity="soft",
+                        soft_problems=surface_soft_problems,
+                    )
+            if invariant_warnings is not None:
+                for warning in sorted(collected_invariant_warnings):
+                    if warning not in invariant_warnings:
+                        invariant_warnings.append(warning)
+            drivable: dict[str, str | None] | None = None
+            if generic:
+                from .tool_certification import drivable_tools
+
+                try:
+                    drivable = drivable_tools(contract, tool_report, runtime.endpoints)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not compute drivable tools for rl-serve.json: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    drivable = None
+            return ValidationOutcome(len(scenarios), drivable)
         except RuntimeValidationError as exc:
             validation_error = RuntimeValidationError(
                 exc.phase,
@@ -1552,8 +2738,12 @@ async def validate_once(
                 ),
                 diagnostics=exc.diagnostics,
                 cause=exc.cause,
+                failure=exc.failure,
+                severity=exc.severity,
+                soft_problems=exc.soft_problems,
+                blocked_egress_notes=exc.blocked_egress_notes,
+                unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
             )
-            raise validation_error from None
         except Exception as exc:
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
@@ -1565,39 +2755,104 @@ async def validate_once(
                 ),
                 diagnostics=tuple(getattr(exc, "diagnostics", ())),
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+                failure=getattr(exc, "failure", None),
             )
-            raise validation_error from None
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
             await provider.close(work_directory=work)
-            if validation_error is not None:
-                from .process_diagnostics import retained_process_evidence
+        if validation_error is not None:
+            from .process_diagnostics import retained_process_evidence
 
-                try:
-                    # The listed files in the agent's source, walked once a run (and only when
-                    # it fails), masked out of every log the repair model reads. If the walk
-                    # itself fails, no log goes to the model.
-                    source_masks = await _source_masks(source)
-                    validation_error.process_evidence = retained_process_evidence(
-                        process_logs, logs_before, redaction_values, masks=source_masks
-                    )
-                    control_service = (
-                        getattr(manifest.runtime, "control_service", None)
-                        if manifest is not None else None
-                    )
-                    if control_service:
-                        validation_error.target_process_evidence = retained_process_evidence(
-                            process_logs, logs_before, redaction_values,
-                            process_name=control_service, masks=source_masks,
+            raw_process_evidence = ""
+            try:
+                raw_process_evidence = retained_process_evidence(
+                    process_logs, logs_before, redaction_values
+                )
+            except OSError:
+                raw_process_evidence = ""
+
+            if validation_error.failure is None and egress_sensitive:
+                provider_blocked = (
+                    provider.blocked_egress_hosts()
+                    if hasattr(provider, "blocked_egress_hosts")
+                    else ()
+                )
+                proxy_blocked = tuple(
+                    dict.fromkeys(
+                        (
+                            *provider_blocked,
+                            *validation_error.unconfirmed_proxy_blocked_hosts,
                         )
-                except _SourceMasksUnavailable:
-                    pass  # logged where the walk failed
-                except OSError as exc:
-                    logger.warning(
-                        "process evidence withheld from the repair (%s)",
-                        type(exc).__name__,
-                        exc_info=True,
                     )
+                )
+                detection = analyze_blocked_egress(
+                    allowed_hosts=effective_egress_allowed_hosts(job),
+                    proxy_blocked_hosts=proxy_blocked,
+                    world_hosts=world_hosts,
+                    texts=(str(validation_error), raw_process_evidence),
+                )
+                if detection.confirmed_hosts:
+                    from .job import FailureCause, HarnessStage
+
+                    egress_failure = egress_blocked_failure(
+                        detection.confirmed_hosts,
+                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    )
+                    diagnostic = egress_blocked_diagnostic(
+                        detection.confirmed_hosts,
+                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    )
+                    validation_error = RuntimeValidationError(
+                        "environment",
+                        egress_failure.message,
+                        diagnostics=(diagnostic,),
+                        cause=FailureCause.EGRESS_BLOCKED,
+                        failure=egress_failure,
+                    )
+                else:
+                    note_hosts = tuple(
+                        dict.fromkeys(
+                            (
+                                *validation_error.blocked_egress_notes,
+                                *detection.note_hosts,
+                            )
+                        )
+                    )
+                    if note_hosts:
+                        from .job import HarnessStage
+
+                        validation_error = _with_egress_note(
+                            validation_error,
+                            note_hosts,
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                        )
+
+            try:
+                # The listed files in the agent's source, walked once a run (and only when
+                # it fails), masked out of every log the repair model reads. If the walk
+                # itself fails, no log goes to the model.
+                source_masks = await _source_masks(source)
+                validation_error.process_evidence = retained_process_evidence(
+                    process_logs, logs_before, redaction_values, masks=source_masks
+                )
+                control_service = (
+                    getattr(manifest.runtime, "control_service", None)
+                    if manifest is not None else None
+                )
+                if control_service:
+                    validation_error.target_process_evidence = retained_process_evidence(
+                        process_logs, logs_before, redaction_values,
+                        process_name=control_service, masks=source_masks,
+                    )
+            except _SourceMasksUnavailable:
+                pass  # logged where the walk failed
+            except OSError as exc:
+                logger.warning(
+                    "process evidence withheld from the repair (%s)",
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+            raise validation_error from None
 
 
 logger = logging.getLogger(__name__)
@@ -1662,22 +2917,39 @@ async def prove_on_sealed_runtime(
         live_proof.MCP_TOOLBOX,
     } & set(manifest.capabilities):
         return {}
-    contract = AgentContract.model_validate_json((bundle / "contract.json").read_text(encoding="utf-8"))
-    generic = bool(isinstance(getattr(job, "metadata", None), dict) and job.metadata.get("generic_harness_v1") is True)
-    with tempfile.TemporaryDirectory(prefix="live-proof-", dir=authoring.parent) as root:
+    contract = AgentContract.model_validate_json(
+        (bundle / "contract.json").read_text(encoding="utf-8")
+    )
+    generic = bool(
+        isinstance(getattr(job, "metadata", None), dict)
+        and job.metadata.get("generic_harness_v1") is True
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="live-proof-", dir=authoring.parent
+    ) as root:
         work = Path(root)
-        secrets = _prepare_runtime_work(job, work, secrets_path, local_runtime=local_runtime)
+        secrets = _prepare_runtime_work(
+            job, work, secrets_path, local_runtime=local_runtime
+        )
         # Inside the runtime's own work directory, as certification lays it: per-user isolation lets declared users
         # pass through that directory only, so a seed file under the private authoring tree is out of their reach.
         bundle = Path(shutil.copytree(bundle, work / "bundle", symlinks=True))
-        provider = _runtime_provider(job, secrets, authoring, local_runtime=local_runtime, generic=generic)
+        provider = _runtime_provider(
+            job, secrets, authoring, local_runtime=local_runtime, generic=generic
+        )
+        if hasattr(provider, "clear_blocked_egress_hosts"):
+            provider.clear_blocked_egress_hosts()
         try:
             # Up to `prove_concurrency()` instances in this one sandbox; provisioning admits only what its own CPU and
             # memory limits fit (`admit_parallelism`), and one when the agent holds a fixed port.
             from .scenario_tools import load_scenarios
             from .proofs import proof_key
 
-            cases = sum(1 for one in load_scenarios(authoring) if keys is None or proof_key(one) in keys)
+            cases = sum(
+                1
+                for one in load_scenarios(authoring)
+                if keys is None or proof_key(one) in keys
+            )
             runtimes = await provider.provision(
                 manifest,
                 source=source,
@@ -1694,7 +2966,13 @@ async def prove_on_sealed_runtime(
                 runtimes=runtimes,
                 provider=provider,
                 factory=hosted_entrypoint.ProcessWorldFactory(
-                    work, bundle, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
+                    work,
+                    bundle,
+                    **(
+                        {"surface_lookup": surface_lookup}
+                        if surface_lookup is not None
+                        else {}
+                    ),
                 ),
                 work=work,
                 seed=job.seed or 0,
@@ -1741,11 +3019,14 @@ def hands_back(entry: Mapping[str, Any]) -> bool:
     first."""
     reason = entry.get("blocked_reason")
     judged = reason in {str(code) for code in JUDGED_CODES}
-    return reason in WRITER_FIXABLE | REPLACEABLE and (entry.get("kept_as_written") is not True or judged)
+    return reason in WRITER_FIXABLE | REPLACEABLE and (
+        entry.get("kept_as_written") is not True or judged
+    )
 
 
-
-def read_held(authoring: Path, *, budget: float = 300) -> tuple[dict[str, str], dict[str, Any] | None]:
+def read_held(
+    authoring: Path, *, budget: float = 300
+) -> tuple[dict[str, str], dict[str, Any] | None]:
     """Prove the suite with this attempt's live plays, as a build judges it (`judge_case_goals`), and return the cases
     held for a reason its writer can fix, in the proof's own words, with the tally: how many cases are runnable
     (proved, or kept as written, `proof_counts`), how many there are, and how many are held for each reason. The tally
@@ -1755,9 +3036,17 @@ def read_held(authoring: Path, *, budget: float = 300) -> tuple[dict[str, str], 
 
     try:
         with tempfile.TemporaryDirectory(prefix="held-cases-") as root:
-            proofs = prove_suite(authoring, Path(root) / "proofs.json", budget=budget, judge_case_goals=True)
+            proofs = prove_suite(
+                authoring,
+                Path(root) / "proofs.json",
+                budget=budget,
+                judge_case_goals=True,
+            )
     except Exception as error:  # noqa: BLE001 - only adds a chance to repair; the build's proofs decide the rest
-        print(f"runtime validation: held cases not read ({type(error).__name__})", flush=True)
+        print(
+            f"runtime validation: held cases not read ({type(error).__name__})",
+            flush=True,
+        )
         return {}, None
     counts = proof_counts(proofs, list(proofs))
     reasons = Counter(
@@ -1765,7 +3054,11 @@ def read_held(authoring: Path, *, budget: float = 300) -> tuple[dict[str, str], 
         for entry in proofs.values()
         if entry.get("proved") is not True and entry.get("kept_as_written") is not True
     )
-    handed = {key: str(entry.get("blocked_reason")) for key, entry in proofs.items() if hands_back(entry)}
+    handed = {
+        key: str(entry.get("blocked_reason"))
+        for key, entry in proofs.items()
+        if hands_back(entry)
+    }
     held = {key: str(proofs[key].get("why") or code) for key, code in handed.items()}
     tally = {
         "runnable": counts["proved"] + counts["kept_as_written"],
@@ -1804,12 +3097,24 @@ YIELD_FILE = "yield.json"
 def yield_line(asked: int, tally: dict[str, Any]) -> str:
     """`X of N runnable; held: 3 because ..., 1 because ...`, N being what the build asked for (else the cases)."""
     wanted = asked or int(tally.get("cases") or 0)
-    held = sorted((tally.get("held") or {}).items(), key=lambda pair: (-pair[1], pair[0]))
-    reasons = ", ".join(f"{count} because {HELD_WORDS.get(code, code.replace('_', ' '))}" for code, count in held)
-    return f"{tally.get('runnable', 0)} of {wanted} runnable" + (f"; held: {reasons}" if reasons else "")
+    held = sorted(
+        (tally.get("held") or {}).items(), key=lambda pair: (-pair[1], pair[0])
+    )
+    reasons = ", ".join(
+        f"{count} because {HELD_WORDS.get(code, code.replace('_', ' '))}"
+        for code, count in held
+    )
+    return f"{tally.get('runnable', 0)} of {wanted} runnable" + (
+        f"; held: {reasons}" if reasons else ""
+    )
 
 
-def write_yield(authoring: Path, asked: int, tally: dict[str, Any] | None, rounds: list[dict[str, Any]]) -> None:
+def write_yield(
+    authoring: Path,
+    asked: int,
+    tally: dict[str, Any] | None,
+    rounds: list[dict[str, Any]],
+) -> None:
     """The build's yield, kept beside its repair history: what was asked, what is runnable, what is held and why, and
     each round that handed held cases back."""
     if tally is None:
@@ -1827,13 +3132,19 @@ def write_yield(authoring: Path, asked: int, tally: dict[str, Any] | None, round
 
 def _read_yield(authoring: Path) -> dict[str, Any]:
     try:
-        found = json.loads((Path(authoring) / "generic-harness" / YIELD_FILE).read_text(encoding="utf-8"))
+        found = json.loads(
+            (Path(authoring) / "generic-harness" / YIELD_FILE).read_text(
+                encoding="utf-8"
+            )
+        )
     except (OSError, ValueError):
         return {}
     return found if isinstance(found, dict) else {}
 
 
-def record_capacity(authoring: Path, supports: int, written: int, asked: int, why: str = "") -> None:
+def record_capacity(
+    authoring: Path, supports: int, written: int, asked: int, why: str = ""
+) -> None:
     """Record in the yield that the plan holds about `supports` distinct cases of the `asked`, with the plain line
     the build reports and `why` the plan could not be widened; `supports` 0 clears it, once a wider plan holds what
     was asked."""
@@ -1867,7 +3178,8 @@ def held_case_guidance(held: dict[str, str], replaceable: Collection[str] = ()) 
     they are grounded) that it may instead replace."""
     replaceable = set(replaceable)
     lines = [
-        f"- {key}: {why}" + (" [may be replaced]" if key in replaceable else "") for key, why in sorted(held.items())
+        f"- {key}: {why}" + (" [may be replaced]" if key in replaceable else "")
+        for key, why in sorted(held.items())
     ]
     return (
         "The live proof held these cases, each for the reason given. Rewrite each so it proves: fix its checks, its "
@@ -1876,7 +3188,8 @@ def held_case_guidance(held: dict[str, str], replaceable: Collection[str] = ()) 
         "marked [may be replaced] is held for how it is grounded (a record the world cannot serve, a tool the "
         "agent lacks); you may replace it instead: write a new case for the same plan cell, with the same "
         "coverage and every sub-goal it names, and remove the held one with drop_scenario. Never replace any other "
-        "case. Every other case stays as it is, and the number of cases stays the same.\n" + "\n".join(lines)
+        "case. Every other case stays as it is, and the number of cases stays the same.\n"
+        + "\n".join(lines)
     )
 
 
@@ -1946,15 +3259,26 @@ def proof_inputs(authoring: Path) -> dict[str, Any]:
     uses: dict[str, list[str]] = {}
     for one in load_scenarios(authoring):
         folder = authoring / "scenarios" / one.name
-        files = sorted(path for path in folder.rglob("*") if path.is_file()) if folder.is_dir() else []
+        files = (
+            sorted(path for path in folder.rglob("*") if path.is_file())
+            if folder.is_dir()
+            else []
+        )
         cases[proof_key(one)] = _digest_files(files, authoring)
         uses[proof_key(one)] = sorted(str(name) for name in one.sub_goals or ())
     try:
-        listed = json.loads((authoring / "sub_goals.json").read_text(encoding="utf-8")).get("sub_goals") or []
+        listed = (
+            json.loads((authoring / "sub_goals.json").read_text(encoding="utf-8")).get(
+                "sub_goals"
+            )
+            or []
+        )
     except (OSError, ValueError, AttributeError):
         listed = []
     goals = {
-        str(goal.get("name")): hashlib.sha256(json.dumps(goal, sort_keys=True).encode("utf-8")).hexdigest()
+        str(goal.get("name")): hashlib.sha256(
+            json.dumps(goal, sort_keys=True).encode("utf-8")
+        ).hexdigest()
         for goal in listed
         if isinstance(goal, dict) and goal.get("name")
     }
@@ -1967,20 +3291,35 @@ def proof_inputs(authoring: Path) -> dict[str, Any]:
         and not path.name.startswith(".futureagi-")
         and not _run_record(relative)
     ]
-    return {"cases": cases, "uses": uses, "goals": goals, "shared": _digest_files(shared, authoring)}
+    return {
+        "cases": cases,
+        "uses": uses,
+        "goals": goals,
+        "shared": _digest_files(shared, authoring),
+    }
 
 
-def cases_to_replay(before: Mapping[str, Any], after: Mapping[str, Any]) -> set[str] | None:
+def cases_to_replay(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> set[str] | None:
     """The cases a held-case round changed, added or replaced, which alone need proving again; None when an input the
     cases share changed (a shared file, or a sub-goal a case the round left alone names), so every case does."""
     if before.get("shared") != after.get("shared"):
         return None
     goals_before, goals_after = before.get("goals") or {}, after.get("goals") or {}
-    moved = {name for name in {*goals_before, *goals_after} if goals_before.get(name) != goals_after.get(name)}
+    moved = {
+        name
+        for name in {*goals_before, *goals_after}
+        if goals_before.get(name) != goals_after.get(name)
+    }
     cases_before, cases_after = before.get("cases") or {}, after.get("cases") or {}
-    changed = {key for key, digest in cases_after.items() if cases_before.get(key) != digest}
+    changed = {
+        key for key, digest in cases_after.items() if cases_before.get(key) != digest
+    }
     uses = after.get("uses") or {}
-    if any(set(uses.get(key) or ()) & moved for key in cases_after if key not in changed):
+    if any(
+        set(uses.get(key) or ()) & moved for key in cases_after if key not in changed
+    ):
         return None
     return changed
 
@@ -1997,7 +3336,9 @@ def mark_replay(authoring: Path, before: Mapping[str, Any]) -> None:
     removed = sorted(set(before.get("cases") or {}) - set(after["cases"]))
     from .json_file import write_json_atomic
 
-    write_json_atomic(path, {"keys": sorted(keys), "removed": removed, "shared": after["shared"]})
+    write_json_atomic(
+        path, {"keys": sorted(keys), "removed": removed, "shared": after["shared"]}
+    )
 
 
 def _replay_keys(authoring: Path) -> tuple[set[str] | None, set[str]]:
@@ -2010,9 +3351,14 @@ def _replay_keys(authoring: Path) -> tuple[set[str] | None, set[str]]:
         return None, set()
     finally:
         path.unlink(missing_ok=True)
-    if not isinstance(marked, dict) or marked.get("shared") != proof_inputs(authoring)["shared"]:
+    if (
+        not isinstance(marked, dict)
+        or marked.get("shared") != proof_inputs(authoring)["shared"]
+    ):
         return None, set()
-    return {str(key) for key in marked.get("keys") or ()}, {str(key) for key in marked.get("removed") or ()}
+    return {str(key) for key in marked.get("keys") or ()}, {
+        str(key) for key in marked.get("removed") or ()
+    }
 
 
 async def play_this_attempt(
@@ -2033,7 +3379,10 @@ async def play_this_attempt(
     keys, removed = _replay_keys(authoring)
     live_proof.forget_live(authoring, None if keys is None else keys | removed)
     if keys is not None:
-        print(f"runtime validation: proving again only the {len(keys)} cases the round changed", flush=True)
+        print(
+            f"runtime validation: proving again only the {len(keys)} cases the round changed",
+            flush=True,
+        )
     live = await live_proof.prove_live(
         authoring=authoring,
         contract=contract,
@@ -2100,7 +3449,10 @@ async def _rewrite_held_cases(
     from .scenario_repair import certify_scenario_repair
     from .scenario_tools import load_scenarios, write_scenarios
 
-    print(f"runtime validation: {len(held)} cases held after the live proof, back to the writer", flush=True)
+    print(
+        f"runtime validation: {len(held)} cases held after the live proof, back to the writer",
+        flush=True,
+    )
     before = load_scenarios(authoring)
     catalogue_before = load_catalogue(authoring)
     before_tree = _authoring_digest(authoring)
@@ -2110,19 +3462,31 @@ async def _rewrite_held_cases(
         return False
     try:
         status = await asyncio.wait_for(
-            repair("scenarios", held_case_guidance(held, replaceable) + "\n\n" + guidance), timeout=seconds
+            repair(
+                "scenarios", held_case_guidance(held, replaceable) + "\n\n" + guidance
+            ),
+            timeout=seconds,
         )
     except Exception as error:  # noqa: BLE001 - a writer that cannot repair, or runs out of time, leaves them held
-        print(f"runtime validation: held cases not rewritten ({type(error).__name__})", flush=True)
+        print(
+            f"runtime validation: held cases not rewritten ({type(error).__name__})",
+            flush=True,
+        )
         # Whatever a writer stopped part-way left is undone, file for file.
         _put_back_suite(authoring, suite_files)
         return False
     if status:
         return False
     if restored := _keep_shared_checks(held, catalogue_before, authoring):
-        print(f"runtime validation: checks other cases rely on put back: {', '.join(restored)}", flush=True)
+        print(
+            f"runtime validation: checks other cases rely on put back: {', '.join(restored)}",
+            flush=True,
+        )
     if restored := _put_back_files(passing_files):
-        print(f"runtime validation: cases that were not held put back: {', '.join(restored)}", flush=True)
+        print(
+            f"runtime validation: cases that were not held put back: {', '.join(restored)}",
+            flush=True,
+        )
     if _authoring_digest(authoring) == before_tree:
         return False
     try:
@@ -2137,12 +3501,16 @@ async def _rewrite_held_cases(
         # A rewrite of the catalogue alone (a check added to a shared sub-goal) changes no scenario file.
         if not str(rejected).startswith("scenario_repair_no_material_change"):
             write_scenarios(before, authoring)
-            print(f"runtime validation: held-case rewrite undone: {rejected}", flush=True)
+            print(
+                f"runtime validation: held-case rewrite undone: {rejected}", flush=True
+            )
             return False
     return True
 
 
-def _keep_shared_checks(held: dict[str, str], catalogue_before, authoring: Path) -> list[str]:
+def _keep_shared_checks(
+    held: dict[str, str], catalogue_before, authoring: Path
+) -> list[str]:
     """Put back each sub-goal a case that was not held names whose check the rewrite changed or removed: rewriting a
     held case may add sub-goals or change those only held cases name, never loosen a check a passing case relies on."""
     from .catalogue import save_catalogue
@@ -2151,31 +3519,52 @@ def _keep_shared_checks(held: dict[str, str], catalogue_before, authoring: Path)
 
     scenarios = load_scenarios(authoring)
     catalogue = load_catalogue(authoring)
-    shared = {goal for one in scenarios if proof_key(one) not in held for goal in one.sub_goals}
+    shared = {
+        goal
+        for one in scenarios
+        if proof_key(one) not in held
+        for goal in one.sub_goals
+    }
     now = {goal.name: goal for goal in catalogue.sub_goals}
     restored = sorted(
         goal.name
         for goal in catalogue_before.sub_goals
-        if goal.name in shared and (goal.name not in now or now[goal.name].check != goal.check)
+        if goal.name in shared
+        and (goal.name not in now or now[goal.name].check != goal.check)
     )
     if restored:
-        previous = {goal.name: goal for goal in catalogue_before.sub_goals if goal.name in restored}
-        catalogue.sub_goals = [previous.get(one.name, one) for one in catalogue.sub_goals] + [
-            goal for name, goal in previous.items() if name not in now
-        ]
+        previous = {
+            goal.name: goal
+            for goal in catalogue_before.sub_goals
+            if goal.name in restored
+        }
+        catalogue.sub_goals = [
+            previous.get(one.name, one) for one in catalogue.sub_goals
+        ] + [goal for name, goal in previous.items() if name not in now]
         save_catalogue(catalogue, authoring)
         # A scenario folder carries the checks it names: rewrite them from the catalogue as put back.
         write_scenarios(scenarios, authoring, catalogue)
     return restored
 
 
-def _passing_case_files(held: dict[str, str], scenarios, authoring: Path) -> dict[Path, dict[Path, bytes]]:
+def _passing_case_files(
+    held: dict[str, str], scenarios, authoring: Path
+) -> dict[Path, dict[Path, bytes]]:
     """Every file of each case that was not held, as it is now, by its folder."""
     from .folder import folder_for
     from .proofs import proof_key
 
-    folders = [folder_for(authoring, one.name) for one in scenarios if proof_key(one) not in held]
-    return {folder: {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} for folder in folders}
+    folders = [
+        folder_for(authoring, one.name)
+        for one in scenarios
+        if proof_key(one) not in held
+    ]
+    return {
+        folder: {
+            path: path.read_bytes() for path in folder.rglob("*") if path.is_file()
+        }
+        for folder in folders
+    }
 
 
 def _put_back_files(files: dict[Path, dict[Path, bytes]]) -> list[str]:
@@ -2183,8 +3572,14 @@ def _put_back_files(files: dict[Path, dict[Path, bytes]]) -> list[str]:
     of the held cases never changes a case that was not held. The folders it touched, by name."""
     touched = []
     for folder, kept in files.items():
-        now = {path for path in folder.rglob("*") if path.is_file()} if folder.is_dir() else set()
-        changed = [path for path in kept if path not in now or path.read_bytes() != kept[path]] + sorted(now - set(kept))
+        now = (
+            {path for path in folder.rglob("*") if path.is_file()}
+            if folder.is_dir()
+            else set()
+        )
+        changed = [
+            path for path in kept if path not in now or path.read_bytes() != kept[path]
+        ] + sorted(now - set(kept))
         if not changed:
             continue
         for path in now - set(kept):
@@ -2201,8 +3596,14 @@ def _suite_paths(authoring: Path) -> set[Path]:
     from .folder import INDEX
 
     root = Path(authoring)
-    paths = {path for path in (root / "scenarios").rglob("*") if path.is_file()} if (root / "scenarios").is_dir() else set()
-    return paths | {path for path in (root / INDEX, root / "sub_goals.json") if path.is_file()}
+    paths = (
+        {path for path in (root / "scenarios").rglob("*") if path.is_file()}
+        if (root / "scenarios").is_dir()
+        else set()
+    )
+    return paths | {
+        path for path in (root / INDEX, root / "sub_goals.json") if path.is_file()
+    }
 
 
 def _suite_files(authoring: Path) -> dict[Path, bytes]:
@@ -2221,9 +3622,13 @@ def _put_back_suite(authoring: Path, files: dict[Path, bytes]) -> None:
 def _authoring_digest(authoring: Path) -> str:
     """The scenarios and the sub-goal catalogue as written, so a rewrite that changed neither is seen as none."""
     digest = hashlib.sha256()
-    for path in sorted([*Path(authoring).glob("scenarios/**/*"), Path(authoring) / "sub_goals.json"]):
+    for path in sorted(
+        [*Path(authoring).glob("scenarios/**/*"), Path(authoring) / "sub_goals.json"]
+    ):
         if path.is_file():
-            digest.update(str(path.relative_to(authoring)).encode() + b"\0" + path.read_bytes())
+            digest.update(
+                str(path.relative_to(authoring)).encode() + b"\0" + path.read_bytes()
+            )
     return digest.hexdigest()
 
 
@@ -2238,12 +3643,12 @@ async def validate_and_repair(
     sleeper=asyncio.sleep,
     readiness_only: bool = False,
     deadline_at: float | None = None,
-) -> None:
+) -> ValidationRepairOutcome:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
-    the build is stopped, when known: handing held cases back never runs into it."""
+    the build is stopped, when known: repair rounds and held-case rewrites stop before running into it."""
     token = _SOURCE_MASKS.set({})
     try:
-        await _validate_and_repair(
+        return await _validate_and_repair(
             job,
             source,
             authoring,
@@ -2269,7 +3674,7 @@ async def _validate_and_repair(
     sleeper,
     readiness_only: bool,
     deadline_at: float | None = None,
-) -> None:
+) -> ValidationRepairOutcome:
     from .job import HarnessJob
 
     base_guidance = (
@@ -2281,12 +3686,11 @@ async def _validate_and_repair(
         else frozenset()
     )
     if validate is None:
-        if readiness_only:
-
-            async def validate(job, source, authoring):
-                return await validate_once(job, source, authoring, readiness_only=True)
-        else:
-            validate = validate_once
+        validate = (
+            partial(validate_once, readiness_only=True)
+            if readiness_only
+            else validate_once
+        )
     generic = bool(
         job is not None
         and isinstance(getattr(job, "metadata", None), dict)
@@ -2297,13 +3701,20 @@ async def _validate_and_repair(
             raise RuntimeValidationError(
                 "runtime", "Early readiness requires the generic runtime"
             )
-        (authoring / "generic-harness" / "runtime-readiness.json").unlink(missing_ok=True)
+        (authoring / "generic-harness" / "runtime-readiness.json").unlink(
+            missing_ok=True
+        )
     if repair is None:
 
         async def repair(phase, guidance):
             from .cli import _build, _scenarios
 
             if phase == "environment":
+                if _active_soft_cua_certification:
+                    # Soft CUA certification failures (reset_idempotency, zero_action_baseline,
+                    # reference_rollout, cheat_spoof_probe) must never feed into WorldIR data
+                    # patching or rebuild world.sqlite; seal cleanly as eval-only instead.
+                    return 1
                 artifact_root = authoring / "generic-harness"
                 if generic and {item.code for item in _active_repair_diagnostics} == {
                     "generated_storage_declaration_missing"
@@ -2441,6 +3852,7 @@ async def _validate_and_repair(
         return await _unmasked_repair(phase, guidance, *more, **options)
 
     _active_repair_diagnostics = ()
+    _active_soft_cua_certification = False
     if generic:
         from .certification import GenericHarnessArtifactStore
         from .repair_controller import (
@@ -2454,7 +3866,11 @@ async def _validate_and_repair(
         )
 
         repair_controller = controller or RepairController(
-            RepairBudgets(held_case_seconds=held_case_repair_seconds(int(getattr(job, "scenario_count", 0) or 0)))
+            RepairBudgets(
+                held_case_seconds=held_case_repair_seconds(
+                    int(getattr(job, "scenario_count", 0) or 0)
+                )
+            )
         )
         artifacts = GenericHarnessArtifactStore(authoring / "generic-harness")
 
@@ -2462,9 +3878,41 @@ async def _validate_and_repair(
             if readiness_only:
                 path = authoring / "generic-harness" / "readiness-repair-history.json"
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(repair_controller.history.model_dump_json(indent=2) + "\n")
+                path.write_text(
+                    repair_controller.history.model_dump_json(indent=2) + "\n"
+                )
             else:
                 artifacts.write_repair_history(repair_controller.history)
+
+        def deadline_headroom(
+            attempt_seconds: float, *, extra_seconds: float = 0.0
+        ) -> float | None:
+            if deadline_at is None:
+                return None
+            from .prove_suite import DEADLINE_MARGIN_SECONDS
+
+            return (
+                deadline_at
+                - _wall_clock()
+                - extra_seconds
+                - attempt_seconds
+                - DEADLINE_MARGIN_SECONDS
+            )
+
+        def seal_soft_outcome(
+            exc: RuntimeValidationError,
+        ) -> ValidationRepairOutcome | None:
+            if readiness_only or not _is_soft_only_error(exc):
+                return None
+            return _seal_soft_cua_outcome(
+                job=job,
+                authoring=authoring,
+                source=source,
+                exc=exc,
+                attempts=len(repair_controller.history.decisions),
+                generic=True,
+                repair_history=repair_controller.history,
+            )
 
         budgets = repair_controller.budgets
         candidate_repairs = (
@@ -2487,12 +3935,15 @@ async def _validate_and_repair(
         asked = int(getattr(job, "scenario_count", 0) or 0)
         held_since: float | None = None
         last_validation = 0.0
+        last_drivable: dict[str, str | None] | None = None
         for _attempt in range(decision_bound + budgets.held_case_rounds):
             # A record left by an earlier attempt must never speak for this one.
             failure_record.clear()
             try:
                 validation_started = _held_clock()
-                count = await validate(job, source, authoring)
+                result = await validate(job, source, authoring)
+                count = int(result)
+                last_drivable = getattr(result, "drivable", None)
                 # How long one more validation takes, so a held-case round leaves room for it before the deadline.
                 last_validation = _held_clock() - validation_started
             except RuntimeValidationError as exc:
@@ -2510,6 +3961,7 @@ async def _validate_and_repair(
                     flush=True,
                 )
                 failure_record.record(exc.phase, exc)
+                _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
                     if exc.phase == "scenarios"
@@ -2526,6 +3978,31 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if decision.action is RepairAction.REJECT:
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
+                    raise
+                attempt_seconds = max(0.0, _held_clock() - validation_started)
+                # For PATCH_* actions, typical model repair-session time is covered by
+                # DEADLINE_MARGIN_SECONDS; RETRY_INFRASTRUCTURE also reserves its explicit backoff.
+                needed = (
+                    decision.retry_after_seconds or 0.0
+                    if decision.action is RepairAction.RETRY_INFRASTRUCTURE
+                    else 0.0
+                )
+                headroom = deadline_headroom(attempt_seconds, extra_seconds=needed)
+                if headroom is not None and headroom <= 0:
+                    print(
+                        "runtime validation: build deadline headroom exhausted; stopping repair loop",
+                        flush=True,
+                    )
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=candidate_hash,
+                        outcome=RepairOutcome.FAILED,
+                    )
+                    write_history()
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise
                 if decision.action is RepairAction.RETRY_INFRASTRUCTURE:
                     await sleeper(decision.retry_after_seconds or 0)
@@ -2598,6 +4075,8 @@ async def _validate_and_repair(
                         outcome=RepairOutcome.FAILED,
                     )
                     write_history()
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise exc from None
                 if repair_phase == "environment":
                     from .repair_patch import (
@@ -2607,53 +4086,86 @@ async def _validate_and_repair(
                     )
                     from .runtime_repair import (
                         RuntimePlanPatch,
+                        UnsupportedChatIngressRefusal,
                         apply_runtime_plan_patch,
+                        validate_unsupported_chat_ingress_refusal,
                     )
 
                     from .repair_controller import is_chat_setup_investigation
 
+                    if isinstance(repair_result, UnsupportedChatIngressRefusal):
+                        from .contract import AgentContract
+
+                        current_contract = AgentContract.model_validate_json(
+                            (authoring / "contract.json").read_text(encoding="utf-8")
+                        )
+                        validated_refusal = validate_unsupported_chat_ingress_refusal(
+                            source,
+                            current_contract,
+                            repair_result,
+                            allowed_diagnostic_codes={
+                                item.code for item in diagnostics
+                            },
+                            allow_ingress_repair=readiness_only,
+                        )
+                        refusal_error = _unsupported_chat_ingress_error(validated_refusal)
+                        failure_record.record(refusal_error.phase, refusal_error)
+                        repair_controller.record_result(
+                            decision.sequence,
+                            after_candidate_hash=candidate_hash,
+                            outcome=RepairOutcome.FAILED,
+                        )
+                        write_history()
+                        raise refusal_error
                     if is_chat_setup_investigation(diagnostics) and not isinstance(
                         repair_result, RuntimePlanPatch
                     ):
                         status = 1
                     elif isinstance(repair_result, WorldIRRepairPatch):
-                        source_model = artifacts.read_source_model()
-                        world_ir = artifacts.read_world_ir()
-                        artifacts.write_repair_patch(
-                            repair_result, sequence=decision.sequence
-                        )
-                        try:
-                            repaired_world = _stored_in_world(
-                                authoring,
-                                apply_world_ir_repair_patch(
-                                    world_ir,
-                                    source_model,
-                                    repair_result,
-                                    allowed_reason_codes={
-                                        item.code for item in diagnostics
-                                    },
-                                ),
-                                source_model,
-                            )
-                        except RepairPatchRejected as rejected:
+                        if _active_soft_cua_certification:
                             print(
-                                f"runtime validation: repair rejected: {rejected}",
+                                "runtime validation: refusing world_ir_patch for soft CUA certification failure",
                                 flush=True,
                             )
                             status = 1
                         else:
-                            artifacts.write_world_ir(repaired_world)
-                            still_broken = _invariants_the_ir_still_breaks(
-                                repaired_world, authoring
+                            source_model = artifacts.read_source_model()
+                            world_ir = artifacts.read_world_ir()
+                            artifacts.write_repair_patch(
+                                repair_result, sequence=decision.sequence
                             )
-                            if still_broken:
+                            try:
+                                repaired_world = _stored_in_world(
+                                    authoring,
+                                    apply_world_ir_repair_patch(
+                                        world_ir,
+                                        source_model,
+                                        repair_result,
+                                        allowed_reason_codes={
+                                            item.code for item in diagnostics
+                                        },
+                                    ),
+                                    source_model,
+                                )
+                            except RepairPatchRejected as rejected:
                                 print(
-                                    "runtime validation: patch did not close the "
-                                    "invariants, repairing again without rebuilding: "
-                                    + "; ".join(still_broken)[:400],
+                                    f"runtime validation: repair rejected: {rejected}",
                                     flush=True,
                                 )
-                            status = 0
+                                status = 1
+                            else:
+                                artifacts.write_world_ir(repaired_world)
+                                still_broken = _invariants_the_ir_still_breaks(
+                                    repaired_world, authoring
+                                )
+                                if still_broken:
+                                    print(
+                                        "runtime validation: patch did not close the "
+                                        "invariants, repairing again without rebuilding: "
+                                        + "; ".join(still_broken)[:400],
+                                        flush=True,
+                                    )
+                                status = 0
                     elif isinstance(repair_result, RuntimePlanPatch):
                         apply_runtime_plan_patch(
                             source,
@@ -2699,6 +4211,9 @@ async def _validate_and_repair(
                             # the input to another repair attempt.
                             write_scenarios(scenarios_before, authoring)
                             if correction == budgets.scenario_patches:
+                                if not readiness_only and _is_soft_only_error(exc):
+                                    status = 1
+                                    break
                                 raise
                             print(
                                 f"runtime validation: scenario repair rejected, repairing again: {rejected}",
@@ -2725,6 +4240,8 @@ async def _validate_and_repair(
                 )
                 write_history()
                 if status:
+                    if (sealed := seal_soft_outcome(exc)) is not None:
+                        return sealed
                     raise
                 candidate_hash = after_hash
             else:
@@ -2733,11 +4250,10 @@ async def _validate_and_repair(
                 round_started = _held_clock()
                 held_since = round_started if held_since is None else held_since
                 left = budgets.held_case_seconds - (round_started - held_since)
-                if deadline_at is not None:
-                    from .prove_suite import DEADLINE_MARGIN_SECONDS
-
+                headroom = deadline_headroom(last_validation)
+                if headroom is not None:
                     # Never past the build's own deadline: one more validation and the sealing after it still fit.
-                    left = min(left, deadline_at - _wall_clock() - last_validation - DEADLINE_MARGIN_SECONDS)
+                    left = min(left, headroom)
                 held, tally = (
                     read_held(authoring, budget=left)
                     if not readiness_only
@@ -2760,7 +4276,11 @@ async def _validate_and_repair(
                         }
                 from .scenario_tools import load_scenarios
 
-                keys_before = {one.scenario_key for one in load_scenarios(authoring)} if held else set()
+                keys_before = (
+                    {one.scenario_key for one in load_scenarios(authoring)}
+                    if held
+                    else set()
+                )
                 codes = (tally or {}).get("held_cases") or {}
                 replaceable = {key for key in held if codes.get(key) in REPLACEABLE}
                 inputs_before = proof_inputs(authoring) if held else None
@@ -2788,11 +4308,14 @@ async def _validate_and_repair(
                             "held": len(held),
                             "rewritten": rewritten,
                             "replaced": [
-                                {"removed": key, "reason": codes.get(key)} for key in sorted(keys_before - kept_keys)
+                                {"removed": key, "reason": codes.get(key)}
+                                for key in sorted(keys_before - kept_keys)
                             ]
                             if rewritten
                             else [],
-                            "added": sorted(kept_keys - keys_before) if rewritten else [],
+                            "added": sorted(kept_keys - keys_before)
+                            if rewritten
+                            else [],
                             "seconds": round(_held_clock() - round_started, 1),
                         }
                     )
@@ -2816,7 +4339,7 @@ async def _validate_and_repair(
                     )
                 write_history()
                 if readiness_only:
-                    return
+                    return ValidationRepairOutcome(last_drivable)
                 evidence_path = (
                     authoring
                     / "generic-harness"
@@ -2843,7 +4366,7 @@ async def _validate_and_repair(
                         )
                         + "\n"
                     )
-                return
+                return ValidationRepairOutcome(last_drivable)
         raise RuntimeValidationError(
             "environment", "generic repair controller decision bound exhausted"
         )
@@ -2853,16 +4376,30 @@ async def _validate_and_repair(
         print(f"runtime validation: attempt {attempt + 1}/5", flush=True)
         failure_record.clear()
         try:
-            count = await validate(job, source, authoring)
+            result = await validate(job, source, authoring)
+            count = int(result)
+            last_drivable = getattr(result, "drivable", None)
         except RuntimeValidationError as exc:
             print(f"runtime validation: {exc.phase}: {exc}", flush=True)
             failure_record.record(exc.phase, exc)
+            _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
             if exc.phase not in repairs or repairs[exc.phase] >= 2:
+                if _is_soft_only_error(exc):
+                    return _seal_soft_cua_outcome(
+                        job=job,
+                        authoring=authoring,
+                        source=source,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        generic=False,
+                    )
                 raise
             repairs[exc.phase] += 1
             masks = await source_masks_or_none()
             detail = (
-                "withheld" if masks is None else mask_source_secrets(str(exc), masks)[:4000]
+                "withheld"
+                if masks is None
+                else mask_source_secrets(str(exc), masks)[:4000]
             )
             guidance = (
                 "Actual hosted runtime validation failed. Repair the generated environment/data "
@@ -2872,6 +4409,15 @@ async def _validate_and_repair(
                 f"Diagnostic: {detail}" + "\n\n" + base_guidance
             )
             if await repair(exc.phase, guidance):
+                if _is_soft_only_error(exc):
+                    return _seal_soft_cua_outcome(
+                        job=job,
+                        authoring=authoring,
+                        source=source,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        generic=False,
+                    )
                 raise
         else:
             (authoring / "runtime-validation.json").write_text(
@@ -2886,4 +4432,5 @@ async def _validate_and_repair(
                 )
                 + "\n"
             )
-            return
+            return ValidationRepairOutcome(last_drivable)
+    return ValidationRepairOutcome(last_drivable)

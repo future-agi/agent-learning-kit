@@ -54,7 +54,7 @@ wheels = [
 
 [[package]]
 name = "agent-learning-kit"
-version = "0.3.7"
+version = "0.3.8"
 source = { editable = "." }
 dependencies = [
     { name = "claude-agent-sdk" },
@@ -227,7 +227,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=2.0.0" },
     { name = "pipecat-ai", marker = "extra == 'pipecat'", specifier = ">=0.0.108" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'harness-stores'", specifier = ">=3.2" },
-    { name = "pydantic", specifier = ">=2.0,<3" },
+    { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pypdf", marker = "extra == 'all'", specifier = ">=7.0.1,<8" },
     { name = "pypdf", marker = "extra == 'documents'", specifier = ">=7.0.1,<8" },
     { name = "pypdf", marker = "extra == 'environment-inputs'", specifier = ">=7.0.1,<8" },

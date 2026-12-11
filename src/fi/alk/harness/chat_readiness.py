@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -12,14 +13,36 @@ from uuid import uuid4
 
 from fi._diagnostics import _SECRET_FIELD, sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
+from fi.simulate.agent.wrappers.http import (
+    _SINGLE_STRING_TEMPLATE_HINT,
+    _STRING_TYPE_ERROR_MARKERS,
+)
 
 from .chat_transport import create_chat_wrapper
-from .diagnostics import HarnessDiagnostic
+from .diagnostics import (
+    PROVIDER_CREDENTIALS_MISSING,
+    PROVIDER_UNCONFIGURED,
+    HarnessDiagnostic,
+)
+from .egress_failure import (
+    EGRESS_BLOCKED,
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    call_error_texts,
+    clear_runtime_proxy_blocked_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_diagnostic,
+    egress_blocked_failure,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+    strip_egress_blocked_note,
+)
 from .job import FailureCause, HarnessStage
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
 
 logger = logging.getLogger(__name__)
+_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
 
 
 def _chat_target_cause(trace):
@@ -58,6 +81,25 @@ def _failure_code(trace):
         return "chat_ingress_configuration_invalid"
     if status in {401, 403}:
         return "credential_missing"
+    body = f"{trace.get('error') or ''}\n{trace.get('response_excerpt') or ''}"
+    if (
+        status in {502, 503, 504}
+        and stage != "tool_events"
+        and not trace.get("network_error")
+        and (PROVIDER_CREDENTIALS_MISSING.search(body) or PROVIDER_UNCONFIGURED.search(body))
+    ):
+        return "chat_ingress_failed"
+    if (
+        stage != "tool_events"
+        and not trace.get("network_error")
+        and isinstance(status, int)
+        and 500 <= status < 600
+        and any(
+            _MISSING_MODULE_RE.search(str(trace.get(field) or ""))
+            for field in ("error", "response_excerpt")
+        )
+    ):
+        return "chat_ingress_failed"
     if (
         status in {408, 429, 502, 503, 504}
         or trace.get("network_error")
@@ -80,6 +122,23 @@ def _reached_world(call):
         return True
     code = getattr(call, "refusal_code", "") if call.refused else ""
     return code == "world_rule" or (code in _WORKER_LIMIT_REFUSALS and bool(getattr(call, "worker_id", "")))
+
+
+def _enrich_422_detail(trace, detail: str) -> str:
+    if trace.get("status_code") != 422:
+        return detail
+    excerpt = str(trace.get("response_excerpt") or "").strip()
+    if excerpt and detail.strip() == "HTTP target returned status 422":
+        snippet = " ".join(excerpt.split())[:500]
+        detail = f"HTTP target returned status 422: {snippet}"
+    searchable = f"{detail}\n{excerpt}".lower()
+    if (
+        any(marker in searchable for marker in _STRING_TYPE_ERROR_MARKERS)
+        and "{{new_message_content}}" not in detail
+        and "{{user_message}}" not in detail
+    ):
+        detail = f"{detail}. {_SINGLE_STRING_TEMPLATE_HINT}"
+    return detail
 
 
 def _usable_tool_call(call):
@@ -110,6 +169,9 @@ async def probe_chat_ingress(
     scenario_key=None,
     timeout=120.0,
     local_auth_values=None,
+    job=None,
+    runtime=None,
+    headers=None,
 ):
     from .authoring_runtime_validation import RuntimeValidationError
 
@@ -132,6 +194,7 @@ async def probe_chat_ingress(
     if document is not None or scenario_key is not None:
         receipt["scenario_key"] = key
     try:
+        clear_runtime_proxy_blocked_hosts(runtime)
         wrapper = create_chat_wrapper(
             interface,
             endpoint,
@@ -139,6 +202,7 @@ async def probe_chat_ingress(
             total_timeout=timeout,
             secret_values=secret_values,
             local_auth_values=local_auth_values,
+            headers=headers,
         )
         response = await wrapper.call(
             AgentInput(
@@ -180,6 +244,7 @@ async def probe_chat_ingress(
                 if not valid_tools
                 else "Chat returned no text or tool calls"
             )
+            detail = _enrich_422_detail(trace, str(detail))
             if code == "chat_ingress_timeout":
                 detail = f"Chat ingress request timed out with a {timeout:g}s deadline"
             excerpt = trace.get("response_excerpt")
@@ -187,11 +252,43 @@ async def probe_chat_ingress(
                 detail = (
                     f"{detail}\n<untrusted_response>\n{excerpt}\n</untrusted_response>"
                 )
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(detail, trace.get("error"), excerpt),
+            )
+            if detection.confirmed_hosts:
+                egress_failure = egress_blocked_failure(
+                    detection.confirmed_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+                )
+                diagnostic = egress_blocked_diagnostic(
+                    detection.confirmed_hosts,
+                    stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    component="chat_ingress",
+                )
+                receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+                raise RuntimeValidationError(
+                    "environment",
+                    egress_failure.message,
+                    diagnostics=(diagnostic,),
+                    cause=FailureCause.EGRESS_BLOCKED,
+                    failure=egress_failure,
+                )
+            diagnostic_message = sanitize_diagnostic(str(detail), redaction_values)[:4000]
+            if detection.note_hosts:
+                diagnostic_message = append_egress_blocked_note(
+                    diagnostic_message,
+                    detection.note_hosts,
+                    stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    max_length=4000,
+                )
+                receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
             diagnostic = HarnessDiagnostic.create(
                 stage=HarnessStage.CONNECTING_AGENT,
                 component="chat_ingress",
                 code=code,
-                message=sanitize_diagnostic(str(detail), redaction_values)[:4000],
+                message=diagnostic_message,
             )
             receipt["diagnostic"] = diagnostic.model_dump(mode="json")
             raise RuntimeValidationError(
@@ -199,20 +296,58 @@ async def probe_chat_ingress(
                 diagnostic.redacted_message,
                 diagnostics=(diagnostic,),
                 cause=None if trace.get("success") else _chat_target_cause(trace),
+                blocked_egress_notes=detection.note_hosts,
+                unconfirmed_proxy_blocked_hosts=detection.unconfirmed_proxy_hosts,
             )
         receipt["status"] = "passed"
     except RuntimeValidationError:
         raise
     except Exception as exc:
+        detection = analyze_blocked_egress(
+            allowed_hosts=effective_egress_allowed_hosts(job),
+            proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+            world_hosts=runtime_endpoint_hosts(runtime),
+            texts=(str(exc),),
+        )
+        if detection.confirmed_hosts:
+            egress_failure = egress_blocked_failure(
+                detection.confirmed_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            diagnostic = egress_blocked_diagnostic(
+                detection.confirmed_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="chat_ingress",
+            )
+            receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+            raise RuntimeValidationError(
+                "environment",
+                egress_failure.message,
+                diagnostics=(diagnostic,),
+                cause=FailureCause.EGRESS_BLOCKED,
+                failure=egress_failure,
+            ) from exc
+        diagnostic_message = sanitize_diagnostic(str(exc), redaction_values)[:4000]
+        if detection.note_hosts:
+            diagnostic_message = append_egress_blocked_note(
+                diagnostic_message,
+                detection.note_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                max_length=4000,
+            )
+            receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
         diagnostic = HarnessDiagnostic.create(
             stage=HarnessStage.CONNECTING_AGENT,
             component="chat_ingress",
             code="chat_ingress_failed",
-            message=sanitize_diagnostic(str(exc), redaction_values)[:4000],
+            message=diagnostic_message,
         )
         receipt["diagnostic"] = diagnostic.model_dump(mode="json")
         raise RuntimeValidationError(
-            "environment", diagnostic.redacted_message, diagnostics=(diagnostic,)
+            "environment",
+            diagnostic.redacted_message,
+            diagnostics=(diagnostic,),
+            blocked_egress_notes=detection.note_hosts,
+            unconfirmed_proxy_blocked_hosts=detection.unconfirmed_proxy_hosts,
         ) from exc
     except asyncio.CancelledError:
         receipt["status"] = "cancelled"
@@ -332,8 +467,75 @@ async def probe_chat_workflow(
         "artifacts": artifacts.paths,
     }
 
-    def failure(code, message, cause=None):
-        detail = sanitize_diagnostic(str(message), redactions)[:4000]
+    observed_calls: tuple = ()
+
+    def failure(
+        code,
+        message,
+        cause=None,
+        confirmed_blocked_hosts=(),
+        noted_blocked_hosts=(),
+        *,
+        retryable_probe_candidate=False,
+    ):
+        if confirmed_blocked_hosts:
+            egress_failure = egress_blocked_failure(
+                confirmed_blocked_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            diagnostic = egress_blocked_diagnostic(
+                confirmed_blocked_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="chat_ingress",
+            )
+            receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+            return RuntimeValidationError(
+                "environment",
+                egress_failure.message,
+                diagnostics=(diagnostic,),
+                cause=FailureCause.EGRESS_BLOCKED,
+                failure=egress_failure,
+            )
+        detection = analyze_blocked_egress(
+            allowed_hosts=effective_egress_allowed_hosts(job),
+            proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+            world_hosts=runtime_endpoint_hosts(runtime),
+            texts=(
+                str(message),
+                artifacts.trace.get("error"),
+                artifacts.trace.get("response_excerpt"),
+                *call_error_texts(observed_calls),
+            ),
+        )
+        if detection.confirmed_hosts:
+            egress_failure = egress_blocked_failure(
+                detection.confirmed_hosts, stage=HarnessStage.VALIDATING_ENVIRONMENT
+            )
+            diagnostic = egress_blocked_diagnostic(
+                detection.confirmed_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="chat_ingress",
+            )
+            receipt["diagnostic"] = diagnostic.model_dump(mode="json")
+            return RuntimeValidationError(
+                "environment",
+                egress_failure.message,
+                diagnostics=(diagnostic,),
+                cause=FailureCause.EGRESS_BLOCKED,
+                failure=egress_failure,
+            )
+        note_hosts = tuple(dict.fromkeys((*noted_blocked_hosts, *detection.note_hosts)))
+        raw_message = (
+            strip_egress_blocked_note(str(message)) if note_hosts else str(message)
+        )
+        detail = sanitize_diagnostic(raw_message, redactions)[:4000]
+        if note_hosts:
+            detail = append_egress_blocked_note(
+                detail,
+                note_hosts,
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                max_length=4000,
+            )
+            receipt["blocked_egress_note_hosts"] = list(note_hosts)
         if artifacts.transcript:
             detail += "\n<untrusted_transcript>\n" + artifacts.transcript[:6000] + "\n</untrusted_transcript>"
         diagnostic = HarnessDiagnostic.create(
@@ -348,6 +550,9 @@ async def probe_chat_workflow(
             diagnostic.redacted_message,
             diagnostics=(diagnostic,),
             cause=cause,
+            blocked_egress_notes=note_hosts,
+            unconfirmed_proxy_blocked_hosts=detection.unconfirmed_proxy_hosts,
+            retryable_probe_candidate=retryable_probe_candidate,
         )
 
     async def retain_interrupted_conversation(exc):
@@ -390,9 +595,11 @@ async def probe_chat_workflow(
         if handlers is not None:
             context = replace(context, handler_channel=HandlerChannel(handlers.sock))
         runner = HostedChatCallRunner(artifacts, context)
+        clear_runtime_proxy_blocked_hosts(runtime)
         since = time.time()
         async with asyncio.timeout(timeout):
             outcome = await runner.run(scenario, runtime)
+        observed_calls = tuple(outcome.calls)
         graded = graded_calls(outcome.calls)
         receipt["tool_call_count"] = len(graded)
         receipt["turns"] = outcome.turns
@@ -407,6 +614,7 @@ async def probe_chat_workflow(
                 "Required tool evidence was not captured. Inspect source-supported "
                 "observation mapping. This may be target noncompliance; do not "
                 "fabricate evidence or change business logic.",
+                retryable_probe_candidate=True,
             )
         if not graded:
             receipt["tool_evidence_status"] = "not_observed"
@@ -441,12 +649,19 @@ async def probe_chat_workflow(
         ) from exc
     except CallAborted as exc:
         if exc.partial is not None:
+            observed_calls = tuple(exc.partial.calls)
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
         raise failure(
             _failure_code(artifacts.trace),
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
+            confirmed_blocked_hosts=(
+                getattr(exc, "blocked_hosts", ())
+                if exc.code == EGRESS_BLOCKED
+                else ()
+            ),
+            noted_blocked_hosts=getattr(exc, "blocked_egress_notes", ()),
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"

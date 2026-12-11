@@ -135,6 +135,11 @@ def display_scenario_name(scenario: Any) -> str:
 
 def configured() -> str:
     """Why a run cannot be reported, or an empty string when it can."""
+    from fi.alk import _mode
+
+    blocked = _mode.reporting_blocked()
+    if blocked:
+        return blocked
     missing = [
         names[0] for names in (BASE_URL, API_KEY, SECRET_KEY) if not _setting(names)
     ]

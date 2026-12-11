@@ -428,6 +428,586 @@ def test_the_build_check_lets_the_framework_s_injected_job_tools_through(tmp_pat
     assert not [one for one in blocked if "launch_async_subagent" in one]
 
 
+def _traced_contract(module="agent", callable="look_up_order"):
+    return AgentContract.model_validate({
+        "agent": "support", "real_use_cases": ["look up orders"],
+        "tools": [{"name": "look_up_order"}],
+        "tool_entrypoints": [{"tool": "look_up_order", "mode": "unreachable",
+                              "module": module, "callable": callable}],
+    })
+
+
+def test_an_openai_agents_function_tool_recorded_unreachable_with_its_location_does_not_block_the_build(tmp_path):
+    from fi.alk.harness.build import blockers
+
+    (tmp_path / "agent.py").write_text("from agents import function_tool\n@function_tool\ndef look_up_order(order_id: str) -> str: ...\n")
+    assert blockers(_traced_contract(), str(tmp_path)) == []
+
+
+def test_certify_tool_inventory_keeps_a_traced_function_tool_runtime_only(tmp_path):
+    from fi.alk.harness.tool_certification import ToolProbeMode
+
+    (tmp_path / "agent.py").write_text("from agents import function_tool\n@function_tool\ndef look_up_order(order_id: str) -> str: ...\n")
+    item, = certify_tool_inventory(_traced_contract(), tmp_path, external_provider=False, source=tmp_path).tools
+    assert item.availability is ToolAvailability.RUNTIME_ONLY
+    assert item.probe_mode is ToolProbeMode.RUNTIME_ONLY
+    assert item.entrypoint_mode == "unreachable"
+    assert item.schema_validated
+    assert item.implementation_validated is False
+
+
+@pytest.mark.parametrize("module,callable,code", [
+    ("", "", "from agents import function_tool\ndef look_up_order(): ...\n"),
+    ("agent", "look_up_order", "from agents import function_tool\n"),
+    ("vendor.tools", "look_up_order", "from agents import function_tool\ndef look_up_order(): ...\n"),
+    ("../agent", "look_up_order", "from agents import function_tool\ndef look_up_order(): ...\n"),
+    ("agent", "bad-name", "from agents import function_tool\ndef look_up_order(): ...\n"),
+])
+def test_an_unreachable_tool_still_blocks_without_proof_it_is_traced(tmp_path, module, callable, code):
+    from fi.alk.harness.build import blockers
+
+    (tmp_path / "agent.py").write_text(code)
+    contract = _traced_contract(module, callable)
+    assert any("look_up_order" in problem for problem in blockers(contract, str(tmp_path)))
+    item, = certify_tool_inventory(contract, tmp_path, external_provider=False, source=tmp_path).tools
+    assert item.availability is ToolAvailability.REJECTED
+
+
+def test_a_module_function_without_the_agents_sdk_blocks_the_build_but_is_watched_once_built(tmp_path):
+    """build.blockers asks for proof the Agents SDK traces it; certification watches any module-level
+    function the source defines (dev #497)."""
+    from fi.alk.harness.build import blockers
+
+    (tmp_path / "agent.py").write_text("def look_up_order(): ...\n")
+    contract = _traced_contract()
+    assert any("look_up_order" in problem for problem in blockers(contract, str(tmp_path)))
+    item, = certify_tool_inventory(contract, tmp_path, external_provider=False, source=tmp_path).tools
+    assert item.availability is ToolAvailability.RUNTIME_ONLY
+
+
+def test_openai_agents_example_unreachable_tools_are_traced(tmp_path):
+    import json
+    import shutil
+    from fi.alk.harness.build import blockers
+
+    root = Path(__file__).resolve().parents[2]
+    source = tmp_path / "source"
+    shutil.copytree(root / "examples/harness/openai_agents_support", source)
+    payload = json.loads((Path(__file__).parent / "fixtures/readings_12nov/openai_agents.json").read_text())
+    for entry in payload["tool_entrypoints"]:
+        entry["module"] = "agent"
+    contract = AgentContract.model_validate(payload)
+    assert blockers(contract, str(source)) == []
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    assert report.total == 3
+    assert all(item.availability is ToolAvailability.RUNTIME_ONLY for item in report.tools)
+
+
+def _adk_travel_source(tmp_path: Path) -> Path:
+    source = tmp_path / "source"
+    insp = source / "travel_concierge" / "sub_agents" / "inspiration"
+    book = source / "travel_concierge" / "sub_agents" / "booking"
+    in_trip = source / "travel_concierge" / "sub_agents" / "in_trip"
+    tools_dir = source / "travel_concierge" / "tools"
+    for directory in (insp, book, in_trip, tools_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    (insp / "agent.py").write_text(
+        "from google.adk.agents import Agent\n"
+        "from google.adk.tools.agent_tool import AgentTool\n"
+        "place_agent = Agent(name='place_agent', model='gemini-2.5-flash')\n"
+        "poi_agent = Agent(name='poi_agent', model='gemini-2.5-flash')\n"
+        "inspiration_agent = Agent(\n"
+        "    name='inspiration_agent',\n"
+        "    tools=[AgentTool(agent=place_agent), AgentTool(poi_agent)],\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    (book / "agent.py").write_text(
+        "from google.adk.agents import LlmAgent as Llm\n"
+        "from google.adk.tools import AgentTool\n"
+        "create_reservation = Llm(name='create_reservation', model='gemini-2.5-flash')\n"
+        "booking_agent = Llm(name='booking_agent', tools=[AgentTool(agent=create_reservation)])\n",
+        encoding="utf-8",
+    )
+    (in_trip / "agent.py").write_text(
+        "from google.adk.agents import Agent\n"
+        "from google.adk.tools.agent_tool import AgentTool\n"
+        "def memorize(key, value): return {'status': 'ok'}\n"
+        "day_of_agent = Agent(name='day_of_agent', model='gemini-2.5-flash')\n"
+        "trip_monitor_agent = Agent(name='trip_monitor_agent', model='gemini-2.5-flash')\n"
+        "in_trip_agent = Agent(\n"
+        "    name='in_trip_agent',\n"
+        "    sub_agents=[trip_monitor_agent],\n"
+        "    tools=[AgentTool(agent=day_of_agent), memorize],\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "search.py").write_text(
+        "from google.adk.agents import Agent\n"
+        "from google.adk.tools.agent_tool import AgentTool\n"
+        "_search_agent = Agent(name='google_search_grounding', model='gemini-2.5-flash')\n"
+        "google_search_grounding = AgentTool(agent=_search_agent)\n",
+        encoding="utf-8",
+    )
+    return source
+
+
+def test_adk_sub_agents_exposed_through_agent_tool_are_the_framework_s_coordination(
+    tmp_path: Path,
+) -> None:
+    source = _adk_travel_source(tmp_path)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan and book trips"],
+            "tools": [
+                {"name": "place_agent", "args": ["request"]},
+                {"name": "poi_agent", "args": ["request"]},
+                {"name": "create_reservation", "args": ["request"]},
+                {"name": "google_search_grounding", "args": ["request"]},
+            ],
+            "tool_entrypoints": [
+                {
+                    "tool": "place_agent",
+                    "mode": "unreachable",
+                    "module": "travel_concierge.sub_agents.inspiration.agent",
+                    "callable": "place_agent",
+                },
+                {
+                    "tool": "poi_agent",
+                    "mode": "unreachable",
+                    "module": "travel_concierge.sub_agents.inspiration.agent",
+                    "callable": "poi_agent",
+                },
+                {
+                    "tool": "create_reservation",
+                    "mode": "unreachable",
+                    "module": "travel_concierge.sub_agents.booking.agent",
+                    "callable": "create_reservation",
+                },
+                {
+                    "tool": "google_search_grounding",
+                    "mode": "unreachable",
+                    "module": "travel_concierge.tools.search",
+                    "callable": "google_search_grounding",
+                },
+            ],
+            "workers": [
+                {"id": "inspiration_agent", "name": "inspiration_agent"},
+                {"id": "booking_agent", "name": "booking_agent"},
+            ],
+        }
+    )
+
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+
+    assert len(report.tools) == 4
+    for item in report.tools:
+        assert item.availability is ToolAvailability.RUNTIME_ONLY
+        assert item.probe_mode is ToolProbeMode.RUNTIME_ONLY
+        assert item.implementation_validated is False
+        assert "google.adk" in item.reason
+        assert "sub-agent tool" in item.reason
+        assert "workers" not in item.reason
+    assert report.serves_external_driver is False
+
+
+def test_adk_agent_tools_certify_without_entrypoints_or_workers(tmp_path: Path) -> None:
+    source = _adk_travel_source(tmp_path)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan and book trips"],
+            "tools": [
+                {"name": "place_agent", "args": ["request"]},
+                {"name": "create_reservation", "args": ["request"]},
+                {"name": "day_of_agent", "args": ["request"]},
+                {"name": "google_search_grounding", "args": ["request"]},
+                {"name": "trip_monitor_agent", "args": ["request"]},
+            ],
+            "tool_entrypoints": [],
+            "workers": [],
+        }
+    )
+
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    by_tool = {item.tool: item for item in report.tools}
+
+    for name in ("place_agent", "create_reservation", "day_of_agent", "google_search_grounding"):
+        item = by_tool[name]
+        assert item.availability is ToolAvailability.RUNTIME_ONLY
+        assert item.probe_mode is ToolProbeMode.RUNTIME_ONLY
+        assert item.implementation_validated is False
+        assert item.entrypoint_mode == "framework"
+        assert "google.adk" in item.reason
+        assert "sub-agent tool" in item.reason
+        assert "workers" not in item.reason
+    # Listed only in sub_agents=[...], never wrapped in AgentTool -> still rejected.
+    assert by_tool["trip_monitor_agent"].availability is ToolAvailability.REJECTED
+    assert by_tool["trip_monitor_agent"].entrypoint_mode == "missing"
+    assert report.serves_external_driver is False
+
+
+@pytest.mark.parametrize("with_entry", [True, False], ids=["with_entry", "no_entry"])
+@pytest.mark.parametrize(
+    ("code", "tool_name", "tables_read", "tables_changed"),
+    [
+        # name literal differs from tool name
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='other_agent')\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # name= is a variable, not a string literal
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "NAME = 'place_agent'\nplace_agent = Agent(name=NAME)\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # only in sub_agents=[...], never wrapped in AgentTool
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='place_agent')\nroot = Agent(name='root', sub_agents=[place_agent])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # AgentTool wraps a different agent
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='place_agent')\nother = Agent(name='other')\n"
+            "root = Agent(name='root', tools=[AgentTool(agent=other)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # homegrown Agent class with no google.adk import
+        (
+            "class Agent:\n    def __init__(self, **kw): pass\nclass AgentTool:\n    def __init__(self, **kw): pass\n"
+            "place_agent = Agent(name='place_agent')\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # AgentTool(...) appears only in a string or comment
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='place_agent')\n# AgentTool(agent=place_agent)\n"
+            "DOC = 'AgentTool(agent=place_agent)'\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # defined inside a function, not at module top level
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "def build():\n    place_agent = Agent(name='place_agent')\n    return AgentTool(agent=place_agent)\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # BaseTool / FunctionTool instance is not accepted
+        (
+            "from google.adk.tools import FunctionTool, AgentTool\n"
+            "def f(): pass\nplace_agent = FunctionTool(func=f)\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # agent imported from another module
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "from app.other import place_agent\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # module does not parse
+        (
+            "from google.adk.agents import Agent\nplace_agent = Agent(name='place_agent'\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # tool declares tables_changed
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='place_agent')\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            [],
+            ["bookings"],
+        ),
+        # tool declares tables_read
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='place_agent')\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            ["bookings"],
+            [],
+        ),
+        # a Python function with the same name exists in source (indented/nested or another file)
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "class Helper:\n    def place_agent(self, x): return x\n"
+            "sub = Agent(name='place_agent')\nroot = Agent(name='root', tools=[AgentTool(agent=sub)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+        # top-level agent binding reassigned later
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "place_agent = Agent(name='place_agent')\nplace_agent = object()\n"
+            "root = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n",
+            "place_agent",
+            [],
+            [],
+        ),
+    ],
+)
+def test_adk_agent_tool_without_positive_evidence_stays_rejected(
+    tmp_path: Path,
+    with_entry: bool,
+    code: str,
+    tool_name: str,
+    tables_read: list[str],
+    tables_changed: list[str],
+) -> None:
+    source = tmp_path / "source"
+    (source / "app").mkdir(parents=True)
+    (source / "app" / "agent.py").write_text(code, encoding="utf-8")
+    entries = (
+        [{"tool": tool_name, "mode": "unreachable", "module": "app.agent", "callable": tool_name}]
+        if with_entry
+        else []
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "app",
+            "real_use_cases": ["assist users"],
+            "tools": [
+                {
+                    "name": tool_name,
+                    "args": ["q"],
+                    "tables_read": tables_read,
+                    "tables_changed": tables_changed,
+                }
+            ],
+            "tool_entrypoints": entries,
+            "workers": [{"id": "w", "name": "w"}],
+        }
+    )
+
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+
+    assert [item.availability for item in report.tools] == [ToolAvailability.REJECTED]
+
+
+def test_adk_agent_tool_rejects_duplicate_modules_non_agent_dirs_symlinks_and_ambiguous_entries(
+    tmp_path: Path,
+) -> None:
+    adk_code = (
+        "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+        "place_agent = Agent(name='place_agent')\nroot = Agent(name='root', tools=[AgentTool(agent=place_agent)])\n"
+    )
+    base_contract = AgentContract.model_validate(
+        {
+            "agent": "app",
+            "real_use_cases": ["assist"],
+            "tools": [{"name": "place_agent", "args": ["q"]}],
+            "tool_entrypoints": [],
+        }
+    )
+
+    # 1. Two modules expose the same ADK AgentTool name -> rejected.
+    dup = tmp_path / "dup"
+    (dup / "a").mkdir(parents=True)
+    (dup / "b").mkdir(parents=True)
+    (dup / "a" / "agent.py").write_text(adk_code, encoding="utf-8")
+    (dup / "b" / "agent.py").write_text(adk_code, encoding="utf-8")
+    assert certify_tool_inventory(base_contract, tmp_path, external_provider=False, source=dup).tools[0].availability is ToolAvailability.REJECTED
+
+    # 2. Proof only under tests/ or a hidden dir -> rejected.
+    for rel in ("tests/agent.py", ".hidden/agent.py"):
+        hidden = tmp_path / rel.replace("/", "_")
+        (hidden / Path(rel).parent).mkdir(parents=True)
+        (hidden / rel).write_text(adk_code, encoding="utf-8")
+        assert certify_tool_inventory(base_contract, tmp_path, external_provider=False, source=hidden).tools[0].availability is ToolAvailability.REJECTED
+
+    # 3. Proof only via symlink pointing outside the source -> rejected.
+    outside = tmp_path / "outside.py"
+    outside.write_text(adk_code, encoding="utf-8")
+    sym = tmp_path / "sym"
+    (sym / "app").mkdir(parents=True)
+    (sym / "app" / "agent.py").symlink_to(outside)
+    assert certify_tool_inventory(base_contract, tmp_path, external_provider=False, source=sym).tools[0].availability is ToolAvailability.REJECTED
+
+    # 4. Two entries plus valid proof -> stays ambiguous / rejected.
+    good = _adk_travel_source(tmp_path / "good")
+    ambiguous = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan"],
+            "tools": [{"name": "place_agent", "args": ["q"]}],
+            "tool_entrypoints": [
+                {"tool": "place_agent", "mode": "unreachable", "module": "a", "callable": "place_agent"},
+                {"tool": "place_agent", "mode": "unreachable", "module": "b", "callable": "place_agent"},
+            ],
+        }
+    )
+    row = certify_tool_inventory(ambiguous, tmp_path, external_provider=False, source=good).tools[0]
+    assert (row.availability, row.entrypoint_mode) == (ToolAvailability.REJECTED, "ambiguous")
+
+    # 5. source=None with no entry -> stays missing / rejected.
+    row_no_src = certify_tool_inventory(base_contract, tmp_path, external_provider=False, source=None).tools[0]
+    assert (row_no_src.availability, row_no_src.entrypoint_mode) == (ToolAvailability.REJECTED, "missing")
+
+
+def test_adk_source_scan_runs_once_per_certification_and_build_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import tool_certification as mod
+    from fi.alk.harness.build import blockers
+
+    source = _adk_travel_source(tmp_path)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan trips"],
+            "tools": [
+                {"name": "place_agent", "args": ["q"]},
+                {"name": "poi_agent", "args": ["q"]},
+                {"name": "create_reservation", "args": ["q"]},
+                {"name": "google_search_grounding", "args": ["q"]},
+            ],
+            "tool_entrypoints": [],
+        }
+    )
+
+    scan_calls = 0
+    ships_calls = 0
+    real_scan = mod.adk_agent_tool_names
+    real_ships = mod._ships_google_adk
+
+    def counting_scan(root: Path) -> frozenset[str]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(root)
+
+    def counting_ships(root: Path) -> bool:
+        nonlocal ships_calls
+        ships_calls += 1
+        return real_ships(root)
+
+    monkeypatch.setattr(mod, "adk_agent_tool_names", counting_scan)
+    monkeypatch.setattr(mod, "_ships_google_adk", counting_ships)
+
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    assert all(item.availability is ToolAvailability.RUNTIME_ONLY for item in report.tools)
+    assert (scan_calls, ships_calls) == (1, 1)
+
+    assert blockers(contract, str(source)) == []
+    assert (scan_calls, ships_calls) == (2, 2)
+
+    # Modifying the source between calls is observed immediately (no stale global cache).
+    (source / "travel_concierge" / "tools" / "search.py").unlink()
+    updated = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    by_tool = {item.tool: item for item in updated.tools}
+    assert by_tool["google_search_grounding"].availability is ToolAvailability.REJECTED
+    assert by_tool["place_agent"].availability is ToolAvailability.RUNTIME_ONLY
+    assert (scan_calls, ships_calls) == (3, 3)
+
+
+@pytest.mark.parametrize("with_entries", [True, False], ids=["with_entries", "no_entries_no_workers"])
+def test_the_build_check_lets_adk_agent_tools_through(tmp_path: Path, with_entries: bool) -> None:
+    from fi.alk.harness.build import blockers
+
+    source = _adk_travel_source(tmp_path)
+    entries = (
+        [
+            {
+                "tool": "place_agent",
+                "mode": "unreachable",
+                "module": "travel_concierge.sub_agents.inspiration.agent",
+                "callable": "place_agent",
+            },
+            {
+                "tool": "google_search_grounding",
+                "mode": "unreachable",
+                "module": "travel_concierge.tools.search",
+                "callable": "google_search_grounding",
+            },
+            {
+                "tool": "invented_tool",
+                "mode": "unreachable",
+                "module": "travel_concierge.sub_agents.inspiration.agent",
+                "callable": "invented_tool",
+            },
+        ]
+        if with_entries
+        else []
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan trips"],
+            "tools": [
+                {"name": "place_agent", "args": ["request"]},
+                {"name": "day_of_agent", "args": ["request"]},
+                {"name": "google_search_grounding", "args": ["request"]},
+                {"name": "invented_tool", "args": ["request"]},
+            ],
+            "tool_entrypoints": entries,
+            "workers": [{"id": "inspiration_agent", "name": "inspiration_agent"}] if with_entries else [],
+        }
+    )
+    blocked = blockers(contract, str(source))
+    assert not [one for one in blocked if "place_agent" in one]
+    assert not [one for one in blocked if "day_of_agent" in one]
+    assert not [one for one in blocked if "google_search_grounding" in one]
+    assert [one for one in blocked if one.startswith("invented_tool")]
+
+
+@pytest.mark.parametrize("with_entry", [True, False], ids=["with_entry", "no_entry"])
+@pytest.mark.parametrize("bundled_adk", ["google/adk/__init__.py", "google/adk.py"])
+def test_adk_agent_tool_rejected_when_source_ships_google_adk(
+    tmp_path: Path, bundled_adk: str, with_entry: bool
+) -> None:
+    source = _adk_travel_source(tmp_path)
+    fake_adk = source / bundled_adk
+    fake_adk.parent.mkdir(parents=True, exist_ok=True)
+    fake_adk.write_text("# local fake google.adk\n", encoding="utf-8")
+    entries = (
+        [
+            {
+                "tool": "place_agent",
+                "mode": "unreachable",
+                "module": "travel_concierge.sub_agents.inspiration.agent",
+                "callable": "place_agent",
+            }
+        ]
+        if with_entry
+        else []
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "travel_concierge",
+            "real_use_cases": ["plan trips"],
+            "tools": [{"name": "place_agent", "args": ["request"]}],
+            "tool_entrypoints": entries,
+            "workers": [{"id": "inspiration_agent", "name": "inspiration_agent"}],
+        }
+    )
+
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+
+    assert [item.availability for item in report.tools] == [ToolAvailability.REJECTED]
+
+
 def _certification(
     tool: str,
     availability: ToolAvailability,

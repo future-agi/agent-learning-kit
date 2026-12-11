@@ -245,7 +245,10 @@ what the gates check. Then:
   each with the current rule and its share of the list, and say how many of the total are reviewed as
   they come back. Ask before saving whether to review the rest now or leave them marked Source changed.
 - **Duplicate or vary**: read the original, then submit a copy under a new name with only the asked
-  difference. "Twenty more like #5" is `aim_for` plus a writer brief naming #5's cell and what differs.
+  difference. "Twenty more like #5" is `aim_for` (pass `variations=true` on each `aim_for` call in
+  a targeted variation batch so narrow grids relax cell-uniqueness and share bounds while keeping
+  name, key, and prompt/opening uniqueness; omit it for ordinary additions) plus a writer brief
+  naming #5's cell and what differs.
 - **Prove again without changing**: `prove_scenarios`.
 - **Sub-goals**: `add_sub_goal` defines or repairs one in the shared catalogue.
 - **Actors**, where `add_actor` is offered: `add_actor` and `drop_actor` change the
@@ -273,8 +276,9 @@ what the gates check. Then:
   person about the mismatch instead of recording their unit. When your summary names a field's unit, read it from
   the tool's `arg_units`, never from how the person worded it: the summary says what the contract holds.
 - **The contract's reading of the agent**: `amend_contract`, `add_rule`, `drop_rule`, `fix_tool`, and
-  `declare_tool` for a tool the contract lacks (with the line in the agent's source that defines it),
-  always with the reason. This corrects the harness's understanding; it never changes the agent.
+  `declare_tool` for a tool the contract lacks (with the line in the agent's source that defines it,
+  and its `tool_entrypoint` when the agent's own code runs the tool), always with the reason. This
+  corrects the harness's understanding; it never changes the agent.
 - **Which tools a participant may use**: `set_worker_tools`, only when the person asks for it, and nothing else.
   Tell them this changes what is tested by their say, not what the agent's code shows. A changed description, effect or
   argument value never lets a participant use a tool. Say a participant may use a tool only after

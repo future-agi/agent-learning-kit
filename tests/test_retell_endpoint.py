@@ -118,14 +118,17 @@ def test_parallel_ambiguous_starts_reconcile_only_their_owned_calls():
         }
     ]
     stopped = []
+    by_marker = {}
 
     async def handler(request):
         if request.url.path == "/v2/create-phone-call":
             body = json.loads(request.content)
             index = len(rows)
+            call_id = f"owned_{index}"
+            by_marker[body["metadata"]["futureagi_call_id"]] = call_id
             rows.append(
                 {
-                    "call_id": f"owned_{index}",
+                    "call_id": call_id,
                     "from_number": body["from_number"],
                     "to_number": body["to_number"],
                     "start_timestamp": 1000 + index * 100,
@@ -168,7 +171,9 @@ def test_parallel_ambiguous_starts_reconcile_only_their_owned_calls():
                     for originator in originators
                 )
             )
-            assert results == [["owned_1"], ["owned_2"]]
+            assert results == [
+                [by_marker[originator._call_marker]] for originator in originators
+            ]
 
     _run(run())
     assert sorted(stopped) == ["owned_1", "owned_2"]

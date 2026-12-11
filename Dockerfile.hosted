@@ -25,7 +25,7 @@ COPY --from=node20 /usr/local/bin/node /opt/node20/bin/node
 COPY --from=node20 /usr/local/lib/node_modules/npm /opt/node20/lib/node_modules/npm
 COPY --from=node22 /usr/local/bin/node /opt/node22/bin/node
 COPY --from=node22 /usr/local/lib/node_modules/npm /opt/node22/lib/node_modules/npm
-# Corepack installs a Node agent's lockfile with the exact npm or pnpm its packageManager pins.
+# Corepack installs a Node agent's lockfile with the exact npm, pnpm or yarn its packageManager pins.
 COPY --from=node22 /usr/local/lib/node_modules/corepack /opt/node22/lib/node_modules/corepack
 # Keep alternate interpreters at the prefix they were compiled for. Copying the same tree under
 # /opt makes the executable start, but every venv it creates still searches /usr/local for the
@@ -98,7 +98,8 @@ RUN PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     && alk-chromium --version
 
 # The two users that run environment-authored handlers map an id from a range of their own
-# (handler_host). svc-tools' is clear of those useradd may hand out from 100000 up.
+# (handler_host). Clear useradd's automatic subuid/subgid entries for svc-* users so non-handler
+# users (svc-agent, etc.) get no range and svc-tools keeps a single explicit range.
 RUN groupadd --gid 2000 svc-control \
     && useradd --uid 2000 --gid 2000 --create-home --shell /bin/bash svc-control \
     && groupadd --gid 2001 svc-agent \
@@ -111,8 +112,10 @@ RUN groupadd --gid 2000 svc-control \
     && useradd --uid 2004 --gid 2004 --create-home --shell /usr/sbin/nologin svc-door \
     && groupadd --gid 2005 svc-browser \
     && useradd --uid 2005 --gid 2005 --create-home --shell /usr/sbin/nologin svc-browser \
-    && printf 'svc-control:100000:65536\nsvc-tools:655360:1\n' >> /etc/subuid \
-    && printf 'svc-control:100000:65536\nsvc-tools:655360:1\n' >> /etc/subgid \
+    && (grep -v '^svc-' /etc/subuid > /tmp/subuid || true) && mv /tmp/subuid /etc/subuid \
+    && (grep -v '^svc-' /etc/subgid > /tmp/subgid || true) && mv /tmp/subgid /etc/subgid \
+    && printf 'svc-control:165536:65536\nsvc-tools:655360:1\n' >> /etc/subuid \
+    && printf 'svc-control:165536:65536\nsvc-tools:655360:1\n' >> /etc/subgid \
     && install -d -o svc-control -g svc-control -m 0755 /work /work/artifacts \
     && install -d -o svc-control -g svc-control -m 0700 /run/futureagi /run/user/2000 \
     && install -d -o root -g root -m 0755 /opt/alk
@@ -186,6 +189,12 @@ ENV PATH="/opt/alk-venv/bin:/usr/lib/postgresql/16/bin:/opt/erlang/bin:/opt/rabb
     PYTHONDONTWRITEBYTECODE=1 \
     XDG_RUNTIME_DIR=/run/user/2000 \
     ALK_HANDLER_ISOLATION=namespace
+
+# Defence in depth: lock root's password and strip setuid from interactive elevation tools.
+RUN passwd -l root \
+    && for f in /bin/su /usr/bin/newgrp /usr/bin/chsh /usr/bin/chfn /usr/bin/gpasswd; do \
+         if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; \
+       done
 
 USER svc-control
 WORKDIR /work

@@ -32,14 +32,30 @@ from .hosted_entrypoint import (
     peek_simulator_provider_secret_values,
 )
 from .hosted_scheduler import HostedScheduler, ResultReceipt, WorldPool
-from .job import HarnessJob
+from .job import HarnessJob, RuntimeRequirements
 from .process_runtime import (
     ProcessRuntimeProvider,
     default_user_resolver,
     fixed_sandbox_user_resolver,
 )
-from .scenario_source import load_scenarios
+from .scenario_source import _scenarios_for_execution_manifest, load_scenarios
 from .secrets import runtime_configuration_value
+
+
+def local_runtime_requirements() -> RuntimeRequirements:
+    """Size a local run from the host, with room for admission of one world."""
+    try:
+        host_total_mb = (
+            os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
+        )
+    except (AttributeError, OSError, ValueError):
+        host_total_mb = 4096
+    # Admission reserves 0.5 CPU / 1 GiB plus 0.8 CPU / 0.95 GiB per world.
+    # RuntimeRequirements takes integer CPU units; round up to 2 CPU / 2 GiB.
+    return RuntimeRequirements(
+        cpu_units=max(2, min(os.cpu_count() or 2, 4)),
+        memory_mb=max(2048, min(host_total_mb // 2, 8192)),
+    )
 
 
 class LocalCertifiedRunError(RuntimeError):
@@ -126,7 +142,9 @@ class LocalCertifiedSink:
         return str(path)
 
 
-async def check_local_runtime_readiness(job: HarnessJob, source: Path, authoring: Path) -> None:
+async def check_local_runtime_readiness(
+    job: HarnessJob, source: Path, authoring: Path
+) -> None:
     """Probe the disposable target using the local execution credential boundary."""
     with tempfile.TemporaryDirectory(
         prefix="alk-local-readiness-", dir=_shared_temporary_parent(authoring.parent)
@@ -150,6 +168,154 @@ async def check_local_runtime_readiness(job: HarnessJob, source: Path, authoring
         )
 
 
+async def run_frozen_bundle(
+    job: HarnessJob,
+    *,
+    source: Path,
+    bundle_dir: Path,
+    work: Path,
+    sink: LocalCertifiedSink,
+) -> tuple[int, int]:
+    """Execute an already-certified bundle through the real ``HostedScheduler``.
+
+    Returns ``(exit_status, completed_scenarios)`` where status 2 means the calls ran but one or
+    more behavioral checks failed.
+    """
+    work.mkdir(parents=True, exist_ok=True)
+    # Runtime children execute as svc-* users and must traverse this controller-owned parent.
+    work.chmod(0o755)
+    job_path = work / "job.json"
+    if not job_path.is_file():
+        job_path.write_text(job.model_dump_json(), encoding="utf-8")
+    secrets = work / "secrets.json"
+    if not secrets.is_file():
+        values = _runtime_values(job)
+        secrets.write_text(json.dumps(values), encoding="utf-8")
+        secrets.chmod(0o600)
+    purposes = job_secret_purposes(job)
+    target_values = peek_target_provider_secret_values(secrets, purposes)
+    simulator_values = peek_simulator_provider_secret_values(secrets, purposes)
+
+    active_bundle = work / "bundle"
+    if bundle_dir.resolve() != active_bundle.resolve():
+        if active_bundle.exists():
+            shutil.rmtree(active_bundle)
+        shutil.copytree(bundle_dir, active_bundle)
+    _make_local_seed_files_readable(active_bundle)
+    manifest = load_bundle_v2(active_bundle)
+
+    run_root = sink.root
+    run_id = run_root.name
+    # Validation reads a private copy, so the original handoff still exists here.  The
+    # execution provider consumes and unlinks it on first provision, exactly like hosted.
+    provider = ProcessRuntimeProvider(
+        check_host_engine_binaries=True,
+        secrets_path=secrets,
+        secret_purpose_map=purposes,
+        user_resolver=(
+            fixed_sandbox_user_resolver
+            if os.environ.get("ALK_FIXED_SANDBOX_USER") == "1"
+            else default_user_resolver
+        ),
+        require_declared_user=False,
+        generic_artifact_root=run_root / "generic-harness",
+    )
+    from .bundle_v2 import RuntimeKindV2
+    from .world.observation import ObservationWorldFactory
+
+    if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
+        from .compose_integration import provider as compose_provider
+
+        provider = compose_provider(target_values, run_root / "compose-logs")
+        world_factory = ObservationWorldFactory(active_bundle)
+    else:
+        surface_lookup = getattr(provider, "world_surface", None)
+        world_factory = ProcessWorldFactory(
+            work,
+            active_bundle,
+            **(
+                {"surface_lookup": surface_lookup} if surface_lookup is not None else {}
+            ),
+        )
+    pool = WorldPool(
+        provider,
+        bundle=manifest,
+        source=source,
+        bundle_dir=active_bundle,
+        work_directory=work,
+        instances=job.runtime.parallelism,
+        outbound=sink,
+    )
+    call_runner = None
+    try:
+        await pool.start()
+        scenarios = load_scenarios(active_bundle)
+        execution_manifest = job.metadata.get("execution_manifest")
+        if isinstance(execution_manifest, list) and execution_manifest:
+            scenarios = _scenarios_for_execution_manifest(scenarios, execution_manifest)
+        context = CallRunnerContext(
+            job=job,
+            bundle_dir=active_bundle,
+            work_directory=work,
+            evidence_seam=manifest.runtime.evidence_seam,
+            target_provider_secret_values=target_values,
+            simulator_provider_secret_values=simulator_values,
+            attempt_number=1,
+            source_directory=source,
+        )
+        call_runner = _default_build_call_runner(sink, context)
+        scheduler = HostedScheduler(
+            pool=pool,
+            world_factory=world_factory,
+            call_runner=call_runner,
+            outbound=sink,
+            job_seed=job.seed or 0,
+            require_tool_workflow=job.require_tool_workflow,
+        )
+        result = await scheduler.run(scenarios)
+        summary = {
+            "run_id": run_id,
+            "aborted": dataclasses.asdict(result.aborted) if result.aborted else None,
+            "receipts": [dataclasses.asdict(item) for item in sink.receipts],
+        }
+        (sink.root / "run.json").write_text(
+            json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"
+        )
+        if result.aborted is not None:
+            raise LocalCertifiedRunError(
+                result.aborted.domain,
+                result.aborted.code,
+                result.aborted.message,
+                completed_scenarios=len(sink.receipts),
+            )
+        for receipt in sink.receipts:
+            if receipt.status == "errored":
+                failure = receipt.failure
+                raise LocalCertifiedRunError(
+                    failure.domain if failure else "infrastructure",
+                    failure.code if failure else "scenario_errored",
+                    failure.message
+                    if failure
+                    else f"Scenario {receipt.scenario_key} errored without failure details",
+                    completed_scenarios=len(sink.receipts),
+                )
+        failed = any(item.status != "passed" for item in sink.receipts)
+        return (2 if failed else 0), len(sink.receipts)
+    finally:
+        close = getattr(call_runner, "close", None)
+        if callable(close):
+            await close()
+        await pool.close()
+        from .process_diagnostics import upload_process_logs
+
+        try:
+            await upload_process_logs(run_root / "generic-harness", sink)
+        except OSError:
+            import logging
+
+            logging.getLogger(__name__).warning("process diagnostic collection failed")
+
+
 async def run_local_certified(
     job: HarnessJob,
     *,
@@ -163,7 +329,6 @@ async def run_local_certified(
     """
 
     values = _runtime_values(job)
-    purposes = job_secret_purposes(job)
     temporary_parent = _shared_temporary_parent(authoring.parent)
     with tempfile.TemporaryDirectory(
         prefix=f"alk-local-certified-{job.job_id[:8]}-", dir=temporary_parent
@@ -176,8 +341,6 @@ async def run_local_certified(
         secrets = work / "secrets.json"
         secrets.write_text(json.dumps(values), encoding="utf-8")
         secrets.chmod(0o600)
-        target_values = peek_target_provider_secret_values(secrets, purposes)
-        simulator_values = peek_simulator_provider_secret_values(secrets, purposes)
 
         async def local_validate(candidate_job, candidate_source, candidate_authoring):
             return await validate_once(
@@ -196,11 +359,6 @@ async def run_local_certified(
         )
 
         frozen = authoring / "generic-harness" / "certified-bundle"
-        bundle_dir = work / "bundle"
-        shutil.copytree(frozen, bundle_dir)
-        _make_local_seed_files_readable(bundle_dir)
-        manifest = load_bundle_v2(bundle_dir)
-
         runs = authoring / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         run_root = Path(
@@ -209,110 +367,19 @@ async def run_local_certified(
                 dir=runs,
             )
         )
-        run_id = run_root.name
         sink = LocalCertifiedSink(run_root)
-        # Validation reads a private copy, so the original handoff still exists here.  The
-        # execution provider consumes and unlinks it on first provision, exactly like hosted.
-        provider = ProcessRuntimeProvider(
-            secrets_path=secrets,
-            secret_purpose_map=purposes,
-            user_resolver=(
-                fixed_sandbox_user_resolver
-                if os.environ.get("ALK_FIXED_SANDBOX_USER") == "1"
-                else default_user_resolver
-            ),
-            require_declared_user=False,
-            generic_artifact_root=run_root / "generic-harness",
-        )
-        from .bundle_v2 import RuntimeKindV2
-        from .world.observation import ObservationWorldFactory
-        if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
-            from .compose_integration import provider as compose_provider
-            provider = compose_provider(target_values, run_root / "compose-logs")
-            world_factory = ObservationWorldFactory(bundle_dir)
-        else:
-            surface_lookup = getattr(provider, "world_surface", None)
-            world_factory = ProcessWorldFactory(
-                work, bundle_dir, **({"surface_lookup": surface_lookup} if surface_lookup is not None else {})
-            )
-        pool = WorldPool(
-            provider,
-            bundle=manifest,
+        return await run_frozen_bundle(
+            job,
             source=source,
-            bundle_dir=bundle_dir,
-            work_directory=work,
-            instances=job.runtime.parallelism,
-            outbound=sink,
+            bundle_dir=frozen,
+            work=work,
+            sink=sink,
         )
-        call_runner = None
-        try:
-            await pool.start()
-            scenarios = load_scenarios(bundle_dir)
-            context = CallRunnerContext(
-                job=job,
-                bundle_dir=bundle_dir,
-                work_directory=work,
-                evidence_seam=manifest.runtime.evidence_seam,
-                target_provider_secret_values=target_values,
-                simulator_provider_secret_values=simulator_values,
-                attempt_number=1,
-                source_directory=source,
-            )
-            call_runner = _default_build_call_runner(sink, context)
-            scheduler = HostedScheduler(
-                pool=pool,
-                world_factory=world_factory,
-                call_runner=call_runner,
-                outbound=sink,
-                job_seed=job.seed or 0,
-                require_tool_workflow=job.require_tool_workflow,
-            )
-            result = await scheduler.run(scenarios)
-            summary = {
-                "run_id": run_id,
-                "aborted": dataclasses.asdict(result.aborted)
-                if result.aborted
-                else None,
-                "receipts": [dataclasses.asdict(item) for item in sink.receipts],
-            }
-            (sink.root / "run.json").write_text(
-                json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"
-            )
-            if result.aborted is not None:
-                raise LocalCertifiedRunError(
-                    result.aborted.domain,
-                    result.aborted.code,
-                    result.aborted.message,
-                    completed_scenarios=len(sink.receipts),
-                )
-            for receipt in sink.receipts:
-                if receipt.status == "errored":
-                    failure = receipt.failure
-                    raise LocalCertifiedRunError(
-                        failure.domain if failure else "infrastructure",
-                        failure.code if failure else "scenario_errored",
-                        failure.message
-                        if failure
-                        else f"Scenario {receipt.scenario_key} errored without failure details",
-                        completed_scenarios=len(sink.receipts),
-                    )
-            failed = any(item.status != "passed" for item in sink.receipts)
-            return (2 if failed else 0), len(sink.receipts)
-        finally:
-            close = getattr(call_runner, "close", None)
-            if callable(close):
-                await close()
-            await pool.close()
-            from .process_diagnostics import upload_process_logs
-
-            try:
-                await upload_process_logs(run_root / "generic-harness", sink)
-            except OSError:
-                import logging
-
-                logging.getLogger(__name__).warning(
-                    "process diagnostic collection failed"
-                )
 
 
-__all__ = ["LocalCertifiedRunError", "LocalCertifiedSink", "run_local_certified"]
+__all__ = [
+    "LocalCertifiedRunError",
+    "LocalCertifiedSink",
+    "run_frozen_bundle",
+    "run_local_certified",
+]
