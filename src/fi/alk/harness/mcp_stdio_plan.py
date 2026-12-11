@@ -410,6 +410,11 @@ class ProcessStdioPlanResult:
     root: Path | None = None
 
 
+def is_python_language(language: str) -> bool:
+    """Whether `language` names a Python agent (or is unset, which defaults to Python)."""
+    return str(language or "python").strip().lower() in {"", "python", "py"}
+
+
 def plan_process_stdio_servers(
     base: Path,
     run_command: Sequence[str],
@@ -417,12 +422,18 @@ def plan_process_stdio_servers(
     working_directory: str = ".",
     agent_tools: Sequence[str] = (),
     in_process: Iterable[Mapping[str, str]] = (),
+    language: str = "python",
+    browser_only: bool = False,
 ) -> ProcessStdioPlanResult:
     """Shared stdio MCP planner for prebuilt, user-built Bundle V2, and validation runs.
 
     Unwraps ``run_command`` to find the folder it starts in, guards against start folders
     resolving outside ``base / working_directory``, and plans stdio servers from ``.mcp.json``.
+    Non-Python and browser-only agents never get a stdio stand-in.
     """
+    if browser_only or not is_python_language(language):
+        return ProcessStdioPlanResult(plan=None)
+
     from .bundle_author_v2 import _unwrapped_start
 
     root = (base / (working_directory or ".")).resolve()
@@ -475,6 +486,8 @@ def rewrite_config(
     rewritten = dict(servers)
     for name, entry in servers.items():
         if not is_stdio(entry):
+            continue
+        if name not in plan_servers and name not in passthrough_set:
             continue
         tools_value = (
             "*"

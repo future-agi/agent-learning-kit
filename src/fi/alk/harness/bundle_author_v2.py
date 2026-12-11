@@ -5101,12 +5101,68 @@ def with_in_process_workers(
     return replace(plan, processes=processes)
 
 
+def _world_served_tools(
+    bound: Sequence[Mapping[str, str]],
+    authoring: Path | None,
+) -> set[str]:
+    """Tool names that `world-mcp` will serve for this bundle."""
+    served = {str(item["name"]) for item in bound if item.get("name")}
+    if authoring is None:
+        return served
+    from .releases import TOOLS as RELEASE_TOOLS_FILE
+
+    tools_file = authoring / RELEASE_TOOLS_FILE
+    if tools_file.is_file():
+        try:
+            raw_tools = json.loads(tools_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_tools = []
+        if isinstance(raw_tools, list):
+            for entry in raw_tools:
+                if isinstance(entry, Mapping):
+                    name = str(entry.get("name") or "").strip()
+                    if name:
+                        served.add(name)
+    for candidate in (authoring / "world" / "handlers", authoring / "handlers"):
+        if candidate.is_dir():
+            served.update(
+                path.stem for path in candidate.glob("*.py") if path.is_file()
+            )
+            break
+    return served
+
+
+def _stdio_source_dirs(
+    source: Path,
+    working_directory: str,
+    start: Path | None,
+) -> list[str]:
+    """Relative directories under the bundle root that hold agent modules imported by handlers."""
+    root = source.resolve()
+    candidates: list[Path] = []
+    wd = (root / (working_directory or ".")).resolve()
+    candidates.append(wd)
+    if start is not None:
+        candidates.append(start.resolve())
+    candidates.append(root)
+    seen: list[str] = []
+    for candidate in candidates:
+        if not candidate.is_relative_to(root):
+            continue
+        rel = candidate.relative_to(root).as_posix() or "."
+        if rel not in seen:
+            seen.append(rel)
+    return seen
+
+
 def with_stdio_mcp(
     plan: EnvironmentPlanV2,
     source: Path,
     contract_body: dict[str, Any] | None,
     *,
     language: str = "python",
+    browser_only: bool = False,
+    authoring: Path | None = None,
 ) -> EnvironmentPlanV2:
     """Plan `.mcp.json` stdio tool servers for the control service and wire `world-mcp`."""
     if not plan.control_service:
@@ -5135,12 +5191,24 @@ def with_stdio_mcp(
         if isinstance(tool, dict) and str(tool.get("name") or "").strip()
     ]
     bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
+    needs = {
+        str(item).strip().lower()
+        for item in (contract.get("environment_needs") or ())
+        if str(item).strip()
+    }
+    is_browser_only = browser_only or (
+        ("browser" in needs or "desktop" in needs)
+        and not agent_tools
+        and not bound
+    )
     result = plan_process_stdio_servers(
         source,
         control.run_command,
         working_directory=control.working_directory,
         agent_tools=agent_tools,
         in_process=bound,
+        language=language,
+        browser_only=is_browser_only,
     )
     if result.plan is None:
         return plan
@@ -5148,6 +5216,23 @@ def with_stdio_mcp(
         raise BundleAuthorError(
             f"compose_agent_tools_unbound: {result.plan.unreadable}"
         )
+    world_tools = _world_served_tools(bound, authoring)
+    swapped_servers: dict[str, dict[str, str]] = {}
+    swapped_passthrough: set[str] = set()
+    if world_tools:
+        for server_name, mapped in result.plan.servers.items():
+            if server_name in result.plan.passthrough:
+                swapped_passthrough.add(server_name)
+                swapped_servers[server_name] = dict(mapped)
+            elif mapped and set(mapped.values()) <= world_tools:
+                swapped_servers[server_name] = dict(mapped)
+    if not swapped_servers and not swapped_passthrough:
+        return plan
+    filtered_plan = replace(
+        result.plan,
+        servers=swapped_servers,
+        passthrough=frozenset(swapped_passthrough),
+    )
     names = {process.name for process in plan.processes}
     processes: list[ManagedProcess | SourceProcess] = []
     for process in plan.processes:
@@ -5160,7 +5245,7 @@ def with_stdio_mcp(
                 update={
                     "environment": {
                         **process.environment,
-                        STDIO_PLAN_ENV: result.plan.as_environment(),
+                        STDIO_PLAN_ENV: filtered_plan.as_environment(),
                         WORLD_MCP_URL_ENV: f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
                     },
                     "depends_on": depends,
@@ -5171,6 +5256,9 @@ def with_stdio_mcp(
     readiness = list(plan.readiness)
     if WORLD_MCP not in names:
         has_db = "world-db" in names
+        source_dirs = _stdio_source_dirs(
+            source, control.working_directory, result.start
+        )
         processes.append(
             SourceProcess(
                 name=WORLD_MCP,
@@ -5179,6 +5267,7 @@ def with_stdio_mcp(
                 run_command=[HARNESS_PYTHON, "-m", "fi.alk.harness.world_mcp"],
                 environment={
                     "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
+                    "ALK_WORLD_MCP_SOURCE_DIRS": ":".join(source_dirs),
                     **(
                         {"DATABASE_URL": "{{WORLD_DATABASE_URL}}"}
                         if has_db
@@ -8207,6 +8296,7 @@ def author_bundle_v2(
         source_root,
         contract_body,
         language=agent_language,
+        authoring=authoring_root,
     )
     if contract_body:
         contract_body = with_door_unreached(
