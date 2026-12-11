@@ -609,6 +609,21 @@ def certify_tool_inventory(
             and _script_defined_in_source(contract, tool.name, entry, source)
         ):
             results.append(_js_runtime_only_certification(tool.name, entry))
+        elif source is not None and not is_js and traced_framework_tool(entry, source):
+            # The SDK traces tools created inside factories as well as module-level
+            # functions. Use the same source evidence as the initial build gate;
+            # their execution still has to be observed in the real agent process.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode,
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason="the Agents SDK runs this source-defined tool; calls are traced during runs",
+                )
+            )
         elif source is not None and not is_js and _watched_in_source(entry, source):
             # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
             # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,
