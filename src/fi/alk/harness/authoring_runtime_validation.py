@@ -861,6 +861,7 @@ class RuntimeValidationError(RuntimeError):
         failure: HarnessFailure | None = None,
         severity: Literal["hard", "soft"] = "hard",
         soft_problems: Sequence[RepairProblem] = (),
+        input_request: Any = None,
         blocked_egress_notes: Sequence[str] = (),
         unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
         retryable_probe_candidate: bool = False,
@@ -872,6 +873,7 @@ class RuntimeValidationError(RuntimeError):
         self.failure = failure
         self.severity: Literal["hard", "soft"] = severity
         self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
+        self.input_request: Any = input_request
         self.blocked_egress_notes: tuple[str, ...] = tuple(blocked_egress_notes)
         self.unconfirmed_proxy_blocked_hosts: tuple[str, ...] = tuple(
             unconfirmed_proxy_blocked_hosts
@@ -918,6 +920,7 @@ def _with_egress_note(
         failure=error.failure,
         severity=error.severity,
         soft_problems=error.soft_problems,
+        input_request=error.input_request,
         blocked_egress_notes=normalized_hosts,
         unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
     )
@@ -3429,6 +3432,13 @@ async def validate_once(
                     drivable = None
             return ValidationOutcome(len(scenarios), drivable)
         except RuntimeValidationError as exc:
+            from .input_needed import missing_inputs_from_exception
+
+            detected_input = exc.input_request or missing_inputs_from_exception(
+                exc,
+                failed_stage="validating_environment",
+                resume_stage="validation",
+            )
             validation_error = RuntimeValidationError(
                 exc.phase,
                 outbound.redact_outbound_text(
@@ -3439,13 +3449,29 @@ async def validate_once(
                 failure=exc.failure,
                 severity=exc.severity,
                 soft_problems=exc.soft_problems,
+                input_request=detected_input,
                 blocked_egress_notes=exc.blocked_egress_notes,
                 unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
             )
         except Exception as exc:
+            from .input_needed import (
+                manifest_target_secret_names,
+                missing_inputs_from_exception,
+            )
+
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
                 phase = "infrastructure"
+            detected_input = missing_inputs_from_exception(
+                exc,
+                failed_stage="validating_environment",
+                resume_stage="validation",
+                candidate_env_names=(
+                    manifest_target_secret_names(manifest)
+                    if manifest is not None
+                    else ()
+                ),
+            )
             validation_error = RuntimeValidationError(
                 phase,
                 outbound.redact_outbound_text(
@@ -3454,6 +3480,7 @@ async def validate_once(
                 diagnostics=tuple(getattr(exc, "diagnostics", ())),
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
                 failure=getattr(exc, "failure", None),
+                input_request=detected_input,
             )
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -3535,12 +3562,18 @@ async def validate_once(
                 )
                 control_service = (
                     getattr(manifest.runtime, "control_service", None)
-                    if manifest is not None else None
+                    if manifest is not None
+                    else None
                 )
                 if control_service:
-                    validation_error.target_process_evidence = retained_process_evidence(
-                        process_logs, logs_before, redaction_values,
-                        process_name=control_service, masks=source_masks,
+                    validation_error.target_process_evidence = (
+                        retained_process_evidence(
+                            process_logs,
+                            logs_before,
+                            redaction_values,
+                            process_name=control_service,
+                            masks=source_masks,
+                        )
                     )
             except _SourceMasksUnavailable:
                 pass  # logged where the walk failed
@@ -3549,6 +3582,17 @@ async def validate_once(
                     "process evidence withheld from the repair (%s)",
                     type(exc).__name__,
                     exc_info=True,
+                )
+            if (
+                validation_error.input_request is None
+                and validation_error.failure is None
+            ):
+                from .input_needed import missing_inputs_from_exception
+
+                validation_error.input_request = missing_inputs_from_exception(
+                    validation_error,
+                    failed_stage="validating_environment",
+                    resume_stage="validation",
                 )
             raise validation_error from None
 
@@ -4645,6 +4689,11 @@ async def _validate_and_repair(
                 # How long one more validation takes, so a held-case round leaves room for it before the deadline.
                 last_validation = _held_clock() - validation_started
             except RuntimeValidationError as exc:
+                if getattr(exc, "input_request", None) is not None:
+                    # Missing user-supplied credentials/configuration cannot be invented
+                    # by automated LLM repair; surface immediately so the platform can park
+                    # and ask the user.
+                    raise
                 if readiness_only and exc.phase == "scenarios":
                     raise
                 diagnostics = exc.diagnostics or (

@@ -19,7 +19,7 @@ import stat
 from collections import deque
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import AbstractSet, Callable, Iterable, Iterator, Mapping, TYPE_CHECKING, Literal
+from typing import AbstractSet, Callable, Iterable, Iterator, Mapping, Sequence, TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 import yaml
@@ -2278,6 +2278,8 @@ __all__ = [
     "CredentialManifest",
     "CredentialChoice",
     "CredentialRequirement",
+    "EnvironmentObligation",
+    "MissingConfigurationError",
     "RequirementKind",
     "RequirementStatus",
     "discover_credentials",
@@ -2291,19 +2293,27 @@ class EnvironmentObligation(BaseModel):
     source_location: str
 
 
+class MissingConfigurationError(ValueError):
+    """Structured error raised when required runtime environment declarations are absent."""
+
+    def __init__(self, missing: Sequence[EnvironmentObligation]) -> None:
+        self.missing: tuple[EnvironmentObligation, ...] = tuple(missing)
+        super().__init__(
+            "target_runtime_configuration_missing: "
+            + ", ".join(
+                f"{item.process}:{item.environment_name} ({item.source_location})"
+                for item in self.missing
+            )
+        )
+
+
 class ConfigurationAdmission(BaseModel):
     status: Literal["selection_pending", "validation_pending"] = "selection_pending"
     missing: list[EnvironmentObligation] = Field(default_factory=list)
 
     def require_no_missing_declarations(self) -> None:
         if self.missing:
-            raise ValueError(
-                "target_runtime_configuration_missing: "
-                + ", ".join(
-                    f"{item.process}:{item.environment_name} ({item.source_location})"
-                    for item in self.missing
-                )
-            )
+            raise MissingConfigurationError(self.missing)
 
 
 def assess_configuration(

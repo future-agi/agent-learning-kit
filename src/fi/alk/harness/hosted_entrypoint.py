@@ -3028,6 +3028,28 @@ async def run_job(
                 policy_endpoint=bool((job.metadata or {}).get("policy_endpoint")),
             )
         except PreflightError as exc:
+            from .input_needed import (
+                manifest_target_secret_names,
+                missing_inputs_from_exception,
+                write_input_needed,
+            )
+
+            input_request = missing_inputs_from_exception(
+                exc,
+                failed_stage=HarnessStage.VALIDATING_ENVIRONMENT.value,
+                resume_stage="checks",
+                candidate_env_names=manifest_target_secret_names(manifest),
+            )
+            if input_request is not None:
+                marker_dir = (
+                    work_directory / "authoring"
+                    if (work_directory / "authoring").is_dir()
+                    else work_directory
+                )
+                try:
+                    write_input_needed(input_request, marker_dir)
+                except OSError:
+                    logger.warning("could not write build input-needed marker", exc_info=True)
             return await _fail(
                 domain=FailureDomain.ENVIRONMENT,
                 fail_stage=HarnessStage.VALIDATING_ENVIRONMENT,

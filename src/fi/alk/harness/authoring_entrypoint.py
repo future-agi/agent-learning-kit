@@ -1153,6 +1153,8 @@ def build_deadline(args: argparse.Namespace, started: float) -> float:
 
 def _await_harness(output: Path) -> int:
     """Wait while the conversation's harness builds the environment in this sandbox."""
+    from .input_needed import EXIT_NEEDS_INPUT, INPUT_NEEDED_FILE, read_input_needed
+
     finished = output / ".futureagi-build-finished.json"
     deadline = time.monotonic() + int(
         os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300
@@ -1162,6 +1164,11 @@ def _await_harness(output: Path) -> int:
         if (output / FAILURE_FILE).is_file():
             print(failure_message(output), file=sys.stderr)
             return EXIT_REFUSED
+        if (output / INPUT_NEEDED_FILE).is_file():
+            request = read_input_needed(output)
+            summary = request.summary if request is not None else "Additional input is required."
+            print(f"input_needed: {summary}", file=sys.stderr, flush=True)
+            return EXIT_NEEDS_INPUT
         if finished.is_file():
             return 0
         time.sleep(5)
@@ -1353,6 +1360,20 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         type=Path,
         help="A reading's raw contract.json at /work/seed/contract.json; the build reuses it when it matches the job",
     )
+    parser.add_argument(
+        "--resume-stage",
+        default=None,
+        help=(
+            "Resume an interrupted or parked build from a verified checkpoint stage "
+            "(start, world, scenarios, validation, checks)"
+        ),
+    )
+    parser.add_argument(
+        "--user-inputs",
+        type=Path,
+        default=None,
+        help="Optional non-secret JSON document carrying user answers supplied to resume the build",
+    )
     args = parser.parse_args(argv)
     from .grounding import publish_source_root
 
@@ -1493,6 +1514,27 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     source_kind = agent_source_kind(job, profile)
     source_free_provider = source_kind == "provider"
 
+    from .input_needed import (
+        clear_input_needed,
+        load_user_inputs,
+        normalize_resume_stage,
+        user_inputs_guidance,
+    )
+
+    resume_stage = (
+        normalize_resume_stage(args.resume_stage)
+        if args.resume_stage is not None
+        else None
+    )
+    output_dir = args.output.resolve()
+    if resume_stage is not None:
+        clear_input_needed(output_dir)
+        (output_dir / FAILURE_FILE).unlink(missing_ok=True)
+        if resume_stage in ("world", "scenarios"):
+            (output_dir / ".futureagi-build-finished.json").unlink(missing_ok=True)
+    resumed_user_inputs = load_user_inputs(args.user_inputs)
+    extra_user_guidance = user_inputs_guidance(resumed_user_inputs)
+
     async def runtime_readiness(candidate_job, source, authoring):
         from .authoring_runtime_validation import (
             RuntimeValidationError,
@@ -1512,11 +1554,11 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         path=str(args.source.resolve()),
         name=str(job.metadata.get("agent_name") or args.source.name),
         kind=source_kind,
-        out=str(args.output.resolve()),
+        out=str(output_dir),
         count=job.scenario_count,
         interactive=False,
         model=None,
-        guidance=job.authoring_guidance(),
+        guidance=[*job.authoring_guidance(), *extra_user_guidance],
         adjustments_path=str(args.adjustments) if args.adjustments else None,
         conversation_capabilities_path=(
             str(args.conversation_capabilities)
@@ -1532,6 +1574,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         provider_profile=profile if source_free_provider else None,
         reviewed=reviewed,
         target_secrets=str(args.target_secrets) if args.target_secrets else None,
+        resume_stage=resume_stage,
     )
     previous_profile_path = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV)
     with tempfile.TemporaryDirectory(prefix="alk-provider-profile-") as temporary:
@@ -1545,6 +1588,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         reviewer = None
         if (
             args.await_harness
+            and resume_stage != "validation"
             and validate_runtime
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
@@ -1560,11 +1604,24 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             reviewer.start()
         try:
             try:
-                status = (
-                    _await_harness(args.output.resolve())
-                    if args.await_harness
-                    else asyncio.run(_auto(namespace))
-                )
+                if resume_stage == "validation":
+                    # Resuming directly into validation/certification from a verified checkpoint:
+                    # contract, world, and scenarios are already on disk, so skip authoring completely.
+                    if not (output_dir / "contract.json").is_file():
+                        raise RuntimeError(
+                            "resume_stage=validation requires contract.json in the checkpoint"
+                        )
+                    if not load_written(output_dir):
+                        raise RuntimeError(
+                            "resume_stage=validation requires authored scenarios in the checkpoint"
+                        )
+                    status = 0
+                else:
+                    status = (
+                        _await_harness(output_dir)
+                        if args.await_harness
+                        else asyncio.run(_auto(namespace))
+                    )
                 if status == 0 and reviewed is not None:
                     reviewed.check_complete(load_written(args.output), args.output)
             except ReleaseError as exc:
@@ -1614,7 +1671,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     }
                 if (
                     reviewed is None
-                    and args.await_harness
+                    and (args.await_harness or resume_stage == "validation")
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
                 ):

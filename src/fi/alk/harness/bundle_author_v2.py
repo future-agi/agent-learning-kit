@@ -168,6 +168,17 @@ from .scenario_source import declared_tool_names, deterministic_names, load_one
 class BundleAuthorError(RuntimeError):
     """A source cannot be compiled into an honest hosted process bundle."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_inputs: Sequence[Any] = (),
+        reason_code: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.missing_inputs: tuple[Any, ...] = tuple(missing_inputs)
+        self.reason_code: str = reason_code
+
 
 logger = logging.getLogger(__name__)
 
@@ -7203,6 +7214,14 @@ def resolve_environment_plan(
             )
         admission.require_no_missing_declarations()
     except ValueError as exc:
+        from .credentials import MissingConfigurationError
+
+        if isinstance(exc, MissingConfigurationError):
+            raise BundleAuthorError(
+                str(exc),
+                missing_inputs=exc.missing,
+                reason_code="target_runtime_configuration_missing",
+            ) from exc
         raise BundleAuthorError(str(exc)) from exc
     processes = [
         process.model_copy(
@@ -8471,7 +8490,9 @@ def author_bundle_v2(
             missing = sorted(declared - supplied)
             if missing:
                 raise BundleAuthorError(
-                    "provider_lifecycle_secrets_missing: " + ", ".join(missing)
+                    "provider_lifecycle_secrets_missing: " + ", ".join(missing),
+                    missing_inputs=missing,
+                    reason_code="provider_lifecycle_secrets_missing",
                 )
         elif job.agent.mode is ProviderExecutionMode.PROVIDER_IMPORT:
             connector = job.agent.connector.strip().lower()
@@ -8479,7 +8500,9 @@ def author_bundle_v2(
             secret_name = "VAPI_API_KEY" if provider == "vapi" else "RETELL_API_KEY"
             if secret_name not in job.agent.secret_refs:
                 raise BundleAuthorError(
-                    f"provider_import_secret_missing: {secret_name}"
+                    f"provider_import_secret_missing: {secret_name}",
+                    missing_inputs=(secret_name,),
+                    reason_code="provider_import_secret_missing",
                 )
             configured_capability = str(
                 job.agent.config.get("public_capability") or ""
@@ -9214,13 +9237,31 @@ def main(argv: list[str] | None = None) -> int:
         saved_runtime(args.authoring),
     ):
         return EXIT_REFUSED
-    author_bundle_v2(
-        source=args.source,
-        job=job,
-        authoring=args.authoring,
-        output=args.output,
-        reviewed_scenarios_only=args.reviewed_scenarios_only,
-    )
+    try:
+        author_bundle_v2(
+            source=args.source,
+            job=job,
+            authoring=args.authoring,
+            output=args.output,
+            reviewed_scenarios_only=args.reviewed_scenarios_only,
+        )
+    except BundleAuthorError as exc:
+        from .input_needed import (
+            EXIT_NEEDS_INPUT,
+            missing_inputs_from_exception,
+            write_input_needed,
+        )
+
+        input_request = missing_inputs_from_exception(
+            exc,
+            failed_stage="validating_environment",
+            resume_stage="checks",
+        )
+        if input_request is not None:
+            write_input_needed(input_request, args.authoring.resolve())
+            print(f"input_needed: {input_request.summary}", file=sys.stderr, flush=True)
+            return EXIT_NEEDS_INPUT
+        raise
     return 0
 
 

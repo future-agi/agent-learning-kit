@@ -1293,8 +1293,10 @@ async def _auto(args: argparse.Namespace) -> int:
             run_model=args.run_model,
         )
         return 0 if result.stage is HarnessStage.COMPLETED else 1
-    # A chat started beside this run may already have put its hidden state here.
-    if destination.is_dir() and any(
+    resume_stage = getattr(args, "resume_stage", None)
+    # A chat started beside this run may already have put its hidden state here; a resumed
+    # build intentionally starts from a populated checkpoint directory.
+    if resume_stage in (None, "start") and destination.is_dir() and any(
         not item.name.startswith(".") for item in destination.iterdir()
     ):
         raise FileExistsError(f"authoring destination is not empty: {destination}")
@@ -1696,6 +1698,29 @@ async def _auto_stages(
                 _report_failure_file(destination)
                 return EXIT_REFUSED
         stage_index = 0
+        if resume_stage == "world":
+            if not (destination / "contract.json").is_file():
+                raise FileNotFoundError(
+                    f"resume_stage='world' requires {destination / 'contract.json'}"
+                )
+            stage_index = next(
+                (i for i, (lbl, _, _) in enumerate(stages) if lbl == "environment"),
+                0,
+            )
+        elif resume_stage == "scenarios":
+            if not (destination / "contract.json").is_file():
+                raise FileNotFoundError(
+                    f"resume_stage='scenarios' requires {destination / 'contract.json'}"
+                )
+            stage_index = next(
+                (i for i, (lbl, _, _) in enumerate(stages) if lbl == "scenarios"),
+                0,
+            )
+        elif resume_stage == "validation":
+            stage_index = next(
+                (i for i, (lbl, _, _) in enumerate(stages) if lbl == "runtime_readiness"),
+                len(stages),
+            )
         adjustment_cursor = 0
         applying: dict[str, list[str]] = {label: [] for label, *_ in stages}
         scenario_adjustment_guidance: dict[str, str] = {}

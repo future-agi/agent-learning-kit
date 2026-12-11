@@ -151,6 +151,42 @@ def _configure_observability_environment(all_values: dict[str, str]) -> None:
             os.environ[name] = values[name]
 
 
+def _authoring_output_dir(forwarded: list[str]) -> Path | None:
+    """Locate the ``--output`` directory from forwarded authoring CLI arguments."""
+    for index, token in enumerate(forwarded):
+        if token == "--output" and index + 1 < len(forwarded):
+            return Path(forwarded[index + 1]).resolve()
+        if token.startswith("--output="):
+            value = token.partition("=")[2]
+            if value:
+                return Path(value).resolve()
+    return None
+
+
+def _authoring_resume_stage(forwarded: list[str]) -> str | None:
+    for index, token in enumerate(forwarded):
+        if token == "--resume-stage" and index + 1 < len(forwarded):
+            return forwarded[index + 1]
+        if token.startswith("--resume-stage="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _authoring_job_provider(forwarded: list[str]) -> str | None:
+    for candidate in forwarded:
+        if candidate.startswith("-"):
+            continue
+        try:
+            body = json.loads(Path(candidate).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(body, dict) and isinstance(body.get("agent"), dict):
+            connector = str(body["agent"].get("connector") or "").strip().lower()
+            if connector in ("vapi", "retell", "retell_chat"):
+                return "retell" if connector == "retell_chat" else connector
+    return None
+
+
 def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
     """The ids authoring reports under. It is a separate process and is handed none of its own."""
     for candidate in forwarded:
@@ -165,17 +201,6 @@ def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
         telemetry = (body.get("metadata") or {}).get("telemetry") or {}
         return str(body.get("job_id") or ""), str(body.get("run_id") or ""), telemetry
     return "", "", {}
-
-
-def _authoring_output_dir(forwarded: list[str]) -> Path | None:
-    for index, token in enumerate(forwarded):
-        if token == "--output" and index + 1 < len(forwarded):
-            return Path(forwarded[index + 1])
-        if token.startswith("--output="):
-            value = token.partition("=")[2]
-            if value:
-                return Path(value)
-    return None
 
 
 def _write_failure_cause(cause: str | None) -> None:
@@ -265,21 +290,41 @@ def main(argv: list[str] | None = None) -> int:
         observability.stage("authoring")
     try:
         from .authoring_runtime_validation import RuntimeValidationError
+        from .input_needed import (
+            EXIT_NEEDS_INPUT,
+            missing_inputs_from_exception,
+            write_input_needed,
+        )
         from .outbound import redact_outbound_text
 
+        output_dir = _authoring_output_dir(forwarded)
+        default_provider = _authoring_job_provider(forwarded)
         try:
             return authoring_main(forwarded, validate_runtime=True)
         except RuntimeValidationError as exc:
-            if exc.failure is not None:
-                output_dir = _authoring_output_dir(forwarded)
-                if output_dir is not None:
-                    try:
-                        write_failure_file(exc.failure, output_dir)
-                    except OSError as write_exc:
-                        print(
-                            f"could not record the failure file: {write_exc}",
-                            file=sys.stderr,
-                        )
+            if exc.failure is None:
+                input_request = missing_inputs_from_exception(
+                    exc,
+                    failed_stage="validating_environment",
+                    resume_stage="validation",
+                    default_provider=default_provider,
+                )
+                if input_request is not None and output_dir is not None:
+                    write_input_needed(input_request, output_dir)
+                    print(
+                        "InputNeeded: " + redact_outbound_text(input_request.summary),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return EXIT_NEEDS_INPUT
+            elif output_dir is not None:
+                try:
+                    write_failure_file(exc.failure, output_dir)
+                except OSError as write_exc:
+                    print(
+                        f"could not record the failure file: {write_exc}",
+                        file=sys.stderr,
+                    )
             print(
                 "RuntimeValidationError: " + redact_outbound_text(str(exc)),
                 file=sys.stderr,
@@ -287,6 +332,30 @@ def main(argv: list[str] | None = None) -> int:
             _write_failure_cause(exc.cause.value if exc.cause else None)
             # EX_CONFIG: deterministic generated-environment failure, not retryable infra.
             return 78
+        except Exception as exc:
+            from .input_needed import normalize_resume_stage
+
+            raw_stage = _authoring_resume_stage(forwarded)
+            fallback_stage = (
+                normalize_resume_stage(raw_stage) if raw_stage else "start"
+            )
+            input_request = missing_inputs_from_exception(
+                exc,
+                failed_stage="reading_agent"
+                if fallback_stage == "start"
+                else "validating_environment",
+                resume_stage=fallback_stage,
+                default_provider=default_provider,
+            )
+            if input_request is not None and output_dir is not None:
+                write_input_needed(input_request, output_dir)
+                print(
+                    "InputNeeded: " + redact_outbound_text(input_request.summary),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return EXIT_NEEDS_INPUT
+            raise
     finally:
         observability.end()
         try:
