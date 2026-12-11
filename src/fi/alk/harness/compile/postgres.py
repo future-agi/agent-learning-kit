@@ -152,19 +152,13 @@ def compile_postgres(
         for row in world_table.rows:
             columns: list[str] = []
             params: list[Any] = []
-            # Named by the row with no value (a NULL cell of a SQLite world imports so) and stored
-            # as NULL by an insert: a reconciled row gets NULL too. A column the row does not
-            # name at all keeps what the row already there holds.
+            # NULL world cells an insert stores as NULL: a reconciled row gets NULL too.
             cleared: list[str] = []
             for column in source_table.columns:
                 authored = row.values.get(column.name)
                 if authored is None or authored.state is ValueState.ABSENT:
-                    if (
-                        authored is not None
-                        and column.nullable
-                        and not column.has_default
-                        and not column.generated
-                        and not column.identity
+                    if authored is not None and column.nullable and not (
+                        column.has_default or column.generated or column.identity
                     ):
                         cleared.append(column.name)
                     if column.has_default:
@@ -213,9 +207,6 @@ def compile_postgres(
                     if column not in source_table.primary_key
                 ]
                 if mutable_columns or cleared:
-                    # A row already there ends as an insert of this row would leave it. Keeping
-                    # its old value in a column the row leaves out can break a constraint across
-                    # columns (a CHECK that exactly one of two is set).
                     assignments = ", ".join(
                         [
                             f"{_identifier(column)} = EXCLUDED.{_identifier(column)}"
@@ -273,7 +264,7 @@ def compile_postgres(
 
 
 class PostgresApplyError(Exception):
-    """A compiled statement PostgreSQL refused, with the table and row it was writing and the driver's own error."""
+    """A compiled statement PostgreSQL refused, with the table it was writing and the driver's own error."""
 
     def __init__(
         self, table: str | None, error: BaseException, row_identity: str | None = None

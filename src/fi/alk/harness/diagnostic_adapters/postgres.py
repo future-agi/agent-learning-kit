@@ -83,7 +83,7 @@ def diagnose_postgres_error(
         if datatype:
             message += f" (type {datatype})"
     elif (sqlstate or "").startswith("23") and written_row:
-        # A refused constraint names its table and itself; the row is the one being written.
+        # PostgreSQL names the table and the constraint, never the row.
         message += f" (world row {written_row})"
     return HarnessDiagnostic.create(
         stage=stage,
