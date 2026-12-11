@@ -107,6 +107,7 @@ from .policy_relay import (
     is_unsupported_policy_sdk_env,
     strip_non_policy_llm_env,
 )
+from .world.stores.postgres import template_db_lock as _template_db_lock
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -287,6 +288,7 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _egress_proxy: EgressProxy | None = PrivateAttr(default=None)
     _site_key: str | None = PrivateAttr(default=None)
 
     runtime_id: str
@@ -295,6 +297,18 @@ class EnvironmentRuntime(BaseModel):
     state: RuntimeState
     endpoints: dict[str, RuntimeEndpoint] = Field(default_factory=dict)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+# The interpreter a bundle's harness-owned servers run on, sealed as the hosted image's path so
+# a bundle sealed on any host re-seals to the same digest.
+HARNESS_PYTHON = "/opt/alk-venv/bin/python"
+
+
+def harness_interpreter(command: list[str]) -> list[str]:
+    """Run the sealed harness interpreter, or this process's own where a host has no such path."""
+    if command and command[0] == HARNESS_PYTHON and not Path(HARNESS_PYTHON).exists():
+        return [sys.executable, *command[1:]]
+    return command
 
 
 def new_runtime_id(bundle_digest: str, world_index: int) -> str:
@@ -1475,19 +1489,40 @@ def _materialize_process_secret_files(
     resolved_user: "pwd.struct_passwd | None",
     chown: user_files.Chown,
 ) -> dict[str, str]:
-    """Turn file-shaped target credentials into process-local files.
-
-    Bundle V2 executes plain processes, so a Compose mount such as
-    ``/etc/vertex/creds.json`` cannot survive translation as a usable path.  The platform sends
-    the uploaded service-account document under ``GOOGLE_APPLICATION_CREDENTIALS_JSON``.  Write
-    it into this process's private per-world directory, replace the stale container path with the
-    real path, and do not expose the raw JSON in the child environment.
+    """Copy purpose-authorized gateway credential files and ADC into this process's
+    private world directory, owned by its resolved user, and inject only their new paths.
     """
+    import stat
+
+    # `injected` has already been filtered by this process's declared purposes.
+    # Only gateway-owned, alias-bound paths are file capabilities; never read an
+    # arbitrary path from an authored process environment.
+    files: dict[str, bytes] = {}
+    for alias, value in injected.items():
+        if not (alias.isascii() and alias.isidentifier()):
+            continue
+        if value != f"/run/futureagi/credential-{alias}":
+            continue
+        try:
+            fd = os.open(value, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError("credential source must be a regular file")
+                content = source.read(5 * 1024 * 1024 + 1)
+                if len(content) > 5 * 1024 * 1024:
+                    raise ValueError("credential source exceeds the upload cap")
+                files[alias] = content
+        except (OSError, ValueError) as exc:
+            raise ProcessRuntimeError(
+                "spawn", "spawn_failed", "Credential file could not be materialized",
+                process=process.name, domain=FailureDomain.AGENT,
+            ) from exc
+
     raw = injected.get(_GOOGLE_ADC_JSON_ALIAS)
-    if not raw:
+    if not raw and not files:
         return injected
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:
         raise ProcessRuntimeError(
             "spawn",
@@ -1504,6 +1539,9 @@ def _materialize_process_secret_files(
             process=process.name,
             domain=FailureDomain.AGENT,
         )
+
+    if raw:
+        files[_GOOGLE_ADC_PATH_ALIAS] = raw.encode("utf-8")
 
     secret_dir = world_dir / ".secrets"
     # A world is spawned again after every reset.  Its scratch tree deliberately survives until
@@ -1530,24 +1568,24 @@ def _materialize_process_secret_files(
             domain=FailureDomain.INFRASTRUCTURE,
         )
     secret_dir.chmod(0o700)
-    credential_path = secret_dir / "google-application-credentials.json"
-    credential_path.unlink(missing_ok=True)
-    fd = os.open(
-        credential_path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        os.write(fd, raw.encode("utf-8"))
-    finally:
-        os.close(fd)
-    if resolved_user is not None:
-        chown(secret_dir, resolved_user.pw_uid, resolved_user.pw_gid)
-        chown(credential_path, resolved_user.pw_uid, resolved_user.pw_gid)
-
     result = dict(injected)
     result.pop(_GOOGLE_ADC_JSON_ALIAS, None)
-    result[_GOOGLE_ADC_PATH_ALIAS] = str(credential_path)
+    for alias, content in files.items():
+        filename = "google-application-credentials.json" if alias == _GOOGLE_ADC_PATH_ALIAS else alias
+        credential_path = secret_dir / filename
+        credential_path.unlink(missing_ok=True)
+        fd = os.open(
+            credential_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as destination:
+            destination.write(content)
+        if resolved_user is not None:
+            chown(credential_path, resolved_user.pw_uid, resolved_user.pw_gid)
+        result[alias] = str(credential_path)
+    if resolved_user is not None:
+        chown(secret_dir, resolved_user.pw_uid, resolved_user.pw_gid)
     return result
 
 
@@ -3174,6 +3212,43 @@ def _resolve_postgres_binary(name: str) -> str:
     return name
 
 
+def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
+    """Reject missing local managed engines before building or starting any process."""
+    requirements = {
+        ManagedEngine.POSTGRES: (("postgres", "initdb"), "postgresql"),
+        ManagedEngine.REDIS: (("redis-server",), "redis"),
+        ManagedEngine.RABBITMQ: (("rabbitmq-server",), "rabbitmq"),
+    }
+    for process in bundle.processes:
+        if not isinstance(process, ManagedProcess):
+            continue
+        binaries, package = requirements[process.engine]
+        for binary in binaries:
+            resolved = (
+                _resolve_postgres_binary(binary)
+                if process.engine is ManagedEngine.POSTGRES
+                else binary
+            )
+            if shutil.which(resolved) is not None:
+                continue
+            message = (
+                f"{binary} not on PATH; install it (e.g. brew install {package}) "
+                "and add its bin directory to PATH"
+            )
+            diagnostic = HarnessDiagnostic.create(
+                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                component="managed_engine",
+                code="host_engine_binary_missing",
+                message=message,
+                location=DiagnosticLocation(process=process.name),
+            )
+            raise ProcessRuntimeError(
+                "environment", "host_engine_binary_missing", message,
+                process=process.name, domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(diagnostic,),
+            )
+
+
 def postgres_bootstrap_argv(
     *, data_dir: Path, credentials: EngineCredentials, pwfile: Path
 ) -> list[str]:
@@ -3642,7 +3717,13 @@ def spawn_source_process(
             or "ALK_LANGGRAPH_POSTGRES_SETUP" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
-        mark_hook_due = "FI_SIMULATION_EXPORT" in customer_code_environment
+        from fi.alk import _mode
+
+        mark_hook_due = (
+            "FI_SIMULATION_EXPORT" in customer_code_environment
+            # Only an explicit off drops it: hosted sandboxes carry no FI_* keys and may queue sync locally.
+            and _mode.current().telemetry is not _mode.Telemetry.OFF
+        )
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"
             # Reset reuses this agent-owned directory. The hook is immutable for the job,
@@ -4059,7 +4140,7 @@ def spawn_source_process(
         )
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
-    command = list(process.run_command)
+    command = harness_interpreter(list(process.run_command))
     env, command = expand_surface_placeholders(env, command)
     # The plan, validation flag, and the world's address went into the rewritten file; the agent itself needs none of them.
     env.pop(STDIO_PLAN_ENV, None)
@@ -8597,21 +8678,7 @@ def _reader_login_statements(
     ]
 
 
-_TEMPLATE_DB_LOCKS_GUARD = threading.Lock()
-_TEMPLATE_DB_LOCKS: dict[tuple[str, int], threading.Lock] = {}
-
-
-def _template_db_lock(host: str, port: int) -> threading.Lock:
-    """Serialize template-database resets per `(host, port)` so parallel world resets do not
-    contend on cluster-wide PostgreSQL catalogs (e.g. `pg_parameter_acl` during `REVOKE SET ON
-    PARAMETER`) with `tuple concurrently updated`."""
-    key = (host, port)
-    with _TEMPLATE_DB_LOCKS_GUARD:
-        lock = _TEMPLATE_DB_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _TEMPLATE_DB_LOCKS[key] = lock
-        return lock
+# Shared per-(host, port) lock lives in `world.stores.postgres.template_db_lock`.
 
 
 def _reset_template_database(
@@ -9925,8 +9992,10 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        check_host_engine_binaries: bool = False,
         runtime_validation: bool = False,
     ) -> None:
+        self._check_host_engine_binaries = check_host_engine_binaries
         self._runner = runner
         self._sync_run = sync_run
         self._prober = prober
@@ -10015,6 +10084,37 @@ class ProcessRuntimeProvider:
         self._degrade_ledger: list[dict[str, JsonValue]] = []
         self._retained_scan_ports: set[int] = set()
         self._frozen_port_plan: PortPlan | None = None
+        self._last_blocked_egress_hosts: tuple[str, ...] = ()
+
+    def blocked_egress_hosts(self, world_index: int | None = None) -> tuple[str, ...]:
+        """Hosts refused by the local EgressProxy during this attempt (survives close())."""
+        if self._context is not None and self._context.egress_proxies:
+            proxies = (
+                [self._context.egress_proxies[world_index]]
+                if world_index is not None and world_index in self._context.egress_proxies
+                else list(self._context.egress_proxies.values())
+                if world_index is None
+                else []
+            )
+            hosts = [host for proxy in proxies for host in proxy.blocked_hosts()]
+            if hosts:
+                return tuple(dict.fromkeys(hosts))
+        return self._last_blocked_egress_hosts if world_index is None else ()
+
+    def clear_blocked_egress_hosts(self, world_index: int | None = None) -> None:
+        """Clear refused-host history for one world or all worlds on this provider."""
+        if world_index is None:
+            self._last_blocked_egress_hosts = ()
+        if self._context is not None and self._context.egress_proxies:
+            proxies = (
+                [self._context.egress_proxies[world_index]]
+                if world_index is not None and world_index in self._context.egress_proxies
+                else list(self._context.egress_proxies.values())
+                if world_index is None
+                else []
+            )
+            for proxy in proxies:
+                proxy.clear_blocked()
 
     @property
     def stubbed_stdio_mcp(self) -> bool:
@@ -10039,6 +10139,9 @@ class ProcessRuntimeProvider:
         require_declared_user: bool | None = None,
     ) -> list[EnvironmentRuntime]:
         import asyncio
+
+        if self._check_host_engine_binaries:
+            preflight_host_engine_binaries(bundle)
 
         # None => use the construction-time default (WorldPool passes nothing; the hosted guest
         # constructs the provider with require_declared_user=False for Daytona's fixed-user sandbox).
@@ -10476,6 +10579,7 @@ class ProcessRuntimeProvider:
             # a corrupt/missing file already raised inside the load above.
             self._verify_secret_refs_resolved(work_directory)
 
+            self.clear_blocked_egress_hosts()
             # A fresh attempt (FIRST BUILD, not a digest rebuild) starts the per-attempt state
             # cleared; a DIGEST REBUILD carries ceiling + ledger + retained port-set FORWARD.
             if not is_digest_rebuild:
@@ -11481,6 +11585,9 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._egress_proxy = self._context.egress_proxies.get(
+            world_index
+        )
         self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
@@ -11818,6 +11925,9 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
+        existing_proxy = self._context.egress_proxies.get(world_index)
+        if existing_proxy is not None:
+            existing_proxy.clear_blocked()
         self._ensure_job_shared_handles_alive(
             current_world_index=world_index
         )  # N11/Q7.
@@ -11893,6 +12003,7 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._egress_proxy = self._context.egress_proxies.get(world_index)
         current._site_key = self._context.site_keys.get(world_index)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
@@ -12009,6 +12120,32 @@ class ProcessRuntimeProvider:
             }
         )
 
+    def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
+        """Whether ``runtime``'s Postgres runs on a job-shared ``template_database`` engine that
+        survives per-world resets (so a cloned scratch database stays readable after world release)."""
+        manifest = self._manifest
+        if (
+            manifest is None
+            or self._context is None
+            or not _stores_reset_in_place(manifest)
+        ):
+            return False
+        stores = _store_by_process_name(manifest)
+        endpoints = [
+            endpoint
+            for endpoint in runtime.endpoints.values()
+            if endpoint.protocol == "postgres"
+        ]
+        if len(stores) != 1 or len(endpoints) != 1:
+            return False
+        process_name = next(iter(stores))
+        capability = manifest.capabilities.get(endpoints[0].capability)
+        return (
+            capability is not None
+            and capability.service == process_name
+            and process_name in self._job_shared_handles
+        )
+
     def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
         """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
         endpoint, so every other run's receipts stay as they were."""
@@ -12117,6 +12254,15 @@ class ProcessRuntimeProvider:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
             self._context.site_keys.clear()
+            blocked_snapshot = tuple(
+                dict.fromkeys(
+                    host
+                    for proxy in self._context.egress_proxies.values()
+                    for host in proxy.blocked_hosts()
+                )
+            )
+            if blocked_snapshot:
+                self._last_blocked_egress_hosts = blocked_snapshot
             for proxy in list(self._context.egress_proxies.values()):
                 try:
                     proxy.close()
@@ -12137,6 +12283,7 @@ class ProcessRuntimeProvider:
             self._context.policy_relays.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._egress_proxy = None
             runtime._site_key = None
         self._job_shared_handles = {}
         self._world_handles = {}

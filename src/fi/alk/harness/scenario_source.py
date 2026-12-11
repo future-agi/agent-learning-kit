@@ -221,6 +221,14 @@ def _compile_entry(
         # SyntaxError is the common case; a NUL byte in the source raises ValueError on some
         # interpreter versions (R1-1) rather than SyntaxError -- both are the same content defect.
         raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
+    from .world.handler_child import (
+        AUTHORED_EXCEPTIONS,
+        guarded_builtins,
+        should_propagate_authored_exception,
+        track_interrupt,
+    )
+
+    allowed_imports = () if entry == "check" else ("fi.alk.harness.world.errors",)
     if defer_execution:
         definitions = ast.parse(source).body
         if not any(
@@ -234,7 +242,10 @@ def _compile_entry(
             # Compatibility for injected worlds; hosted worlds execute the source in a worker.
             from .checks import check_namespace
 
-            namespace: dict[str, Any] = check_namespace()
+            namespace: dict[str, Any] = {
+                **check_namespace(),
+                "__builtins__": guarded_builtins(allowed=allowed_imports),
+            }
             exec(code, namespace)  # noqa: S102 - compatibility for injected local worlds
             return namespace[entry](*args)
 
@@ -244,16 +255,22 @@ def _compile_entry(
     from .checks import check_namespace
 
     # A scenario file's checks see the same names as every other check.
-    namespace: dict[str, Any] = check_namespace()
-    try:
-        exec(code, namespace)  # noqa: S102 - scenario code is meant to be exec'd; see CONTRACT QUESTIONS
-    except (Exception, SystemExit, KeyboardInterrupt) as exc:  # noqa: BLE001 - see R1-1
-        # A module-level `sys.exit()`/`raise SystemExit(...)` in the file itself is a malformed
-        # document, not a request to shut the guest process down -- `SystemExit`/`KeyboardInterrupt`
-        # are `BaseException`, not `Exception`, so a bare `except Exception` (the pre-R1-1 shape)
-        # let them straight through this boundary and out of `run_job` with zero terminal events,
-        # the guest exiting with whatever code the scenario file itself chose.
-        raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
+    namespace: dict[str, Any] = {
+        **check_namespace(),
+        "__builtins__": guarded_builtins(allowed=allowed_imports),
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(code, namespace)  # noqa: S102 - scenario code is meant to be exec'd; see CONTRACT QUESTIONS
+        except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - see R1-1
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            # A module-level `sys.exit()`/`raise SystemExit(...)` in the file itself is a malformed
+            # document, not a request to shut the guest process down -- `SystemExit`/`KeyboardInterrupt`
+            # are `BaseException`, not `Exception`, so a bare `except Exception` (the pre-R1-1 shape)
+            # let them straight through this boundary and out of `run_job` with zero terminal events,
+            # the guest exiting with whatever code the scenario file itself chose.
+            raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
     function = namespace.get(entry)
     if not callable(function):
         raise ScenarioDocumentInvalid(f"{label} defines no {entry}()")

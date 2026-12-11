@@ -105,6 +105,10 @@ class UnsupportedTargetRefusal(BaseModel):
 
 _POLICIES = MappingProxyType(
     {
+        "host_engine_binary_missing": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+        ),
         "schema_type_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.COMPILER,
@@ -261,8 +265,8 @@ _POLICIES = MappingProxyType(
             repair_strategy="retry_external_service_request",
         ),
         "egress_blocked": DiagnosticPolicy(
-            domain=FailureDomain.INFRASTRUCTURE,
-            owner=RepairOwner.INFRASTRUCTURE,
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
         ),
         "tool_endpoint_unreachable": DiagnosticPolicy(
             domain=FailureDomain.CONNECTIVITY,

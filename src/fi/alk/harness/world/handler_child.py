@@ -27,8 +27,8 @@ model's.
 
 from __future__ import annotations
 
-import re
 import base64
+import builtins
 import contextlib
 import contextvars
 import datetime
@@ -38,10 +38,13 @@ import inspect
 import json
 import os
 import random
+import re
+import signal
 import socket
 import sys
+import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -147,6 +150,172 @@ def _send(message: dict[str, Any]) -> None:
 def _receive() -> dict[str, Any] | None:
     line = _PROTOCOL_IN.readline()
     return json.loads(line) if line else None
+
+
+class _ParentClosed(BaseException):
+    """Raised internally when the parent process closes the child protocol stream."""
+
+
+class AuthoredExit(Exception):
+    """Raised when authored handler code invokes SystemExit, KeyboardInterrupt, or GeneratorExit."""
+
+
+AUTHORED_EXCEPTIONS = (Exception, SystemExit, KeyboardInterrupt, GeneratorExit)
+BLOCKED_AUTHORED_IMPORTS = ("fi.alk.harness",)
+HANDLER_ALLOWED_IMPORTS = ("fi.alk.harness.world",)
+
+
+def _matches_module_prefix(module: str, prefixes: tuple[str, ...]) -> bool:
+    return any(module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _is_blocked_module(
+    module: str,
+    *,
+    blocked: tuple[str, ...],
+    allowed: tuple[str, ...],
+) -> bool:
+    return _matches_module_prefix(module, blocked) and not _matches_module_prefix(
+        module, allowed
+    )
+
+
+def _blocked_import_target(
+    name: str,
+    globals_dict: Any,
+    fromlist: Any,
+    level: int,
+    *,
+    blocked: tuple[str, ...],
+    allowed: tuple[str, ...],
+) -> str | None:
+    if not isinstance(name, str):
+        return None
+    base = name
+    if isinstance(level, int) and level > 0 and isinstance(globals_dict, Mapping):
+        package = str(globals_dict.get("__package__") or "")
+        if package:
+            parts = package.split(".")
+            prefix_parts = parts[: len(parts) - (level - 1)] if level <= len(parts) else []
+            base = ".".join([*prefix_parts, *([name] if name else [])])
+    items: list[str] = []
+    if fromlist and not isinstance(fromlist, (str, bytes)):
+        try:
+            items = [item for item in fromlist if isinstance(item, str) and item != "*"]
+        except TypeError:
+            items = []
+    if base and _is_blocked_module(base, blocked=blocked, allowed=allowed):
+        if "__main__" in items:
+            return f"{base}.__main__"
+        return base
+    for item in items:
+        candidate = f"{base}.{item}" if base else item
+        if _is_blocked_module(candidate, blocked=blocked, allowed=allowed):
+            return candidate
+    return None
+
+
+def guarded_builtins(
+    *,
+    blocked: tuple[str, ...] = BLOCKED_AUTHORED_IMPORTS,
+    allowed: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Builtins dict for authored code with an import hook blocking forbidden modules."""
+    real_import = builtins.__import__
+
+    def _guarded_import(
+        name: str,
+        globals: Any = None,
+        locals: Any = None,
+        fromlist: Any = (),
+        level: int = 0,
+    ) -> Any:
+        target = _blocked_import_target(
+            name, globals, fromlist, level, blocked=blocked, allowed=allowed
+        )
+        if target is not None:
+            raise ImportError(
+                f"importing {target!r} is not allowed in authored code",
+                name=target,
+            )
+        return real_import(name, globals, locals, fromlist, level)
+
+    return {**builtins.__dict__, "__import__": _guarded_import}
+
+
+@contextlib.contextmanager
+def track_interrupt() -> Iterator[Callable[[], bool]]:
+    """Distinguish a real process SIGINT from authored code raising KeyboardInterrupt."""
+    interrupted = False
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: False
+        return
+    try:
+        previous = signal.getsignal(signal.SIGINT)
+    except (ValueError, OSError):
+        yield lambda: False
+        return
+    if not callable(previous):
+        yield lambda: False
+        return
+
+    def _on_sigint(signum: int, frame: Any) -> Any:
+        nonlocal interrupted
+        interrupted = True
+        return previous(signum, frame)
+
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError):
+        yield lambda: False
+        return
+    try:
+        yield lambda: interrupted
+    finally:
+        try:
+            signal.signal(signal.SIGINT, previous)
+        except (ValueError, OSError):
+            pass
+
+
+def should_propagate_authored_exception(
+    exc: BaseException, *, interrupted: bool
+) -> bool:
+    """True when an exception reflects real interpreter shutdown rather than authored code."""
+    return sys.is_finalizing() or (isinstance(exc, KeyboardInterrupt) and interrupted)
+
+
+def _wrap_authored_exit(exc: BaseException) -> AuthoredExit:
+    kind = type(type(exc).__name__, (AuthoredExit,), {})
+    return kind(str(exc))
+
+
+def _format_authored_failure(
+    failed: BaseException, *, kind: str, name: str, phase: str
+) -> str:
+    is_check = kind in {"check", "world-check"}
+    if isinstance(failed, SystemExit):
+        code = "" if failed.code is None else f" {str(failed.code)[:200]}"
+        if is_check:
+            return f"check called exit (SystemExit{code}) - treated as a failed check"
+        return f"{name} called exit (SystemExit{code}) - treated as failed"
+    if isinstance(failed, (KeyboardInterrupt, GeneratorExit)):
+        detail = str(failed)[:200]
+        suffix = f": {detail}" if detail else ""
+        if is_check:
+            return f"the check raised {type(failed).__name__}{suffix}"
+        return f"{name} raised {type(failed).__name__}{suffix}"
+    if phase == "compile":
+        return (
+            f"the check would not compile: {failed}"
+            if is_check
+            else f"{name} would not compile: {failed}"
+        )
+    return (
+        f"the check raised {type(failed).__name__}: {str(failed)[:200]}"
+        if is_check
+        else f"{name} raised {type(failed).__name__}: {failed}"
+    )
 
 
 class ToolError(Exception):
@@ -313,8 +482,18 @@ def run_handler(source: str, name: str, args: Any, db: Any, *, refusal: type[Exc
     constructed once per episode (`_Episode`), which the world's session carries from call to call."""
     import pickle
 
-    namespace: dict[str, Any] = {"ToolError": refusal, "json": json}
-    exec(_compile_source(source, f"<handler:{name}>"), namespace)  # noqa: S102 - running it is what this is for
+    namespace: dict[str, Any] = {
+        "__builtins__": guarded_builtins(allowed=HANDLER_ALLOWED_IMPORTS),
+        "ToolError": refusal,
+        "json": json,
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(_compile_source(source, f"<handler:{name}>"), namespace)  # noqa: S102 - running it is what this is for
+        except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            raise _wrap_authored_exit(exc) from exc
     handle = namespace.get("handle")
     if not callable(handle):
         # The same error the world raises in process, so the outcome reads the same.
@@ -325,11 +504,21 @@ def run_handler(source: str, name: str, args: Any, db: Any, *, refusal: type[Exc
         if isinstance(value, type) and any(_is_livekit_tool(one) for kind in value.__mro__ for one in vars(kind).values()):
             namespace[key] = _Constructed(value, episode)
     current = _EPISODE.set(episode)
+    closed = False
     try:
-        return handle(args, db)
+        with track_interrupt() as interrupted:
+            try:
+                return handle(args, db)
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise _wrap_authored_exit(exc) from exc
+    except _ParentClosed:
+        closed = True
+        raise
     finally:
         _EPISODE.reset(current)
-        if episode.used:
+        if episode.used and not closed:
             db.session[_AGENT_KEY] = episode.dump()
 
 
@@ -960,7 +1149,12 @@ def evaluate_authored(
     # proves while authoring never fails here on a helper such as `same_id`. In process the caller
     # passes them all; this child, which imports nothing from the kit but `world_door` (handed to it
     # as source), has the same ones.
-    namespace: dict[str, Any] = {**PURE_HELPERS, **LOG_HELPERS, **(helpers or {})}
+    namespace: dict[str, Any] = {
+        **PURE_HELPERS,
+        **LOG_HELPERS,
+        **(helpers or {}),
+        "__builtins__": guarded_builtins(),
+    }
     filename = (
         f"<check:{name}>"
         if kind == "check"
@@ -968,15 +1162,17 @@ def evaluate_authored(
         if kind == "world-check"
         else f"<{name}>"
     )
-    try:
-        exec(_compile_source(source, filename), namespace)  # noqa: S102
-    except Exception as failed:  # noqa: BLE001 - model-written code is reported as broken
-        said = (
-            f"the check would not compile: {failed}"
-            if kind in {"check", "world-check"}
-            else f"{name} would not compile: {failed}"
-        )
-        return AuthoredOutcome(False, said, broken=True)
+    with track_interrupt() as interrupted:
+        try:
+            exec(_compile_source(source, filename), namespace)  # noqa: S102
+        except AUTHORED_EXCEPTIONS as failed:  # noqa: BLE001 - model-written code is reported as broken
+            if should_propagate_authored_exception(failed, interrupted=interrupted()):
+                raise
+            return AuthoredOutcome(
+                False,
+                _format_authored_failure(failed, kind=kind, name=name, phase="compile"),
+                broken=True,
+            )
 
     entry = "check" if kind in {"check", "world-check"} else kind
     function = namespace.get(entry)
@@ -990,28 +1186,30 @@ def evaluate_authored(
         )
         return AuthoredOutcome(False, said, broken=True)
 
-    try:
-        if kind == "check":
-            value = (
-                function(world, list(calls), list(reference))
-                if takes_reference(function)
-                else function(world, list(calls))
+    with track_interrupt() as interrupted:
+        try:
+            if kind == "check":
+                value = (
+                    function(world, list(calls), list(reference))
+                    if takes_reference(function)
+                    else function(world, list(calls))
+                )
+            elif kind == "world-check":
+                try:
+                    wants = len(inspect.signature(function).parameters)
+                except (TypeError, ValueError):
+                    wants = 1
+                value = function(world) if wants < 2 else function(world, [])
+            else:
+                value = function(world)
+        except AUTHORED_EXCEPTIONS as failed:  # noqa: BLE001 - model-written code is reported as broken
+            if should_propagate_authored_exception(failed, interrupted=interrupted()):
+                raise
+            return AuthoredOutcome(
+                False,
+                _format_authored_failure(failed, kind=kind, name=name, phase="call"),
+                broken=True,
             )
-        elif kind == "world-check":
-            try:
-                wants = len(inspect.signature(function).parameters)
-            except (TypeError, ValueError):
-                wants = 1
-            value = function(world) if wants < 2 else function(world, [])
-        else:
-            value = function(world)
-    except Exception as failed:  # noqa: BLE001 - model-written code is reported as broken
-        said = (
-            f"the check raised {type(failed).__name__}: {str(failed)[:200]}"
-            if kind in {"check", "world-check"}
-            else f"{name} raised {type(failed).__name__}: {failed}"
-        )
-        return AuthoredOutcome(False, said, broken=True)
 
     if kind == "world-check":
         return AuthoredOutcome(value is None, "" if value is None else str(value))
@@ -1063,7 +1261,7 @@ class _Db:
         )
         reply = _receive()
         if reply is None:
-            raise SystemExit(0)
+            raise _ParentClosed()
         if "error" in reply:
             raised = type(reply["error"]["type"], (_DatabaseError,), {})
             raise raised(reply["error"]["message"])
@@ -1146,7 +1344,7 @@ class _World:
         )
         reply = _receive()
         if reply is None:
-            raise SystemExit(0)
+            raise _ParentClosed()
         if "error" in reply:
             raised = type(str(reply["error"]["type"]), (Exception,), {})
             raise raised(str(reply["error"]["message"]))
@@ -1227,42 +1425,48 @@ def main() -> None:
         _serve_agent(_AGENT_SOCKET)
     else:
         _limit_memory()
-    while (request := _receive()) is not None:
-        if "authored" in request:
-            authored = request["authored"]
-            calls = [_call(decode(one)) for one in authored.get("calls") or []]
-            world = _World(authored)
-            # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
-            with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
-                outcome = evaluate_authored(
-                    str(authored.get("source") or ""),
-                    world,
-                    kind=str(authored.get("kind") or ""),
-                    name=str(authored.get("name") or ""),
-                    calls=calls,
-                    reference=decode(authored.get("reference") or []),
-                )
-            result: dict[str, Any] = {
-                "ok": outcome.ok,
-                "said": outcome.said,
-                "broken": outcome.broken,
-            }
-            if hasattr(world, "rng"):
-                result["rng"] = encode(world.rng.getstate())
-            _send({"outcome": result})
-            continue
-        call = request["call"]
-        db = _Db(decode(call["session"]) if "session" in call else None)
-        try:
-            with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
-                value = run_handler(call["source"], call["name"], decode(call["args"]), db)
-        except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent
-            _reply({"raised": _raised(exc)}, call, db)
-            continue
-        try:
-            _reply({"result": encode(value)}, call, db)
-        except (TypeError, ValueError) as exc:
-            _reply({"raised": _raised(exc)}, call, db)
+    try:
+        while (request := _receive()) is not None:
+            if "authored" in request:
+                authored = request["authored"]
+                calls = [_call(decode(one)) for one in authored.get("calls") or []]
+                world = _World(authored)
+                # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
+                with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
+                    outcome = evaluate_authored(
+                        str(authored.get("source") or ""),
+                        world,
+                        kind=str(authored.get("kind") or ""),
+                        name=str(authored.get("name") or ""),
+                        calls=calls,
+                        reference=decode(authored.get("reference") or []),
+                    )
+                result: dict[str, Any] = {
+                    "ok": outcome.ok,
+                    "said": outcome.said,
+                    "broken": outcome.broken,
+                }
+                if hasattr(world, "rng"):
+                    result["rng"] = encode(world.rng.getstate())
+                _send({"outcome": result})
+                continue
+            call = request["call"]
+            db = _Db(decode(call["session"]) if "session" in call else None)
+            with track_interrupt() as interrupted:
+                try:
+                    with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
+                        value = run_handler(call["source"], call["name"], decode(call["args"]), db)
+                except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - every failure is reported to the parent
+                    if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                        raise
+                    _reply({"raised": _raised(exc)}, call, db)
+                    continue
+            try:
+                _reply({"result": encode(value)}, call, db)
+            except (TypeError, ValueError) as exc:
+                _reply({"raised": _raised(exc)}, call, db)
+    except _ParentClosed:
+        return
 
 
 def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:

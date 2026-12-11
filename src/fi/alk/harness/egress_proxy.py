@@ -415,6 +415,8 @@ class EgressProxy:
         self.tools_by_host = {
             key.lower(): value for key, value in (tools_by_host or {}).items()
         }
+        self._blocked_lock = threading.Lock()
+        self._blocked_hosts: list[str] = []
         self.server = _Server(("127.0.0.1", 0), _handler(self))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -801,7 +803,7 @@ class EgressProxy:
         return self.open(host, port), self.request_headers(host)
 
     def refuse(self, host: str, method: str) -> None:
-        normalized = host.strip().lower().rstrip(".")
+        normalized = host.strip().strip("[]").lower().rstrip(".")
         if normalized in self._BROWSER_INTERNAL_TELEMETRY_HOSTS:
             self.record_request(
                 method=method,
@@ -810,6 +812,10 @@ class EgressProxy:
                 blocked="browser_telemetry_blocked",
             )
             return
+        if normalized:
+            with self._blocked_lock:
+                if normalized not in self._blocked_hosts:
+                    self._blocked_hosts.append(normalized)
         self.record_request(method=method, host=host, status=403, blocked=REFUSAL_CODE)
         if self.door is None:
             return
@@ -831,6 +837,14 @@ class EgressProxy:
             REFUSAL_CODE,
             f"{host} is outside the test world",
         )
+
+    def blocked_hosts(self) -> tuple[str, ...]:
+        with self._blocked_lock:
+            return tuple(self._blocked_hosts)
+
+    def clear_blocked(self) -> None:
+        with self._blocked_lock:
+            self._blocked_hosts.clear()
 
     def close(self) -> None:
         self.server.shutdown()
