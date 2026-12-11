@@ -833,7 +833,11 @@ def run_bound_call(
     mode = _mode(binding)
     if mode == "canonical":
         if agent_tool not in environment:
-            return _failed("invalid", f"no such tool {agent_tool!r}")
+            return _failed(
+                "invalid",
+                f"no such tool {agent_tool!r}; this environment has "
+                f"{', '.join(sorted(environment))}",
+            )
         if not isinstance(arguments, dict):
             return _failed("invalid", "arguments must be a JSON object")
         # A null optional argument is one left out, as a routed binding leaves it (`_resolve`).
