@@ -570,14 +570,14 @@ def test_tools_are_refused_only_for_calls_past_the_budget() -> None:
     assert decision(None, "Read") == "deny"
     # The id is also read from the hook's input.
     assert asyncio.run(guard({"tool_name": "Read", "tool_use_id": "toolu_save"}, None, None)) == {}
-    # The session's own gate is still first.
-    assert len(session._options.hooks["PreToolUse"]) == 2
+    # The session's own gate is still first (followed by the re-read guard and budget guard).
+    assert len(session._options.hooks["PreToolUse"]) == 3
 
 
 def test_no_budget_adds_no_guard() -> None:
     session = ClaudeBackend().create(_reader_spec())
 
-    assert len(session._options.hooks["PreToolUse"]) == 1
+    assert len(session._options.hooks["PreToolUse"]) == 2
 
 
 def test_workers_at_once_is_the_sessions_own_when_set() -> None:
