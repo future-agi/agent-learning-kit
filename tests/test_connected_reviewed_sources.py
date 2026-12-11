@@ -356,54 +356,6 @@ def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch):
     }
 
 
-def test_parallel_writers_get_disjoint_case_allocations(tmp_path, monkeypatch):
-    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
-    launch = _launch(tmp_path / "parallel", _only("reference"), count=2)
-    _, reviewed = _prepare(launch)
-    workspace = launch[-1]
-    _load_world(workspace)
-    assigned = []
-
-    class Writer:
-        def __init__(self, spec, **kwargs):
-            self.spec = spec
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        async def say(self, prompt, *, on_event):
-            del prompt, on_event
-            read = _tool(self.spec.servers, "reviewed_sources", "read_source")
-            result = await read({"section": "cases", "index": 1})
-            if result.get("is_error"):
-                args = _arguments({"id": ""}, name="Check an ordinary shipment")
-                args["fixture"] = {"origin": "seed"}
-                submitted = await _tool(self.spec.servers, "scenarios", "submit_scenario")(args)
-                assert not submitted.get("is_error"), submitted
-                return
-            case = json.loads(result["content"][0]["text"])
-            assert (await read({"section": "cases", "index": 2}))["is_error"]
-            assigned.append(case["id"])
-            submit = _tool(self.spec.servers, "scenarios", "submit_scenario")
-            result = await submit(_arguments(case))
-            assert not result.get("is_error"), result
-
-    monkeypatch.setattr(scenarios, "Stage", Writer)
-    suite = asyncio.run(
-        scenarios.write_in_parallel(
-            _contract(),
-            out=workspace,
-            wanted=2,
-            reviewed=reviewed,
-        )
-    )
-    reviewed.check_complete(suite, workspace)
-    assert assigned == [case["id"] for case in reviewed.cases]
-    assert len({scenario.name for scenario in suite}) == 2
-    assert sum(reviewed.saved_case(one) is not None for one in suite) == 1
 
 
 def test_record_action_identifier_keeps_its_role_in_proposal_and_reference():

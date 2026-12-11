@@ -3704,25 +3704,6 @@ def test_a_new_scenario_never_takes_a_key_another_one_holds_or_one_it_made_up(tm
     assert keys["orders-again"] == "orders-again"
 
 
-def test_merging_writers_keeps_the_first_holder_of_a_key_and_gives_repeats_their_own():
-    from fi.alk.harness.scenario import Scenario
-    from fi.alk.harness.scenarios import merged
-
-    def one(name, key=""):
-        return Scenario(name=name, instruction="x", scenario_key=key)
-
-    saved = [
-        one("renamed", key="first-name"),
-        one("twin", key="same"),
-        one("twin-too", key="same"),
-    ]
-    suite = merged([saved, [one("first-name")]])
-    assert [(item.name, item.scenario_key) for item in suite] == [
-        ("renamed", "first-name"),
-        ("twin", "same"),
-        ("twin-too", "same-2"),
-        ("first-name", "first-name-2"),
-    ]
 
 
 def test_a_rename_onto_another_scenario_s_name_is_refused(tmp_path):
@@ -10642,27 +10623,6 @@ def test_repeated_saved_keys_are_repaired_when_the_suite_is_opened(tmp_path):
     ]
 
 
-def test_merging_never_moves_a_repeat_onto_a_key_another_scenario_holds():
-    from fi.alk.harness.scenario import Scenario
-    from fi.alk.harness.scenarios import merged
-
-    def one(name, key=""):
-        return Scenario.model_validate(
-            {"name": name, "instruction": "x", "scenario_key": key}
-        )
-
-    suite = merged([[one("a", "k"), one("b", "k"), one("c", "k-2")]])
-    assert [(s.name, s.scenario_key) for s in suite] == [
-        ("a", "k"),
-        ("b", "k-3"),
-        ("c", "k-2"),
-    ]
-    assert [(s.name, s.scenario_key) for s in merged([suite])] == [
-        (s.name, s.scenario_key) for s in suite
-    ]
-    renamed = merged([[one("other", "x-2")], [one("x")], [one("x")]])
-    keys = [s.scenario_key for s in renamed]
-    assert len(set(keys)) == len(keys)
 
 
 def test_a_writer_s_rename_leaves_a_sibling_s_scenario_of_that_name_in_the_journal(

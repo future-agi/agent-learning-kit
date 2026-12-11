@@ -2581,27 +2581,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         _FAILURE,
     ),
-    # A reviewed addition reads contract.json and writes scenarios beside it, never the contract.
-    ("fi.alk.harness.reviewed_append", "author", "_write_slice"): (
-        1,
-        "the scenario writer, which writes scenario folders into the sandbox workspace",
-    ),
-    ("fi.alk.harness.reviewed_append", "author", "write_folder"): (
-        1,
-        "writes each added scenario's folder into the output",
-    ),
-    ("fi.alk.harness.reviewed_append", "author", "write_index"): (
-        1,
-        "writes the added scenarios' index into the output",
-    ),
-    ("fi.alk.harness.reviewed_append", "author", "write_text"): (
-        3,
-        "writes reviewed-source.json, added-sub-goals.json and proofs.json",
-    ),
-    ("fi.alk.harness.reviewed_append", "author", "write_bytes"): (
-        1,
-        "copies the judge's source verdicts into the output for the platform's reseal",
-    ),
     (
         "fi.alk.harness.retell_chat_call_runner",
         "RetellChatCallRunner._run",
