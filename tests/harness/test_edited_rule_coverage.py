@@ -75,8 +75,15 @@ def test_amended_rules_extracts_edited_and_added_rules_generically():
             f"rule edited - {rule_hyphen}: clarified wording",
         ],
         amendment_records=[
-            AmendmentRecord(kind="rule", key=rule_id(rule_removed), action="removed", text=rule_removed),
-            AmendmentRecord(kind="rule", key=rule_id(rule_added), action="added", text=rule_added),
+            AmendmentRecord(
+                kind="rule",
+                key=rule_id(rule_removed),
+                action="removed",
+                text=rule_removed,
+            ),
+            AmendmentRecord(
+                kind="rule", key=rule_id(rule_added), action="added", text=rule_added
+            ),
         ],
     )
 
@@ -140,7 +147,9 @@ def _native_world_setup(tmp_path: Path, contract: AgentContract) -> dict[str, An
     return _handlers(server)
 
 
-def test_save_world_rejects_uncovered_amended_rule_and_accepts_covered_or_untestable(tmp_path):
+def test_save_world_rejects_uncovered_amended_rule_and_accepts_covered_or_untestable(
+    tmp_path,
+):
     rule_a = "Never disclose internal pricing tiers."
     rule_b = "Must render an interactive visual chart on screen."
     contract = AgentContract(
@@ -300,7 +309,10 @@ def test_save_scenarios_gates_edited_rule_coverage_and_prevents_silent_drop(tmp_
     assert not _is_err(
         asyncio.run(
             handlers["mark_rule_untestable"](
-                {"rule": rid_untestable, "reason": "Text chat channel has no audio hold music."}
+                {
+                    "rule": rid_untestable,
+                    "reason": "Text chat channel has no audio hold music.",
+                }
             )
         )
     )
@@ -351,7 +363,9 @@ def test_save_scenarios_gates_edited_rule_coverage_and_prevents_silent_drop(tmp_
     assert load_catalogue(tmp_path).named("identity_confirmed") is not None
 
     # Update scenario to include `identity_confirmed`.
-    s1_fixed = s1.model_copy(update={"sub_goals": ["order_cancelled_cleanly", "identity_confirmed"]})
+    s1_fixed = s1.model_copy(
+        update={"sub_goals": ["order_cancelled_cleanly", "identity_confirmed"]}
+    )
     write_scenarios([s1_fixed], tmp_path, cat)
     server2, _kept2 = scenario_tools(contract, tmp_path, tmp_path, wanted=1)
     s_handlers2 = _handlers(server2)
@@ -386,7 +400,9 @@ def test_scenario_add_sub_goal_normalizes_and_clears_untestable(tmp_path):
     )
     assert not _is_err(
         asyncio.run(
-            handlers["mark_rule_untestable"]({"rule": rid, "reason": "Temporarily untestable."})
+            handlers["mark_rule_untestable"](
+                {"rule": rid, "reason": "Temporarily untestable."}
+            )
         )
     )
     assert not _is_err(asyncio.run(handlers["save_world"]({})))
@@ -427,7 +443,9 @@ def test_scenario_add_sub_goal_normalizes_and_clears_untestable(tmp_path):
     assert load_untestable_rules(tmp_path) == []
 
 
-def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongside_task(tmp_path):
+def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongside_task(
+    tmp_path,
+):
     from fi.alk.harness.contract import DeclaredWorker
     from fi.alk.harness.scenario_tools import load_scenarios
 
@@ -472,10 +490,22 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
     assert not _is_err(asyncio.run(handlers["save_world"]({})))
 
     server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2)
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES
+
     s_handlers = _handlers(server)
+    assert not _is_err(
+        asyncio.run(
+            s_handlers["aim_for"](
+                {"count": 2, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+            )
+        )
+    )
+    assert not _is_err(asyncio.run(s_handlers["suite_progress"]({})))
 
     payload = {
         "name": "cancel_worker_and_task",
+        "deal": "d1",
+        "coverage": {axis: "plain" for axis in CANONICAL_AXES},
         "instruction": "Ask to cancel order 100.",
         "tests": "Verifies triage and order cancellation.",
         "sub_goals": ["triage_checked_order"],
@@ -494,7 +524,9 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
     assert kept == []
 
     # Empty sub_goals=[] and single-agent (0 worker:*) scenarios are untouched by this intake check.
-    empty_sub_goals = asyncio.run(s_handlers["submit_scenario"]({**payload, "sub_goals": []}))
+    empty_sub_goals = asyncio.run(
+        s_handlers["submit_scenario"]({**payload, "sub_goals": []})
+    )
     assert _is_err(empty_sub_goals)
     assert "0 'task' sub-goals" not in _text(empty_sub_goals)
     assert "no sub_goals" in _text(empty_sub_goals)
@@ -516,7 +548,10 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
 
     accepted = asyncio.run(
         s_handlers["submit_scenario"](
-            {**payload, "sub_goals": ["triage_checked_order", "order_cancelled_cleanly"]}
+            {
+                **payload,
+                "sub_goals": ["triage_checked_order", "order_cancelled_cleanly"],
+            }
         )
     )
     assert not _is_err(accepted), _text(accepted)
@@ -634,7 +669,9 @@ def test_save_scenarios_allows_unused_covers_rules_sub_goal_on_unedited_build(tm
     assert not _is_err(saved), _text(saved)
 
 
-def test_save_scenarios_allows_second_unused_sub_goal_on_already_covered_edited_rule(tmp_path):
+def test_save_scenarios_allows_second_unused_sub_goal_on_already_covered_edited_rule(
+    tmp_path,
+):
     rule = "Confirm customer identity before cancelling an order."
     rid = rule_id(rule)
     contract = AgentContract(
@@ -654,7 +691,9 @@ def test_save_scenarios_allows_second_unused_sub_goal_on_already_covered_edited_
                     {
                         "name": name,
                         "what": f"Agent confirms identity ({name})",
-                        "judged": _judged("the agent verifies identity before cancelling."),
+                        "judged": _judged(
+                            "the agent verifies identity before cancelling."
+                        ),
                         "covers_rules": [rid],
                     }
                 )
@@ -722,7 +761,9 @@ def test_save_scenarios_refuses_amended_rule_covered_by_nobody(tmp_path):
     assert "has no sub-goal covering it" in _text(refused)
 
 
-def test_submit_scenario_allows_restoring_saved_worker_only_scenario_as_it_was(tmp_path):
+def test_submit_scenario_allows_restoring_saved_worker_only_scenario_as_it_was(
+    tmp_path,
+):
     from fi.alk.harness.contract import DeclaredWorker
     from fi.alk.harness.folder import document_for
 
@@ -781,9 +822,18 @@ def test_submit_scenario_allows_restoring_saved_worker_only_scenario_as_it_was(t
     async def removed_lookup(wanted: str) -> list[dict[str, Any]]:
         if wanted != key:
             return []
-        return [{"scenario_key": key, "name": saved_worker_only.name, "suite_version": "v1", "content": content}]
+        return [
+            {
+                "scenario_key": key,
+                "name": saved_worker_only.name,
+                "suite_version": "v1",
+                "content": content,
+            }
+        ]
 
-    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2, removed_lookup=removed_lookup)
+    server, kept = scenario_tools(
+        contract, tmp_path, tmp_path, wanted=2, removed_lookup=removed_lookup
+    )
     s_handlers = _handlers(server)
 
     # New worker-only scenario without as_it_was is still refused.

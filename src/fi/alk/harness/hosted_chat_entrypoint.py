@@ -44,7 +44,11 @@ from .releases import ReleaseError
 from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
-from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
+from .failure_file import (
+    FAILURE_FILE,
+    write_failure_file,
+    write_retryable_timeout_failure,
+)
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
@@ -114,7 +118,11 @@ def _result_for_the_person(tool: str, said: str) -> str:
     """A tool result as the chat shows it: a skill read is named, not quoted."""
     if tool == "read_skill":
         named = _SKILL_NAME.search(said or "")
-        return f"Read the {named.group(1)} guidance." if named else "Read the build guidance."
+        return (
+            f"Read the {named.group(1)} guidance."
+            if named
+            else "Read the build guidance."
+        )
     shown = _TOOL_ERROR_TAGS.sub("", _HOOK_ERROR.sub("", said or ""))
     return _INTERNAL_PATH.sub("[harness internals]", shown)
 
@@ -126,7 +134,9 @@ _FAILED_TURN_BACKOFF_SECONDS = (5, 10, 20, 40, 60, 60)
 _PARTIAL_TURN_LIMIT = 10
 
 
-def _proof_summary(proofs: dict[str, dict[str, Any]], keys: list[str], counts: dict[str, int]) -> str:
+def _proof_summary(
+    proofs: dict[str, dict[str, Any]], keys: list[str], counts: dict[str, int]
+) -> str:
     """The proof counts the closing summary must repeat, with the tools and reasons behind them."""
     tools = sorted(
         {
@@ -144,8 +154,12 @@ def _proof_summary(proofs: dict[str, dict[str, Any]], keys: list[str], counts: d
             and (proofs.get(key) or {}).get("kept_as_written") is not True
         }
     )
-    kept = f"{counts['kept_as_written']} kept as written" + (f" ({', '.join(tools)})" if tools else "")
-    unproved = f"{counts['not_proved']} not proved" + (f" ({', '.join(reasons)})" if reasons else "")
+    kept = f"{counts['kept_as_written']} kept as written" + (
+        f" ({', '.join(tools)})" if tools else ""
+    )
+    unproved = f"{counts['not_proved']} not proved" + (
+        f" ({', '.join(reasons)})" if reasons else ""
+    )
     return (
         f"{counts['proved']} proved, {kept}, {unproved}. Report exactly these counts; call only the "
         f"{counts['proved']} proved scenarios proved."
@@ -170,7 +184,9 @@ def _changes_said(saved: str, unapplied: int = 0) -> str:
     `saved` is `pending` or `clear` (the page's own Unsaved changes, held or not), `published` (this chat put
     changes there, `unapplied` of them left out, the page not read), `none` (nothing changed in this chat), `unsaved`
     (changed here and not yet under Unsaved changes), `building` or `unknown`."""
-    except_ = f", except {unapplied} scenarios that could not be applied" if unapplied else ""
+    except_ = (
+        f", except {unapplied} scenarios that could not be applied" if unapplied else ""
+    )
     return {
         # The page says it holds unsaved changes.
         "pending": UNDER_UNSAVED + except_ + ".",
@@ -186,7 +202,11 @@ def _changes_said(saved: str, unapplied: int = 0) -> str:
 
 
 def _status_line(
-    workspace: Path, kept: list[Any] | None, saved: str, unapplied: int = 0, counts: Mapping[str, Any] | None = None
+    workspace: Path,
+    kept: list[Any] | None,
+    saved: str,
+    unapplied: int = 0,
+    counts: Mapping[str, Any] | None = None,
 ) -> str:
     """The line that closes every builder reply, written by code, never by the model: how many scenarios there are,
     the Scenarios tab's own counts when the platform sent them (never counts from this chat's proofs, which can
@@ -198,23 +218,36 @@ def _status_line(
         else ""
     )
     return " ".join(
-        part for part in (f"Status: {len(kept or [])} scenarios.{tab}", _changes_said(saved, unapplied)) if part
+        part
+        for part in (
+            f"Status: {len(kept or [])} scenarios.{tab}",
+            _changes_said(saved, unapplied),
+        )
+        if part
     )
 
 
 def _removed_matching(removed: Any, query: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The removed cases whose key or name is exactly one the query names or searches for."""
-    wanted = {str(one).strip() for one in query.get("names") or []} | {str(query.get("search") or "").strip()}
+    wanted = {str(one).strip() for one in query.get("names") or []} | {
+        str(query.get("search") or "").strip()
+    }
     wanted.discard("")
     rows = removed.get("removed") if isinstance(removed, dict) else None
     return [
         row
         for row in rows or []
-        if isinstance(row, dict) and (str(row.get("scenario_key") or "") in wanted or str(row.get("name") or "") in wanted)
+        if isinstance(row, dict)
+        and (
+            str(row.get("scenario_key") or "") in wanted
+            or str(row.get("name") or "") in wanted
+        )
     ]
 
 
-def _with_removed_hint(answer: Any, query: Mapping[str, Any], removed: list[dict[str, Any]] | None = None) -> Any:
+def _with_removed_hint(
+    answer: Any, query: Mapping[str, Any], removed: list[dict[str, Any]] | None = None
+) -> Any:
     """The suite's rows, with each removed case the query names exactly, flagged as removed with how to restore it,
     and, for a search by name or words that matches nothing at all, where removed cases are read."""
     if not isinstance(answer, dict):
@@ -232,7 +265,11 @@ def _with_removed_hint(answer: Any, query: Mapping[str, Any], removed: list[dict
                 for row in removed
             ],
         }
-    if answer.get("matching") or answer.get("removed_matches") or not (query.get("names") or query.get("search")):
+    if (
+        answer.get("matching")
+        or answer.get("removed_matches")
+        or not (query.get("names") or query.get("search"))
+    ):
         return answer
     return {
         **answer,
@@ -242,7 +279,9 @@ def _with_removed_hint(answer: Any, query: Mapping[str, Any], removed: list[dict
     }
 
 
-def _status_note(workspace: Path, kept: list[Any] | None, saved: str = "unknown") -> str:
+def _status_note(
+    workspace: Path, kept: list[Any] | None, saved: str = "unknown"
+) -> str:
     """How many scenarios there are and where this chat's changes stand, put at the head of every message so a
     status the conversation stated earlier can never stand in for them."""
     if not kept:
@@ -312,7 +351,13 @@ _CONFIRM_ALL = "Yes, make every change for this request"
 
 
 def _canonical(arguments: Any) -> str:
-    return json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False)
+    return json.dumps(
+        arguments,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        ensure_ascii=False,
+    )
 
 
 def _call_digest(tool: str, arguments: Any) -> str:
@@ -333,19 +378,30 @@ def _shown(value: Any) -> str:
     return f"{said[:_SHOWN_PER_ARGUMENT].rstrip()}... ({len(said) - _SHOWN_PER_ARGUMENT} more characters)"
 
 
-def _adds_a_case(tool: str, arguments: Mapping[str, Any], kept: Sequence[Any] = ()) -> bool:
+def _adds_a_case(
+    tool: str, arguments: Mapping[str, Any], kept: Sequence[Any] = ()
+) -> bool:
     """Whether a planned call adds a scenario rather than changing one: a submission matching no kept case by key or
     by name, as `accept_scenario` replaces one."""
     if tool != "submit_scenario":
         return False
-    key, name = str(arguments.get("scenario_key") or "").strip(), str(arguments.get("name") or "").strip()
-    return not any((key and one.scenario_key == key) or (name and one.name == name) for one in kept)
+    key, name = (
+        str(arguments.get("scenario_key") or "").strip(),
+        str(arguments.get("name") or "").strip(),
+    )
+    return not any(
+        (key and one.scenario_key == key) or (name and one.name == name) for one in kept
+    )
 
 
 def _call_line(tool: str, arguments: Mapping[str, Any]) -> str:
     """A call as the person reads it in a plan: the tool and each argument it is called with, a long one cut short."""
-    shown = "; ".join(f"{name}: {_shown(value)}" for name, value in sorted(arguments.items()))
+    shown = "; ".join(
+        f"{name}: {_shown(value)}" for name, value in sorted(arguments.items())
+    )
     return f"{tool} ({shown})" if shown else tool
+
+
 _NUDGE_NOTE = (
     "\n\nLoad `builder/agent-update` with read_skill first, and end the turn with "
     "report_update."
@@ -359,7 +415,10 @@ _ENVIRONMENT_NUDGE_NOTE = (
 _RUN_FINISHED = frozenset({"completed", "failed", "canceled"})
 _RUN_POLL_SECONDS = 20.0
 # A wait, with its last poll and that poll's retries, ends before the turn would be stopped for being idle.
-_RUN_WAIT_SECONDS = max(0.0, STAGE_IDLE_TIMEOUT_SECONDS - _RUN_POLL_SECONDS - _UNAVAILABLE_BUDGET_SECONDS - 30)
+_RUN_WAIT_SECONDS = max(
+    0.0,
+    STAGE_IDLE_TIMEOUT_SECONDS - _RUN_POLL_SECONDS - _UNAVAILABLE_BUDGET_SECONDS - 30,
+)
 # What the environment is made of, for telling whether anything is left unsaved.
 _PUBLISHED_PARTS = (
     "scenarios",
@@ -786,7 +845,12 @@ def _sent_edits(answer: Any) -> dict[str, Any] | None:
     return edits if isinstance(edits, dict) else None
 
 
-def _framed_answer(answer: str, reply: dict[str, Any], payload: dict[str, Any], asked: list[dict[str, Any]]) -> str:
+def _framed_answer(
+    answer: str,
+    reply: dict[str, Any],
+    payload: dict[str, Any],
+    asked: list[dict[str, Any]],
+) -> str:
     """The reply to a question as the model reads it. The chat sends whatever the person types while a question is
     open as its answer, and records on the reply that it was typed. Where the question offered options and the
     reply was typed instead, the model is told so: it may be a new request rather than an answer. Which it is, the
@@ -871,7 +935,9 @@ class BuilderConversation:
         health = list(getattr(stage, "health_at_open", None) or []) if opening else []
         if health and not message.lstrip().startswith("/"):
             # Put first, so a resumed session that remembers an older, healthy suite cannot miss it.
-            listed = "\n- ".join(health[:40]) + ("\n- and more" if len(health) > 40 else "")
+            listed = "\n- ".join(health[:40]) + (
+                "\n- and more" if len(health) > 40 else ""
+            )
             message = (
                 "[The health check taken as this conversation opened found these broken:"
                 f"\n- {listed}]\n\n" + message
@@ -891,15 +957,21 @@ class BuilderConversation:
             # references still arrive with every message.
             traceback.print_exc()
             await self.close()
-            said = await (await self._opened(resume=False)).say(message, on_event=on_event)
+            said = await (await self._opened(resume=False)).say(
+                message, on_event=on_event
+            )
         self._said = True
         return said
 
     async def resume(self, invocation_id: str, on_event: Any | None = None) -> Any:
-        return await (await self._opened()).resume_turn(invocation_id, on_event=on_event)
+        return await (await self._opened()).resume_turn(
+            invocation_id, on_event=on_event
+        )
 
     async def interrupt_response(self) -> bool:
-        return await self.stage.interrupt_response() if self.stage is not None else False
+        return (
+            await self.stage.interrupt_response() if self.stage is not None else False
+        )
 
     async def close(self) -> None:
         if self.stage is not None:
@@ -929,11 +1001,17 @@ class HostedChatRuntime:
         self.workspace = workspace
         self.source = source
         self.job, self.reviewed = prepare_reviewed_build(
-            job, workspace=workspace, source=source, snapshot=reviewed_snapshot, job_path=job_path,
+            job,
+            workspace=workspace,
+            source=source,
+            snapshot=reviewed_snapshot,
+            job_path=job_path,
         )
         job = self.job
         # A builder chat is always a hosted job: with no switch in it, actors are off.
-        publish_actors_switch(job.get("metadata") if isinstance(job, dict) else None, hosted=True)
+        publish_actors_switch(
+            job.get("metadata") if isinstance(job, dict) else None, hosted=True
+        )
         from .scenario import seed_used_keys
 
         seed_used_keys(workspace, job.get("metadata"))
@@ -1052,10 +1130,14 @@ class HostedChatRuntime:
             from .seed_contract import seed_beside
 
             contract = load_contract(self.workspace)
-            if contract is None and seed_beside(self.workspace).exists() and (
-                (self.workspace / FAILURE_FILE).exists() or self._build_is_over()
+            if (
+                contract is None
+                and seed_beside(self.workspace).exists()
+                and ((self.workspace / FAILURE_FILE).exists() or self._build_is_over())
             ):
-                raise RuntimeError("The build stopped before the approved design could be used.")
+                raise RuntimeError(
+                    "The build stopped before the approved design could be used."
+                )
             self._opened_with = self._what_exists()
             if not self._opened_with[1]:
                 if contract is not None:
@@ -1066,7 +1148,9 @@ class HostedChatRuntime:
                             max_duration_seconds=600.0,
                             bridge=self._make_progress_bridge(),
                             keepalive_message="sealing environment",
-                            guard=self._step_guard("_after_saved_guard", "environment seal"),
+                            guard=self._step_guard(
+                                "_after_saved_guard", "environment seal"
+                            ),
                         )
                     except StepAbandonedError as exc:
                         await self._fail_on_seal_timeout(exc, code="step_abandoned")
@@ -1103,7 +1187,9 @@ class HostedChatRuntime:
                         event_store=self.event_store,
                         transcript_store=self.transcript_store,
                         resume_session_id=(
-                            self._provider_sessions().get(f"{self.backend_name}:{BUILDER}")
+                            self._provider_sessions().get(
+                                f"{self.backend_name}:{BUILDER}"
+                            )
                             if resume
                             else None
                         ),
@@ -1263,10 +1349,16 @@ class HostedChatRuntime:
             self._design_dsn = self._design_cluster.enter_context(scratch_cluster())
         return self._design_dsn
 
-    async def _approve_design(self, question: str, options: list[dict[str, str]]) -> str:
+    async def _approve_design(
+        self, question: str, options: list[dict[str, str]]
+    ) -> str:
         from .design.edits import Answer
 
-        payload: dict[str, Any] = {"question": question, "options": options, **self._proposal_shown()}
+        payload: dict[str, Any] = {
+            "question": question,
+            "options": options,
+            **self._proposal_shown(),
+        }
         answer = await self._ask("propose_design", payload, None)
         return Answer(_answer_text(answer), _sent_edits(answer))
 
@@ -1280,9 +1372,14 @@ class HostedChatRuntime:
         proposal = design.pending_proposal
         if not proposal:
             return {}
-        shown: dict[str, Any] = {"design_proposal": proposal.model_dump(), "design_edits": offer(proposal)}
+        shown: dict[str, Any] = {
+            "design_proposal": proposal.model_dump(),
+            "design_edits": offer(proposal),
+        }
         if design.reviewed_source:
-            links = proposal_rule_sources(proposal.rules, load_evidence(self.workspace, design))
+            links = proposal_rule_sources(
+                proposal.rules, load_evidence(self.workspace, design)
+            )
             if links:
                 shown["design_proposal"]["rule_sources"] = links
         return shown
@@ -1308,10 +1405,14 @@ class HostedChatRuntime:
         from .builder import open_for_composition
         from .composition_edit import SuiteProof, open_composition
 
-        self.composition, laid_out = await asyncio.to_thread(open_composition, self.workspace)
+        self.composition, laid_out = await asyncio.to_thread(
+            open_composition, self.workspace
+        )
         if laid_out:
             # The working copy is the composition's suite as published: nothing is unsaved yet.
-            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+            self._write_dotfile(
+                _PUBLISHED, {"fingerprint": self._environment_fingerprint()}
+            )
         if self._view_proof is not None:
             await asyncio.to_thread(self._view_proof.close)
         self._view_proof = SuiteProof(self.composition, self._design_postgres)
@@ -1320,7 +1421,9 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
-            postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
+            postgres_proof=self._view_proof.scenario
+            if self._view_proof.needed()
+            else None,
             progress_factory=self._make_progress_bridge,
         )
 
@@ -1365,8 +1468,14 @@ class HostedChatRuntime:
                 "message": f"the edited suite could not be sealed: {exc}"[:600],
             }
         if sealed is None:
-            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
-            return {"applied": True, "unchanged": True, "message": "the suite is unchanged; nothing to save"}
+            self._write_dotfile(
+                _PUBLISHED, {"fingerprint": self._environment_fingerprint()}
+            )
+            return {
+                "applied": True,
+                "unchanged": True,
+                "message": "the suite is unchanged; nothing to save",
+            }
         return None
 
     async def _approve(self, question: str, options: list[str]) -> str:
@@ -1377,7 +1486,8 @@ class HostedChatRuntime:
                 "question": question,
                 "options": options,
                 # The same review as data, for the platform's review page.
-                "data": getattr(self.workbench, "recovery", None) or self.workbench.approval_data(),
+                "data": getattr(self.workbench, "recovery", None)
+                or self.workbench.approval_data(),
             },
             None,
         )
@@ -1416,7 +1526,10 @@ class HostedChatRuntime:
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
             progress_factory=self._make_progress_bridge,
-            require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
+            require_tool_entrypoints=job_requires_tool_entrypoints(
+                parsed_job, source_root
+            ),
+            allow_direct_submit=self._nudge is not None,
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
@@ -1496,7 +1609,9 @@ class HostedChatRuntime:
             job = None
         profile = self._provider_profile(job) if job is not None else None
         if job is not None and agent_source_kind(job, profile) == "provider":
-            source = resolve("provider", name=name, profile=profile or {}, scratch=str(self.source))
+            source = resolve(
+                "provider", name=name, profile=profile or {}, scratch=str(self.source)
+            )
         else:
             source = resolve(
                 kind if kind in {"repo", "spec"} else "repo",
@@ -1529,10 +1644,15 @@ class HostedChatRuntime:
             except RuntimeError:
                 time.sleep(1)
         else:
-            raise RuntimeError("the provider's definition was not fetched by the build process")
+            raise RuntimeError(
+                "the provider's definition was not fetched by the build process"
+            )
         if profile is not None:
             if not cache.is_file():
-                cache.write_text(json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                cache.write_text(
+                    json.dumps(profile, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
             os.environ[PROVIDER_IMPORT_PROFILE_PATH_ENV] = str(cache)
         return profile
 
@@ -1540,7 +1660,9 @@ class HostedChatRuntime:
         """Whether the workspace has a contract, and a world: what the harness's tools follow."""
         from .world.snapshot import saved as world_saved
 
-        return load_contract(self.workspace) is not None, bool(world_saved(self.workspace))
+        return load_contract(self.workspace) is not None, bool(
+            world_saved(self.workspace)
+        )
 
     def _guard(self, spec: SessionSpec) -> None:
         """Once the environment is published, consequential changes wait for the person's yes,
@@ -1548,7 +1670,9 @@ class HostedChatRuntime:
 
         def guarded(servers: dict[str, Any]) -> dict[str, Any]:
             return {
-                name: replace(server, tools=[self._confirmed(one) for one in server.tools])
+                name: replace(
+                    server, tools=[self._confirmed(one) for one in server.tools]
+                )
                 for name, server in servers.items()
             }
 
@@ -1618,16 +1742,29 @@ class HostedChatRuntime:
                         spec.name,
                         {
                             "question": f"Confirm this change: {spec.name} "
-                            + json.dumps(args, sort_keys=True, default=str, indent=1, ensure_ascii=False),
-                            "options": [_CONFIRM, "No"] if alone else [_CONFIRM, _CONFIRM_ALL, "No"],
+                            + json.dumps(
+                                args,
+                                sort_keys=True,
+                                default=str,
+                                indent=1,
+                                ensure_ascii=False,
+                            ),
+                            "options": [_CONFIRM, "No"]
+                            if alone
+                            else [_CONFIRM, _CONFIRM_ALL, "No"],
                             # Only an option confirms a change, so the person answers with one, never in their words.
                             "options_only": True,
                         },
                         None,
                     )
-                    said = " ".join(
-                        str(part.get("text") or "") for part in (answer.get("content") or [])
-                    ).strip() if isinstance(answer, dict) else ""
+                    said = (
+                        " ".join(
+                            str(part.get("text") or "")
+                            for part in (answer.get("content") or [])
+                        ).strip()
+                        if isinstance(answer, dict)
+                        else ""
+                    )
                     if said == _CONFIRM_ALL and not alone:
                         self._approved_all_in = self._turn_message_id
                     elif said != _CONFIRM:
@@ -1655,11 +1792,27 @@ class HostedChatRuntime:
             for one in changes
             if isinstance(one, dict)
         ]
-        listed = [(tool, arguments) for tool, arguments in listed if tool and isinstance(arguments, dict)]
+        listed = [
+            (tool, arguments)
+            for tool, arguments in listed
+            if tool and isinstance(arguments, dict)
+        ]
         if not listed or len(listed) != len(changes):
-            return {"content": [{"type": "text", "text": "List each change as its tool and the exact arguments you "
-                                 "will call it with."}], "is_error": True}
-        yes = f"Yes, apply these {len(listed)} changes" if len(listed) > 1 else "Yes, apply this change"
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "List each change as its tool and the exact arguments you "
+                        "will call it with.",
+                    }
+                ],
+                "is_error": True,
+            }
+        yes = (
+            f"Yes, apply these {len(listed)} changes"
+            if len(listed) > 1
+            else "Yes, apply this change"
+        )
         # A submission matching no kept case adds one, which the person sees said outright, not inferred.
         kept = getattr(getattr(self.conversation, "stage", None), "kept", None) or []
         added = [_adds_a_case(tool, arguments, kept) for tool, arguments in listed]
@@ -1667,7 +1820,11 @@ class HostedChatRuntime:
             answer = await self._ask(
                 "confirm_plan",
                 {
-                    "question": (f"Apply these {len(listed)} changes?" if len(listed) > 1 else "Apply this change?")
+                    "question": (
+                        f"Apply these {len(listed)} changes?"
+                        if len(listed) > 1
+                        else "Apply this change?"
+                    )
                     + (
                         f" {sum(added)} of them {'adds a new scenario' if sum(added) == 1 else 'add new scenarios'}."
                         if any(added)
@@ -1676,7 +1833,9 @@ class HostedChatRuntime:
                     + "\n"
                     + "\n".join(
                         f"{at}. {'NEW SCENARIO: ' if new else ''}{_call_line(tool, arguments)}"
-                        for at, ((tool, arguments), new) in enumerate(zip(listed, added), 1)
+                        for at, ((tool, arguments), new) in enumerate(
+                            zip(listed, added), 1
+                        )
                     ),
                     "options": [yes, "No"],
                     "options_only": True,
@@ -1684,20 +1843,36 @@ class HostedChatRuntime:
                 None,
             )
         said = (
-            " ".join(str(part.get("text") or "") for part in (answer.get("content") or [])).strip()
+            " ".join(
+                str(part.get("text") or "") for part in (answer.get("content") or [])
+            ).strip()
             if isinstance(answer, dict)
             else ""
         )
         if said != yes:
             return {
-                "content": [{"type": "text", "text": f"The person did not approve the plan (they said: "
-                             f"{said or 'nothing'}). Make none of these changes; follow what they said."}],
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"The person did not approve the plan (they said: "
+                        f"{said or 'nothing'}). Make none of these changes; follow what they said.",
+                    }
+                ],
                 "is_error": True,
             }
         self._plan_turn = self._turn_message_id
-        self._plan_left = Counter(_call_digest(tool, arguments) for tool, arguments in listed)
-        return {"content": [{"type": "text", "text": f"Approved: make the {len(listed)} listed calls now, each with "
-                             "exactly the arguments listed; any other call is asked about on its own."}]}
+        self._plan_left = Counter(
+            _call_digest(tool, arguments) for tool, arguments in listed
+        )
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"Approved: make the {len(listed)} listed calls now, each with "
+                    "exactly the arguments listed; any other call is asked about on its own.",
+                }
+            ]
+        }
 
     def _changes_situation(self, args: dict[str, Any]) -> bool:
         """Whether a submission changes what an existing scenario tests, not how it is graded."""
@@ -1716,7 +1891,10 @@ class HostedChatRuntime:
         )
 
     def _replaces_sub_goal(self, args: dict[str, Any]) -> bool:
-        return any(one.name == args.get("name") for one in load_catalogue(self.workspace).sub_goals)
+        return any(
+            one.name == args.get("name")
+            for one in load_catalogue(self.workspace).sub_goals
+        )
 
     def _changes_meaning(self, args: dict[str, Any]) -> bool:
         """Whether a submission rewrites an existing scenario's test rather than its surface."""
@@ -1732,7 +1910,9 @@ class HostedChatRuntime:
             ),
         )
 
-    def _changes(self, args: dict[str, Any], fields: tuple[str, ...], whole_persona: bool = False) -> bool:
+    def _changes(
+        self, args: dict[str, Any], fields: tuple[str, ...], whole_persona: bool = False
+    ) -> bool:
         """Whether a submission changes any of these fields of an existing scenario, or who its person is.
 
         `whole_persona` compares the persona the submission would save, so a changed language or a
@@ -1783,11 +1963,17 @@ class HostedChatRuntime:
             from .scenario import Persona
 
             def saved(one: dict[str, Any]) -> dict[str, Any]:
-                return Persona.model_validate(one).model_dump(exclude_defaults=True) if one else {}
+                return (
+                    Persona.model_validate(one).model_dump(exclude_defaults=True)
+                    if one
+                    else {}
+                )
 
             try:
                 return saved(persona) != saved(before)
-            except ValueError:  # an unreadable persona is never a safe unattended change
+            except (
+                ValueError
+            ):  # an unreadable persona is never a safe unattended change
                 return True
         return any(
             field in sent and persona.get(field) != before.get(field)
@@ -1796,7 +1982,11 @@ class HostedChatRuntime:
 
     def _builder_platform_server(self):
         def text(value: Any, *, error: bool = False) -> dict[str, Any]:
-            body = value if isinstance(value, str) else json.dumps(value, indent=1, sort_keys=True)
+            body = (
+                value
+                if isinstance(value, str)
+                else json.dumps(value, indent=1, sort_keys=True)
+            )
             return {"content": [{"type": "text", "text": body}], "is_error": error}
 
         async def call(request: Awaitable[dict[str, Any]]) -> dict[str, Any]:
@@ -1836,7 +2026,11 @@ class HostedChatRuntime:
             ),
         )
         async def find_scenarios(args: dict[str, Any]) -> dict[str, Any]:
-            query = {key: value for key, value in args.items() if value not in (None, "", [], {})}
+            query = {
+                key: value
+                for key, value in args.items()
+                if value not in (None, "", [], {})
+            }
             if not query.get("removed"):
 
                 async def hinted() -> Any:
@@ -1844,7 +2038,9 @@ class HostedChatRuntime:
                     removed: list[dict[str, Any]] = []
                     if query.get("names") or query.get("search"):
                         try:
-                            removed = _removed_matching(await self.client.scenarios({"removed": True}), query)
+                            removed = _removed_matching(
+                                await self.client.scenarios({"removed": True}), query
+                            )
                         except ConversationTransportError:
                             # The suite's own rows still answer; only the removed ones are not shown.
                             removed = []
@@ -1930,7 +2126,13 @@ class HostedChatRuntime:
         )
         async def run_scenarios(args: dict[str, Any]) -> dict[str, Any]:
             if not args.get("numbers") and not args.get("ranges"):
-                return text({"started": False, "because": "name the scenarios by `numbers` or `ranges`"}, error=True)
+                return text(
+                    {
+                        "started": False,
+                        "because": "name the scenarios by `numbers` or `ranges`",
+                    },
+                    error=True,
+                )
             saved = await self._save_changes()
             if not saved.get("applied"):
                 return text({"started": False, "because_not_saved": saved}, error=True)
@@ -1950,7 +2152,10 @@ class HostedChatRuntime:
             "number of a note that no longer applies.",
             schema(
                 {
-                    "kind": {"type": "string", "enum": ["decision", "pending", "question", "fact"]},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["decision", "pending", "question", "fact"],
+                    },
                     "note": str,
                     "resolve": int,
                 },
@@ -1966,7 +2171,12 @@ class HostedChatRuntime:
                     return text(f"there is no note {args['resolve']}", error=True)
                 notes.pop(index)
             if str(args.get("note") or "").strip():
-                notes.append({"kind": str(args.get("kind") or "fact"), "note": str(args["note"]).strip()})
+                notes.append(
+                    {
+                        "kind": str(args.get("kind") or "fact"),
+                        "note": str(args["note"]).strip(),
+                    }
+                )
                 del notes[:-_LEDGER_NOTES]
             await self._keep_ledger(ledger)
             return text(self._ledger_note() or "no notes kept")
@@ -1995,7 +2205,9 @@ class HostedChatRuntime:
             from .authoring_runtime_validation import supported_count
 
             # Fewer when the plan's cells hold fewer distinct cases than were asked for; yield.json says so.
-            asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+            asked = supported_count(
+                self.workspace, int(self.job.get("scenario_count") or 0)
+            )
             if not has_contract:
                 missing = ["no contract is saved"]
             elif not has_world:
@@ -2011,7 +2223,9 @@ class HostedChatRuntime:
                     prove_all=True,
                     sealed=False,
                     max_duration_seconds=suite_budget_seconds(len(kept)),
-                    bridge=self._make_progress_bridge(event_type="finish_build_progress"),
+                    bridge=self._make_progress_bridge(
+                        event_type="finish_build_progress"
+                    ),
                     keepalive_message="checking suite health",
                 )
             if not missing and len(kept) < asked:
@@ -2055,12 +2269,19 @@ class HostedChatRuntime:
             counts = proof_counts(proofs, keys)
             (self.workspace / _BUILD_FINISHED).write_text(
                 json.dumps(
-                    {"scenarios": len(kept), "asked": asked, "note": str(args.get("note") or ""), "proofs": counts}
+                    {
+                        "scenarios": len(kept),
+                        "asked": asked,
+                        "note": str(args.get("note") or ""),
+                        "proofs": counts,
+                    }
                 ),
                 encoding="utf-8",
             )
             if self.reviewed is not None:
-                return text(f"Finished: {len(kept)} grounded scenarios. They are ready to be sealed.")
+                return text(
+                    f"Finished: {len(kept)} grounded scenarios. They are ready to be sealed."
+                )
             return text(
                 f"Finished: {len(kept)} scenarios (the build asked for {asked}): "
                 + _proof_summary(proofs, keys, counts)
@@ -2082,7 +2303,10 @@ class HostedChatRuntime:
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}},
+                            "properties": {
+                                "tool": {"type": "string"},
+                                "arguments": {"type": "object"},
+                            },
                             "required": ["tool", "arguments"],
                         },
                     }
@@ -2105,8 +2329,13 @@ class HostedChatRuntime:
         _FINISH_REFUSALS_BEFORE_STOP the build ends with what is missing as its blocker instead of being
         re-proved again: the refusal is never waived, only stopped from repeating."""
         listed = "\n- ".join(missing[:60])
-        seen = (await asyncio.to_thread(self._environment_fingerprint), tuple(missing[:60]))
-        self._finish_refusals = self._finish_refusals + 1 if seen == self._finish_refused else 1
+        seen = (
+            await asyncio.to_thread(self._environment_fingerprint),
+            tuple(missing[:60]),
+        )
+        self._finish_refusals = (
+            self._finish_refusals + 1 if seen == self._finish_refused else 1
+        )
         self._finish_refused = seen
         if self._finish_refusals < _FINISH_REFUSALS_BEFORE_STOP:
             return "Not finished:\n- " + listed
@@ -2116,7 +2345,8 @@ class HostedChatRuntime:
             stage = HarnessStage.GENERATING_SCENARIOS
         message = (
             f"The build stopped: finish_build refused it {self._finish_refusals} times in a row for the same "
-            "reasons with nothing changed in between. Still missing: " + "; ".join(missing[:5])
+            "reasons with nothing changed in between. Still missing: "
+            + "; ".join(missing[:5])
             + ("; and more" if len(missing) > 5 else "")
         )
         write_failure_file(
@@ -2128,7 +2358,11 @@ class HostedChatRuntime:
             ),
             self.workspace,
         )
-        print(f"build_finish_blocked refusals={self._finish_refusals} missing={missing[:60]!r}", file=sys.stderr, flush=True)
+        print(
+            f"build_finish_blocked refusals={self._finish_refusals} missing={missing[:60]!r}",
+            file=sys.stderr,
+            flush=True,
+        )
         return (
             "Not finished, and the build has now stopped: this is the same refusal as the last "
             f"{self._finish_refusals - 1} times, with nothing changed in between. Do not call finish_build again. "
@@ -2170,7 +2404,11 @@ class HostedChatRuntime:
             kept = self._suite_here() or []
             still = review_still_open(self.workspace, kept)
             contract = load_contract(self.workspace)
-            gone = cases_citing_rules_gone(self.workspace, kept, contract) if contract else []
+            gone = (
+                cases_citing_rules_gone(self.workspace, kept, contract)
+                if contract
+                else []
+            )
         except Exception:  # noqa: BLE001 - a review file that cannot be read never costs the reply
             return ""
         names = {one.scenario_key: one.name for one in kept}
@@ -2178,7 +2416,10 @@ class HostedChatRuntime:
         if still:
             lines.append(
                 "Still to review against the rule that changed (neither edited nor kept since): "
-                + "; ".join(f"{names.get(key, key)}: {', '.join(fields)}" for key, fields in list(still.items())[:20])
+                + "; ".join(
+                    f"{names.get(key, key)}: {', '.join(fields)}"
+                    for key, fields in list(still.items())[:20]
+                )
                 + ("; and more" if len(still) > 20 else "")
                 + "."
             )
@@ -2212,9 +2453,16 @@ class HostedChatRuntime:
         counts = await self._tab_status_counts()
         found: dict[str, Any] = {"counts": counts} if counts else {}
         try:
-            query: dict[str, Any] = {"page_size": 100, **({"names": names} if names else {})}
+            query: dict[str, Any] = {
+                "page_size": 100,
+                **({"names": names} if names else {}),
+            }
             answer = await self.client.scenarios(query)
-            found["rows"] = list((answer or {}).get("rows") or []) if isinstance(answer, dict) else []
+            found["rows"] = (
+                list((answer or {}).get("rows") or [])
+                if isinstance(answer, dict)
+                else []
+            )
         except Exception:  # noqa: BLE001 - no rows is said as none, never guessed
             pass
         return found
@@ -2223,7 +2471,11 @@ class HostedChatRuntime:
         """The removed cases with this exact key, as find_scenarios(removed: true) reads them."""
         answer = await self.client.scenarios({"removed": True})
         rows = answer.get("removed") if isinstance(answer, dict) else None
-        return [row for row in rows or [] if isinstance(row, dict) and row.get("scenario_key") == key]
+        return [
+            row
+            for row in rows or []
+            if isinstance(row, dict) and row.get("scenario_key") == key
+        ]
 
     def _closing_status(self, overview: Mapping[str, Any] | None = None) -> str:
         """The code-written status line for the end of this reply, or "" before the environment has a suite. With the
@@ -2236,12 +2488,20 @@ class HostedChatRuntime:
         if kept is None:
             return ""
         overview = overview or {}
-        counts = overview.get("lifecycle_counts") if isinstance(overview.get("lifecycle_counts"), Mapping) else None
+        counts = (
+            overview.get("lifecycle_counts")
+            if isinstance(overview.get("lifecycle_counts"), Mapping)
+            else None
+        )
         state = self._saved_state()
         drafts = overview.get("drafts")
         if state in ("published", "none") and isinstance(drafts, Mapping):
             state = "pending" if any(drafts.values()) else "clear"
-        unapplied = int(self._published().get("unapplied") or 0) if state in ("published", "pending") else 0
+        unapplied = (
+            int(self._published().get("unapplied") or 0)
+            if state in ("published", "pending")
+            else 0
+        )
         return _status_line(self.workspace, kept, state, unapplied, counts)
 
     def _turn_status_note(self) -> str:
@@ -2266,10 +2526,13 @@ class HostedChatRuntime:
             shown = sorted(touched.items(), key=lambda pair: int(pair[0]))[-40:]
             parts.append(
                 "scenarios changed so far: "
-                + ", ".join(f"#{number} {name} ({what})" for number, (name, what) in shown)
+                + ", ".join(
+                    f"#{number} {name} ({what})" for number, (name, what) in shown
+                )
             )
         parts.extend(
-            f"{index}. {one.get('kind')}: {one.get('note')}" for index, one in enumerate(notes, 1)
+            f"{index}. {one.get('kind')}: {one.get('note')}"
+            for index, one in enumerate(notes, 1)
         )
         return "[Kept from earlier in this conversation: " + "; ".join(parts) + "]\n\n"
 
@@ -2321,8 +2584,13 @@ class HostedChatRuntime:
         """At a fresh open from the environment (no turn of this conversation has run here yet), what the sandbox
         opened is what the environment holds. A working copy carried on from earlier turns with no marker stays
         unknown: it may hold changes that were never saved."""
-        if not self._published_fingerprint() and not (self.workspace / _JOURNAL).is_file():
-            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+        if (
+            not self._published_fingerprint()
+            and not (self.workspace / _JOURNAL).is_file()
+        ):
+            self._write_dotfile(
+                _PUBLISHED, {"fingerprint": self._environment_fingerprint()}
+            )
 
     def _saved_state(self) -> str:
         """`building`, `unknown`, `unsaved` (changed here, not under Unsaved changes), `published` (this chat's
@@ -2335,7 +2603,11 @@ class HostedChatRuntime:
         if self._environment_fingerprint() != published["fingerprint"]:
             return "unsaved"
         # A marker written by a publish carries `unapplied`, an older one too; one minted at the start does not.
-        return "published" if published.get("published") or "unapplied" in published else "none"
+        return (
+            "published"
+            if published.get("published") or "unapplied" in published
+            else "none"
+        )
 
     def _write_dotfile(self, name: str, body: dict[str, Any]) -> None:
         path = self.workspace / name
@@ -2347,7 +2619,11 @@ class HostedChatRuntime:
         """Seal and publish the workspace now, and return what the platform says changed."""
         fingerprint = self._environment_fingerprint()
         if fingerprint == self._published_fingerprint() and not force:
-            return {"applied": True, "unchanged": True, "message": "nothing changed here since the last save_changes"}
+            return {
+                "applied": True,
+                "unchanged": True,
+                "message": "nothing changed here since the last save_changes",
+            }
         failed: list[dict[str, str]] = []
         if self._composing():
             refused = await self._seal_composition()
@@ -2370,7 +2646,11 @@ class HostedChatRuntime:
                         keepalive_message="checking scenarios",
                     )
                 except Exception as exc:  # noqa: BLE001 - an unreadable tree is the reseal's to report
-                    print(f"scenario seal problems not read: {type(exc).__name__}", file=sys.stderr, flush=True)
+                    print(
+                        f"scenario seal problems not read: {type(exc).__name__}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     problems = {}
                 if problems:
                     await run_blocking_with_progress(
@@ -2399,9 +2679,14 @@ class HostedChatRuntime:
                 return {
                     "applied": False,
                     "code": "reseal_failed",
-                    "message": f"the edited scenarios could not be sealed for runs: {exc}"[:600],
+                    "message": f"the edited scenarios could not be sealed for runs: {exc}"[
+                        :600
+                    ],
                 }
-            failed = [{"scenario_key": key, "reason": reason} for key, reason in sorted(problems.items())]
+            failed = [
+                {"scenario_key": key, "reason": reason}
+                for key, reason in sorted(problems.items())
+            ]
         result: dict[str, Any] = {}
         for _attempt in range(3):
             try:
@@ -2414,7 +2699,11 @@ class HostedChatRuntime:
                         else await self.client.publish(digest)
                     )
             except ConversationTransportError as exc:
-                return {"applied": False, "code": "publish_unreachable", "message": str(exc)}
+                return {
+                    "applied": False,
+                    "code": "publish_unreachable",
+                    "message": str(exc),
+                }
             if result.get("code") != "conversation_checkpoint_not_latest":
                 break
         if result.get("code") == "conversation_checkpoint_stale":
@@ -2434,11 +2723,17 @@ class HostedChatRuntime:
                 await asyncio.to_thread(accept_change, self.composition)
             await self._record_touched(result)
             if result.get("revision"):
-                self._write_dotfile(_AUTHORING_BASIS, {"authoring_revision": result["revision"]})
+                self._write_dotfile(
+                    _AUTHORING_BASIS, {"authoring_revision": result["revision"]}
+                )
             # Saved, but a scenario left unapplied is not in the environment: the marker says how many.
             self._write_dotfile(
                 _PUBLISHED,
-                {"fingerprint": self._environment_fingerprint(), "unapplied": len(failed), "published": True},
+                {
+                    "fingerprint": self._environment_fingerprint(),
+                    "unapplied": len(failed),
+                    "published": True,
+                },
             )
         return result
 
@@ -2476,7 +2771,11 @@ class HostedChatRuntime:
 
         parts = [
             f"{label} {named(result.get(key) or [])}"
-            for label, key in (("added", "added"), ("removed", "removed"), ("changed", "changed"))
+            for label, key in (
+                ("added", "added"),
+                ("removed", "removed"),
+                ("changed", "changed"),
+            )
             if result.get(key)
         ]
         failed = result.get("failed") or []
@@ -2503,7 +2802,9 @@ class HostedChatRuntime:
             found = await self.client.scenarios({"ids": ids, "page_size": 100})
         except ConversationTransportError:
             return f"[{len(ids)} scenarios are selected on the Scenarios tab; they could not be read]\n\n"
-        rows = ", ".join(f"#{row.get('number')} {row.get('name')}" for row in found.get("rows") or [])
+        rows = ", ".join(
+            f"#{row.get('number')} {row.get('name')}" for row in found.get("rows") or []
+        )
         more = len(ids) - len(found.get("rows") or [])
         return (
             f"[Selected on the Scenarios tab ({len(ids)}): {rows}"
@@ -2521,7 +2822,10 @@ class HostedChatRuntime:
             return False
         # Not "completed": the post-build check is a platform command on a completed job.
         status = self.client.turn_context.get("status") or {}
-        return status.get("state") in {"failed", "canceled"} or (self.workspace / FAILURE_FILE).is_file()
+        return (
+            status.get("state") in {"failed", "canceled"}
+            or (self.workspace / FAILURE_FILE).is_file()
+        )
 
     def _side_chat(self) -> bool:
         capabilities = self.client.turn_context.get("capabilities") or {}
@@ -2778,7 +3082,10 @@ class HostedChatRuntime:
         progress = (
             (self.workbench.fingerprint() if self.workbench is not None else "")
             if self._adapting()
-            else (exists, len(list((self.workspace / "scenarios").glob("*/scenario.json"))))
+            else (
+                exists,
+                len(list((self.workspace / "scenarios").glob("*/scenario.json"))),
+            )
         )
         if progress != self._last_progress:
             self._last_progress, self._idle_turns = progress, 0
@@ -2819,7 +3126,11 @@ class HostedChatRuntime:
                     guard=self._step_guard("_after_saved_guard", "environment seal"),
                 )
             except (TimeoutError, StepInFlightError, StepAbandonedError) as exc:
-                code = "step_abandoned" if isinstance(exc, StepAbandonedError) else "environment_seal_timeout"
+                code = (
+                    "step_abandoned"
+                    if isinstance(exc, StepAbandonedError)
+                    else "environment_seal_timeout"
+                )
                 await self._fail_on_seal_timeout(exc, code=code)
                 return False
             except Exception as exc:  # noqa: BLE001 - after_contract failure must not crash the carry-on loop
@@ -2837,7 +3148,9 @@ class HostedChatRuntime:
             else:
                 from .authoring_runtime_validation import supported_count
 
-                asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+                asked = supported_count(
+                    self.workspace, int(self.job.get("scenario_count") or 0)
+                )
                 said = (
                     f"[The build is not finished: the test environment for this agent, with {asked} "
                     "scenarios. Carry on, and call finish_build when it is.]"
@@ -2927,7 +3240,9 @@ class HostedChatRuntime:
             self._idle_turns += 1
             if tools.reopen:
                 await self.conversation.close()
-                said += " You were reopened with the tools for the current stage. Carry on."
+                said += (
+                    " You were reopened with the tools for the current stage. Carry on."
+                )
         await self._handle(
             {
                 "sequence": self.client.command_watermark,
@@ -2950,7 +3265,9 @@ class HostedChatRuntime:
         )
         from .design.workspace import load_design
 
-        pending = json.loads((self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8"))
+        pending = json.loads(
+            (self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8")
+        )
         answer = await self._ask(
             "resume",
             {
@@ -2997,7 +3314,10 @@ class HostedChatRuntime:
             job = HarnessJob.model_validate(self.job)
         except Exception:  # noqa: BLE001 - only a generic-harness job needs it
             job = None
-        if has_contract and not (self.workspace / "generic-harness" / "source-model.json").is_file():
+        if (
+            has_contract
+            and not (self.workspace / "generic-harness" / "source-model.json").is_file()
+        ):
             after_contract(self.workspace, self.source, job)
 
     def _environment_refused(self) -> bool:
@@ -3008,7 +3328,12 @@ class HostedChatRuntime:
         # Only the metadata is read, never the whole job: a job this process can't validate must
         # not pass for one with nothing to check.
         metadata = self.job.get("metadata") if isinstance(self.job, dict) else None
-        return refuse_saved_contract(self.workspace, metadata if isinstance(metadata, dict) else {}) is not None
+        return (
+            refuse_saved_contract(
+                self.workspace, metadata if isinstance(metadata, dict) else {}
+            )
+            is not None
+        )
 
     def _take_seed(self) -> None:
         """Use the reading the platform handed this build, at the first opening only, and leave
@@ -3019,7 +3344,9 @@ class HostedChatRuntime:
             if self._seed_taken:
                 # Decided at this process's first opening; a record that couldn't be written is
                 # tried again, but nothing is decided twice.
-                if self._seed_outcome is not None and not os.path.lexists(self.workspace / SEED_RESULT):
+                if self._seed_outcome is not None and not os.path.lexists(
+                    self.workspace / SEED_RESULT
+                ):
                     write_result(self.workspace, *self._seed_outcome)
                 return
             self._seed_outcome = self._decide_seed()
@@ -3047,7 +3374,9 @@ class HostedChatRuntime:
             return None
         outcome: tuple[str, list[str]]
         contract = self.workspace / "contract.json"
-        if contract.exists() and ((self.workspace / SEED_INSTALLED).is_file() or holds_seed(contract, seed)):
+        if contract.exists() and (
+            (self.workspace / SEED_INSTALLED).is_file() or holds_seed(contract, seed)
+        ):
             # Installed by an earlier process that stopped before it could say so. The record
             # outlasts a contract edit; before it is written no stage has opened, so the bytes
             # are still the seed's, which no reading makes, as only the paid one is recorded.
@@ -3081,11 +3410,17 @@ class HostedChatRuntime:
         while True:
             # A refusal/cancellation wins even if a controller left its acceptance mark.
             if (self.workspace / FAILURE_FILE).exists() or self._build_is_over():
-                raise RuntimeError("The build stopped before the approved design could be used.")
+                raise RuntimeError(
+                    "The build stopped before the approved design could be used."
+                )
             if (self.workspace / SEED_ACCEPTED).is_file():
                 return
             if not waiting:
-                print("seed contract: waiting for controller acceptance", file=sys.stderr, flush=True)
+                print(
+                    "seed contract: waiting for controller acceptance",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 waiting = True
             if time.monotonic() >= deadline:
                 message = "The build controller did not accept the approved design in time. Retry the build."
@@ -3113,10 +3448,18 @@ class HostedChatRuntime:
             job = HarnessJob.model_validate(self.job)
         except ValidationError:
             # Only the class: its text repeats values from the job.
-            print("seed contract: error; class: ValidationError", file=sys.stderr, flush=True)
+            print(
+                "seed contract: error; class: ValidationError",
+                file=sys.stderr,
+                flush=True,
+            )
             return "error", []
         except Exception as exc:  # noqa: BLE001 - a job the builder can't read reads the agent itself
-            print(f"seed contract: error; class: {type(exc).__name__}", file=sys.stderr, flush=True)
+            print(
+                f"seed contract: error; class: {type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
             print_trace(exc)
             return "error", []
         try:
@@ -3154,7 +3497,11 @@ class HostedChatRuntime:
     def _end_turn(self, message_id: str, outcome: str) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
         delivery fails, the restart replays this same ending."""
-        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage()}
+        ending = {
+            "command_message_id": message_id,
+            "outcome": outcome,
+            **self._turn_usage(),
+        }
         endings = self._read_turn_endings()
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
@@ -3204,7 +3551,10 @@ class HostedChatRuntime:
                 endings[key] = value
             elif key not in self._skipped_endings:
                 self._skipped_endings.add(key)
-                print(f"hosted conversation skipped a malformed turn ending: {key}", flush=True)
+                print(
+                    f"hosted conversation skipped a malformed turn ending: {key}",
+                    flush=True,
+                )
         return endings
 
     def _nudge_note(self) -> str:
@@ -3221,14 +3571,12 @@ class HostedChatRuntime:
                 _NUDGE_NOTE
                 + "\n\nNo scenario is being edited by the person now: no list of edits in "
                 "an earlier message applies any more, so repair every scenario this update "
-                "breaks."
-                + restored
+                "breaks." + restored
             )
         return (
             _NUDGE_NOTE
             + "\n\nScenarios the person is still editing (keep what they wrote; only carry "
-            "over a renamed tool or argument): " + ", ".join(keys)
-            + restored
+            "over a renamed tool or argument): " + ", ".join(keys) + restored
         )
 
     def _restore_note(self) -> str:
@@ -3354,7 +3702,10 @@ class HostedChatRuntime:
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={"command_message_id": message_id, "ignored": "the build is over"},
+                payload={
+                    "command_message_id": message_id,
+                    "ignored": "the build is over",
+                },
                 acknowledge_through=sequence,
             )
             self._journal_unsuccessful(journal, message_id)
@@ -3578,7 +3929,11 @@ class HostedChatRuntime:
         saved, _unsealed = await self._publish_if_changed()
         if saved:
             final_text = f"{final_text}\n\n{_redact(saved)}".strip()
-        if self._last_health and not self._last_health.startswith("Healthy") and not self._control_only():
+        if (
+            self._last_health
+            and not self._last_health.startswith("Healthy")
+            and not self._control_only()
+        ):
             problems = [line for line in self._last_health.splitlines() if line.strip()]
             final_text = (
                 f"{final_text}\n\nStill open from the last health check ({len(problems)}): "
@@ -3633,7 +3988,11 @@ class HostedChatRuntime:
         try:
             env_fp = self._environment_fingerprint()
             workbench = getattr(self, "workbench", None)
-            wb_fp = workbench.fingerprint() if self._adapting() and workbench is not None else None
+            wb_fp = (
+                workbench.fingerprint()
+                if self._adapting() and workbench is not None
+                else None
+            )
             return (env_fp, wb_fp)
         except OSError:
             return None
@@ -3680,7 +4039,9 @@ class HostedChatRuntime:
             self._retry_at = time.monotonic() + waits[0]
         else:
             self._failed_turns += 1
-            self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
+            self._retry_at = (
+                time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
+            )
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
@@ -3731,7 +4092,9 @@ class HostedChatRuntime:
             said = str(pending[0]["kind"]) not in _NOT_MESSAGES
             # While building, the person speaking stops the turn so they are answered now;
             # the build carries on after. Afterwards a new message waits for the turn to end.
-            if str(pending[0]["kind"]) != "interrupt" and not (said and self._control_only()):
+            if str(pending[0]["kind"]) != "interrupt" and not (
+                said and self._control_only()
+            ):
                 continue
             interrupt = pending[0]
             interrupt_response = getattr(self.conversation, "interrupt_response", None)
@@ -3824,10 +4187,16 @@ class HostedChatRuntime:
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
                     offered = self._offered_tools()
-                    if offered is not None and event.tool.rsplit("__", 1)[-1] not in offered:
+                    if (
+                        offered is not None
+                        and event.tool.rsplit("__", 1)[-1] not in offered
+                    ):
                         # The provider refuses it and the model carries on; the person has nothing to act on.
                         self._unoffered_calls.add(call_id)
-                        print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
+                        print(
+                            f"builder_called_unoffered_tool tool={event.tool!r}",
+                            file=sys.stderr,
+                        )
                         continue
                     tool = event.tool.rsplit("__", 1)[-1]
                     self._tool_names[call_id] = tool
@@ -3863,7 +4232,10 @@ class HostedChatRuntime:
                     call_id = str(event.detail.get("call_id") or "")
                     if call_id in self._unoffered_calls:
                         self._unoffered_calls.discard(call_id)
-                        print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
+                        print(
+                            f"builder_unoffered_tool_result text={_redact(event.text)!r}",
+                            file=sys.stderr,
+                        )
                         continue
                     tool = self._tool_names.get(call_id, "")
                     if tool == "check_health":
@@ -3876,7 +4248,9 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={
                             "tool": tool,
-                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
+                            "text": _redact(
+                                _result_for_the_person(tool, str(event.text or ""))
+                            ),
                             "is_error": failed,
                         },
                     )
@@ -3930,11 +4304,16 @@ class HostedChatRuntime:
         if spec is None:
             return None
         try:
-            return {one.rsplit("__", 1)[-1] for one in (*spec.granted_anywhere(), DELEGATE_TOOL)}
+            return {
+                one.rsplit("__", 1)[-1]
+                for one in (*spec.granted_anywhere(), DELEGATE_TOOL)
+            }
         except Exception:  # noqa: BLE001 - unknown means every card is shown, as before
             return None
 
-    def _ask_reply(self, text: str, *, is_error: bool | None, from_the_cli: bool) -> Any:
+    def _ask_reply(
+        self, text: str, *, is_error: bool | None, from_the_cli: bool
+    ) -> Any:
         """A reply to a question in the form its caller takes.
 
         When the Claude CLI asks with its own question tool, this is its permission callback,
@@ -3949,9 +4328,7 @@ class HostedChatRuntime:
             reply["is_error"] = is_error
         return reply
 
-    async def _ask(
-        self, tool_name: str, payload: dict[str, Any], _context: Any
-    ) -> Any:
+    async def _ask(self, tool_name: str, payload: dict[str, Any], _context: Any) -> Any:
         asked = [one for one in payload.get("questions") or [] if isinstance(one, dict)]
         # A design asks the person even when the platform started its turn: its approval blocks.
         if self._from_platform and not self._designing():
@@ -3963,7 +4340,9 @@ class HostedChatRuntime:
             )
         question = str(
             payload.get("question")
-            or "\n".join(str(one.get("question") or "") for one in asked if one.get("question"))
+            or "\n".join(
+                str(one.get("question") or "") for one in asked if one.get("question")
+            )
             or "What information should I use?"
         )
         options = [
@@ -3974,7 +4353,11 @@ class HostedChatRuntime:
             )
             if isinstance(option, dict)
             else str(option)
-            for option in (payload.get("options") or (asked[0].get("options") if asked else None) or [])
+            for option in (
+                payload.get("options")
+                or (asked[0].get("options") if asked else None)
+                or []
+            )
         ]
         pending_path = self.workspace / _PENDING_QUESTION
         try:
@@ -4020,14 +4403,16 @@ class HostedChatRuntime:
                 ),
                 **(
                     {"design_edits": payload["design_edits"]}
-                    if tool_name in _PROPOSAL_ASKED and isinstance(payload.get("design_edits"), dict)
+                    if tool_name in _PROPOSAL_ASKED
+                    and isinstance(payload.get("design_edits"), dict)
                     else {}
                 ),
                 **({"options_only": True} if payload.get("options_only") else {}),
                 # Only code's own approval question carries data; a model's question never does.
                 **(
                     {"data": payload["data"]}
-                    if tool_name == "finish_adaptation" and isinstance(payload.get("data"), dict)
+                    if tool_name == "finish_adaptation"
+                    and isinstance(payload.get("data"), dict)
                     else {}
                 ),
             },
@@ -4107,11 +4492,14 @@ class HostedChatRuntime:
                             updated_input={
                                 "questions": asked,
                                 "answers": {
-                                    str(one.get("question") or ""): answered for one in asked
+                                    str(one.get("question") or ""): answered
+                                    for one in asked
                                 },
                             }
                         )
-                    reply = self._ask_reply(answered, is_error=not bool(answer), from_the_cli=False)
+                    reply = self._ask_reply(
+                        answered, is_error=not bool(answer), from_the_cli=False
+                    )
                     if isinstance(command_payload.get("design_edits"), dict):
                         reply["design_edits"] = command_payload["design_edits"]
                     return reply
@@ -4168,7 +4556,11 @@ class HostedChatRuntime:
         except ConversationTransportError:
             return
         entries = body.get("entries") or []
-        sessions = entries[-1].get("sessions") if entries and isinstance(entries[-1], dict) else None
+        sessions = (
+            entries[-1].get("sessions")
+            if entries and isinstance(entries[-1], dict)
+            else None
+        )
         if isinstance(sessions, dict) and sessions:
             self._write_dotfile(_PROVIDER_SESSIONS, sessions)
         if (self.workspace / _LEDGER).is_file():
@@ -4180,7 +4572,11 @@ class HostedChatRuntime:
         except ConversationTransportError:
             return
         entries = kept.get("entries") or []
-        ledger = entries[-1].get("ledger") if entries and isinstance(entries[-1], dict) else None
+        ledger = (
+            entries[-1].get("ledger")
+            if entries and isinstance(entries[-1], dict)
+            else None
+        )
         if isinstance(ledger, dict):
             self._write_dotfile(_LEDGER, ledger)
 

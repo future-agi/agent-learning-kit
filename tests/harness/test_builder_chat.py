@@ -21,7 +21,9 @@ from fi.alk.harness.session import Event as RuntimeEvent
 
 def _capabilities() -> ConversationCapabilities:
     conversation_id = "4f1ddaa9-569e-4ddd-bef0-74926bb42b16"
-    prefix = f"https://platform.example/simulate/api/harness/conversations/{conversation_id}"
+    prefix = (
+        f"https://platform.example/simulate/api/harness/conversations/{conversation_id}"
+    )
     names = ("commands", "events", "rerun", "adjust", "workspace", "session_store")
     endpoints = {name: f"{prefix}/{name.replace('_', '-')}/" for name in names}
     endpoints["run_status"] = f"{prefix}/run-status/"
@@ -33,7 +35,9 @@ def _capabilities() -> ConversationCapabilities:
             "job_id": "job-1",
             "token": "token",
             "fence": "fence",
-            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+            "expires_at": (
+                datetime.now(timezone.utc) + timedelta(minutes=10)
+            ).isoformat(),
             "identity": {"app_name": "alk-harness", "user_id": "conversation-user"},
             "turn_context": {"conversation_id": conversation_id, "stage": "builder"},
             "endpoints": endpoints,
@@ -66,7 +70,11 @@ class BuilderClient:
     async def publish(self, digest):
         self.published.append(digest)
         if not self.applied:
-            return {"applied": False, "code": "conversation_checkpoint_invalid", "message": "bad"}
+            return {
+                "applied": False,
+                "code": "conversation_checkpoint_invalid",
+                "message": "bad",
+            }
         return {
             "applied": True,
             "revision": "sha256:new",
@@ -78,7 +86,9 @@ class BuilderClient:
 
     async def scenarios(self, query):
         self.queries.append(query)
-        return {"rows": [{"number": 7, "name": "seven"}, {"number": 12, "name": "twelve"}]}
+        return {
+            "rows": [{"number": 7, "name": "seven"}, {"number": 12, "name": "twelve"}]
+        }
 
     async def append_session(self, key, entries):
         return None
@@ -100,19 +110,29 @@ class EditingConversation(BuilderConversation):
         self.messages.append(message)
         if self.writes:
             (self.workspace / "scenarios" / "late_driver").mkdir(parents=True)
-            (self.workspace / "scenarios" / "late_driver" / "scenario.json").write_text("{}")
-        on_event(RuntimeEvent(kind="text", text="Added it.", detail={"stage": "builder"}))
+            (self.workspace / "scenarios" / "late_driver" / "scenario.json").write_text(
+                "{}"
+            )
+        on_event(
+            RuntimeEvent(kind="text", text="Added it.", detail={"stage": "builder"})
+        )
 
 
-def _runtime(tmp_path: Path, client: BuilderClient, monkeypatch, *, closing: bool = False) -> HostedChatRuntime:
+def _runtime(
+    tmp_path: Path, client: BuilderClient, monkeypatch, *, closing: bool = False
+) -> HostedChatRuntime:
     monkeypatch.setenv("ALK_HARNESS", "vertex-gemini")
     monkeypatch.setenv("ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER", "1")
     (tmp_path / "scenarios" / "one").mkdir(parents=True, exist_ok=True)
     (tmp_path / "scenarios" / "one" / "scenario.json").write_text("{}")
     # These stub folders are not real scenarios; a test about one a run cannot load says so itself.
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.scenario_seal_problems", lambda root: {})
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.scenario_seal_problems", lambda root: {}
+    )
     policy = tmp_path / "policy.yaml"
-    policy.write_text("schema_version: 1\nharness_chat:\n  enabled: true\n", encoding="utf-8")
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n", encoding="utf-8"
+    )
     runtime = HostedChatRuntime(
         client=client,  # type: ignore[arg-type]
         policy=load_chat_policy(policy),
@@ -127,12 +147,19 @@ def _runtime(tmp_path: Path, client: BuilderClient, monkeypatch, *, closing: boo
 
 
 def _turn(runtime: HostedChatRuntime, payload: dict) -> None:
-    command = {"sequence": 1, "message_id": "m-1", "kind": "user_message", "payload": payload}
+    command = {
+        "sequence": 1,
+        "message_id": "m-1",
+        "kind": "user_message",
+        "payload": payload,
+    }
     asyncio.run(runtime._handle(command))
 
 
 def _reply(client: BuilderClient) -> str:
-    return next(e for e in client.events if e["kind"] == "assistant_message")["payload"]["text"]
+    return next(e for e in client.events if e["kind"] == "assistant_message")[
+        "payload"
+    ]["text"]
 
 
 def test_selected_rows_reach_the_builder_by_tab_number(tmp_path, monkeypatch):
@@ -156,7 +183,9 @@ def test_unsaved_changes_are_published_and_reported_by_number(tmp_path, monkeypa
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime.conversation = EditingConversation(tmp_path, writes=True)
     runtime._mint_published()
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+    )
 
     _turn(runtime, {"content": "add one"})
 
@@ -173,7 +202,9 @@ def test_a_change_to_the_world_data_alone_is_saved(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path, client, monkeypatch)
     (tmp_path / "world.sqlite").write_bytes(b"before")
     runtime._mint_published()
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+    )
 
     (tmp_path / "world.sqlite").write_bytes(b"after")
     result = asyncio.run(runtime._save_changes())
@@ -199,21 +230,28 @@ def test_a_change_to_the_cast_alone_is_saved(tmp_path, monkeypatch):
     assert len(client.published) == 1
 
 
-def test_the_closing_status_line_says_what_is_saved_and_never_guesses(tmp_path, monkeypatch):
+def test_the_closing_status_line_says_what_is_saved_and_never_guesses(
+    tmp_path, monkeypatch
+):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
     runtime._mint_published()
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root, skip=None: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root, skip=None: None
+    )
     assert runtime._saved_state() == "none"
     (tmp_path / "scenarios" / "one" / "scenario.json").write_text('{"changed": 1}')
     assert runtime._saved_state() == "unsaved"
     # A lost marker is not knowledge that everything is saved, and nothing writes one in its place.
     (tmp_path / ".futureagi-published.json").unlink()
-    assert runtime._saved_state() == "unknown" and runtime._published_fingerprint() == ""
+    assert (
+        runtime._saved_state() == "unknown" and runtime._published_fingerprint() == ""
+    )
     assert not (tmp_path / ".futureagi-published.json").exists()
     # A save that leaves a scenario unapplied says so, rather than saved.
     monkeypatch.setattr(
-        "fi.alk.harness.bundle_author_v2.scenario_seal_problems", lambda root: {"one": "its seed does not load"}
+        "fi.alk.harness.bundle_author_v2.scenario_seal_problems",
+        lambda root: {"one": "its seed does not load"},
     )
     client.publish = _publish_with_failed(client)
     assert asyncio.run(runtime._save_changes())["applied"] is True
@@ -223,14 +261,21 @@ def test_the_closing_status_line_says_what_is_saved_and_never_guesses(tmp_path, 
         "This chat put its changes under Unsaved changes, except 1 scenarios that could not be applied."
     )
     # The page still holds them: the instruction. The page holds none (saved or discarded there): nothing said.
-    assert runtime._closing_status({"drafts": {"scenarios": {"summary": "1 removed"}}}).endswith(
+    assert runtime._closing_status(
+        {"drafts": {"scenarios": {"summary": "1 removed"}}}
+    ).endswith(
         "Changes from this chat are under Unsaved changes; Validate, then Save to keep them as a new version, except "
         "1 scenarios that could not be applied."
     )
-    assert runtime._closing_status({"drafts": {"scenarios": None, "world": None}}) == "Status: 0 scenarios."
+    assert (
+        runtime._closing_status({"drafts": {"scenarios": None, "world": None}})
+        == "Status: 0 scenarios."
+    )
 
 
-def test_a_suite_with_every_scenario_dropped_still_closes_with_its_status(tmp_path, monkeypatch):
+def test_a_suite_with_every_scenario_dropped_still_closes_with_its_status(
+    tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch, closing=True)
@@ -248,12 +293,20 @@ def test_a_suite_with_every_scenario_dropped_still_closes_with_its_status(tmp_pa
 def _publish_with_failed(client):
     async def publish(digest, failed_scenarios=None):
         client.published.append(digest)
-        return {"applied": True, "scenario_count": 1, "added": [], "removed": [], "changed": []}
+        return {
+            "applied": True,
+            "scenario_count": 1,
+            "added": [],
+            "removed": [],
+            "changed": [],
+        }
 
     return publish
 
 
-def test_the_reply_the_platform_stores_ends_with_the_status_line_even_after_only_tool_calls(tmp_path, monkeypatch):
+def test_the_reply_the_platform_stores_ends_with_the_status_line_even_after_only_tool_calls(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.scenario import Scenario
     from fi.alk.harness.scenario_tools import write_scenarios
     from fi.alk.harness.catalogue import Catalogue
@@ -263,21 +316,27 @@ def test_the_reply_the_platform_stores_ends_with_the_status_line_even_after_only
     import shutil
 
     shutil.rmtree(tmp_path / "scenarios")
-    write_scenarios([Scenario(name="refund_ok"), Scenario(name="refund_late")], tmp_path, Catalogue(sub_goals=[]))
+    write_scenarios(
+        [Scenario(name="refund_ok"), Scenario(name="refund_late")],
+        tmp_path,
+        Catalogue(sub_goals=[]),
+    )
     (tmp_path / ".futureagi-published.json").unlink()
     runtime._mint_published()
 
     class ToolsOnly(EditingConversation):
         async def say(self, message, on_event=None):
-            on_event(RuntimeEvent(kind="tool", tool="mcp__x__find_scenarios", detail={"call_id": "f"}))
+            on_event(
+                RuntimeEvent(
+                    kind="tool", tool="mcp__x__find_scenarios", detail={"call_id": "f"}
+                )
+            )
 
     # The builder's session has not opened a stage that lists the suite: the line is read from the files.
     runtime.conversation = ToolsOnly(tmp_path, writes=False)
     _turn(runtime, {"content": "is everything saved?"})
 
-    assert _reply(client) == (
-        "Status: 2 scenarios. No changes in this chat."
-    )
+    assert _reply(client) == ("Status: 2 scenarios. No changes in this chat.")
 
 
 def test_a_status_line_that_cannot_be_read_never_costs_the_reply(tmp_path, monkeypatch):
@@ -294,7 +353,9 @@ def test_a_status_line_that_cannot_be_read_never_costs_the_reply(tmp_path, monke
     assert _reply(client) == "Added it."
 
 
-def test_a_working_copy_carried_on_from_earlier_turns_is_never_minted_as_saved(tmp_path, monkeypatch):
+def test_a_working_copy_carried_on_from_earlier_turns_is_never_minted_as_saved(
+    tmp_path, monkeypatch
+):
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch, closing=True)
     (tmp_path / ".futureagi-published.json").unlink()
     (tmp_path / ".futureagi-conversation.json").write_text("{}", encoding="utf-8")
@@ -306,16 +367,25 @@ def test_a_working_copy_carried_on_from_earlier_turns_is_never_minted_as_saved(t
     assert runtime._saved_state() == "none"
 
 
-def test_the_chat_reads_a_removed_case_from_the_platform_by_its_exact_key(tmp_path, monkeypatch):
+def test_the_chat_reads_a_removed_case_from_the_platform_by_its_exact_key(
+    tmp_path, monkeypatch
+):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
 
     async def scenarios(query):
         client.queries.append(query)
-        return {"removed": [{"scenario_key": "lookup_order"}, {"scenario_key": "lookup_order_2"}]}
+        return {
+            "removed": [
+                {"scenario_key": "lookup_order"},
+                {"scenario_key": "lookup_order_2"},
+            ]
+        }
 
     client.scenarios = scenarios
-    assert asyncio.run(runtime._removed_with_key("lookup_order")) == [{"scenario_key": "lookup_order"}]
+    assert asyncio.run(runtime._removed_with_key("lookup_order")) == [
+        {"scenario_key": "lookup_order"}
+    ]
     assert client.queries == [{"removed": True}]
 
 
@@ -326,7 +396,9 @@ def test_the_closing_line_carries_the_scenarios_tab_s_own_counts(tmp_path, monke
     runtime._mint_published()
 
     async def overview():
-        return {"lifecycle_counts": {"proved": 4, "kept_as_written": 0, "not_proved": 2}}
+        return {
+            "lifecycle_counts": {"proved": 4, "kept_as_written": 0, "not_proved": 2}
+        }
 
     client.overview = overview
     runtime.conversation = EditingConversation(tmp_path, writes=False)
@@ -336,17 +408,22 @@ def test_the_closing_line_carries_the_scenarios_tab_s_own_counts(tmp_path, monke
     )
 
 
-def test_a_marker_written_by_an_older_publish_still_reads_as_published(tmp_path, monkeypatch):
+def test_a_marker_written_by_an_older_publish_still_reads_as_published(
+    tmp_path, monkeypatch
+):
     import json
 
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch, closing=True)
     (tmp_path / ".futureagi-published.json").write_text(
-        json.dumps({"fingerprint": runtime._environment_fingerprint(), "unapplied": 0}), encoding="utf-8"
+        json.dumps({"fingerprint": runtime._environment_fingerprint(), "unapplied": 0}),
+        encoding="utf-8",
     )
     assert runtime._saved_state() == "published"
 
 
-def test_a_build_finishing_turn_shows_the_tab_s_counts_alone_when_the_platform_sends_them(tmp_path, monkeypatch):
+def test_a_build_finishing_turn_shows_the_tab_s_counts_alone_when_the_platform_sends_them(
+    tmp_path, monkeypatch
+):
     import json
 
     client = BuilderClient()
@@ -354,20 +431,29 @@ def test_a_build_finishing_turn_shows_the_tab_s_counts_alone_when_the_platform_s
     runtime._mint_published()
 
     async def overview():
-        return {"lifecycle_counts": {"proved": 5, "kept_as_written": 0, "not_proved": 2}}
+        return {
+            "lifecycle_counts": {"proved": 5, "kept_as_written": 0, "not_proved": 2}
+        }
 
     client.overview = overview
 
     class Finishing(EditingConversation):
         async def say(self, message, on_event=None):
             counts = {"proved": 0, "kept_as_written": 7, "not_proved": 0}
-            (self.workspace / ".futureagi-build-finished.json").write_text(json.dumps({"proofs": counts}))
-            on_event(RuntimeEvent(kind="text", text="Finished.", detail={"stage": "builder"}))
+            (self.workspace / ".futureagi-build-finished.json").write_text(
+                json.dumps({"proofs": counts})
+            )
+            on_event(
+                RuntimeEvent(kind="text", text="Finished.", detail={"stage": "builder"})
+            )
 
     runtime.conversation = Finishing(tmp_path, writes=False)
     _turn(runtime, {"content": "finish"})
     reply = _reply(client)
-    assert "Proof counts:" not in reply and "On the Scenarios tab: 5 proved, 0 kept as written, 2 not proved." in reply
+    assert (
+        "Proof counts:" not in reply
+        and "On the Scenarios tab: 5 proved, 0 kept as written, 2 not proved." in reply
+    )
 
 
 def test_a_rejected_publish_is_never_reported_as_done(tmp_path, monkeypatch):
@@ -375,7 +461,9 @@ def test_a_rejected_publish_is_never_reported_as_done(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime.conversation = EditingConversation(tmp_path, writes=True)
     runtime._mint_published()
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+    )
 
     _turn(runtime, {"content": "add one"})
 
@@ -398,7 +486,10 @@ def test_a_failed_reseal_keeps_the_change_as_a_draft(tmp_path, monkeypatch):
 
     assert client.published == []
     reply = next(e for e in client.events if e["kind"] == "assistant_message")
-    assert "stay in this chat's working copy and are NOT under Unsaved changes" in reply["payload"]["text"]
+    assert (
+        "stay in this chat's working copy and are NOT under Unsaved changes"
+        in reply["payload"]["text"]
+    )
     assert "seed import failed" in reply["payload"]["text"]
     kinds = [event["kind"] for event in client.events]
     # The turn completes and its checkpoint is promoted as the chat's draft.
@@ -450,7 +541,9 @@ def test_a_checkpoint_whose_pack_fails_leaves_the_pump_running_for_the_next_one(
     runtime = _runtime(tmp_path, client, monkeypatch)
     queue: asyncio.Queue = asyncio.Queue()
     for name in ("submit_scenario", "edit_scenario"):
-        queue.put_nowait(RuntimeEvent(kind="tool", tool=f"mcp__x__{name}", detail={"call_id": name}))
+        queue.put_nowait(
+            RuntimeEvent(kind="tool", tool=f"mcp__x__{name}", detail={"call_id": name})
+        )
     queue.put_nowait(RuntimeEvent(kind="text", text="Both kept.", detail={}))
     queue.put_nowait(None)
     said: list[str] = []
@@ -471,7 +564,9 @@ def test_a_checkpoint_whose_pack_fails_leaves_the_pump_running_for_the_next_one(
     assert said == ["Both kept."]
 
 
-def test_a_turn_whose_pump_failed_still_sends_its_reply_and_completes(tmp_path, monkeypatch):
+def test_a_turn_whose_pump_failed_still_sends_its_reply_and_completes(
+    tmp_path, monkeypatch
+):
     # The turn's opening checkpoint is the first; the write's, packed by the pump, fails.
     client = PackFailingClient(failing={2})
     runtime = _runtime(tmp_path, client, monkeypatch)
@@ -479,7 +574,11 @@ def test_a_turn_whose_pump_failed_still_sends_its_reply_and_completes(tmp_path, 
 
     class WritingConversation(EditingConversation):
         async def say(self, message, on_event=None):
-            on_event(RuntimeEvent(kind="tool", tool="mcp__x__edit_scenario", detail={"call_id": "e"}))
+            on_event(
+                RuntimeEvent(
+                    kind="tool", tool="mcp__x__edit_scenario", detail={"call_id": "e"}
+                )
+            )
             on_event(RuntimeEvent(kind="text", text="Edited it.", detail={}))
 
     runtime.conversation = WritingConversation(tmp_path, writes=False)
@@ -501,7 +600,11 @@ def test_older_platforms_without_builder_endpoints_still_load(monkeypatch):
 
 def test_every_skill_is_loadable_by_the_builder_except_its_own():
     index = builder.skill_index()
-    assert "write-scenarios" in index and "write-variations" in index and "platform" in index
+    assert (
+        "write-scenarios" in index
+        and "write-variations" in index
+        and "platform" in index
+    )
     assert builder.BUILDER not in index
     assert all(index.values())
 
@@ -540,7 +643,10 @@ def test_the_secret_guard_refuses_env_reads_and_scrubs_the_shell():
         ("Read", {"file_path": "/work/authoring/.env"}),
         ("Read", {"file_path": "/run/futureagi/conversation.json"}),
         ("Write", {"file_path": "/work/authoring/scenarios/a/scenario.json"}),
-        ("Read", {"file_path": "/work/authoring/../../run/futureagi/simulator-secrets.json"}),
+        (
+            "Read",
+            {"file_path": "/work/authoring/../../run/futureagi/simulator-secrets.json"},
+        ),
         ("Read", {"file_path": "/work/.authoring-credentials/google.json"}),
         ("Grep", {"pattern": "KEY", "path": "/run"}),
         ("Grep", {"pattern": "KEY", "path": "/"}),
@@ -612,11 +718,13 @@ def test_change_world_refuses_bare_text_in_a_json_column_and_leaves_the_world(tm
     change = next(one for one in server.tools if one.name == "change_world")
 
     said = asyncio.run(
-        change.handler({"sql": "UPDATE meta SET value = '2026-06-03' WHERE key = 'session'"})
+        change.handler(
+            {"sql": "UPDATE meta SET value = '2026-06-03' WHERE key = 'session'"}
+        )
     )["content"][0]["text"]
 
     assert said.startswith("Not changed")
-    assert "meta.value" in said and '\'"2026-06-03"\'' in said
+    assert "meta.value" in said and "'\"2026-06-03\"'" in said
     assert _meta(tmp_path) == [("session", "{}")]
 
 
@@ -695,7 +803,9 @@ def test_world_change_refuses_bare_text_in_a_json_column_of_a_qualified_table(tm
     )
 
     said = world_change(
-        tmp_path, "INSERT INTO meta VALUES ('current_date', '2026-06-03')", source_root=agent
+        tmp_path,
+        "INSERT INTO meta VALUES ('current_date', '2026-06-03')",
+        source_root=agent,
     )
 
     assert said.startswith("Not changed") and "meta.value" in said
@@ -716,7 +826,9 @@ def test_world_change_refuses_a_literal_json_has_no_form_for(tmp_path):
     assert _meta(tmp_path) == [("session", "{}")]
 
 
-def test_meaning_changes_wait_for_a_yes_to_that_call_but_surface_edits_do_not(tmp_path, monkeypatch):
+def test_meaning_changes_wait_for_a_yes_to_that_call_but_surface_edits_do_not(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.backends import ToolSpec
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 
@@ -757,10 +869,23 @@ def test_meaning_changes_wait_for_a_yes_to_that_call_but_surface_edits_do_not(tm
     drop = runtime._confirmed(ToolSpec("drop_scenarios", "", {}, handler))
     goal = runtime._confirmed(ToolSpec("add_sub_goal", "", {}, handler))
 
-    surface = {"name": "one", "instruction": "ask for a refund", "persona": {"name": "Ana", "accent": "Indian"}}
-    meaning = {"name": "one", "instruction": "ask for a cancellation", "persona": {"name": "Ana"}}
+    surface = {
+        "name": "one",
+        "instruction": "ask for a refund",
+        "persona": {"name": "Ana", "accent": "Indian"},
+    }
+    meaning = {
+        "name": "one",
+        "instruction": "ask for a cancellation",
+        "persona": {"name": "Ana"},
+    }
     assert asyncio.run(submit.handler(surface)).get("is_error") is None
-    assert asyncio.run(submit.handler({"name": "two", "instruction": "anything"})).get("is_error") is None
+    assert (
+        asyncio.run(submit.handler({"name": "two", "instruction": "anything"})).get(
+            "is_error"
+        )
+        is None
+    )
     assert asyncio.run(goal.handler({"name": "new-goal"})).get("is_error") is None
     assert (
         asyncio.run(
@@ -795,7 +920,9 @@ def test_meaning_changes_wait_for_a_yes_to_that_call_but_surface_edits_do_not(tm
     assert not runtime._changes_situation(
         {"scenario_key": "one", "persona": {"name": "Ana"}}
     )
-    assert runtime._changes_situation({"scenario_key": "one", "persona": {"accent": "Indian"}})
+    assert runtime._changes_situation(
+        {"scenario_key": "one", "persona": {"accent": "Indian"}}
+    )
 
     answers.extend(["No, keep it", "Which scenarios use it?"])
     assert asyncio.run(drop.handler({"names": ["one"]}))["is_error"] is True
@@ -805,7 +932,10 @@ def test_meaning_changes_wait_for_a_yes_to_that_call_but_surface_edits_do_not(tm
     answers.append("No")
     assert asyncio.run(drop.handler({"names": ["one"]}))["is_error"] is True
     assert "drop_scenarios" in asked[0] and "add_sub_goal" in asked[2]
-    long_meaning = {**meaning, "setup_code": "def setup(world):\n" + "    pass\n" * 200 + "    world.done()"}
+    long_meaning = {
+        **meaning,
+        "setup_code": "def setup(world):\n" + "    pass\n" * 200 + "    world.done()",
+    }
     answers.append("No")
     assert asyncio.run(submit.handler(long_meaning))["is_error"] is True
     assert "world.done()" in asked[-1]
@@ -892,7 +1022,9 @@ def _guarded_refund_changes(tmp_path, monkeypatch, answer):
 
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch)
     (tmp_path / "scenarios" / "one" / "scenario.json").write_text(
-        json.dumps({"name": "one", "scenario_key": "one", "instruction": "ask for a refund"})
+        json.dumps(
+            {"name": "one", "scenario_key": "one", "instruction": "ask for a refund"}
+        )
     )
     (tmp_path / "sub_goals.json").write_text(
         json.dumps({"sub_goals": [{"name": "refunded", "description": "x"}]})
@@ -928,9 +1060,13 @@ def test_one_yes_to_every_change_runs_the_rest_of_its_message_and_the_next_messa
     edit, goal = guarded("edit_scenario"), guarded("add_sub_goal")
     turns = [
         [
-            lambda: edit({"scenario_key": "one", "instruction": "ask for a cancellation"}),
+            lambda: edit(
+                {"scenario_key": "one", "instruction": "ask for a cancellation"}
+            ),
             lambda: goal({"name": "refunded", "description": "y"}),
-            lambda: edit({"scenario_key": "one", "instruction": "ask for store credit"}),
+            lambda: edit(
+                {"scenario_key": "one", "instruction": "ask for store credit"}
+            ),
         ],
         [lambda: edit({"scenario_key": "one", "instruction": "ask for an exchange"})],
     ]
@@ -942,7 +1078,9 @@ def test_one_yes_to_every_change_runs_the_rest_of_its_message_and_the_next_messa
 
         async def say(self, message, on_event=None):
             results.append([await change() for change in turns[len(results)]])
-            on_event(RuntimeEvent(kind="text", text="Done.", detail={"stage": "builder"}))
+            on_event(
+                RuntimeEvent(kind="text", text="Done.", detail={"stage": "builder"})
+            )
 
     runtime.conversation = Changing()
     runtime._mint_published()
@@ -958,7 +1096,10 @@ def test_one_yes_to_every_change_runs_the_rest_of_its_message_and_the_next_messa
     # One question for the whole first message, then one again for the next.
     assert offered == [[_CONFIRM, _EVERY_CHANGE, "No"]] * 2
     assert [one.get("is_error") for one in results[0]] == [None, None, None]
-    assert results[1][0]["is_error"] is True and "they said: No" in results[1][0]["content"][0]["text"]
+    assert (
+        results[1][0]["is_error"] is True
+        and "they said: No" in results[1][0]["content"][0]["text"]
+    )
     assert [args.get("instruction") or args["name"] for args in ran] == [
         "ask for a cancellation",
         "refunded",
@@ -966,10 +1107,14 @@ def test_one_yes_to_every_change_runs_the_rest_of_its_message_and_the_next_messa
     ]
 
 
-def test_the_question_before_a_change_shows_names_as_they_are_written(tmp_path, monkeypatch):
+def test_the_question_before_a_change_shows_names_as_they_are_written(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 
-    runtime, guarded, ran, _offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: _CONFIRM)
+    runtime, guarded, ran, _offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda asked: _CONFIRM
+    )
     questions = []
     asked = runtime._ask
 
@@ -978,11 +1123,18 @@ def test_the_question_before_a_change_shows_names_as_they_are_written(tmp_path, 
         return await asked(tool, payload, context)
 
     runtime._ask = ask
-    assert asyncio.run(guarded("add_actor")({"id": "zoe", "name": "Zoë Müller"})).get("is_error") is None
+    assert (
+        asyncio.run(guarded("add_actor")({"id": "zoe", "name": "Zoë Müller"})).get(
+            "is_error"
+        )
+        is None
+    )
     assert "Zoë Müller" in questions[0] and "\\u00eb" not in questions[0]
 
 
-def test_a_yes_to_one_change_runs_only_that_change_and_a_no_still_refuses(tmp_path, monkeypatch):
+def test_a_yes_to_one_change_runs_only_that_change_and_a_no_still_refuses(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 
     answers = [_CONFIRM, "No", _CONFIRM]
@@ -991,12 +1143,26 @@ def test_a_yes_to_one_change_runs_only_that_change_and_a_no_still_refuses(tmp_pa
     )
     edit, goal = guarded("edit_scenario"), guarded("add_sub_goal")
 
-    assert asyncio.run(edit({"scenario_key": "one", "instruction": "ask for a cancellation"})).get("is_error") is None
+    assert (
+        asyncio.run(
+            edit({"scenario_key": "one", "instruction": "ask for a cancellation"})
+        ).get("is_error")
+        is None
+    )
     refused = asyncio.run(goal({"name": "refunded", "description": "y"}))
-    assert refused["is_error"] is True and "did not confirm" in refused["content"][0]["text"]
-    assert asyncio.run(goal({"name": "refunded", "description": "z"})).get("is_error") is None
+    assert (
+        refused["is_error"] is True
+        and "did not confirm" in refused["content"][0]["text"]
+    )
+    assert (
+        asyncio.run(goal({"name": "refunded", "description": "z"})).get("is_error")
+        is None
+    )
     assert len(offered) == 3
-    assert [args.get("instruction") or args["description"] for args in ran] == ["ask for a cancellation", "z"]
+    assert [args.get("instruction") or args["description"] for args in ran] == [
+        "ask for a cancellation",
+        "z",
+    ]
 
 
 def test_changes_made_at_once_ask_one_at_a_time_so_one_yes_to_every_change_runs_them_all(
@@ -1010,17 +1176,25 @@ def test_changes_made_at_once_ask_one_at_a_time_so_one_yes_to_every_change_runs_
     async def together():
         return await asyncio.gather(
             *(
-                edit({"scenario_key": "one", "instruction": f"ask for refund number {n}"})
+                edit(
+                    {"scenario_key": "one", "instruction": f"ask for refund number {n}"}
+                )
                 for n in range(3)
             )
         )
 
-    assert [one.get("is_error") for one in asyncio.run(together())] == [None, None, None]
+    assert [one.get("is_error") for one in asyncio.run(together())] == [
+        None,
+        None,
+        None,
+    ]
     # A second open question would have no answer: the platform takes one to the latest only.
     assert len(offered) == 1 and len(ran) == 3
 
 
-def test_a_drop_after_a_yes_to_every_change_still_asks_on_its_own(tmp_path, monkeypatch):
+def test_a_drop_after_a_yes_to_every_change_still_asks_on_its_own(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 
     answers = [_EVERY_CHANGE, _EVERY_CHANGE, _CONFIRM]
@@ -1029,12 +1203,26 @@ def test_a_drop_after_a_yes_to_every_change_still_asks_on_its_own(tmp_path, monk
     )
     edit, drop = guarded("edit_scenario"), guarded("drop_scenario")
 
-    assert asyncio.run(edit({"scenario_key": "one", "instruction": "ask for a cancellation"})).get("is_error") is None
+    assert (
+        asyncio.run(
+            edit({"scenario_key": "one", "instruction": "ask for a cancellation"})
+        ).get("is_error")
+        is None
+    )
     # Not offered on a drop, so the batch answer typed in does not run it.
     assert asyncio.run(drop({"name": "one"})).get("is_error") is True
     assert asyncio.run(drop({"name": "one"})).get("is_error") is None
-    assert asyncio.run(edit({"scenario_key": "one", "instruction": "ask for store credit"})).get("is_error") is None
-    assert offered == [[_CONFIRM, _EVERY_CHANGE, "No"], [_CONFIRM, "No"], [_CONFIRM, "No"]]
+    assert (
+        asyncio.run(
+            edit({"scenario_key": "one", "instruction": "ask for store credit"})
+        ).get("is_error")
+        is None
+    )
+    assert offered == [
+        [_CONFIRM, _EVERY_CHANGE, "No"],
+        [_CONFIRM, "No"],
+        [_CONFIRM, "No"],
+    ]
     assert [args.get("instruction") or args["name"] for args in ran] == [
         "ask for a cancellation",
         "one",
@@ -1047,7 +1235,11 @@ def test_only_scenario_and_sub_goal_changes_are_covered_by_a_yes_to_every_change
 
     # A newly guarded tool fails here until it is put on one side or the other.
     assert _ASKS_ALONE < _NEEDS_CONFIRMATION
-    assert _NEEDS_CONFIRMATION - _ASKS_ALONE == {"submit_scenario", "edit_scenario", "add_sub_goal"}
+    assert _NEEDS_CONFIRMATION - _ASKS_ALONE == {
+        "submit_scenario",
+        "edit_scenario",
+        "add_sub_goal",
+    }
 
 
 def test_the_keys_the_platform_has_used_are_never_given_to_a_new_scenario(
@@ -1086,14 +1278,19 @@ def test_the_harness_builds_from_an_empty_workspace_with_the_tools_for_what_exis
     )
     source = tmp_path / "source"
     source.mkdir()
-    (source / "agent.py").write_text("def answer():\n    return 'hi'\n", encoding="utf-8")
+    (source / "agent.py").write_text(
+        "def answer():\n    return 'hi'\n", encoding="utf-8"
+    )
     workspace = tmp_path / "authoring"
     workspace.mkdir()
 
     class LiveBuildClient(BuilderClient):
         def __init__(self):
             super().__init__()
-            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+            self.turn_context = {
+                **self.capabilities.turn_context,
+                "capabilities": {"control_only": True},
+            }
 
         async def overview(self):
             return {}
@@ -1109,13 +1306,25 @@ def test_the_harness_builds_from_an_empty_workspace_with_the_tools_for_what_exis
     assert isinstance(runtime.conversation, BuilderConversation)
     stage = asyncio.run(runtime._open_builder())
     granted = set(stage.spec.granted())
-    assert "mcp__platform__finish_build" in granted and "mcp__knowledge__read_skill" in granted
+    assert (
+        "mcp__platform__finish_build" in granted
+        and "mcp__knowledge__read_skill" in granted
+    )
     assert any(name.endswith("submit_contract") for name in granted)
-    assert "Sub-goals are shared" in stage.spec.system_prompt or "shared sub-goals" in stage.spec.system_prompt
+    assert (
+        "Sub-goals are shared" in stage.spec.system_prompt
+        or "shared sub-goals" in stage.spec.system_prompt
+    )
 
-    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    finish = next(
+        one
+        for one in stage.spec.servers["platform"].tools
+        if one.name == "finish_build"
+    )
     refused = asyncio.run(finish.handler({}))
-    assert refused["is_error"] and "no contract is saved" in refused["content"][0]["text"]
+    assert (
+        refused["is_error"] and "no contract is saved" in refused["content"][0]["text"]
+    )
 
     from fi.alk.harness import builder, scenario_tools
 
@@ -1125,13 +1334,22 @@ def test_the_harness_builds_from_an_empty_workspace_with_the_tools_for_what_exis
     short = asyncio.run(finish.handler({}))
     assert short["is_error"] and "2 of the 3 scenarios" in short["content"][0]["text"]
     assert not (workspace / ".futureagi-build-finished.json").exists()
-    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: ["one", "two", "three", "four"])
+    monkeypatch.setattr(
+        scenario_tools, "load_scenarios", lambda path: ["one", "two", "three", "four"]
+    )
     over = asyncio.run(finish.handler({}))
     assert over["is_error"] and "the build asked for 3" in over["content"][0]["text"]
     assert not (workspace / ".futureagi-build-finished.json").exists()
 
     async def commands():
-        return [{"sequence": 7, "message_id": "m7", "kind": "user_message", "payload": {"content": "add a lapsed policy"}}]
+        return [
+            {
+                "sequence": 7,
+                "message_id": "m7",
+                "kind": "user_message",
+                "payload": {"content": "add a lapsed policy"},
+            }
+        ]
 
     client.commands = commands
     stopped = []
@@ -1150,14 +1368,17 @@ def test_the_harness_builds_from_an_empty_workspace_with_the_tools_for_what_exis
         while not stopped:
             await asyncio.sleep(0.05)
 
-    yielded = asyncio.run(runtime._turn_until_interrupted(building(), command_sequence=1))
+    yielded = asyncio.run(
+        runtime._turn_until_interrupted(building(), command_sequence=1)
+    )
     assert yielded["message_id"] == "m7" and stopped
     # Answered next as its own turn, so it is not acknowledged here.
     assert runtime._turn_acknowledged_through == 0
 
 
-
-def test_opening_a_chat_on_a_built_environment_does_not_reprove_the_whole_suite(tmp_path, monkeypatch):
+def test_opening_a_chat_on_a_built_environment_does_not_reprove_the_whole_suite(
+    tmp_path, monkeypatch
+):
     import pytest
 
     from fi.alk.harness import builder
@@ -1172,12 +1393,16 @@ def test_opening_a_chat_on_a_built_environment_does_not_reprove_the_whole_suite(
 
     empty = ToolServer(name="stub", version="1", tools=[])
     monkeypatch.setattr(builder, "load_scenarios", lambda out: ["saved"])
-    monkeypatch.setattr(builder, "scenario_tools", lambda *args, **kwargs: (empty, ["saved"]))
+    monkeypatch.setattr(
+        builder, "scenario_tools", lambda *args, **kwargs: (empty, ["saved"])
+    )
     monkeypatch.setattr(builder, "knowledge_server", lambda *args, **kwargs: empty)
     monkeypatch.setattr(builder, "suite_server", lambda *args, **kwargs: empty)
     monkeypatch.setattr(builder, "suite_health", health)
     with pytest.raises(Opened) as opened:
-        builder.open_builder(AgentContract(agent_name="demo"), out=tmp_path, source_root=None)
+        builder.open_builder(
+            AgentContract(agent_name="demo"), out=tmp_path, source_root=None
+        )
     assert not opened.value.args[0].get("prove_all")
 
 
@@ -1194,13 +1419,22 @@ def _job(source_kind: str, connector: str, mode: str, config: dict) -> dict:
             "mode": mode,
             "config": config,
             "secret_refs": {
-                "VAPI_API_KEY": {"manager": "platform-vault", "key": "vapi-key", "purpose": "target_provider"}
+                "VAPI_API_KEY": {
+                    "manager": "platform-vault",
+                    "key": "vapi-key",
+                    "purpose": "target_provider",
+                }
             }
             if mode == "provider_import"
             else {},
         },
         "scenario_count": 1,
-        "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        "runtime": {
+            "isolation": "dedicated_vm",
+            "cpu_units": 2,
+            "memory_mb": 4096,
+            "parallelism": 1,
+        },
         "metadata": {"agent_name": "demo"},
     }
 
@@ -1227,7 +1461,10 @@ def test_a_phone_target_opens_the_builder_on_its_supplied_prompt(tmp_path, monke
         "provider",
         "phone",
         "connect_only",
-        {"phone_number": "+14155551234", "target_system_prompt": "Answer ride questions."},
+        {
+            "phone_number": "+14155551234",
+            "target_system_prompt": "Answer ride questions.",
+        },
     )
 
     source = _opened_source(tmp_path, monkeypatch, job)
@@ -1253,7 +1490,9 @@ def test_an_imported_provider_reaches_the_builder_from_the_build_process_cache(
     source = _opened_source(tmp_path, monkeypatch, job)
 
     assert source.kind == "repo"
-    assert os.environ["ALK_PROVIDER_IMPORT_PROFILE_PATH"] == str(tmp_path / "provider-import-profile.json")
+    assert os.environ["ALK_PROVIDER_IMPORT_PROFILE_PATH"] == str(
+        tmp_path / "provider-import-profile.json"
+    )
     assert "Imported assistant prompt." in _provider_import_briefing()
 
 
@@ -1272,19 +1511,25 @@ def test_a_retried_run_start_sends_the_same_operation_id(monkeypatch):
     from types import SimpleNamespace
 
     body = _capabilities().model_dump(mode="json")
-    body["endpoints"]["run_start"] = body["endpoints"]["run_status"].replace("run-status", "run-start")
+    body["endpoints"]["run_start"] = body["endpoints"]["run_status"].replace(
+        "run-status", "run-start"
+    )
     sent = []
 
     class Transport:
         def request(self, method, url, **kwargs):
             sent.append(kwargs.get("json_body"))
-            return SimpleNamespace(status_code=503 if len(sent) == 1 else 200, body={"run_id": "r-1"})
+            return SimpleNamespace(
+                status_code=503 if len(sent) == 1 else 200, body={"run_id": "r-1"}
+            )
 
     async def no_sleep(_delay):
         return None
 
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
-    client = ConversationClient(ConversationCapabilities.model_validate(body), transport=Transport())
+    client = ConversationClient(
+        ConversationCapabilities.model_validate(body), transport=Transport()
+    )
 
     asyncio.run(client.start_run([1], [], 1))
 
@@ -1295,7 +1540,9 @@ def test_a_sub_agent_replacing_a_shared_sub_goal_waits_for_a_yes(tmp_path, monke
     from fi.alk.harness.backends import SessionSpec, ToolSpec, WorkerSpec, tool_server
 
     runtime = _runtime(tmp_path, BuilderClient(), monkeypatch)
-    (tmp_path / "sub_goals.json").write_text(json.dumps({"sub_goals": [{"name": "refunded", "description": "x"}]}))
+    (tmp_path / "sub_goals.json").write_text(
+        json.dumps({"sub_goals": [{"name": "refunded", "description": "x"}]})
+    )
     ran, asked = [], []
 
     async def handler(args):
@@ -1307,10 +1554,17 @@ def test_a_sub_agent_replacing_a_shared_sub_goal_waits_for_a_yes(tmp_path, monke
         return {"content": [{"type": "text", "text": "No"}]}
 
     runtime._ask = ask
-    server = tool_server(name="scenarios", version="1", tools=[ToolSpec("add_sub_goal", "", {}, handler)])
+    server = tool_server(
+        name="scenarios", version="1", tools=[ToolSpec("add_sub_goal", "", {}, handler)]
+    )
     spec = SessionSpec(
-        system_prompt="", servers={"scenarios": server},
-        workers={"scenario_writer": WorkerSpec(description="", instructions="", servers={"scenarios": server})},
+        system_prompt="",
+        servers={"scenarios": server},
+        workers={
+            "scenario_writer": WorkerSpec(
+                description="", instructions="", servers={"scenarios": server}
+            )
+        },
     )
     runtime._guard(spec)
     replace_goal = spec.workers["scenario_writer"].servers["scenarios"].tools[0].handler
@@ -1330,27 +1584,45 @@ def test_file_tools_on_any_backend_never_return_credentials(tmp_path):
     (work / ".env").write_text("SENTINEL=1")
     (work / "service_account.json").write_text('{"SENTINEL": 1}')
     # The names TH-9042 added, each holding the same marker.
-    added = (".pgpass", ".kube/config", ".docker/config.json", "infra/terraform.tfstate", "gcp-key.json", "id_ed25519")
+    added = (
+        ".pgpass",
+        ".kube/config",
+        ".docker/config.json",
+        "infra/terraform.tfstate",
+        "gcp-key.json",
+        "id_ed25519",
+    )
     for name in added:
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         (work / name).write_text("SENTINEL=2")
-    tools = {spec.name: _spec_tool(spec.name, spec) for spec in file_tools(str(work / "scenarios"))}
+    tools = {
+        spec.name: _spec_tool(spec.name, spec)
+        for spec in file_tools(str(work / "scenarios"))
+    }
 
     def run(name, **args):
         result = asyncio.run(tools[name].run_async(args=args, tool_context=None))
         return result["content"][0]["text"]
 
     assert "SENTINEL=1" not in run("Read", file_path="../.env")
-    assert "SENTINEL" not in run("Read", file_path=str(work / "service_account.json")).replace("SENTINEL-free", "")
+    assert "SENTINEL" not in run(
+        "Read", file_path=str(work / "service_account.json")
+    ).replace("SENTINEL-free", "")
     found = run("Grep", pattern="SENTINEL", path="..")
-    assert "SENTINEL-free" in found and "SENTINEL=1" not in found and '{"SENTINEL' not in found
+    assert (
+        "SENTINEL-free" in found
+        and "SENTINEL=1" not in found
+        and '{"SENTINEL' not in found
+    )
     assert ".env" not in run("Glob", pattern="*", path="..")
     assert "a.json" in run("Glob", pattern="*.json")
     assert "kept out of this session" in run("Grep", pattern="x", path="/")
     assert "SENTINEL=2" not in run("Grep", pattern="SENTINEL", path="..")
     for name in added:
         assert "SENTINEL=2" not in run("Read", file_path=f"../{name}"), name
-        assert name.rsplit("/", 1)[-1] not in run("Glob", pattern="**/*", path=".."), name
+        assert name.rsplit("/", 1)[-1] not in run("Glob", pattern="**/*", path=".."), (
+            name
+        )
 
 
 def test_the_gate_judges_a_call_where_the_session_resolves_it(tmp_path):
@@ -1374,7 +1646,14 @@ def test_the_gate_judges_a_call_where_the_session_resolves_it(tmp_path):
     assert denied("Grep", {"pattern": "x", "path": "."}, cwd="/run")
     assert denied("Glob", {"pattern": "**/.kube/config"})
     assert denied("Glob", {"pattern": "**/*.tfstate"})
-    for name in (".pgpass", ".kube/config", ".docker/config.json", "x.tfstate", "gcp-key.json", "id_ecdsa_sk"):
+    for name in (
+        ".pgpass",
+        ".kube/config",
+        ".docker/config.json",
+        "x.tfstate",
+        "gcp-key.json",
+        "id_ecdsa_sk",
+    ):
         assert denied("Read", {"file_path": str(session / name)}), name
     assert not denied("Read", {"file_path": str(session / ".kube" / "configmap.yaml")})
     assert not denied("Grep", {"pattern": "x", "path": "k"})
@@ -1669,7 +1948,9 @@ class SpendingConversation(EditingConversation):
     async def say(self, message, on_event=None):
         from fi.alk.harness import spend
 
-        spend.record("builder", 0.02, turns=1, models={"m2"}, tokens_in=40, tokens_out=6)
+        spend.record(
+            "builder", 0.02, turns=1, models={"m2"}, tokens_in=40, tokens_out=6
+        )
         await super().say(message, on_event)
 
 
@@ -1708,7 +1989,10 @@ class LosingClient(BuilderClient):
         self.lost = False
         self.sessions: dict[str, list] = {}
         if control_only:
-            self.turn_context = {**self.turn_context, "capabilities": {"control_only": True}}
+            self.turn_context = {
+                **self.turn_context,
+                "capabilities": {"control_only": True},
+            }
 
     async def emit(self, kind, **kwargs):
         if kind == "turn_completed" and not self.lost:
@@ -1723,9 +2007,7 @@ class LosingClient(BuilderClient):
         return {"entries": self.sessions.get(key["project_key"], [])}
 
 
-def _lose_then_replay(
-    tmp_path, monkeypatch, client, restart_path, conversation=None
-):
+def _lose_then_replay(tmp_path, monkeypatch, client, restart_path, conversation=None):
     from fi.alk.harness import spend
 
     monkeypatch.setattr(spend, "_stages", {})
@@ -1789,7 +2071,9 @@ class FailingConversation(SpendingConversation):
     async def say(self, message, on_event=None):
         from fi.alk.harness import spend
 
-        spend.record("builder", 0.02, turns=1, models={"m2"}, tokens_in=40, tokens_out=6)
+        spend.record(
+            "builder", 0.02, turns=1, models={"m2"}, tokens_in=40, tokens_out=6
+        )
         raise RuntimeError("model unavailable")
 
 
@@ -1825,7 +2109,9 @@ def test_a_lost_failed_or_interrupted_ending_comes_back_in_a_fresh_sandbox(
     assert payload["usage"]["usd"] == 0.02
 
 
-def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_path, monkeypatch):
+def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(
+    tmp_path, monkeypatch
+):
     import io
     import tarfile
 
@@ -1838,12 +2124,19 @@ def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_pat
     runtime = _runtime(workspace, client, monkeypatch)
     runtime.conversation = SpendingConversation(workspace, writes=False)
     commands = [
-        {"sequence": n, "message_id": f"m-{n}", "kind": "user_message", "payload": {"content": "hello"}}
+        {
+            "sequence": n,
+            "message_id": f"m-{n}",
+            "kind": "user_message",
+            "payload": {"content": "hello"},
+        }
         for n in range(1, 4)
     ]
     for command in commands:
         asyncio.run(runtime._handle(command))
-    expected = [event["payload"] for event in client.events if event["kind"] == "turn_completed"]
+    expected = [
+        event["payload"] for event in client.events if event["kind"] == "turn_completed"
+    ]
     assert len(expected) == len(commands)
 
     async def archive_checkpoint(workspace):
@@ -1853,16 +2146,18 @@ def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_pat
     packed = asyncio.run(runtime._checkpoint())["archive"]
     fresh = tmp_path / "restored"
     with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as archive:
-        assert [n for n in archive.getnames() if n.startswith(".futureagi-turn-ending")] == [
-            ".futureagi-turn-endings.json"
-        ]
+        assert [
+            n for n in archive.getnames() if n.startswith(".futureagi-turn-ending")
+        ] == [".futureagi-turn-endings.json"]
         archive.extractall(fresh, filter="data")
 
     restarted = _runtime(fresh, client, monkeypatch)
     client.events.clear()
     for command in commands:
         asyncio.run(restarted._handle(command))
-    replay = [event["payload"] for event in client.events if event["kind"] == "turn_completed"]
+    replay = [
+        event["payload"] for event in client.events if event["kind"] == "turn_completed"
+    ]
     assert replay == [{**ending, "replayed": True} for ending in expected]
 
 
@@ -1925,9 +2220,13 @@ def test_a_control_only_checkpoint_stores_each_ending_once(tmp_path, monkeypatch
 def test_restored_checkpoint_only_processes_changed_endings(tmp_path, monkeypatch):
     client = LosingClient(control_only=True)
     name = ".futureagi-turn-endings.json"
-    history = {f"old-{i}": {"command_message_id": f"old-{i}", "outcome": "failed"}
-               for i in range(1000)}
-    entries = client.sessions["futureagi-coordinator-state"] = [{"files": {name: history}}]
+    history = {
+        f"old-{i}": {"command_message_id": f"old-{i}", "outcome": "failed"}
+        for i in range(1000)
+    }
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {name: history}}
+    ]
     runtime = _runtime(tmp_path, client, monkeypatch)
     asyncio.run(runtime._restore_coordinator_state())
     assert runtime._turn_ending("old-999") == history["old-999"]
@@ -1968,6 +2267,7 @@ def test_checkpoint_retries_only_a_locally_persisted_ending(tmp_path, monkeypatc
     client = LosingClient(control_only=True)
     runtime = _runtime(tmp_path, client, monkeypatch)
     with monkeypatch.context() as patch:
+
         def fail_replace(*args):
             raise OSError("disk full")
 
@@ -1980,6 +2280,7 @@ def test_checkpoint_retries_only_a_locally_persisted_ending(tmp_path, monkeypatc
     assert name not in entries[-1]["files"]
     ending = runtime._end_turn("new", "failed")
     with monkeypatch.context() as patch:
+
         async def fail_append(*args):
             raise ConversationTransportError("not acknowledged")
 
@@ -2071,7 +2372,10 @@ def test_proving_an_old_case_again_keeps_it_as_written(tmp_path):
     asyncio.run(prove.handler({"names": ["adds-a-big-mac"]}))
 
     entry = load_proofs(root)["adds-a-big-mac"]
-    assert (entry["kept_as_written"], entry["blocked_reason"]) == (True, "no_negative_control")
+    assert (entry["kept_as_written"], entry["blocked_reason"]) == (
+        True,
+        "no_negative_control",
+    )
 
 
 def test_a_write_after_the_last_report_runs_the_checks_again(tmp_path, monkeypatch):
@@ -2098,9 +2402,7 @@ def test_a_write_after_the_last_report_runs_the_checks_again(tmp_path, monkeypat
     )
 
 
-def test_a_tool_added_without_saving_the_world_fails_the_report(
-    tmp_path, monkeypatch
-):
+def test_a_tool_added_without_saving_the_world_fails_the_report(tmp_path, monkeypatch):
     from test_nudge_turn import _add_tool
 
     async def act(stage):
@@ -2527,7 +2829,13 @@ def test_a_suite_rebuild_can_add_a_scenario(tmp_path, monkeypatch):
     async def act(stage):
         await _tool(stage, "scenarios", "aim_for").handler({"count": 2})
         # A rebuild cites where a new case comes from, as any builder submit does.
-        assumed = [{"kind": "assumption", "quote": "Customers order one item at a time.", "supports": "one Big Mac"}]
+        assumed = [
+            {
+                "kind": "assumption",
+                "quote": "Customers order one item at a time.",
+                "supports": "one Big Mac",
+            }
+        ]
         seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(
             {**_scenario("adds-one-big-mac"), "sources": assumed}
         )
@@ -2541,14 +2849,18 @@ def test_a_suite_rebuild_can_add_a_scenario(tmp_path, monkeypatch):
     }
 
 
-def test_the_builder_s_submit_keeps_a_new_case_that_cites_nothing(tmp_path, monkeypatch):
+def test_the_builder_s_submit_keeps_a_new_case_that_cites_nothing(
+    tmp_path, monkeypatch
+):
     from test_nudge_turn import _scenario
 
     seen: dict = {}
 
     async def act(stage):
         await _tool(stage, "scenarios", "aim_for").handler({"count": 2})
-        seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(_scenario("adds-one-big-mac"))
+        seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(
+            _scenario("adds-one-big-mac")
+        )
 
     _rebuild(tmp_path, monkeypatch, "suite", act)
 
@@ -2643,7 +2955,9 @@ def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
         if ending == "raised":
             raise RuntimeError("model unavailable")
         stage.emit_event(
-            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "model 403"})
+            RuntimeEvent(
+                kind="done", detail={"outcome": "failed", "error": "model 403"}
+            )
         )
 
     runtime, _client, _conversation, _asked = _rebuild(
@@ -2705,7 +3019,10 @@ def test_repeated_failing_turns_through_carry_on_back_off_and_write_failure(
     )
     client.turn_context = {
         **client.turn_context,
-        "capabilities": {**client.turn_context.get("capabilities", {}), "control_only": True},
+        "capabilities": {
+            **client.turn_context.get("capabilities", {}),
+            "control_only": True,
+        },
         "status": {"state": "running"},
     }
     runtime._what_exists = lambda: (False, False)
@@ -2827,7 +3144,9 @@ def test_a_stored_session_the_provider_will_not_resume_opens_fresh(kind):
         async def start(self):
             starts.append(self.resuming)
             if self.resuming:
-                raise RuntimeError(f"No conversation found with session ID {self.resuming}")
+                raise RuntimeError(
+                    f"No conversation found with session ID {self.resuming}"
+                )
 
         async def stop(self):
             pass
@@ -2878,23 +3197,38 @@ def test_reading_a_run_can_wait_until_it_has_finished(tmp_path, monkeypatch):
     client.runs = runs
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
     runtime = _runtime(tmp_path, client, monkeypatch)
-    read = next(spec for spec in runtime._builder_platform_server().tools if spec.name == "read_runs").handler
+    read = next(
+        spec
+        for spec in runtime._builder_platform_server().tools
+        if spec.name == "read_runs"
+    ).handler
 
     result = asyncio.run(read({"run_id": "r-1", "wait": True}))
 
     assert '"completed"' in result["content"][0]["text"]
-    assert "no Run" in asyncio.run(read({"run_id": "unknown", "wait": True}))["content"][0]["text"]
+    assert (
+        "no Run"
+        in asyncio.run(read({"run_id": "unknown", "wait": True}))["content"][0]["text"]
+    )
 
 
 def test_waiting_on_a_run_never_outlasts_the_turn_it_waits_in():
-    from fi.alk.harness.hosted_chat_entrypoint import _RUN_POLL_SECONDS, _RUN_WAIT_SECONDS
+    from fi.alk.harness.hosted_chat_entrypoint import (
+        _RUN_POLL_SECONDS,
+        _RUN_WAIT_SECONDS,
+    )
     from fi.alk.harness.hosted_conversation import _UNAVAILABLE_BUDGET_SECONDS
     from fi.alk.harness.session import STAGE_IDLE_TIMEOUT_SECONDS
 
-    assert _RUN_WAIT_SECONDS + _RUN_POLL_SECONDS + _UNAVAILABLE_BUDGET_SECONDS < STAGE_IDLE_TIMEOUT_SECONDS
+    assert (
+        _RUN_WAIT_SECONDS + _RUN_POLL_SECONDS + _UNAVAILABLE_BUDGET_SECONDS
+        < STAGE_IDLE_TIMEOUT_SECONDS
+    )
 
 
-def test_the_build_and_its_check_change_without_asking_and_a_question_gets_no_one(tmp_path, monkeypatch):
+def test_the_build_and_its_check_change_without_asking_and_a_question_gets_no_one(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.backends import ToolSpec
 
     client = BuilderClient()
@@ -2913,7 +3247,11 @@ def test_the_build_and_its_check_change_without_asking_and_a_question_gets_no_on
                 "branch": "the account is on hold",
                 "instruction": "Order one Big Mac. Ask whether it is safe for a peanut allergy first.",
                 "fixture": {"allergy": "peanut"},
-                "persona": {"name": "Asha", "gender": "female", "languages": ["French"]},
+                "persona": {
+                    "name": "Asha",
+                    "gender": "female",
+                    "languages": ["French"],
+                },
                 "solution": [{"tool": "a"}],
             }
         )
@@ -2922,9 +3260,17 @@ def test_the_build_and_its_check_change_without_asking_and_a_question_gets_no_on
     submit = runtime._confirmed(ToolSpec("submit_scenario", "", {}, handler))
     runtime._from_platform = True
     person = {"name": "Asha", "gender": "female", "languages": ["French"]}
-    corrected = {"name": "one", "branch": "the account is on hold", "persona": person, "solution": [{"tool": "b"}]}
+    corrected = {
+        "name": "one",
+        "branch": "the account is on hold",
+        "persona": person,
+        "solution": [{"tool": "b"}],
+    }
     assert asyncio.run(submit.handler(corrected)).get("is_error") is None
-    assert asyncio.run(submit.handler({**corrected, "branch": "a lost item"}))["is_error"] is True
+    assert (
+        asyncio.run(submit.handler({**corrected, "branch": "a lost item"}))["is_error"]
+        is True
+    )
     for situation in (
         {"instruction": "Order one Big Mac. Do not ask about allergies."},
         {"fixture": {"allergy": "none"}},
@@ -2932,7 +3278,9 @@ def test_the_build_and_its_check_change_without_asking_and_a_question_gets_no_on
         {"persona": {**person, "languages": ["English"]}},
         {"persona": None},
     ):
-        assert asyncio.run(submit.handler({**corrected, **situation}))["is_error"] is True
+        assert (
+            asyncio.run(submit.handler({**corrected, **situation}))["is_error"] is True
+        )
     assert asyncio.run(drop.handler({"names": ["one"]}))["is_error"] is True
     answer = asyncio.run(runtime._ask("AskUserQuestion", {"question": "Which?"}, None))
     assert "Nobody answers" in answer["content"][0]["text"]
@@ -2958,7 +3306,10 @@ def test_finished_message_reports_counts(tmp_path, monkeypatch):
     class LiveBuildClient(BuilderClient):
         def __init__(self):
             super().__init__()
-            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+            self.turn_context = {
+                **self.capabilities.turn_context,
+                "capabilities": {"control_only": True},
+            }
 
         async def overview(self):
             return {}
@@ -2971,13 +3322,31 @@ def test_finished_message_reports_counts(tmp_path, monkeypatch):
         job={"metadata": {"agent_name": "demo"}, "scenario_count": 10},
     )
     stage = asyncio.run(runtime._open_builder())
-    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    finish = next(
+        one
+        for one in stage.spec.servers["platform"].tools
+        if one.name == "finish_build"
+    )
     # Every solution uses only the two in-process tools, which have no endpoint: each step is assumed.
-    kept = [SimpleNamespace(name=f"case-{n}", scenario_key=f"case-{n}") for n in range(10)]
+    kept = [
+        SimpleNamespace(name=f"case-{n}", scenario_key=f"case-{n}") for n in range(10)
+    ]
     for one in kept:
-        not_run = [{"name": "wrong", "why": "orders twice", "failed": True, "held": [], "assumed": ["place_order"]}]
+        not_run = [
+            {
+                "name": "wrong",
+                "why": "orders twice",
+                "failed": True,
+                "held": [],
+                "assumed": ["place_order"],
+            }
+        ]
         proof = Proof(
-            ready=True, solvable=True, vacuous=False, assumed=["place_order", "search_books"], controls=not_run
+            ready=True,
+            solvable=True,
+            vacuous=False,
+            assumed=["place_order", "search_books"],
+            controls=not_run,
         )
         record_proof(workspace, one.scenario_key, proof, solution_steps=2)
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
@@ -2987,12 +3356,16 @@ def test_finished_message_reports_counts(tmp_path, monkeypatch):
 
     said = asyncio.run(finish.handler({}))["content"][0]["text"]
 
-    assert "0 proved, 10 kept as written (place_order, search_books), 0 not proved" in said
+    assert (
+        "0 proved, 10 kept as written (place_order, search_books), 0 not proved" in said
+    )
     assert said.endswith(
         "It is now being validated against the running agent and sealed; the environment opens when that "
         "is done, and this conversation carries on there."
     )
-    finished = json.loads((workspace / ".futureagi-build-finished.json").read_text(encoding="utf-8"))
+    finished = json.loads(
+        (workspace / ".futureagi-build-finished.json").read_text(encoding="utf-8")
+    )
     assert finished["proofs"] == {"proved": 0, "kept_as_written": 10, "not_proved": 0}
 
 
@@ -3040,12 +3413,17 @@ def test_finished_turn_appends_code_counts(tmp_path):
 def test_a_reply_is_followed_by_the_counts_written_by_code_whatever_it_claims(tmp_path):
     runtime, workspace = _finished_runtime(tmp_path)
     counts = {"proved": 3, "kept_as_written": 9, "not_proved": 0}
-    (workspace / ".futureagi-build-finished.json").write_text(json.dumps({"proofs": counts}), encoding="utf-8")
+    (workspace / ".futureagi-build-finished.json").write_text(
+        json.dumps({"proofs": counts}), encoding="utf-8"
+    )
 
     text = runtime._close_with_proof_counts("All 12 scenarios proved.", None)
 
     # The reply is never parsed; the counts that follow it are the proofs'.
-    assert text == "All 12 scenarios proved.\n\nProof counts: 3 proved, 9 kept as written, 0 not proved."
+    assert (
+        text
+        == "All 12 scenarios proved.\n\nProof counts: 3 proved, 9 kept as written, 0 not proved."
+    )
 
 
 def test_one_broken_scenario_does_not_block_the_save(tmp_path, monkeypatch):
@@ -3068,16 +3446,27 @@ def test_one_broken_scenario_does_not_block_the_save(tmp_path, monkeypatch):
         lambda root: {"broken_case": "checks/refunded.py would not compile"},
     )
     monkeypatch.setattr(
-        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root, skip=(): sealed.append(set(skip))
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios",
+        lambda root, skip=(): sealed.append(set(skip)),
     )
 
     _turn(runtime, {"content": "edit three cases"})
 
     assert sealed == [{"broken_case"}]
-    assert client.failed == [[{"scenario_key": "broken_case", "reason": "checks/refunded.py would not compile"}]]
+    assert client.failed == [
+        [
+            {
+                "scenario_key": "broken_case",
+                "reason": "checks/refunded.py would not compile",
+            }
+        ]
+    ]
     text = _reply(client)
     assert "Put under Unsaved changes: added #41 late_driver" in text
-    assert "Except 1 scenarios that could not be applied: broken_case: checks/refunded.py would not compile." in text
+    assert (
+        "Except 1 scenarios that could not be applied: broken_case: checks/refunded.py would not compile."
+        in text
+    )
 
 
 def test_a_folder_a_run_cannot_load_keeps_its_sealed_version(tmp_path):
@@ -3086,17 +3475,28 @@ def test_a_folder_a_run_cannot_load_keeps_its_sealed_version(tmp_path):
     authoring = tmp_path / "authoring"
     for name, body in (("good", '{"scenario_key": "good"}'), ("broken", "{not json")):
         (authoring / "scenarios" / name).mkdir(parents=True)
-        (authoring / "scenarios" / name / "scenario.json").write_text(body, encoding="utf-8")
+        (authoring / "scenarios" / name / "scenario.json").write_text(
+            body, encoding="utf-8"
+        )
     sealed = tmp_path / "bundle"
     (sealed / "scenarios" / "broken").mkdir(parents=True)
-    (sealed / "scenarios" / "broken" / "scenario.json").write_text('{"scenario_key": "broken", "v": 1}', encoding="utf-8")
+    (sealed / "scenarios" / "broken" / "scenario.json").write_text(
+        '{"scenario_key": "broken", "v": 1}', encoding="utf-8"
+    )
 
     assert "broken" in scenario_seal_problems(authoring)
     staging = tmp_path / "staging"
     staging.mkdir()
-    _copy_scenarios(authoring, staging, count=2, skip=frozenset({"broken"}), sealed=sealed)
+    _copy_scenarios(
+        authoring, staging, count=2, skip=frozenset({"broken"}), sealed=sealed
+    )
 
-    assert json.loads((staging / "scenarios" / "broken" / "scenario.json").read_text())["v"] == 1
+    assert (
+        json.loads((staging / "scenarios" / "broken" / "scenario.json").read_text())[
+            "v"
+        ]
+        == 1
+    )
     assert (staging / "scenarios" / "good").is_dir()
 
 
@@ -3106,16 +3506,27 @@ def test_a_held_copy_never_takes_the_folder_of_a_case_written_now(tmp_path):
     authoring = tmp_path / "authoring"
     for name, body in (("a_broken", "{not json"), ("late", '{"scenario_key": "late"}')):
         (authoring / "scenarios" / name).mkdir(parents=True)
-        (authoring / "scenarios" / name / "scenario.json").write_text(body, encoding="utf-8")
+        (authoring / "scenarios" / name / "scenario.json").write_text(
+            body, encoding="utf-8"
+        )
     sealed = tmp_path / "bundle"
     (sealed / "scenarios" / "late").mkdir(parents=True)
-    (sealed / "scenarios" / "late" / "scenario.json").write_text('{"scenario_key": "a_broken"}', encoding="utf-8")
+    (sealed / "scenarios" / "late" / "scenario.json").write_text(
+        '{"scenario_key": "a_broken"}', encoding="utf-8"
+    )
     staging = tmp_path / "staging"
     staging.mkdir()
 
-    _copy_scenarios(authoring, staging, count=2, skip=frozenset({"a_broken"}), sealed=sealed)
+    _copy_scenarios(
+        authoring, staging, count=2, skip=frozenset({"a_broken"}), sealed=sealed
+    )
 
-    assert json.loads((staging / "scenarios" / "late" / "scenario.json").read_text())["scenario_key"] == "late"
+    assert (
+        json.loads((staging / "scenarios" / "late" / "scenario.json").read_text())[
+            "scenario_key"
+        ]
+        == "late"
+    )
     assert sorted(path.name for path in (staging / "scenarios").iterdir()) == ["late"]
 
 
@@ -3123,7 +3534,9 @@ def test_publish_sends_at_most_the_platform_limit_of_failed_scenarios():
     from types import SimpleNamespace
 
     body = _capabilities().model_dump(mode="json")
-    body["endpoints"]["publish"] = body["endpoints"]["run_status"].replace("run-status", "publish")
+    body["endpoints"]["publish"] = body["endpoints"]["run_status"].replace(
+        "run-status", "publish"
+    )
     sent = []
 
     class Transport:
@@ -3131,14 +3544,21 @@ def test_publish_sends_at_most_the_platform_limit_of_failed_scenarios():
             sent.append(kwargs.get("json_body"))
             return SimpleNamespace(status_code=200, body={"applied": True})
 
-    client = ConversationClient(ConversationCapabilities.model_validate(body), transport=Transport())
-    failed = [{"scenario_key": f"case-{one}", "reason": "bad check"} for one in range(250)]
+    client = ConversationClient(
+        ConversationCapabilities.model_validate(body), transport=Transport()
+    )
+    failed = [
+        {"scenario_key": f"case-{one}", "reason": "bad check"} for one in range(250)
+    ]
 
     asyncio.run(client.publish("sha256:abc", failed_scenarios=failed))
     asyncio.run(client.publish("sha256:abc"))
 
     assert len(sent[0]["failed_scenarios"]) == 200
-    assert sent[0]["failed_scenarios"][0] == {"scenario_key": "case-0", "reason": "bad check"}
+    assert sent[0]["failed_scenarios"][0] == {
+        "scenario_key": "case-0",
+        "reason": "bad check",
+    }
     assert "failed_scenarios" not in sent[1]
 
 
@@ -3274,12 +3694,19 @@ def _leaks(events: list[dict]) -> list[dict]:
     return [
         one
         for one in events
-        if any(leak in json.dumps(one.get("payload"), ensure_ascii=False) for leak in _LEAKS)
+        if any(
+            leak in json.dumps(one.get("payload"), ensure_ascii=False)
+            for leak in _LEAKS
+        )
     ]
 
 
 def _deltas(client: BuilderClient) -> list[str]:
-    return [one["payload"]["text"] for one in client.events if one["kind"] == "assistant_delta"]
+    return [
+        one["payload"]["text"]
+        for one in client.events
+        if one["kind"] == "assistant_delta"
+    ]
 
 
 def test_every_event_the_pump_sends_loses_url_credentials(tmp_path, monkeypatch):
@@ -3294,15 +3721,28 @@ def test_every_event_the_pump_sends_loses_url_credentials(tmp_path, monkeypatch)
         "reads https://bot:hunter2@hooks.example/v2",
     ]
     for piece in pieces[:3]:
-        queue.put_nowait(RuntimeEvent(kind="text", text=piece, detail={"partial": True}))
-    queue.put_nowait(RuntimeEvent(kind="tool", tool="mcp__x__Read", detail={"call_id": "r"}))
+        queue.put_nowait(
+            RuntimeEvent(kind="text", text=piece, detail={"partial": True})
+        )
     queue.put_nowait(
-        RuntimeEvent(kind="result", text=f"agent.py:3: HOOK = '{_SECRET_URL}'", detail={"call_id": "r"})
+        RuntimeEvent(kind="tool", tool="mcp__x__Read", detail={"call_id": "r"})
     )
     queue.put_nowait(
-        RuntimeEvent(kind="artifact", detail={"path": "https://bot:hunter2@hooks.example/out/c.json"})
+        RuntimeEvent(
+            kind="result",
+            text=f"agent.py:3: HOOK = '{_SECRET_URL}'",
+            detail={"call_id": "r"},
+        )
     )
-    queue.put_nowait(RuntimeEvent(kind="text", text=pieces[3], detail={"partial": True}))
+    queue.put_nowait(
+        RuntimeEvent(
+            kind="artifact",
+            detail={"path": "https://bot:hunter2@hooks.example/out/c.json"},
+        )
+    )
+    queue.put_nowait(
+        RuntimeEvent(kind="text", text=pieces[3], detail={"partial": True})
+    )
     queue.put_nowait(None)
     said: list[str] = []
 
@@ -3341,17 +3781,26 @@ class _Saying(EditingConversation):
 
 
 @pytest.mark.parametrize("ending", ["success", "interrupted", "failed"])
-def test_the_turns_assistant_message_loses_url_credentials(tmp_path, monkeypatch, ending):
+def test_the_turns_assistant_message_loses_url_credentials(
+    tmp_path, monkeypatch, ending
+):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime._mint_published()
     events = [
-        RuntimeEvent(kind="text", text="Saved https://bot:hun", detail={"stage": "builder"}),
-        RuntimeEvent(kind="text", text="ter2@hooks.example/v1?key=sk-1#frag for you.", detail={}),
+        RuntimeEvent(
+            kind="text", text="Saved https://bot:hun", detail={"stage": "builder"}
+        ),
+        RuntimeEvent(
+            kind="text", text="ter2@hooks.example/v1?key=sk-1#frag for you.", detail={}
+        ),
     ]
     if ending == "failed":
         events.append(
-            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": f"provider said {_SECRET_URL}"})
+            RuntimeEvent(
+                kind="done",
+                detail={"outcome": "failed", "error": f"provider said {_SECRET_URL}"},
+            )
         )
     if ending == "interrupted":
 
@@ -3381,7 +3830,11 @@ def test_a_question_the_model_asks_loses_url_credentials(tmp_path, monkeypatch):
     question = f"Should the hook stay {_SECRET_URL} ?"
     options = [{"label": "keep", "description": f"post to {_SECRET_URL}"}, "drop it"]
 
-    asyncio.run(runtime._ask("AskUserQuestion", {"question": question, "options": options}, None))
+    asyncio.run(
+        runtime._ask(
+            "AskUserQuestion", {"question": question, "options": options}, None
+        )
+    )
 
     asked = next(one for one in client.events if one["kind"] == "question_requested")
     assert asked["payload"] == {
@@ -3403,14 +3856,18 @@ def test_the_authoring_drain_sends_its_reply_cleaned(monkeypatch):
             self.events: list[dict] = []
 
         async def commands(self):
-            return [{"sequence": 1, "message_id": "c-1", "payload": {"content": "where?"}}]
+            return [
+                {"sequence": 1, "message_id": "c-1", "payload": {"content": "where?"}}
+            ]
 
         async def emit(self, kind, **kwargs):
             self.events.append({"kind": kind, **kwargs})
 
     class Stage:
         async def say(self, content, on_event):
-            on_event(RuntimeEvent(kind="text", text=f"It posts to {_SECRET_URL} today."))
+            on_event(
+                RuntimeEvent(kind="text", text=f"It posts to {_SECRET_URL} today.")
+            )
 
     client = DrainClient()
     monkeypatch.delenv("ALK_FOREGROUND_COORDINATOR", raising=False)
@@ -3457,7 +3914,9 @@ def test_a_long_run_with_no_space_is_shed_without_its_credentials():
 def test_a_url_longer_than_the_hard_cap_is_sent_as_redacted():
     from fi.alk.harness.hosted_chat_entrypoint import _HOLD_HARD
 
-    text = "Before https://h.example/" + "p" * _HOLD_HARD + "?key=sk-1&pw=hunter2 after."
+    text = (
+        "Before https://h.example/" + "p" * _HOLD_HARD + "?key=sk-1&pw=hunter2 after."
+    )
 
     out, most = _stream(text, 100)
 
@@ -3472,7 +3931,11 @@ def test_prose_around_a_streamed_url_is_kept():
 
     out, _most = _stream(text, 3)
 
-    assert out == _redact(text) == "Read the docs at https://docs.example/a then\tcall us.\n"
+    assert (
+        out
+        == _redact(text)
+        == "Read the docs at https://docs.example/a then\tcall us.\n"
+    )
 
 
 def test_a_message_that_is_one_url_broken_by_a_line_break_is_cleaned_whole():
@@ -3494,7 +3957,11 @@ def test_a_scheme_split_at_its_colon_is_held_over_a_shed():
 
 
 def test_a_shed_inside_a_query_drops_the_rest_of_the_token():
-    text = "see https://h.example/cb?a=1&next=https://x.example/y&token=sk-1" + "z" * 5_000 + " ok"
+    text = (
+        "see https://h.example/cb?a=1&next=https://x.example/y&token=sk-1"
+        + "z" * 5_000
+        + " ok"
+    )
 
     out, _most = _stream(text, 9)
 
@@ -3542,7 +4009,11 @@ def test_a_line_break_after_a_streamed_url_is_kept():
 @pytest.mark.parametrize(
     "text",
     [
-        "Start https://u:hunter2@h.example/" + "p" * 5_000 + "?key=sk-1" + "q" * 100 + " and the rest.",
+        "Start https://u:hunter2@h.example/"
+        + "p" * 5_000
+        + "?key=sk-1"
+        + "q" * 100
+        + " and the rest.",
         "Start " + "x" * 5_000 + "https://u:hunter2@h.example/path and the rest.",
     ],
     ids=["with_a_query", "after_a_long_word"],
@@ -3568,12 +4039,15 @@ def test_past_the_soft_bound_a_held_url_is_sent_cleaned_and_nothing_else_is_lost
 _PAD = "https://docs.example/" + "a" * 5_000
 _ONE_URL_SHAPES = {
     # B-H1: past the soft bound, the kept text starts at a URL start that is not a letter.
-    "digit_dot_start_tab_in_password": _PAD + "/1.https://bot:hun\tter2@hooks.example/v1?key=sk-1",
+    "digit_dot_start_tab_in_password": _PAD
+    + "/1.https://bot:hun\tter2@hooks.example/v1?key=sk-1",
     "digit_dot_start_break_before_query": (
         _PAD + "/1.https://bot:hunter2@hooks.example/v1\n?key=sk-1"
     ),
-    "schemeless_start_break_in_password": _PAD + "/://bot:hun\nter2@hooks.example/v1?key=sk-1",
-    "dash_start_break_before_userinfo": _PAD + "/-https://\nbot:hunter2@hooks.example/v1",
+    "schemeless_start_break_in_password": _PAD
+    + "/://bot:hun\nter2@hooks.example/v1?key=sk-1",
+    "dash_start_break_before_userinfo": _PAD
+    + "/-https://\nbot:hunter2@hooks.example/v1",
     # A-M1, shape 2: whitespace before the first character and after the last.
     "leading_line_breaks": "\n\nhttps://bot:hun\nter2@hooks.example/v1\n?key=sk-1",
     "leading_space": " \thttps://bot:hun\nter2@hooks.example/v1?key=sk-1",
@@ -3593,10 +4067,22 @@ _ONE_URL_SHAPES = {
     # Fix check, B-M2: the spaced shed of a held lone URL must clean what it lets out.
     "lone_url_shed_at_a_space": "https://bot:hun\nter2@h.example/" + "p" * 4_200 + " ",
     # Fix check, B-M3: dropping a held query ends only at a space while prose isn't known.
-    "dropped_query_runs_past_a_line_break": "https://h.example/" + "p" * 4_200 + "?k=v\nQS9tail",
+    "dropped_query_runs_past_a_line_break": "https://h.example/"
+    + "p" * 4_200
+    + "?k=v\nQS9tail",
 }
 _ONE_URL_SECRETS = (
-    "hunter2", "hun\t", "hun\n", "ter2", "sk-1", "key=", "bot:", "PW1", "PW2", "FS1", "QS1",
+    "hunter2",
+    "hun\t",
+    "hun\n",
+    "ter2",
+    "sk-1",
+    "key=",
+    "bot:",
+    "PW1",
+    "PW2",
+    "FS1",
+    "QS1",
     "QS9",
 )
 
@@ -3605,7 +4091,9 @@ _ONE_URL_SECRETS = (
     "size", [None, 1, 2, 3, 7, 50], ids=lambda size: f"size_{size or 'whole'}"
 )
 @pytest.mark.parametrize("name", list(_ONE_URL_SHAPES))
-def test_a_message_that_may_be_one_url_streams_as_its_stripped_whole_is_cleaned(name, size):
+def test_a_message_that_may_be_one_url_streams_as_its_stripped_whole_is_cleaned(
+    name, size
+):
     from fi.alk.providers.agent import _redact
 
     text = _ONE_URL_SHAPES[name]
@@ -3655,7 +4143,11 @@ def test_a_shed_splits_a_run_where_cleaning_the_whole_splits_it():
 
     out, _most = _stream(text, 7)
 
-    assert out == _redact(text) == "See https://h.example" + "ftp://files.example/" + "p" * 4_200 + " then"
+    assert (
+        out
+        == _redact(text)
+        == "See https://h.example" + "ftp://files.example/" + "p" * 4_200 + " then"
+    )
 
 
 def test_a_shed_finds_a_query_only_after_the_first_url_start():
@@ -3676,12 +4168,19 @@ def test_a_space_after_a_long_url_ends_its_token_before_prose_is_known():
     from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
     from fi.alk.providers.agent import _redact
 
-    pieces = ["https://bot:hunter2@h.example/" + "p" * 4_200 + "?key=sk-1 ", "then more"]
+    pieces = [
+        "https://bot:hunter2@h.example/" + "p" * 4_200 + "?key=sk-1 ",
+        "then more",
+    ]
 
     cleaner = _DeltaCleaner()
     out = "".join(cleaner.feed(piece) for piece in pieces) + cleaner.flush()
 
-    assert out == _redact("".join(pieces)) == "https://h.example/" + "p" * 4_200 + " then more"
+    assert (
+        out
+        == _redact("".join(pieces))
+        == "https://h.example/" + "p" * 4_200 + " then more"
+    )
 
 
 def test_text_held_before_the_reply_is_known_to_be_prose_is_cut_with_it():
@@ -3704,7 +4203,9 @@ class _SayingAndWriting(_Saying):
 
     async def say(self, message, on_event=None):
         (self.workspace / "scenarios" / "late_driver").mkdir(parents=True)
-        (self.workspace / "scenarios" / "late_driver" / "scenario.json").write_text("{}")
+        (self.workspace / "scenarios" / "late_driver" / "scenario.json").write_text(
+            "{}"
+        )
         await super().say(message, on_event)
 
 
@@ -3712,7 +4213,10 @@ _BROKEN_URL_PIECES = ["https://bot:hun", "\nter2@hooks.example/v1", "?key=sk-1"]
 
 
 def _texts(pieces: list[str], stage: str = "builder") -> list[RuntimeEvent]:
-    return [RuntimeEvent(kind="text", text=piece, detail={"stage": stage}) for piece in pieces]
+    return [
+        RuntimeEvent(kind="text", text=piece, detail={"stage": stage})
+        for piece in pieces
+    ]
 
 
 def test_the_reply_is_cleaned_before_the_save_note_and_the_health_lines_are_added(
@@ -3722,7 +4226,9 @@ def test_the_reply_is_cleaned_before_the_save_note_and_the_health_lines_are_adde
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime._mint_published()
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+    )
     runtime.conversation = _SayingAndWriting(tmp_path, _texts(_BROKEN_URL_PIECES))
     runtime._last_health = f"The hook check failed for {_SECRET_URL}"
 
@@ -3746,7 +4252,9 @@ def test_the_save_note_is_cleaned_on_its_own(tmp_path, monkeypatch):
     client = NamingClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime._mint_published()
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+    )
     runtime.conversation = _SayingAndWriting(tmp_path, _texts(["Added it."]))
 
     _turn(runtime, {"content": "save it"})
@@ -3776,7 +4284,9 @@ def test_a_failed_reseal_sends_the_reply_cleaned_before_its_note(tmp_path, monke
     assert _leaks(client.events) == []
     # The change stays in the chat's working copy as a draft and the turn completes.
     assert "error" not in reply["payload"]
-    assert reply["payload"]["text"].startswith(f"{_SEEN}\n\nThese changes stay in this chat's working copy and are NOT under")
+    assert reply["payload"]["text"].startswith(
+        f"{_SEEN}\n\nThese changes stay in this chat's working copy and are NOT under"
+    )
 
 
 @pytest.mark.parametrize(
@@ -3784,7 +4294,10 @@ def test_a_failed_reseal_sends_the_reply_cleaned_before_its_note(tmp_path, monke
     [
         ("https://bot:hun\nter2@hooks.example/v1?key=sk-1", _SEEN),
         # Cut first at 400, the password 4242 would be kept as the address's port.
-        ("x" * 383 + " https://bot:4242@hooks.example/v1", ("x" * 383 + " " + _SEEN)[:400]),
+        (
+            "x" * 383 + " https://bot:4242@hooks.example/v1",
+            ("x" * 383 + " " + _SEEN)[:400],
+        ),
         # Fix check B-M1: whitespace around a lone line-broken URL is stripped before cleaning.
         ("\n\nhttps://bot:hun\nter2@hooks.example/v1\n?key=sk-1 \n", _SEEN),
     ],
@@ -3845,7 +4358,9 @@ def _fuzzed_message(rng) -> tuple[str, list[str]]:
         return value
 
     def url() -> str:
-        scheme = rng.choice(["https", "x", "postgres", "1.https", "-https", "", "${S}", "a.b-c"])
+        scheme = rng.choice(
+            ["https", "x", "postgres", "1.https", "-https", "", "${S}", "a.b-c"]
+        )
         parts = [scheme, "://"]
         if rng.random() < 0.7:
             parts.append(f"{rng.choice(['bot', secret('UU')])}:{secret('PW')}@")
@@ -3864,7 +4379,9 @@ def _fuzzed_message(rng) -> tuple[str, list[str]]:
     pieces = [rng.choice(["", "", "\n", " ", "\t\n"])]
     if rng.random() < 0.15:
         # An opening past the soft bound with no space, to reach every shed.
-        pieces.append(rng.choice(["a", "x.", "/a", "a\n"]) * rng.randrange(2_100, 2_600))
+        pieces.append(
+            rng.choice(["a", "x.", "/a", "a\n"]) * rng.randrange(2_100, 2_600)
+        )
     for _ in range(rng.randrange(1, 6)):
         word = rng.choice(["see", "/", "-", "1.", "://", ","])
         pieces.append(url() if rng.random() < 0.6 else word)
@@ -3875,14 +4392,20 @@ def _fuzzed_message(rng) -> tuple[str, list[str]]:
 
 
 def _random_pieces(text: str, rng) -> list[str]:
-    cuts = set(rng.sample(range(1, len(text)), min(len(text) - 1, rng.randrange(0, 20))))
+    cuts = set(
+        rng.sample(range(1, len(text)), min(len(text) - 1, rng.randrange(0, 20)))
+    )
     cuts |= {
         at + rng.randrange(2)
         for at, char in enumerate(text)
         if char in ":@?#\n\t" and rng.random() < 0.5
     }
     cuts = sorted(at for at in cuts if 0 < at < len(text))
-    return [text[start:end] for start, end in zip([0, *cuts], [*cuts, len(text)]) if start < end]
+    return [
+        text[start:end]
+        for start, end in zip([0, *cuts], [*cuts, len(text)])
+        if start < end
+    ]
 
 
 def test_random_splits_never_send_a_credential_the_stripped_whole_drops():
@@ -3901,10 +4424,15 @@ def test_random_splits_never_send_a_credential_the_stripped_whole_drops():
         if not text.strip():
             continue
         cleaner = _DeltaCleaner()
-        out = "".join(cleaner.feed(piece) for piece in _random_pieces(text, rng)) + cleaner.flush()
+        out = (
+            "".join(cleaner.feed(piece) for piece in _random_pieces(text, rng))
+            + cleaner.flush()
+        )
         whole = _redact(text.strip()).lower()
         shown = out.lower()
-        leaked = [one for one in secrets if one.lower() in shown and one.lower() not in whole]
+        leaked = [
+            one for one in secrets if one.lower() in shown and one.lower() not in whole
+        ]
         if leaked:
             found.append((text, leaked))
     assert found == []
@@ -3917,7 +4445,11 @@ _GH = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 _SKP = "sk-proj-" + "FAKEfake0123456789abcdefFAKEfake0123456789ab"
 _AK = "AKIA" + "FAKEFAKE12345678"
 _XB = "xoxb-12345678901-12345678901-" + "FAKEfakeFAKEfakeFAKEfake"
-_SLACK = "https://hooks.slack.com/services/" + "T00FAKE00/B00FAKE00/" + "FAKEfakeFAKEfakeFAKEfake"
+_SLACK = (
+    "https://hooks.slack.com/services/"
+    + "T00FAKE00/B00FAKE00/"
+    + "FAKEfakeFAKEfakeFAKEfake"
+)
 _TG = "https://api.telegram.org/bot123456789:AAFAKEfakeFAKEfakeFAKEfakeFAKEfake_x/sendMessage"
 _JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.FAKEsigFAKEsig"
 _PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEFAKEFAKE\nABCDEFFAKE==\n-----END RSA PRIVATE KEY-----"
@@ -4018,7 +4550,9 @@ _CHAT_CASES = {
     "blank line in a password": "see https://bot:hun\n\n  ter2@h/v1 now and later",
     "fragment after an address": "see https://x.com/a #ops&token=Zq8wYv3Lp9Kd now and later",
     "quoted --password with a space": 'then mysql --password "Xk9 Qp2Zr8wq" db ok',
-    "curl -u 390 characters on": "curl " + "a " * 192 + "-u admin:Xk9Qp2Zr8wq https://h/v1 now",
+    "curl -u 390 characters on": "curl "
+    + "a " * 192
+    + "-u admin:Xk9Qp2Zr8wq https://h/v1 now",
     "CRLF blank line in a password": "see https://bot:hun\r\n\r\n  ter2@h/v1 now and later",
     "Token then an escaped break": 'send {"Authorization": "Token\\u000aTk4fR9xQ2mZ7vB3nL8wY5cH1jD6sA0pE"} now',
     "Bearer then \\x0a": 'send {"Authorization": "Bearer\\x0a3f6a8c2e-1b4d-4e5f-9a7b-0c1d2e3f4a5b"} now',
@@ -4206,7 +4740,9 @@ def test_every_event_the_pump_sends_masks_a_secret_split_across_its_whitespace(
     assert result["text"] == ".env:1: GITHUB_TOKEN=[redacted]"
 
 
-def test_a_call_to_a_tool_the_session_was_never_offered_is_logged_not_shown(tmp_path, monkeypatch, capsys):
+def test_a_call_to_a_tool_the_session_was_never_offered_is_logged_not_shown(
+    tmp_path, monkeypatch, capsys
+):
     """The live shape: the builder called `default_api:Read`, a name it made up for Read, and the chat showed the
     provider's refusal as an error card."""
     from types import SimpleNamespace
@@ -4215,9 +4751,15 @@ def test_a_call_to_a_tool_the_session_was_never_offered_is_logged_not_shown(tmp_
 
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime.conversation.stage = SimpleNamespace(spec=SessionSpec(system_prompt="", builtins=("Read",)))
+    runtime.conversation.stage = SimpleNamespace(
+        spec=SessionSpec(system_prompt="", builtins=("Read",))
+    )
     queue: asyncio.Queue = asyncio.Queue()
-    queue.put_nowait(RuntimeEvent(kind="tool", tool="default_api:Read", detail={"call_id": "made-up"}))
+    queue.put_nowait(
+        RuntimeEvent(
+            kind="tool", tool="default_api:Read", detail={"call_id": "made-up"}
+        )
+    )
     queue.put_nowait(
         RuntimeEvent(
             kind="result",
@@ -4226,17 +4768,29 @@ def test_a_call_to_a_tool_the_session_was_never_offered_is_logged_not_shown(tmp_
         )
     )
     queue.put_nowait(RuntimeEvent(kind="tool", tool="Read", detail={"call_id": "real"}))
-    queue.put_nowait(RuntimeEvent(kind="result", text="agent.py", detail={"call_id": "real"}))
+    queue.put_nowait(
+        RuntimeEvent(kind="result", text="agent.py", detail={"call_id": "real"})
+    )
     queue.put_nowait(None)
 
     asyncio.run(
         runtime._pump_events(
-            queue, assistant_message_id="a-1", fallback_invocation_id="turn-1", emitted_text=[], turn_failures=[]
+            queue,
+            assistant_message_id="a-1",
+            fallback_invocation_id="turn-1",
+            emitted_text=[],
+            turn_failures=[],
         )
     )
 
-    cards = [one["payload"] for one in client.events if one["kind"] in ("tool_started", "tool_result")]
-    assert [one["tool"] for one in cards] == ["Read", "Read"] and cards[1]["text"] == "agent.py"
+    cards = [
+        one["payload"]
+        for one in client.events
+        if one["kind"] in ("tool_started", "tool_result")
+    ]
+    assert [one["tool"] for one in cards] == ["Read", "Read"] and cards[1][
+        "text"
+    ] == "agent.py"
     assert "default_api:Read" in capsys.readouterr().err
 
 
@@ -4333,7 +4887,10 @@ def test_a_lone_webhook_broken_by_a_line_break_before_prose_is_cleaned_as_one_ur
     """C4 (r4 M2): before the text is known to be prose, the seam never cuts at \\n."""
     from fi.alk.providers.agent import _redact
 
-    text = "https://hooks.slack.com/services/" + "T00FAKE00/B00FAKE00/\nFAKEfakeFAKEfakeFAKEfake"
+    text = (
+        "https://hooks.slack.com/services/"
+        + "T00FAKE00/B00FAKE00/\nFAKEfakeFAKEfakeFAKEfake"
+    )
     for size in (1, 3, 7):
         joined = "".join(
             _events_of([text[i : i + size] for i in range(0, len(text), size)])
@@ -4881,9 +5438,13 @@ def test_a_held_cut_is_not_walked_again_on_every_delta() -> None:
     control (walked on every delta, about a minute)."""
     held = ("https://hostA\nhttps://hostB" + "\nx" * _HELD_16K)[:_HELD_16K]
     # The cut held at a line that is only a URL's own `://` keeps its place too.
-    at_scheme = ("https://hostA/a\nhttps\n://hostB/p\nhttps://c/" + "\nx" * _HELD_16K)[:_HELD_16K]
+    at_scheme = ("https://hostA/a\nhttps\n://hostB/p\nhttps://c/" + "\nx" * _HELD_16K)[
+        :_HELD_16K
+    ]
 
-    best = _best_interleaved({"held": held, "at_scheme": at_scheme, "control": _HELD_CONTROL})
+    best = _best_interleaved(
+        {"held": held, "at_scheme": at_scheme, "control": _HELD_CONTROL}
+    )
 
     assert best["held"] <= 2 * best["control"], best
     assert best["at_scheme"] <= 2 * best["control"], best
@@ -5322,12 +5883,18 @@ def _pre_scheme_cases():
     for name, (url, secret) in _PRE_SCHEME_URLS.items():
         at = url.index("://")
         for kind, brk in _SWEEP_BREAKS.items():
-            text = _LONG_URL + "\n" + url[:at] + brk + url[at:] + "\nhttps://c.example/z"
+            text = (
+                _LONG_URL + "\n" + url[:at] + brk + url[at:] + "\nhttps://c.example/z"
+            )
             yield f"{name}/{kind}", text, secret
 
 
-@pytest.mark.parametrize("size", [1, 7, 64, 512, 0], ids=lambda size: f"size_{size or 'whole'}")
-def test_a_credentialed_url_broken_just_before_its_scheme_past_n_streams_as_stored(size) -> None:
+@pytest.mark.parametrize(
+    "size", [1, 7, 64, 512, 0], ids=lambda size: f"size_{size or 'whole'}"
+)
+def test_a_credentialed_url_broken_just_before_its_scheme_past_n_streams_as_stored(
+    size,
+) -> None:
     """Past N before prose, the line cut can fall between a URL's scheme and its own ://, where
     the text after the cut still holds the userinfo. Each of 5 URLs × 3 breaks streams equal to
     the stored message, with no part of its password in any event."""
@@ -5373,7 +5940,9 @@ _R5_STREAM_SHAPES = {
 
 @pytest.mark.parametrize("size", [64 * 1024, 1024 * 1024], ids=["64KiB", "1MiB"])
 @pytest.mark.parametrize("shape", list(_R5_STREAM_SHAPES))
-def test_the_round_five_seams_stay_linear_over_many_deltas(shape: str, size: int) -> None:
+def test_the_round_five_seams_stay_linear_over_many_deltas(
+    shape: str, size: int
+) -> None:
     """The candidates the stream holds for a bare //, bearer and basic, in 1 KiB deltas: under
     0.5 s at 64 KiB and under 6 s at 1 MiB, best of 3 (a quadratic hold took minutes)."""
     unit = _R5_STREAM_SHAPES[shape]
@@ -5407,7 +5976,9 @@ def test_a_question_nobody_answers_reaches_the_claude_cli_as_a_permission_result
 
     # The kit's own confirmation asks without the CLI's question shape and reads a tool result.
     runtime._from_platform = True
-    confirm = asyncio.run(runtime._ask("submit_scenario", {"question": "Confirm?"}, None))
+    confirm = asyncio.run(
+        runtime._ask("submit_scenario", {"question": "Confirm?"}, None)
+    )
     assert "Nobody answers" in confirm["content"][0]["text"]
 
 
@@ -5522,7 +6093,9 @@ def test_the_build_adds_actors_without_asking_and_never_drops_one(
     assert ran == [{"id": "friend"}]
 
 
-def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenarios(tmp_path, monkeypatch):
+def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenarios(
+    tmp_path, monkeypatch
+):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     (tmp_path / "world.sqlite").write_bytes(b"before")
@@ -5534,7 +6107,10 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
         return []
 
     monkeypatch.setattr("fi.alk.harness.pre_run.refresh_stale", refresh)
-    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: order.append(("reseal", root)))
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios",
+        lambda root: order.append(("reseal", root)),
+    )
 
     (tmp_path / "world.sqlite").write_bytes(b"after")
     asyncio.run(runtime._save_changes())
@@ -5542,10 +6118,14 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     assert order == [("refresh", runtime.workspace), ("reseal", runtime.workspace)]
 
 
-def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_path, monkeypatch):
+def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 
-    runtime, guarded, _ran, _offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: _CONFIRM)
+    runtime, guarded, _ran, _offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda asked: _CONFIRM
+    )
     asked = []
 
     async def ask(tool, payload, context):
@@ -5553,7 +6133,11 @@ def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_p
         return {"content": [{"type": "text", "text": _CONFIRM}]}
 
     runtime._ask = ask
-    asyncio.run(guarded("edit_scenario")({"scenario_key": "one", "instruction": "ask for an exchange"}))
+    asyncio.run(
+        guarded("edit_scenario")(
+            {"scenario_key": "one", "instruction": "ask for an exchange"}
+        )
+    )
 
     assert [one.get("options_only") for one in asked] == [True]
 
@@ -5566,17 +6150,24 @@ def _cited_suite(tmp_path):
 
     root = _suite(tmp_path, "adds-a-big-mac", "adds-one-big-mac")
     contract = builder.contract_of(root)
-    contract.hard_constraints = ["Refund only within 30 days of delivery.", "Never sell more than 130 items."]
+    contract.hard_constraints = [
+        "Refund only within 30 days of delivery.",
+        "Never sell more than 130 items.",
+    ]
     write_contract(contract, root)
     _edit_scenario(
         root,
         "adds-a-big-mac",
         use_case="Refuse a refund past the window",
         branch="an order delivered 31 days ago",
-        sources=[{"kind": "rule", "ref": "rule:0", "quote": "within 30 days of delivery"}],
+        sources=[
+            {"kind": "rule", "ref": "rule:0", "quote": "within 30 days of delivery"}
+        ],
     )
     _edit_scenario(
-        root, "adds-one-big-mac", sources=[{"kind": "rule", "ref": "rule:1", "quote": "more than 130 items"}]
+        root,
+        "adds-one-big-mac",
+        sources=[{"kind": "rule", "ref": "rule:1", "quote": "more than 130 items"}],
     )
     return root, builder.contract_of(root)
 
@@ -5587,29 +6178,51 @@ def _key(root, name):
     return next(one.scenario_key for one in load_scenarios(root) if one.name == name)
 
 
-def test_rewording_a_rule_links_the_two_by_id_and_lists_only_the_cases_citing_the_old_one(tmp_path):
+def test_rewording_a_rule_links_the_two_by_id_and_lists_only_the_cases_citing_the_old_one(
+    tmp_path,
+):
     from fi.alk.harness.amend import add_rule
     from fi.alk.harness.contract import rule_id
 
     root, contract = _cited_suite(tmp_path)
-    old, new = "Refund only within 30 days of delivery.", "Refund only within 20 days of delivery."
+    old, new = (
+        "Refund only within 30 days of delivery.",
+        "Refund only within 20 days of delivery.",
+    )
 
-    done, said = add_rule(contract, root, rule=new, why="policy changed", replaces=rule_id(old))
+    done, said = add_rule(
+        contract, root, rule=new, why="policy changed", replaces=rule_id(old)
+    )
 
     assert done, said
     assert contract.hard_constraints == ["Never sell more than 130 items.", new]
     assert [one.model_dump() for one in contract.amendment_records] == [
-        {"kind": "rule", "key": rule_id(old), "action": "removed", "previous": "", "replaced_by": rule_id(new),
-         "text": old},
-        {"kind": "rule", "key": rule_id(new), "action": "added", "previous": rule_id(old), "replaced_by": "",
-         "text": new},
+        {
+            "kind": "rule",
+            "key": rule_id(old),
+            "action": "removed",
+            "previous": "",
+            "replaced_by": rule_id(new),
+            "text": old,
+        },
+        {
+            "kind": "rule",
+            "key": rule_id(new),
+            "action": "added",
+            "previous": rule_id(old),
+            "replaced_by": "",
+            "text": new,
+        },
     ]
     assert (
         f"{_key(root, 'adds-a-big-mac')}: adds-a-big-mac\n      use case (its group heading): Refuse a refund past "
         "the window" in said
     )
     # Its branch is listed too, and the builder is told to look for the old wording in cases that do not cite it.
-    assert "\n      branch: an order delivered 31 days ago" in said and "search the suite for it too" in said
+    assert (
+        "\n      branch: an order delivered 31 days ago" in said
+        and "search the suite for it too" in said
+    )
     # Every text that states what the case tests is shown for review, its controls' descriptions included.
     assert "\n      control adds_twice: " in said
     assert "adds-one-big-mac" not in said
@@ -5618,7 +6231,9 @@ def test_rewording_a_rule_links_the_two_by_id_and_lists_only_the_cases_citing_th
     assert saved["amendment_records"][1]["previous"] == rule_id(old)
 
 
-def test_a_case_citing_a_reworded_rule_stands_on_its_replacement_and_an_orphaned_one_does_not(tmp_path):
+def test_a_case_citing_a_reworded_rule_stands_on_its_replacement_and_an_orphaned_one_does_not(
+    tmp_path,
+):
     """The live shape: "change the refund window from 14 days to 10 days" was made with add_rule replacing the old
     rule, and every case citing it was then held as citing a source not in the environment."""
     from fi.alk.harness.amend import add_rule, cases_citing_rules_gone, drop_rule
@@ -5628,7 +6243,9 @@ def test_a_case_citing_a_reworded_rule_stands_on_its_replacement_and_an_orphaned
     root, contract = _cited_suite(tmp_path)
     old = "Refund only within 30 days of delivery."
     new = "Refund only within 10 days of delivery."
-    done, said = add_rule(contract, root, rule=new, why="the window is 10 days now", replaces=old)
+    done, said = add_rule(
+        contract, root, rule=new, why="the window is 10 days now", replaces=old
+    )
     assert done, said
     # Reworded twice: the source still stands on the rule now held.
     newest = "Refund only within 7 days of delivery."
@@ -5636,17 +6253,28 @@ def test_a_case_citing_a_reworded_rule_stands_on_its_replacement_and_an_orphaned
     assert done, said
     by_name = {one.name: one for one in load_scenarios(root)}
 
-    [entry] = resolve_sources(by_name["adds-a-big-mac"], contract, root, agent_source_root(root))
+    [entry] = resolve_sources(
+        by_name["adds-a-big-mac"], contract, root, agent_source_root(root)
+    )
 
-    assert entry["resolved"] is True and contract.hard_constraints[entry["rule_index"]] == newest
+    assert (
+        entry["resolved"] is True
+        and contract.hard_constraints[entry["rule_index"]] == newest
+    )
     assert cases_citing_rules_gone(root, load_scenarios(root), contract) == []
 
     # Dropped with nothing in its place, it stays unresolved and listed.
-    done, said = drop_rule(contract, root, rule="Never sell more than 130 items.", why="gone", orphan=True)
+    done, said = drop_rule(
+        contract, root, rule="Never sell more than 130 items.", why="gone", orphan=True
+    )
     assert done, said
-    [entry] = resolve_sources(by_name["adds-one-big-mac"], contract, root, agent_source_root(root))
+    [entry] = resolve_sources(
+        by_name["adds-one-big-mac"], contract, root, agent_source_root(root)
+    )
     assert entry["resolved"] is False
-    assert cases_citing_rules_gone(root, load_scenarios(root), contract) == [_key(root, "adds-one-big-mac")]
+    assert cases_citing_rules_gone(root, load_scenarios(root), contract) == [
+        _key(root, "adds-one-big-mac")
+    ]
 
 
 def test_a_case_kept_after_its_rule_was_reworded_cites_the_rule_now_held(tmp_path):
@@ -5658,25 +6286,43 @@ def test_a_case_kept_after_its_rule_was_reworded_cites_the_rule_now_held(tmp_pat
     from fi.alk.harness.scenario_tools import load_scenarios, scenario_tools
 
     root, contract = _cited_suite(tmp_path)
-    old, new = "Refund only within 30 days of delivery.", "Refund only within 10 days of delivery."
-    done, said = add_rule(contract, root, rule=new, why="the window is 10 days now", replaces=old)
+    old, new = (
+        "Refund only within 30 days of delivery.",
+        "Refund only within 10 days of delivery.",
+    )
+    done, said = add_rule(
+        contract, root, rule=new, why="the window is 10 days now", replaces=old
+    )
     assert done, said
     key = _key(root, "adds-a-big-mac")
     server, _kept = scenario_tools(contract, root, root, wanted=2)
     edit = {one.name: one.handler for one in server.tools}["edit_scenario"]
     still = review_still_open(root, load_scenarios(root))[key]
 
-    said = asyncio.run(edit({"scenario_key": key, "reviewed": list(still)}))["content"][0]["text"]
+    said = asyncio.run(edit({"scenario_key": key, "reviewed": list(still)}))["content"][
+        0
+    ]["text"]
 
-    [source] = next(one for one in load_scenarios(root) if one.scenario_key == key).sources
-    assert "Kept as reviewed" in said and "now cites the rule that replaced it" in said, said
-    assert (source.ref, source.quote) == (f"rule:{contract.hard_constraints.index(new)}", new)
+    [source] = next(
+        one for one in load_scenarios(root) if one.scenario_key == key
+    ).sources
+    assert (
+        "Kept as reviewed" in said and "now cites the rule that replaced it" in said
+    ), said
+    assert (source.ref, source.quote) == (
+        f"rule:{contract.hard_constraints.index(new)}",
+        new,
+    )
     assert review_still_open(root, load_scenarios(root)).get(key) is None
 
     # Written again quoting the old words, by any path: kept citing the rule now held.
     stale = [{"kind": "rule", "ref": "rule:0", "quote": "within 30 days of delivery"}]
-    said = asyncio.run(edit({"scenario_key": key, "sources": stale, "tests": "the refund window"}))["content"][0]["text"]
-    [source] = next(one for one in load_scenarios(root) if one.scenario_key == key).sources
+    said = asyncio.run(
+        edit({"scenario_key": key, "sources": stale, "tests": "the refund window"})
+    )["content"][0]["text"]
+    [source] = next(
+        one for one in load_scenarios(root) if one.scenario_key == key
+    ).sources
     assert source.quote == new, said
 
 
@@ -5689,14 +6335,21 @@ def test_a_rule_dropped_first_is_linked_when_its_rewrite_names_it(tmp_path):
     done, said = drop_rule(contract, root, rule=old, why="being reworded", orphan=True)
     assert done and rule_id(old) in said and "adds-a-big-mac" in said
 
-    done, said = add_rule(contract, root, rule="Refund only within 14 days.", why="reworded", replaces=old)
+    done, said = add_rule(
+        contract, root, rule="Refund only within 14 days.", why="reworded", replaces=old
+    )
     assert done, said
     removed, added = contract.amendment_records
-    assert (removed.action, removed.replaced_by) == ("removed", rule_id("Refund only within 14 days."))
+    assert (removed.action, removed.replaced_by) == (
+        "removed",
+        rule_id("Refund only within 14 days."),
+    )
     assert (added.action, added.previous) == ("added", rule_id(old))
 
 
-def test_a_rule_dropped_and_added_in_one_message_is_never_linked_but_the_reply_names_the_drop(tmp_path):
+def test_a_rule_dropped_and_added_in_one_message_is_never_linked_but_the_reply_names_the_drop(
+    tmp_path,
+):
     from fi.alk.harness.amend import add_rule, begin_turn, drop_rule
     from fi.alk.harness.contract import rule_id
 
@@ -5705,9 +6358,13 @@ def test_a_rule_dropped_and_added_in_one_message_is_never_linked_but_the_reply_n
     old = "Refund only within 30 days of delivery."
     drop_rule(contract, root, rule=old, why="gone", orphan=True)
     # An unrelated rule added in the same message: whether it rewords the dropped one is the builder's call.
-    done, said = add_rule(contract, root, rule="Never take a card payment over the phone.", why="new")
+    done, said = add_rule(
+        contract, root, rule="Never take a card payment over the phone.", why="new"
+    )
 
-    assert done and all(not one.replaced_by and not one.previous for one in contract.amendment_records)
+    assert done and all(
+        not one.replaced_by and not one.previous for one in contract.amendment_records
+    )
     assert f"You dropped {rule_id(old)} earlier in this message" in said
     assert f"replaces {rule_id(old)}" in said and "rest on what changed" not in said
     # A later message does not name it as this message's drop.
@@ -5724,28 +6381,42 @@ def test_a_cited_rule_is_dropped_only_reworded_or_explicitly_orphaned(tmp_path):
     from fi.alk.harness.contract import rule_id
 
     root, contract = _cited_suite(tmp_path)
-    old, new = "Refund only within 30 days of delivery.", "Refund only within 14 days of delivery."
+    old, new = (
+        "Refund only within 30 days of delivery.",
+        "Refund only within 14 days of delivery.",
+    )
 
     done, said = drop_rule(contract, root, rule=old, why="the window is 14 days now")
-    assert not done and "1 case(s) cite this rule" in said and "`replaced_by`" in said and "`orphan: true`" in said
+    assert (
+        not done
+        and "1 case(s) cite this rule" in said
+        and "`replaced_by`" in said
+        and "`orphan: true`" in said
+    )
     assert old in contract.hard_constraints and contract.amendment_records == []
 
     # Reworded: linked as add_rule with replaces does it, and the citing case listed for review.
-    done, said = drop_rule(contract, root, rule=old, why="the window is 14 days now", replaced_by=new)
+    done, said = drop_rule(
+        contract, root, rule=old, why="the window is 14 days now", replaced_by=new
+    )
     assert done and "adds-a-big-mac" in said
     removed, added = contract.amendment_records
     assert (removed.replaced_by, added.previous) == (rule_id(new), rule_id(old))
     assert old not in contract.hard_constraints and new in contract.hard_constraints
 
 
-def test_an_orphaned_cited_rule_leaves_its_cases_listed_until_they_are_fixed(tmp_path, monkeypatch):
+def test_an_orphaned_cited_rule_leaves_its_cases_listed_until_they_are_fixed(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.amend import cases_citing_rules_gone, drop_rule
     from fi.alk.harness.scenario_tools import load_scenarios
 
     root, contract = _cited_suite(tmp_path)
     old = "Refund only within 30 days of delivery."
     assert cases_citing_rules_gone(root, load_scenarios(root), contract) == []
-    done, said = drop_rule(contract, root, rule=old, why="the agent no longer has a window", orphan=True)
+    done, said = drop_rule(
+        contract, root, rule=old, why="the agent no longer has a window", orphan=True
+    )
     assert done and "adds-a-big-mac" in said
     gone = cases_citing_rules_gone(root, load_scenarios(root), contract)
     assert gone == [_key(root, "adds-a-big-mac")]
@@ -5759,40 +6430,66 @@ def test_an_orphaned_cited_rule_leaves_its_cases_listed_until_they_are_fixed(tmp
     assert "add_rule with replaces" in line
 
 
-def test_a_rule_written_in_a_policy_file_rests_its_cases_on_that_line_only_once_the_line_is_gone(tmp_path):
+def test_a_rule_written_in_a_policy_file_rests_its_cases_on_that_line_only_once_the_line_is_gone(
+    tmp_path,
+):
     from test_nudge_turn import _edit_scenario
 
-    from fi.alk.harness.amend import add_rule, begin_turn, cases_citing_rules_gone, drop_rule
+    from fi.alk.harness.amend import (
+        add_rule,
+        begin_turn,
+        cases_citing_rules_gone,
+        drop_rule,
+    )
     from fi.alk.harness.contract import RuleSource, write_contract
     from fi.alk.harness.scenario_tools import load_scenarios
     from fi.alk.harness.understand import load as load_contract
 
     root, contract = _cited_suite(tmp_path)
-    old, new = "Refund only within 30 days of delivery.", "Refund only within 25 days of delivery."
+    old, new = (
+        "Refund only within 30 days of delivery.",
+        "Refund only within 25 days of delivery.",
+    )
     line = "Refunds are accepted within 30 days of delivery."
     policy = root / "knowledge" / "refund-policy.md"
     policy.parent.mkdir(parents=True, exist_ok=True)
     policy.write_text(f"# Refunds\n\n{line}\n")
-    contract.rule_sources = [RuleSource(rule=old, file="knowledge/refund-policy.md", quote=line)]
+    contract.rule_sources = [
+        RuleSource(rule=old, file="knowledge/refund-policy.md", quote=line)
+    ]
     write_contract(contract, root)
     # The cases cite the policy file, not the rule: one its whole line, one only a part of it.
     _edit_scenario(
         root,
         "adds-a-big-mac",
-        sources=[{"kind": "file", "ref": "file:knowledge/refund-policy.md", "quote": "accepted within 30 days"}],
+        sources=[
+            {
+                "kind": "file",
+                "ref": "file:knowledge/refund-policy.md",
+                "quote": "accepted within 30 days",
+            }
+        ],
     )
     _edit_scenario(
-        root, "adds-one-big-mac", sources=[{"kind": "file", "ref": "file:knowledge/refund-policy.md", "quote": line}]
+        root,
+        "adds-one-big-mac",
+        sources=[
+            {"kind": "file", "ref": "file:knowledge/refund-policy.md", "quote": line}
+        ],
     )
     begin_turn(root)
     # The line is still in the file, so no case loses its ground: the drop needs neither replaced_by nor orphan.
     done, said = drop_rule(contract, root, rule=old, why="the window changes")
     assert done and "adds-one-big-mac" not in said and "adds-a-big-mac" not in said
-    done, said = add_rule(contract, root, rule=new, why="the window is 25 days now", replaces=old)
+    done, said = add_rule(
+        contract, root, rule=new, why="the window is 25 days now", replaces=old
+    )
     assert done, said
     # The reworded rule keeps the line it is written on, saved with the contract.
     saved = load_contract(root)
-    assert saved.rule_source(new) == RuleSource(rule=new, file="knowledge/refund-policy.md", quote=line)
+    assert saved.rule_source(new) == RuleSource(
+        rule=new, file="knowledge/refund-policy.md", quote=line
+    )
     assert cases_citing_rules_gone(root, load_scenarios(root), saved) == []
 
     # The policy now says 25 days. The reworded rule still stands, so no rule is gone yet.
@@ -5803,7 +6500,9 @@ def test_a_rule_written_in_a_policy_file_rests_its_cases_on_that_line_only_once_
     assert not done and "1 case(s) cite this rule" in said
     done, said = drop_rule(saved, root, rule=new, why="no window any more", orphan=True)
     assert done, said
-    assert cases_citing_rules_gone(root, load_scenarios(root), saved) == [_key(root, "adds-one-big-mac")]
+    assert cases_citing_rules_gone(root, load_scenarios(root), saved) == [
+        _key(root, "adds-one-big-mac")
+    ]
 
 
 def test_a_cited_rule_drop_is_refused_only_for_cases_that_lose_their_ground(tmp_path):
@@ -5822,7 +6521,13 @@ def test_a_cited_rule_drop_is_refused_only_for_cases_that_lose_their_ground(tmp_
     _edit_scenario(
         root,
         "adds-one-big-mac",
-        sources=[{"kind": "rule", "ref": "rule:9", "quote": "never more than two refunds a year"}],
+        sources=[
+            {
+                "kind": "rule",
+                "ref": "rule:9",
+                "quote": "never more than two refunds a year",
+            }
+        ],
     )
 
     done, said = drop_rule(contract, root, rule=old, why="the agent no longer refunds")
@@ -5830,7 +6535,9 @@ def test_a_cited_rule_drop_is_refused_only_for_cases_that_lose_their_ground(tmp_
     assert cases_citing_rules_gone(root, load_scenarios(root), contract) == []
 
 
-def test_a_cited_rule_drop_refused_again_and_again_is_counted_like_every_refusal(tmp_path):
+def test_a_cited_rule_drop_refused_again_and_again_is_counted_like_every_refusal(
+    tmp_path,
+):
     import asyncio
 
     from fi.alk.harness.scenario_tools import scenario_tools
@@ -5860,13 +6567,27 @@ def test_a_rule_source_is_a_file_and_its_line_together(tmp_path):
     from fi.alk.harness.amend import add_rule
 
     root, contract = _cited_suite(tmp_path)
-    done, said = add_rule(contract, root, rule="Never sell gift cards.", why="asked", source_file="knowledge/p.md")
+    done, said = add_rule(
+        contract,
+        root,
+        rule="Never sell gift cards.",
+        why="asked",
+        source_file="knowledge/p.md",
+    )
     assert not done and "give both, or neither" in said
     done, said = add_rule(
-        contract, root, rule="Never sell gift cards.", why="asked", source_file="knowledge/p.md",
+        contract,
+        root,
+        rule="Never sell gift cards.",
+        why="asked",
+        source_file="knowledge/p.md",
         source_quote="Gift cards are never sold.",
     )
-    assert done and contract.rule_source("Never sell gift cards.").quote == "Gift cards are never sold."
+    assert (
+        done
+        and contract.rule_source("Never sell gift cards.").quote
+        == "Gift cards are never sold."
+    )
 
 
 def test_a_listed_heading_left_unedited_stays_open_until_edited_or_kept(tmp_path):
@@ -5877,8 +6598,13 @@ def test_a_listed_heading_left_unedited_stays_open_until_edited_or_kept(tmp_path
     from fi.alk.harness.scenario_tools import load_scenarios, scenario_tools
 
     root, contract = _cited_suite(tmp_path)
-    old, new = "Refund only within 30 days of delivery.", "Refund only within 14 days of delivery."
-    done, said = add_rule(contract, root, rule=new, why="window is 14 days", replaces=rule_id(old))
+    old, new = (
+        "Refund only within 30 days of delivery.",
+        "Refund only within 14 days of delivery.",
+    )
+    done, said = add_rule(
+        contract, root, rule=new, why="window is 14 days", replaces=rule_id(old)
+    )
     assert done and "`use_case` is its group's heading" in said
     key = _key(root, "adds-a-big-mac")
     assert "use_case" in review_still_open(root, load_scenarios(root))[key]
@@ -5889,7 +6615,9 @@ def test_a_listed_heading_left_unedited_stays_open_until_edited_or_kept(tmp_path
     still = review_still_open(root, load_scenarios(root))[key]
     assert "use_case" in still
     # Kept explicitly: the heading is right as it reads.
-    said = asyncio.run(tools["edit_scenario"]({"scenario_key": key, "reviewed": ["use_case"]}))["content"][0]["text"]
+    said = asyncio.run(
+        tools["edit_scenario"]({"scenario_key": key, "reviewed": ["use_case"]})
+    )["content"][0]["text"]
     assert "Kept as reviewed: use_case" in said
     assert "use_case" not in review_still_open(root, load_scenarios(root)).get(key, [])
     # Every other listed text closes the same way; then nothing is open.
@@ -5897,12 +6625,17 @@ def test_a_listed_heading_left_unedited_stays_open_until_edited_or_kept(tmp_path
     assert review_still_open(root, load_scenarios(root)) == {}
 
 
-def test_editing_a_listed_text_closes_it_and_the_reply_lists_what_is_open(tmp_path, monkeypatch):
+def test_editing_a_listed_text_closes_it_and_the_reply_lists_what_is_open(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.amend import _open_review, review_still_open
     from fi.alk.harness.scenario import Scenario
 
     case = Scenario(
-        name="refund_late", scenario_key="refund_late", use_case="Refund within the 30-day window", tests="the 30-day window"
+        name="refund_late",
+        scenario_key="refund_late",
+        use_case="Refund within the 30-day window",
+        tests="the 30-day window",
     )
     _open_review(tmp_path, [case])
     assert review_still_open(tmp_path, [case]) == {"refund_late": ["tests", "use_case"]}
@@ -5915,20 +6648,32 @@ def test_editing_a_listed_text_closes_it_and_the_reply_lists_what_is_open(tmp_pa
     runtime._mint_published()
     runtime.conversation = EditingConversation(tmp_path, writes=False)
     _turn(runtime, {"content": "change the window to 14 days"})
-    assert "Still to review against the rule that changed (neither edited nor kept since): refund_late: tests." in (
-        _reply(client)
+    assert (
+        "Still to review against the rule that changed (neither edited nor kept since): refund_late: tests."
+        in (_reply(client))
     )
 
 
-def test_a_rule_source_quote_longer_than_a_line_is_refused_before_anything_changes(tmp_path):
+def test_a_rule_source_quote_longer_than_a_line_is_refused_before_anything_changes(
+    tmp_path,
+):
     from fi.alk.harness.amend import add_rule
 
     root, contract = _cited_suite(tmp_path)
     before = list(contract.hard_constraints)
     done, said = add_rule(
-        contract, root, rule="Never sell gift cards.", why="asked", source_file="knowledge/p.md", source_quote="x" * 501
+        contract,
+        root,
+        rule="Never sell gift cards.",
+        why="asked",
+        source_file="knowledge/p.md",
+        source_quote="x" * 501,
     )
-    assert not done and "at most 500 characters" in said and contract.hard_constraints == before
+    assert (
+        not done
+        and "at most 500 characters" in said
+        and contract.hard_constraints == before
+    )
 
 
 def test_a_contract_with_no_rule_sources_saves_as_before():
@@ -5937,12 +6682,17 @@ def test_a_contract_with_no_rule_sources_saves_as_before():
     assert "rule_sources" not in AgentContract(agent="shop").model_dump()
 
 
-def test_a_rule_added_with_no_replaces_is_never_linked_to_one_that_reads_alike(tmp_path):
+def test_a_rule_added_with_no_replaces_is_never_linked_to_one_that_reads_alike(
+    tmp_path,
+):
     from fi.alk.harness.amend import add_rule, begin_turn, drop_rule
     from fi.alk.harness.contract import rule_id
 
     root, contract = _cited_suite(tmp_path)
-    old, new = "Refund only within 30 days of delivery.", "Refund only within 20 days of delivery."
+    old, new = (
+        "Refund only within 30 days of delivery.",
+        "Refund only within 20 days of delivery.",
+    )
     drop_rule(contract, root, rule=old, why="gone", orphan=True)
     # A later message: the drop is not this message's rewrite.
     begin_turn(root)
@@ -5954,7 +6704,13 @@ def test_a_rule_added_with_no_replaces_is_never_linked_to_one_that_reads_alike(t
     # The reply names the removal nothing replaces, so a rewrite made as remove and add can still be declared.
     assert f"{rule_id(old)}: {old}" in said and "replaces" in said
 
-    done, said = add_rule(contract, root, rule=new, why="it rewords the 30-day rule", replaces=rule_id(old))
+    done, said = add_rule(
+        contract,
+        root,
+        rule=new,
+        why="it rewords the 30-day rule",
+        replaces=rule_id(old),
+    )
 
     assert done, said
     assert contract.hard_constraints.count(new) == 1
@@ -5971,7 +6727,11 @@ def test_an_existing_rule_with_no_removal_to_link_is_still_refused(tmp_path):
 
     root, contract = _cited_suite(tmp_path)
     done, said = add_rule(
-        contract, root, rule="Never sell more than 130 items.", why="x", replaces="Refund only within 7 days."
+        contract,
+        root,
+        rule="Never sell more than 130 items.",
+        why="x",
+        replaces="Refund only within 7 days.",
     )
     assert not done and contract.amendment_records == []
 
@@ -5982,11 +6742,20 @@ def test_replacing_a_rule_that_is_not_there_changes_nothing(tmp_path):
     root, contract = _cited_suite(tmp_path)
     before = (root / "contract.json").read_bytes()
 
-    done, said = add_rule(contract, root, rule="Refund within 7 days.", why="x", replaces="Refund within 30 days")
+    done, said = add_rule(
+        contract,
+        root,
+        rule="Refund within 7 days.",
+        why="x",
+        replaces="Refund within 30 days",
+    )
 
     assert not done and "no rule" in said and "rule-" in said
     assert (root / "contract.json").read_bytes() == before
-    assert contract.hard_constraints == ["Refund only within 30 days of delivery.", "Never sell more than 130 items."]
+    assert contract.hard_constraints == [
+        "Refund only within 30 days of delivery.",
+        "Never sell more than 130 items.",
+    ]
 
 
 def test_correcting_a_tool_lists_the_cases_that_call_it(tmp_path):
@@ -5996,12 +6765,23 @@ def test_correcting_a_tool_lists_the_cases_that_call_it(tmp_path):
     from fi.alk.harness.scenario_tools import load_scenarios
 
     tool = load_scenarios(root)[0].solution[-1].tool
-    done, said = fix_tool(contract, root, tool_name=tool, why="read wrong", description="Adds one item to the cart.")
+    done, said = fix_tool(
+        contract,
+        root,
+        tool_name=tool,
+        why="read wrong",
+        description="Adds one item to the cart.",
+    )
 
     assert done, said
     assert "adds-a-big-mac" in said and "adds-one-big-mac" in said
     assert contract.amendment_records[-1].model_dump() == {
-        "kind": "tool", "key": tool, "action": "changed", "previous": "", "replaced_by": "", "text": ""
+        "kind": "tool",
+        "key": tool,
+        "action": "changed",
+        "previous": "",
+        "replaced_by": "",
+        "text": "",
     }
 
 
@@ -6010,7 +6790,9 @@ def test_a_contract_with_no_amendment_records_saves_the_same_bytes(tmp_path):
 
     root, contract = _cited_suite(tmp_path)
     write_contract(contract, root)
-    assert "amendment_records" not in json.loads((root / "contract.json").read_text(encoding="utf-8"))
+    assert "amendment_records" not in json.loads(
+        (root / "contract.json").read_text(encoding="utf-8")
+    )
 
 
 def test_dropping_a_case_names_the_key_that_restores_it(tmp_path):
@@ -6024,7 +6806,9 @@ def test_dropping_a_case_names_the_key_that_restores_it(tmp_path):
     server = builder.suite_server(root, kept)
     drop = next(one for one in server.tools if one.name == "drop_scenarios")
 
-    said = asyncio.run(drop.handler({"names": ["adds-a-big-mac"]}))["content"][0]["text"]
+    said = asyncio.run(drop.handler({"names": ["adds-a-big-mac"]}))["content"][0][
+        "text"
+    ]
     assert f"adds-a-big-mac (scenario_key {key})" in said
     assert 'restored_from {"key": its scenario_key}: it takes that key back' in said
 
@@ -6033,12 +6817,27 @@ def test_finding_removed_cases_asks_the_platform_for_them(tmp_path, monkeypatch)
     class RemovedClient(BuilderClient):
         async def scenarios(self, query):
             self.queries.append(query)
-            return {"rows": [{"scenario_key": "refund-late", "name": "refund_late", "suite_version": "v-3",
-                              "content": {"name": "refund_late", "instruction": "Ask for a refund."}}]}
+            return {
+                "rows": [
+                    {
+                        "scenario_key": "refund-late",
+                        "name": "refund_late",
+                        "suite_version": "v-3",
+                        "content": {
+                            "name": "refund_late",
+                            "instruction": "Ask for a refund.",
+                        },
+                    }
+                ]
+            }
 
     client = RemovedClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    spec = next(spec for spec in runtime._builder_platform_server().tools if spec.name == "find_scenarios")
+    spec = next(
+        spec
+        for spec in runtime._builder_platform_server().tools
+        if spec.name == "find_scenarios"
+    )
 
     asyncio.run(spec.handler({"removed": True, "search": "refund"}))
 
@@ -6050,7 +6849,9 @@ def test_finding_removed_cases_asks_the_platform_for_them(tmp_path, monkeypatch)
     from fi.alk.harness.scenario_tools import REMOVED_CASES
 
     kept = json.loads((tmp_path / REMOVED_CASES).read_text(encoding="utf-8"))
-    assert kept == {"refund-late": {"name": "refund_late", "instruction": "Ask for a refund."}}
+    assert kept == {
+        "refund-late": {"name": "refund_late", "instruction": "Ask for a refund."}
+    }
 
 
 def _drop_30():
@@ -6058,12 +6859,20 @@ def _drop_30():
 
 
 def _add_20():
-    return {"rule": "Refund only within 20 days.", "why": "policy changed", "replaces": "Refund only within 30 days."}
+    return {
+        "rule": "Refund only within 20 days.",
+        "why": "policy changed",
+        "replaces": "Refund only within 30 days.",
+    }
 
 
-def test_a_plan_is_confirmed_once_and_its_exact_calls_then_run_without_asking(tmp_path, monkeypatch):
+def test_a_plan_is_confirmed_once_and_its_exact_calls_then_run_without_asking(
+    tmp_path, monkeypatch
+):
     questions = []
-    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+    runtime, guarded, ran, offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda asked: "No"
+    )
 
     async def ask(tool, payload, context):
         questions.append(payload)
@@ -6071,14 +6880,23 @@ def test_a_plan_is_confirmed_once_and_its_exact_calls_then_run_without_asking(tm
 
     runtime._ask = ask
     runtime._turn_message_id = "m1"
-    plan = [{"tool": "drop_rule", "arguments": _drop_30()}, {"tool": "add_rule", "arguments": _add_20()}]
+    plan = [
+        {"tool": "drop_rule", "arguments": _drop_30()},
+        {"tool": "add_rule", "arguments": _add_20()},
+    ]
     said = asyncio.run(runtime._confirm_plan(plan))
     assert not said.get("is_error"), said
     # One question; each change shown as the call it is, from its own arguments, never the model's summary.
     [question] = questions
     assert question["question"].startswith("Apply these 2 changes?")
-    assert "1. drop_rule (rule: Refund only within 30 days.; why: policy changed)" in question["question"]
-    assert question["options"] == ["Yes, apply these 2 changes", "No"] and question["options_only"] is True
+    assert (
+        "1. drop_rule (rule: Refund only within 30 days.; why: policy changed)"
+        in question["question"]
+    )
+    assert (
+        question["options"] == ["Yes, apply these 2 changes", "No"]
+        and question["options_only"] is True
+    )
 
     # The listed calls run unasked, arguments in any order.
     asyncio.run(guarded("drop_rule")(dict(reversed(list(_drop_30().items())))))
@@ -6091,7 +6909,9 @@ def test_a_plan_is_confirmed_once_and_its_exact_calls_then_run_without_asking(tm
 
 def test_a_plan_says_outright_which_calls_add_a_new_scenario(tmp_path, monkeypatch):
     questions = []
-    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+    runtime, guarded, ran, offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda asked: "No"
+    )
 
     async def ask(tool, payload, context):
         questions.append(payload)
@@ -6102,69 +6922,124 @@ def test_a_plan_says_outright_which_calls_add_a_new_scenario(tmp_path, monkeypat
     from types import SimpleNamespace
 
     runtime.conversation.stage = SimpleNamespace(
-        kept=[SimpleNamespace(scenario_key="late-refund", name="late_refund"), SimpleNamespace(scenario_key="k2", name="by_name")]
+        kept=[
+            SimpleNamespace(scenario_key="late-refund", name="late_refund"),
+            SimpleNamespace(scenario_key="k2", name="by_name"),
+        ]
     )
-    edit = {"tool": "submit_scenario", "arguments": {"name": "late_refund", "scenario_key": "late-refund"}}
+    edit = {
+        "tool": "submit_scenario",
+        "arguments": {"name": "late_refund", "scenario_key": "late-refund"},
+    }
     by_name = {"tool": "submit_scenario", "arguments": {"name": "by_name"}}
     add = {"tool": "submit_scenario", "arguments": {"name": "late_refund_21_days"}}
-    asyncio.run(runtime._confirm_plan([{"tool": "add_rule", "arguments": _add_20()}, edit, by_name, add]))
+    asyncio.run(
+        runtime._confirm_plan(
+            [{"tool": "add_rule", "arguments": _add_20()}, edit, by_name, add]
+        )
+    )
 
     [question] = questions
-    assert question["question"].startswith("Apply these 4 changes? 1 of them adds a new scenario.")
-    assert "\n4. NEW SCENARIO: submit_scenario (name: late_refund_21_days)" in question["question"]
+    assert question["question"].startswith(
+        "Apply these 4 changes? 1 of them adds a new scenario."
+    )
+    assert (
+        "\n4. NEW SCENARIO: submit_scenario (name: late_refund_21_days)"
+        in question["question"]
+    )
     # A submission matching a kept case by key, or by name with no key, changes that case.
-    assert "\n2. submit_scenario" in question["question"] and "\n3. submit_scenario (name: by_name)" in question["question"]
+    assert (
+        "\n2. submit_scenario" in question["question"]
+        and "\n3. submit_scenario (name: by_name)" in question["question"]
+    )
 
 
 def test_a_plan_shows_a_long_argument_cut_short_and_still_approves_the_whole_call():
     from fi.alk.harness.hosted_chat_entrypoint import _SHOWN_PER_ARGUMENT, _call_line
 
-    payload = {"scenarios": [{"name": f"case-{n}", "instruction": "x" * 80} for n in range(40)]}
+    payload = {
+        "scenarios": [{"name": f"case-{n}", "instruction": "x" * 80} for n in range(40)]
+    }
     line = _call_line("save_changes", {"changes": payload, "why": "tidy"})
 
-    assert len(line) < 3 * _SHOWN_PER_ARGUMENT and "more characters)" in line and "why: tidy" in line
+    assert (
+        len(line) < 3 * _SHOWN_PER_ARGUMENT
+        and "more characters)" in line
+        and "why: tidy" in line
+    )
 
 
-def test_a_listed_tool_called_with_other_arguments_is_asked_about(tmp_path, monkeypatch):
+def test_a_listed_tool_called_with_other_arguments_is_asked_about(
+    tmp_path, monkeypatch
+):
     """A plan approves drop_rule on rule A, never drop_rule on rule B."""
     asked = []
-    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda n: "No")
+    runtime, guarded, ran, offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda n: "No"
+    )
 
     async def yes_to_plan(tool, payload, context):
         asked.append(tool)
-        return {"content": [{"type": "text", "text": payload["options"][0] if tool == "confirm_plan" else "No"}]}
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": payload["options"][0] if tool == "confirm_plan" else "No",
+                }
+            ]
+        }
 
     runtime._ask = yes_to_plan
     runtime._turn_message_id = "m1"
     asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "arguments": _drop_30()}]))
 
-    asyncio.run(guarded("drop_rule")({"rule": "Never sell more than 130 items.", "why": "policy changed"}))
+    asyncio.run(
+        guarded("drop_rule")(
+            {"rule": "Never sell more than 130 items.", "why": "policy changed"}
+        )
+    )
 
     assert asked == ["confirm_plan", "drop_rule"] and ran == []
 
 
 def test_a_plan_without_exact_arguments_is_not_offered(tmp_path, monkeypatch):
-    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda n: "Yes, apply this change")
+    runtime, guarded, ran, offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda n: "Yes, apply this change"
+    )
     runtime._turn_message_id = "m1"
 
-    said = asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "what": "Remove the 30-day rule"}]))
+    said = asyncio.run(
+        runtime._confirm_plan([{"tool": "drop_rule", "what": "Remove the 30-day rule"}])
+    )
 
-    assert said["is_error"] and "exact arguments" in said["content"][0]["text"] and offered == []
+    assert (
+        said["is_error"]
+        and "exact arguments" in said["content"][0]["text"]
+        and offered == []
+    )
 
 
 def test_a_plan_the_person_turns_down_makes_no_change(tmp_path, monkeypatch):
-    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+    runtime, guarded, ran, offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda asked: "No"
+    )
     runtime._turn_message_id = "m1"
 
-    said = asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "arguments": _drop_30()}]))
+    said = asyncio.run(
+        runtime._confirm_plan([{"tool": "drop_rule", "arguments": _drop_30()}])
+    )
 
     assert said["is_error"] and "did not approve" in said["content"][0]["text"]
     asyncio.run(guarded("drop_rule")(_drop_30()))
     assert ran == [] and len(offered) == 2
 
 
-def test_a_plan_approved_for_one_message_is_not_used_for_the_next(tmp_path, monkeypatch):
-    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+def test_a_plan_approved_for_one_message_is_not_used_for_the_next(
+    tmp_path, monkeypatch
+):
+    runtime, guarded, ran, offered = _guarded_refund_changes(
+        tmp_path, monkeypatch, lambda asked: "No"
+    )
 
     async def yes(tool, payload, context):
         return {"content": [{"type": "text", "text": payload["options"][0]}]}
@@ -6199,10 +7074,14 @@ def test_after_saved_never_runs_legacy_v1_session_export(tmp_path, monkeypatch, 
         expected_manifest = json.dumps({"schema_version": schema})
         (bundle / "manifest.json").write_text(expected_manifest, encoding="utf-8")
     (tmp_path / "generic-harness").mkdir()
-    (tmp_path / "generic-harness" / "source-model.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "generic-harness" / "source-model.json").write_text(
+        "{}", encoding="utf-8"
+    )
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
     calls = []
-    monkeypatch.setattr("fi.alk.harness.cli.after_world", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        "fi.alk.harness.cli.after_world", lambda *args: calls.append(args)
+    )
 
     runtime._after_saved()
 
@@ -6210,7 +7089,9 @@ def test_after_saved_never_runs_legacy_v1_session_export(tmp_path, monkeypatch, 
     if expected_manifest is None:
         assert not bundle.exists()
     else:
-        assert (bundle / "manifest.json").read_text(encoding="utf-8") == expected_manifest
+        assert (bundle / "manifest.json").read_text(
+            encoding="utf-8"
+        ) == expected_manifest
 
 
 def test_carry_on_survives_after_saved_error(tmp_path, monkeypatch):
@@ -6219,7 +7100,10 @@ def test_carry_on_survives_after_saved_error(tmp_path, monkeypatch):
     from fi.alk.harness.bundle import BundleError
 
     client = BuilderClient()
-    client.turn_context = {**client.capabilities.turn_context, "capabilities": {"control_only": True}}
+    client.turn_context = {
+        **client.capabilities.turn_context,
+        "capabilities": {"control_only": True},
+    }
     runtime = _runtime(tmp_path, client, monkeypatch)
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
 
@@ -6275,7 +7159,10 @@ def test_finish_build_does_not_block_event_loop(tmp_path, monkeypatch):
     class LiveBuildClient(BuilderClient):
         def __init__(self):
             super().__init__()
-            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+            self.turn_context = {
+                **self.capabilities.turn_context,
+                "capabilities": {"control_only": True},
+            }
 
         async def overview(self):
             return {}
@@ -6296,7 +7183,11 @@ def test_finish_build_does_not_block_event_loop(tmp_path, monkeypatch):
         job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
     )
     stage = asyncio.run(runtime._open_builder())
-    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    finish = next(
+        one
+        for one in stage.spec.servers["platform"].tools
+        if one.name == "finish_build"
+    )
     kept = [SimpleNamespace(name="case-0", scenario_key="case-0")]
     record_proof(
         workspace,
@@ -6374,7 +7265,9 @@ def test_prove_scenarios_does_not_block_event_loop(tmp_path, monkeypatch):
     server = builder.suite_server(root, load_scenarios(root))
     prove_tool = next(one for one in server.tools if one.name == "prove_scenarios")
 
-    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["adds-a-big-mac"]}))
+    said, ticks = _run_with_heartbeat(
+        lambda: prove_tool.handler({"names": ["adds-a-big-mac"]})
+    )
     assert "adds-a-big-mac: holds" in said["content"][0]["text"]
     assert seen_tids and seen_tids[0] != main_tid
     assert ticks >= 3
@@ -6391,6 +7284,16 @@ def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
     contract = builder.contract_of(root)
     assert contract is not None
     server, _kept = scenario_tools.scenario_tools(contract, root, root, wanted=5)
+    tools = {one.name: one.handler for one in server.tools}
+    asyncio.run(
+        tools["aim_for"](
+            {
+                "count": 5,
+                "axes": {axis: ["plain"] for axis in scenario_tools.CANONICAL_AXES},
+            }
+        )
+    )
+    asyncio.run(tools["suite_progress"]({}))
     submit = next(one for one in server.tools if one.name == "submit_scenario")
 
     main_tid = threading.get_ident()
@@ -6404,7 +7307,9 @@ def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
 
     payload = {
-        "name": "case-0",
+        "name": "case-new",
+        "deal": "d1",
+        "coverage": {axis: "plain" for axis in scenario_tools.CANONICAL_AXES},
         "kind": "happy_path",
         "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
         "opening": "Hi, can I get a Big Mac?",
@@ -6429,7 +7334,10 @@ def _live_build_runtime(tmp_path, monkeypatch, *, client_cls=None, scenario_coun
     class LiveBuildClient(BuilderClient):
         def __init__(self):
             super().__init__()
-            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+            self.turn_context = {
+                **self.capabilities.turn_context,
+                "capabilities": {"control_only": True},
+            }
 
         async def overview(self):
             return {}
@@ -6473,7 +7381,11 @@ def test_finish_build_emits_per_scenario_progress_events(tmp_path, monkeypatch):
     stage = asyncio.run(runtime._open_builder())
     assert stage.tool_progress_at is not None
     assert stage.tool_progress_at() == 0.0
-    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    finish = next(
+        one
+        for one in stage.spec.servers["platform"].tools
+        if one.name == "finish_build"
+    )
 
     main_tid = threading.get_ident()
     seen_tids: list[int] = []
@@ -6515,7 +7427,10 @@ def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
         def __init__(self):
             super().__init__()
             self.emit_attempts = 0
-            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+            self.turn_context = {
+                **self.capabilities.turn_context,
+                "capabilities": {"control_only": True},
+            }
 
         async def overview(self):
             return {}
@@ -6530,12 +7445,18 @@ def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
         tmp_path, monkeypatch, client_cls=FailingEmitClient, scenario_count=2
     )
     stage = asyncio.run(runtime._open_builder())
-    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    finish = next(
+        one
+        for one in stage.spec.servers["platform"].tools
+        if one.name == "finish_build"
+    )
 
     monkeypatch.setattr(
         prove_mod,
         "prove",
-        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+        lambda *args, **kwargs: Proof(
+            ready=True, solvable=True, vacuous=False, assumed=[], controls=[]
+        ),
     )
 
     said = asyncio.run(finish.handler({}))
@@ -6556,7 +7477,9 @@ def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
     monkeypatch.setattr(
         prove_mod,
         "prove",
-        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+        lambda *args, **kwargs: Proof(
+            ready=True, solvable=True, vacuous=False, assumed=[], controls=[]
+        ),
     )
 
     def broken_progress(_message: str) -> None:
@@ -6573,7 +7496,9 @@ def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
     assert problems == []
 
 
-def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(
+    tmp_path, monkeypatch
+):
     import time
 
     from fi.alk.harness import prove as prove_mod
@@ -6583,7 +7508,9 @@ def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(t
     stage = asyncio.run(runtime._open_builder())
     assert stage.tool_progress_at is not None
     assert stage.tool_progress_at() == 0.0
-    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+    check = next(
+        one for one in stage.spec.servers["suite"].tools if one.name == "check_health"
+    )
 
     emitted_during_prove: list[int] = []
 
@@ -6613,7 +7540,9 @@ def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(t
     assert [ev["message"] for ev in progress_events] == expected
 
 
-def test_suite_health_prove_uses_context_progress_reporter_without_explicit_arg(tmp_path, monkeypatch):
+def test_suite_health_prove_uses_context_progress_reporter_without_explicit_arg(
+    tmp_path, monkeypatch
+):
     from test_nudge_turn import _suite
 
     from fi.alk.harness import prove as prove_mod
@@ -6627,18 +7556,24 @@ def test_suite_health_prove_uses_context_progress_reporter_without_explicit_arg(
     monkeypatch.setattr(
         prove_mod,
         "prove",
-        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+        lambda *args, **kwargs: Proof(
+            ready=True, solvable=True, vacuous=False, assumed=[], controls=[]
+        ),
     )
 
     seen: list[str] = []
     with progress_scope(seen.append):
-        problems = builder.suite_health(contract, workspace, kept, prove_all=True, sealed=False)
+        problems = builder.suite_health(
+            contract, workspace, kept, prove_all=True, sealed=False
+        )
 
     assert problems == []
     assert seen == ["proving 1 of 2", "proving 2 of 2"]
 
 
-def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(
+    tmp_path, monkeypatch
+):
     import time
 
     from fi.alk.harness import prove as prove_mod
@@ -6653,9 +7588,15 @@ def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(tmp_
     monkeypatch.setattr(prove_mod, "prove", slow_prove)
     stage = asyncio.run(runtime._open_builder())
     assert stage.tool_progress_at is not None
-    prove_tool = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+    prove_tool = next(
+        one
+        for one in stage.spec.servers["suite"].tools
+        if one.name == "prove_scenarios"
+    )
 
-    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["case-0", "case-1"]}))
+    said, ticks = _run_with_heartbeat(
+        lambda: prove_tool.handler({"names": ["case-0", "case-1"]})
+    )
     assert "case-0: holds" in said["content"][0]["text"]
     assert "case-1: holds" in said["content"][0]["text"]
     assert ticks >= 2
@@ -6672,7 +7613,9 @@ def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(tmp_
     assert [ev["message"] for ev in progress_events] == expected
 
 
-def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(
+    tmp_path, monkeypatch
+):
     import threading
     import time
 
@@ -6682,7 +7625,11 @@ def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(tmp_p
     runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
     stage = asyncio.run(runtime._open_builder())
     assert stage.tool_progress_at is not None
-    add_sub_goal = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+    add_sub_goal = next(
+        one
+        for one in stage.spec.servers["scenarios"].tools
+        if one.name == "add_sub_goal"
+    )
 
     main_tid = threading.get_ident()
     seen_tids: list[int] = []
@@ -6723,7 +7670,9 @@ def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(tmp_p
     assert [ev["message"] for ev in progress_events] == expected
 
 
-def test_report_update_emits_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+def test_report_update_emits_progress_and_does_not_block_event_loop(
+    tmp_path, monkeypatch
+):
     import threading
     import time
 
@@ -6739,7 +7688,11 @@ def test_report_update_emits_progress_and_does_not_block_event_loop(tmp_path, mo
     }
     stage = asyncio.run(runtime._open_builder())
     assert stage.tool_progress_at is not None
-    report = next(one for one in stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+    report = next(
+        one
+        for one in stage.spec.servers[nudge.NUDGE_SERVER].tools
+        if one.name == "report_update"
+    )
 
     main_tid = threading.get_ident()
     seen_tids: list[int] = []
@@ -6770,7 +7723,9 @@ def test_report_update_emits_progress_and_does_not_block_event_loop(tmp_path, mo
     assert [ev["message"] for ev in progress_events] == expected
 
 
-def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path, monkeypatch):
+def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(
+    tmp_path, monkeypatch
+):
     import time
 
     from fi.alk.harness import progress, scenario_tools
@@ -6778,7 +7733,23 @@ def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path,
     runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
     stage = asyncio.run(runtime._open_builder())
     assert stage.tool_progress_at is not None
-    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    main_tools = {
+        one.name: one.handler for one in stage.spec.servers["scenarios"].tools
+    }
+    asyncio.run(
+        main_tools["aim_for"](
+            {
+                "count": 2,
+                "axes": {axis: ["plain"] for axis in scenario_tools.CANONICAL_AXES},
+            }
+        )
+    )
+    asyncio.run(main_tools["suite_progress"]({}))
+    submit = next(
+        one
+        for one in stage.spec.workers["scenario_writer"].servers["scenarios"].tools
+        if one.name == "submit_scenario"
+    )
 
     orig_run_blocking = progress.run_blocking_with_progress
 
@@ -6795,7 +7766,9 @@ def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path,
     monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
 
     payload = {
-        "name": "case-0",
+        "name": "case-new",
+        "deal": "d1",
+        "coverage": {axis: "plain" for axis in scenario_tools.CANONICAL_AXES},
         "kind": "happy_path",
         "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
         "opening": "Hi, can I get a Big Mac?",
@@ -6818,7 +7791,10 @@ def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path,
         and (ev.get("payload") or {}).get("event_type") == "tool_progress"
     ]
     assert keepalive_events
-    assert all(ev["text"] == "proving scenario" and ev["message"] == "proving scenario" for ev in keepalive_events)
+    assert all(
+        ev["text"] == "proving scenario" and ev["message"] == "proving scenario"
+        for ev in keepalive_events
+    )
 
 
 def test_run_blocking_with_progress_stops_keepalives_and_raises_on_budget():
@@ -6834,7 +7810,9 @@ def test_run_blocking_with_progress_stops_keepalives_and_raises_on_budget():
         return "done"
 
     async def exercise():
-        with pytest.raises(TimeoutError, match="proving scenario exceeded its 0.1s budget"):
+        with pytest.raises(
+            TimeoutError, match="proving scenario exceeded its 0.1s budget"
+        ):
             await run_blocking_with_progress(
                 never_returns,
                 max_duration_seconds=0.1,
@@ -6924,7 +7902,9 @@ def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path):
     for idx in range(0, total, 5):
         was = dropped_by_name[f"case-{idx + 1000}"]["was"]
         assert was["name"] == f"case-{idx + 1000}"
-        assert was["instruction"] == f"Hello from scenario {idx + 1000} " + ("x" * 16000)
+        assert was["instruction"] == f"Hello from scenario {idx + 1000} " + (
+            "x" * 16000
+        )
 
     assert set(scenarios_by_name) == {f"case-{idx}" for idx in range(total)}
     for idx in range(total):
@@ -6934,7 +7914,6 @@ def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path):
 
     recovered = {one.name for one in journalled(tmp_path)}
     assert recovered == {f"case-{idx}" for idx in range(total)}
-
 
 
 def test_run_blocking_with_progress_silences_abandoned_worker_progress():
@@ -6980,7 +7959,9 @@ def test_run_blocking_with_progress_silences_abandoned_worker_progress():
         release.set()
 
 
-def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(tmp_path, monkeypatch):
+def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness import hosted_chat_entrypoint
     from fi.alk.harness.failure_file import FAILURE_FILE
 
@@ -6991,7 +7972,9 @@ def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(tmp_path, m
     async def fake_run_blocking(*args, **kwargs):
         raise TimeoutError("sealing environment exceeded its 600.0s budget")
 
-    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", fake_run_blocking)
+    monkeypatch.setattr(
+        hosted_chat_entrypoint, "run_blocking_with_progress", fake_run_blocking
+    )
 
     continued = asyncio.run(runtime._carry_on())
     assert continued is False
@@ -7000,7 +7983,8 @@ def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(tmp_path, m
     failure = json.loads(failure_path.read_text(encoding="utf-8"))
     assert failure["code"] == "environment_seal_timeout"
     chat_errors = [
-        ev for ev in client.events
+        ev
+        for ev in client.events
         if ev.get("kind") == "assistant_message"
         and (ev.get("payload") or {}).get("error") == "environment_seal_timeout"
     ]
@@ -7017,12 +8001,34 @@ def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypat
     runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
     stage = asyncio.run(runtime._open_builder())
 
-    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
-    check_health = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
-    prove_scenarios = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
-    add_sg = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
-    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
-    edit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "edit_scenario")
+    finish = next(
+        one
+        for one in stage.spec.servers["platform"].tools
+        if one.name == "finish_build"
+    )
+    check_health = next(
+        one for one in stage.spec.servers["suite"].tools if one.name == "check_health"
+    )
+    prove_scenarios = next(
+        one
+        for one in stage.spec.servers["suite"].tools
+        if one.name == "prove_scenarios"
+    )
+    add_sg = next(
+        one
+        for one in stage.spec.servers["scenarios"].tools
+        if one.name == "add_sub_goal"
+    )
+    submit = next(
+        one
+        for one in stage.spec.servers["scenarios"].tools
+        if one.name == "submit_scenario"
+    )
+    edit = next(
+        one
+        for one in stage.spec.servers["scenarios"].tools
+        if one.name == "edit_scenario"
+    )
 
     runtime._nudge = {
         "stage": nudge.SUITE,
@@ -7031,9 +8037,15 @@ def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypat
         "to_version": "2",
     }
     nudge_stage = asyncio.run(runtime._open_builder())
-    report = next(one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+    report = next(
+        one
+        for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools
+        if one.name == "report_update"
+    )
 
-    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(
+        hosted_chat_entrypoint, "run_blocking_with_progress", always_timeout
+    )
     monkeypatch.setattr(builder, "run_blocking_with_progress", always_timeout)
     monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_timeout)
     monkeypatch.setattr(nudge, "run_blocking_with_progress", always_timeout)
@@ -7072,7 +8084,9 @@ def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypat
     assert sub_res.get("is_error") is True
     assert "timed out" in sub_res["content"][0]["text"].lower()
 
-    edit_res = asyncio.run(edit.handler({"scenario_key": kept[0].scenario_key, "name": "case-renamed"}))
+    edit_res = asyncio.run(
+        edit.handler({"scenario_key": kept[0].scenario_key, "name": "case-renamed"})
+    )
     assert edit_res.get("is_error") is True
     assert "timed out" in edit_res["content"][0]["text"].lower()
 
@@ -7084,7 +8098,11 @@ def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypat
 def test_step_guard_blocks_concurrent_mutation_while_abandoned_thread_is_alive():
     import threading
 
-    from fi.alk.harness.progress import StepGuard, StepInFlightError, run_blocking_with_progress
+    from fi.alk.harness.progress import (
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
 
     guard = StepGuard("scenario admission")
     entered = threading.Event()
@@ -7139,7 +8157,9 @@ def test_step_guard_blocks_concurrent_mutation_while_abandoned_thread_is_alive()
         release.set()
 
 
-def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_alive(tmp_path, monkeypatch):
+def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_alive(
+    tmp_path, monkeypatch
+):
     import threading
 
     from fi.alk.harness import progress, scenario_tools
@@ -7157,7 +8177,11 @@ def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_ali
 
     runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
     stage = asyncio.run(runtime._open_builder())
-    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    submit = next(
+        one
+        for one in stage.spec.servers["scenarios"].tools
+        if one.name == "submit_scenario"
+    )
     kept = scenario_tools.load_scenarios(runtime.workspace)
     base_payload = kept[0].model_dump(mode="json")
     second_payload = kept[1].model_dump(mode="json")
@@ -7200,7 +8224,9 @@ def test_suite_budget_seconds_scales_with_scenario_count_and_caps_below_stage_li
     assert suite_budget_seconds(5000) < 3600.0
 
 
-def test_check_health_prove_scales_budget_past_1800_for_large_suite(tmp_path, monkeypatch):
+def test_check_health_prove_scales_budget_past_1800_for_large_suite(
+    tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.contract import AgentContract
@@ -7213,7 +8239,9 @@ def test_check_health_prove_scales_budget_past_1800_for_large_suite(tmp_path, mo
 
     monkeypatch.setattr(builder, "run_blocking_with_progress", capture_budget)
     contract = AgentContract(agent_name="demo", system_prompt_excerpt="demo")
-    large_kept = [SimpleNamespace(name=f"case-{i}", scenario_key=f"case-{i}") for i in range(100)]
+    large_kept = [
+        SimpleNamespace(name=f"case-{i}", scenario_key=f"case-{i}") for i in range(100)
+    ]
     b_server = builder.suite_server(
         tmp_path,
         large_kept,
@@ -7268,7 +8296,9 @@ def test_suite_budget_cap_derives_from_authoring_max_duration_env(monkeypatch):
     assert suite_budget_cap_seconds() == 50.0
 
 
-def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, monkeypatch):
+def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(
+    tmp_path, monkeypatch
+):
     import threading
 
     from fi.alk.harness import nudge, progress
@@ -7293,7 +8323,9 @@ def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, m
     }
     nudge_stage = asyncio.run(runtime._open_builder())
     report = next(
-        one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update"
+        one
+        for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools
+        if one.name == "report_update"
     )
 
     monkeypatch.setattr(nudge, "report_update", slow_report_update)
@@ -7324,7 +8356,9 @@ def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, m
         release.set()
 
 
-def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(tmp_path, monkeypatch):
+def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(
+    tmp_path, monkeypatch
+):
     import threading
 
     from fi.alk.harness import scenario_tools
@@ -7378,12 +8412,18 @@ def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(tmp_pa
     # Also verify a tool caller records a retryable FAILURE_FILE when StepAbandonedError hits.
     runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
     stage = asyncio.run(runtime._open_builder())
-    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    submit = next(
+        one
+        for one in stage.spec.servers["scenarios"].tools
+        if one.name == "submit_scenario"
+    )
     kept = scenario_tools.load_scenarios(runtime.workspace)
     payload = kept[0].model_dump(mode="json")
 
     async def always_abandoned(*args, **kwargs):
-        raise StepAbandonedError("Previous scenario admission is stuck and cannot be stopped; retry the build.")
+        raise StepAbandonedError(
+            "Previous scenario admission is stuck and cannot be stopped; retry the build."
+        )
 
     monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_abandoned)
     res = asyncio.run(submit.handler(dict(payload)))
@@ -7596,7 +8636,9 @@ def test_step_guard_cancelled_healthy_call_finishing_before_deadline_is_never_ab
         release.set()
 
 
-def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path, monkeypatch, capsys):
+def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(
+    tmp_path, monkeypatch, capsys
+):
     from fi.alk.harness import hosted_chat_entrypoint
     from fi.alk.harness.failure_file import FAILURE_FILE
     from fi.alk.harness.progress import StepAbandonedError
@@ -7623,9 +8665,13 @@ def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path,
     monkeypatch.setattr(client, "status", fake_status, raising=False)
 
     async def always_abandoned(*args, **kwargs):
-        raise StepAbandonedError("Previous environment seal is stuck and cannot be stopped; retry the build.")
+        raise StepAbandonedError(
+            "Previous environment seal is stuck and cannot be stopped; retry the build."
+        )
 
-    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_abandoned)
+    monkeypatch.setattr(
+        hosted_chat_entrypoint, "run_blocking_with_progress", always_abandoned
+    )
 
     asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
 
@@ -7640,10 +8686,7 @@ def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path,
     assert failure["code"] == "step_abandoned"
     assert failure["retryable"] is True
 
-    chat_errors = [
-        ev for ev in client.events
-        if ev.get("kind") == "assistant_message"
-    ]
+    chat_errors = [ev for ev in client.events if ev.get("kind") == "assistant_message"]
     assert len(chat_errors) == 1
     assert (chat_errors[0].get("payload") or {}).get("error") == "step_abandoned"
     completed = [ev for ev in client.events if ev.get("kind") == "turn_completed"]
@@ -7723,9 +8766,7 @@ def test_land_on_turn_complete_skips_save_publish_and_submit_checkpoints_until_t
     # both mid-turn submit_scenario checkpoints and publish checkpoints are skipped.
     assert client.checkpoints == 2
     assert [
-        e["payload"]["tool"]
-        for e in client.events
-        if e["kind"] == "tool_started"
+        e["payload"]["tool"] for e in client.events if e["kind"] == "tool_started"
     ] == ["submit_scenario", "submit_scenario"]
     committed = [e for e in client.events if e["kind"] == "checkpoint_committed"]
     assert len(committed) == 1
@@ -7977,4 +9018,3 @@ def test_land_on_turn_complete_failed_turn_still_stops_runtime_and_resets_flag(
     assert len(completed) == 1
     assert completed[0]["payload"]["command_message_id"] == "m-variations-fail"
     assert completed[0]["payload"]["outcome"] == "failed"
-

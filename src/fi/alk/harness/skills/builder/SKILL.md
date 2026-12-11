@@ -184,8 +184,8 @@ what the gates check. Then:
   number, place and run history, and proves it again unless only the name changed. Never drop a
   scenario and submit it again to edit or rename it: it would come back as a new one, without its
   history.
-- **Add**: `aim_for` the new total first, then write and submit each one. From ten scenarios up, call
-  `suite_progress` (which automatically deals rounds for 10+ cases remaining) and brief one `scenario_writer` per deal in
+- **Add**: `aim_for` the new total first, then write and submit each one. From one scenario up, call
+  `suite_progress` (which automatically deals rounds for 1+ cases remaining) and brief one `scenario_writer` per deal in
   one message, each with its deal (including the readable record ids when present) and the suite summary as given. When the
   person asks for a level of an axis (no background noise, only one kind of caller), pass it in `aim_for`'s
   `asked_for` so it is not held to its usual share.

@@ -2381,7 +2381,9 @@ def test_a_build_started_from_the_agents_reading_keeps_its_modality(tmp_path):
     assert load(tmp_path).modality == "chat"
     assert not any("modality" in one for one in load(tmp_path).amendments)
 
-    same, said = set_modality(contract, tmp_path, modality="chat", why="it is a chat agent")
+    same, said = set_modality(
+        contract, tmp_path, modality="chat", why="it is a chat agent"
+    )
     assert not same and "already says chat" in said
 
 
@@ -3162,20 +3164,35 @@ def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then
 
     from fi.alk.harness.folder import document_for
     from fi.alk.harness.proofs import load_proofs
-    from fi.alk.harness.scenario_tools import REMOVED_CASES, scenario_tools
+    from fi.alk.harness.scenario_tools import (
+        CANONICAL_AXES,
+        REMOVED_CASES,
+        scenario_tools,
+    )
 
     root, contract, _catalogue = _built_environment(tmp_path)
     first, kept = scenario_tools(contract, root, root, wanted=4)
     tools = {one.name: one.handler for one in first.tools}
-    assert not asyncio.run(tools["submit_scenario"](_delta())).get("is_error")
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    asyncio.run(
+        tools["aim_for"](
+            {"count": 4, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+        )
+    )
+    asyncio.run(tools["suite_progress"]({}))
     assert not asyncio.run(
-        tools["submit_scenario"](_delta(name="adds-two-big-macs"))
+        tools["submit_scenario"](_delta(deal="d1", coverage=plain))
+    ).get("is_error")
+    assert not asyncio.run(
+        tools["submit_scenario"](
+            _delta(name="adds-two-big-macs", deal="d1", coverage=plain)
+        )
     ).get("is_error")
     key, content = kept[0].scenario_key, document_for(kept[0])
     assert key in load_proofs(root)
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
-        "is_error"
-    )
+    assert not asyncio.run(
+        tools["drop_scenario"]({"name": "adds-a-big-mac", "deal": "d1"})
+    ).get("is_error")
     assert key not in load_proofs(root)
     assert not (root / REMOVED_CASES).exists()
 
@@ -3196,7 +3213,13 @@ def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then
         contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
     )
     tools = {one.name: one.handler for one in chat.tools}
-    said = asyncio.run(tools["submit_scenario"](_delta()))
+    asyncio.run(
+        tools["aim_for"](
+            {"count": 4, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+        )
+    )
+    asyncio.run(tools["suite_progress"]({}))
+    said = asyncio.run(tools["submit_scenario"](_delta(deal="d1", coverage=plain)))
     assert (
         said.get("is_error")
         and asked == [key]
@@ -3208,7 +3231,12 @@ def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then
     )
     restored = asyncio.run(
         tools["submit_scenario"](
-            _delta(scenario_key=key, restored_from={"key": key, "suite_version": "v7"})
+            _delta(
+                scenario_key=key,
+                deal="d1",
+                coverage=plain,
+                restored_from={"key": key, "suite_version": "v7"},
+            )
         )
     )
     assert not restored.get("is_error"), restored
@@ -3225,17 +3253,35 @@ def test_a_case_removed_in_another_session_is_still_read_from_the_platform_and_r
 
     from fi.alk.harness.folder import document_for
     from fi.alk.harness.scenario import used_keys
-    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 
     root, contract, _catalogue = _built_environment(tmp_path)
     first, kept = scenario_tools(contract, root, root, wanted=4)
     tools = {one.name: one.handler for one in first.tools}
-    asyncio.run(tools["submit_scenario"](_delta()))
-    asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
-    key, content = kept[0].scenario_key, document_for(kept[0])
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
-        "is_error"
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    alt = {**plain, "disposition": "hurried"}
+    asyncio.run(
+        tools["aim_for"](
+            {
+                "count": 4,
+                "axes": {
+                    **{axis: ["plain"] for axis in CANONICAL_AXES},
+                    "disposition": ["plain", "hurried"],
+                },
+            }
+        )
     )
+    asyncio.run(tools["suite_progress"]({}))
+    asyncio.run(tools["submit_scenario"](_delta(deal="d1", coverage=plain)))
+    asyncio.run(
+        tools["submit_scenario"](
+            _delta(name="adds-two-big-macs", deal="d1", coverage=alt)
+        )
+    )
+    key, content = kept[0].scenario_key, document_for(kept[0])
+    assert not asyncio.run(
+        tools["drop_scenario"]({"name": "adds-a-big-mac", "deal": "d1"})
+    ).get("is_error")
     # A new session: it has seen none of the keys the environment gave before.
     used_keys(root).clear()
 
@@ -3256,9 +3302,14 @@ def test_a_case_removed_in_another_session_is_still_read_from_the_platform_and_r
     chat, kept = scenario_tools(
         contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
     )
-    said = asyncio.run(
-        {one.name: one.handler for one in chat.tools}["submit_scenario"](_delta())
+    chat_tools = {one.name: one.handler for one in chat.tools}
+    asyncio.run(
+        chat_tools["aim_for"](
+            {"count": 4, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+        )
     )
+    asyncio.run(chat_tools["suite_progress"]({}))
+    said = asyncio.run(chat_tools["submit_scenario"](_delta(deal="d1", coverage=plain)))
     assert (
         said.get("is_error")
         and f'restored_from {{"key": "{key}"}} and as_it_was true'
@@ -3272,25 +3323,47 @@ def test_restore_as_it_was_brings_back_the_last_saved_revision_not_a_copy(tmp_pa
     import asyncio
 
     from fi.alk.harness.folder import document_for
-    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 
     root, contract, _catalogue = _built_environment(tmp_path)
     first, kept = scenario_tools(contract, root, root, wanted=4)
     tools = {one.name: one.handler for one in first.tools}
-    asyncio.run(tools["submit_scenario"](_delta()))
-    asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    alt = {**plain, "disposition": "hurried"}
+    asyncio.run(
+        tools["aim_for"](
+            {
+                "count": 4,
+                "axes": {
+                    **{axis: ["plain"] for axis in CANONICAL_AXES},
+                    "disposition": ["plain", "hurried"],
+                },
+            }
+        )
+    )
+    asyncio.run(tools["suite_progress"]({}))
+    asyncio.run(tools["submit_scenario"](_delta(deal="d1", coverage=plain)))
+    asyncio.run(
+        tools["submit_scenario"](
+            _delta(name="adds-two-big-macs", deal="d1", coverage=alt)
+        )
+    )
     key = kept[0].scenario_key
     revision_one = document_for(kept[0])
     assert not asyncio.run(
         tools["edit_scenario"](
-            {"scenario_key": key, "instruction": "Order one Big Mac, no pickles."}
+            {
+                "scenario_key": key,
+                "deal": "d1",
+                "instruction": "Order one Big Mac, no pickles.",
+            }
         )
     ).get("is_error")
     revision_two = document_for(next(one for one in kept if one.scenario_key == key))
     assert revision_two["instruction"] != revision_one["instruction"]
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
-        "is_error"
-    )
+    assert not asyncio.run(
+        tools["drop_scenario"]({"name": "adds-a-big-mac", "deal": "d1"})
+    ).get("is_error")
 
     async def platform(wanted):
         return [
@@ -3394,17 +3467,35 @@ def test_a_removed_case_the_platform_cannot_read_falls_back_to_a_new_key_and_a_n
 ):
     import asyncio
 
-    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 
     root, contract, _catalogue = _built_environment(tmp_path)
     first, kept = scenario_tools(contract, root, root, wanted=4)
     tools = {one.name: one.handler for one in first.tools}
-    asyncio.run(tools["submit_scenario"](_delta()))
-    asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
-    key = kept[0].scenario_key
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
-        "is_error"
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    alt = {**plain, "disposition": "hurried"}
+    asyncio.run(
+        tools["aim_for"](
+            {
+                "count": 4,
+                "axes": {
+                    **{axis: ["plain"] for axis in CANONICAL_AXES},
+                    "disposition": ["plain", "hurried"],
+                },
+            }
+        )
     )
+    asyncio.run(tools["suite_progress"]({}))
+    asyncio.run(tools["submit_scenario"](_delta(deal="d1", coverage=plain)))
+    asyncio.run(
+        tools["submit_scenario"](
+            _delta(name="adds-two-big-macs", deal="d1", coverage=alt)
+        )
+    )
+    key = kept[0].scenario_key
+    assert not asyncio.run(
+        tools["drop_scenario"]({"name": "adds-a-big-mac", "deal": "d1"})
+    ).get("is_error")
 
     async def unreachable(wanted):
         raise ConnectionError("platform down")
@@ -3412,9 +3503,14 @@ def test_a_removed_case_the_platform_cannot_read_falls_back_to_a_new_key_and_a_n
     chat, kept = scenario_tools(
         contract, root, root, wanted=4, can_grow=True, removed_lookup=unreachable
     )
-    said = asyncio.run(
-        {one.name: one.handler for one in chat.tools}["submit_scenario"](_delta())
+    chat_tools = {one.name: one.handler for one in chat.tools}
+    asyncio.run(
+        chat_tools["aim_for"](
+            {"count": 4, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+        )
     )
+    asyncio.run(chat_tools["suite_progress"]({}))
+    said = asyncio.run(chat_tools["submit_scenario"](_delta(deal="d1", coverage=plain)))
     assert not said.get("is_error"), said
     assert (
         key not in [one.scenario_key for one in kept]
@@ -3436,7 +3532,9 @@ def test_suite_progress_in_a_chat_calls_its_counts_the_proofs_made_here(tmp_path
         contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
     )
     said = asyncio.run(
-        {one.name: one.handler for one in chat.tools}["suite_progress"]({})
+        {one.name: one.handler for one in chat.tools}["suite_progress"](
+            {"end_round": True}
+        )
     )["content"][0]["text"]
     assert (
         "Proofs made here (the tab's states may differ" in said
@@ -3444,7 +3542,9 @@ def test_suite_progress_in_a_chat_calls_its_counts_the_proofs_made_here(tmp_path
     )
     build, _kept = scenario_tools(contract, root, root, wanted=4)
     said = asyncio.run(
-        {one.name: one.handler for one in build.tools}["suite_progress"]({})
+        {one.name: one.handler for one in build.tools}["suite_progress"](
+            {"end_round": True}
+        )
     )["content"][0]["text"]
     assert "Proofs on record" in said
 
@@ -7981,7 +8081,9 @@ def _run_converse_with_turns(monkeypatch, turns, replies=("Sure, checking.",)):
     return transcript, agent_heard
 
 
-def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(monkeypatch):
+def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(
+    monkeypatch,
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.run.conversation import SIMULATOR_FAILED
@@ -10172,26 +10274,36 @@ def test_a_scenario_placed_nowhere_is_refused_once_a_grid_is_dealt(tmp_path):
 def test_an_edit_sends_only_what_changes_and_keeps_the_rest(tmp_path):
     import asyncio
 
-    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 
     root, _contract, _catalogue = _built_environment(tmp_path)
     server, kept = scenario_tools(_contract, root, root, wanted=2)
+    server_tools = {one.name: one.handler for one in server.tools}
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    asyncio.run(
+        server_tools["aim_for"](
+            {"count": 2, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+        )
+    )
+    asyncio.run(server_tools["suite_progress"]({}))
     submit = next(one for one in server.tools if one.name == "submit_scenario")
     edit = next(one for one in server.tools if one.name == "edit_scenario")
     person = {
+        "deal": "d1",
+        "coverage": plain,
         "persona": {
             "name": "Asha Rao",
             "personality": "Friendly and cooperative",
             "communication_style": "Direct and concise",
             "initial_message": "Hi, I want a Big Mac.",
             "languages": ["English"],
-        }
+        },
     }
     said = asyncio.run(submit.handler(_delta(**person)))
     assert not said.get("is_error"), said
     before = kept[0].model_dump(exclude={"name"})
     key = kept[0].scenario_key
-    renamed = {"scenario_key": key, "name": "orders-one-big-mac"}
+    renamed = {"scenario_key": key, "deal": "d1", "name": "orders-one-big-mac"}
     said = asyncio.run(edit.handler(renamed))
     assert not said.get("is_error"), said
     assert [(one.name, one.scenario_key) for one in kept] == [
@@ -10199,7 +10311,9 @@ def test_an_edit_sends_only_what_changes_and_keeps_the_rest(tmp_path):
     ]
     assert kept[0].model_dump(exclude={"name"}) == before
     said = asyncio.run(
-        edit.handler({"scenario_key": key, "persona": {"name": "Meera Iyer"}})
+        edit.handler(
+            {"scenario_key": key, "deal": "d1", "persona": {"name": "Meera Iyer"}}
+        )
     )
     assert not said.get("is_error"), said
     assert kept[0].persona.name == "Meera Iyer"
@@ -10272,10 +10386,29 @@ def test_a_new_name_alone_is_applied_without_proving_the_scenario_again(
 
     root, contract, _catalogue = _built_environment(tmp_path)
     server, kept = tools.scenario_tools(contract, root, root, wanted=2)
+    server_tools = {one.name: one.handler for one in server.tools}
+    plain = {axis: "plain" for axis in tools.CANONICAL_AXES}
+    alt = {**plain, "disposition": "hurried"}
+    asyncio.run(
+        server_tools["aim_for"](
+            {
+                "count": 2,
+                "axes": {
+                    **{axis: ["plain"] for axis in tools.CANONICAL_AXES},
+                    "disposition": ["plain", "hurried"],
+                },
+            }
+        )
+    )
+    asyncio.run(server_tools["suite_progress"]({}))
     submit = next(one for one in server.tools if one.name == "submit_scenario")
     edit = next(one for one in server.tools if one.name == "edit_scenario")
-    assert not asyncio.run(submit.handler(_delta())).get("is_error")
-    assert not asyncio.run(submit.handler(_delta(name="orders-again"))).get("is_error")
+    assert not asyncio.run(submit.handler(_delta(deal="d1", coverage=plain))).get(
+        "is_error"
+    )
+    assert not asyncio.run(
+        submit.handler(_delta(name="orders-again", deal="d1", coverage=alt))
+    ).get("is_error")
     first, second = kept[0].scenario_key, kept[1].scenario_key
 
     # An older scenario that a gate added since would now refuse still renames.
@@ -10364,11 +10497,36 @@ def test_a_writer_s_rename_never_brings_the_old_name_back_from_the_journal(tmp_p
 
 
 def _edit_tools(tmp_path, **options):
-    from fi.alk.harness.scenario_tools import scenario_tools
+    import asyncio
+    from dataclasses import replace
+
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 
     root, contract, catalogue = _built_environment(tmp_path)
     server, kept = scenario_tools(contract, root, root, wanted=4, **options)
-    return root, catalogue, kept, {one.name: one for one in server.tools}
+    tools = {one.name: one for one in server.tools}
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    asyncio.run(
+        tools["aim_for"].handler(
+            {"count": 4, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+        )
+    )
+    asyncio.run(tools["suite_progress"].handler({}))
+
+    for tool_name in ("submit_scenario", "edit_scenario", "drop_scenario"):
+        spec = tools[tool_name]
+        orig = spec.handler
+
+        async def _wrapped(args, _orig=orig, _name=tool_name):
+            patched = dict(args)
+            if "deal" not in patched:
+                patched["deal"] = "d1"
+            if _name == "submit_scenario" and "coverage" not in patched:
+                patched["coverage"] = plain
+            return await _orig(patched)
+
+        tools[tool_name] = replace(spec, handler=_wrapped)
+    return root, catalogue, kept, tools
 
 
 @pytest.mark.parametrize(
@@ -10559,6 +10717,7 @@ def test_renaming_a_scenario_to_its_own_name_changes_nothing(tmp_path, monkeypat
 
     _root, _catalogue, kept, tools = _edit_tools(tmp_path)
     assert not asyncio.run(tools["submit_scenario"].handler(_delta())).get("is_error")
+    asyncio.run(tools["suite_progress"].handler({"end_round": True}))
     monkeypatch.setattr(
         tools_module, "prove", lambda *a, **k: (_ for _ in ()).throw(AssertionError)
     )
@@ -11917,12 +12076,26 @@ def test_editing_a_scenario_written_before_call_actors_existed_is_never_refused_
 ):
     import asyncio
 
-    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
     from fi.alk.harness.call_actor import save_call_actors
 
     root, contract, _catalogue = _built_environment(tmp_path)
     voice = contract.model_copy(update={"modality": "voice"})
     server, kept = scenario_tools(voice, root, root, wanted=4)
+    server_tools = {one.name: one.handler for one in server.tools}
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    asyncio.run(
+        server_tools["aim_for"](
+            {
+                "count": 4,
+                "axes": {
+                    **{axis: ["plain"] for axis in CANONICAL_AXES},
+                    "task": ["t1", "t2", "t3", "t4"],
+                },
+            }
+        )
+    )
+    asyncio.run(server_tools["suite_progress"]({}))
     submit = next(one for one in server.tools if one.name == "submit_scenario")
     persona = {
         "name": "Asha Rao",
@@ -11934,14 +12107,24 @@ def test_editing_a_scenario_written_before_call_actors_existed_is_never_refused_
         "gender": "female",
         "age_group": "25-32",
     }
-    for name, caller in (
-        ("adds-one", "Asha Rao"),
-        ("adds-two", "Ravi Kumar"),
-        ("adds-three", "Lena Park"),
-        ("adds-four", "Omar Haddad"),
+    for idx, (name, caller) in enumerate(
+        (
+            ("adds-one", "Asha Rao"),
+            ("adds-two", "Ravi Kumar"),
+            ("adds-three", "Lena Park"),
+            ("adds-four", "Omar Haddad"),
+        ),
+        1,
     ):
         said = asyncio.run(
-            submit.handler(_delta(name=name, persona={**persona, "name": caller}))
+            submit.handler(
+                _delta(
+                    name=name,
+                    deal="d1",
+                    coverage={**plain, "task": f"t{idx}"},
+                    persona={**persona, "name": caller},
+                )
+            )
         )
         assert not said.get("is_error"), said
 
@@ -13169,7 +13352,10 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(
         ]
 
     # No workers: nothing about them.
-    assert all("worker:refund" not in text and "worker:order_lookup" not in text for text in descriptions())
+    assert all(
+        "worker:refund" not in text and "worker:order_lookup" not in text
+        for text in descriptions()
+    )
     # Undeclared binding defaults to shared (no worker:<id> subject); separate workers get worker:<id>.
     contract.workers = [
         DeclaredWorker(

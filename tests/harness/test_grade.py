@@ -202,7 +202,9 @@ def test_a_writer_stops_at_the_size_it_was_given(tmp_path):
     from fi.alk.harness.world.stores import StoreError
 
     with pytest.raises(StoreError):
-        asyncio.run(submit.handler({"name": "already_here", "instruction": "one, fixed"}))
+        asyncio.run(
+            submit.handler({"name": "already_here", "instruction": "one, fixed"})
+        )
 
 
 def test_the_cap_holds_for_the_session_that_saves_too(tmp_path):
@@ -217,7 +219,9 @@ def test_the_cap_holds_for_the_session_that_saves_too(tmp_path):
     from fi.alk.harness.contract import AgentContract
     from fi.alk.harness.scenario_tools import scenario_tools
 
-    contract = AgentContract(agent="cart", real_use_cases=["add an item", "remove an item"])
+    contract = AgentContract(
+        agent="cart", real_use_cases=["add an item", "remove an item"]
+    )
     (tmp_path / "manifest.json").write_text("{}")
     for can_save in (True, False):
         server, kept = scenario_tools(
@@ -237,12 +241,18 @@ def test_the_cap_counts_the_scenarios_already_on_disk(tmp_path):
     import asyncio
 
     from fi.alk.harness.contract import AgentContract
-    from fi.alk.harness.scenario_tools import scenario_tools, write_scenarios
+    from fi.alk.harness.scenario_tools import (
+        scenario_tools,
+        write_scenarios,
+    )
 
-    contract = AgentContract(agent="cart", real_use_cases=["add an item", "remove an item"])
+    contract = AgentContract(
+        agent="cart", real_use_cases=["add an item", "remove an item"]
+    )
     (tmp_path / "manifest.json").write_text("{}")
     write_scenarios(
-        [Scenario(name=f"s{i}", instruction="i", sub_goals=["x"]) for i in range(2)], tmp_path
+        [Scenario(name=f"s{i}", instruction="i", sub_goals=["x"]) for i in range(2)],
+        tmp_path,
     )
 
     server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2)
@@ -265,10 +275,12 @@ def test_only_chat_can_grow_a_finished_suite(tmp_path):
     import pytest
 
     from fi.alk.harness.contract import AgentContract
-    from fi.alk.harness.scenario_tools import scenario_tools
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
     from fi.alk.harness.world.stores import StoreError
 
-    contract = AgentContract(agent="cart", real_use_cases=["add an item", "remove an item"])
+    contract = AgentContract(
+        agent="cart", real_use_cases=["add an item", "remove an item"]
+    )
     (tmp_path / "manifest.json").write_text("{}")
     for can_grow in (False, True):
         server, kept = scenario_tools(
@@ -278,10 +290,22 @@ def test_only_chat_can_grow_a_finished_suite(tmp_path):
             Scenario(name=f"s{i}", instruction="i", sub_goals=["x"]) for i in range(2)
         ]
         tools = {spec.name: spec for spec in server.tools}
-        asyncio.run(tools["aim_for"].handler({"count": 3}))
-        one_more = {"name": "one_more", "instruction": "three"}
+        asyncio.run(
+            tools["aim_for"].handler(
+                {"count": 3, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}}
+            )
+        )
+        asyncio.run(tools["suite_progress"].handler({}))
+        one_more = {
+            "name": "one_more",
+            "deal": "d1",
+            "instruction": "three",
+            "coverage": {axis: "plain" for axis in CANONICAL_AXES},
+        }
         if not can_grow:
-            said = asyncio.run(tools["submit_scenario"].handler(one_more))
+            said = asyncio.run(
+                tools["submit_scenario"].handler({**one_more, "deal": ""})
+            )
             assert said.get("is_error")
             assert "2 of 2 written" in said["content"][0]["text"]
             continue
@@ -290,8 +314,15 @@ def test_only_chat_can_grow_a_finished_suite(tmp_path):
             asyncio.run(tools["submit_scenario"].handler(one_more))
         # The raised cap is still a cap.
         kept.append(Scenario(name="one_more", instruction="three", sub_goals=["x"]))
+        asyncio.run(tools["suite_progress"].handler({"end_round": True}))
         said = asyncio.run(
-            tools["submit_scenario"].handler({"name": "past_it", "instruction": "four"})
+            tools["submit_scenario"].handler(
+                {
+                    "name": "past_it",
+                    "instruction": "four",
+                    "coverage": {axis: "plain" for axis in CANONICAL_AXES},
+                }
+            )
         )
         assert said.get("is_error")
         assert "3 of 3 written" in said["content"][0]["text"]
@@ -409,7 +440,9 @@ def test_a_sealed_world_says_which_commit_its_tools_came_from(tmp_path, monkeypa
         ["add", "-A"],
         ["commit", "-q", "-m", "first"],
     ):
-        subprocess.run(["git", "-C", str(checkout), *argv], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(checkout), *argv], check=True, capture_output=True
+        )
 
     found = source_provenance(str(checkout))
     assert len(found["commit"]) == 40
@@ -450,13 +483,17 @@ def test_a_judged_reason_needs_its_labelled_criteria():
     nothing_declined = SubGoal(
         name="refusal_explained",
         what="the agent said why it could not do it",
-        judged=about_words.judged.replace("Pass, because nothing was declined", "Not applicable, nothing was declined"),
+        judged=about_words.judged.replace(
+            "Pass, because nothing was declined", "Not applicable, nothing was declined"
+        ),
     )
     assert validate_sub_goal(nothing_declined) == []
     unsaid = SubGoal(
         name="refusal_explained",
         what="the agent said why it could not do it",
-        judged=about_words.judged.replace("Pass, because nothing was declined", "nothing was declined"),
+        judged=about_words.judged.replace(
+            "Pass, because nothing was declined", "nothing was declined"
+        ),
     )
     assert "Not applicable, Pass or Fail" in validate_sub_goal(unsaid)[0]
 
@@ -474,7 +511,9 @@ def test_an_overlay_claim_is_recognised_by_its_shared_first_word():
 
     def goal(name, overlay=""):
         return SubGoal(
-            name=name, what="x", overlay=overlay,
+            name=name,
+            what="x",
+            overlay=overlay,
             check="def check(world, calls):\n    return None\n",
         )
 
@@ -553,6 +592,8 @@ def test_validation_lane_count_defaults_to_four(monkeypatch):
     assert max(1, int(os.environ.get("ALK_VALIDATION_INSTANCES", "4") or 4)) == 1
     monkeypatch.setenv("ALK_VALIDATION_INSTANCES", "")
     assert max(1, int(os.environ.get("ALK_VALIDATION_INSTANCES", "4") or 4)) == 4
+
+
 def test_world_snapshot_accepts_scalar_source_owned_state(tmp_path):
     """Flags and counters are observable collections too; saving them must not call len()."""
     import json
@@ -574,8 +615,14 @@ def test_a_scenario_with_one_sub_goal_is_kept():
     from fi.alk.harness.catalogue import Catalogue, SubGoal
     from fi.alk.harness.scenario import validate_scenario
 
-    catalogue = Catalogue(sub_goals=[SubGoal(name="change_made_as_asked", what="the change", judged="j")])
-    one = Scenario(name="makes_a_change", instruction="Ask for a change.", sub_goals=["change_made_as_asked"])
+    catalogue = Catalogue(
+        sub_goals=[SubGoal(name="change_made_as_asked", what="the change", judged="j")]
+    )
+    one = Scenario(
+        name="makes_a_change",
+        instruction="Ask for a change.",
+        sub_goals=["change_made_as_asked"],
+    )
     assert not any("sub-goal" in line for line in validate_scenario(one, catalogue, {}))
 
 
@@ -587,7 +634,9 @@ def test_a_sub_goal_can_check_one_declared_worker_and_never_an_undeclared_one(tm
     from fi.alk.harness.contract import AgentContract
 
     contract = AgentContract(
-        agent="returns", real_use_cases=["refund"], tools=[{"name": "issue_refund"}],
+        agent="returns",
+        real_use_cases=["refund"],
+        tools=[{"name": "issue_refund"}],
         workers=[{"id": "refund", "tools": ["issue_refund"]}],
     )
     server, _kept = st.scenario_tools(contract, tmp_path, tmp_path, wanted=1)
@@ -597,21 +646,48 @@ def test_a_sub_goal_can_check_one_declared_worker_and_never_an_undeclared_one(tm
         "    ok = [c for c in calls if c.name == 'issue_refund' and c.ok and c.arguments.get('order_id') == '1043']\n"
         "    return None if ok else 'order 1043 was not refunded'\n"
     )
-    said = asyncio.run(add.handler({"name": "refund_issued", "what": "the refund worker refunds", "check": check,
-                                    "subject": "worker:refund"}))
+    said = asyncio.run(
+        add.handler(
+            {
+                "name": "refund_issued",
+                "what": "the refund worker refunds",
+                "check": check,
+                "subject": "worker:refund",
+            }
+        )
+    )
     assert not said.get("is_error"), said
     assert load_catalogue(tmp_path).sub_goals[0].subject == "worker:refund"
-    refused = asyncio.run(add.handler({"name": "audit", "what": "audits", "check": check, "subject": "worker:audit"}))
-    assert refused.get("is_error") and "subject_unknown_worker: audit" in refused["content"][0]["text"]
+    refused = asyncio.run(
+        add.handler(
+            {
+                "name": "audit",
+                "what": "audits",
+                "check": check,
+                "subject": "worker:audit",
+            }
+        )
+    )
+    assert (
+        refused.get("is_error")
+        and "subject_unknown_worker: audit" in refused["content"][0]["text"]
+    )
 
 
 def test_a_scenario_writer_and_an_editor_can_set_a_worker_budget(tmp_path):
     import fi.alk.harness.scenario_tools as st
     from fi.alk.harness.contract import AgentContract
 
-    server, _kept = st.scenario_tools(AgentContract(agent="returns", real_use_cases=["refund"]), tmp_path, tmp_path, wanted=1)
+    server, _kept = st.scenario_tools(
+        AgentContract(agent="returns", real_use_cases=["refund"]),
+        tmp_path,
+        tmp_path,
+        wanted=1,
+    )
     tools = {spec.name: spec for spec in server.tools}
     for name in ("submit_scenario", "edit_scenario"):
-        shapes = tools[name].input_schema["properties"]["worker_budget_seconds"]["anyOf"]
+        shapes = tools[name].input_schema["properties"]["worker_budget_seconds"][
+            "anyOf"
+        ]
         # One number for all workers, or a number per named worker.
         assert [shape["type"] for shape in shapes] == ["integer", "object"]

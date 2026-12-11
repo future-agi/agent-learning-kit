@@ -884,7 +884,10 @@ def test_an_invariant_revision_cannot_cite_a_siblings_file(tmp_path):
 
     # Its own file is cited, and recorded, as it is with no folder.
     own = {**args, "source_path": "agents/a/db/seed.sql"}
-    assert nudge.revise_invariant(root, own, source) == "revised, cites agents/a/db/seed.sql"
+    assert (
+        nudge.revise_invariant(root, own, source)
+        == "revised, cites agents/a/db/seed.sql"
+    )
     revised = next(
         check
         for check in json.loads((root / ARTIFACT).read_text(encoding="utf-8"))["checks"]
@@ -894,7 +897,10 @@ def test_an_invariant_revision_cannot_cite_a_siblings_file(tmp_path):
     assert [one["path"] for one in revised["evidence"]] == ["agents/a/db/seed.sql"]
 
     _record_folder(root, "")
-    assert nudge.revise_invariant(root, args, source) == "revised, cites agents/b/db/seed.sql"
+    assert (
+        nudge.revise_invariant(root, args, source)
+        == "revised, cites agents/b/db/seed.sql"
+    )
 
 
 def test_a_contract_naming_a_removed_tool_is_cleaned_and_warned(tmp_path):
@@ -904,9 +910,7 @@ def test_a_contract_naming_a_removed_tool_is_cleaned_and_warned(tmp_path):
     path = root / "contract.json"
     contract = AgentContract.model_validate_json(path.read_text(encoding="utf-8"))
     contract.tools[0].requires = ["geocode_address", "lst"]
-    contract.dependencies = [
-        Dependency(name="api", used_by=["geocode_address", "add"])
-    ]
+    contract.dependencies = [Dependency(name="api", used_by=["geocode_address", "add"])]
     contract.tool_entrypoints = [
         ToolEntry(tool="geocode_address", mode="service", endpoint="geocode_address"),
         ToolEntry(tool="add", mode="service", endpoint="add"),
@@ -968,7 +972,9 @@ def test_a_failing_user_draft_scenario_is_not_checked(tmp_path):
     assert load_proofs(root)["adds-a-big-mac"]["holds"] is False
 
 
-def test_a_deferred_scenario_is_not_checked_rather_than_a_problem(tmp_path, monkeypatch):
+def test_a_deferred_scenario_is_not_checked_rather_than_a_problem(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.prove import Proof
 
     root = _suite(tmp_path, "adds-a-big-mac")
@@ -989,7 +995,10 @@ def _edit_scenario(root: Path, name: str, **fields) -> None:
 _ADDS_ONCE = {
     "name": "adds_once",
     "why": "adds the item once",
-    "steps": [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "big_mac"}}],
+    "steps": [
+        {"tool": "lst", "arguments": {}},
+        {"tool": "add", "arguments": {"item_id": "big_mac"}},
+    ],
 }
 
 
@@ -998,14 +1007,18 @@ _ADDS_ONCE = {
     [
         ({"negative_controls": [_ADDS_ONCE]}, "the checks pass a wrong behaviour"),
         (
-            {"instruction": "Order one Big Mac. This tests whether the agent reaches the menu before adding the item "
-             "it was asked for."},
+            {
+                "instruction": "Order one Big Mac. This tests whether the agent reaches the menu before adding the item "
+                "it was asked for."
+            },
             "gives the answer away",
         ),
     ],
     ids=["control-the-checks-pass", "leaked-answer"],
 )
-def test_a_rebuild_keeps_a_case_only_by_the_rule_a_submit_keeps_it_by(tmp_path, fields, said):
+def test_a_rebuild_keeps_a_case_only_by_the_rule_a_submit_keeps_it_by(
+    tmp_path, fields, said
+):
     """A case already in the suite that a submit would refuse is a problem in the rebuild, with the reason; one the
     person is still editing is left unchecked as before."""
     root = _suite(tmp_path, "adds-a-big-mac")
@@ -1013,12 +1026,16 @@ def test_a_rebuild_keeps_a_case_only_by_the_rule_a_submit_keeps_it_by(tmp_path, 
 
     problems, not_checked, _ = nudge.suite_gate(root, set())
 
-    assert [(one["item"], one["kind"]) for one in problems] == [("adds-a-big-mac", "scenario")]
+    assert [(one["item"], one["kind"]) for one in problems] == [
+        ("adds-a-big-mac", "scenario")
+    ]
     assert said in problems[0]["message"] and not_checked == []
     assert nudge.suite_gate(root, {"adds-a-big-mac"})[:2] == ([], ["adds-a-big-mac"])
 
 
-def test_a_suite_written_before_controls_were_required_still_rebuilds_its_cases_kept_as_written(tmp_path):
+def test_a_suite_written_before_controls_were_required_still_rebuilds_its_cases_kept_as_written(
+    tmp_path,
+):
     root = _suite(tmp_path, "adds-a-big-mac")
     _edit_scenario(root, "adds-a-big-mac", negative_controls=[])
 
@@ -1027,7 +1044,11 @@ def test_a_suite_written_before_controls_were_required_still_rebuilds_its_cases_
     assert problems == [] and not_checked == []
     entry = load_proofs(root)["adds-a-big-mac"]
     # Kept, recorded not proved with the builder's hint, so the platform holds it out of runs.
-    assert (entry["proved"], entry["kept_as_written"], entry["blocked_reason"]) == (False, True, "no_negative_control")
+    assert (entry["proved"], entry["kept_as_written"], entry["blocked_reason"]) == (
+        False,
+        True,
+        "no_negative_control",
+    )
     assert entry["why"].startswith("no negative control: add a wrong behaviour")
     [warning] = nudge.unproved_without_control(root)
     assert "adds-a-big-mac" in warning and "kept as written" in warning
@@ -1036,22 +1057,43 @@ def test_a_suite_written_before_controls_were_required_still_rebuilds_its_cases_
 def test_a_legacy_rebuild_reports_its_uncontrolled_cases_and_passes(tmp_path):
     root = _suite(tmp_path, "adds-a-big-mac")
     _edit_scenario(root, "adds-a-big-mac", negative_controls=[])
-    server = nudge.nudge_server(root, {"nudge_id": "n-1", "stage": "suite"}, catalogue=load_catalogue(root), kept=None)
+    server = nudge.nudge_server(
+        root,
+        {"nudge_id": "n-1", "stage": "suite"},
+        catalogue=load_catalogue(root),
+        kept=None,
+    )
 
-    said = _call(server, "report_update", {"changed": False, "notes": "nothing to change"})
+    said = _call(
+        server, "report_update", {"changed": False, "notes": "nothing to change"}
+    )
 
     assert not said.get("is_error"), said
     result = json.loads((root / nudge.NUDGE_RESULT).read_text(encoding="utf-8"))
     assert result["checks"]["passed"] is True
-    assert any("kept as written: no negative control" in one for one in result["checks"]["warnings"])
+    assert any(
+        "kept as written: no negative control" in one
+        for one in result["checks"]["warnings"]
+    )
 
 
-def test_a_deferred_case_with_a_leaked_answer_is_a_problem_not_unchecked(tmp_path, monkeypatch):
+def test_a_deferred_case_with_a_leaked_answer_is_a_problem_not_unchecked(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.prove import Proof
 
     root = _suite(tmp_path, "adds-a-big-mac")
-    leaked = [{"who": "caller", "field": "instruction", "grader_field": "tests", "excerpt": "reaches the menu"}]
-    monkeypatch.setattr(nudge, "prove", lambda *_args, **_kwargs: Proof(deferred=True, leaks=leaked))
+    leaked = [
+        {
+            "who": "caller",
+            "field": "instruction",
+            "grader_field": "tests",
+            "excerpt": "reaches the menu",
+        }
+    ]
+    monkeypatch.setattr(
+        nudge, "prove", lambda *_args, **_kwargs: Proof(deferred=True, leaks=leaked)
+    )
 
     problems, not_checked, _ = nudge.suite_gate(root, set())
 
@@ -1786,14 +1828,32 @@ def test_a_builder_add_leaves_the_cases_it_did_not_write_byte_identical(tmp_path
         for path in (root / "scenarios" / "adds-a-big-mac").rglob("*")
         if path.is_file()
     }
+    from fi.alk.harness.scenario_tools import CANONICAL_AXES
+
     scenarios, _server, _catalogue, _kept = _session(root, "suite")
+    _call(
+        scenarios,
+        "aim_for",
+        {"count": 2, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}},
+    )
+    _call(scenarios, "suite_progress", {})
 
     added = _call(
-        scenarios, "submit_scenario", _scenario(
+        scenarios,
+        "submit_scenario",
+        _scenario(
             "adds-two-big-macs",
+            deal="d1",
+            coverage={axis: "plain" for axis in CANONICAL_AXES},
             keywords=["cart order"],
-            sources=[{"kind": "assumption", "quote": "Orders repeat.", "supports": "two items"}],
-        )
+            sources=[
+                {
+                    "kind": "assumption",
+                    "quote": "Orders repeat.",
+                    "supports": "two items",
+                }
+            ],
+        ),
     )
     saved = _call(scenarios, "save_scenarios", {"design": {"keywords": ["cart order"]}})
 
@@ -1804,23 +1864,30 @@ def test_a_builder_add_leaves_the_cases_it_did_not_write_byte_identical(tmp_path
         for path in (root / "scenarios" / "adds-a-big-mac").rglob("*")
         if path.is_file()
     } == before
-    assert {one.name: one.keywords for one in load_scenarios(root)}["adds-two-big-macs"] == [
-        "Cart order"
-    ]
+    assert {one.name: one.keywords for one in load_scenarios(root)}[
+        "adds-two-big-macs"
+    ] == ["Cart order"]
 
 
-def test_a_save_is_refused_while_a_case_s_controls_break_only_what_the_suite_shares(tmp_path, monkeypatch):
+def test_a_save_is_refused_while_a_case_s_controls_break_only_what_the_suite_shares(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness import scenario_tools as tools_module
 
     root = _suite(tmp_path, "adds-a-big-mac")
     scenarios, _server, _catalogue, _kept = _session(root, "suite")
     monkeypatch.setattr(
-        tools_module, "controls_off_their_case", lambda written, kept, world_root: [f"{kept[0].name}: shared control"]
+        tools_module,
+        "controls_off_their_case",
+        lambda written, kept, world_root: [f"{kept[0].name}: shared control"],
     )
 
     saved = _call(scenarios, "save_scenarios", {})
 
-    assert saved.get("is_error") and "adds-a-big-mac: shared control" in saved["content"][0]["text"], saved
+    assert (
+        saved.get("is_error")
+        and "adds-a-big-mac: shared control" in saved["content"][0]["text"]
+    ), saved
 
 
 def _old_suite(tmp_path: Path) -> Path:
@@ -1831,7 +1898,9 @@ def _old_suite(tmp_path: Path) -> Path:
     return root
 
 
-def test_a_validate_keeps_an_old_suite_without_controls_runnable_and_a_build_holds_it(tmp_path):
+def test_a_validate_keeps_an_old_suite_without_controls_runnable_and_a_build_holds_it(
+    tmp_path,
+):
     from fi.alk.harness.prove_suite import prove_suite
 
     root = _old_suite(tmp_path)
@@ -1840,18 +1909,29 @@ def test_a_validate_keeps_an_old_suite_without_controls_runnable_and_a_build_hol
     built = prove_suite(root, tmp_path / "built.json", judge_case_goals=True)
 
     for key in ("adds-a-big-mac", "adds-a-mcflurry"):
-        assert validated[key]["kept_as_written"] is True and validated[key]["blocked_reason"] == "no_negative_control"
-        assert built[key]["kept_as_written"] is False and built[key]["blocked_reason"] == "no_negative_control"
+        assert (
+            validated[key]["kept_as_written"] is True
+            and validated[key]["blocked_reason"] == "no_negative_control"
+        )
+        assert (
+            built[key]["kept_as_written"] is False
+            and built[key]["blocked_reason"] == "no_negative_control"
+        )
 
 
 def test_a_new_case_without_a_control_is_still_refused(tmp_path):
     root = _old_suite(tmp_path)
 
     said = accept_scenario(
-        _scenario("adds-a-coke", negative_controls=[]), world_root=root, catalogue=load_catalogue(root), kept=[]
+        _scenario("adds-a-coke", negative_controls=[]),
+        world_root=root,
+        catalogue=load_catalogue(root),
+        kept=[],
     )
 
-    assert said.get("is_error") and "no negative control" in said["content"][0]["text"], said
+    assert (
+        said.get("is_error") and "no negative control" in said["content"][0]["text"]
+    ), said
 
 
 def test_an_edited_old_case_is_judged_and_an_untouched_one_never_is(tmp_path):
@@ -1860,10 +1940,16 @@ def test_an_edited_old_case_is_judged_and_an_untouched_one_never_is(tmp_path):
     root = _old_suite(tmp_path)
     scenarios, _server, _catalogue, kept = _session(root, "suite")
 
-    edited = _call(scenarios, "edit_scenario", {"scenario_key": "adds-a-big-mac", "instruction": "Order a Big Mac."})
+    edited = _call(
+        scenarios,
+        "edit_scenario",
+        {"scenario_key": "adds-a-big-mac", "instruction": "Order a Big Mac."},
+    )
     saved = _call(scenarios, "save_scenarios", {})
 
-    assert edited.get("is_error") and "no negative control" in edited["content"][0]["text"], edited
+    assert (
+        edited.get("is_error") and "no negative control" in edited["content"][0]["text"]
+    ), edited
     # The untouched old cases are saved as they are; nothing about their controls stops the save.
     assert saved["content"][0]["text"].startswith("Saved 2 scenarios"), saved
     assert controls_off_their_case([], kept, root) == []
@@ -1876,4 +1962,7 @@ def test_a_check_rewrite_proves_an_old_case_again_as_written(tmp_path):
 
     assert _no_longer_hold(root, load_catalogue(root), ["adds-a-big-mac"], root) == []
     entry = load_proofs(root)["adds-a-big-mac"]
-    assert (entry["kept_as_written"], entry["blocked_reason"]) == (True, "no_negative_control")
+    assert (entry["kept_as_written"], entry["blocked_reason"]) == (
+        True,
+        "no_negative_control",
+    )

@@ -113,6 +113,7 @@ ENVIRONMENT_TOOLS = frozenset(
 SUITE_TOOLS = frozenset(
     {
         "aim_for",
+        "suite_progress",
         "submit_scenario",
         "drop_scenario",
         "drop_scenarios",
@@ -396,16 +397,20 @@ def unproved_without_control(workspace: Path) -> list[str]:
     keys = sorted(
         one.scenario_key
         for one in load_scenarios(workspace)
-        if (proofs.get(one.scenario_key) or {}).get("blocked_reason") == NO_NEGATIVE_CONTROL
+        if (proofs.get(one.scenario_key) or {}).get("blocked_reason")
+        == NO_NEGATIVE_CONTROL
     )
     missing = sorted(
         one.scenario_key
         for one in load_scenarios(workspace)
-        if (proofs.get(one.scenario_key) or {}).get("blocked_reason") == BlockedReason.CONTROL_MISSES_CASE_GOAL
+        if (proofs.get(one.scenario_key) or {}).get("blocked_reason")
+        == BlockedReason.CONTROL_MISSES_CASE_GOAL
     )
     said = (
-        ["kept as written: no control makes the case's own goal fail, so nothing shows their checks catch it: "
-         + ", ".join(missing)]
+        [
+            "kept as written: no control makes the case's own goal fail, so nothing shows their checks catch it: "
+            + ", ".join(missing)
+        ]
         if missing
         else []
     )
@@ -467,7 +472,11 @@ def suite_gate(
         try:
             # A case written or edited this turn was judged by its submit; here each is proved as it stands.
             proof = prove(
-                scenario, catalogue, workspace, case_goals=distinctive_goals(scenario, scenarios), as_written=True
+                scenario,
+                catalogue,
+                workspace,
+                case_goals=distinctive_goals(scenario, scenarios),
+                as_written=True,
             )
         except Exception as exc:  # noqa: BLE001 - a scenario that cannot be proved is the finding
             record_unprovable(workspace, key, type(exc).__name__)
@@ -478,7 +487,10 @@ def suite_gate(
             # control its checks pass, a leaked answer) is a problem, however it held before. One written before a
             # rule existed (no control at all, or a control that misses its own goal) stays and runs, kept as written
             # with a note (`unproved_without_control`), so an older suite still rebuilds and runs.
-            refused = refuses_keeping(proof) and proof.blocked_reason() not in KEPT_THROUGH_REBUILD
+            refused = (
+                refuses_keeping(proof)
+                and proof.blocked_reason() not in KEPT_THROUGH_REBUILD
+            )
             if proof.deferred and not proof.broken and not refused:
                 # Only the live runtime can prove it; that is not a failure.
                 not_checked.append(key)
@@ -901,7 +913,11 @@ def _settle_drops(
         if out & present:
             catalogue = load_catalogue(workspace)
             write_scenarios(
-                [one for one in load_scenarios(workspace) if one.scenario_key not in out],
+                [
+                    one
+                    for one in load_scenarios(workspace)
+                    if one.scenario_key not in out
+                ],
                 workspace,
                 catalogue,
             )
@@ -916,7 +932,9 @@ def _settle_drops(
             tools=_contract_tools(workspace),
             sub_goals=load_catalogue(workspace).names(),
             agent_version=str(nudge.get("agent_label") or ""),
-            suite_version=str(labels.get("suite") or "") if isinstance(labels, Mapping) else "",
+            suite_version=str(labels.get("suite") or "")
+            if isinstance(labels, Mapping)
+            else "",
         )
         left_out = [
             {**one, "why": _cut(recorded[one["key"]]["reason"])}
@@ -1205,7 +1223,9 @@ def nudge_server(
         )
         return _err(said) if said.startswith("Not retired") else _ok(said)
 
-    guard = report_guard if report_guard is not None else StepGuard("suite update check")
+    guard = (
+        report_guard if report_guard is not None else StepGuard("suite update check")
+    )
 
     @tool(
         "report_update",
@@ -1242,7 +1262,9 @@ def nudge_server(
                 **done,
             )
         except StepAbandonedError as exc:
-            write_retryable_timeout_failure(workspace, code="step_abandoned", message=str(exc))
+            write_retryable_timeout_failure(
+                workspace, code="step_abandoned", message=str(exc)
+            )
             return tool_error_result(str(exc))
         if kept is not None and result["restore_failed"]:
             # Saving the session's list again must not bring a failed restore back.

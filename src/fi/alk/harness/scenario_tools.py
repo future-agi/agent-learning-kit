@@ -1169,14 +1169,14 @@ def cases_per_cell() -> int:
     return _count_setting("ALK_HARNESS_CASES_PER_CELL", 4, 1000)
 
 
-# Deal from 10 scenarios for every suite (readable, native-runtime, and variations).
-DEAL_ABOVE_DEFAULT = 9
-DEAL_ABOVE_MAX = 9
+# Deal from 1 scenario up for every suite (readable, native-runtime, and variations).
+DEAL_ABOVE_DEFAULT = 0
+DEAL_ABOVE_MAX = 0
 
 
 def deal_above() -> int:
-    """How many cases must be left to write before `suite_progress` deals a round of writers: at or
-    below it one session writes the suite; above it (`>= 10`) suites deal parallel writers."""
+    """How many cases must be left to write before `suite_progress` deals a round of writers: 0, so every suite
+    with 1 or more cases left to write deals parallel writers."""
     return _count_setting("ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_MAX)
 
 
@@ -3356,27 +3356,6 @@ def _setup_code_string_literals(setup_code: str) -> tuple[str, ...]:
     )
 
 
-def _setup_code_id_literals(setup_code: str) -> set[str]:
-    """Return non-docstring string and integer id literals present in ``setup_code``."""
-    literals = {
-        one.strip() for one in _setup_code_string_literals(setup_code) if one.strip()
-    }
-    if not (setup_code or "").strip():
-        return literals
-    try:
-        tree = ast.parse(textwrap.dedent(setup_code))
-    except SyntaxError:
-        return literals
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, int)
-            and not isinstance(node.value, bool)
-        ):
-            literals.add(str(node.value))
-    return literals
-
-
 def _extract_filename_mentions(text: str) -> list[tuple[str, bool]]:
     """Return ``(filename, is_creation_target)`` pairs mentioned in ``text`` outside URLs."""
     if not text:
@@ -4703,6 +4682,7 @@ def scenario_tools(
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
+    allow_direct_submit: bool = False,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
 
@@ -4739,6 +4719,7 @@ def scenario_tools(
     protected_goals = catalogue.names() if protect_catalogue else set()
     simulator_prompt = load_simulator_prompt(destination)
     target = {"count": wanted}
+    max_target = wanted
     # The job's actors switch: off, no scenario takes actors, a pre-run, a first speaker or faults.
     switch = current_actors_switch()
     with_actors = actors_on(switch)
@@ -4764,6 +4745,20 @@ def scenario_tools(
             if target.get("supports") and not target.get("variations")
             else asked_count()
         )
+
+    def _intended_target() -> int:
+        """Highest suite target ever set (never lowered by a later aim_for), bounded only by supports."""
+        return (
+            min(max_target, int(target["supports"]))
+            if target.get("supports") and not target.get("variations")
+            else max_target
+        )
+
+    def _must_deal() -> bool:
+        """One invariant: once intended size leaves > deal_above() cases to write, every submit must be dealt."""
+        if allow_direct_submit:
+            return False
+        return (_intended_target() - len(kept)) > deal_above()
 
     # The round of writers out now, by deal: its cells, how many each, what it has written, and whether it is open.
     deals: dict[str, dict[str, Any]] = {}
@@ -5550,8 +5545,8 @@ def scenario_tools(
                         else "of this scenario"
                     )
                     + " for the same reason, so "
-                    "submitting it again will not work. Drop it and write a different scenario for "
-                    "this cell, or place it on a level the call actually has."
+                    "submitting it again will not work. Stop submitting this case and fix the "
+                    "reported issue before retrying."
                 )
             return as_given or _err(said)
 
@@ -5694,11 +5689,12 @@ def scenario_tools(
                     "the deal your brief names. Whoever dealt the round changes the suite once it ends: dealing again, "
                     "or suite_progress with end_round once every writer has reported."
                 )
-            remaining = cap() - len(kept)
-            if held is None and coverage is not None and remaining > deal_above():
+            if held is None and coverage is not None and _must_deal():
+                remaining = _intended_target() - len(kept)
                 return (
-                    f"A suite with {remaining} cases left to write (more than {deal_above()}) must be dealt first: "
-                    "call suite_progress to deal a round and pass deal=<its name> on each submit_scenario."
+                    f"A suite with {remaining} cases left to write (more than {deal_above()}) must be dealt to "
+                    "scenario_writer sub-agents first: call suite_progress to deal a round and brief one "
+                    "scenario_writer per deal."
                 )
             return ""
         if dealt is None:
@@ -5747,9 +5743,14 @@ def scenario_tools(
         # Cheap label checks run before the gates, since proving is expensive.
         deal = str(args.get("deal") or "").strip()
         held = next((one for one in kept if one.name == same), None)
-        strayed = _off_the_grid(
-            args.get("coverage"), target.get("axes")
-        ) or _off_its_deal(deal, held, args.get("coverage") or {})
+        strayed = (
+            ""
+            if restoring_as_saved
+            else (
+                _off_the_grid(args.get("coverage"), target.get("axes"))
+                or _off_its_deal(deal, held, args.get("coverage") or {})
+            )
+        )
         if strayed:
             return _refuse(strayed)
         variations = bool(target.get("variations"))
@@ -6302,6 +6303,7 @@ def scenario_tools(
         ),
     )
     async def aim_for(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal max_target
         count = int(args.get("count") or 0)
         if count < 1:
             return _err("that is not a number of scenarios worth writing")
@@ -6311,8 +6313,12 @@ def scenario_tools(
                 "variations is not taken: this session has a fixed target and cannot switch to "
                 "targeted variations mode."
             )
-        target["count"] = count
-        said = f"aiming for {count}. {len(kept)} written so far"
+        if can_grow:
+            max_target = max(max_target, count)
+            target["count"] = max_target
+        else:
+            target["count"] = count
+        said = f"aiming for {target['count']}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
         if people in ("varied", "alike"):
             target["people"] = people
@@ -6700,8 +6706,7 @@ def scenario_tools(
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
             f"({deal_above()}), `suite_progress` automatically deals the next round for speed; "
             "below it one session writes the suite. "
-            "Brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-            "deal=<its name> on each submit_scenario."
+            "Brief one scenario_writer per deal in one message."
         ),
         schema(
             {
@@ -6736,20 +6741,20 @@ def scenario_tools(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
         remaining = cap() - len(kept)
-        if args.get("deal") is True and remaining <= deal_above():
+        if args.get("deal") is True and not _must_deal() and remaining <= deal_above():
             return _err(
                 "\n".join(lines)
                 + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write the suite in this session."
             )
-        if args.get("deal") is False and remaining > deal_above():
+        if args.get("deal") is False and _must_deal():
             return _err(
                 "\n".join(lines)
-                + f"\n\nNot dealt: dealing is mandatory when more than {deal_above()} cases remain ({remaining} remaining); deal=False is refused."
+                + f"\n\nNot dealt: dealing to scenario_writer sub-agents is mandatory when more than {deal_above()} cases remain ({_intended_target() - len(kept)} remaining); deal=False is refused. Call suite_progress and brief one scenario_writer per deal."
             )
         dealing = args.get("deal") is True or (
             args.get("deal") is not False
             and not bool(args.get("end_round"))
-            and remaining > deal_above()
+            and _must_deal()
             and not _round_out()
         )
         if bool(args.get("end_round")) or dealing:
@@ -6765,40 +6770,55 @@ def scenario_tools(
                 one["open"] = False
             if variations_mode:
                 axes = []
+                requested_parents = (
+                    args.get("parents")
+                    if args.get("parents") is not None
+                    else target.get("parents")
+                )
+                valid_names = ", ".join(one.name for one in kept[:20])
+                more_valid = f" (and {len(kept) - 20} more)" if len(kept) > 20 else ""
+                valid_hint = (
+                    f"Valid parent names: {valid_names}{more_valid}."
+                    if kept
+                    else "No existing scenarios are kept yet."
+                )
+                if not requested_parents:
+                    return _err(
+                        "Variations mode requires explicit `parents` (parent scenario names or scenario_keys) "
+                        f"on `aim_for` or `suite_progress`. {valid_hint}"
+                    )
+                wanted_parent_ids = [
+                    str(one).strip() for one in requested_parents if str(one).strip()
+                ]
+                if not wanted_parent_ids:
+                    return _err(
+                        "Variations mode requires at least one non-empty parent name or scenario_key in `parents`. "
+                        f"{valid_hint}"
+                    )
+                by_id: dict[str, Scenario] = {}
+                for one in kept:
+                    by_id[one.name] = one
+                    if one.scenario_key:
+                        by_id[one.scenario_key] = one
+                unknown = [one for one in wanted_parent_ids if one not in by_id]
+                if unknown:
+                    return _err(
+                        f"Unknown parent(s) in `parents`: {', '.join(unknown)}. {valid_hint}"
+                    )
+                seen_keys: set[str] = set()
+                parents: list[Scenario] = []
+                for pid in wanted_parent_ids:
+                    matched = by_id[pid]
+                    dedup_key = matched.scenario_key or matched.name
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        parents.append(matched)
                 shares = deal_cells(
                     {},
                     kept,
                     remaining,
                     writers_at_once=MOST_WORKERS_AT_ONCE,
                 )
-                requested_parents = (
-                    args.get("parents")
-                    if args.get("parents") is not None
-                    else target.get("parents")
-                )
-                if requested_parents is not None:
-                    wanted_parent_ids = {
-                        str(one).strip()
-                        for one in (requested_parents or [])
-                        if str(one).strip()
-                    }
-                    parents = [
-                        one
-                        for one in kept
-                        if one.name in wanted_parent_ids
-                        or (one.scenario_key and one.scenario_key in wanted_parent_ids)
-                    ]
-                elif remaining > 0 and len(kept) > remaining:
-                    parents = list(kept[-remaining:])
-                else:
-                    parents = list(kept)
-                if parents and len(shares) > len(parents):
-                    merged: list[Counter[tuple[str, ...]]] = [
-                        Counter() for _ in range(len(parents))
-                    ]
-                    for idx, share in enumerate(shares):
-                        merged[idx % len(parents)].update(share)
-                    shares = merged
             else:
                 axes = list(_dealt_axes(target["axes"]))
                 shares = deal_cells(
@@ -6830,15 +6850,18 @@ def scenario_tools(
                 )
                 deal_parents: list[Scenario] = []
                 if variations_mode and parents:
-                    remaining_parents = len(parents) - parent_cursor
-                    remaining_deals = n_deals - deal_index
-                    take = (
-                        max(1, -(-remaining_parents // remaining_deals))
-                        if remaining_parents > 0
-                        else 0
-                    )
-                    deal_parents = parents[parent_cursor : parent_cursor + take]
-                    parent_cursor += take
+                    if len(parents) < n_deals:
+                        deal_parents = [parents[deal_index % len(parents)]]
+                    else:
+                        remaining_parents = len(parents) - parent_cursor
+                        remaining_deals = n_deals - deal_index
+                        take = (
+                            max(1, -(-remaining_parents // remaining_deals))
+                            if remaining_parents > 0
+                            else 0
+                        )
+                        deal_parents = parents[parent_cursor : parent_cursor + take]
+                        parent_cursor += take
                 briefs.append(
                     deal_brief(
                         name,
@@ -6847,6 +6870,11 @@ def scenario_tools(
                         records=records,
                         parents=deal_parents or None,
                     )
+                )
+            if not full_world_records:
+                lines.append(
+                    "Note: world state cannot be read here (native_runtime or empty world), "
+                    "so the pre-submit record-id check is skipped."
                 )
             return _ok(
                 "\n".join(lines)
@@ -7294,7 +7322,9 @@ def scenario_tools(
             note = f"{kept_note} Its rule source now cites the rule that replaced it."
             return {**result, "content": [{"type": "text", "text": f"{note}\n{said}"}]}
         change = {
-            field: value for field, value in args.items() if field != "scenario_key"
+            field: value
+            for field, value in args.items()
+            if field not in ("scenario_key", "deal")
         }
         name = str(change.get("name") or "").strip()
         if (
@@ -8338,6 +8368,8 @@ def _invented_record_id(
     base_values: set[str] | None = None,
 ) -> str:
     """Why a dealt reference write step names a fixed record id the readable world does not hold after setup, or ""."""
+    if native_runtime(world_root):
+        return ""
     by_table = (
         base_records
         if base_records is not None
@@ -8378,36 +8410,30 @@ def _invented_record_id(
                     to_check.append((step_index, str(key), cleaned))
     if not to_check:
         return ""
-    is_native = native_runtime(world_root)
     if candidate.setup_code:
-        if is_native:
-            known_values = _setup_code_id_literals(candidate.setup_code)
-        else:
+        try:
+            trial, applied, _ready = prepared(candidate, world_root)
             try:
-                trial, applied, _ready = prepared(candidate, world_root)
-                try:
-                    if not getattr(applied, "ok", True):
-                        return ""
-                    post_state = trial.state()
-                    by_table = _record_ids_from_state(
-                        post_state,
-                        limit_per_column=None,
-                        limit_tables=None,
-                        limit_columns=None,
-                    )
-                    known_values = _world_scalar_values(post_state)
-                finally:
-                    trial.close()
-            except Exception:  # broken setup is reported by accept_scenario
-                logger.warning(
-                    "setup_code failed during _invented_record_id check", exc_info=True
+                if not getattr(applied, "ok", True):
+                    return ""
+                post_state = trial.state()
+                by_table = _record_ids_from_state(
+                    post_state,
+                    limit_per_column=None,
+                    limit_tables=None,
+                    limit_columns=None,
                 )
-                return ""
+                known_values = _world_scalar_values(post_state)
+            finally:
+                trial.close()
+        except Exception:  # broken setup is reported by accept_scenario
+            logger.warning(
+                "setup_code failed during _invented_record_id check", exc_info=True
+            )
+            return ""
     if not known_values:
         for step_index, argument, value in to_check:
-            if not is_native and _step_creates_value(
-                candidate, world_root, step_index, value
-            ):
+            if _step_creates_value(candidate, world_root, step_index, value):
                 continue
             return (
                 f"Reference step uses {argument}={value!r}, which is not in the world's readable records "
@@ -8420,15 +8446,8 @@ def _invented_record_id(
     for step_index, argument, value in to_check:
         if any(same_id(one, value) for one in known_values):
             continue
-        if not is_native and _step_creates_value(
-            candidate, world_root, step_index, value
-        ):
+        if _step_creates_value(candidate, world_root, step_index, value):
             continue
-        if is_native:
-            return (
-                f"Reference step uses {argument}={value!r}, which is not created by setup_code. "
-                "Create every record you reference in setup_code."
-            )
         matching_ids = [
             oid
             for table, cols in by_table.items()

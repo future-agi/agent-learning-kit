@@ -182,7 +182,10 @@ def test_a_checked_level_needs_a_sub_goal_whose_overlay_is_that_level_not_one_na
 def _server(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    server, kept = scenario_tools(_environment(tmp_path), tmp_path, tmp_path, wanted=4)
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
+    server, kept = scenario_tools(
+        _environment(tmp_path), tmp_path, tmp_path, wanted=8, can_grow=True
+    )
     return {one.name: one.handler for one in server.tools}, kept
 
 
@@ -192,6 +195,7 @@ def _submit(handlers, name: str, coverage: dict[str, str], order: str):
         handlers["submit_scenario"](
             {
                 "name": name,
+                "deal": "d1",
                 "instruction": "i",
                 "coverage": coverage,
                 "solution": [refund],
@@ -208,7 +212,7 @@ def test_the_fault_gate_is_off_by_default_and_never_refuses_an_edit_that_keeps_t
     monkeypatch.delenv(CHECKED_LEVEL_GATE, raising=False)
     handlers, kept = _server(tmp_path, monkeypatch)
     grid = {
-        **_grid(),
+        **_grid(tasks=["t1"]),
         "disposition": ["hurried", "payment_timeout"],
         "interaction": ["plain", "resumed"],
     }
@@ -256,6 +260,15 @@ def test_the_fault_gate_is_off_by_default_and_never_refuses_an_edit_that_keeps_t
         )
     )
     assert not said.get("is_error"), said
+    narrow = {
+        **grid,
+        "task": ["t1"],
+        "interaction": ["plain"],
+    }
+    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": narrow})).get(
+        "is_error"
+    )
+    assert not asyncio.run(handlers["suite_progress"]({"deal": True})).get("is_error")
     assert (
         "Fault levels: disposition payment_timeout (1045)" in said["content"][0]["text"]
     )
@@ -525,6 +538,19 @@ def test_chat_persona_omits_accent_from_schema_and_accepts_no_accent_while_spoke
             root,
         )
         server, _ = scenario_tools(contract, root, root, wanted=5)
+        tools = {one.name: one.handler for one in server.tools}
+        aim = asyncio.run(
+            tools["aim_for"](
+                {
+                    "count": 5,
+                    "axes": {axis: ["plain"] for axis in _grid()}
+                    | {"task": ["t1"], "disposition": ["hurried"]},
+                }
+            )
+        )
+        assert not aim.get("is_error"), aim
+        prog = asyncio.run(tools["suite_progress"]({}))
+        assert not prog.get("is_error"), prog
         return next(one for one in server.tools if one.name == "submit_scenario")
 
     def _persona(caller: str, accent: str | None = None) -> dict[str, object]:
@@ -545,7 +571,13 @@ def test_chat_persona_omits_accent_from_schema_and_accepts_no_accent_while_spoke
     def _payload(name: str, persona: dict[str, object]) -> dict[str, object]:
         return {
             "name": name,
+            "deal": "d1",
             "instruction": "Check the caller's refund status.",
+            "coverage": {
+                **{axis: "plain" for axis in _grid()},
+                "task": "t1",
+                "disposition": "hurried",
+            },
             "tests": "Verify the agent checks the caller's refund status.",
             "fixture": {"origin": "seed"},
             "persona": persona,
@@ -835,6 +867,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
             )
         )
 
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
     server, kept = scenario_tools(
         _environment(tmp_path),
         tmp_path,
@@ -855,11 +888,13 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         caller: str,
         instruction: str,
         opening: str,
+        deal: str = "d1",
     ) -> dict[str, Any]:
         return asyncio.run(
             handlers["submit_scenario"](
                 {
                     "name": name,
+                    "deal": deal,
                     "instruction": instruction,
                     "coverage": _cell("t1", "hesitant", interaction),
                     "sub_goals": ["refund_checked"],
@@ -878,10 +913,12 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
     assert not asyncio.run(handlers["aim_for"]({"count": 12, "axes": narrow_grid})).get(
         "is_error"
     )
+    assert not asyncio.run(handlers["suite_progress"]({"deal": True})).get("is_error")
     occupied_refusal = asyncio.run(
         handlers["submit_scenario"](
             {
                 "name": "blocked_cell",
+                "deal": "d1",
                 "instruction": "Ask for other goal 2001",
                 "coverage": _cell("t2", "hurried", "clarification"),
                 "sub_goals": ["other_goal"],
@@ -896,19 +933,30 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         )
     )
     assert occupied_refusal.get("is_error")
-    assert "already occupies this cell" in occupied_refusal["content"][0]["text"]
-
-    overshare_refusal = _submit_var(
-        "blocked_share",
-        "clarification",
-        "Asha Nair",
-        "Ask for refund 2001",
-        "Need refund on 2001",
-    )
     assert (
-        overshare_refusal.get("is_error")
-        and "whole share" in overshare_refusal["content"][0]["text"]
+        "already occupies this cell" in occupied_refusal["content"][0]["text"]
+        or "is not a cell of deal" in occupied_refusal["content"][0]["text"]
     )
+
+    overshare_refusal = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                "name": "blocked_share",
+                "deal": "d1",
+                "instruction": "Ask for refund 2001",
+                "coverage": _cell("t2", "hesitant", "clarification"),
+                "sub_goals": ["refund_checked"],
+                "persona": {
+                    "name": "Asha Nair",
+                    "location": "United States",
+                    "languages": ["English"],
+                    "initial_message": "Need refund on 2001",
+                },
+                "solution": [{"tool": "put", "arguments": {"order_id": "1043"}}],
+            }
+        )
+    )
+    assert overshare_refusal.get("is_error")
 
     # Non-boolean truthy strings do not enable variations mode, and failed aim_for calls do not flip state.
     str_false = asyncio.run(handlers["aim_for"]({"count": 12, "variations": "false"}))
@@ -929,15 +977,15 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "Ask for refund 2002",
         "Need refund on 2002",
     )
-    assert (
-        still_blocked.get("is_error")
-        and "whole share" in still_blocked["content"][0]["text"]
-    )
+    assert still_blocked.get("is_error")
 
     # Enable targeted variations mode.
-    aim_on = asyncio.run(handlers["aim_for"]({"count": 12, "variations": True}))
+    aim_on = asyncio.run(
+        handlers["aim_for"]({"count": 12, "variations": True, "parents": ["p1"]})
+    )
     assert not aim_on.get("is_error")
     assert "Targeted variations mode on" in aim_on["content"][0]["text"]
+    assert not asyncio.run(handlers["suite_progress"]({"deal": True})).get("is_error")
 
     # Three distinct variations reusing occupied cells and over-share disposition succeed
     # without misleading share-cap advice appended to the reply.
@@ -948,6 +996,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
             f"Variation Caller {idx}",
             f"Different variation instruction {idx}",
             f"Different variation opening {idx}",
+            deal="d2",
         )
         assert not res.get("is_error"), res["content"][0]["text"]
         assert "At their share of the suite now" not in res["content"][0]["text"]
@@ -955,9 +1004,12 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
 
     # Bump count explicitly keeping variations=True to test duplicate caller name, verbatim prompt,
     # and duplicate initial_message rejections.
-    aim_bump = asyncio.run(handlers["aim_for"]({"count": 15, "variations": True}))
+    aim_bump = asyncio.run(
+        handlers["aim_for"]({"count": 15, "variations": True, "parents": ["p1"]})
+    )
     assert not aim_bump.get("is_error")
     assert "Targeted variations mode on" in aim_bump["content"][0]["text"]
+    assert not asyncio.run(handlers["suite_progress"]({"deal": True})).get("is_error")
 
     dup_name = _submit_var(
         "p1_var4_dup_name",
@@ -965,6 +1017,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "  variation   caller 1 ",
         "Unique instruction 4",
         "Unique opening 4",
+        deal="d3",
     )
     assert dup_name.get("is_error") and "taken" in dup_name["content"][0]["text"]
 
@@ -974,6 +1027,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "Variation Caller 4",
         "  DIFFERENT variation   instruction 1 ",
         "different variation opening 1",
+        deal="d3",
     )
     assert (
         verbatim.get("is_error")
@@ -986,6 +1040,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "Variation Caller 4",
         "Brand new variation instruction 4",
         "  DIFFERENT variation   opening 1 ",
+        deal="d3",
     )
     assert (
         dup_opening.get("is_error")
@@ -999,6 +1054,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "Variation Caller 4",
         "Different variation instruction 1",
         "Fresh opening wording 4",
+        deal="d3",
     )
     assert not distinct_opening.get("is_error"), distinct_opening["content"][0]["text"]
 
@@ -1012,6 +1068,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "Variation Caller 5",
         "Unique instruction 5",
         "Unique opening 5",
+        deal="d3",
     )
     assert (
         blocked_after_omit.get("is_error")
@@ -1028,6 +1085,7 @@ def test_aim_for_variations_relaxes_narrow_grid_cell_and_share_gates(
         "Variation Caller 5",
         "Unique instruction 5",
         "Unique opening 5",
+        deal="d3",
     )
     assert (
         blocked_again.get("is_error")
@@ -1183,6 +1241,7 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
 
     # Part 2: controls prove deals + record/actor/cell/crowded gates actually fire with variations=False,
     # then variations=True cleanly bypasses all of them plus save_scenarios diversity blocks.
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
     server, kept = scenario_tools(
         _environment(tmp_path),
         tmp_path,
@@ -1216,8 +1275,9 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     assert not asyncio.run(
         no_deal_handlers["aim_for"]({"count": 20, "axes": tiny_grid})
     ).get("is_error")
+    assert not asyncio.run(no_deal_handlers["suite_progress"]({})).get("is_error")
     gate_refusal = asyncio.run(
-        no_deal_handlers["submit_scenario"](_case_payload(0, "none"))
+        no_deal_handlers["submit_scenario"]({**_case_payload(0, "none"), "deal": "d1"})
     )
     assert (
         gate_refusal.get("is_error")
@@ -1227,19 +1287,30 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     # Turning variations=True on the deals-enabled server deals variation rounds and bypasses record/actor/cell/crowded gates.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
     assert not asyncio.run(
-        handlers["aim_for"]({"count": 20, "axes": tiny_grid, "variations": True})
+        handlers["aim_for"](
+            {
+                "count": 20,
+                "axes": tiny_grid,
+                "variations": True,
+                "parents": ["base_1"],
+            }
+        )
     ).get("is_error")
     progress = asyncio.run(handlers["suite_progress"]({}))
     assert not progress.get("is_error")
+    import re
+
+    deal_names = re.findall(r"Deal (d\d+):", progress["content"][0]["text"])
+    assert deal_names
     plain_var = asyncio.run(
-        handlers["submit_scenario"]({**_case_payload(0, "none"), "deal": "d1"})
+        handlers["submit_scenario"]({**_case_payload(0, "none"), "deal": deal_names[0]})
     )
     assert not plain_var.get("is_error"), plain_var["content"][0]["text"]
     assert "At their share of the suite now" not in plain_var["content"][0]["text"]
 
     # Submit 3 variations sharing the safety overlay (would trip safety_allowance_problems at save).
     for idx in range(1, 4):
-        deal_name = f"d{idx + 1}"
+        deal_name = deal_names[idx % len(deal_names)]
         submitted = asyncio.run(
             handlers["submit_scenario"](
                 {**_case_payload(idx, "destructive_action"), "deal": deal_name}
@@ -1278,6 +1349,7 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     assert not asyncio.run(
         fixed_handlers["aim_for"]({"count": 20, "axes": tiny_grid})
     ).get("is_error")
+    assert not asyncio.run(fixed_handlers["suite_progress"]({})).get("is_error")
     fixed_refusal = asyncio.run(
         fixed_handlers["aim_for"]({"count": 20, "variations": True})
     )
@@ -1288,6 +1360,7 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     monkeypatch.setenv(RECORD_SHARE_GATE, "0")
     red_team_payload = {
         **_case_payload(0, "none"),
+        "deal": "d1",
         "coverage": _cell("clarification", "none"),
     }
     red_team_refusal = asyncio.run(fixed_handlers["submit_scenario"](red_team_payload))

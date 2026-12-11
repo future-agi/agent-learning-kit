@@ -941,10 +941,8 @@ one.
 
 ## 7. Hand it out, one round at a time
 
-**From ten scenarios up, delegate.** Below ten scenarios, write
-the suite yourself: briefing a writer, having it read the world and having it report back costs real turns,
-and below ten that overhead is the whole bill. For 10 to 20 scenarios, `suite_progress` deals 2-3 writers
-(about 5+ scenarios each), scaling up to the concurrency cap above 20. This applies to every 10+ suite
+**From one scenario up, delegate.** For 1 to 9 scenarios, `suite_progress` deals 1 writer; for 10 to 20 scenarios, `suite_progress` deals 2-3 writers
+(about 5+ scenarios each), scaling up to the concurrency cap above 20. This applies to every suite `>= 1`
 (readable worlds, `native_runtime` / unreadable worlds, and variations).
 
 When you delegate, delegate the writing entirely. Splitting a suite and then writing half of it
@@ -957,9 +955,7 @@ as run at once, and a summary of the suite (counts per level, the latest caller 
 same size at fifty cases or a thousand. Brief one writer per deal, each with its deal word for word, that
 summary, and what its cells mean; never the cases already written. A writer submits under its deal, is
 refused outside its cells or on an invented record id, and is stopped when its count is written, so no one
-writer carries the suite. Dealing again closes the round before it. When more is left to write than the
-threshold (9), `suite_progress` automatically deals the next round for speed. When dealing, brief one writer per deal in one message, or write a deal yourself by passing its
-name as `deal` on each `submit_scenario`. Before writing, a writer checks the names it means to give with `names_taken`.
+writer carries the suite. Dealing again closes the round before it. From 1 case up (`deal_above=0`), `suite_progress` automatically deals the next round. When dealing, brief one `scenario_writer` per deal in one message. Before writing, a writer checks the names it means to give with `names_taken`.
 
 When the plan's cells cannot hold the count, `aim_for` says so. Widen the plan first: add the levels this
 agent's tools and world genuinely support, on any axis, and declare them with `aim_for`. Only when the agent

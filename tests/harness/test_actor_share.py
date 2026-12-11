@@ -78,12 +78,14 @@ def _stage(
             }
         )
     )
+    asyncio.run(tools["suite_progress"]({}))
     return tools
 
 
 def _submit(tools: dict[str, Any], name: str, with_actor: bool) -> str:
     args = {
         "name": name,
+        "deal": "d1",
         "instruction": "Keep a note.",
         "coverage": PLACED,
         "actors": ACTOR if with_actor else [],
@@ -271,6 +273,7 @@ def test_one_kind_of_actor_scenario_cannot_take_the_whole_share(tmp_path, monkey
     )
     faulted = {
         "name": "f0",
+        "deal": "d1",
         "instruction": "Keep a note.",
         "coverage": PLACED,
         "faults": FAULT,

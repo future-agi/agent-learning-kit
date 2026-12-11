@@ -3594,7 +3594,7 @@ def test_the_build_s_authoring_stage_keeps_parallel_writers_and_deals_from_ten(
             AgentContract(agent="a"), out=readable, wanted=200
         )
     assert planner._spec.system_prompt.strip()
-    assert deal_above() == 9
+    assert deal_above() == 0
     assert stage.WRITER in planner._spec.workers
     assert stage.DELEGATE_TOOL in planner._spec.builtins
     offered = {t.name for t in planner._spec.servers[stage.SCENARIO_SERVER].tools}
