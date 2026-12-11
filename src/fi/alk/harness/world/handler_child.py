@@ -33,6 +33,7 @@ import contextlib
 import contextvars
 import datetime
 import decimal
+import functools
 import inspect
 import json
 import os
@@ -285,13 +286,35 @@ class OfflineUnsupported(Exception):
     no refusal signature can claim it (`runtime._is_refusal`)."""
 
 
+@functools.lru_cache(maxsize=4096)
+def _compile_source(source: str, filename: str) -> Any:
+    return compile(source, filename, "exec")
+
+
+@functools.lru_cache(maxsize=4096)
+def _source_takes_reference(source: str, entry: str) -> bool:
+    import ast
+
+    try:
+        body = ast.parse(source).body
+    except SyntaxError:
+        return False
+    for node in body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == entry
+        ):
+            return len(node.args.args) >= 3
+    return False
+
+
 def run_handler(source: str, name: str, args: Any, db: Any, *, refusal: type[Exception] = ToolError) -> Any:
     """`handle(args, db)` of a handler's source, with `refusal` its `ToolError`. A class whose LiveKit tools it calls is
     constructed once per episode (`_Episode`), which the world's session carries from call to call."""
     import pickle
 
     namespace: dict[str, Any] = {"ToolError": refusal, "json": json}
-    exec(compile(source, f"<handler:{name}>", "exec"), namespace)  # noqa: S102 - running it is what this is for
+    exec(_compile_source(source, f"<handler:{name}>"), namespace)  # noqa: S102 - running it is what this is for
     handle = namespace.get("handle")
     if not callable(handle):
         # The same error the world raises in process, so the outcome reads the same.
@@ -907,24 +930,12 @@ LOG_HELPERS = {
 
 def takes_reference(checker: object) -> bool:
     """Whether a check, or its source, is written `check(world, calls, reference)`."""
-    import ast
-
     source = (
         checker if isinstance(checker, str) else getattr(checker, "_alk_source", None)
     )
     if source:
         entry = getattr(checker, "_alk_entry", "check")
-        try:
-            body = ast.parse(source).body
-        except SyntaxError:
-            return False
-        for node in body:
-            if (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name == entry
-            ):
-                return len(node.args.args) >= 3
-        return False
+        return _source_takes_reference(source, entry)
     try:
         return len(inspect.signature(checker).parameters) >= 3
     except (TypeError, ValueError):
@@ -958,7 +969,7 @@ def evaluate_authored(
         else f"<{name}>"
     )
     try:
-        exec(compile(source, filename, "exec"), namespace)  # noqa: S102
+        exec(_compile_source(source, filename), namespace)  # noqa: S102
     except Exception as failed:  # noqa: BLE001 - model-written code is reported as broken
         said = (
             f"the check would not compile: {failed}"
