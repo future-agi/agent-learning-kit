@@ -2525,3 +2525,108 @@ def test_local_python_server_mcp_agent_remains_untouched_and_works(
     names, text = asyncio.run(_roundtrip())
     assert names == ["ping_local"]
     assert text == "pong:hi"
+
+
+def test_stdio_mcp_tools_handles_missing_config_and_start_folder(tmp_path: Path) -> None:
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools
+
+    empty_root = tmp_path / "no_mcp"
+    empty_root.mkdir()
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message"}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    assert _stdio_mcp_tools(contract, str(empty_root)) == set()
+
+    sub_root = tmp_path / "with_subdir"
+    (sub_root / "app").mkdir(parents=True)
+    (sub_root / "app" / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack"]}}}),
+        encoding="utf-8",
+    )
+    sub_contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message"}],
+            "runtime": {
+                "language": "python",
+                "workdir": "app",
+                "command": ["python", "agent.py"],
+            },
+        }
+    )
+    assert _stdio_mcp_tools(sub_contract, str(sub_root)) == {"slack_post_message"}
+
+    browser_only_contract = AgentContract.model_validate(
+        {
+            "tools": [],
+            "environment_needs": ["browser"],
+            "runtime": {
+                "language": "python",
+                "workdir": "app",
+                "command": ["python", "agent.py"],
+            },
+        }
+    )
+    assert _stdio_mcp_tools(browser_only_contract, str(sub_root)) == set()
+
+
+def test_user_built_bundle_empty_tools_with_unrelated_handler_keeps_local_python_server(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "server.py").write_text("# local mcp server\n", encoding="utf-8")
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"local": {"command": "python", "args": ["server.py"]}}}),
+        encoding="utf-8",
+    )
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("mcp\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "handlers").mkdir(parents=True)
+    (authoring / "handlers" / "unrelated_world_tool.py").write_text(
+        "def handle(args, db):\n    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "auto", "config": {"name": "a"}},
+        scenario_count=1,
+    )
+    bundle = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=tmp_path / "bundle",
+        include_scenarios=True,
+    )
+    proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert STDIO_PLAN_ENV not in proc.environment
+    assert not any(p.name == "world-mcp" for p in bundle.processes)

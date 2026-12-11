@@ -5170,7 +5170,10 @@ def with_stdio_mcp(
     from .mcp_stdio_plan import (
         STDIO_PLAN_ENV,
         WORLD_MCP_URL_ENV,
+        is_browser_only,
         plan_process_stdio_servers,
+        read_config,
+        server_modules,
     )
     from .releases import TOOL_SERVER_DIRECTORY, WORLD_MCP, WORLD_MCP_CAPABILITY
 
@@ -5191,15 +5194,10 @@ def with_stdio_mcp(
         if isinstance(tool, dict) and str(tool.get("name") or "").strip()
     ]
     bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
-    needs = {
-        str(item).strip().lower()
-        for item in (contract.get("environment_needs") or ())
-        if str(item).strip()
-    }
-    is_browser_only = browser_only or (
-        ("browser" in needs or "desktop" in needs)
-        and not agent_tools
-        and not bound
+    effective_browser_only = browser_only or is_browser_only(
+        contract.get("environment_needs") or (),
+        agent_tools,
+        bound,
     )
     result = plan_process_stdio_servers(
         source,
@@ -5208,18 +5206,30 @@ def with_stdio_mcp(
         agent_tools=agent_tools,
         in_process=bound,
         language=language,
-        browser_only=is_browser_only,
+        browser_only=effective_browser_only,
     )
     if result.plan is None or result.plan.unreadable:
         return plan
+    authored_tools = _world_served_tools((), authoring)
     world_tools = _world_served_tools(bound, authoring)
+    config_entries: dict[str, Any] = {}
+    if result.config_file is not None and result.config_file.is_file():
+        try:
+            config_entries = read_config(result.config_file)
+        except ValueError:
+            config_entries = {}
     swapped_servers: dict[str, dict[str, str]] = {}
     swapped_passthrough: set[str] = set()
     if world_tools:
         for server_name, mapped in result.plan.servers.items():
             if server_name in result.plan.passthrough:
-                swapped_passthrough.add(server_name)
-                swapped_servers[server_name] = dict(mapped)
+                entry = config_entries.get(server_name)
+                is_local_script = isinstance(entry, Mapping) and bool(
+                    server_modules(entry)
+                )
+                if authored_tools and not is_local_script:
+                    swapped_passthrough.add(server_name)
+                    swapped_servers[server_name] = dict(mapped)
             elif mapped and set(mapped.values()) <= world_tools:
                 swapped_servers[server_name] = dict(mapped)
     if not swapped_servers and not swapped_passthrough:

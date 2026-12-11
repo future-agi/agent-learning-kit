@@ -1540,7 +1540,7 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
     root = Path(source_root) if source_root else None
     if root is not None and root.is_dir():
         from ..bundle_author_v2 import in_process_door_bindings
-        from ..mcp_stdio_plan import plan_process_stdio_servers
+        from ..mcp_stdio_plan import is_browser_only, plan_process_stdio_servers
 
         entrypoints = [
             entry.model_dump() if hasattr(entry, "model_dump") else entry
@@ -1550,13 +1550,20 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
         language = str(getattr(runtime, "language", "python") or "python")
         command = list(getattr(runtime, "command", ()) or ())
         workdir = str(getattr(runtime, "workdir", ".") or ".")
+        agent_tools = contract.tool_names()
+        bound = in_process_door_bindings(entrypoints, language)
         result = plan_process_stdio_servers(
             root,
             command,
             working_directory=workdir,
-            agent_tools=contract.tool_names(),
-            in_process=in_process_door_bindings(entrypoints, language),
+            agent_tools=agent_tools,
+            in_process=bound,
             language=language,
+            browser_only=is_browser_only(
+                getattr(contract, "environment_needs", ()) or (),
+                agent_tools,
+                bound,
+            ),
         )
         if result.plan is not None and not result.plan.unreadable:
             names |= result.plan.tools

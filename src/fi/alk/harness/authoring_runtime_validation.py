@@ -1219,12 +1219,19 @@ def _bind_certification_world_tools(
                 live_proof.served_by_world_mcp(endpoints),
             )
             if bound:
+                bind_kwargs: dict[str, Any] = {
+                    "mcp_toolbox": _endpoint_address(endpoints.get("mcp_toolbox", "")),
+                }
+                world_mcp_addr = _endpoint_address(
+                    endpoints.get(live_proof.WORLD_MCP, "")
+                )
+                if world_mcp_addr:
+                    bind_kwargs["world_mcp"] = world_mcp_addr
                 world.bind_tools(
                     _endpoint_address(endpoints.get("tool_proxy", "")),
                     bound,
                     contract.tool_names(),
-                    mcp_toolbox=_endpoint_address(endpoints.get("mcp_toolbox", "")),
-                    world_mcp=_endpoint_address(endpoints.get(live_proof.WORLD_MCP, "")),
+                    **bind_kwargs,
                 )
         except Exception:  # noqa: BLE001 - best-effort binding for contract tools
             pass

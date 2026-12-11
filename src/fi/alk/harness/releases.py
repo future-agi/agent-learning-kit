@@ -60,7 +60,6 @@ from .bundle_v2 import (
     _canonical_json,
 )
 from .mcp_stdio_plan import (
-    MCP_CONFIG_FILE,
     STDIO_PLAN_ENV,
     WORLD_MCP_URL_ENV,
     StdioPlan,

@@ -415,6 +415,24 @@ def is_python_language(language: str) -> bool:
     return str(language or "python").strip().lower() in {"", "python", "py"}
 
 
+def is_browser_only(
+    environment_needs: Iterable[str] = (),
+    agent_tools: Sequence[str] = (),
+    in_process: Iterable[Mapping[str, str]] = (),
+) -> bool:
+    """Whether an agent has a browser/desktop surface and no declared or in-process tools."""
+    needs = {
+        str(item).strip().lower()
+        for item in (environment_needs or ())
+        if str(item).strip()
+    }
+    return bool(
+        ("browser" in needs or "desktop" in needs)
+        and not list(agent_tools)
+        and not list(in_process)
+    )
+
+
 def plan_process_stdio_servers(
     base: Path,
     run_command: Sequence[str],
