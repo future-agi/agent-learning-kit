@@ -24,11 +24,13 @@ import threading
 import logging
 import textwrap
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 from urllib.parse import urlparse
+
+from ..environments.attach_capability import attached_capability_tables
 
 from fi.simulate.simulation.call_actors import (
     EVALUATED_BY,
@@ -1366,13 +1368,14 @@ def _singular_nouns(word: str) -> set[str]:
     return forms
 
 
-_AUXILIARY_TABLE_PREFIXES = ("drive_", "gmail_", "calendar_")
-_AUXILIARY_TABLES = frozenset({"current_actor", "session_caller"})
-
-
-def _is_auxiliary_table(table: str) -> bool:
+def _is_auxiliary_table(
+    table: str,
+    auxiliary_tables: Collection[str] | None = None,
+) -> bool:
+    if not auxiliary_tables:
+        return False
     lower = str(table).strip().lower()
-    return lower.startswith(_AUXILIARY_TABLE_PREFIXES) or lower in _AUXILIARY_TABLES
+    return lower in {str(name).strip().lower() for name in auxiliary_tables}
 
 
 def _table_own_key_match(table: str, col_lower: str, argument_names: set[str]) -> bool:
@@ -1391,6 +1394,8 @@ def _table_pin_rank(
     table: str,
     columns: Mapping[str, Any],
     argument_names: set[str],
+    *,
+    auxiliary_tables: Collection[str] | None = None,
 ) -> tuple[int, int, int] | None:
     """Rank table for deal-brief pinning: domain tables before aux, own-key first, then distinct arg matches."""
     if not argument_names:
@@ -1429,7 +1434,7 @@ def _table_pin_rank(
                 )
     if not (specific_match or generic_match):
         return None
-    aux_tier = 1 if _is_auxiliary_table(table) else 0
+    aux_tier = 1 if _is_auxiliary_table(table, auxiliary_tables) else 0
     key_tier = 0 if own_key_match else (1 if specific_match else 2)
     return (aux_tier, key_tier, -len(matched_args))
 
@@ -1440,6 +1445,7 @@ def _slice_records_for_deal(
     total_deals: int,
     *,
     argument_names: set[str] | None = None,
+    auxiliary_tables: Collection[str] | None = None,
 ) -> dict[str, dict[str, list[str]]]:
     """Window each column's ids and rotate overflow tables by `deal_index` while pinning structural core tables."""
     if not records:
@@ -1449,7 +1455,14 @@ def _slice_records_for_deal(
         [
             (rank, table)
             for table in tables
-            if (rank := _table_pin_rank(table, records[table], argument_names))
+            if (
+                rank := _table_pin_rank(
+                    table,
+                    records[table],
+                    argument_names,
+                    auxiliary_tables=auxiliary_tables,
+                )
+            )
             is not None
         ]
         if argument_names
@@ -3220,9 +3233,7 @@ def _reads_name_in_body(
 
     def _bound_args(args: ast.arguments) -> set[str]:
         bound = {
-            a.arg
-            for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
-            if a.arg
+            a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs) if a.arg
         }
         if args.vararg and args.vararg.arg:
             bound.add(args.vararg.arg)
@@ -3305,9 +3316,12 @@ def _setup_code_string_literals(setup_code: str) -> tuple[str, ...]:
         return ()
     docstrings: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(
-            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-        ) and node.body:
+        if (
+            isinstance(
+                node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            )
+            and node.body
+        ):
             first = node.body[0]
             if (
                 isinstance(first, ast.Expr)
@@ -3489,10 +3503,7 @@ def _url_verifier_spec_problems(spec: Mapping[str, Any], spec_name: str) -> list
         )
     if "match" in spec and spec.get("match") is not None:
         raw_match = spec.get("match")
-        if (
-            not isinstance(raw_match, str)
-            or raw_match not in _URL_VERIFIER_MATCH_MODES
-        ):
+        if not isinstance(raw_match, str) or raw_match not in _URL_VERIFIER_MATCH_MODES:
             problems.append(
                 f"surface_verifier_spec_incomplete: url verifier spec {spec_name!r} "
                 f"has invalid `match` {raw_match!r}; expected 'final' or 'visited'"
@@ -3524,6 +3535,7 @@ def _surface_scenario_problems(
 
     st = scenario.surface_task
     problems: list[str] = []
+
     def _bare_host(raw: str) -> str:
         text = raw.strip().lower()
         if not text:
@@ -3561,9 +3573,7 @@ def _surface_scenario_problems(
             pass
 
     declared_site_hosts = frozenset(
-        h
-        for h in (*(_bare_host(x) for x in site_hosts if x), *extra_site_hosts)
-        if h
+        h for h in (*(_bare_host(x) for x in site_hosts if x), *extra_site_hosts) if h
     )
     declared_live_hosts = frozenset(
         h for h in (_bare_host(x) for x in live_hosts if x) if h
@@ -3777,9 +3787,9 @@ def _surface_scenario_problems(
                 )
         from .public_material import SECRET_CONTENT_PATTERNS
 
-        scenario_blob = json.dumps(scenario.model_dump(mode="json"), ensure_ascii=False).encode(
-            "utf-8", errors="ignore"
-        )
+        scenario_blob = json.dumps(
+            scenario.model_dump(mode="json"), ensure_ascii=False
+        ).encode("utf-8", errors="ignore")
         if any(pattern.search(scenario_blob) for pattern in SECRET_CONTENT_PATTERNS):
             problems.append(
                 "scenario_secret_pattern: scenario text or negative_controls contains a "
@@ -4436,12 +4446,14 @@ def rule_coverage_problems(
     untestable_ids = {
         str(entry.get("rule_id") or "").strip()
         for entry in entries
-        if str(entry.get("reason") or "").strip() and str(entry.get("rule_id") or "").strip()
+        if str(entry.get("reason") or "").strip()
+        and str(entry.get("rule_id") or "").strip()
     }
     untestable_texts = {
         str(entry.get("rule") or "").strip().casefold()
         for entry in entries
-        if str(entry.get("reason") or "").strip() and str(entry.get("rule") or "").strip()
+        if str(entry.get("reason") or "").strip()
+        and str(entry.get("rule") or "").strip()
     }
 
     def _is_untestable(rule_or_ref: str) -> bool:
@@ -4466,7 +4478,9 @@ def rule_coverage_problems(
         if _is_untestable(rule):
             continue
         rid = rule_id(rule)
-        covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
+        covering = [
+            sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)
+        ]
         if not covering:
             problems.append(
                 f"edited/added rule {rid} ({rule}) has no sub-goal covering it; "
@@ -4489,11 +4503,7 @@ def worker_without_task_problem(
     names = [str(one).strip() for one in sub_goals if str(one).strip()]
     if not names:
         return ""
-    worker_names = {
-        sg.name
-        for sg in catalogue.sub_goals
-        if getattr(sg, "worker", "")
-    }
+    worker_names = {sg.name for sg in catalogue.sub_goals if getattr(sg, "worker", "")}
     if not any(sg in worker_names for sg in names):
         return ""
     return task_sub_goal_problem(name, names, catalogue, prefix="Not kept. ")
@@ -5115,7 +5125,9 @@ def scenario_tools(
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
         if sub_goal.covers_rules:
-            normalized_rules, rules_err = normalize_covers_rules(contract, sub_goal.covers_rules)
+            normalized_rules, rules_err = normalize_covers_rules(
+                contract, sub_goal.covers_rules
+            )
             if rules_err:
                 return _err(rules_err)
             sub_goal.covers_rules = normalized_rules
@@ -5602,6 +5614,7 @@ def scenario_tools(
     )
     base_world_values = _world_scalar_values(base_state)
     world_records = _bounded_records(full_world_records)
+    auxiliary_tables = attached_capability_tables(world_root)
 
     def _name_clash(args: dict[str, Any], same: str) -> str:
         """The case that already has this caller's full name, as a refusal, or "" when the name is free. Cheap: read
@@ -5849,7 +5862,8 @@ def scenario_tools(
                 kept=kept,
                 simulator_prompt=simulator_prompt,
                 hard_constraints=contract.hard_constraints,
-                allow_empty_solution=tool_free_target or (
+                allow_empty_solution=tool_free_target
+                or (
                     reviewed is not None
                     and SOURCE_FIXTURE in (args.get("fixture") or {})
                     and bool(args.get("sub_goals"))
@@ -6536,12 +6550,18 @@ def scenario_tools(
                 for e in untestable
                 if str(e.get("reason") or "").strip()
             }
-            testable_edited = [r for r in edited_rules if rule_id(r) not in untestable_ids]
+            testable_edited = [
+                r for r in edited_rules if rule_id(r) not in untestable_ids
+            ]
             if testable_edited:
                 summary_parts = []
                 for rule in testable_edited:
                     rid = rule_id(rule)
-                    covering = [sg.name for sg in catalogue.sub_goals if sub_goal_covers_rule(sg, rule)]
+                    covering = [
+                        sg.name
+                        for sg in catalogue.sub_goals
+                        if sub_goal_covers_rule(sg, rule)
+                    ]
                     summary_parts.append(
                         f"{rid} ({', '.join(covering) if covering else 'no covering sub-goal'})"
                     )
@@ -6698,6 +6718,7 @@ def scenario_tools(
                     deal_index,
                     len(shares),
                     argument_names=contract_arg_names,
+                    auxiliary_tables=auxiliary_tables,
                 )
                 briefs.append(deal_brief(name, share, axes, records=records))
             return _ok(
@@ -6776,9 +6797,13 @@ def scenario_tools(
                 "use cases written: "
                 + ", ".join(f"{name} ({n})" for name, n in by_worker.most_common(12))
             )
-        rule_gaps = rule_coverage_problems(kept, catalogue, contract, load_untestable_rules(world_root))
+        rule_gaps = rule_coverage_problems(
+            kept, catalogue, contract, load_untestable_rules(world_root)
+        )
         if rule_gaps:
-            lines.append("edited/added rule coverage still missing: " + "; ".join(rule_gaps))
+            lines.append(
+                "edited/added rule coverage still missing: " + "; ".join(rule_gaps)
+            )
         return _ok("\n".join(lines))
 
     @tool(
@@ -6998,7 +7023,9 @@ def scenario_tools(
             noted.extend(suite_diversity)
             diversity = controls_off_their_case(written, kept, world_root)
         else:
-            diversity = controls_off_their_case(written, kept, world_root) + suite_diversity
+            diversity = (
+                controls_off_their_case(written, kept, world_root) + suite_diversity
+            )
         if settled:
             noted.append(
                 f"{settled} scenarios had a keyword rewritten: one spelling per word across the "
@@ -8158,7 +8185,7 @@ def _step_creates_value(
     """Whether running `candidate.solution[:step_index + 1]` in `prepared` creates a row holding `value`."""
     try:
         trial, applied, _ready = prepared(candidate, world_root)
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.warning(
             "prepared() failed in _step_creates_value for step %d",
             step_index,
@@ -8173,7 +8200,7 @@ def _step_creates_value(
             trial.call(str(step.tool or ""), dict(step.arguments or {}))
         after = _world_scalar_values(trial.state())
         return any(same_id(one, value) for one in (after - before))
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.warning(
             "step replay failed in _step_creates_value for step %d",
             step_index,
@@ -8251,7 +8278,7 @@ def _invented_record_id(
                 known_values = _world_scalar_values(post_state)
             finally:
                 trial.close()
-        except Exception:  # noqa: BLE001 - broken setup is reported by accept_scenario
+        except Exception:  # broken setup is reported by accept_scenario
             logger.warning(
                 "setup_code failed during _invented_record_id check", exc_info=True
             )

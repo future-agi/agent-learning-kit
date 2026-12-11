@@ -75,6 +75,30 @@ def capability_tables(capability: Path) -> list[str]:
     ]
 
 
+def attached_capability_tables(world_root: Path | None) -> frozenset[str]:
+    """Auxiliary tables from `world_root`'s `mcp_capabilities.json` plus `SHARED_TABLES` and `current_actor`, or empty when absent."""
+    if world_root is None:
+        return frozenset()
+    for base in (world_root, world_root.parent):
+        attachments_path = base / ATTACHMENTS
+        if attachments_path.is_file():
+            try:
+                data = _read_json(attachments_path)
+            except (OSError, ValueError):
+                return frozenset()
+            if not isinstance(data, dict):
+                return frozenset()
+            tables = {
+                str(table).strip()
+                for info in data.values()
+                if isinstance(info, dict)
+                for table in (info.get("tables") or [])
+                if str(table).strip()
+            }
+            return frozenset(tables | SHARED_TABLES | {"current_actor"})
+    return frozenset()
+
+
 def diverged(vertical: Path, capability: Path) -> list[str]:
     """The capability's tools whose handler or definition the vertical holds and has changed."""
     own = {tool["name"]: tool for tool in _read_json(vertical / "tools.json")}

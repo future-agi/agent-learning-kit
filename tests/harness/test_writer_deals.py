@@ -7,7 +7,7 @@ import asyncio
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -43,8 +43,10 @@ def _grid(tasks: list[str] = TASKS) -> dict[str, list[str]]:
 def _environment(root: Path) -> AgentContract:
     class Notes(GeneratedWorld):
         name = "notes"
-        tools = [{"name": "put"}]
-        handlers = {"put": "def handle(args, db):\n    return {'ok': 1}\n"}
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "put"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "put": "def handle(args, db):\n    return {'ok': 1}\n"
+        }
 
     world = Notes(":memory:")
     world.connection.executescript(
@@ -651,8 +653,11 @@ def _seeded_environment(
 ) -> AgentContract:
     class Orders(GeneratedWorld):
         name = "orders"
-        tools = [{"name": "get_order", "read_only": True}, {"name": "start_return"}]
-        handlers = {
+        tools: ClassVar[list[dict[str, Any]]] = [
+            {"name": "get_order", "read_only": True},
+            {"name": "start_return"},
+        ]
+        handlers: ClassVar[dict[str, str]] = {
             "get_order": "def handle(args, db):\n    return {'ok': 1}\n",
             "start_return": "def handle(args, db):\n    return {'ok': 1}\n",
         }
@@ -803,12 +808,12 @@ def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_create
 
     class Store(GeneratedWorld):
         name = "store"
-        tools = [
+        tools: ClassVar[list[dict[str, Any]]] = [
             {"name": "update_contact"},
             {"name": "adjust_stock"},
             {"name": "create_support_ticket"},
         ]
-        handlers = {
+        handlers: ClassVar[dict[str, str]] = {
             "update_contact": "def handle(args, db):\n    return {'ok': 1}\n",
             "adjust_stock": "def handle(args, db):\n    return {'ok': 1}\n",
             "create_support_ticket": (
@@ -943,12 +948,12 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
 
     class Shop(GeneratedWorld):
         name = "shop"
-        tools = [
+        tools: ClassVar[list[dict[str, Any]]] = [
             {"name": "create_order"},
             {"name": "add_item"},
             {"name": "get_order_post"},
         ]
-        handlers = {
+        handlers: ClassVar[dict[str, str]] = {
             "create_order": (
                 "def handle(args, db):\n"
                 "    db.execute('INSERT INTO orders(order_id, status) VALUES (?, ?)', (args['order_id'], 'open'))\n"
@@ -1052,8 +1057,11 @@ def test_deal_briefs_pin_agent_tables_over_alphabetical_filler(tmp_path, monkeyp
 
     class AlphaWorld(GeneratedWorld):
         name = "alpha"
-        tools = [{"name": "lookup_customer"}, {"name": "cancel_order"}]
-        handlers = {
+        tools: ClassVar[list[dict[str, Any]]] = [
+            {"name": "lookup_customer"},
+            {"name": "cancel_order"},
+        ]
+        handlers: ClassVar[dict[str, str]] = {
             "lookup_customer": "def handle(args, db):\n    return {}\n",
             "cancel_order": "def handle(args, db):\n    return {}\n",
         }
@@ -1159,8 +1167,10 @@ def test_deal_briefs_pin_shapes_p1_to_p5_and_cap_four(
 
     class ShapeWorld(GeneratedWorld):
         name = "shape"
-        tools = [{"name": f"op_{i}"} for i in range(len(arg_list))]
-        handlers = {
+        tools: ClassVar[list[dict[str, Any]]] = [
+            {"name": f"op_{i}"} for i in range(len(arg_list))
+        ]
+        handlers: ClassVar[dict[str, str]] = {
             f"op_{i}": "def handle(args, db):\n    return {}\n"
             for i in range(len(arg_list))
         }
@@ -1215,8 +1225,10 @@ def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(
 
     class BigWorld(GeneratedWorld):
         name = "big"
-        tools = [{"name": "noop"}]
-        handlers = {"noop": "def handle(args, db):\n    return {}\n"}
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "noop"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "noop": "def handle(args, db):\n    return {}\n"
+        }
 
     world = BigWorld(":memory:")
     stmts = [
@@ -1551,8 +1563,10 @@ def test_every_deal_brief_carries_the_table_the_tools_name_their_id_after(
 
         class EnvWorld(GeneratedWorld):
             name = env_name
-            tools = [{"name": one["name"]} for one in raw_tools]
-            handlers = {
+            tools: ClassVar[list[dict[str, Any]]] = [
+                {"name": one["name"]} for one in raw_tools
+            ]
+            handlers: ClassVar[dict[str, str]] = {
                 one["name"]: "def handle(args, db):\n    return {}\n"
                 for one in raw_tools
             }
@@ -1561,6 +1575,11 @@ def test_every_deal_brief_carries_the_table_the_tools_name_their_id_after(
         world.connection.executescript(sql)
         save(world, work_dir, notes="test", sequences=[])
         save_catalogue(Catalogue(sub_goals=[]), work_dir)
+        caps_file = env_root / env_name / "mcp_capabilities.json"
+        if caps_file.is_file():
+            (work_dir / "mcp_capabilities.json").write_text(
+                caps_file.read_text(encoding="utf-8"), encoding="utf-8"
+            )
         contract = AgentContract(
             agent=env_name,
             real_use_cases=[env_name],
@@ -1595,8 +1614,10 @@ def test_refusal_offers_ids_for_the_argument_that_was_invented(tmp_path, monkeyp
 
     class RetailLike(GeneratedWorld):
         name = "retail_like"
-        tools = [{"name": "start_return"}]
-        handlers = {"start_return": "def handle(args, db):\n    return {}\n"}
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "start_return"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "start_return": "def handle(args, db):\n    return {}\n"
+        }
 
     world = RetailLike(":memory:")
     stmts = [
@@ -1688,4 +1709,269 @@ def test_a_setup_that_fails_tells_the_writer_about_the_setup(tmp_path, monkeypat
     assert reply.get("is_error")
     said = _text(reply)
     assert "setup failed" in said and "boom" in said
+    assert "not in the world's readable records" not in said
+
+
+def test_attached_capability_tables_rank_behind_domain_tables(tmp_path, monkeypatch):
+    from fi.alk import environments
+    from fi.alk.environments.attach_capability import ATTACHMENTS, capability_tables
+
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    env_root = Path(environments.__file__).parent
+
+    capability_names = (
+        "slack_channel_digest",
+        "sheets_expense_reconciliation",
+        "hubspot_lead_followup",
+        "drive_policy_search",
+        "gmail_inbox_triage",
+        "calendar_scheduling_desk",
+    )
+    attachments = {
+        cap: {"tables": capability_tables(env_root / cap)} for cap in capability_names
+    }
+    (tmp_path / ATTACHMENTS).write_text(json.dumps(attachments), encoding="utf-8")
+
+    class DomainWithCapabilities(GeneratedWorld):
+        name = "domain_with_caps"
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "process_domain"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "process_domain": "def handle(args, db):\n    return {}\n"
+        }
+
+    world = DomainWithCapabilities(":memory:")
+    world.connection.executescript(
+        "\n".join(
+            [
+                "CREATE TABLE slack_channels(channel_id TEXT);",
+                "INSERT INTO slack_channels(channel_id) VALUES ('CH-1');",
+                "CREATE TABLE sheets_tabs(spreadsheet_id TEXT);",
+                "INSERT INTO sheets_tabs(spreadsheet_id) VALUES ('SH-1');",
+                "CREATE TABLE hubspot_objects(object_id TEXT);",
+                "INSERT INTO hubspot_objects(object_id) VALUES ('HS-1');",
+                "CREATE TABLE drive_files(file_id TEXT);",
+                "INSERT INTO drive_files(file_id) VALUES ('DR-1');",
+                "CREATE TABLE gmail_threads(thread_id TEXT);",
+                "INSERT INTO gmail_threads(thread_id) VALUES ('GM-1');",
+                "CREATE TABLE calendar_events(event_id TEXT);",
+                "INSERT INTO calendar_events(event_id) VALUES ('CA-1');",
+                "CREATE TABLE orders(order_id TEXT);",
+                "INSERT INTO orders(order_id) VALUES ('ORD-1');",
+                "CREATE TABLE customers(customer_id TEXT);",
+                "INSERT INTO customers(customer_id) VALUES ('CUS-1');",
+                "CREATE TABLE invoices(invoice_id TEXT);",
+                "INSERT INTO invoices(invoice_id) VALUES ('INV-1');",
+                "CREATE TABLE vendors(vendor_id TEXT);",
+                "INSERT INTO vendors(vendor_id) VALUES ('VEN-1');",
+            ]
+        )
+    )
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="domain_with_caps",
+        real_use_cases=["process domain"],
+        tools=[
+            ToolSpec(
+                name="process_domain",
+                args=[
+                    "channel_id",
+                    "spreadsheet_id",
+                    "object_id",
+                    "file_id",
+                    "thread_id",
+                    "event_id",
+                    "order_id",
+                    "customer_id",
+                    "invoice_id",
+                    "vendor_id",
+                ],
+            )
+        ],
+    )
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) >= 2
+    for col in (
+        "orders.order_id:",
+        "customers.customer_id:",
+        "invoices.invoice_id:",
+        "vendors.vendor_id:",
+    ):
+        assert all(col in section for section in sections), col
+
+
+def test_core_table_with_capability_prefix_keeps_pin_when_capability_not_attached(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+
+    class CalendarCoreWorld(GeneratedWorld):
+        name = "calendar_core"
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "book_calendar_event"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "book_calendar_event": "def handle(args, db):\n    return {}\n"
+        }
+
+    world = CalendarCoreWorld(":memory:")
+    world.connection.executescript(
+        "\n".join(
+            [
+                "CREATE TABLE calendar_events(event_id TEXT);",
+                "INSERT INTO calendar_events(event_id) VALUES ('EVT-1');",
+                "CREATE TABLE venues(venue_id TEXT);",
+                "INSERT INTO venues(venue_id) VALUES ('VEN-1');",
+                "CREATE TABLE organizers(organizer_id TEXT);",
+                "INSERT INTO organizers(organizer_id) VALUES ('ORG-1');",
+                "CREATE TABLE rooms(room_id TEXT);",
+                "INSERT INTO rooms(room_id) VALUES ('RM-1');",
+                "CREATE TABLE z_attendees(attendee_id TEXT);",
+                "INSERT INTO z_attendees(attendee_id) VALUES ('ATT-1');",
+                "CREATE TABLE z_tags(tag_id TEXT);",
+                "INSERT INTO z_tags(tag_id) VALUES ('TAG-1');",
+            ]
+        )
+    )
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="calendar_core",
+        real_use_cases=["book calendar event"],
+        tools=[
+            ToolSpec(
+                name="book_calendar_event",
+                args=[
+                    "event_id",
+                    "venue_id",
+                    "organizer_id",
+                    "room_id",
+                    "attendee_id",
+                ],
+            )
+        ],
+    )
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) >= 2
+    assert all("calendar_events.event_id:" in section for section in sections)
+
+
+def test_core_table_keeps_pin_when_other_capability_attached(tmp_path, monkeypatch):
+    from fi.alk import environments
+    from fi.alk.environments.attach_capability import ATTACHMENTS, capability_tables
+
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    env_root = Path(environments.__file__).parent
+    (tmp_path / ATTACHMENTS).write_text(
+        json.dumps(
+            {
+                "gmail_inbox_triage": {
+                    "tables": capability_tables(env_root / "gmail_inbox_triage")
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class CalendarWithGmail(GeneratedWorld):
+        name = "calendar_with_gmail"
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "book_calendar_event"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "book_calendar_event": "def handle(args, db):\n    return {}\n"
+        }
+
+    world = CalendarWithGmail(":memory:")
+    world.connection.executescript(
+        "\n".join(
+            [
+                "CREATE TABLE gmail_threads(thread_id TEXT);",
+                "INSERT INTO gmail_threads(thread_id) VALUES ('GM-1');",
+                "CREATE TABLE calendar_events(event_id TEXT);",
+                "INSERT INTO calendar_events(event_id) VALUES ('EVT-1');",
+                "CREATE TABLE venues(venue_id TEXT);",
+                "INSERT INTO venues(venue_id) VALUES ('VEN-1');",
+                "CREATE TABLE organizers(organizer_id TEXT);",
+                "INSERT INTO organizers(organizer_id) VALUES ('ORG-1');",
+                "CREATE TABLE rooms(room_id TEXT);",
+                "INSERT INTO rooms(room_id) VALUES ('RM-1');",
+                "CREATE TABLE z_attendees(attendee_id TEXT);",
+                "INSERT INTO z_attendees(attendee_id) VALUES ('ATT-1');",
+            ]
+        )
+    )
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="calendar_with_gmail",
+        real_use_cases=["book calendar event"],
+        tools=[
+            ToolSpec(
+                name="book_calendar_event",
+                args=["thread_id", "event_id", "venue_id", "organizer_id", "room_id"],
+            )
+        ],
+    )
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) >= 2
+    assert all("calendar_events.event_id:" in section for section in sections)
+
+
+def test_prepared_exception_defers_to_accept_scenario(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+
+    def boom_prepared(*_args, **_kwargs):
+        raise RuntimeError("prepared exploded")
+
+    def accept_reporting_failure(candidate, *_args, **_kwargs):
+        return {
+            "is_error": True,
+            "content": [{"type": "text", "text": "setup failed: prepared exploded"}],
+        }
+
+    monkeypatch.setattr(tools_module, "prepared", boom_prepared)
+    monkeypatch.setattr(tools_module, "accept_scenario", accept_reporting_failure)
+    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    case = {
+        **_case("c1", deals["d1"][0], "d1"),
+        "setup_code": "def setup(world):\n    pass\n",
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "ORD-999"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
+    }
+    reply = asyncio.run(handlers["submit_scenario"](case))
+    assert reply.get("is_error")
+    said = _text(reply)
+    assert "setup failed: prepared exploded" in said
     assert "not in the world's readable records" not in said
