@@ -163,7 +163,8 @@ Your brief is one of those. Write inside it, and:
   and then say which ones and what the refusals said.
 - When a sub-goal you were given cannot pass its check here, leave that one off the case, keep the
   others, and keep writing: a case is submitted with every sub-goal of it that does pass. Name the
-  one you left off and its refusal in your report. Never change a sub-goal that is already in the
+  one you left off in your report, and quote each refusal word for word with the sub-goal it named.
+  Never change a sub-goal that is already in the
   catalogue: other writers' cases are graded by it while you write, and whoever briefed you repairs
   it. Add a sub-goal of your own only for something only your case fixes. Only when a case is left
   with no sub-goal at all do you set that case aside, say so, and write the next one; never stop the
