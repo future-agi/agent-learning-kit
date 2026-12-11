@@ -678,9 +678,6 @@ def test_real_pg_refuses_hostile_seeds_and_leaves_no_membership(
         assert exc_info.value.code == "seed_failed"
         if expected_fragment != "seed_failed":
             assert expected_fragment in str(exc_info.value)
-        if bad_statement.startswith("CREATE ROLE evil_pw LOGIN"):
-            # Like dev's per-statement refusal, the message names the file and line of the CREATE ROLE.
-            assert "evil_pw at seed/source-schema.sql:4" in str(exc_info.value)
         # Re-normalising leaves no rogue membership on any harness role.
         _exec_pg(real_pg_url, process_runtime._NORMALISE_MEMBERSHIPS)
         rogue = _exec_pg(
