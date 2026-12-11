@@ -2066,16 +2066,39 @@ _YARN_BERRY_INSTALL = [
     "--immutable",
     "--mode=skip-build",
 ]
+_NPM_INSTALL_PINNED_UNLOCKED_LEGACY_PEERS = [
+    *_NPM_INSTALL_PINNED_UNLOCKED,
+    "--legacy-peer-deps",
+]
+_NPM_INSTALL_UNLOCKED_LEGACY_PEERS = [
+    *_NPM_INSTALL_UNLOCKED,
+    "--legacy-peer-deps",
+]
+_PNPM_INSTALL_UNFROZEN = [
+    "--no-frozen-lockfile" if token == "--frozen-lockfile" else token
+    for token in _PNPM_INSTALL
+]
+_YARN1_INSTALL_UNFROZEN = [
+    token for token in _YARN1_INSTALL if token != "--frozen-lockfile"
+]
+_YARN_BERRY_INSTALL_MUTABLE = [
+    token for token in _YARN_BERRY_INSTALL if token != "--immutable"
+]
 _NODE_INSTALLS: dict[tuple[str, ...], str] = {
     tuple(_NPM_INSTALL): "package-lock.json",
     tuple(_NPM_INSTALL_UNPINNED): "package-lock.json",
     tuple(_NPM_INSTALL_UNLOCKED): "package.json",
     tuple(_NPM_INSTALL_PINNED_UNLOCKED): "package.json",
+    tuple(_NPM_INSTALL_PINNED_UNLOCKED_LEGACY_PEERS): "package.json",
+    tuple(_NPM_INSTALL_UNLOCKED_LEGACY_PEERS): "package.json",
     tuple(_PNPM_INSTALL): "pnpm-lock.yaml",
+    tuple(_PNPM_INSTALL_UNFROZEN): "pnpm-lock.yaml",
     tuple(_YARN1_INSTALL): "yarn.lock",
+    tuple(_YARN1_INSTALL_UNFROZEN): "yarn.lock",
     tuple(_YARN_BERRY_INSTALL): "yarn.lock",
+    tuple(_YARN_BERRY_INSTALL_MUTABLE): "yarn.lock",
 }
-_NODE_INSTALL_COMMANDS = (
+_NODE_TIER0_INSTALL_COMMANDS = (
     _NPM_INSTALL,
     _NPM_INSTALL_UNPINNED,
     _NPM_INSTALL_UNLOCKED,
@@ -2083,6 +2106,14 @@ _NODE_INSTALL_COMMANDS = (
     _PNPM_INSTALL,
     _YARN1_INSTALL,
     _YARN_BERRY_INSTALL,
+)
+_NODE_INSTALL_COMMANDS = (
+    *_NODE_TIER0_INSTALL_COMMANDS,
+    _NPM_INSTALL_PINNED_UNLOCKED_LEGACY_PEERS,
+    _NPM_INSTALL_UNLOCKED_LEGACY_PEERS,
+    _PNPM_INSTALL_UNFROZEN,
+    _YARN1_INSTALL_UNFROZEN,
+    _YARN_BERRY_INSTALL_MUTABLE,
 )
 _NODE_LAYOUT_UNSUPPORTED = (
     "runtime_node_layout_unsupported: run a listed workspace member from the workspace root's "
@@ -8459,6 +8490,9 @@ def _author_bundle_v2_impl(
         data_store=contract_body.get("data_store"),
         environment_needs=contract_body.get("environment_needs"),
     )
+    from . import install_ladder
+
+    plan = install_ladder.promote(plan, authoring_root)
     node_control = _node_control(plan.processes, plan.control_service or "")
     trace_bindings = (
         _source_tool_trace_bindings(

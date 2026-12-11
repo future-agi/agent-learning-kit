@@ -71,7 +71,7 @@ from .privilege import isolation_mode
 from .repair_controller import RepairAction, RepairOutcome
 from .voice_transport import detect_unsupported_voice_transport
 
-_KIT_TERMINAL = frozenset({RepairAction.REJECT})
+_KIT_TERMINAL = frozenset({RepairAction.REJECT, RepairAction.ASK})
 _MAX_KIT_ADAPTATIONS = 8
 _GENERIC_CANDIDATE_FILES = frozenset(
     {
@@ -2514,7 +2514,13 @@ def _prepare_runtime_work(
 
 
 def _runtime_provider(
-    job, secrets: Path, authoring: Path, *, local_runtime: bool, generic: bool
+    job,
+    secrets: Path,
+    authoring: Path,
+    *,
+    local_runtime: bool,
+    generic: bool,
+    allow_install_ladder: bool = True,
 ):
     """The process runtime provider validation starts the bundle with."""
     capabilities = None if local_runtime else outbound.load_capabilities(unlink=False)
@@ -2548,6 +2554,7 @@ def _runtime_provider(
             capabilities.expires_at if capabilities is not None else None
         ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
+        kit_root=(authoring / "generic-harness") if allow_install_ladder else None,
         runtime_validation=True,
         build_inputs_path=authoring / ".futureagi" / "build-inputs.json",
     )
@@ -2720,7 +2727,11 @@ async def validate_once(
             )
         )
         provider = _runtime_provider(
-            job, secrets, authoring, local_runtime=local_runtime, generic=generic
+            job,
+            secrets,
+            authoring,
+            local_runtime=local_runtime,
+            generic=generic,
         )
         if hasattr(provider, "clear_blocked_egress_hosts"):
             provider.clear_blocked_egress_hosts()
@@ -3906,7 +3917,12 @@ async def prove_on_sealed_runtime(
         # pass through that directory only, so a seed file under the private authoring tree is out of their reach.
         bundle = Path(shutil.copytree(bundle, work / "bundle", symlinks=True))
         provider = _runtime_provider(
-            job, secrets, authoring, local_runtime=local_runtime, generic=generic
+            job,
+            secrets,
+            authoring,
+            local_runtime=local_runtime,
+            generic=generic,
+            allow_install_ladder=False,
         )
         if hasattr(provider, "clear_blocked_egress_hosts"):
             provider.clear_blocked_egress_hosts()
@@ -4948,6 +4964,10 @@ async def _validate_and_repair(
             attempt += 1
             # A record left by an earlier attempt must never speak for this one.
             failure_record.clear()
+            tiers_path = authoring / "generic-harness" / "install-tiers.json"
+            used_marker_path = authoring / "generic-harness" / ".install-ladder-used"
+            used_marker_path.unlink(missing_ok=True)
+            tiers_before = tiers_path.read_bytes() if tiers_path.is_file() else None
             try:
                 validation_started = _held_clock()
                 result = await validate(job, source, authoring)
@@ -4969,6 +4989,36 @@ async def _validate_and_repair(
                     raise
                 if readiness_only and exc.phase == "scenarios":
                     raise
+                tiers_after = tiers_path.read_bytes() if tiers_path.is_file() else None
+                ladder_used_this_attempt = used_marker_path.is_file()
+                if not readiness_only and _is_soft_only_error(exc):
+                    if tiers_after is not None and tiers_after != tiers_before:
+                        if kit_adapt_rounds >= _MAX_KIT_ADAPTATIONS:
+                            raise RuntimeValidationError(
+                                "environment",
+                                "install tier recorded but kit adaptation bound exhausted before sealing",
+                            )
+                        attempt_elapsed = max(0.0, _held_clock() - validation_started)
+                        remaining = deadline_headroom(
+                            max(last_validation, attempt_elapsed)
+                        )
+                        if remaining is not None and remaining <= 0:
+                            raise RuntimeValidationError(
+                                "environment",
+                                "install tier recorded but build deadline headroom exhausted before sealing",
+                            )
+                        candidate_hash = _generic_candidate_hash(source, authoring)
+                        kit_adapt_rounds += 1
+                        print(
+                            "kit adaptation: install tier recorded before soft outcome; re-validating promoted bundle",
+                            flush=True,
+                        )
+                        continue
+                    if ladder_used_this_attempt:
+                        raise RuntimeValidationError(
+                            "environment",
+                            "install ladder recovered but promotion did not seal the tier",
+                        )
                 diagnostics = exc.diagnostics or (
                     _fallback_diagnostic(exc, authoring=authoring),
                 )
@@ -5054,6 +5104,11 @@ async def _validate_and_repair(
                                 flush=True,
                             )
                         else:
+                            if (
+                                decision.action is RepairAction.ASK
+                                and decision.request is not None
+                            ):
+                                policy.release_unasked(decision.request)
                             repair_controller.reopen(decision.sequence)
                             repair_controller.record_result(
                                 decision.sequence,
@@ -5439,6 +5494,32 @@ async def _validate_and_repair(
                 candidate_hash = after_hash
             else:
                 last_error = None
+                tiers_after = tiers_path.read_bytes() if tiers_path.is_file() else None
+                ladder_used_this_attempt = used_marker_path.is_file()
+                if tiers_after is not None and tiers_after != tiers_before:
+                    if kit_adapt_rounds >= _MAX_KIT_ADAPTATIONS:
+                        raise RuntimeValidationError(
+                            "environment",
+                            "install tier recorded but kit adaptation bound exhausted before sealing",
+                        )
+                    remaining = deadline_headroom(last_validation)
+                    if remaining is not None and remaining <= 0:
+                        raise RuntimeValidationError(
+                            "environment",
+                            "install tier recorded but build deadline headroom exhausted before sealing",
+                        )
+                    candidate_hash = _generic_candidate_hash(source, authoring)
+                    kit_adapt_rounds += 1
+                    print(
+                        "kit adaptation: install tier recorded; re-validating promoted bundle",
+                        flush=True,
+                    )
+                    continue
+                if ladder_used_this_attempt:
+                    raise RuntimeValidationError(
+                        "environment",
+                        "install ladder recovered but promotion did not seal the tier",
+                    )
                 # A validation that may not repair scenarios (certify-only) never reads or hands back held cases, and
                 # every round, with the validation it causes, fits in one time budget from the first round.
                 round_started = _held_clock()

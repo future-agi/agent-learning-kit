@@ -739,6 +739,11 @@ jobs:
               tests/harness/test_live_schema_capture.py \
               tests/harness/test_live_schema_namespace.py \
               tests/harness/test_live_schema_adapter.py \
+              tests/harness/test_install_ladder_safe_argv.py \
+              tests/harness/test_install_ladder_tiers.py \
+              tests/harness/test_install_ladder_build_tree.py \
+              tests/harness/test_install_ladder_promote.py \
+              tests/harness/test_install_ladder_adapter.py \
               tests/test_pydantic_floor.py
             echo "::endgroup::"
           done
