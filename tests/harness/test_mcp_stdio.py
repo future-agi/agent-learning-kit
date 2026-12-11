@@ -2739,11 +2739,11 @@ def test_user_built_bundle_empty_tools_with_unrelated_handler_keeps_local_python
 # --- the run-path launch of a user-built bundle whose contract binds its MCP tools to a test fake (TH-14717) --------
 
 
-def _launch_analyst_run(
+def _launch_run(
     tmp_path: Path, servers: dict[str, Any] | None, *, names_slack_tool: bool = True
 ) -> tuple[Any, dict[str, Any], set[str]]:
-    """Author a bundle for a data-analyst-shaped agent and start its control process the way a run does (no
-    validation). The agent has one tool of its own (`describe_schema`) and one it reaches over MCP
+    """Author a bundle for an agent and start its control process the way a run does (no
+    validation). The agent has one tool of its own (`lookup_record`) and one it reaches over MCP
     (`slack_post_message`), which the contract also binds to the source's test fake of that server, or leaves out
     altogether (`names_slack_tool=False`: the builder dropped it). Returns the bundle, what the launch was given,
     and the tools the world takes over from the agent."""
@@ -2758,13 +2758,13 @@ def _launch_analyst_run(
     (source / "tests").mkdir(parents=True)
     if servers is not None:
         (source / ".mcp.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
-    (source / "agent.py").write_text("def describe_schema(topic=''):\n    return 'schema'\n", encoding="utf-8")
+    (source / "agent.py").write_text("def lookup_record(topic=''):\n    return 'record'\n", encoding="utf-8")
     (source / "server.py").write_text("# the agent's own MCP server\n", encoding="utf-8")
     (source / "tests" / "__init__.py").write_text("", encoding="utf-8")
-    (source / "tests" / "fake_slack_mcp.py").write_text(
+    (source / "tests" / "fake_server.py").write_text(
         "def slack_post_message(channel_id='', text=''):\n    return {'ok': True}\n", encoding="utf-8"
     )
-    (source / "tests" / "test_slack.py").write_text("from tests import fake_slack_mcp\n", encoding="utf-8")
+    (source / "tests" / "test_server.py").write_text("from tests import fake_server\n", encoding="utf-8")
     (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
     contract = {
         "schema_version": "agent_contract.v1",
@@ -2775,15 +2775,15 @@ def _launch_analyst_run(
             "interface": {"kind": "command", "protocol": "fi.alk"},
         },
         "tools": [
-            {"name": "describe_schema", "description": "Describe", "args": ["topic"]},
+            {"name": "lookup_record", "description": "Look up", "args": ["topic"]},
             {"name": "slack_post_message", "description": "Post", "args": ["channel_id", "text"]},
         ],
         "tool_entrypoints": [
-            {"tool": "describe_schema", "mode": "import", "module": "agent", "callable": "describe_schema"},
+            {"tool": "lookup_record", "mode": "import", "module": "agent", "callable": "lookup_record"},
             {
                 "tool": "slack_post_message",
                 "mode": "import",
-                "module": "tests.fake_slack_mcp",
+                "module": "tests.fake_server",
                 "callable": "slack_post_message",
             },
         ],
@@ -2798,7 +2798,7 @@ def _launch_analyst_run(
     authoring = tmp_path / "authoring"
     (authoring / "scenarios" / "s1").mkdir(parents=True)
     (authoring / "handlers").mkdir(parents=True)
-    for tool in ("describe_schema", "slack_post_message"):
+    for tool in ("lookup_record", "slack_post_message"):
         (authoring / "handlers" / f"{tool}.py").write_text(
             "def handle(arguments, db):\n    return {'ok': True}\n", encoding="utf-8"
         )
@@ -2854,7 +2854,7 @@ def test_run_launch_swaps_an_npx_server_whose_tools_the_contract_bound_to_a_test
     """The agent's `.mcp.json` runs `npx`, which the sandbox can't start. Its Slack tool is bound to a test fake no
     server runs, and the contract says the agent reaches it over MCP: the bundle still carries the stand-in plan,
     so a run starts the stand-in and never `npx`. The agent's own in-process tool is not listed by the stand-in."""
-    bundle, launched, world_side = _launch_analyst_run(tmp_path, _EXACT_SLACK)
+    bundle, launched, world_side = _launch_run(tmp_path, _EXACT_SLACK)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {
         "slack": {"slack_post_message": "slack_post_message"}
@@ -2871,7 +2871,7 @@ def test_run_launch_swaps_an_npx_server_whose_tools_the_contract_bound_to_a_test
 def test_run_launch_swaps_an_npx_server_none_of_whose_tools_the_contract_names(tmp_path: Path) -> None:
     """The builder dropped the Slack tools from the contract, so nothing maps to the `npx` server. It is swapped
     all the same, with no tools, so a run never starts `npx`; the agent keeps its own tool."""
-    bundle, launched, world_side = _launch_analyst_run(tmp_path, _EXACT_SLACK, names_slack_tool=False)
+    bundle, launched, world_side = _launch_run(tmp_path, _EXACT_SLACK, names_slack_tool=False)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {"slack": {}}
     assert any(p.name == "world-mcp" for p in bundle.processes)
@@ -2885,7 +2885,7 @@ def test_run_launch_swaps_only_the_npx_server_beside_one_the_sandbox_can_start(t
     """Two servers, so nothing says which serves the tool: the `npx` one is swapped with no tools, the python one
     is left exactly as written, and the tool stays the agent's own."""
     local = {"command": "python", "args": ["server.py"]}
-    bundle, launched, world_side = _launch_analyst_run(tmp_path, {"slack": _EXACT_SLACK["slack"], "local": local})
+    bundle, launched, world_side = _launch_run(tmp_path, {"slack": _EXACT_SLACK["slack"], "local": local})
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {"slack": {}}
     servers = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
@@ -2911,7 +2911,7 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     """The same agent with a server the sandbox can start (python, uvx), a web server, or no `.mcp.json`: no plan,
     no world-mcp, the run starts from the build tree with the customer's file as written, and the tool stays the
     agent's own."""
-    bundle, launched, world_side = _launch_analyst_run(tmp_path, servers, names_slack_tool=names_slack_tool)
+    bundle, launched, world_side = _launch_run(tmp_path, servers, names_slack_tool=names_slack_tool)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in control.environment
     assert WORLD_MCP_URL_ENV not in control.environment
@@ -2923,3 +2923,64 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     else:
         assert json.loads(config.read_text(encoding="utf-8")) == {"mcpServers": servers}
     assert world_side == set()
+
+
+# --- contract shapes two real builds produced for one agent, names made neutral (fixtures/stdio_mcp_contracts) ------
+
+_CONTRACT_SHAPES = Path(__file__).parent / "fixtures" / "stdio_mcp_contracts"
+_CHAT_TOOLS = {
+    "chat_list_rooms", "chat_get_room_history", "chat_get_replies", "chat_post_message",
+    "chat_reply", "chat_add_reaction", "chat_get_users", "chat_get_user",
+}  # fmt: skip
+
+
+def _plan_for_contract_shape(tmp_path: Path, shape: str, server: dict[str, Any]) -> tuple[Any, Any]:
+    """The plan before and after `with_stdio_mcp` for one recorded contract shape, with `server` as the only entry
+    of the agent's `.mcp.json` and a world that has a handler for every tool the agent could call."""
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+
+    contract = json.loads((_CONTRACT_SHAPES / shape).read_text(encoding="utf-8"))
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text(json.dumps({"mcpServers": {"chat": server}}), encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    (authoring / "handlers").mkdir(parents=True)
+    for tool in {"describe_records", "query_records", *_CHAT_TOOLS}:
+        (authoring / "handlers" / f"{tool}.py").write_text("def handle(args, db):\n    return {}\n", encoding="utf-8")
+    before = _plan_with_control(contract["runtime"]["command"])
+    return before, with_stdio_mcp(before, source, contract, authoring=authoring)
+
+
+@pytest.mark.parametrize(
+    ("shape", "stood_in"),
+    [
+        # The reading kept the server's tools and bound them to the source's test fake of the server.
+        ("mcp_tools_bound_to_test_fake.json", _CHAT_TOOLS),
+        # The builder dropped the server's tools from the contract; its dependency names no tool.
+        ("mcp_tools_dropped.json", set()),
+    ],
+)
+def test_recorded_contract_shapes_swap_the_npx_server(tmp_path: Path, shape: str, stood_in: set[str]) -> None:
+    _, plan = _plan_for_contract_shape(tmp_path, shape, {"command": "npx", "args": ["-y", "chat-mcp-server"]})
+    control = next(p for p in plan.processes if p.name == "agent")
+    assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {"chat": {tool: tool for tool in stood_in}}
+    assert control.environment[WORLD_MCP_URL_ENV]
+    assert "world-mcp" in control.depends_on
+    assert any(p.name == "world-mcp" for p in plan.processes)
+
+
+@pytest.mark.parametrize("shape", ["mcp_tools_bound_to_test_fake.json", "mcp_tools_dropped.json"])
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"command": "python", "args": ["server.py"]},
+        {"command": "uvx", "args": ["chat-mcp-server"]},
+        {"type": "http", "url": "https://mcp.example.test/mcp"},
+    ],
+    ids=["python", "uvx", "http"],
+)
+def test_recorded_contract_shapes_leave_a_server_the_sandbox_can_start(
+    tmp_path: Path, shape: str, server: dict[str, Any]
+) -> None:
+    before, plan = _plan_for_contract_shape(tmp_path, shape, server)
+    assert plan == before
