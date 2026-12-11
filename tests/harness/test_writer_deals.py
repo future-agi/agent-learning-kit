@@ -494,6 +494,68 @@ def test_a_proof_that_runs_out_of_time_keeps_nothing_and_leaves_the_next_writer_
     assert " kept. " in again and len(kept) == 2
 
 
+def _dealt_case(deal: str, index: int, cell: tuple[str, str]) -> dict[str, Any]:
+    return {
+        "name": f"{deal}-{index}",
+        "instruction": "Keep a note.",
+        "coverage": {
+            **{axis: "plain" for axis in CANONICAL_AXES},
+            "task": cell[0],
+            "disposition": cell[1],
+        },
+        "persona": {"name": f"Caller {deal} {index}"},
+        "deal": deal,
+    }
+
+
+def test_while_a_round_is_out_a_plain_suite_progress_lists_what_each_deal_has_left(
+    tmp_path, monkeypatch
+):
+    """After the first writer has written a few cases of the first deal, asking for progress without `deal` still
+    hands back every deal with cases left, so the rest of the round goes out to writers at the same time."""
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 4)
+    handlers, kept = _server(tmp_path, monkeypatch, 40, _grid(), can_grow=True)
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    [first, *others] = list(deals)
+    for index, cell in enumerate(deals[first][:3]):
+        said = asyncio.run(handlers["submit_scenario"](_dealt_case(first, index, cell)))
+        assert not said.get("is_error"), _text(said)
+
+    said = _text(asyncio.run(handlers["suite_progress"]({})))
+
+    left = _deals_in(said)
+    assert "ALL of them in ONE message" in said
+    assert Counter(left[first]) == Counter(deals[first]) - Counter(deals[first][:3])
+    assert all(Counter(left[name]) == Counter(deals[name]) for name in others)
+    assert len(kept) == 3
+
+    # Once every deal is written, nothing is listed.
+    for name, cells in left.items():
+        for index, cell in enumerate(cells, start=10):
+            asyncio.run(handlers["submit_scenario"](_dealt_case(name, index, cell)))
+    assert len(kept) == 40
+    assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
+
+
+def test_a_submit_under_a_closed_deal_is_refused_and_told_which_deals_are_out(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 2)
+    handlers, kept = _server(tmp_path, monkeypatch, 64, _grid(), can_grow=True)
+    first = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    old = next(iter(first))
+    # Dealing again closes the first round and opens the next.
+    second = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    assert not set(first) & set(second)
+
+    said = _text(asyncio.run(handlers["submit_scenario"](_dealt_case(old, 0, first[old][0]))))
+
+    assert f"Deal {old} was closed" in said and all(name in said for name in second)
+    assert not kept
+
+
 def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
     """Each deal's cells, one entry per case, read from the deal lines the planner is handed."""
     deals: dict[str, list[tuple[str, str]]] = {}

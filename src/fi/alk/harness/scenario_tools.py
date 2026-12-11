@@ -5668,7 +5668,11 @@ def scenario_tools(
         if dealt is None:
             return f"There is no deal {deal!r}."
         if not dealt["open"]:
-            return f"Deal {deal} was closed when its round ended. Report what you wrote and stop."
+            return (
+                f"Deal {deal} was closed when its round ended. "
+                + (f"The deals out now are {', '.join(out)}. " if out else "")
+                + "Report what you wrote and stop."
+            )
         if held is not None and held.scenario_key not in dealt["owned"]:
             return f"{held.name} was not written under deal {deal}: a deal changes or removes only its own cases."
         if coverage is None:
@@ -6737,6 +6741,22 @@ def scenario_tools(
                 + suite_summary(kept, target["axes"])
                 + "\n\n"
                 + "\n\n".join(briefs)
+            )
+        if out := _round_out():
+            # The round is still being written: say what each deal has left, so handing it out never rests on an
+            # earlier answer being remembered.
+            left = []
+            for name in out:
+                share = deals[name]["cells"] - Counter(deals[name]["owned"].values())
+                left.append(deal_brief(name, share, deals[name]["axes"]))
+            lines.append(
+                f"\nA round is out and {len(out)} of its deals still have cases to write. Brief one scenario_writer "
+                "for each deal no writer is working on now, ALL of them in ONE message, each with its own deal "
+                "below and this summary:\n\n"
+                + suite_summary(kept, target["axes"])
+                + "\n\n"
+                + "\n\n".join(left)
+                + "\n"
             )
         report = coverage_report(kept, design)
         for axis, body in report.get("axes", {}).items():

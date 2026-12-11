@@ -963,7 +963,8 @@ with "brief one scenario_writer per deal in ONE message". While the suite holds 
 second step, never your first. First brief ONE writer, alone, with three cells of the first deal, passing that
 deal: where the cells allow, one case that changes a record, one the agent must refuse, one about something
 that does not exist. Wait for its report. Where a refusal named a sub-goal's check, repair that sub-goal
-yourself with `add_sub_goal` before anyone else writes against it. Only then brief every deal in one message,
+yourself with `add_sub_goal` before anyone else writes against it. Only then brief every deal in one message (a plain
+`suite_progress` lists every deal that still has cases to write, with what each has left),
 the first deal with the cells it has left, and put what that writer learned at the top of every brief, word
 for word the same in each: what `setup_code` and the fixture may hold for this agent, how a check here must
 read the calls, and each refusal it met with what fixed it. Every writer starts cold, so a lesson left out of
