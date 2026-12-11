@@ -7707,3 +7707,89 @@ def test_extract_traceback_keeps_mixed_case_bare_error_line() -> None:
     assert parsed is not None
     assert parsed.detail == "Error: bad voice settings"
     assert parsed.permanent is False
+
+
+# --- a framework's wrapper span around a tool's own span is one call -------------------------------------------------
+
+from fi.alk.harness import tool_evidence as evidence  # noqa: E402
+
+_NOTE = {"room_id": "R_OPS", "thread": "1700000200.000100", "text": "1 org ran simulations last week"}
+_NOTE_ANSWER = '{"ok": true, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"}'
+
+
+def _wrapped_tool_spans(at: float = 929.579604, **arguments: Any) -> list[Call]:
+    """The two spans one tracer wrote for one call of an MCP tool, as a run recorded them: the graph's tool node,
+    whose output is the framework's message object around the answer, and inside it the tool's own span."""
+    arguments = arguments or _NOTE
+    wrapper = Call(
+        name="reply_to_thread",
+        arguments=dict(arguments),
+        result={"output": f"content=[{{'type': 'text', 'text': '{_NOTE_ANSWER}', 'id': 'lc_1'}}] name='reply_to_thread'"},
+        at=at,
+        ended_at=at + 0.617,
+        source=evidence.SPAN,
+        trace_mark="langchain_core",
+        output_omitted=True,
+        runtime_ids={"event_id": "50e7639065d9dae4"},
+    )
+    own = Call(
+        name="reply_to_thread",
+        arguments=dict(arguments),
+        result={"output": [{"id": "lc_1", "text": _NOTE_ANSWER, "type": "text"}]},
+        at=at + 0.001,
+        ended_at=at + 0.614,
+        source=evidence.SPAN,
+        trace_mark="langchain_core",
+        runtime_ids={"event_id": "ef74c53f63657386"},
+    )
+    return [wrapper, own]
+
+
+def test_a_wrapper_span_and_the_tools_own_span_are_one_call_the_door_recorded() -> None:
+    """A write the door recorded once, and two spans of it from one tracer. They were read as two calls of the tool:
+    one joined the door's row, the other stayed as a call "the door kept no row for", and every sub-goal of the trial
+    read as unmeasured. They are one call: the door's row, seen by the span, and the trial's evidence is whole."""
+    door = Call(
+        name="reply_to_thread",
+        arguments=dict(_NOTE),
+        result={"ok": True, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"},
+        at=930.1058779,
+        source=evidence.WORLD,
+        # A door row, as `collect_tool_trace_calls` reads one: its channel is known, here the shared one.
+        channel="",
+    )
+    merged = cr._merge_span_calls([door], _wrapped_tool_spans())
+    assert [(one.name, one.source, one.seen_by) for one in merged] == [("reply_to_thread", evidence.WORLD, [evidence.SPAN])]
+    assert merged[0].result == {"ok": True, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"}
+    log = [{"name": "reply_to_thread", "ok": True, "outcome": "committed", "arguments": dict(_NOTE)}]
+    assert cr.evidence_notices(log, merged, {"reply_to_thread": {"action": "reply_to_thread"}}) == []
+
+
+def test_a_wrapper_span_is_not_a_second_call_where_only_spans_saw_it() -> None:
+    """With no other record of the call, the two spans are one call too: the tool's own span, which kept its output."""
+    spans = _wrapped_tool_spans()
+    before = [(span.parent_span_id, span.relationship) for span in spans]
+    merged = cr._merge_span_calls([], spans)
+    assert [(one.name, one.runtime_ids.get("event_id"), one.output_omitted) for one in merged] == [
+        ("reply_to_thread", "ef74c53f63657386", False)
+    ]
+    assert [(span.parent_span_id, span.relationship) for span in spans] == before  # the caller's spans are not changed
+
+
+def test_spans_that_are_two_calls_stay_two() -> None:
+    """One after the other, with different arguments, from different tracers, or two at once that both kept the
+    tool's own output: each is still a call."""
+    first, second = _wrapped_tool_spans()[1], _wrapped_tool_spans(at=940.0)[1]
+    assert len(cr._merge_span_calls([], [first, second])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.result, wrapper.output_omitted = dict(own.result), False
+    assert len(cr._without_wrapping_spans([wrapper, own])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    own.arguments = {**own.arguments, "text": "another answer"}
+    assert len(cr._merge_span_calls([], [wrapper, own])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    own.trace_mark = "another_tracer"
+    assert len(cr._without_wrapping_spans([wrapper, own])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.trace_mark = own.trace_mark = ""
+    assert len(cr._without_wrapping_spans([wrapper, own])) == 2

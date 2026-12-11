@@ -4803,6 +4803,40 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
+def _without_wrapping_spans(from_spans: list[Call]) -> list[Call]:
+    """The spans without a framework's own wrapper around a tool's span of the same call. A framework may run a tool
+    inside a wrapper of its own and trace both (a graph's tool node around an MCP tool): two spans of one tracer, for
+    one tool, with the same arguments, the tool's starting and ending inside the wrapper's, and the wrapper's output
+    only the framework's message object around the answer the tool's span kept (`_framework_message`). That is one
+    call, and the tool's own span is the record of it. Two spans that are not such a pair stay two calls: at once
+    with the same arguments, one after the other, or of two tracers (`_fold_spans`)."""
+    wrappers: set[int] = set()
+    moved: dict[int, Call] = {}
+    for outer in from_spans:
+        if not (outer.trace_mark and outer.at and outer.ended_at and _framework_message(outer.result)):
+            continue
+        for inner in from_spans:
+            if (
+                inner is not outer
+                and inner.trace_mark == outer.trace_mark
+                and _tool_key(inner.name) == _tool_key(outer.name)
+                and inner.ended_at
+                and outer.at <= inner.at
+                and inner.ended_at <= outer.ended_at
+                and inner.result not in (None, "")
+                and not _framework_message(inner.result)
+                and _alike(outer.arguments, inner.arguments)
+            ):
+                wrappers.add(id(outer))
+                if inner.parent_span_id in ("", outer.runtime_ids.get("event_id")):
+                    # The tool's span takes the wrapper's place among the agents, as a copy: the caller's spans stay.
+                    moved[id(inner)] = replace(
+                        inner, parent_span_id=outer.parent_span_id, relationship=outer.relationship
+                    )
+                break
+    return [moved.get(id(span), span) for span in from_spans if id(span) not in wrappers]
+
+
 def _without_started_jobs(from_spans: list[Call]) -> list[Call]:
     """The spans without a background job's first line where it has its second: it is written when it starts and again
     when it ends, and the later line carries its return."""
@@ -4842,7 +4876,7 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
 
 def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
-    from_spans = _without_started_jobs(from_spans)
+    from_spans = _without_wrapping_spans(_without_started_jobs(from_spans))
     _keep_recorded_parents(from_spans)
     if not calls:
         # A span is written when it ends, so a hand-off lands after the calls it led to.
