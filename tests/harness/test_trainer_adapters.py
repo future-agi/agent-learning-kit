@@ -1610,3 +1610,109 @@ def test_tinker_succeeds_against_real_ors_adapter_tools_response(
     assert history
     assert env._speech_tool == speech_tool
     asyncio.run(env.close())
+
+
+def test_trl_futureagi_labels_callback_updates_round_and_checkpoint() -> None:
+    from collections.abc import Mapping
+    from types import SimpleNamespace
+
+    from fi.alk.trainer_adapters.trl import FutureAGILabels, environment_factory
+
+    class _HeaderService(Service):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_headers: list[tuple[str, dict[str, str]]] = []
+
+        def stream(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None):
+            self.stream_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _HeaderService()
+    Env = environment_factory(
+        ENV,
+        training_run="qwen-grpo-dec10",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    cb = FutureAGILabels("qwen-grpo-dec10", checkpoint_prefix="ckpt", environment=Env)
+    cb.on_step_begin(None, SimpleNamespace(global_step=5), None)
+    cb.on_save(None, SimpleNamespace(global_step=5), None)
+
+    env = Env()
+    env.reset(task="h1")
+    env.get_reward()
+
+    cb.on_step_begin(None, SimpleNamespace(global_step=6), None)
+    Env.prefetch(["h2"])
+    env2 = Env()
+    env2.reset(task="h2")
+    env2.get_reward()
+    Env.close_round()
+
+    # Skip the tool-probe session; check the two rollout episodes.
+    rollout_headers = [hdrs for url, hdrs in svc.stream_headers if url.endswith("/create_session")][-2:]
+    assert rollout_headers[0]["X-FI-Training-Run"] == "qwen-grpo-dec10"
+    assert rollout_headers[0]["X-FI-Round"] == "5"
+    assert rollout_headers[0]["X-FI-Checkpoint"] == "ckpt-5"
+    assert rollout_headers[1]["X-FI-Training-Run"] == "qwen-grpo-dec10"
+    assert rollout_headers[1]["X-FI-Round"] == "6"
+    assert rollout_headers[1]["X-FI-Checkpoint"] == "ckpt-5"
+
+
+def test_trl_futureagi_labels_binds_mapping_and_keeps_identity() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer_adapters.trl import FutureAGILabels, environment_factory
+
+    svc = Service()
+    env_a = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
+    env_b = environment_factory(
+        ENV,
+        training_run="run-1",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    env_other = environment_factory(
+        ENV,
+        training_run="run-1",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+
+    cb = FutureAGILabels("run-1", checkpoint_prefix="ckpt")
+    cb.bind({"a": env_a, "b": env_b})
+    cb.on_step_begin(None, SimpleNamespace(global_step=3), None)
+    cb.on_save(None, SimpleNamespace(global_step=3), None)
+
+    assert env_a._label_state.as_kwargs() == {
+        "training_run": "run-1",
+        "round": 3,
+        "checkpoint": "ckpt-3",
+    }
+    assert env_b._label_state.as_kwargs() == {
+        "training_run": "run-1",
+        "round": 3,
+        "checkpoint": "ckpt-3",
+    }
+    # Separate unbound env with the same training_run must not be cross-wired.
+    assert env_other._label_state.as_kwargs() == {"training_run": "run-1"}
+
+
+def test_trl_trainer_kwargs_and_stock_trainer_fail_closed() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.trainer import TrainerError
+    from fi.alk.trainer_adapters.trl import environment_factory, make_rollout_func
+
+    Env = environment_factory(ENV, transport=Service(), keepalive_seconds=None, **KEYS)
+    with pytest.raises(TrainerError, match="GRPOTrainer"):
+        Env.trainer_kwargs()
+
+    rollout = make_rollout_func(Env)
+    stock_trainer = SimpleNamespace()
+    with pytest.raises(TrainerError, match="_alk_batch_inputs"):
+        rollout([[{"role": "user", "content": ""}]], stock_trainer)
+
