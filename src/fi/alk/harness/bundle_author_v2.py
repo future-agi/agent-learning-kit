@@ -21,7 +21,6 @@ import sqlite3
 from contextlib import closing
 import sys
 import tempfile
-import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -29,7 +28,6 @@ from urllib.parse import urlsplit
 
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.version import Version
 
 from .actors import (
     ACTOR_RULES_FILE,
@@ -103,7 +101,10 @@ from .framework_servers import (
 from .process_runtime import NODE_TOOLCHAIN_PROBE as _NODE_TOOLCHAIN_PROBE
 from .generated_runtime import (
     GeneratedRuntimeError,
+    _NATIVE_PYTHONS,
+    _minor_in_specifier,
     _python_install,
+    _uv_environment_filter,
     framework_instrumentation_command,
     uv_run_project,
     _python_language_version,
@@ -3057,6 +3058,65 @@ def _plan_source_process(
     )
 
 
+def _uv_sync_retry_command(
+    first: list[str],
+    patterns: tuple[str, ...],
+    then_lines: list[str],
+    *,
+    inline_first: bool = False,
+) -> list[str]:
+    """Run ``first``; on failure whose wrapped stderr matches ``patterns``, run ``then_lines``."""
+
+    grep_cmd = shlex.join(
+        ["grep", "-Fq", *(item for pattern in patterns for item in ("-e", pattern))]
+    )
+    run_first = shlex.join(first) if inline_first else '"$@"'
+    body = "\n".join(f"  {line}" for line in then_lines)
+    script = "\n".join(
+        [
+            "set -u",
+            'log="$(mktemp)"',
+            'rc="$(mktemp)"',
+            'trap \'rm -f "$log" "$rc"\' EXIT',
+            "set +e",
+            f'{{ {run_first} 2>&1; echo $? >"$rc"; }} | tee "$log" >&2',
+            'status="$(cat "$rc")"',
+            'status="${status:-1}"',
+            "set -e",
+            'if [ "$status" -eq 0 ]; then exit 0; fi',
+            f'if tr "\\n" " " < "$log" | tr -s " " | {grep_cmd}; then',
+            '  rm -f "$log" "$rc"',
+            "  trap - EXIT",
+            body,
+            "fi",
+            'exit "$status"',
+        ]
+    )
+    return ["sh", "-c", script] if inline_first else ["sh", "-c", script, "sh", *first]
+
+
+def _uv_default_group_arguments(doc: dict[str, Any], uv_cfg: Any) -> list[str]:
+    """Return ``--group <name>`` arguments for non-dev ``[tool.uv].default-groups``."""
+
+    raw = uv_cfg.get("default-groups") if isinstance(uv_cfg, dict) else None
+    if raw == "all":
+        dep_groups = doc.get("dependency-groups")
+        groups = list(dep_groups.keys()) if isinstance(dep_groups, dict) else []
+    elif isinstance(raw, list):
+        groups = raw
+    else:
+        groups = []
+    return [
+        arg
+        for group in groups
+        if isinstance(group, str)
+        and group.strip()
+        and not group.startswith("-")
+        and group.strip().lower() != "dev"
+        for arg in ("--group", group)
+    ]
+
+
 def _uv_sync_build_command(
     root: Path, python: str, *, extra_arguments: list[str] | None = None
 ) -> list[str]:
@@ -3066,9 +3126,12 @@ def _uv_sync_build_command(
     mandatory and reproducible. If uv specifically reports that the repository's own lock is
     stale relative to ``pyproject.toml``, resolve only the runtime dependencies in that isolated
     copy; never mutate the submitted checkout and never reinterpret unrelated install failures as
-    a stale lock.
+    a stale lock. For unlocked non-workspace projects, if ``uv sync`` fails solely because
+    universal lock resolution cannot satisfy *other* Python versions in ``requires-python``, fall
+    back to installing for the selected interpreter into ``.venv``.
     """
 
+    extras_args = list(extra_arguments or [])
     base = [
         "uv",
         "sync",
@@ -3076,31 +3139,60 @@ def _uv_sync_build_command(
         "--python",
         python,
         "--no-dev",
-        *(extra_arguments or []),
+        *extras_args,
     ]
     if not (root / "uv.lock").is_file():
-        return base
-    locked = shlex.join([*base, "--locked"])
-    unlocked = shlex.join(base)
-    script = "\n".join(
-        [
-            "set -u",
-            'log="$(mktemp)"',
-            "set +e",
-            f'{locked} >"$log" 2>&1',
-            "status=$?",
-            "set -e",
-            'cat "$log" >&2',
-            'if [ "$status" -eq 0 ]; then rm -f "$log"; exit 0; fi',
-            'if grep -Fq "needs to be updated" "$log"; then',
-            '  rm -f "$log"',
-            f"  exec {unlocked}",
-            "fi",
-            'rm -f "$log"',
-            'exit "$status"',
-        ]
+        doc = _pyproject_document(root / "pyproject.toml")
+        tool = doc.get("tool")
+        uv_cfg = tool.get("uv", {}) if isinstance(tool, dict) else {}
+        if (isinstance(uv_cfg, dict) and "workspace" in uv_cfg) or any(
+            arg == "--package"
+            or arg.startswith("--package=")
+            or arg == "--all-packages"
+            for arg in extras_args
+        ):
+            return base
+        uv_package = uv_cfg.get("package") if isinstance(uv_cfg, dict) else None
+        is_package = (
+            uv_package if isinstance(uv_package, bool) else ("build-system" in doc)
+        )
+        group_args = _uv_default_group_arguments(doc, uv_cfg)
+        venv_cmd = shlex.join(
+            ["uv", "venv", "--allow-existing", "--python", python, ".venv"]
+        )
+        pip_cmd = shlex.join(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--no-cache",
+                "--python",
+                ".venv/bin/python",
+                "-r",
+                "pyproject.toml",
+                *extras_args,
+                *group_args,
+                *(["-e", "."] if is_package else []),
+            ]
+        )
+        return _uv_sync_retry_command(
+            base,
+            (
+                "the resolution failed for other Python versions",
+                "includes Python versions that are not supported by your dependencies",
+            ),
+            [
+                'echo "uv sync: universal Python resolution failed; retrying for the selected interpreter only" >&2',
+                venv_cmd,
+                f"exec {pip_cmd}",
+            ],
+        )
+    return _uv_sync_retry_command(
+        [*base, "--locked"],
+        ("needs to be updated",),
+        [f"exec {shlex.join(base)}"],
+        inline_first=True,
     )
-    return ["sh", "-c", script]
 
 
 def _docker_python(root: Path) -> str:
@@ -3120,22 +3212,24 @@ def _docker_python(root: Path) -> str:
         elif direct:
             candidate = direct.group(1)
 
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            body = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            requires = str((body.get("project") or {}).get("requires-python") or "")
-            specifier = SpecifierSet(requires) if requires else None
-        except (OSError, ValueError, InvalidSpecifier, tomllib.TOMLDecodeError):
-            specifier = None
-        if specifier is not None and Version(candidate) not in specifier:
-            compatible = [
-                version
-                for version in ("3.13", "3.12", "3.11")
-                if Version(version) in specifier
-            ]
-            if compatible:
-                candidate = compatible[0]
+    doc = _pyproject_document(root / "pyproject.toml")
+    project_table = doc.get("project")
+    requires = (
+        str(project_table.get("requires-python") or "").strip()
+        if isinstance(project_table, dict)
+        else ""
+    )
+    try:
+        specifier = SpecifierSet(requires)
+    except InvalidSpecifier:
+        specifier = SpecifierSet("")
+    _, supported = _uv_environment_filter(doc)
+
+    def admitted(version: str) -> bool:
+        return _minor_in_specifier(version, specifier) and supported(version)
+
+    if not (candidate in _NATIVE_PYTHONS and admitted(candidate)):
+        candidate = next((v for v in _NATIVE_PYTHONS if admitted(v)), candidate)
     return f"python{candidate}"
 
 

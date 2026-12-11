@@ -6,6 +6,7 @@ import io
 from dataclasses import replace
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1360,7 +1361,7 @@ def test_src_layout_keeps_nearest_project_manifest(tmp_path, project_dir, manife
     assert agent.run_command[-1:] == ["start"]
     assert agent.fixed_port == 8081
     if manifest.endswith("toml"):
-        assert agent.build_commands[0] == [
+        assert agent.build_commands[0][4:] == [
             "uv",
             "sync",
             "--no-cache",
@@ -3248,6 +3249,377 @@ def test_uv_sync_does_not_reinterpret_other_install_failures(tmp_path: Path) -> 
 
     assert completed.returncode == 7
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("pyproject_body", "stderr_lines", "expected_suffix"),
+    [
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
+            '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n',
+            (
+                "hint: While the active Python version is 3.12, the resolution",
+                "  failed for other Python versions supported by your project.",
+            ),
+            " -e .",
+        ),
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
+            '[tool.uv]\npackage = false\n',
+            (
+                "hint: `requires-python` (>=3.10) includes Python versions that are",
+                "  not supported by your dependencies.",
+            ),
+            "",
+        ),
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n',
+            (
+                "hint: While the active Python version is 3.12, the resolution",
+                "  failed for other Python versions supported by your project.",
+            ),
+            "",
+        ),
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
+            '[dependency-groups]\nruntime = ["httpx"]\ndev = ["pytest"]\n'
+            '[tool.uv]\ndefault-groups = ["runtime", "dev"]\n',
+            (
+                "hint: While the active Python version is 3.12, the resolution",
+                "  failed for other Python versions supported by your project.",
+            ),
+            " --group runtime",
+        ),
+        (
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
+            '[dependency-groups]\nruntime = ["httpx"]\nops = ["rich"]\ndev = ["pytest"]\n'
+            '[tool.uv]\ndefault-groups = "all"\n',
+            (
+                "hint: While the active Python version is 3.12, the resolution",
+                "  failed for other Python versions supported by your project.",
+            ),
+            " --group runtime --group ops",
+        ),
+    ],
+    ids=[
+        "package_with_build_system_wrapped_first_hint",
+        "uv_package_false_wrapped_second_hint",
+        "no_build_system",
+        "default_groups_list_skips_dev",
+        "default_groups_all_skips_dev",
+    ],
+)
+def test_unlocked_uv_sync_falls_back_to_selected_interpreter_on_other_python_split(
+    tmp_path: Path,
+    pyproject_body: str,
+    stderr_lines: tuple[str, ...],
+    expected_suffix: str,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(pyproject_body, encoding="utf-8")
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    stderr_cmds = "\n".join(f"  echo {shlex.quote(line)} >&2" for line in stderr_lines)
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'if [ "$1" = "sync" ]; then\n'
+        f"{stderr_cmds}\n"
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(
+            tmp_path, "python3.12", extra_arguments=["--extra", "cloud"]
+        ),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    attempts = calls.read_text(encoding="utf-8").splitlines()
+    assert attempts[0] == "sync --no-cache --python python3.12 --no-dev --extra cloud"
+    assert attempts[1] == "venv --allow-existing --python python3.12 .venv"
+    expected_pip = (
+        "pip install --no-cache --python .venv/bin/python -r pyproject.toml --extra cloud"
+        + expected_suffix
+    )
+    assert attempts[2] == expected_pip
+    assert len(attempts) == 3
+
+
+def test_unlocked_uv_sync_keeps_other_failures(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'echo "Could not connect to package registry" >&2\n'
+        "exit 7\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(tmp_path, "python3.12"),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        check=False,
+    )
+
+    assert completed.returncode == 7
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_unlocked_uv_sync_fallback_propagates_pip_install_failure(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
+        encoding="utf-8",
+    )
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'if [ "$1" = "sync" ]; then\n'
+        '  echo "hint: requires-python includes Python versions that are not supported by your dependencies." >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'if [ "$1" = "pip" ]; then\n'
+        '  echo "pip install failed for selected interpreter" >&2\n'
+        "  exit 5\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(tmp_path, "python3.12"),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 5
+    assert "includes Python versions that are not supported by your dependencies" in completed.stderr
+    assert "pip install failed for selected interpreter" in completed.stderr
+    attempts = calls.read_text(encoding="utf-8").splitlines()
+    assert len(attempts) == 3
+    assert attempts[0].startswith("sync ")
+    assert attempts[1].startswith("venv ")
+    assert attempts[2].startswith("pip install ")
+
+
+def test_unlocked_uv_sync_handles_non_table_tool_key(tmp_path: Path) -> None:
+    from fi.alk.harness.generated_runtime import _python_language_version
+
+    (tmp_path / "pyproject.toml").write_text(
+        'tool = "x"\n[project]\nname = "demo"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    command = _uv_sync_build_command(tmp_path, "python3.12")
+    assert command[:2] == ["sh", "-c"]
+    assert command[4:] == ["uv", "sync", "--no-cache", "--python", "python3.12", "--no-dev"]
+    assert _python_language_version(tmp_path, "3.12", interpreter_selector=True) == "==3.12.*"
+
+
+@pytest.mark.parametrize(
+    ("pyproject_body", "extra_arguments"),
+    [
+        (
+            '[project]\nname = "ws"\nversion = "0.1.0"\n[tool.uv.workspace]\nmembers = ["apps/*"]\n',
+            ["--all-packages"],
+        ),
+        (
+            '[project]\nname = "app"\nversion = "0.1.0"\n',
+            ["--package", "app"],
+        ),
+        (
+            '[project]\nname = "app"\nversion = "0.1.0"\n',
+            ["--package=app"],
+        ),
+    ],
+    ids=["workspace_root", "package_flag", "package_equals_flag"],
+)
+def test_uv_workspace_and_package_sync_keep_plain_sync(
+    tmp_path: Path, pyproject_body: str, extra_arguments: list[str]
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(pyproject_body, encoding="utf-8")
+    command = _uv_sync_build_command(
+        tmp_path, "python3.12", extra_arguments=extra_arguments
+    )
+    assert command == [
+        "uv",
+        "sync",
+        "--no-cache",
+        "--python",
+        "python3.12",
+        "--no-dev",
+        *extra_arguments,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("declared", "python_version_file", "requires", "uv_environments", "expected_selector"),
+    [
+        ("3.10", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
+        ("3.10.12", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
+        ("", "3.10", ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
+        ("3.10", None, ">=3.10,<3.11", None, "<3.11,==3.10.*,>=3.10"),
+        (
+            "3.10",
+            None,
+            ">=3.10,<3.14",
+            ["python_version >= '3.13'"],
+            "<3.14,==3.13.*,>=3.10",
+        ),
+    ],
+    ids=[
+        "minor_310",
+        "patch_310",
+        "dot_python_version_310",
+        "only_310_allowed",
+        "uv_environments_excludes_312",
+    ],
+)
+def test_native_python_never_requests_unprovisioned_minor(
+    tmp_path: Path,
+    declared: str,
+    python_version_file: str | None,
+    requires: str,
+    uv_environments: list[str] | None,
+    expected_selector: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+    from fi.alk.harness.generated_runtime import _python_language_version
+
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    pyproject = f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n'
+    if uv_environments is not None:
+        pyproject += f"[tool.uv]\nenvironments = {json.dumps(uv_environments)}\n"
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    if python_version_file is not None:
+        (tmp_path / ".python-version").write_text(python_version_file + "\n", encoding="utf-8")
+
+    process = _plan_python(
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
+        needs_secrets=False,
+        version=declared,
+    )
+    build_cmd = process.build_commands[0]
+    py_idx = build_cmd.index("--python")
+    assert build_cmd[py_idx + 1] == expected_selector
+
+    # Docker image-tag path (interpreter_selector=False) remains unchanged when environments admit 3.10.
+    if uv_environments is None:
+        assert _python_language_version(tmp_path, "3.10") == "3.10"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile_text", "pyproject_text", "expected_python"),
+    [
+        (
+            "FROM python:3.10-slim\n",
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
+            "python3.12",
+        ),
+        (
+            "FROM python:3.10-slim\n",
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.11"\n',
+            "python3.10",
+        ),
+        (
+            "FROM python:3.10-slim\n",
+            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n'
+            '[tool.uv]\nenvironments = ["python_version >= \'3.13\'"]\n',
+            "python3.13",
+        ),
+        (
+            "FROM python:3.10-slim\n",
+            None,
+            "python3.12",
+        ),
+    ],
+    ids=[
+        "dockerfile_310_admits_312",
+        "dockerfile_310_only_310_allowed",
+        "dockerfile_310_uv_environments_313",
+        "dockerfile_310_without_pyproject",
+    ],
+)
+def test_native_plan_without_declared_version_substitutes_unprovisioned_dockerfile_minor(
+    tmp_path: Path,
+    dockerfile_text: str,
+    pyproject_text: str | None,
+    expected_python: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+    if pyproject_text is not None:
+        (tmp_path / "pyproject.toml").write_text(pyproject_text, encoding="utf-8")
+
+    assert _docker_python(tmp_path) == expected_python
+    if pyproject_text is not None:
+        process = _plan_python(
+            tmp_path,
+            name="agent",
+            root=tmp_path,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+        build_cmd = process.build_commands[0]
+        assert build_cmd[build_cmd.index("--python") + 1] == expected_python
+
+
+def test_native_pythons_match_hosted_image() -> None:
+    import re
+
+    from fi.alk.harness.generated_runtime import _NATIVE_PYTHONS
+
+    dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile.hosted"
+    text = dockerfile.read_text(encoding="utf-8")
+    found = {
+        match.group(1)
+        for match in re.finditer(r"\bpython(3\.1\d)\b", text)
+    }
+    assert found == set(_NATIVE_PYTHONS)
 
 
 def test_generic_pipeline_prefers_canonical_world_ir(tmp_path: Path) -> None:
