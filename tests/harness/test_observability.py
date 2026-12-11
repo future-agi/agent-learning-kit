@@ -2041,6 +2041,9 @@ def test_auto_cli_traces_only_when_enabled(tmp_path, monkeypatch, telemetry, wor
     value = "synthetic-connection-value"
     (source / ".env").write_text("CONNECTION_PASSWORD=" + value + "\n")
     monkeypatch.delenv("CONNECTION_PASSWORD", raising=False)
+    # An earlier cli run in the same process can leave the sandbox manifest set, and then the
+    # source .env is treated as the controller's and never loaded.
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     monkeypatch.setenv("FI_API_KEY", "test-api")
     monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
     monkeypatch.setenv("ALK_TELEMETRY", telemetry)
