@@ -54,7 +54,7 @@ from .prove import JUDGED_CODES
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
-from .generated_runtime import installed_frameworks
+from .generated_runtime import _IGNORED_DIRECTORIES, installed_frameworks
 from .privilege import isolation_mode
 from .voice_transport import detect_unsupported_voice_transport
 
@@ -730,6 +730,80 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
             "command not found",
         )
     )
+
+
+_SECRET_MATERIAL_FILES_RE = re.compile(
+    r"generated_runtime_secret_material_detected:\s*(\{.*?\})"
+)
+_IMPORTABLE_SUFFIXES = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
+_MAX_IMPORT_SCAN_BYTES = 1_000_000
+_MISSING_MODULE_RE = re.compile(
+    r"No module named ['\"]([\w.\-]+)['\"]"
+    r"|Cannot find (?:module|package) ['\"]([@\w./\-]+)['\"]"
+)
+
+
+def missing_module_names(detail: str) -> set[str]:
+    """Top-level names of modules or packages the agent failed to import."""
+    names: set[str] = set()
+    for python_name, node_name in _MISSING_MODULE_RE.findall(detail):
+        name = python_name or node_name
+        if name.startswith((".", "/")):
+            continue
+        parts = name.split("/")
+        names.add("/".join(parts[:2]) if name.startswith("@") else parts[0].split(".")[0])
+    return names
+
+
+def _imports_module(stem: str) -> re.Pattern[str]:
+    name = re.escape(stem)
+    return re.compile(
+        rf"^\s*(?:from\s+(?:[\w.]+\.)?{name}\s+import\b|import\s+(?:[\w.]+\.)?{name}\b)"
+        rf"|(?:require\(|import\(|\bfrom\s)\s*['\"](?:\.{{1,2}}/)(?:[\w.\-]+/)*{name}(?:\.\w+)?['\"]",
+        re.MULTILINE,
+    )
+
+
+def imported_secret_files(source: Path | None, detail: str) -> list[str]:
+    """Secret-flagged files that other shipped source files import.
+
+    Excluding such a file from the runtime cannot produce a working agent, so a repair that
+    drops it only trades the secret error for an import crash.
+    """
+    match = _SECRET_MATERIAL_FILES_RE.search(detail)
+    if source is None or match is None or not source.is_dir():
+        return []
+    try:
+        flagged = json.loads(match.group(1)).get("files") or []
+    except (json.JSONDecodeError, AttributeError):
+        return []
+    candidates = [
+        (relative, _imports_module(Path(relative).stem))
+        for relative in map(str, flagged)
+        if Path(relative).suffix in _IMPORTABLE_SUFFIXES
+    ]
+    if not candidates:
+        return []
+    imported: list[str] = []
+    for path in source.rglob("*"):
+        relative_path = path.relative_to(source)
+        if any(part in _IGNORED_DIRECTORIES for part in relative_path.parts):
+            continue
+        if path.suffix not in _IMPORTABLE_SUFFIXES or path.is_symlink() or not path.is_file():
+            continue
+        if path.stat().st_size > _MAX_IMPORT_SCAN_BYTES:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for relative, pattern in candidates:
+            if (
+                relative not in imported
+                and relative_path.as_posix() != relative
+                and pattern.search(text)
+            ):
+                imported.append(relative)
+        if len(imported) == len(candidates):
+            break
+    return imported
 
 
 def _repair_guidance(diagnostics) -> str:
@@ -4678,6 +4752,7 @@ async def _validate_and_repair(
         held_since: float | None = None
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
+        unresolved_modules: set[str] = set()
         for _attempt in range(decision_bound + budgets.held_case_rounds):
             # A record left by an earlier attempt must never speak for this one.
             failure_record.clear()
@@ -4708,6 +4783,21 @@ async def _validate_and_repair(
                     flush=True,
                 )
                 failure_record.record(exc.phase, exc)
+                if imported := imported_secret_files(source, str(exc)):
+                    print(
+                        "runtime validation: secret material is in files the agent imports "
+                        f"({', '.join(imported)}); not repairable",
+                        flush=True,
+                    )
+                    raise
+                if repeated := missing_module_names(str(exc)) & unresolved_modules:
+                    print(
+                        "runtime validation: a repair did not resolve the missing import "
+                        f"({', '.join(sorted(repeated))}); not repairable",
+                        flush=True,
+                    )
+                    raise
+                unresolved_modules |= missing_module_names(str(exc))
                 _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
