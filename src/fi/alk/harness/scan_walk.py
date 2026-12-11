@@ -878,18 +878,17 @@ def _held_js_facts(js: _JsFacts) -> int:
     for callee, slot in js.env_call_sites:
         size += _tuple(2) + _text(callee) + _held_slot(slot)
     size += _tuple(len(js.env_param_reads))
-    for fn_name, slot, name, kind, line in js.env_param_reads:
+    for fn_name, slot, name, _kind, line in js.env_param_reads:
         size += (
             _tuple(5)
             + _text(fn_name)
             + _held_slot(slot)
             + _text(name)
-            + _text(kind)
             + (_INT if line > _SMALL_INT else 0)
         )
     size += _tuple(len(js.candidate_prop_reads))
-    for name, kind, line in js.candidate_prop_reads:
-        size += _tuple(3) + _text(name) + _text(kind) + (_INT if line > _SMALL_INT else 0)
+    for name, _kind, line in js.candidate_prop_reads:
+        size += _tuple(3) + _text(name) + (_INT if line > _SMALL_INT else 0)
     return size
 
 
@@ -911,13 +910,19 @@ def _held_facts(path: str, facts: _Facts) -> int:
     for names in (facts.env, facts.tools, facts.keys, facts.graph_refs):
         size += _tuple(len(names)) + sum(_text(name) for name in names)
     size += _tuple(len(facts.env_reads))
-    for name, kind, line in facts.env_reads:
-        size += (
-            _tuple(3)
-            + _text(name)
-            + _text(kind)
-            + (_INT if line > _SMALL_INT else 0)
-        )
+    if facts.js is not None:
+        # JS `env_reads` shares the exact `str` objects already charged in `facts.env`
+        # alongside interned `EnvKind` literals, so charge only the tuple and large line ints.
+        for _name, _kind, line in facts.env_reads:
+            size += _tuple(3) + (_INT if line > _SMALL_INT else 0)
+    else:
+        for name, kind, line in facts.env_reads:
+            size += (
+                _tuple(3)
+                + _text(name)
+                + _text(kind)
+                + (_INT if line > _SMALL_INT else 0)
+            )
     if facts.key_line > _SMALL_INT:
         size += _INT
     for pairs in (facts.builds, facts.models, facts.clients):
