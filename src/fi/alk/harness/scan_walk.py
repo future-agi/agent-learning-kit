@@ -52,7 +52,7 @@ from .credentials import (
     _OS_ENVIRONMENT,
 )
 from .reading_entry import MaskSecrets
-from .secrets import RUNNER_RESERVED_ENVIRONMENT, agent_value_name_reserved
+from .secrets import agent_value_name_reserved, runner_name_reserved
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 
 logger = logging.getLogger(__name__)
@@ -168,8 +168,9 @@ _TEMPLATES = (".env.example", ".env.sample", ".env.template")
 #   collector;
 # - LiteLLM's provider names and the provider keys of LiveKit's OpenAI plugin (`with_cerebras`,
 #   `with_x_ai`, ...), too many to list;
-# - `FI_API_KEY`, `FI_SECRET_KEY` and `FI_BASE_URL`: the platform's own tracing account, which
-#   the runner and the connect form refuse as reserved names;
+# - `FI_API_KEY`, `FI_SECRET_KEY` and `FI_BASE_URL`: omitted from `.env.example` auto-prompting
+#   because hosted simulation trace export uses platform ingest keys and setting `FI_BASE_URL`
+#   disables traceai simulation export; explicit code reads and manual entries remain accepted;
 # - the platform's own `ALK_*` names.
 _SDK_SETTINGS: frozenset[str] = frozenset(
     {
@@ -958,7 +959,7 @@ def _good_env_name(name: str) -> bool:
 def _is_reserved_env(name: str) -> bool:
     key = name.upper()
     return (
-        key in RUNNER_RESERVED_ENVIRONMENT
+        runner_name_reserved(key)
         or key in _RESERVED_ENV_NAMES
         or key.startswith(_RESERVED_ENV_PREFIXES)
         or agent_value_name_reserved(key)

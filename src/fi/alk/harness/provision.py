@@ -51,6 +51,7 @@ from .secrets import (
     client_name_reserved,
     tool_credential_name,
     controller_name_reserved,
+    runner_name_reserved,
     target_provider_aliases,
     runtime_configuration_value,
 )
@@ -1573,21 +1574,13 @@ def _contract_runtime_configuration_names(contract: Any | None) -> list[str]:
                     "GOOGLE_CLOUD_LOCATION",
                 )
             )
-    forbidden = {
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-    }
     supplied = os.environ.get(RUNTIME_CONFIGURATION_NAMES_ENV, "")
     names.update(
         name
         for name in supplied.split(",")
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
     )
-    return sorted(
-        name for name in names if name not in forbidden and not name.startswith("ALK_")
-    )
+    return sorted(name for name in names if not runner_name_reserved(name))
 
 
 def _saved_runtime_configuration_names(destination: Path) -> list[str]:
@@ -1616,18 +1609,11 @@ def _saved_runtime_configuration_names(destination: Path) -> list[str]:
     if previous is not None:
         names.update(previous.runtime_configuration_names)
 
-    forbidden = {
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-    }
     return sorted(
         name
         for name in names
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-        and name not in forbidden
-        and not name.startswith("ALK_")
+        and not runner_name_reserved(name)
     )
 
 

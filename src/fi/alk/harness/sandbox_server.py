@@ -97,7 +97,7 @@ from .provision import ProvisionError, source_fingerprint, stop
 from .world.snapshot import load_untestable_rules
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
-    RUNNER_RESERVED_ENVIRONMENT as _RUNNER_RESERVED_ENVIRONMENT,
+    RUNNER_RESERVED_ENVIRONMENT as _RUNNER_RESERVED_ENVIRONMENT,  # noqa: F401
     RUNTIME_CONFIGURATION_NAMES_ENV,
     SecretResolutionError,
     TARGET_PROVIDER_ALIASES_ENV,
@@ -106,6 +106,7 @@ from .secrets import (
     tool_credential_name,
     controller_name_reserved,
     resolve_worker_secrets,
+    runner_name_reserved,
     worker_environment,
 )
 from .source_folder import SubfolderNotFound, agent_folder, subfolder_not_found
@@ -2015,8 +2016,7 @@ def _validate_secret_alias_shapes(references: dict[str, SecretRef]) -> None:
 
 def _runner_owned(name: str) -> bool:
     """A name the runner owns, in any case: its reserved environment and the ALK_ prefix."""
-    key = str(name).strip().upper()
-    return key in _RUNNER_RESERVED_ENVIRONMENT or key.startswith("ALK_")
+    return runner_name_reserved(name)
 
 
 _RESERVED_HINT = (
