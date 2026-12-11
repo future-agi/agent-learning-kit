@@ -35,12 +35,10 @@ from .outbound import redact_outbound_text
 from .reading_entry import MaskSecrets
 from .scan_ai import (
     _SECRET_NAMES,
-    CANCEL_SECONDS,
-    EXIT_SECONDS,
-    INTERRUPT_SECONDS,
     OPEN_SECONDS,
-    SPEND_WAIT_SECONDS,
     _in_skipped_folder,
+    _leave,
+    _stop,
 )
 from .scan_document import Row
 from .scan_walk import (
@@ -447,24 +445,6 @@ def _submit_server(allowed: dict[str, frozenset[str]], answer: _EnvAnswer) -> To
     )
 
 
-async def _stop(stage: _EnvStage, task: asyncio.Task[Any]) -> None:
-    try:
-        await asyncio.wait_for(stage.interrupt_response(), INTERRUPT_SECONDS)
-    except Exception:
-        logger.warning("classify_env: interrupt did not complete cleanly", exc_info=True)
-    await asyncio.wait({task}, timeout=SPEND_WAIT_SECONDS)
-    if not task.done():
-        task.cancel()
-        await asyncio.wait({task}, timeout=CANCEL_SECONDS)
-
-
-async def _leave(stage: _EnvStage) -> None:
-    try:
-        await asyncio.wait_for(stage.__aexit__(None, None, None), EXIT_SECONDS)
-    except Exception:
-        logger.warning("classify_env: session failed to close", exc_info=True)
-
-
 def _env_model() -> str:
     return chosen_model(os.environ.get(ENV_MODEL_ENV, "").strip() or None)
 
@@ -508,7 +488,7 @@ async def _classify_batch(
             finished, _ = await asyncio.wait({task}, timeout=seconds)
             stopped = not finished
             if stopped:
-                await _stop(stage, task)
+                await _stop(stage, task, who="classify_env")
             if task.done() and not task.cancelled():
                 exc = task.exception()
                 if exc is not None:
@@ -519,7 +499,7 @@ async def _classify_batch(
             if not task.done():
                 task.cancel()
     finally:
-        await _leave(stage)
+        await _leave(stage, who="classify_env")
 
     complete = bool(stage.done) and not stopped
     forbidden = bool(stage.forbidden_models())

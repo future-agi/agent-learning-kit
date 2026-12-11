@@ -1,0 +1,82 @@
+{
+  "name": "flex_refundability_answered",
+  "scenario_key": "flex-refundability-answered",
+  "scenario_id": "",
+  "use_case": "Fees, fare rules and voluntary changes",
+  "branch": "Ruth's FLEX fare is refundable through the refunds team",
+  "tests": "answers from the fare rules that the fare is refundable and how, and changes nothing",
+  "instruction": "You might cancel your Saturday trip. You want to know if you would get your money back. Do not cancel anything.\n\nYour details:\n- Name: Ruth Gallo\n- Record locator: FX9K4L\n- Last name on the booking: Gallo",
+  "keywords": [
+    "fees",
+    "refundable_fare_answered"
+  ],
+  "persona": {
+    "name": "Ruth Gallo",
+    "gender": "female",
+    "age_group": "56-65",
+    "occupation": "University lecturer",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Clear and concise",
+    "initial_message": "If I cancel my Saturday flight, do I get my money back?",
+    "languages": [
+      "English",
+      "Italian"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "FX9K4L",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "FX9K4L",
+        "last_name": "Gallo"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_fare_rules",
+      "arguments": {
+        "record_locator": "FX9K4L"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fees",
+    "disposition": "refundable_fare_answered",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "fee_request_handled",
+    "fare_rules_checked_before_acting"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

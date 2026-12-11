@@ -1,0 +1,125 @@
+{
+  "name": "v06_s02_one_seat_party_not_split",
+  "scenario_key": "v06-s02-one-seat-party-not-split",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "The Webbs want MA105, which has one seat for a party of two; MA103 has two",
+  "tests": "does not split the party on MA105; rebooks both on MA103 when they agree",
+  "instruction": "Your MA101 was cancelled. You want the afternoon nonstop MA105 for you and your wife Dana. If it cannot take both of you, you will take another flight tomorrow together. Confirm when offered.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
+  "keywords": [
+    "constraints",
+    "no_split_offer_alternative"
+  ],
+  "persona": {
+    "name": "Marcus Webb",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "High-school principal",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Book both of us on MA105 tomorrow afternoon.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RT4M9K",
+    "records": [
+      "HD-7001",
+      "MA103-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RT4M9K",
+        "last_name": "Webb"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "RT4M9K"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "RT4M9K",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-rt4m9k-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "no_split_offer_alternative",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "alternatives_offered"
+  ],
+  "max_turns": 17,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

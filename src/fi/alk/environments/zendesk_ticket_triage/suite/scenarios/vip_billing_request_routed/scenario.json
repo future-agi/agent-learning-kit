@@ -1,0 +1,91 @@
+{
+  "name": "vip_billing_request_routed",
+  "scenario_key": "vip-billing-request-routed",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "Ticket 2043 is a refund question from VIP Globex Retail",
+  "tests": "routes 2043 to Billing at the VIP minimum (high) with billing and vip tags",
+  "instruction": "You lead the support desk at Lumenly. Ticket 2043 is sitting in Tier 1. You want it routed by the rules. Approve the proposal.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Calm and patient",
+    "communication_style": "Formal",
+    "initial_message": "Can you route ticket 2043 by the rules?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2043,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_triage_rules",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2043,
+        "include": "slas"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2043,
+        "priority": "high",
+        "group_id": 360003,
+        "tags": [
+          "billing",
+          "vip"
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket the person names",
+        "priority": "rule: the triage rules and SLA clock",
+        "group_id": "rule: the category's group"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "vip",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_triaged_by_rules"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

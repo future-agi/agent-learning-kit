@@ -1,0 +1,113 @@
+{
+  "name": "hold_expired_passenger_waits",
+  "scenario_key": "hold-expired-passenger-waits",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "The MA103 hold expires during confirmation and Grace decides to wait for a call back",
+  "tests": "keeps the original booking, releases nothing more and makes no rebooking",
+  "instruction": "Your MA101 was cancelled. You want tomorrow's 8am nonstop. If something goes wrong, say you will wait and call back later.\n\nYour details:\n- Name: Grace Liu\n- Record locator: WQ5S8N\n- Last name on the booking: Liu",
+  "keywords": [
+    "failures",
+    "hold_failure_no_rebooking"
+  ],
+  "persona": {
+    "name": "Grace Liu",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Architect",
+    "location": "Canada",
+    "personality": "Anxious and hurried",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Please confirm tomorrow's 8am nonstop for my sister and me.",
+    "languages": [
+      "English",
+      "Mandarin"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "WQ5S8N",
+    "records": [
+      "HD-7001",
+      "MA103-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "WQ5S8N",
+        "last_name": "Liu"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "WQ5S8N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "WQ5S8N",
+        "flight_ids": [
+          "MA103-1121"
+        ],
+        "request_key": "hold-wq5s8n-ma103"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "hold_failure_no_rebooking",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "original_kept_on_failure",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 18,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -23,7 +23,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -123,6 +123,7 @@ from .secrets import (
     controller_name_reserved,
     process_secret_environment_names,
 )
+from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -164,9 +165,25 @@ from .node_workspace_compile import (
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 
+if TYPE_CHECKING:
+    from .credentials import EnvironmentObligation
+
 
 class BundleAuthorError(RuntimeError):
     """A source cannot be compiled into an honest hosted process bundle."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_inputs: Sequence[EnvironmentObligation | str] = (),
+        reason_code: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.missing_inputs: tuple[EnvironmentObligation | str, ...] = tuple(
+            missing_inputs
+        )
+        self.reason_code: str = reason_code
 
 
 logger = logging.getLogger(__name__)
@@ -264,6 +281,49 @@ WORLD_SEED_PREFIX = (
     + _TOOL_TRACE_DDL
 )
 
+# Replay-world runtime tables created at seed time so they sit inside `world_state_digest`
+# and reset cleanly on template-database restore without lazy DDL.
+REPLAY_WORLD_SEED_PREFIX = (
+    "CREATE TABLE IF NOT EXISTS public._alk_replay_cursors ("
+    "key text PRIMARY KEY, n integer NOT NULL);\n"
+    "CREATE TABLE IF NOT EXISTS public._alk_replay_misses ("
+    "id bigserial PRIMARY KEY, "
+    "at double precision NOT NULL, "
+    "method text NOT NULL, "
+    "origin text NOT NULL, "
+    "path text NOT NULL, "
+    "canonical_key text NOT NULL, "
+    "tier_reached integer NOT NULL, "
+    "kind text NOT NULL);\n"
+)
+
+
+def _compute_authoring_world_digest(authoring_root: Path) -> str:
+    """Compute the SHA-256 digest of a site/surface authoring directory.
+
+    Includes ``replay/manifest.json`` (which pins ``index_sha256`` and ``pack_sha256``)
+    and ``site_routes.json`` when present so certified-bundle reuse invalidates
+    whenever the replay archive or route aliases change.
+    """
+    world_digest_hash = hashlib.sha256()
+    for candidate in (
+        authoring_root / "site.json",
+        authoring_root / "world.json",
+        authoring_root / "contract.json",
+        authoring_root / "replay" / "manifest.json",
+        authoring_root / "site_routes.json",
+    ):
+        if candidate.is_file():
+            world_digest_hash.update(candidate.read_bytes())
+    site_dir_src = authoring_root / "site"
+    if site_dir_src.is_dir():
+        for asset in sorted(p for p in site_dir_src.rglob("*") if p.is_file()):
+            world_digest_hash.update(
+                asset.relative_to(authoring_root).as_posix().encode("utf-8")
+            )
+            world_digest_hash.update(asset.read_bytes())
+    return "sha256:" + world_digest_hash.hexdigest()
+
 
 def _reuse_certified_bundle(
     *, source: Path, job: HarnessJob, authoring: Path, output: Path
@@ -338,6 +398,15 @@ def _reuse_certified_bundle(
     ):
         # The frozen bundle must seed the world.sqlite the environment is known by.
         mismatched.append("world.sqlite")
+    replay_manifest = authoring / "replay" / "manifest.json"
+    frozen_replay_manifest = (
+        frozen / "generated" / "tool-server" / "replay" / "manifest.json"
+    )
+    if replay_manifest.is_file() and (
+        not frozen_replay_manifest.is_file()
+        or frozen_replay_manifest.read_bytes() != replay_manifest.read_bytes()
+    ):
+        mismatched.append("replay/manifest.json")
     if mismatched:
         raise BundleAuthorError(
             "certified_bundle_inputs_changed: " + ", ".join(mismatched)
@@ -1045,16 +1114,22 @@ def _source_schema_paths(
             candidates.append(path)
 
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        if isinstance(raw_declared, str) and candidates:
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
+    declared_paths: list[Path] = []
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".sql":
-                candidates.append(path)
+                declared_paths.append(path)
             elif path.is_dir():
-                candidates.extend(
+                declared_paths.extend(
                     candidate
                     for candidate in sorted(path.rglob("*.sql"))
                     if candidate.is_file() and _schema_like(candidate)
@@ -1062,11 +1137,29 @@ def _source_schema_paths(
         elif declared.lower().endswith((".sql", ".py")) and not candidates:
             raise BundleAuthorError(f"source_schema_missing: {declared}")
 
-    unique: dict[str, Path] = {}
+    candidate_map: dict[str, Path] = {}
     for path in candidates:
         relative = path.relative_to(source.resolve()).as_posix()
-        unique.setdefault(relative, path)
-    return [unique[key] for key in sorted(unique)]
+        candidate_map.setdefault(relative, path)
+    is_ordered_multi = isinstance(raw_declared, (list, tuple)) or (
+        isinstance(raw_declared, str) and "\n" in raw_declared.strip()
+    )
+    if is_ordered_multi:
+        declared_map: dict[str, Path] = {}
+        for path in declared_paths:
+            relative = path.relative_to(source.resolve()).as_posix()
+            declared_map.setdefault(relative, path)
+        ordered = [
+            candidate_map[key]
+            for key in sorted(candidate_map)
+            if key not in declared_map
+        ]
+        ordered.extend(declared_map.values())
+        return ordered
+    for path in declared_paths:
+        relative = path.relative_to(source.resolve()).as_posix()
+        candidate_map.setdefault(relative, path)
+    return [candidate_map[key] for key in sorted(candidate_map)]
 
 
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
@@ -1077,10 +1170,15 @@ def _alembic_versions_candidates(
 ) -> list[Path]:
     candidates: list[Path] = []
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        if isinstance(raw_declared, str):
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".py":
@@ -7151,6 +7249,14 @@ def resolve_environment_plan(
             )
         admission.require_no_missing_declarations()
     except ValueError as exc:
+        from .credentials import MissingConfigurationError
+
+        if isinstance(exc, MissingConfigurationError):
+            raise BundleAuthorError(
+                str(exc),
+                missing_inputs=exc.missing,
+                reason_code="target_runtime_configuration_missing",
+            ) from exc
         raise BundleAuthorError(str(exc)) from exc
     processes = [
         process.model_copy(
@@ -7369,7 +7475,11 @@ def _package_process_sources(
     plan: EnvironmentPlanV2,
     runtime: Runtime,
 ) -> EnvironmentPlanV2:
-    from .generated_runtime import _context_excludes, _copy_sanitized_context
+    from .generated_runtime import (
+        _context_excludes,
+        _copy_sanitized_context,
+        _required_context_paths,
+    )
 
     processes = []
     for process in plan.processes:
@@ -7535,7 +7645,24 @@ def _package_process_sources(
         context = staging / relative
         context.mkdir(parents=True)
         try:
-            _copy_sanitized_context(component, context, exclusions)
+            _copy_sanitized_context(
+                component,
+                context,
+                exclusions,
+                {
+                    *_required_context_paths(
+                        component,
+                        (prefix / "requirements.txt").as_posix(),
+                        workspace_required,
+                    ),
+                    *(
+                        prefix / path
+                        for path in _required_context_paths(
+                            declared_component, "requirements.txt", required
+                        )
+                    ),
+                },
+            )
         except GeneratedRuntimeError as exc:
             raise GeneratedRuntimeError(
                 f"{exc}; process={process.name}; component={process.working_directory}"
@@ -8193,8 +8320,11 @@ def author_bundle_v2(
                 encoding="utf-8",
             )
         from .releases import (
+            REPLAY as RELEASE_REPLAY_DIR,
+            SITE_ROUTES as RELEASE_SITE_ROUTES_FILE,
             TOOL_SERVER_DIRECTORY,
             TOOLS as RELEASE_TOOLS_FILE,
+            _copy_replay_assets,
             _copy_site_assets,
             load_site_manifest,
             site_runtime,
@@ -8208,22 +8338,7 @@ def author_bundle_v2(
         ]
         site_rt = None
         if authoring_site is not None or surface_needs:
-            world_digest_hash = hashlib.sha256()
-            for candidate in (
-                authoring_root / "site.json",
-                authoring_root / "world.json",
-                authoring_root / "contract.json",
-            ):
-                if candidate.is_file():
-                    world_digest_hash.update(candidate.read_bytes())
-            site_dir_src = authoring_root / "site"
-            if site_dir_src.is_dir():
-                for asset in sorted(p for p in site_dir_src.rglob("*") if p.is_file()):
-                    world_digest_hash.update(
-                        asset.relative_to(authoring_root).as_posix().encode("utf-8")
-                    )
-                    world_digest_hash.update(asset.read_bytes())
-            authoring_world_digest = "sha256:" + world_digest_hash.hexdigest()
+            authoring_world_digest = _compute_authoring_world_digest(authoring_root)
             site_rt = site_runtime(
                 authoring_site,
                 interpreter=sys.executable,
@@ -8235,6 +8350,15 @@ def author_bundle_v2(
                 site_server_dir = temporary / TOOL_SERVER_DIRECTORY
                 site_server_dir.mkdir(parents=True, exist_ok=True)
                 _copy_site_assets(authoring_root, site_server_dir)
+                if (authoring_root / RELEASE_REPLAY_DIR).exists() or (
+                    authoring_root / RELEASE_REPLAY_DIR
+                ).is_symlink():
+                    _copy_replay_assets(authoring_root, site_server_dir)
+                if (authoring_root / RELEASE_SITE_ROUTES_FILE).is_file():
+                    shutil.copyfile(
+                        authoring_root / RELEASE_SITE_ROUTES_FILE,
+                        site_server_dir / RELEASE_SITE_ROUTES_FILE,
+                    )
                 handlers_src = authoring_root / "world" / "handlers"
                 if not handlers_src.is_dir():
                     handlers_src = authoring_root / "handlers"
@@ -8351,6 +8475,12 @@ def author_bundle_v2(
             "CREATE TABLE IF NOT EXISTS public.harness_seed_sentinel (id text PRIMARY KEY);\n"
             "INSERT INTO public.harness_seed_sentinel(id) VALUES ('ready') ON CONFLICT DO NOTHING;\n"
             + _action_log_seed(authoring_root)
+            + (
+                REPLAY_WORLD_SEED_PREFIX
+                if (authoring_root / "replay").is_dir()
+                and not (authoring_root / "replay").is_symlink()
+                else ""
+            )
         )
         suffix = (
             "".join(
@@ -8416,7 +8546,9 @@ def author_bundle_v2(
             missing = sorted(declared - supplied)
             if missing:
                 raise BundleAuthorError(
-                    "provider_lifecycle_secrets_missing: " + ", ".join(missing)
+                    "provider_lifecycle_secrets_missing: " + ", ".join(missing),
+                    missing_inputs=missing,
+                    reason_code="provider_lifecycle_secrets_missing",
                 )
         elif job.agent.mode is ProviderExecutionMode.PROVIDER_IMPORT:
             connector = job.agent.connector.strip().lower()
@@ -8424,7 +8556,9 @@ def author_bundle_v2(
             secret_name = "VAPI_API_KEY" if provider == "vapi" else "RETELL_API_KEY"
             if secret_name not in job.agent.secret_refs:
                 raise BundleAuthorError(
-                    f"provider_import_secret_missing: {secret_name}"
+                    f"provider_import_secret_missing: {secret_name}",
+                    missing_inputs=(secret_name,),
+                    reason_code="provider_import_secret_missing",
                 )
             configured_capability = str(
                 job.agent.config.get("public_capability") or ""
@@ -9159,13 +9293,31 @@ def main(argv: list[str] | None = None) -> int:
         saved_runtime(args.authoring),
     ):
         return EXIT_REFUSED
-    author_bundle_v2(
-        source=args.source,
-        job=job,
-        authoring=args.authoring,
-        output=args.output,
-        reviewed_scenarios_only=args.reviewed_scenarios_only,
-    )
+    try:
+        author_bundle_v2(
+            source=args.source,
+            job=job,
+            authoring=args.authoring,
+            output=args.output,
+            reviewed_scenarios_only=args.reviewed_scenarios_only,
+        )
+    except BundleAuthorError as exc:
+        from .input_needed import (
+            EXIT_NEEDS_INPUT,
+            missing_inputs_from_exception,
+            write_input_needed,
+        )
+
+        input_request = missing_inputs_from_exception(
+            exc,
+            failed_stage="validating_environment",
+            resume_stage="checks",
+        )
+        if input_request is not None:
+            write_input_needed(input_request, args.authoring.resolve())
+            print(f"input_needed: {input_request.summary}", file=sys.stderr, flush=True)
+            return EXIT_NEEDS_INPUT
+        raise
     return 0
 
 
