@@ -11141,13 +11141,25 @@ def test_compose_node_control_service_gets_no_python_tracer(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "excluded", ["package-lock.json", "package.json", "*.json", "*-lock.json"]
+    ("unlocked", "excluded"),
+    [
+        (False, "package-lock.json"),
+        (False, "package.json"),
+        (False, "*.json"),
+        (False, "*-lock.json"),
+        (True, "package.json"),
+        (True, "*.json"),
+    ],
 )
-def test_native_node_bundle_refuses_to_exclude_its_admitted_lockfile(tmp_path, excluded):
-    """Admission checked the lockfile, so the sealed context must carry it to ``npm ci``."""
+def test_native_node_bundle_refuses_to_exclude_its_admitted_lockfile(
+    tmp_path, unlocked, excluded
+):
+    """Admission checked the manifest/lockfile, so the sealed context must carry it to npm."""
     source = tmp_path / "source"
     source.mkdir()
     _node_package(source)
+    if unlocked:
+        (source / "package-lock.json").unlink()
     (source / "server.js").write_text(_NODE_CHAT_SERVER)
     authoring = _authoring(tmp_path)
     (authoring / "contract.json").write_text(
@@ -12793,6 +12805,254 @@ def test_native_node_install_argv_beats_hostile_ambient_env(tmp_path: Path) -> N
             assert "ENV:0:0:0:1:" in out, out
         if argv is _YARN_BERRY_INSTALL:
             assert "ENV:0:0:0:1:0 " in out, out
+
+
+@pytest.mark.parametrize(
+    ("package_manager", "extra_setup", "expected_error"),
+    [
+        ("yarn@1.22.22", None, "runtime_node_lock_required"),
+        (None, "lock_directory", "runtime_node_lock_required"),
+    ],
+    ids=[
+        "yarn1_pin",
+        "lock_directory",
+    ],
+)
+def test_native_node_without_lockfile_refusals(
+    tmp_path: Path,
+    package_manager: str | None,
+    extra_setup: str | None,
+    expected_error: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    manifest: dict[str, object] = {"name": "unlocked-refusal", "version": "1.0.0"}
+    if package_manager is not None:
+        manifest["packageManager"] = package_manager
+    (source / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+    if extra_setup == "lock_directory":
+        (source / "package-lock.json").mkdir()
+
+    with pytest.raises(BundleAuthorError, match=expected_error):
+        _plan_source_process(source, **_node_plan_kwargs(source))
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_lock"),
+    [
+        (["yarn", "start"], "yarn.lock"),
+        (["pnpm", "run", "start"], "pnpm-lock.yaml"),
+        (["pnpm", "exec", "tsx", "server.js"], "pnpm-lock.yaml"),
+        (["yarn", "exec", "tsx", "server.js"], "yarn.lock"),
+    ],
+    ids=["yarn_start", "pnpm_run_start", "pnpm_exec", "yarn_exec"],
+)
+def test_native_node_without_lockfile_refuses_non_npm_launchers(
+    tmp_path: Path, command: list[str], expected_lock: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "unlocked-launcher-refusal",
+                "version": "1.0.0",
+                "scripts": {"start": "node server.js"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+
+    with pytest.raises(BundleAuthorError, match="runtime_node_lock_required") as exc_info:
+        _plan_source_process(source, **_node_plan_kwargs(source, run_override=command))
+    assert expected_lock in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["single_pkg", "workspace_member", "workspace_sibling", "workspace_root"],
+)
+def test_native_node_without_lockfile_refuses_workspace_protocol(
+    tmp_path: Path, case: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    if case == "single_pkg":
+        source.mkdir()
+        (source / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "single-ws-proto",
+                    "version": "1.0.0",
+                    "dependencies": {"@x/core": "workspace:*"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+        member = source
+    else:
+        (source / "apps/web").mkdir(parents=True)
+        (source / "packages/core").mkdir(parents=True)
+        (source / "packages/sibling").mkdir(parents=True)
+        root_pkg: dict[str, object] = {
+            "name": "mono",
+            "private": True,
+            "workspaces": ["apps/*", "packages/*"],
+        }
+        if case == "workspace_root":
+            root_pkg["peerDependencies"] = {"@x/core": "workspace:~"}
+        (source / "package.json").write_text(json.dumps(root_pkg), encoding="utf-8")
+        (source / "packages/core/package.json").write_text(
+            json.dumps({"name": "@x/core", "version": "1.0.0"}), encoding="utf-8"
+        )
+        sibling_pkg: dict[str, object] = {"name": "@x/sibling", "version": "1.0.0"}
+        if case == "workspace_sibling":
+            sibling_pkg["devDependencies"] = {"@x/core": "workspace:^"}
+        (source / "packages/sibling/package.json").write_text(
+            json.dumps(sibling_pkg), encoding="utf-8"
+        )
+        web_pkg: dict[str, object] = {"name": "@x/web", "version": "1.0.0"}
+        if case == "workspace_member":
+            web_pkg["dependencies"] = {"@x/core": "workspace:*"}
+        (source / "apps/web/package.json").write_text(json.dumps(web_pkg), encoding="utf-8")
+        (source / "apps/web/server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+        member = source / "apps/web"
+
+    with pytest.raises(BundleAuthorError, match="runtime_node_lock_required.*workspace:"):
+        _plan_source_process(source, **_node_plan_kwargs(member))
+
+
+@pytest.mark.parametrize(
+    "workspaces_field",
+    [
+        ["apps/*", "packages/*"],
+        {"packages": ["apps/*", "packages/*"]},
+    ],
+    ids=["list_workspaces", "object_workspaces"],
+)
+def test_native_node_unlocked_workspace_plans_install_and_compile(
+    tmp_path: Path, workspaces_field: object
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as ba
+
+    source = tmp_path / "source"
+    (source / "apps/web/src").mkdir(parents=True)
+    (source / "packages/core/src").mkdir(parents=True)
+    (source / "package.json").write_text(
+        json.dumps({"name": "mono", "private": True, "workspaces": workspaces_field}),
+        encoding="utf-8",
+    )
+    (source / "packages/core/package.json").write_text(
+        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}),
+        encoding="utf-8",
+    )
+    (source / "packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}}),
+        encoding="utf-8",
+    )
+    (source / "packages/core/src/index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (source / "apps/web/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@x/web",
+                "dependencies": {"@x/core": "*"},
+                "scripts": {"start": "tsx src/index.ts"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n", encoding="utf-8")
+
+    planned = ba._plan_source_process(
+        source, **_node_plan_kwargs(source / "apps/web", run_override=["npm", "start"])
+    )
+    assert planned.working_directory == "."
+    assert planned.source_component == "apps/web"
+    assert planned.build_commands[1] == ba._NPM_INSTALL_UNLOCKED
+
+    authoring = _authoring(tmp_path)
+    _write_node_workspace_contract(authoring, command=["npm", "start"])
+    output = tmp_path / "bundle"
+    result = author_bundle_v2(
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=output,
+    )
+    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    assert agent.working_directory == "generated/source/agent"
+    assert agent.build_commands[1] == ba._NPM_INSTALL_UNLOCKED
+    assert agent.run_command[: len(ba._SOURCE_PROCESS_WRAPPER) + 1] == [
+        *ba._SOURCE_PROCESS_WRAPPER,
+        "apps/web",
+    ]
+    assert (output / agent.working_directory / "package.json").is_file()
+    assert (output / agent.working_directory / "apps/web/package.json").is_file()
+    assert agent.build_commands[-2:] == [
+        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
+        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "parent_lock_above_unlocked_workspace",
+        "parent_lock_above_unlocked_single_pkg",
+        "intermediate_lock_in_unlocked_workspace",
+        "member_lock_in_unlocked_workspace",
+    ],
+)
+def test_native_node_unlocked_refuses_ancestor_or_nested_lockfile(
+    tmp_path: Path, case: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    source = tmp_path / "source"
+    if case == "parent_lock_above_unlocked_workspace":
+        (source / "sub/apps/web").mkdir(parents=True)
+        (source / "package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+        (source / "sub/package.json").write_text(
+            json.dumps({"name": "sub", "private": True, "workspaces": ["apps/*"]}),
+            encoding="utf-8",
+        )
+        member = source / "sub/apps/web"
+    elif case == "parent_lock_above_unlocked_single_pkg":
+        (source / "apps/web").mkdir(parents=True)
+        (source / "package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+        member = source / "apps/web"
+    elif case == "intermediate_lock_in_unlocked_workspace":
+        (source / "apps/web").mkdir(parents=True)
+        (source / "package.json").write_text(
+            json.dumps({"name": "mono", "private": True, "workspaces": ["apps/*"]}),
+            encoding="utf-8",
+        )
+        (source / "apps/package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+        member = source / "apps/web"
+    else:
+        (source / "apps/web").mkdir(parents=True)
+        (source / "package.json").write_text(
+            json.dumps({"name": "mono", "private": True, "workspaces": ["apps/*"]}),
+            encoding="utf-8",
+        )
+        (source / "apps/web/yarn.lock").write_text("# yarn lockfile v1\n", encoding="utf-8")
+        member = source / "apps/web"
+
+    (member / "package.json").write_text(
+        json.dumps({"name": "web", "version": "1.0.0"}), encoding="utf-8"
+    )
+    (member / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
+
+    with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
+        _plan_source_process(source, **_node_plan_kwargs(member))
 
 
 @pytest.mark.parametrize(
