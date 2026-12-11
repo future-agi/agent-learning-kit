@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import importlib
+import os
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from typing import Any
 
 from .config import AgentLearningConfig, configure, current_config, get_api_key
+
+# Use LiteLLM's bundled cost map by default so importing fi.alk never fetches
+# raw.githubusercontent.com during offline or local-only runs.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 try:
     __version__ = _package_version("agent-learning-kit")

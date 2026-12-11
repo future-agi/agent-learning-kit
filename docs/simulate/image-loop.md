@@ -52,6 +52,10 @@ the moment its rung-1 fixture run is green, never silently claimed.
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline deterministic
+fixture below; the opt-in live VLM lane additionally needs a vision model API
+key and network access.
+
 ```bash
 python examples/sdk_image_loop.py artifacts/image-loop.json
 ```

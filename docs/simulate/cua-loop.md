@@ -56,6 +56,10 @@ executable the moment its rung-1 fixture run is green, never silently claimed.
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline deterministic
+fixture below; the opt-in live browser/VM lane additionally needs a real
+browser or VM runtime, model credentials, and network access.
+
 ```bash
 python examples/sdk_cua_loop.py artifacts/cua-loop.json
 ```
