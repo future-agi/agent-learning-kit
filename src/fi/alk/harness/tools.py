@@ -84,6 +84,7 @@ from .instrumentation_evidence import (
     runs_javascript,
 )
 from .runtime_selection import (
+    COMPOSE_FILE_NAMES,
     COMPOSE_SERVICE_OUTSIDE_FOLDER,
     PathLookupsSpent,
     RuntimeSelectionError,
@@ -851,10 +852,14 @@ def saved_instrumentation(
 
     A Node or Bun agent is read from the package.json of the component the planner builds,
     whatever Python helpers its folder holds; any other known runtime from its Python imports
-    only; an unknown one from its imports, else its folder's package.json.
+    only; an unknown one from its imports, else its folder's package.json. An agent run as a
+    service of its Compose file is ``none``, whatever it imports: no simulation mark hook
+    reaches a Compose service, so its spans never carry the run's mark.
     """
     if source_root is None:
         return found or "none"
+    if runtime is not None and _runs_as_a_compose_service(source_root, runtime):
+        return "none"
     reader, package = _instrumentation_reader(source_root, runtime, subfolder)
     if reader == "node":
         return detect_node_instrumentation(source_root, package)
@@ -883,16 +888,17 @@ def _instrumentation_reader(
     source_root: Path, runtime: Runtime | None, subfolder: str | None
 ) -> tuple[str, str]:
     """``("node", <workdir>)`` for a Node or Bun runtime, with the component folder the planner
-    builds; ``("other", "")`` for another runtime; ``("unknown", "")`` when the runtime names no
-    language or command and the planner cannot choose one."""
+    builds, from the folder ``bun --cwd`` names when it names one; ``("other", "")`` for another
+    runtime; ``("unknown", "")`` when the runtime names no language or command and the planner
+    cannot choose one."""
     if runtime is None:
         return "unknown", ""
-    javascript = runs_javascript(
-        runtime.language, _launch_command(source_root, runtime, subfolder)
-    )
+    command = _launch_command(source_root, runtime, subfolder)
+    javascript = runs_javascript(runtime.language, command)
     if javascript is False:
         return "other", ""
     root = source_root.resolve()
+    runtime = _bun_member(root, runtime, command)
     try:
         language, component = planned_component(root, runtime)
     except (GeneratedRuntimeError, OSError):
@@ -914,6 +920,61 @@ def _instrumentation_reader(
         # The planner refuses this component; its workdir is read as written.
         return "node", runtime.workdir
     return "node", component.relative_to(root).as_posix()
+
+
+def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
+    """Whether bundling runs the agent as a service of its Compose file. The runtime selects
+    Compose as ``select_runtime`` reads it: a Compose file it names, or, unless it is native,
+    one of the usual names in the agent folder (the repository root when there is no folder).
+    Only managed Compose runs it as a service; without it the process lane runs the file's
+    services, each with the mark hook.
+
+    Managed Compose is on where this process was given a Compose socket, or where the hosted
+    Compose profile is present: a build is given the socket only after it reads that profile,
+    so a save made without the socket, by the conversation's harness or by a reading with no
+    build, reads the profile instead."""
+    if runtime.execution == "native":
+        return False
+    if not (runtime.execution == "compose" or runtime.compose_file):
+        folder = source_root / runtime.source_subfolder
+        try:
+            if not any((folder / name).is_file() for name in COMPOSE_FILE_NAMES):
+                return False
+        except OSError:
+            # A folder the disk won't answer for selects nothing here; bundling meets it.
+            return False
+    from .compose_integration import enabled
+    from .hosted_compose_bootstrap import _PROFILE_PATH
+
+    if enabled():
+        return True
+    try:
+        return _PROFILE_PATH.exists()
+    except OSError:
+        # A profile the disk won't answer for turns nothing on here; the build meets it.
+        return False
+
+
+def _bun_member(root: Path, runtime: Runtime, command: list[str]) -> Runtime:
+    """The runtime with its workdir moved to the folder ``bun --cwd <folder>`` starts in, read
+    under the workdir as runtime repair reads it: that folder holds the package Bun runs. A
+    command that names no such folder, more than one, or one outside the repository keeps the
+    workdir as written."""
+    if not command or Path(command[0]).name.casefold() != "bun":
+        return runtime
+    from .runtime_repair import _bun_cwd
+
+    folders, _ = _bun_cwd(command[1:])
+    if len(folders) != 1 or not folders[0]:
+        return runtime
+    try:
+        start = (root / runtime.workdir).resolve() if runtime.workdir else root
+        member = (start / folders[0]).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return runtime
+    if not member.is_relative_to(root):
+        return runtime
+    return runtime.model_copy(update={"workdir": member.relative_to(root).as_posix()})
 
 
 def _modules_as_the_process_imports_them(
