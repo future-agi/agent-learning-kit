@@ -929,11 +929,12 @@ def test_real_pg_refuses_admin_option_between_created_roles_and_reset_clears_cha
         created_dbs.extend([world_1, base_a])
         login_r1 = process_runtime.reader_role(creds, 1)
         login_l1 = process_runtime._log_role_of(creds, login_w1)
+        bridge_password = uuid.uuid4().hex
 
         # Create bridge_role with ADMIN OPTION on ro_role and have bridge_role grant ro_role to harness roles.
         _exec_pg(
             real_pg_url,
-            f'CREATE ROLE "{bridge_role}" LOGIN; '
+            f'CREATE ROLE "{bridge_role}" LOGIN PASSWORD \'{bridge_password}\'; '
             f'GRANT CONNECT ON DATABASE postgres TO "{bridge_role}"; '
             f'GRANT "{ro_role}" TO "{bridge_role}" WITH ADMIN OPTION;',
         )
@@ -941,6 +942,7 @@ def test_real_pg_refuses_admin_option_between_created_roles_and_reset_clears_cha
             host=host,
             port=port,
             user=bridge_role,
+            password=bridge_password,
             dbname="postgres",
             autocommit=True,
         ) as bconn:

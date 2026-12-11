@@ -4103,14 +4103,9 @@ def in_process_door_bindings(
         except ValueError:
             continue
         if entry.mode in {"import", "construct"} and entry.module and entry.callable:
-            item = {
-                "name": entry.tool,
-                "module": entry.module,
-                "callable": entry.callable,
-            }
-            if entry.mode != "import":
-                item["mode"] = entry.mode
-            bound.append(item)
+            bound.append(
+                {"name": entry.tool, "module": entry.module, "callable": entry.callable}
+            )
     return bound
 
 

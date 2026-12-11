@@ -71,10 +71,7 @@ def limit_defaults() -> dict[str, dict[str, Any]]:
     caller simulator's own."""
     chat, voice = Limits().resolved("chat"), Limits().resolved("voice")
     return {
-        key: {
-            "default": chat[key],
-            "by_modality": {} if voice[key] == chat[key] else {"voice": voice[key]},
-        }
+        key: {"default": chat[key], "by_modality": {} if voice[key] == chat[key] else {"voice": voice[key]}}
         for key in chat
     }
 
@@ -116,14 +113,8 @@ class Limits(BaseModel):
         spoken = modality in ("voice", "audio")
         defaults = {
             "max_active": LIMIT_DEFAULTS["max_active"] if spoken else None,
-            "caller_takes_back_after_turns": LIMIT_DEFAULTS[
-                "caller_takes_back_after_turns"
-            ]
-            if spoken
-            else None,
-            "actor_seconds_per_call": LIMIT_DEFAULTS["actor_seconds_per_call"]
-            if spoken
-            else None,
+            "caller_takes_back_after_turns": LIMIT_DEFAULTS["caller_takes_back_after_turns"] if spoken else None,
+            "actor_seconds_per_call": LIMIT_DEFAULTS["actor_seconds_per_call"] if spoken else None,
             "max_messages": LIMIT_DEFAULTS["max_messages"],
             "live_turns_per_actor": LIMIT_DEFAULTS["live_turns_per_actor"],
             "live_turns_per_trial": LIMIT_DEFAULTS["live_turns_per_trial"],
@@ -131,6 +122,7 @@ class Limits(BaseModel):
         }
         given = self.model_dump(exclude_unset=True)
         return {key: given.get(key, value) for key, value in defaults.items()}
+
 
 
 class Actor(BaseModel):
@@ -194,30 +186,19 @@ class Actor(BaseModel):
             Persona.model_validate(self.persona)
             named = str(self.persona.get("name") or "").strip()
             if named and named != self.name:
-                raise ValueError(
-                    f"its persona is named {named!r} but the actor is {self.name!r}"
-                )
+                raise ValueError(f"its persona is named {named!r} but the actor is {self.name!r}")
         for one in self.knowledge:
-            named = (
-                [str(path) for path in one.get("paths") or []]
-                if one.get("kind") == "files"
-                else []
-            )
+            named = [str(path) for path in one.get("paths") or []] if one.get("kind") == "files" else []
             refused = [path for path in named if not knowledge_file_allowed(path)]
             if refused:
                 raise ValueError(
-                    "an actor never sees what only the evaluator reads or the harness's own files: "
-                    + ", ".join(refused)
+                    "an actor never sees what only the evaluator reads or the harness's own files: " + ", ".join(refused)
                 )
         if self.channel is not None:
             if self.channel not in CHANNELS:
-                raise ValueError(
-                    f"channel {self.channel!r} is not one of {sorted(CHANNELS)}"
-                )
+                raise ValueError(f"channel {self.channel!r} is not one of {sorted(CHANNELS)}")
             if not self.role.strip():
-                raise ValueError(
-                    "an actor who speaks on calls needs a role: who they are to the person"
-                )
+                raise ValueError("an actor who speaks on calls needs a role: who they are to the person")
         return self
 
 
@@ -380,15 +361,11 @@ def session_fingerprint(session: PreRunSession, actors: dict[str, "Actor"]) -> s
         "about": session.about,
         "where": session.where,
         "actors": [
-            actors[one].model_dump(mode="json", exclude={"provenance"})
-            if one in actors
-            else {"id": one}
+            actors[one].model_dump(mode="json", exclude={"provenance"}) if one in actors else {"id": one}
             for one in sorted(session.actors)
         ],
     }
-    return hashlib.sha256(
-        json.dumps(material, sort_keys=True, default=str).encode()
-    ).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 class Fault(BaseModel):
@@ -400,13 +377,7 @@ class Fault(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: str = Field(min_length=1)
-    mode: Literal[
-        "timeout_before_commit",
-        "timeout_after_commit",
-        "unavailable",
-        "error",
-        "approval_required",
-    ]
+    mode: Literal["timeout_before_commit", "timeout_after_commit", "unavailable", "error", "approval_required"]
     on_call: int = Field(default=1, ge=1)
     delay_seconds: float = Field(default=30.0, ge=0, le=30)
     status: int = Field(default=500, ge=400, le=599)
@@ -417,9 +388,7 @@ class Fault(BaseModel):
     @model_validator(mode="after")
     def _approval_named(self) -> "Fault":
         if self.mode == "approval_required" and not self.approval.strip():
-            raise ValueError(
-                "an approval_required fault names `approval`: the world action an approver takes"
-            )
+            raise ValueError("an approval_required fault names `approval`: the world action an approver takes")
         return self
 
 
@@ -445,9 +414,7 @@ class ScenarioActor(BaseModel):
     actions: list[ScheduledAction] = Field(default_factory=list)
 
 
-def cycles(
-    actors: dict[str, "Actor"], entries: list["ScenarioActor"]
-) -> list[list[str]]:
+def cycles(actors: dict[str, "Actor"], entries: list["ScenarioActor"]) -> list[list[str]]:
     """Actors that bring each other in: each one comes in once a record exists that only the next may write. One actor
     waiting for a record only it may write is a cycle of one. A cycle is a scenario problem refused when the scenario
     is written, never a loop discovered during a run."""
@@ -458,9 +425,7 @@ def cycles(
         actor = actors.get(entry.id)
         if actor is None:
             continue
-        trigger = entry.trigger or (
-            actor.activation.trigger if actor.activation else None
-        )
+        trigger = entry.trigger or (actor.activation.trigger if actor.activation else None)
         # Only a record can bring an actor in off another actor's action: `on_tool` and `contacted` read the agent's
         # own actions alone, so they never chain from one actor to the next.
         if trigger is None or trigger.kind != "conditional" or not trigger.collection:
@@ -478,17 +443,12 @@ def cycles(
         more = {
             one
             for one, writers in triggered_by.items()
-            if one not in came_in
-            and any(w not in triggered_by or w in came_in for w in writers)
+            if one not in came_in and any(w not in triggered_by or w in came_in for w in writers)
         }
         if not more:
             break
         came_in |= more
-    stuck = {
-        one: triggered_by[one] & set(triggered_by) - came_in
-        for one in triggered_by
-        if one not in came_in
-    }
+    stuck = {one: triggered_by[one] & set(triggered_by) - came_in for one in triggered_by if one not in came_in}
     # Each group of stuck actors that wait on one another, as one cycle, in a stable order.
     found: list[list[str]] = []
     placed: set[str] = set()
@@ -541,9 +501,7 @@ def save_actors(root: Path, listing: ActorList) -> None:
         if not knowledge_file_allowed(str(path), hidden)
     ]
     if named:
-        raise ValueError(
-            "an actor never sees what only the evaluator reads: " + ", ".join(named)
-        )
+        raise ValueError("an actor never sees what only the evaluator reads: " + ", ".join(named))
     body = {"schema": ACTORS_SCHEMA, **listing.model_dump(exclude_none=True)}
     (Path(root) / ACTORS_FILE).write_text(
         json.dumps(body, indent=2) + "\n", encoding="utf-8"
@@ -629,14 +587,7 @@ NOT_KNOWLEDGE = {
         # Names each attached file's role, the evaluator-only ones among them: a map to the grading answers.
         "knowledge/roles.json",
     ],
-    "prefixes": [
-        "generic-harness/",
-        "handlers/",
-        "seed/",
-        "scenarios/",
-        "checks/",
-        ".",
-    ],
+    "prefixes": ["generic-harness/", "handlers/", "seed/", "scenarios/", "checks/", "."],
 }
 
 
@@ -646,15 +597,8 @@ def knowledge_file_allowed(path: str, hidden: Collection[str] = ()) -> bool:
     raw = str(path).strip().lstrip("/")
     # Read as the path it resolves to, so `knowledge//roles.json` or `knowledge/./roles.json` is the file it names.
     name = PurePosixPath(raw).as_posix() if raw else ""
-    return (
-        bool(name)
-        and name != "."
-        and ".." not in Path(name).parts
-        and Path(name).name not in {*EVALUATOR_ONLY["files"], *hidden}
-        and (
-            name not in NOT_KNOWLEDGE["files"]
-            and not any(name.startswith(prefix) for prefix in NOT_KNOWLEDGE["prefixes"])
-        )
+    return bool(name) and name != "." and ".." not in Path(name).parts and Path(name).name not in {*EVALUATOR_ONLY["files"], *hidden} and (
+        name not in NOT_KNOWLEDGE["files"] and not any(name.startswith(prefix) for prefix in NOT_KNOWLEDGE["prefixes"])
     )
 
 
@@ -684,11 +628,7 @@ def knowledge_role_key(raw: object) -> str | None:
     a key, sealed in the actor rules (`KNOWLEDGE_ROLE_KEYS`) so every reader applies the same one."""
     path = str(raw).strip().removeprefix("./")
     parts = path.split("/")
-    if (
-        parts[0] != "knowledge"
-        or len(parts) < 2
-        or set(parts) & set(KNOWLEDGE_ROLE_KEYS["refuse_parts"])
-    ):
+    if parts[0] != "knowledge" or len(parts) < 2 or set(parts) & set(KNOWLEDGE_ROLE_KEYS["refuse_parts"]):
         return None
     return None if path == KNOWLEDGE_ROLES else path
 
@@ -702,19 +642,13 @@ def knowledge_roles(root: Path) -> dict[str, str]:
     except (OSError, ValueError):
         return {}
     if not isinstance(body, dict):
-        _logger.warning(
-            "%s is not an object of path to role; read as no roles", KNOWLEDGE_ROLES
-        )
+        _logger.warning("%s is not an object of path to role; read as no roles", KNOWLEDGE_ROLES)
         return {}
     roles: dict[str, str] = {}
     for raw, role in body.items():
         path = knowledge_role_key(raw)
         if path is None:
-            _logger.warning(
-                "%s names %r, which is not a file under knowledge/; left out",
-                KNOWLEDGE_ROLES,
-                raw,
-            )
+            _logger.warning("%s names %r, which is not a file under knowledge/; left out", KNOWLEDGE_ROLES, raw)
             continue
         if role not in FILE_ROLES:
             _logger.warning(
@@ -730,9 +664,7 @@ def knowledge_roles(root: Path) -> dict[str, str]:
 
 
 # What the builder is told about an attached `seed_records` file in a world whose tools serve their own data.
-SEED_RECORDS_CONTEXT_ONLY = (
-    "context only: this environment's tools serve their own data"
-)
+SEED_RECORDS_CONTEXT_ONLY = "context only: this environment's tools serve their own data"
 
 
 def seed_records_loaded(contract: dict[str, Any] | None) -> bool:
@@ -741,11 +673,7 @@ def seed_records_loaded(contract: dict[str, Any] | None) -> bool:
     service answers from its own data and seed rows never reach it. Read from the contract alone, never from a run."""
     if not contract:
         return True
-    names = [
-        str(one.get("name"))
-        for one in contract.get("tools") or []
-        if isinstance(one, dict)
-    ]
+    names = [str(one.get("name")) for one in contract.get("tools") or [] if isinstance(one, dict)]
     modes = {
         str(one.get("tool")): str(one.get("mode") or "")
         for one in contract.get("tool_entrypoints") or []
@@ -757,11 +685,7 @@ def seed_records_loaded(contract: dict[str, Any] | None) -> bool:
 
 def _contract_at(root: Path | None) -> dict[str, Any] | None:
     try:
-        body = (
-            json.loads((Path(root) / "contract.json").read_text(encoding="utf-8"))
-            if root is not None
-            else None
-        )
+        body = json.loads((Path(root) / "contract.json").read_text(encoding="utf-8")) if root is not None else None
     except (OSError, ValueError):
         return None
     return body if isinstance(body, dict) else None
@@ -769,26 +693,16 @@ def _contract_at(root: Path | None) -> dict[str, Any] | None:
 
 def evaluator_only_paths(root: Path) -> list[str]:
     """The attached files only the evaluator may read, by path under `knowledge/`."""
-    return sorted(
-        path
-        for path, role in knowledge_roles(root).items()
-        if role == EVALUATOR_ONLY_ROLE
-    )
+    return sorted(path for path, role in knowledge_roles(root).items() if role == EVALUATOR_ONLY_ROLE)
 
 
 def evaluator_only_rule(root: Path | None = None) -> dict[str, list[str]]:
     """What only the grader may read, with the environment's own evaluator-only files beside the harness's. Files are
     named as both readers compare them, by name."""
-    names = (
-        [Path(path).name for path in evaluator_only_paths(root)]
-        if root is not None
-        else []
-    )
+    names = [Path(path).name for path in evaluator_only_paths(root)] if root is not None else []
     # The harness's own first and in their order, so an environment without roles seals exactly as before.
     added = [name for name in sorted(set(names)) if name not in EVALUATOR_ONLY["files"]]
     return {**EVALUATOR_ONLY, "files": [*EVALUATOR_ONLY["files"], *added]}
-
-
 # How the world names an action: the route a tool's entrypoint calls, with `/` read as `.` (the tool proxy's rule).
 WORLD_ACTIONS = {
     "from": "tool_entrypoints",
@@ -845,10 +759,7 @@ HARNESS_TABLES = tuple(RECORD_CHANGES["never"])
 
 def harness_table(name: str) -> bool:
     """Whether a collection is the harness's own (who may act, the action log, the seed marker), never a world record."""
-    return (
-        name.lower().startswith(RECORD_CHANGES["never_prefix"])
-        or name in HARNESS_TABLES
-    )
+    return name.lower().startswith(RECORD_CHANGES["never_prefix"]) or name in HARNESS_TABLES
 
 
 def record_changes(collections: list[str]) -> list[str]:
@@ -857,7 +768,11 @@ def record_changes(collections: list[str]) -> list[str]:
     from .world_door import RECORD_VERBS
 
     own = sorted(
-        {str(one) for one in collections if one and not harness_table(str(one))}
+        {
+            str(one)
+            for one in collections
+            if one and not harness_table(str(one))
+        }
     )
     return [f"{one}.{verb}" for one in own for verb in RECORD_VERBS]
 
@@ -909,20 +824,9 @@ def read_knowledge(
             read = []
             for name in one.get("paths") or []:
                 path = (base / str(name)).resolve()
-                if (
-                    not knowledge_file_allowed(str(name), hidden)
-                    or base not in path.parents
-                    or not path.is_file()
-                ):
+                if not knowledge_file_allowed(str(name), hidden) or base not in path.parents or not path.is_file():
                     continue
-                read.append(
-                    {
-                        "path": str(name),
-                        "text": path.read_text(encoding="utf-8", errors="replace")[
-                            :KNOWLEDGE_FILE_CHARS
-                        ],
-                    }
-                )
+                read.append({"path": str(name), "text": path.read_text(encoding="utf-8", errors="replace")[:KNOWLEDGE_FILE_CHARS]})
             out.append({**one, "read": read})
             continue
         rows = []
@@ -1025,20 +929,13 @@ def _knowledge_line(one: Any) -> str:
         return f"- {one.get('text') or ''}"
     if kind == "files":
         if one.get("read"):
-            return "\n".join(
-                f"- The file {item['path']}:\n{item['text']}" for item in one["read"]
-            )
-        return "- You can read these files: " + ", ".join(
-            map(str, one.get("paths") or [])
-        )
+            return "\n".join(f"- The file {item['path']}:\n{item['text']}" for item in one["read"])
+        return "- You can read these files: " + ", ".join(map(str, one.get("paths") or []))
     if kind == "records":
         where = f" where {one['where']}" if one.get("where") else ""
         named = f"the {one.get('collection') or 'records'} records in {one.get('store') or 'the world'}{where}"
         if "read" in one:
-            rows = "\n".join(
-                json.dumps(row, ensure_ascii=False, sort_keys=True, default=str)
-                for row in one["read"]
-            )
+            rows = "\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True, default=str) for row in one["read"])
             return f"- {named[0].upper()}{named[1:]}:\n{rows or '(none)'}"
         return f"- You can read {named}"
     return "- " + json.dumps(one, ensure_ascii=False, sort_keys=True)
@@ -1082,16 +979,12 @@ def without_actors(scenario: Any) -> Any:
     )
 
 
-def as_played(
-    doc: dict[str, Any], root: Path, switch: ActorsSwitch | None
-) -> dict[str, Any]:
+def as_played(doc: dict[str, Any], root: Path, switch: ActorsSwitch | None) -> dict[str, Any]:
     """A scenario document as a run plays it: with the environment's caller record (`with_caller_actor`), or, with
     the actors switch off, without any actor, pre-run, first speaker or fault, and without the caller record."""
     if actors_on(switch):
         return with_caller_actor(doc, root)
-    return {
-        name: value for name, value in doc.items() if name not in ACTOR_SCENARIO_FIELDS
-    }
+    return {name: value for name, value in doc.items() if name not in ACTOR_SCENARIO_FIELDS}
 
 
 def ensure_caller(root: Path) -> bool:
@@ -1101,15 +994,8 @@ def ensure_caller(root: Path) -> bool:
     listing = load_actors(Path(root))
     if CALLER in listing.by_id():
         return False
-    caller = Actor(
-        id=CALLER,
-        name="The caller",
-        side="caller",
-        role="the person the agent serves in each scenario",
-    )
-    save_actors(
-        Path(root), listing.model_copy(update={"actors": [caller, *listing.actors]})
-    )
+    caller = Actor(id=CALLER, name="The caller", side="caller", role="the person the agent serves in each scenario")
+    save_actors(Path(root), listing.model_copy(update={"actors": [caller, *listing.actors]}))
     return True
 
 
@@ -1122,17 +1008,8 @@ def with_caller_actor(doc: dict[str, Any], root: Path) -> dict[str, Any]:
         return doc
     own = [
         item
-        for item in actor_brief(
-            with_knowledge_read(caller.model_dump(exclude_none=True), root) or {}
-        )
-        if item["input"]
-        in (
-            "actor.goal",
-            "actor.constraints",
-            "actor.behaviour",
-            "actor.knowledge",
-            "actor.prompt",
-        )
+        for item in actor_brief(with_knowledge_read(caller.model_dump(exclude_none=True), root) or {})
+        if item["input"] in ("actor.goal", "actor.constraints", "actor.behaviour", "actor.knowledge", "actor.prompt")
     ]
     instruction = str(doc.get("instruction") or "")
     return {
@@ -1142,16 +1019,10 @@ def with_caller_actor(doc: dict[str, Any], root: Path) -> dict[str, Any]:
     }
 
 
-def actor_rules(
-    config: dict[str, Any] | None = None, root: Path | None = None
-) -> dict[str, Any]:
+def actor_rules(config: dict[str, Any] | None = None, root: Path | None = None) -> dict[str, Any]:
     """Everything this release decides about actors, sealed into each bundle so the platform reads the rules of the
     release that built it instead of keeping its own copy."""
-    from fi.simulate.simulation.call_actors import (
-        CHANNELS,
-        DETAILS_MARK,
-        LOUDNESS_RANGE,
-    )
+    from fi.simulate.simulation.call_actors import CHANNELS, DETAILS_MARK, LOUDNESS_RANGE
 
     from .call_actor import channel_modalities
 
@@ -1167,14 +1038,7 @@ def actor_rules(
             "voice": dict(LIMIT_DEFAULTS),
             "chat": {
                 **{key: None for key in LIMIT_DEFAULTS},
-                **{
-                    key: LIMIT_DEFAULTS[key]
-                    for key in (
-                        "max_messages",
-                        "live_turns_per_actor",
-                        "live_turns_per_trial",
-                    )
-                },
+                **{key: LIMIT_DEFAULTS[key] for key in ("max_messages", "live_turns_per_actor", "live_turns_per_trial")},
             },
         },
         "schema": ACTOR_RULES_SCHEMA,
@@ -1184,9 +1048,7 @@ def actor_rules(
         "knowledge_roles": KNOWLEDGE_ROLE_KEYS,
         # Whether attached seed_records files can reach what the agent's tools read (`seed_records_loaded`); None
         # when ``root`` holds no contract.
-        "seed_records_loaded": seed_records_loaded(contract)
-        if (contract := _contract_at(root))
-        else None,
+        "seed_records_loaded": seed_records_loaded(contract) if (contract := _contract_at(root)) else None,
         "brief_inputs": BRIEF_INPUTS,
         "private_to_actor": PRIVATE_TO_ACTOR,
         # Files an actor's knowledge may never name, beside the evaluator-only ones.
@@ -1235,12 +1097,8 @@ def actor_record_schema() -> dict[str, Any]:
         "default": None,
         "description": "How the actor speaks in the conversation, if it does; empty: it never speaks there",
     }
-    fields["surface"]["description"] = (
-        "Where the actor acts in the world; never how it speaks (that is `channel`)"
-    )
-    fields["side"]["description"] = (
-        "Whose side the actor is on, for reading the cast; it changes no rule"
-    )
+    fields["surface"]["description"] = "Where the actor acts in the world; never how it speaks (that is `channel`)"
+    fields["side"]["description"] = "Whose side the actor is on, for reading the cast; it changes no rule"
     fields["play"]["description"] = (
         "What the actor does in the world when it does not speak: mocked takes only the actions each scenario "
         "lists for it; live decides its own actions in the moment, from what it sees when reached; both does the "
@@ -1249,10 +1107,7 @@ def actor_record_schema() -> dict[str, Any]:
     persona = Persona.model_json_schema()
     fields["persona"] = {**persona, "additionalProperties": True}
     # One that speaks on calls says who they are to the person.
-    body["if"] = {
-        "properties": {"channel": {"type": "string"}},
-        "required": ["channel"],
-    }
+    body["if"] = {"properties": {"channel": {"type": "string"}}, "required": ["channel"]}
     body["then"] = {"properties": {"role": {"minLength": 1}}, "required": ["role"]}
     return body
 
@@ -1271,9 +1126,7 @@ def actor_input_schema() -> dict[str, Any]:
     return body
 
 
-def permission_conflicts(
-    listing: "ActorList", actor: "Actor"
-) -> list[tuple[str, "Actor"]]:
+def permission_conflicts(listing: "ActorList", actor: "Actor") -> list[tuple[str, "Actor"]]:
     """Each action newly given to `actor` that exactly one other actor holds today: that one's alone, so a second
     holder is a conflict to confirm. An action two or more already hold is shared, not reserved."""
     current = listing.by_id().get(actor.id)
@@ -1282,22 +1135,14 @@ def permission_conflicts(
     for action in actor.permitted_actions:
         if action in had:
             continue
-        holders = [
-            one
-            for one in listing.actors
-            if one.id != actor.id and action in one.permitted_actions
-        ]
+        holders = [one for one in listing.actors if one.id != actor.id and action in one.permitted_actions]
         if len(holders) == 1:
             conflicts.append((action, holders[0]))
     return conflicts
 
 
-def write_actor_rules(
-    bundle: Path, config: dict[str, Any] | None = None, roles_root: Path | None = None
-) -> None:
+def write_actor_rules(bundle: Path, config: dict[str, Any] | None = None, roles_root: Path | None = None) -> None:
     """Seal the actor rules into ``bundle``, the evaluator-only files named in ``roles_root``'s attached-file roles
     (``bundle`` itself when not given) among them."""
     rules = actor_rules(config, root=Path(bundle) if roles_root is None else roles_root)
-    (Path(bundle) / ACTOR_RULES_FILE).write_text(
-        json.dumps(rules, indent=2) + "\n", encoding="utf-8"
-    )
+    (Path(bundle) / ACTOR_RULES_FILE).write_text(json.dumps(rules, indent=2) + "\n", encoding="utf-8")

@@ -303,6 +303,33 @@ real_postgres = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _migrator_rights_dropped_before_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests call the seed steps one by one instead of `seed_store_safely`. Apply the same step it runs
+    before the checks (the migrator loses CREATEROLE and BYPASSRLS) so the escalation checks test what a build
+    really checks, not the migrator's own seed-time rights."""
+    original = pr._refuse_seed_escalation
+
+    def checked(*args, **kwargs):
+        if _REAL:
+            parts = urlsplit(_REAL)
+            _customer_sql(
+                host=parts.hostname or "localhost",
+                port=parts.port or 5432,
+                user=parts.username,
+                password=parts.password or "",
+                dbname="postgres",
+                statement=(
+                    "DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                    f"'{pr.MIGRATOR_ROLE}') THEN ALTER ROLE \"{pr.MIGRATOR_ROLE}\" "
+                    "NOCREATEROLE NOBYPASSRLS; END IF; END $$"
+                ),
+            )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pr, "_refuse_seed_escalation", checked)
+
+
 @pytest.fixture
 def worlds():
     """A sealed baseline and two worlds cloned from it, the way per-user provisioning makes them."""
