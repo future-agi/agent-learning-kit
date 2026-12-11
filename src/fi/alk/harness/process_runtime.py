@@ -387,12 +387,7 @@ class PortPlan:
         ordinal = self.ordinals[process_name]
         if process_name in self.job_shared:
             return _JOB_SHARED_BASE + self.port_offset + ordinal
-        return (
-            _PER_WORLD_BASE
-            + self.port_offset
-            + _PER_WORLD_STRIDE * world_index
-            + ordinal
-        )
+        return _PER_WORLD_BASE + self.port_offset + _PER_WORLD_STRIDE * world_index + ordinal
 
 
 def _is_loopback_port_free(port: int) -> bool:
@@ -440,10 +435,7 @@ def _select_available_port_offset(
             else:
                 for world_idx in range(effective_instances):
                     ports_to_check.append(
-                        _PER_WORLD_BASE
-                        + offset
-                        + _PER_WORLD_STRIDE * world_idx
-                        + ordinal
+                        _PER_WORLD_BASE + offset + _PER_WORLD_STRIDE * world_idx + ordinal
                     )
         if all(_is_loopback_port_free(port) for port in ports_to_check):
             return offset
@@ -3914,9 +3906,7 @@ def spawn_source_process(
     # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
     # tree, and the customer's file in it, are never changed.
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
-    validation = (
-        runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
-    )
+    validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
     if not stdio_plan and runtime_validation:
         from .bundle_author_v2 import _unwrapped_start
         from .mcp_stdio_plan import MCP_CONFIG_FILE, plan_stdio_servers
@@ -3927,10 +3917,7 @@ def spawn_source_process(
         if config_file.exists() or config_file.is_symlink():
             start = (root / folder).resolve()
             if not start.is_relative_to(root):
-                if (
-                    plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
-                    is not None
-                ):
+                if plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None:
                     logger.warning(
                         "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
                         config_file,
@@ -4206,10 +4193,7 @@ def spawn_source_process(
         output_redactions["SITE_KEY"] = site_key
     world_password = world_parts.get("WORLD_DATABASE_PASSWORD")
     if world_password and (
-        any(
-            "{{WORLD_DATABASE_PASSWORD}}" in value
-            for value in process.environment.values()
-        )
+        any("{{WORLD_DATABASE_PASSWORD}}" in value for value in process.environment.values())
         or any(
             value == "{{WORLD_DATABASE_PASSWORD}}"
             for resource in process.config_files.values()
@@ -10110,9 +10094,7 @@ def _read_policy_endpoint(
         if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
     ]
     if len(keys) != 1:
-        raise _policy_unusable(
-            "a policy endpoint needs exactly one policy_endpoint secret"
-        )
+        raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
     if isolation_mode() is not IsolationMode.PER_USER:
         # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
         # user keeps them out of reach, so a sandbox that runs every process as one user does not run path B.
