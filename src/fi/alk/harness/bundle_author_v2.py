@@ -5210,12 +5210,8 @@ def with_stdio_mcp(
         language=language,
         browser_only=is_browser_only,
     )
-    if result.plan is None:
+    if result.plan is None or result.plan.unreadable:
         return plan
-    if result.plan.unreadable:
-        raise BundleAuthorError(
-            f"compose_agent_tools_unbound: {result.plan.unreadable}"
-        )
     world_tools = _world_served_tools(bound, authoring)
     swapped_servers: dict[str, dict[str, str]] = {}
     swapped_passthrough: set[str] = set()
