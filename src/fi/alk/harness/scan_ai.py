@@ -208,7 +208,7 @@ async def run_ai_step(
     try:
         outcome = await _run(stage, answer, hints, seconds)
     finally:
-        await _leave(stage)
+        await _leave(stage, who="find_agents")
     logger.info(
         "find_agents: %s, %d kept, %d refused, complete=%s",
         outcome.kind,
@@ -237,7 +237,7 @@ async def _run(stage: _ScanStage, answer: _Answer, hints: str, seconds: float) -
         finished, _ = await asyncio.wait({task}, timeout=seconds)
         stopped = not finished
         if stopped:
-            await _stop(stage, task)
+            await _stop(stage, task, who="find_agents")
         failure = None if not task.done() or task.cancelled() else task.exception()
     finally:
         if not task.done():
@@ -249,14 +249,14 @@ def _opening(hints: str) -> str:
     return _OPENING + (hints or "nothing.")
 
 
-async def _stop(stage: _ScanStage, task: asyncio.Task[Any]) -> None:
+async def _stop(stage: Stage, task: asyncio.Task[Any], *, who: str) -> None:
     try:
         await asyncio.wait_for(stage.interrupt_response(), INTERRUPT_SECONDS)
     except asyncio.TimeoutError:
-        logger.warning("find_agents: the interrupt got no answer in %ss", INTERRUPT_SECONDS)
+        logger.warning("%s: the interrupt got no answer in %ss", who, INTERRUPT_SECONDS)
     except Exception:
         # The session may already be gone; the wait for its bill below still runs.
-        logger.warning("find_agents: the interrupt failed", exc_info=True)
+        logger.warning("%s: the interrupt failed", who, exc_info=True)
     # The turn's bill arrives after the interrupt, if it arrives at all.
     await asyncio.wait({task}, timeout=SPEND_WAIT_SECONDS)
     if not task.done():
@@ -264,14 +264,14 @@ async def _stop(stage: _ScanStage, task: asyncio.Task[Any]) -> None:
         await asyncio.wait({task}, timeout=CANCEL_SECONDS)
 
 
-async def _leave(stage: _ScanStage) -> None:
+async def _leave(stage: Stage, *, who: str) -> None:
     try:
         await asyncio.wait_for(stage.__aexit__(None, None, None), EXIT_SECONDS)
     except asyncio.TimeoutError:
-        logger.warning("find_agents: the session did not close in %ss", EXIT_SECONDS)
+        logger.warning("%s: the session did not close in %ss", who, EXIT_SECONDS)
     except Exception:
         # The answer is already kept; a session that fails to close doesn't change it.
-        logger.warning("find_agents: the session failed to close", exc_info=True)
+        logger.warning("%s: the session failed to close", who, exc_info=True)
 
 
 def _outcome(
