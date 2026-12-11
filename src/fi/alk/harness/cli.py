@@ -1541,6 +1541,7 @@ async def _auto_stages(
             from .job import FailureCause
             from .runtime_repair import UNSUPPORTED_CHAT_INGRESS_CODE
 
+            carried = getattr(exc, "failure", None)
             is_unsupported_ingress = exc.cause is FailureCause.CHAT_INGRESS_UNSUPPORTED
             emit(
                 "harness.stage.failed",
@@ -1549,9 +1550,13 @@ async def _auto_stages(
                 code=(
                     UNSUPPORTED_CHAT_INGRESS_CODE
                     if is_unsupported_ingress
-                    else f"generic_{exc.phase}_validation_failed"
+                    else (
+                        carried.code
+                        if carried is not None
+                        else f"generic_{exc.phase}_validation_failed"
+                    )
                 ),
-                detail=str(exc),
+                detail=carried.message if carried is not None else str(exc),
             )
             raise
         return 0

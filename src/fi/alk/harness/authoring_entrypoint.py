@@ -894,7 +894,9 @@ def _certify_only(args: argparse.Namespace) -> int:
                 ),
             )
         )
-    except RuntimeValidationError:
+    except RuntimeValidationError as exc:
+        if exc.failure is not None:
+            write_failure_file(exc.failure, output)
         raise
     except Exception as exc:
         raise RuntimeValidationError(
@@ -1492,9 +1494,19 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     source_free_provider = source_kind == "provider"
 
     async def runtime_readiness(candidate_job, source, authoring):
-        from .authoring_runtime_validation import validate_and_repair
+        from .authoring_runtime_validation import (
+            RuntimeValidationError,
+            validate_and_repair,
+        )
 
-        await validate_and_repair(candidate_job, source, authoring, readiness_only=True)
+        try:
+            await validate_and_repair(
+                candidate_job, source, authoring, readiness_only=True
+            )
+        except RuntimeValidationError as exc:
+            if exc.failure is not None:
+                write_failure_file(exc.failure, authoring)
+            raise
 
     namespace = argparse.Namespace(
         path=str(args.source.resolve()),
@@ -1562,7 +1574,10 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 if reviewer is not None:
                     reviewer.join()
             if status == 0 and validate_runtime and reviewed is None:
-                from .authoring_runtime_validation import validate_and_repair
+                from .authoring_runtime_validation import (
+                    RuntimeValidationError,
+                    validate_and_repair,
+                )
                 from .understand import load as load_contract
 
                 _persist_authored_scenario_count(args.job, job, args.output.resolve())
@@ -1591,14 +1606,19 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                                 args.output.resolve(),
                             )
                         )
-                outcome = asyncio.run(
-                    validate_and_repair(
-                        runtime_job,
-                        args.source.resolve(),
-                        args.output.resolve(),
-                        deadline_at=build_deadline(args, started),
+                try:
+                    outcome = asyncio.run(
+                        validate_and_repair(
+                            runtime_job,
+                            args.source.resolve(),
+                            args.output.resolve(),
+                            deadline_at=build_deadline(args, started),
+                        )
                     )
-                )
+                except RuntimeValidationError as exc:
+                    if exc.failure is not None:
+                        write_failure_file(exc.failure, args.output.resolve())
+                    raise
                 # A fresh build shows each case's verdict from the live runtime it was just played on.
                 _prove_scenarios(args.output.resolve(), None, stage="build")
                 _write_rl_serve_data(

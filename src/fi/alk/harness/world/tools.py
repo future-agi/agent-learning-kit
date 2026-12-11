@@ -1494,11 +1494,25 @@ def _validate_site_handler_source(name: str, code: str) -> list[str]:
         compiled = compile(code, f"<handler:{name}>", "exec")
     except SyntaxError as exc:
         return [f"syntax error: {exc}"]
-    namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-    try:
-        exec(compiled, namespace)  # noqa: S102 - AST-validated against design.handlers.source_problems
-    except Exception as exc:  # noqa: BLE001
-        return [f"failed to load handler: {type(exc).__name__}: {exc}"]
+    from .handler_child import (
+        AUTHORED_EXCEPTIONS,
+        guarded_builtins,
+        should_propagate_authored_exception,
+        track_interrupt,
+    )
+
+    namespace: dict[str, Any] = {
+        "__builtins__": guarded_builtins(),
+        "ToolError": ToolError,
+        "json": json,
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(compiled, namespace)  # noqa: S102 - AST-validated against design.handlers.source_problems
+        except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            return [f"failed to load handler: {type(exc).__name__}: {exc}"]
     if not callable(namespace.get("handle")):
         return ["defines no callable handle(args, db)"]
     return []
