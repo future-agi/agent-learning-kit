@@ -669,7 +669,10 @@ def test_real_pg_refuses_hostile_seeds_and_leaves_no_membership(
             "SELECT m.rolname, g.rolname FROM pg_auth_members a "
             "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
             f"WHERE {world_roles.harness_role_sql('m')} "
-            f"AND g.rolname = {process_runtime._literal(role)}",
+            f"AND g.rolname = {process_runtime._literal(role)} "
+            # The marker records roles the store's seed created (NOLOGIN, INHERIT FALSE, SET FALSE), so a fixed
+            # seed can build again; it grants no one anything.
+            f"AND m.rolname <> '{world_roles.DECLARED_ROLES_MARKER}'",
         )
         assert not rogue
     finally:
