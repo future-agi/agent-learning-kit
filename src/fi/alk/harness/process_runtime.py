@@ -8241,15 +8241,21 @@ def seed_store_safely(
                 process_name=process_name,
             )
         if postgres:
-            declared_roles = _refuse_seed_escalation(
-                port=port,
-                credentials=credentials,
-                baseline_db=dbname,
-                sql_runner=sql_runner,
-                process_name=process_name,
-                before_seed=before_seed,
-                complete=complete,
-            )
+            try:
+                declared_roles = _refuse_seed_escalation(
+                    port=port,
+                    credentials=credentials,
+                    baseline_db=dbname,
+                    sql_runner=sql_runner,
+                    process_name=process_name,
+                    before_seed=before_seed,
+                    complete=complete,
+                )
+            except ProcessRuntimeError as refused:
+                located = _with_role_statement_locations(refused, bundle_dir)
+                if located is refused:
+                    raise
+                raise located from refused
             if declared_roles_out is not None and declared_roles:
                 declared_roles_out.extend(declared_roles)
             if login is not None:
@@ -8746,6 +8752,41 @@ def _validate_and_collect_declared_roles(
             )
 
     return declared_roles
+
+
+_ROLE_ATTRIBUTE_REFUSAL = re.compile(r"create role (\S+) NOLOGIN with no other attributes")
+
+
+def _with_role_statement_locations(error: ProcessRuntimeError, bundle_dir: Path) -> ProcessRuntimeError:
+    """The same refusal, naming the file:line of each CREATE / ALTER ROLE behind a role that failed the attribute
+    check, as the per-statement refusal did before the seed ran with more rights; the error itself when none."""
+    roles = list(dict.fromkeys(_ROLE_ATTRIBUTE_REFUSAL.findall(str(error))))
+    if not roles:
+        return error
+    root = Path(bundle_dir)
+    locations: list[str] = []
+    for file in sorted(root.rglob("*.sql"))[:500]:
+        try:
+            lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for number, line in enumerate(lines, start=1):
+            for role in roles:
+                if re.search(rf"(?i)\b(create|alter)\s+(role|user)\s+\"?{re.escape(role)}\"?(\W|$)", line):
+                    locations.append(f"{role} at {file.relative_to(root)}:{number}")
+    if not locations:
+        return error
+    prefix = f"{error.stage}/{error.code}" + (f" ({error.process})" if error.process else "") + ": "
+    message = str(error).removeprefix(prefix)
+    return ProcessRuntimeError(
+        error.stage,
+        error.code,
+        f"{message} ({'; '.join(dict.fromkeys(locations))})",
+        process=error.process,
+        domain=error.domain,
+        diagnostics=error.diagnostics,
+        cause=error.cause,
+    )
 
 
 def _refuse_seed_escalation(
