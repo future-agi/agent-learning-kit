@@ -234,7 +234,7 @@ class PolicyCaptureProxy:
             raise ValueError("max_request_bytes must be positive")
         if max_records < 1:
             raise ValueError("max_records must be positive")
-        if inbound_api_key is not None and not inbound_api_key:
+        if inbound_api_key is not None and not inbound_api_key.strip():
             raise ValueError("inbound_api_key must be non-empty when provided")
         if public_url is not None:
             pub = urlsplit(public_url.rstrip("/"))
@@ -248,7 +248,9 @@ class PolicyCaptureProxy:
         self._log_path = Path(log_path) if log_path is not None else None
         self._api_key = api_key
         self._inbound_api_key = (
-            inbound_api_key if inbound_api_key is not None else secrets.token_urlsafe(32)
+            inbound_api_key
+            if inbound_api_key is not None
+            else secrets.token_urlsafe(32)
         )
         self._timeout = timeout
         self._max_request_bytes = max_request_bytes
@@ -264,6 +266,11 @@ class PolicyCaptureProxy:
     @property
     def inbound_api_key(self) -> str:
         """Bearer token required on inbound requests to this proxy."""
+        return self._inbound_api_key
+
+    @property
+    def auth_token(self) -> str:
+        """Alias for ``inbound_api_key``."""
         return self._inbound_api_key
 
     @property
@@ -346,7 +353,9 @@ class PolicyCaptureProxy:
                 record["original_model"] = original_model
             bucket.append(record)
             self._total_bucket_records += 1
-            attempt_val: int | str = int(attempt_id) if attempt_id.isdigit() else attempt_id
+            attempt_val: int | str = (
+                int(attempt_id) if attempt_id.isdigit() else attempt_id
+            )
             flat_row: dict[str, Any] = {
                 "episode_id": episode_id,
                 "attempt_id": attempt_id,
@@ -409,7 +418,7 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(content)
             self.close_connection = True
 
-        def _forward_post(self) -> None:
+        def _require_auth(self) -> bool:
             if not secrets.compare_digest(
                 self.headers.get("authorization", ""),
                 f"Bearer {proxy._inbound_api_key}",
@@ -417,6 +426,18 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 self._send_error_json(
                     401, "unauthorized", "missing or invalid bearer token"
                 )
+                return False
+            return True
+
+        def _reject_unsupported_method(self) -> None:
+            if not self._require_auth():
+                return
+            self._send_error_json(
+                405, "method_not_allowed", f"method {self.command} is not supported"
+            )
+
+        def _forward_post(self) -> None:
+            if not self._require_auth():
                 return
             try:
                 episode_id, attempt_id, subpath = _parse_route(self.path, self.headers)
@@ -498,9 +519,8 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 resp_headers = answer.getheaders()
                 content_type = (answer.getheader("Content-Type") or "").lower()
                 is_streaming = (
-                    (payload is not None and bool(payload.get("stream")))
-                    or content_type.startswith("text/event-stream")
-                )
+                    payload is not None and bool(payload.get("stream"))
+                ) or content_type.startswith("text/event-stream")
                 if (
                     is_completion_endpoint
                     and 200 <= resp_status < 300
@@ -520,7 +540,11 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                             call_seq=call_seq,
                             original_model=original_model,
                         )
-                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    except (
+                        UnicodeDecodeError,
+                        json.JSONDecodeError,
+                        ValueError,
+                    ) as exc:
                         self._send_error_json(
                             502,
                             "invalid_upstream_response",
@@ -553,6 +577,7 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
             finally:
                 upstream.close()
 
+        do_GET = _reject_unsupported_method  # noqa: N815 - BaseHTTPRequestHandler API
         do_POST = _forward_post  # noqa: N815 - BaseHTTPRequestHandler API
 
     return Handler
@@ -903,9 +928,7 @@ def make_path_b_rollout_func(
         else (proxy.inbound_api_key if proxy is not None else None)
     )
     if not effective_policy_api_key:
-        raise ValueError(
-            "policy_api_key must be provided when proxy is None"
-        )
+        raise ValueError("policy_api_key must be provided when proxy is None")
     options = dict(sdk_options or {})
     effective_base_url = base_url if base_url is not None else options.get("base_url")
     effective_api_key = api_key if api_key is not None else options.get("api_key")
@@ -929,7 +952,9 @@ def make_path_b_rollout_func(
         prompt_tasks = _extract_tasks(prompts)
         tasks = list(dict.fromkeys(prompt_tasks))
         unique_tasks = tasks or None
-        num_generations = getattr(getattr(trainer, "args", None), "num_generations", None)
+        num_generations = getattr(
+            getattr(trainer, "args", None), "num_generations", None
+        )
         if num_generations is not None:
             effective_trials = int(num_generations)
         elif (
