@@ -6978,6 +6978,34 @@ def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
     assert _MASKED_KEY not in "".join(said)
 
 
+def test_an_upload_holding_json_nested_deep_is_masked_and_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    said = _uploads(adapter, monkeypatch)
+    # Deep, and shallow enough for the json module on every supported Python (before 3.12 it
+    # stops near the recursion limit, 1,000 levels).
+    deep = "[" * 500 + "]" * 500
+    raw = json.dumps(
+        {
+            "name": "search",
+            "arguments": {"filter": deep, "password": "plainpass1"},
+            "result": "ok",
+            "ok": True,
+        }
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    assert artifact_id is not None and artifact_id.startswith("sha256:")
+    sent = json.loads(transport.artifacts[artifact_id.removeprefix("sha256:")])
+    assert sent["arguments"] == {"filter": deep, "password": "[redacted]"}
+    assert not [message for message in said if "masking failed" in message]
+
+
 @pytest.mark.parametrize(
     "kind", [ob.ArtifactKind.TOOL_TRACE, ob.ArtifactKind.TRANSCRIPT]
 )
