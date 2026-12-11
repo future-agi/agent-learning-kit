@@ -479,31 +479,36 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 40, _grid(), can_grow=True)
 
-    # Plain progress check without deal=True never deals a round by itself; undealt submits stay kept.
+    # Plain progress check automatically deals a round once remaining > deal_above().
     plain = _text(asyncio.run(handlers["suite_progress"]({})))
-    assert not _deals_in(plain)
-    alone = _text(
-        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
-    )
-    assert "kept" in alone and len(kept) == 1
-
-    # Opting out of rounds never deals or refuses.
-    tip_reply = asyncio.run(handlers["suite_progress"]({"deal": False}))
-    assert not tip_reply.get("is_error") and not _deals_in(_text(tip_reply))
-
-    # Asked for nothing in particular after opting back in, progress deals the round itself.
-    dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    dealt = _deals_in(plain)
     assert len(dealt) == 10 and all(len(cells) >= 3 for cells in dealt.values())
     said = _text(
         asyncio.run(handlers["submit_scenario"](_case("d1-0", dealt["d1"][0], "d1")))
     )
     assert "kept" in said
 
+    # Opting out of rounds with end_round=True, deal=False closes the round and deals nothing.
+    opt_out = asyncio.run(
+        handlers["suite_progress"]({"end_round": True, "deal": False})
+    )
+    assert not opt_out.get("is_error") and not _deals_in(_text(opt_out))
+    alone = _text(
+        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    )
+    assert "kept" in alone and len(kept) == 2
+
+    # Dealing again deals a fresh round.
+    dealt_again = _deals_in(
+        _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    )
+    assert len(dealt_again) == 10
+
 
 def test_a_suite_within_one_writer_s_share_needs_no_deal(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
-    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "16")
-    handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "9")
+    handlers, kept = _server(tmp_path, monkeypatch, 9, _grid(), can_grow=True)
 
     assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
     assert "kept" in _text(
@@ -516,8 +521,8 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(
 ):
     from fi.alk.harness import pre_run
 
-    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "16")
-    handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "9")
+    handlers, kept = _server(tmp_path, monkeypatch, 9, _grid(), can_grow=True)
     first = {**_case("first", ("t1", "hurried")), "persona": {"name": "Priya Raman"}}
     assert "kept" in _text(asyncio.run(handlers["submit_scenario"](first)))
 
@@ -592,9 +597,11 @@ def test_deal_false_lets_one_session_write_without_rounds(tmp_path, monkeypatch)
             )
         )
         assert "kept" in said, said
-    # Later progress calls deal nothing while the choice stands; dealing again is explicit.
-    assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
-    assert "Deal d" in _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    # Explicit deal=False lets one session write without dealing a round.
+    assert "Deal d" not in _text(
+        asyncio.run(handlers["suite_progress"]({"deal": False}))
+    )
+    assert "Deal d" in _text(asyncio.run(handlers["suite_progress"]({})))
     assert "A round of writers is out" in _text(
         asyncio.run(handlers["submit_scenario"](_case("after", ("t1", "sceptical"))))
     )
@@ -604,8 +611,8 @@ def test_below_the_deal_threshold_one_session_writes_unless_a_round_is_asked_for
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
-    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "30")
-    handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "9")
+    handlers, kept = _server(tmp_path, monkeypatch, 9, _grid(), can_grow=True)
 
     assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
     assert "kept" in _text(
@@ -615,12 +622,13 @@ def test_below_the_deal_threshold_one_session_writes_unless_a_round_is_asked_for
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     assert (
         "Deal d" not in said
-        and "dealing is off for suites with 30 or fewer cases left to write" in said
+        and "dealing is off for suites with 9 or fewer cases left to write" in said
     )
 
 
 @pytest.mark.parametrize(
-    "given,expected", [("", 9), ("0", 9), ("-1", 9), ("many", 9), ("50", 50)]
+    "given,expected",
+    [("", 9), ("0", 9), ("-1", 9), ("many", 9), ("50", 9), ("100", 9)],
 )
 def test_the_deal_threshold_is_read_safely(monkeypatch, given, expected):
     from fi.alk.harness.scenario_tools import deal_above
@@ -633,8 +641,8 @@ def test_progress_reports_the_proof_counts_on_record(tmp_path, monkeypatch):
     from fi.alk.harness import proofs as proofs_module
     from fi.alk.harness.proofs import proof_key
 
-    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "16")
-    handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "9")
+    handlers, kept = _server(tmp_path, monkeypatch, 9, _grid(), can_grow=True)
     for name, mood in (("first", "hurried"), ("second", "confused")):
         asyncio.run(handlers["submit_scenario"](_case(name, ("t1", mood))))
     first = proof_key(next(one for one in kept if one.name == "first"))
@@ -643,7 +651,7 @@ def test_progress_reports_the_proof_counts_on_record(tmp_path, monkeypatch):
     said = _text(asyncio.run(handlers["suite_progress"]({})))
 
     assert (
-        "2 of 12 written. Proofs on record: 1 proved, 0 kept as written, 1 not proved."
+        "2 of 9 written. Proofs on record: 1 proved, 0 kept as written, 1 not proved."
         in said
     )
 
@@ -1499,15 +1507,8 @@ def test_dealing_threshold_and_native_runtime_single_session(tmp_path, monkeypat
         )
     )
     ten_handlers = _server(ten, monkeypatch, 10, _grid(), can_grow=True)[0]
-    assert not _deals_in(_text(asyncio.run(ten_handlers["suite_progress"]({}))))
-    assert (
-        len(
-            _deals_in(
-                _text(asyncio.run(ten_handlers["suite_progress"]({"deal": True})))
-            )
-        )
-        == 2
-    )
+    auto_deals = _deals_in(_text(asyncio.run(ten_handlers["suite_progress"]({}))))
+    assert len(auto_deals) == 2
 
     for d, native in ((empty_dir, False), (native_dir, True)):
         contract = _seeded_environment(
@@ -1518,27 +1519,74 @@ def test_dealing_threshold_and_native_runtime_single_session(tmp_path, monkeypat
         assert not asyncio.run(handlers["aim_for"]({"count": 50, "axes": _grid()})).get(
             "is_error"
         )
-        assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
-        explicit = asyncio.run(handlers["suite_progress"]({"deal": True}))
-        assert explicit.get("is_error") and "no readable record ids" in _text(explicit)
+        said = _text(asyncio.run(handlers["suite_progress"]({})))
+        deals = _deals_in(said)
+        assert len(deals) >= 2
+        assert "create every record you reference in setup_code" in said
+        if native:
+            first_deal = next(iter(deals))
+            bad = {
+                **_case("native_invented", deals[first_deal][0], first_deal),
+                "solution": [
+                    {
+                        "tool": "start_return",
+                        "arguments": {"order_id": "ORD-999"},
+                        "fixed": {"order_id": "test"},
+                    }
+                ],
+            }
+            refusal = asyncio.run(handlers["submit_scenario"](bad))
+            assert refusal.get("is_error")
+            assert "Create every record you reference in setup_code" in _text(refusal)
 
 
-def test_suite_progress_hides_deal_tip_when_variations_enabled(tmp_path, monkeypatch):
+def test_suite_progress_deals_variations_with_disjoint_full_parents(
+    tmp_path, monkeypatch
+):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
     contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
-    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=20, can_grow=True)
+    parents = [
+        Scenario(
+            name=f"parent_{i}",
+            instruction=f"Handle parent request {i}",
+            coverage={axis: "plain" for axis in CANONICAL_AXES}
+            | {"task": f"t{(i % 5) + 1}", "disposition": "hurried"},
+            setup_code=f"def setup(world):\n    world.tag = 'p{i}'\n",
+            solution=[
+                {
+                    "tool": "start_return",
+                    "arguments": {"order_id": "ORD-101"},
+                    "fixed": {"order_id": f"parent {i}"},
+                }
+            ],
+            fixture={"order_id": "ORD-101", "parent_index": i},
+        )
+        for i in range(1, 7)
+    ]
+    server, _ = scenario_tools(
+        contract, tmp_path, tmp_path, wanted=18, start_from=parents, can_grow=True
+    )
     handlers = {one.name: one.handler for one in server.tools}
 
-    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": _grid()})).get(
-        "is_error"
-    )
-    assert "Tip: deal from 10" in _text(asyncio.run(handlers["suite_progress"]({})))
-
     assert not asyncio.run(
-        handlers["aim_for"]({"count": 20, "axes": _grid(), "variations": True})
+        handlers["aim_for"]({"count": 18, "axes": _grid(), "variations": True})
     ).get("is_error")
-    assert "Tip: deal from 10" not in _text(asyncio.run(handlers["suite_progress"]({})))
+    said = _text(asyncio.run(handlers["suite_progress"]({})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) >= 2
+    seen_parents: list[str] = []
+    for section in sections:
+        section_parents = [p.name for p in parents if f'"name": "{p.name}"' in section]
+        assert section_parents
+        for pname in section_parents:
+            idx = int(pname.split("_")[1])
+            assert f"world.tag = 'p{idx}'" in section
+            assert f'"parent_index": {idx}' in section
+            assert f'"order_id": "parent {idx}"' in section
+        seen_parents.extend(section_parents)
+    assert len(seen_parents) == len(set(seen_parents))
+    assert set(seen_parents) == {p.name for p in parents}
 
 
 def test_every_deal_brief_carries_the_table_the_tools_name_their_id_after(

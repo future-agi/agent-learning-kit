@@ -1169,14 +1169,14 @@ def cases_per_cell() -> int:
     return _count_setting("ALK_HARNESS_CASES_PER_CELL", 4, 1000)
 
 
-# Deal from 10 scenarios when the world is readable; native-runtime agents stay single-session.
+# Deal from 10 scenarios for every suite (readable, native-runtime, and variations).
 DEAL_ABOVE_DEFAULT = 9
-DEAL_ABOVE_MAX = 100_000
+DEAL_ABOVE_MAX = 9
 
 
 def deal_above() -> int:
-    """How many cases must be left to write before `suite_progress` allows dealing a round of writers: at or
-    below it one session writes the suite; native-runtime agents always write in one session."""
+    """How many cases must be left to write before `suite_progress` deals a round of writers: at or
+    below it one session writes the suite; above it (`>= 10`) suites deal parallel writers."""
     return _count_setting("ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_MAX)
 
 
@@ -1507,11 +1507,12 @@ def deal_brief(
     axes: Sequence[str],
     *,
     records: dict[str, dict[str, list[str]]] | None = None,
+    parents: Sequence[Scenario] | None = None,
 ) -> str:
-    """What one writer is dealt, sized by its own share and never by the suite, plus bounded readable record ids."""
+    """What one writer is dealt, sized by its own share and never by the suite, plus bounded readable record ids or parent cases."""
     bounded = _bounded_records(records)
-    extra = (
-        [
+    if bounded:
+        extra = [
             "Readable record ids in the world (use only these for reference steps; do not invent ids):",
             *(
                 f"  * {table}.{col}: {', '.join(ids)}"
@@ -1519,7 +1520,23 @@ def deal_brief(
                 for col, ids in cols.items()
             ),
         ]
-        if bounded
+    else:
+        extra = [
+            "This world has no pre-seeded readable record ids: do not invent ids; create every record you reference in setup_code (or in an earlier step)."
+        ]
+    parent_lines = (
+        [
+            "Parent cases assigned to this deal (in full; vary each without drifting from what it tests):",
+            *(
+                json.dumps(
+                    parent.model_dump(mode="json", exclude_none=True),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                for parent in parents
+            ),
+        ]
+        if parents
         else []
     )
     return "\n".join(
@@ -1537,6 +1554,7 @@ def deal_brief(
                 for cell, n in sorted(share.items())
             ),
             *extra,
+            *parent_lines,
         ]
     )
 
@@ -5613,7 +5631,6 @@ def scenario_tools(
         base_state, limit_per_column=None, limit_tables=None, limit_columns=None
     )
     base_world_values = _world_scalar_values(base_state)
-    world_records = _bounded_records(full_world_records)
     auxiliary_tables = attached_capability_tables(world_root)
 
     def _name_clash(args: dict[str, Any], same: str) -> str:
@@ -6633,9 +6650,7 @@ def scenario_tools(
         "`names` only when you need to name a scenario, as `inspect_scenario` does: the list is "
         "the one expensive part of this reply."
         + (
-            ""
-            if not world_records
-            else "\n\n"
+            "\n\n"
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
             f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
             "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
@@ -6643,11 +6658,10 @@ def scenario_tools(
             "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
             "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
-            f"({deal_above()}), pass `deal: true` to deal the next round for speed; "
+            f"({deal_above()}), `suite_progress` automatically deals the next round for speed; "
             "below it one session writes the suite. "
-            "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-            "deal=<its name> on each submit_scenario. Suites of any size may also be written in one session "
-            "without dealing (`deal: false` or omitting `deal`), until `deal: true` deals a round."
+            "Brief one scenario_writer per deal in one message, or write a deal yourself by passing "
+            "deal=<its name> on each submit_scenario."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool}, []),
     )
@@ -6673,35 +6687,54 @@ def scenario_tools(
             lines.append(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
-        readable_ids = world_records if args.get("deal") is True else {}
-        if args.get("deal") is True and (
-            not readable_ids or cap() - len(kept) <= deal_above()
-        ):
-            # Parallel writers are dealt only above the threshold on worlds with readable records.
-            reason = (
-                "Not dealt: this world has no readable record ids; brief writers directly or write in this session."
-                if not readable_ids
-                else f"Not dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write the suite in this session."
+        remaining = cap() - len(kept)
+        if args.get("deal") is True and remaining <= deal_above():
+            return _err(
+                "\n".join(lines)
+                + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write the suite in this session."
             )
-            return _err("\n".join(lines) + f"\n\n{reason}")
-        dealing = args.get("deal") is True
+        dealing = args.get("deal") is True or (
+            args.get("deal") is not False
+            and not bool(args.get("end_round"))
+            and remaining > deal_above()
+            and not _round_out()
+        )
         if bool(args.get("end_round")) or dealing:
             for one in deals.values():
                 one["open"] = False
         if dealing:
-            if not target.get("axes"):
+            variations_mode = bool(target.get("variations"))
+            if not target.get("axes") and not variations_mode:
                 return _err(
                     "Declare the grid with aim_for first: a deal is cells of it."
                 )
             for one in deals.values():
                 one["open"] = False
-            axes = list(_dealt_axes(target["axes"]))
-            shares = deal_cells(
-                target["axes"],
-                kept,
-                cap() - len(kept),
-                writers_at_once=MOST_WORKERS_AT_ONCE,
-            )
+            if variations_mode:
+                axes = []
+                shares = deal_cells(
+                    {},
+                    kept,
+                    remaining,
+                    writers_at_once=MOST_WORKERS_AT_ONCE,
+                )
+                parents = list(kept)
+                if parents and len(shares) > len(parents):
+                    merged: list[Counter[tuple[str, ...]]] = [
+                        Counter() for _ in range(len(parents))
+                    ]
+                    for idx, share in enumerate(shares):
+                        merged[idx % len(parents)].update(share)
+                    shares = merged
+            else:
+                axes = list(_dealt_axes(target["axes"]))
+                shares = deal_cells(
+                    target["axes"],
+                    kept,
+                    remaining,
+                    writers_at_once=MOST_WORKERS_AT_ONCE,
+                )
+                parents = []
             if not shares:
                 return _ok(
                     "\n".join(
@@ -6710,33 +6743,45 @@ def scenario_tools(
                 )
             briefs = []
             contract_arg_names = _contract_tool_argument_names(contract)
+            n_deals = len(shares)
+            parent_cursor = 0
             for deal_index, share in enumerate(shares):
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 records = _slice_records_for_deal(
                     full_world_records,
                     deal_index,
-                    len(shares),
+                    n_deals,
                     argument_names=contract_arg_names,
                     auxiliary_tables=auxiliary_tables,
                 )
-                briefs.append(deal_brief(name, share, axes, records=records))
+                deal_parents: list[Scenario] = []
+                if variations_mode and parents:
+                    remaining_parents = len(parents) - parent_cursor
+                    remaining_deals = n_deals - deal_index
+                    take = (
+                        max(1, -(-remaining_parents // remaining_deals))
+                        if remaining_parents > 0
+                        else 0
+                    )
+                    deal_parents = parents[parent_cursor : parent_cursor + take]
+                    parent_cursor += take
+                briefs.append(
+                    deal_brief(
+                        name,
+                        share,
+                        axes,
+                        records=records,
+                        parents=deal_parents or None,
+                    )
+                )
             return _ok(
                 "\n".join(lines)
                 + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message, each with its own "
                 "deal and this summary, and with what each cell means and the sub-goal that must fail there:\n\n"
-                + suite_summary(kept, target["axes"])
+                + suite_summary(kept, target.get("axes"))
                 + "\n\n"
                 + "\n\n".join(briefs)
-            )
-        if (
-            not dealing
-            and not target.get("variations")
-            and cap() - len(kept) > deal_above()
-            and world_records
-        ):
-            lines.append(
-                f"Tip: deal from {deal_above() + 1} scenarios with suite_progress(deal=true) for speed."
             )
         report = coverage_report(kept, design)
         for axis, body in report.get("axes", {}).items():
@@ -8232,8 +8277,6 @@ def _invented_record_id(
         if base_values is not None
         else _world_scalar_values(_world_state(world_root))
     )
-    if not known_values:
-        return ""
     writes = _explicit_write_tools(contract)
     if not writes:
         return ""
@@ -8263,6 +8306,8 @@ def _invented_record_id(
     if not to_check:
         return ""
     if candidate.setup_code:
+        if native_runtime(world_root):
+            return ""
         try:
             trial, applied, _ready = prepared(candidate, world_root)
             try:
@@ -8284,6 +8329,15 @@ def _invented_record_id(
             )
             return ""
     if not known_values:
+        for step_index, argument, value in to_check:
+            if not native_runtime(world_root) and _step_creates_value(
+                candidate, world_root, step_index, value
+            ):
+                continue
+            return (
+                f"Reference step uses {argument}={value!r}, which is not in the world's readable records "
+                "and no setup_code creates it. Create every record you reference in setup_code."
+            )
         return ""
     all_ids = [
         oid for cols in by_table.values() for ids in cols.values() for oid in ids
