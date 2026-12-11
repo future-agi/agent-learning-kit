@@ -401,10 +401,10 @@ def test_join_path_b_rollouts_pad_rows_use_none_reward_not_zero() -> None:
     ]
     batch = join_path_b_rollouts(episodes, expected_tasks=["t1", "t2"], trials=2)
     assert batch["rewards"] == [0.0, None, None, None]
-    assert batch["env_mask"] == [[1], [], [], []]
-    assert batch["prompt_ids"] == [[1, 2], [], [], []]
-    assert batch["completion_ids"] == [[3], [], [], []]
-    assert batch["logprobs"] == [[-0.1], [], [], []]
+    assert batch["env_mask"] == [[1], [0], [0], [0]]
+    assert batch["prompt_ids"] == [[1, 2], [0], [0], [0]]
+    assert batch["completion_ids"] == [[3], [0], [0], [0]]
+    assert batch["logprobs"] == [[-0.1], [0.0], [0.0], [0.0]]
 
 
 def test_path_b_rollout_func_polls_and_joins_with_proxy(
@@ -842,3 +842,107 @@ def test_make_path_b_rollout_func_forwards_sdk_options_without_typeerror(
     assert batch["rewards"] == [1.0]
     assert batch["completion_ids"] == [[101, 102]]
     assert batch["env_mask"] == [[1, 1]]
+
+
+def test_path_b_unscored_and_missing_episodes_emit_pad_id_not_empty() -> None:
+    episodes = [
+        {
+            "episode_id": "ep-graded",
+            "attempt_number": 1,
+            "task_spec": "t1",
+            "reward": 1.0,
+            "grading": {"graded": True},
+            "model_calls": [
+                {
+                    "prompt_token_ids": [10, 11],
+                    "completion_token_ids": [12, 13],
+                    "logprobs": [-0.1, -0.2],
+                }
+            ],
+        },
+        {
+            "episode_id": "ep-unscored",
+            "attempt_number": 1,
+            "task_spec": "t2",
+            "reward": None,
+            "grading": {"graded": False},
+            "model_calls": [
+                {
+                    "prompt_token_ids": [10, 11],
+                    "completion_token_ids": [14],
+                    "logprobs": [-0.3],
+                }
+            ],
+        },
+    ]
+
+    # t1 -> graded; t2 -> _emit_episode(ep) is False; t3 -> ep is None.
+    batch = join_path_b_rollouts(
+        episodes,
+        expected_tasks=["t1", "t2", "t3"],
+        trials=1,
+        pad_id=42,
+    )
+    assert batch["rewards"] == [1.0, None, None]
+    assert batch["prompt_ids"] == [[10, 11], [42], [42]]
+    assert batch["completion_ids"] == [[12, 13], [42], [42]]
+    assert batch["logprobs"] == [[-0.1, -0.2], [0.0], [0.0]]
+    assert batch["env_mask"] == [[1, 1], [0], [0]]
+
+    # Verify rollout_func resolves pad_id from trainer tokenizer (eos_token_id, else pad_token_id).
+    class _TokEos:
+        eos_token_id = 151643
+        pad_token_id = 151645
+
+    class _TokPadOnly:
+        eos_token_id = None
+        pad_token_id = 151645
+
+    class _FakeTrainer:
+        def __init__(self, tok: Any) -> None:
+            self._tokenizer = tok
+
+    rollout_fn = path_b_rollout_func(
+        "retail@retail_base",
+        policy_base_url="https://tunnel.example",
+        policy_api_key="k",
+        poll_interval=0.0,
+        start_run_fn=lambda *_a, **_kw: {"run_id": "run-pad-1"},
+        run_episodes_fn=lambda _run_id: {
+            "run_id": "run-pad-1",
+            "state": "completed",
+            "episodes": episodes,
+        },
+    )
+    eos_batch = rollout_fn(["t1", "t2", "t3"], trainer=_FakeTrainer(_TokEos()))
+    assert eos_batch["completion_ids"] == [[12, 13], [151643], [151643]]
+    assert eos_batch["prompt_ids"] == [[10, 11], [151643], [151643]]
+    assert eos_batch["logprobs"] == [[-0.1, -0.2], [0.0], [0.0]]
+    assert eos_batch["env_mask"] == [[1, 1], [0], [0]]
+    assert eos_batch["rewards"] == [1.0, None, None]
+
+    pad_batch = rollout_fn(["t1", "t2", "t3"], trainer=_FakeTrainer(_TokPadOnly()))
+    assert pad_batch["completion_ids"] == [[12, 13], [151645], [151645]]
+
+    # Verify TRL's GRPO padding/collation handles the batch without crashing on empty sequences.
+    torch = pytest.importorskip("torch")
+    trl_utils = pytest.importorskip("trl.trainer.utils")
+    padded_completions = trl_utils.pad(
+        [torch.tensor(ids) for ids in eos_batch["completion_ids"]],
+        padding_value=151643,
+    )
+    padded_logprobs = trl_utils.pad(
+        [torch.tensor(lps) for lps in eos_batch["logprobs"]],
+        padding_value=0.0,
+    )
+    padded_env_mask = trl_utils.pad(
+        [torch.tensor(m) for m in eos_batch["env_mask"]],
+        padding_value=0,
+    )
+    assert padded_completions.shape == (3, 2)
+    assert padded_logprobs.shape == (3, 2)
+    assert padded_env_mask.shape == (3, 2)
+
+    from fi.alk.trainer_adapters.trl import rollout_reward_func
+
+    assert rollout_reward_func(rewards=eos_batch["rewards"]) == [1.0, None, None]

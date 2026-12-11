@@ -388,10 +388,10 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
             )
             out = rollout_func(["t1"], None)
             assert out == {
-                "prompt_ids": [[1, 2, 3], []],
-                "completion_ids": [[4, 5], []],
-                "logprobs": [[-0.1, -0.4], []],
-                "env_mask": [[1, 1], []],
+                "prompt_ids": [[1, 2, 3], [0]],
+                "completion_ids": [[4, 5], [0]],
+                "logprobs": [[-0.1, -0.4], [0.0]],
+                "env_mask": [[1, 1], [0]],
                 "rewards": [1.0, None],
             }
     finally:

@@ -59,6 +59,7 @@ from ._core import (
     clean_speech_text,
     label,
     observation,
+    resolve_pad_id,
     speech_tool_from_listing,
 )
 from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
@@ -1168,9 +1169,7 @@ def make_rollout_func(
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
         clipped_by_max_completion = False
-        pad_id = getattr(tokenizer, "eos_token_id", None)
-        if pad_id is None:
-            pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+        pad_id = resolve_pad_id(tokenizer)
 
         try:
             # Phase 1: concurrent sandbox boot + reset across all N rollouts.

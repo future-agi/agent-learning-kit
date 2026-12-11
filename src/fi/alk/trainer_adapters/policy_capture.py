@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from .. import trainer as sdk
+from ._core import resolve_pad_id
 from ..harness.policy_relay import (
     ATTEMPT_HEADER,
     ATTEMPT_ID_HEADER,
@@ -745,6 +746,7 @@ def join_path_b_rollouts(
     *,
     expected_tasks: Sequence[str] | None = None,
     trials: int = 1,
+    pad_id: int = 0,
 ) -> dict[str, list[Any]]:
     """Join Path B episode rewards with captured ``PolicyCaptureProxy`` token/logprob calls.
 
@@ -753,8 +755,11 @@ def join_path_b_rollouts(
       ``completion_ids`` with ``0`` in ``env_mask`` and ``0.0`` in ``logprobs``, while model
       completion tokens carry ``1`` in ``env_mask`` and their captured ``logprobs``.
     * When ``expected_tasks`` is given (e.g. from ``rollout_func``), ungraded or missing episodes
-      are emitted as empty sequences with ``reward=None`` so sample count stays aligned with
-      ``expected_tasks`` and ``trials`` and TRL masks the pad rows via ``unscorable_mask``.
+      are emitted as single-token pad rows (``[pad_id]`` / ``[0.0]`` / ``[0]``) with ``reward=None``
+      so sample count stays aligned with ``expected_tasks`` and ``trials`` and TRL masks the pad
+      rows via ``unscorable_mask`` (zeroing advantage, and leaving them out of the loss under
+      ``dapo`` / ``bnpo``; under ``grpo`` / ``dr_grpo`` they add ``0`` to the numerator while
+      still counting in the batch denominator).
     """
     episode_list = list(
         episodes.get("episodes") or () if isinstance(episodes, Mapping) else episodes
@@ -837,10 +842,10 @@ def join_path_b_rollouts(
                     unkeyed_cursor += 1
                     ep = unkeyed[idx] if idx < len(unkeyed) else None
                 if ep is None or not _emit_episode(ep):
-                    prompt_ids.append([])
-                    completion_ids.append([])
-                    logprobs.append([])
-                    env_mask.append([])
+                    prompt_ids.append([pad_id])
+                    completion_ids.append([pad_id])
+                    logprobs.append([0.0])
+                    env_mask.append([0])
                     rewards.append(None)
     else:
         for ep in episode_list:
@@ -994,11 +999,15 @@ def make_path_b_rollout_func(
                     )
                     else effective_trials
                 )
+                tokenizer = getattr(trainer, "_tokenizer", None) or getattr(
+                    trainer, "processing_class", None
+                )
                 return join_path_b_rollouts(
                     resp,
                     proxy,
                     expected_tasks=prompt_tasks if prompt_tasks else None,
                     trials=join_trials,
+                    pad_id=resolve_pad_id(tokenizer),
                 )
             if time.monotonic() >= deadline:
                 raise TimeoutError(
