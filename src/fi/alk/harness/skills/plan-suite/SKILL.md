@@ -961,6 +961,9 @@ Changing, dropping or restoring a scenario that already exists stays with you. W
 **Where this session has no `scenario_writer` to brief**, write the new scenarios here. If `submit_scenario`
 asks for a deal, call `suite_progress` once with `deal: false` and write the suite without rounds.
 
+**Where your own instructions say not to deal rounds, they win:** call `suite_progress` once with
+`deal: false` and brief the writers yourself.
+
 **A suite written from approved source cases is never dealt.** Call `suite_progress` once with `deal: false`;
 then one writer takes all the cases, so two writers never take the same one, and this session writes them only
 when it has no writers. Variations of existing scenarios are never dealt either: `write-variations` says how
