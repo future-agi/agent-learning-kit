@@ -613,6 +613,17 @@ _SCRIPT_DESTRUCTURED = re.compile(
 _SCRIPT_DESTRUCTURED_NAME = re.compile(
     r"\s*([A-Za-z_$][\w$]*)\s*(?::\s*[A-Za-z_$][\w$]*\s*)?(=)?"
 )
+_SCRIPT_ENV_ALIAS = re.compile(
+    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*process\.env(?![\w$.\[?])"
+)
+
+
+def _alias_reads(aliases: set[str]) -> re.Pattern[str]:
+    bound = "|".join(re.escape(alias) for alias in sorted(aliases))
+    return re.compile(
+        rf"(?<![\w$.])(?:{bound})(?:\?\.|\.)([A-Z_][A-Z0-9_]*)(?![\w$])"
+        rf"|(?<![\w$.])(?:{bound})(?:\?\.)?\[\s*(?:\"([A-Z_][A-Z0-9_]*)\"|'([A-Z_][A-Z0-9_]*)')\s*\]"
+    )
 
 
 @dataclass(frozen=True)
@@ -2404,21 +2415,27 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
         ):
             _keep_read(reads, name, kind, line)
 
-    counted = 0
-    line = 1
-    for match in _PROCESS_ENV.finditer(text):
-        line += text.count("\n", counted, match.start())
-        counted = match.start()
-        name = next(group for group in match.groups() if group is not None)
-        kind: EnvKind = "unclear"
-        if _SCRIPT_NEGATED.search(text, max(0, match.start() - 8), match.start()):
-            if _SCRIPT_THROWS.match(text, match.end()):
+    def direct(reads_of: re.Pattern[str]) -> None:
+        counted = 0
+        line = 1
+        for match in reads_of.finditer(text):
+            line += text.count("\n", counted, match.start())
+            counted = match.start()
+            name = next(group for group in match.groups() if group is not None)
+            kind: EnvKind = "unclear"
+            if _SCRIPT_NEGATED.search(text, max(0, match.start() - 8), match.start()):
+                if _SCRIPT_THROWS.match(text, match.end()):
+                    kind = "required"
+            elif _SCRIPT_FALLBACK.match(text, match.end()):
+                kind = "optional"
+            elif _SCRIPT_ASSERTED.match(text, match.end()):
                 kind = "required"
-        elif _SCRIPT_FALLBACK.match(text, match.end()):
-            kind = "optional"
-        elif _SCRIPT_ASSERTED.match(text, match.end()):
-            kind = "required"
-        keep(name, kind, line)
+            keep(name, kind, line)
+
+    direct(_PROCESS_ENV)
+    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {"process"}
+    if aliases:
+        direct(_alias_reads(aliases))
     counted = 0
     line = 1
     for match in _SCRIPT_DESTRUCTURED.finditer(text):
