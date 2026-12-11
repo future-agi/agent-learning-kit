@@ -5791,8 +5791,8 @@ def scenario_tools(
         held = next((one for one in kept if one.name == same), None)
         unrounded = (
             f"{cap() - len(kept)} cases are left to write, more than {max(cases_per_writer(), deal_above())}, so "
-            "this suite is written in deals: call suite_progress to deal the round, then either brief one "
-            "scenario_writer per deal in one message, or write a deal yourself by passing deal=<its name> on each "
+            "this suite is written in deals: call suite_progress to deal the round, then brief one "
+            "scenario_writer per deal in one message, each passing deal=<its name> on every "
             "submit_scenario. To write the whole suite in this session instead, call suite_progress with "
             "deal=false. A writer handed no deal reports this and stops."
             if held is None and not deal and needs_a_round()
@@ -6705,8 +6705,8 @@ def scenario_tools(
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
             f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
             "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
-            "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-            "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
+            "Then brief one scenario_writer per deal in one message, each passing deal=<its name> on every "
+            "submit_scenario. `deal: false` writes the suite without rounds from then on: no "
             "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool, "writers": int, "for_writers": str}, []),

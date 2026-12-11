@@ -918,8 +918,8 @@ def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatc
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
 
-    refused = _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
-    assert "write a deal yourself by passing deal=<its name>" in refused
+    refused = asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    assert refused.get("is_error") and not kept
 
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
     for index, cell in enumerate(dealt["d1"]):
