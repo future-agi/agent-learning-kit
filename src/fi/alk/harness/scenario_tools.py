@@ -1032,10 +1032,6 @@ def write_scenarios(
         )
         return Path(destination) / INDEX
     for one in scenarios:
-        if suite_goals:
-            missing = [name for name in suite_goals if name not in one.sub_goals]
-            if missing:
-                one.sub_goals = [*one.sub_goals, *missing]
         write_folder(one, catalogue, destination)
     _forget_dropped(scenarios, destination)
     return write_index(scenarios, destination)
