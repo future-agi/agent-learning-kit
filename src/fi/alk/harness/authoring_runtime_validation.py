@@ -843,6 +843,7 @@ class RuntimeValidationError(RuntimeError):
         cause: FailureCause | None = None,
         severity: Literal["hard", "soft"] = "hard",
         soft_problems: Sequence[RepairProblem] = (),
+        retryable_probe_candidate: bool = False,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -850,6 +851,7 @@ class RuntimeValidationError(RuntimeError):
         self.cause = cause
         self.severity: Literal["hard", "soft"] = severity
         self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
+        self.retryable_probe_candidate = retryable_probe_candidate
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -2262,14 +2264,22 @@ async def validate_once(
                                     getattr(d, "code", "")
                                     for d in (exc.diagnostics or ())
                                 }
-                                if not (
+                                # One prompt answered without tools is the agent's
+                                # choice; every candidate doing so is the failure.
+                                # Binding and tool_events errors share the code and
+                                # fail fast instead of masking their diagnostic.
+                                retryable_candidate = bool(
                                     diag_codes
                                     & {
                                         "chat_ingress_timeout",
                                         "chat_ingress_failed",
                                         "chat_target_failed",
                                     }
-                                ) or candidate is probe_order[-1]:
+                                ) or exc.retryable_probe_candidate
+                                if (
+                                    not retryable_candidate
+                                    or candidate is probe_order[-1]
+                                ):
                                     raise
                                 logger.warning(
                                     "seal chat workflow probe failed on %s (%s); trying next representative scenario",
