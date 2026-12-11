@@ -1668,7 +1668,7 @@ def world_tools(
                     world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
-    scores: list[float] = []
+    check_failures: list[tuple[str, ...]] = []
     # The checks that decide whether this world is usable, written here rather than fixed in
     # advance, because what makes a world usable is a judgement about this agent.
     draft_path = destination / DRAFT
@@ -2751,18 +2751,22 @@ def world_tools(
             )
         _runtime_owned()
         report = _probed()
-        scores.append(report.score)
-        # Saying the score is going nowhere, rather than leaving it to be noticed. A stage that
-        # has misdiagnosed something will otherwise keep applying the same non-fix, and every
-        # round of that costs money and gets no closer.
+        failing, cannot_fail, survived = _verified()
+        remaining = tuple(sorted([
+            *(f"{one.kind}:{one.name}:{one.detail}" for one in report.failures),
+            *(f"check:{name}" for name in failing),
+            *(f"blind:{name}" for name in cannot_fail),
+        ]))
+        check_failures.append(remaining)
+        # An unchanged score is not a failure: all-green worlds stay at 1.00, and
+        # different failures may have the same fraction. Name only a real repeated blocker.
         stuck = ""
-        if len(scores) >= 3 and len({round(s, 2) for s in scores[-3:]}) == 1:
+        if remaining and len(check_failures) >= 3 and len(set(check_failures[-3:])) == 1:
             stuck = (
-                "\n\nThis is the third check with the same score. Whatever you are changing is "
-                "not what is failing. Read the failures above literally and fix one of them, or "
+                "\n\nThis is the third check with the same remaining failures. "
+                "Read the failures above literally and fix one of them, or "
                 "say what you are stuck on."
             )
-        failing, cannot_fail, survived = _verified()
         own = ""
         if world_checks:
             own = f"\n{len(world_checks) - len(failing)}/{len(world_checks)} of your own world checks hold"
@@ -2795,8 +2799,9 @@ def world_tools(
             and not load_call_actors(destination).call_actors
         ):
             listed = (
-                "\nNo actor speaks on calls yet. Add who this agent's users could have around "
-                "them with add_actor and a `channel`."
+                "\nNo additional actors are configured. Add one with add_actor and a `channel` "
+                "only if the agent's source or the user's request puts that person in the "
+                "situation. Otherwise no additional actor is needed."
             )
         return _ok(f"{report.summary()}\nscore {report.score:.2f}{own}{listed}{stuck}")
 

@@ -123,6 +123,28 @@ def test_empty_hrdesk_tables_have_meaningful_checks_without_fake_cases(tmp_path)
         world.close()
 
 
+@pytest.mark.parametrize(
+    "failures,warns",
+    [([None, None, None], False), (["a", "b", "c"], False), (["a", "a", "a"], True)],
+)
+def test_world_check_stall_feedback_tracks_remaining_failures(tmp_path, monkeypatch, failures, warns):
+    from fi.alk.harness.world.probe import ProbeReport, ProbeResult
+
+    reports = iter(
+        ProbeReport([ProbeResult(name or "ready", "data", name is None, "missing" if name else "")])
+        for name in failures
+    )
+    monkeypatch.setattr("fi.alk.harness.world.tools.probe", lambda *a, **kw: next(reports))
+    server, world = world_tools(AgentContract(agent="hrdesk", modality="chat"), tmp_path)
+    check = next(tool.handler for tool in server.tools if tool.name == "check_world")
+    try:
+        for _ in range(3):
+            reply = asyncio.run(check({}))["content"][0]["text"]
+        assert ("third check" in reply) is warns
+    finally:
+        world.close()
+
+
 def test_repeated_validation_failure_stops_inside_the_turn():
     from fi.alk.harness.backends import Call, ModelReply, SessionSpec, ToolReturned
     from fi.alk.harness.session import Stage, StageStalled
