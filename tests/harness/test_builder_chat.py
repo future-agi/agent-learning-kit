@@ -2519,42 +2519,25 @@ def test_an_environment_rebuild_says_nothing_about_edits(tmp_path, monkeypatch):
     assert "still editing" not in conversation.messages[0]
 
 
-def test_a_suite_rebuild_can_add_a_scenario(tmp_path, monkeypatch):
+def test_a_suite_rebuild_adds_new_scenarios_through_the_writers(tmp_path, monkeypatch):
     from test_nudge_turn import _scenario
 
     from fi.alk.harness.scenario_tools import load_scenarios
+    from fi.alk.harness.scenarios import WRITER
 
     seen: dict = {}
 
     async def act(stage):
-        await _tool(stage, "scenarios", "aim_for").handler({"count": 2})
-        # A rebuild cites where a new case comes from, as any builder submit does.
-        assumed = [{"kind": "assumption", "quote": "Customers order one item at a time.", "supports": "one Big Mac"}]
-        seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(
-            {**_scenario("adds-one-big-mac"), "sources": assumed}
-        )
-
-    _rebuild(tmp_path, monkeypatch, "suite", act)
-
-    assert not seen["added"].get("is_error"), seen["added"]
-    assert {one.name for one in load_scenarios(tmp_path / "work")} == {
-        "adds-a-big-mac",
-        "adds-one-big-mac",
-    }
-
-
-def test_the_builder_s_submit_keeps_a_new_case_that_cites_nothing(tmp_path, monkeypatch):
-    from test_nudge_turn import _scenario
-
-    seen: dict = {}
-
-    async def act(stage):
+        seen["writer"] = WRITER in stage.spec.workers
+        seen["progress"] = any(one.name == "suite_progress" for one in stage.spec.servers["scenarios"].tools)
         await _tool(stage, "scenarios", "aim_for").handler({"count": 2})
         seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(_scenario("adds-one-big-mac"))
 
     _rebuild(tmp_path, monkeypatch, "suite", act)
 
-    assert not seen["added"].get("is_error"), seen["added"]
+    assert seen["writer"] and seen["progress"]
+    assert seen["added"].get("is_error") and "scenario_writer sub-agent" in str(seen["added"])
+    assert {one.name for one in load_scenarios(tmp_path / "work")} == {"adds-a-big-mac"}
 
 
 def test_a_replayed_rebuild_commits_the_workspace_holding_its_result(

@@ -2475,10 +2475,13 @@ def test_a_suite_nudge_writes_new_cases_through_writers_and_edits_directly(
     assert refused.get("is_error") and "scenario_writer sub-agent" in _text(refused)
     assert not asyncio.run(writer["submit_scenario"](new_case)).get("is_error")
 
-    edited = {**new_case, "instruction": "Handle nudge_new, edited"}
-    edited.pop("deal", None)
-    reply = asyncio.run(main["submit_scenario"](edited))
-    assert not reply.get("is_error"), _text(reply)
+    if count == 1:
+        # Once the round's one deal is written, an edit of an existing case goes direct, as on dev. (While a
+        # larger round is still out, dev already limits edits to the deal that wrote the case.)
+        edited = {**new_case, "instruction": "Handle nudge_new, edited"}
+        edited.pop("deal", None)
+        reply = asyncio.run(main["submit_scenario"](edited))
+        assert not reply.get("is_error"), _text(reply)
 
 
 def test_hosted_builder_inlines_write_scenarios_skill(tmp_path):
