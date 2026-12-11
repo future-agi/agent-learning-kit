@@ -73,7 +73,7 @@ from ..checks import reference_of, run_check, run_world_check
 from ..contract import (
     AgentContract,
     amended_rules,
-    is_data_free_conversation,
+    holds_no_business_state,
     resolve_contract_rule,
     rule_id,
 )
@@ -1485,11 +1485,25 @@ def _validate_site_handler_source(name: str, code: str) -> list[str]:
         compiled = compile(code, f"<handler:{name}>", "exec")
     except SyntaxError as exc:
         return [f"syntax error: {exc}"]
-    namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-    try:
-        exec(compiled, namespace)  # noqa: S102 - AST-validated against design.handlers.source_problems
-    except Exception as exc:  # noqa: BLE001
-        return [f"failed to load handler: {type(exc).__name__}: {exc}"]
+    from .handler_child import (
+        AUTHORED_EXCEPTIONS,
+        guarded_builtins,
+        should_propagate_authored_exception,
+        track_interrupt,
+    )
+
+    namespace: dict[str, Any] = {
+        "__builtins__": guarded_builtins(),
+        "ToolError": ToolError,
+        "json": json,
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(compiled, namespace)  # noqa: S102 - AST-validated against design.handlers.source_problems
+        except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            return [f"failed to load handler: {type(exc).__name__}: {exc}"]
     if not callable(namespace.get("handle")):
         return ["defines no callable handle(args, db)"]
     return []
@@ -2671,7 +2685,7 @@ def world_tools(
         )
         if (
             (
-                is_data_free_conversation(contract)
+                holds_no_business_state(contract)
                 or external_runtime
                 or native_runtime
                 or runtime_only
@@ -2748,8 +2762,8 @@ def world_tools(
                 )
         else:
             own = (
-                "\nWorld-data checks are not applicable to this empty conversational world."
-                if is_data_free_conversation(contract)
+                "\nWorld-data checks are not applicable to this empty world: the agent holds no business data."
+                if holds_no_business_state(contract)
                 and not world.state()
                 and not world.handlers
                 else "\nNo world checks of your own yet. Add them with add_world_check."
@@ -3278,7 +3292,7 @@ def world_tools(
             return refusal
         data_free = (
             (
-                is_data_free_conversation(contract)
+                holds_no_business_state(contract)
                 or external_runtime
                 or native_runtime
                 or runtime_only

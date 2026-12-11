@@ -81,6 +81,16 @@ Behavior worth knowing before you wire CI:
 - The environment is read once at import; export variables before launching
   Python or the CLI, or call `configure()` afterwards.
 
+Reporting runs to your account is opt-in. A key alone sends nothing: by
+default every run stays local (no run or trace reporting, no platform evals,
+no ledger sync), and a keyed run prints one line saying so. Opt in per run
+with `--telemetry auto`, or set `ALK_TELEMETRY=auto` in your shell profile to
+make reporting the default and opt out per run with `--local-only`.
+`configure(telemetry="auto")` does the same from Python. A set kill switch
+always wins: `AGENT_LEARNING_TELEMETRY=off` (or `0`/`false`) makes telemetry
+`off` whatever `--telemetry`, `configure(telemetry=...)`, `ALK_TELEMETRY` or
+`AGENT_LEARNING_SYNC` say.
+
 ## 4. When it fails
 
 | Symptom | First-mile class | Doctor check |

@@ -90,6 +90,7 @@ def _release_metadata(
         "runtime": inspection.runtime.value,
         "probe": inspection.probe_source,
         "inspected_at": inspection.inspected_at,
+        "artifact_sources": dict(inspection.artifact_sources),
         "not_read": [item.model_dump(mode="json") for item in inspection.not_read],
         "proof": proof.model_dump(mode="json"),
         "catalogue": _catalogue_metadata(inspection, validated_name=validated_name),
@@ -477,6 +478,7 @@ def seal_container_suite(
                     "source_model_fingerprint": effective_model.fingerprint,
                     "runtime": inspection.runtime.value,
                     "inspected_at": inspection.inspected_at,
+                    "artifact_sources": dict(inspection.artifact_sources),
                 },
             )
         except ReleaseError as exc:

@@ -13,6 +13,7 @@ from .import_lines import import_lines
 from . import workspace_glob
 from .python_source import EscapeBudget, ParseBudget, parsed_or_syntax_error, read_module
 from .source_folder import is_within
+from .source_schema.ddl import safe_schema_name
 
 _SKIPPED_DIRECTORIES = {
     ".git",
@@ -252,7 +253,95 @@ def _dependencies(manifest: dict[str, Any]) -> set[str]:
     return names
 
 
-def _python_imports(root: Path, reached: Iterable[Path] = ()) -> tuple[set[str], bool]:
+_SEARCH_PATH_RE = re.compile(
+    r"^\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?search_path\s*(?:TO|=)\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:\s*(?:,|;|$))",
+    re.IGNORECASE | re.ASCII,
+)
+_SEARCH_PATH_OPTION_RE = re.compile(
+    r"(?:^|\s|=)-c\s*search_path\s*=\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:,|\s|$)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def uses_langgraph_postgres_checkpointer(
+    root: Path, reached: Iterable[Path] = ()
+) -> bool:
+    """Whether any non-TYPE_CHECKING Python import references ``langgraph.checkpoint.postgres``
+    (excluding ``.shallow``, whose ``checkpoints`` table has a different schema)."""
+    imported, _ = _python_imports(root, reached=reached, needles=(b"langgraph",))
+    return any(
+        _within(name, "langgraph.checkpoint.postgres")
+        and not _within(name, "langgraph.checkpoint.postgres.shallow")
+        for name in imported
+    )
+
+
+def langgraph_checkpoint_schemas(
+    root: Path, reached: Iterable[Path] = ()
+) -> tuple[str, ...]:
+    """Custom Postgres schemas targeted by static ``search_path`` literals in the agent's Python
+    source (``SET [SESSION|LOCAL] search_path TO/= <schema>`` or libpq ``-c search_path=<schema>``),
+    filtered through ``safe_schema_name``."""
+    # Shortcut: scans all Python files in the agent repo for static `search_path` literals rather
+    # than proving dataflow into `AsyncPostgresSaver`. Dynamic/parameterized forms (`%s`, f-strings)
+    # and `set_config('search_path', ...)` are not evaluated, and a non-checkpointer `search_path`
+    # literal (e.g. in Alembic or a helper) will also have inert checkpoint tables pre-seeded.
+    found: set[str] = set()
+    budget = ParseBudget()
+    escapes = EscapeBudget(reader="search_path scan")
+
+    def _scan_file(path: Path) -> None:
+        text = read_module(
+            path,
+            needles=(b"search_path", b"SEARCH_PATH"),
+            escapes=escapes,
+            also=(also := []),
+        )
+        if text is None:
+            return
+        for reading in (text, *also):
+            if not budget.spend(reading):
+                continue
+            tree = parsed_or_syntax_error(reading)
+            if not isinstance(tree, ast.Module):
+                continue
+            pending: list[ast.AST] = [tree]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, ast.JoinedStr):
+                    # f-strings like f"SET search_path TO app{env}" have dynamic schema names.
+                    continue
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    # Bare string statements (module/class/function docstrings) are not executed SQL.
+                    continue
+                if isinstance(node, ast.If) and _is_type_checking(node.test):
+                    pending.extend(node.orelse)
+                    continue
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    for pattern in (_SEARCH_PATH_RE, _SEARCH_PATH_OPTION_RE):
+                        for match in pattern.finditer(node.value):
+                            raw_schema = match.group(1)
+                            if safe_schema_name(raw_schema):
+                                found.add(raw_schema.lower())
+                else:
+                    pending.extend(ast.iter_child_nodes(node))
+
+    for directory, files in _python_folders(root, every=True):
+        for file_name in sorted(files):
+            if file_name.endswith(".py"):
+                _scan_file(directory / file_name)
+    for path in sorted(reached):
+        if path.suffix == ".py" and not is_within(path, root):
+            _scan_file(path)
+    return tuple(sorted(found))
+
+
+def _python_imports(
+    root: Path,
+    reached: Iterable[Path] = (),
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
+) -> tuple[set[str], bool]:
     """The modules the Python files import, and whether there was any Python file to read."""
     python_read = False
     imported: set[str] = set()
@@ -272,12 +361,12 @@ def _python_imports(root: Path, reached: Iterable[Path] = ()) -> tuple[set[str],
                 # Only a module at the top of the repository sits ahead of the
                 # installed package on the import path.
                 local.add(file_name[: -len(".py")])
-            _read_imports(directory / file_name, budget, escapes, imported)
+            _read_imports(directory / file_name, budget, escapes, imported, needles=needles)
     for path in sorted(reached):
         # The folder's own files were read above.
         if path.suffix == ".py" and not is_within(path, root):
             python_read = True
-            _read_imports(path, budget, escapes, imported)
+            _read_imports(path, budget, escapes, imported, needles=needles)
     return {name for name in imported if name.split(".")[0] not in local}, python_read
 
 
@@ -300,9 +389,14 @@ def _python_folders(root: Path, *, every: bool = False) -> Iterable[tuple[Path, 
 
 
 def _read_imports(
-    path: Path, budget: ParseBudget, escapes: EscapeBudget, imported: set[str]
+    path: Path,
+    budget: ParseBudget,
+    escapes: EscapeBudget,
+    imported: set[str],
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
 ) -> None:
-    text = read_module(path, needles=_NAMES, escapes=escapes, also=(also := []))
+    text = read_module(path, needles=needles, escapes=escapes, also=(also := []))
     if text is None:
         return
     # An import and `python file.py` can read a crafted file two ways: each reading on its own.

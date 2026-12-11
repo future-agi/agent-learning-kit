@@ -150,6 +150,12 @@ def keyed_emit(
     (``"deferred"``) — never propagates into the caller's run (R§3.5).
     """
 
+    from ._contract import kill_switch_on
+
+    # Callers own the key decision (they hand the keys in); only the off switch is final here.
+    if kill_switch_on():
+        return {"status": "local", "trace_id": None, "reason": "telemetry off"}
+
     try:
         provider, recorder = _build_provider(project_name, headers)
         tracer = provider.get_tracer("fi.alk.telemetry")

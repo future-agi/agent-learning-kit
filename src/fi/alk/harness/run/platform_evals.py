@@ -41,7 +41,13 @@ _ALLOWED = re.compile(r"[^a-z0-9_-]+")
 
 
 def configured() -> bool:
-    return all(os.environ.get(name) for name in KEYS)
+    from fi.alk import _mode
+
+    return (
+        _mode.current().execution is _mode.Execution.PLATFORM
+        and not _mode.reporting_blocked()
+        and all(os.environ.get(name) for name in KEYS)
+    )
 
 
 def eval_name(agent: str, sub_goal: str) -> str:
