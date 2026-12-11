@@ -1866,3 +1866,125 @@ def test_an_installed_tree_adds_none_of_its_folders(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(fd, "_MAX_FOLDER_BYTES", exact)
 
     assert not folder_findings(top).over_limit
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        (
+            {
+                "src/graph.ts": (
+                    "import { StateGraph } from '@langchain/langgraph';\n"
+                    "export const g = new StateGraph<AppState>(annotation);\n"
+                )
+            },
+            _named("langgraph"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
+                    "export const agent = createReactAgent({ llm, tools: [] });\n"
+                )
+            },
+            _named("langgraph"),
+        ),
+        (
+            {
+                "src/agent.cjs": (
+                    "const { StateGraph } = require('@langchain/langgraph');\n"
+                    "module.exports = new StateGraph(schema);\n"
+                )
+            },
+            _named("langgraph"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { AgentExecutor } from 'langchain/agents';\n"
+                    "export const exec = new AgentExecutor({ agent, tools: [] });\n"
+                )
+            },
+            _named("langchain"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "export const llm = new ChatOpenAI({ model: 'gpt-4o' }).bindTools([lookup]);\n"
+                )
+            },
+            _named("langchain"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "import { tool } from '@langchain/core/tools';\n"
+                    "const t = tool(async () => 'ok', { name: 'lookup' });\n"
+                    "export const llm = new ChatOpenAI({ model: 'gpt-4o' });\n"
+                )
+            },
+            _named("langchain"),
+        ),
+        (
+            {
+                "src/judge.ts": (
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "const llm = new ChatOpenAI({ model: 'gpt-4o' });\n"
+                    "export const run = (q: string) => llm.invoke(q);\n"
+                )
+            },
+            UNKNOWN,
+        ),
+        (
+            {
+                "src/plain.ts": (
+                    "// import { StateGraph } from '@langchain/langgraph';\n"
+                    "/* new StateGraph(schema); */\n"
+                    "export const x = 1;\n"
+                )
+            },
+            UNKNOWN,
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { Agent, run } from '@openai/agents';\n"
+                    "const a = new Agent({ name: 'triage' });\n"
+                    "export const go = (q: string) => run(a, q);\n"
+                ),
+                "agents/__init__.py": "",
+                ".venv/lib/python3.12/site-packages/requests-2.0.dist-info/METADATA": "Version: 2.0\n",
+            },
+            _named("openai_agents"),
+        ),
+        (
+            {
+                "web/dist/bundle.js": (
+                    "import { StateGraph } from '@langchain/langgraph';\n"
+                    "new StateGraph(x);\n"
+                ),
+                "src/main.ts": "export const ok = true;\n",
+            },
+            UNKNOWN,
+        ),
+    ],
+    ids=[
+        "ts_langgraph_state_graph",
+        "ts_langgraph_create_react_agent",
+        "cjs_langgraph_require",
+        "ts_langchain_agent_executor",
+        "ts_langchain_chat_model_bind_tools",
+        "ts_langchain_chat_model_with_tool",
+        "ts_bare_chat_model_stays_unknown",
+        "ts_commented_import_stays_unknown",
+        "ts_scoped_openai_agents_not_shadowed_by_python_agents_or_venv",
+        "ts_nested_dist_skipped_before_read",
+    ],
+)
+def test_js_ts_framework_detection(
+    tmp_path: Path, files: dict[str, str], expected: dict[str, object]
+) -> None:
+    _write(tmp_path, files)
+    assert detect_framework(tmp_path) == expected

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.harness import agent_scan, reading_entry, scan_walk, spend
+from fi.alk.harness import agent_scan, reading_entry, scan_folders, scan_walk, spend
 from fi.alk.harness.agent_scan import FIND_AGENTS, _check_job, _hints, _work
 from fi.alk.harness.job import (
     FailureDomain,
@@ -38,8 +38,8 @@ from fi.alk.harness.scan_walk import Candidate, WalkResult
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 SCRIPT_AGENT = (
-    "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
-    "export const agent = createReactAgent({ llm, tools: [] });\n"
+    "import { generateText } from 'ai';\n"
+    "export const agent = (prompt: string) => generateText({ model, prompt });\n"
 )
 MODEL_HELPER = (
     "from langchain_openai import ChatOpenAI\n"
@@ -64,6 +64,8 @@ class FakeChecker:
 
     def __init__(self) -> None:
         self.name = "langgraph"
+        self.instrumentation = "none"
+        self.node_instrumentation = "none"
         self.fail_at: int | None = None
         self.error: Exception = ClockRanOut("the clock ran out")
         self.calls: list[str] = []
@@ -78,7 +80,12 @@ class FakeChecker:
         self.calls.append(subfolder)
         if self.fail_at is not None and len(self.calls) >= self.fail_at:
             raise self.error
-        return FolderWord({"name": self.name, "version": None, "label": None}, finished=True)
+        return FolderWord(
+            {"name": self.name, "version": None, "label": None},
+            finished=True,
+            instrumentation=self.instrumentation,
+            node_instrumentation=self.node_instrumentation,
+        )
 
 
 class FakeAi:
@@ -1761,3 +1768,143 @@ def test_the_settings_model_is_asked_only_about_the_rows_the_document_keeps(
 
     [call] = env_ai.calls
     assert len(call["entries"]) == MAX_AGENTS
+
+
+def test_upload_scan_recognises_recruiting_screener_langchain_js_without_ai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai: FakeAi
+) -> None:
+    """End-to-end upload scan reproducing the LangChain.js / LangGraph.js recruiting screener."""
+    monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
+    source = _write(
+        tmp_path / "recruiting-screener-langchain",
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "recruiting-screener-langchain",
+                    "type": "module",
+                    "main": "dist/main.js",
+                    "scripts": {"start": "node dist/main.js"},
+                    "dependencies": {
+                        "@langchain/core": "^0.3.42",
+                        "@langchain/langgraph": "^0.2.57",
+                        "@langchain/openai": "^0.5.0",
+                        "@traceai/fi-core": "^1.4.1",
+                        "@traceai/langchain": "^1.4.1",
+                        "zod": "^3.24.2",
+                    },
+                }
+            ),
+            "Dockerfile": "FROM node:22-slim\nCMD [\"npm\", \"start\"]\n",
+            ".env.example": (
+                "AGENTCC_MODEL=gpt-4o-mini\n"
+                "AGENTCC_API_KEY=\n"
+                "AGENTCC_BASE_URL=\n"
+                "UNUSED_DOC_ONLY=ignore_me\n"
+                "FI_API_KEY=\n"
+                "NODE_OPTIONS=--max-old-space-size=4096\n"
+            ),
+            "scripts/check_fixtures.py": "import json\nprint(json.dumps({'ok': True}))\n",
+            "src/main.ts": (
+                "import { loadConfig } from './config.js';\n"
+                "import { initTracing } from './tracing.js';\n"
+                "import { buildScreenerGraph } from './graph.js';\n"
+                "export async function start() {\n"
+                "  const config = loadConfig(process.env);\n"
+                "  await initTracing();\n"
+                "  return buildScreenerGraph(config);\n"
+                "}\n"
+            ),
+            "src/index.ts": "export { buildScreenerGraph } from './graph.js';\n",
+            "src/config.ts": (
+                "export interface AppConfig {\n"
+                "  model: string;\n"
+                "  apiKey: string;\n"
+                "  baseUrl?: string;\n"
+                "}\n"
+                "export function loadConfig(env: Record<string, string | undefined>): AppConfig {\n"
+                "  const model = env.AGENTCC_MODEL?.trim() || 'gpt-4o-mini';\n"
+                "  const apiKey = env.AGENTCC_API_KEY?.trim();\n"
+                "  if (!apiKey) {\n"
+                "    throw new Error('AGENTCC_API_KEY is required');\n"
+                "  }\n"
+                "  const baseUrl = env.AGENTCC_BASE_URL?.trim() || undefined;\n"
+                "  return { model, apiKey, baseUrl };\n"
+                "}\n"
+            ),
+            "src/tracing.ts": (
+                "export async function initTracing() {\n"
+                "  const { register } = await import('@traceai/fi-core');\n"
+                "  const { LangChainInstrumentation } = await import('@traceai/langchain');\n"
+                "  const provider = register({ projectName: 'recruiting-screener' });\n"
+                "  new LangChainInstrumentation().manuallyInstrument({ provider });\n"
+                "}\n"
+            ),
+            "src/graph.ts": (
+                "import { StateGraph, Annotation } from '@langchain/langgraph';\n"
+                "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import type { AppConfig } from './config.js';\n"
+                "import { ALL_TOOLS } from './tools.js';\n"
+                "const ScreenerState = Annotation.Root({ messages: Annotation<any[]>() });\n"
+                "export function buildScreenerGraph(config: AppConfig) {\n"
+                "  const llm = new ChatOpenAI({\n"
+                "    model: config.model,\n"
+                "    apiKey: config.apiKey,\n"
+                "    configuration: { baseURL: config.baseUrl },\n"
+                "  }).bindTools(ALL_TOOLS);\n"
+                "  const toolNode = new ToolNode(ALL_TOOLS);\n"
+                "  return new StateGraph<typeof ScreenerState.State>(ScreenerState)\n"
+                "    .addNode('intake', async (s) => s)\n"
+                "    .addNode('parse_resume', async (s) => s)\n"
+                "    .addNode('score_skills', async (s) => s)\n"
+                "    .addNode('verify_refs', async (s) => s)\n"
+                "    .addNode('agent', async () => llm.invoke([]))\n"
+                "    .addNode('tools', toolNode)\n"
+                "    .addNode('summarize', async (s) => s)\n"
+                "    .compile();\n"
+                "}\n"
+            ),
+            "src/tools.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "import { z } from 'zod';\n"
+                "export const searchJobs = tool(async ({ q }) => q, { name: 'search_jobs', schema: z.object({ q: z.string() }) });\n"
+                "export const parseResume = tool(async ({ id }) => id, { name: 'parse_resume', schema: z.object({ id: z.string() }) });\n"
+                "export const scoreCandidate = tool(async ({ id }) => id, { name: 'score_candidate', schema: z.object({ id: z.string() }) });\n"
+                "export const checkAvailability = tool(async ({ id }) => id, { name: 'check_availability', schema: z.object({ id: z.string() }) });\n"
+                "export const scheduleScreen = tool(async ({ id }) => id, { name: 'schedule_screen', schema: z.object({ id: z.string() }) });\n"
+                "export const recordDecision = tool(async ({ id }) => id, { name: 'record_decision', schema: z.object({ id: z.string() }) });\n"
+                "export const ALL_TOOLS = [\n"
+                "  searchJobs, parseResume, scoreCandidate, checkAvailability, scheduleScreen, recordDecision,\n"
+                "];\n"
+            ),
+            "src/tools.test.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "export const dummyTestTool = tool(async () => 'x', { name: 'test_only_tool' });\n"
+            ),
+            "dist/main.js": "// compiled bundle\nexport {};\n",
+        },
+    )
+    output = tmp_path / "out"
+
+    assert _read_mode("archive", source, output) == 0
+
+    document = _agents(output)
+    assert wire_problems(document) == []
+    assert ai.calls == []
+    assert document["status"] == "found"
+    assert document["truncated"] is False
+    assert len(document["agents"]) == 1
+
+    agent = document["agents"][0]
+    assert agent["entry"] == "src/main.ts"
+    assert agent["subfolder"] == ""
+    assert agent["framework"] == {"name": "langgraph", "version": None, "label": None}
+    assert agent["confidence"] == "high"
+    assert agent["estimates"]["tools"] == 6
+    assert {"AGENTCC_MODEL", "AGENTCC_API_KEY", "AGENTCC_BASE_URL"} <= set(agent["env_names"])
+    assert "OPENAI_API_KEY" not in agent["env_names"]
+    assert "UNUSED_DOC_ONLY" not in agent["env_names"]
+    assert "FI_API_KEY" not in agent["env_names"]
+    assert "NODE_OPTIONS" not in agent["env_names"]
+    assert agent["required_env_names"] == ["AGENTCC_API_KEY"]
+    assert agent["instrumentation"] == "traceai"

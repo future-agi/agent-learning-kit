@@ -48,7 +48,15 @@ from .scan_env_ai import (
     classify_required_envs,
 )
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
-from .scan_walk import _WEAKEST, Candidate, Hazard, WalkResult, describe_entry, walk_repo
+from .scan_walk import (
+    _SCRIPT_SUFFIXES,
+    _WEAKEST,
+    Candidate,
+    Hazard,
+    WalkResult,
+    describe_entry,
+    walk_repo,
+)
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -279,7 +287,20 @@ def _check_into(
                 _unchecked(left, found_by_ai=found_by_ai) for left in candidates[index:]
             )
             return
-        rows.append(Row(candidate, word.framework, word.finished, found_by_ai))
+        instrumentation = (
+            word.node_instrumentation
+            if candidate.entry.endswith(_SCRIPT_SUFFIXES)
+            else word.instrumentation
+        )
+        rows.append(
+            Row(
+                candidate,
+                word.framework,
+                word.finished,
+                found_by_ai,
+                instrumentation=instrumentation,
+            )
+        )
 
 
 def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row], bool]:

@@ -290,3 +290,35 @@ def test_a_failed_answer_marks_the_row_unfinished_and_logs_the_trace(tmp_path, c
     assert word.framework["name"] == "unknown"
     assert "the check failed in the child" in caplog.text and "KeyError" in caplog.text
     assert checker.check(tmp_path, "", deadline=time.monotonic() + 30).finished is False
+
+
+def test_folder_checker_carries_and_caches_instrumentation_fields(tmp_path: Path) -> None:
+    source = tmp_path / "repo"
+    _write(
+        source,
+        {
+            "py_agent/main.py": "from langgraph.graph import StateGraph\nfrom fi_instrumentation import register\nStateGraph(dict)\n",
+            "ts_agent/package.json": '{"dependencies":{"@langchain/langgraph":"^1.0.0","@traceai/langchain":"^1.0.0"}}\n',
+            "ts_agent/src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "ts_agent/scripts/helper.py": "import json\n",
+        },
+    )
+
+    with FolderChecker() as checker:
+        py_first = checker.check(source, "py_agent", deadline=_later(FIRST_CHECK_SECONDS))
+        py_cached = checker.check(source, "py_agent", deadline=_later(FIRST_CHECK_SECONDS))
+        ts_first = checker.check(source, "ts_agent", deadline=_later(FIRST_CHECK_SECONDS))
+        ts_cached = checker.check(source, "ts_agent", deadline=_later(FIRST_CHECK_SECONDS))
+
+    assert py_first == py_cached
+    assert py_first.framework == {"name": "langgraph", "version": None, "label": None}
+    assert py_first.instrumentation == "traceai"
+    assert py_first.node_instrumentation == "none"
+
+    assert ts_first == ts_cached
+    assert ts_first.framework == {"name": "langgraph", "version": None, "label": None}
+    assert ts_first.instrumentation == "none"
+    assert ts_first.node_instrumentation == "traceai"

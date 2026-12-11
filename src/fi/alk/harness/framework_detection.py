@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from .instrumentation_evidence import _SKIPPED_DIRECTORIES
+from .js_scan import (
+    JS_SCRIPT_SUFFIXES,
+    is_js_built_or_config_path,
+    is_js_test_path,
+    scan_js_framework,
+)
 from .source_folder import agent_folder
 
 logger = logging.getLogger(__name__)
@@ -915,7 +921,41 @@ class _FolderWalk:
             if counted and (
                 name.endswith(_OTHER_SOURCE_SUFFIXES) or name == _OTHER_SOURCE_NAME
             ):
-                self.blockers.add(_OTHER_SOURCE)
+                if name.endswith(JS_SCRIPT_SUFFIXES):
+                    rel_path = "/".join((*relative, name))
+                    if is_js_test_path(rel_path):
+                        return
+                    self.blockers.add(_OTHER_SOURCE)
+                    if is_js_built_or_config_path(rel_path):
+                        return
+                    self.python_seen += 1
+                    if self.python_seen > _MAX_FILES:
+                        self.over_limit = True
+                        return
+                    try:
+                        data = _read_file(
+                            os.path.join(directory, name),
+                            _MAX_TOTAL_BYTES - self.bytes_read + 1,
+                        )
+                    except Exception:
+                        self.blockers.add(_FILE_SKIPPED)
+                        return
+                    self.bytes_read += len(data)
+                    if self.bytes_read > _MAX_TOTAL_BYTES:
+                        self.over_limit = True
+                        return
+                    if _has_long_line(data):
+                        self.blockers.add(_FILE_SKIPPED)
+                        return
+                    try:
+                        js_found = scan_js_framework(data, self._work)
+                    except _OverBudget:
+                        self.over_limit = True
+                        return
+                    for (framework, strength), line in js_found.items():
+                        self.found[(rel_path, framework, strength)] = line
+                else:
+                    self.blockers.add(_OTHER_SOURCE)
             return
         self.python_seen += 1
         if self.python_seen > _MAX_FILES:
@@ -996,7 +1036,10 @@ def _agents_rule(
 ) -> None:
     """`agents` is a common name for a customer's own package, so an import of it
     only counts with evidence that the real one is meant."""
-    if not any(framework == "openai_agents" for _, framework, _ in walk.found):
+    if not any(
+        file.endswith(".py") and framework == "openai_agents"
+        for file, framework, _ in walk.found
+    ):
         return
     sites = _site_packages(package_dir)
     if sites:
@@ -1013,7 +1056,9 @@ def _agents_rule(
             walk.blockers.add(_AGENTS_AMBIGUOUS)
     if not keep:
         walk.found = {
-            key: line for key, line in walk.found.items() if key[1] != "openai_agents"
+            key: line
+            for key, line in walk.found.items()
+            if not (key[0].endswith(".py") and key[1] == "openai_agents")
         }
 
 

@@ -1847,6 +1847,65 @@ def _shape(root: Path, shape: str) -> None:
                 for i in range(60)
             },
         )
+    elif shape == "typescript_agent":
+        _files(
+            root,
+            {
+                "package.json": json.dumps(
+                    {
+                        "name": "screener",
+                        "main": "dist/main.js",
+                        "scripts": {"start": "node dist/main.js"},
+                    }
+                ),
+                ".env.example": "AGENTCC_MODEL=gpt-4o-mini\nAGENTCC_API_KEY=\nAGENTCC_BASE_URL=\n",
+                "src/main.ts": (
+                    "import { loadConfig } from './config.js';\n"
+                    "import { createGraph } from './graph.js';\n"
+                    "const cfg = loadConfig(process.env);\n"
+                    "export const app = createGraph(cfg);\n"
+                ),
+                "src/config.ts": (
+                    "export function loadConfig(env: Record<string, string | undefined>) {\n"
+                    "  const model = env.AGENTCC_MODEL?.trim() || 'gpt-4o-mini';\n"
+                    "  const apiKey = env.AGENTCC_API_KEY?.trim();\n"
+                    "  if (!apiKey) throw new Error('missing');\n"
+                    "  const baseUrl = env.AGENTCC_BASE_URL?.trim() || undefined;\n"
+                    "  return { model, apiKey, baseUrl };\n"
+                    "}\n"
+                ),
+                "src/graph.ts": (
+                    "import { StateGraph } from '@langchain/langgraph';\n"
+                    "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "import { tools } from './tools.js';\n"
+                    "export function createGraph(cfg: any) {\n"
+                    "  const llm = new ChatOpenAI({ model: cfg.model, apiKey: cfg.apiKey });\n"
+                    "  const node = new ToolNode(tools);\n"
+                    "  return new StateGraph<any>(cfg).addNode('tools', node).compile();\n"
+                    "}\n"
+                ),
+                "src/tools.ts": (
+                    "import { tool } from '@langchain/core/tools';\n"
+                    + "".join(
+                        f"export const t{i} = tool(async () => 'ok', {{ name: 'tool_{i}' }});\n"
+                        for i in range(6)
+                    )
+                    + "export const tools = [t0, t1, t2, t3, t4, t5];\n"
+                ),
+                **{
+                    f"src/helpers/h{i:02}.ts": (
+                        "import { t0 } from '../tools.js';\n"
+                        + "".join(
+                            f"export const v{i}_{k} = process.env.TS_HELPER_{i:02}_{k:02}_{'X' * 40};\n"
+                            for k in range(30)
+                        )
+                        + f"export function helper{i}(x: string) {{ return x + String(t0); }}\n"
+                    )
+                    for i in range(60)
+                },
+            },
+        )
     else:
         raise AssertionError(shape)
 
@@ -1868,8 +1927,9 @@ SHAPES = [
     "rows_and_broom",
     "one_name_files",
     "levels_over_256",
+    "typescript_agent",
 ]
-ORDINARY = SHAPES[1:7]
+ORDINARY = [*SHAPES[1:7], "typescript_agent"]
 
 
 def _allocated(size: int) -> int:
@@ -1887,17 +1947,31 @@ def _rounded_live() -> int:
 
 
 def _largest_parse_peak(root: Path) -> int:
-    files = sorted(root.rglob("*.py"), key=lambda path: path.stat().st_size)
-    if not files:
-        return 0
-    tracemalloc.start()
-    try:
-        base = tracemalloc.get_traced_memory()[0]
-        tracemalloc.reset_peak()
-        scan_walk._python_facts(files[-1].read_bytes(), frozenset())
-        return tracemalloc.get_traced_memory()[1] - base
-    finally:
-        tracemalloc.stop()
+    py_files = sorted(root.rglob("*.py"), key=lambda path: path.stat().st_size)
+    js_files = sorted(
+        (
+            path
+            for suffix in scan_walk._SCRIPT_SUFFIXES
+            for path in root.rglob(f"*{suffix}")
+        ),
+        key=lambda path: path.stat().st_size,
+    )
+    peak = 0
+    for target, reader in (
+        (py_files[-1] if py_files else None, lambda data, _p: scan_walk._python_facts(data, frozenset())),
+        (js_files[-1] if js_files else None, lambda data, p: scan_walk._script_facts(data, p)),
+    ):
+        if target is None:
+            continue
+        tracemalloc.start()
+        try:
+            base = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            reader(target.read_bytes(), target.relative_to(root).as_posix())
+            peak = max(peak, tracemalloc.get_traced_memory()[1] - base)
+        finally:
+            tracemalloc.stop()
+    return peak
 
 
 def _hazard_peak(root: Path) -> int:
@@ -4372,3 +4446,257 @@ def test_a_script_without_a_process_env_alias_reads_no_alias(tmp_path: Path) -> 
 
     assert described is not None
     assert {name for name, *_ in described.env_reads} == {"REGION"}
+
+
+def test_js_projects_monorepo_isolation_and_package_json_evidence(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "apps/alpha/package.json": json.dumps({"name": "alpha", "main": "src/main.ts"}),
+            "apps/alpha/.env.example": "ALPHA_KEY=\n",
+            "apps/alpha/src/main.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "const key = process.env.ALPHA_KEY;\n"
+                "export const g = new StateGraph<any>(schema);\n"
+            ),
+            "apps/beta/package.json": json.dumps({"name": "beta", "main": "src/main.ts"}),
+            "apps/beta/.env.example": "BETA_KEY=\n",
+            "apps/beta/src/main.ts": (
+                "import { AgentExecutor } from 'langchain/agents';\n"
+                "const key = process.env.BETA_KEY;\n"
+                "export const e = new AgentExecutor({ agent, tools: [] });\n"
+            ),
+        },
+    )
+
+    result = _walk(tmp_path)
+    by_entry = {agent.entry: agent for agent in result.agents}
+    assert sorted(by_entry) == ["apps/alpha/src/main.ts", "apps/beta/src/main.ts"]
+
+    alpha = by_entry["apps/alpha/src/main.ts"]
+    beta = by_entry["apps/beta/src/main.ts"]
+    assert alpha.subfolder == "apps/alpha"
+    assert beta.subfolder == "apps/beta"
+    assert alpha.env_names == ("ALPHA_KEY",)
+    assert beta.env_names == ("BETA_KEY",)
+    assert ("project package.json", "apps/alpha/package.json", 0) in alpha.evidence
+    assert ("project package.json", "apps/beta/package.json", 0) in beta.evidence
+
+
+def test_js_single_top_coordinator_prefers_package_entry_without_colliding_with_index(
+    tmp_path: Path,
+) -> None:
+    # 1. Both src/main.ts and src/index.ts import src/graph.ts -> only src/main.ts wins.
+    one = tmp_path / "one"
+    _write(
+        one,
+        {
+            "package.json": json.dumps({"main": "dist/main.js"}),
+            "src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "src/main.ts": "import { g } from './graph.js';\nexport const run = () => g;\n",
+            "src/index.ts": "export { g } from './graph.js';\n",
+        },
+    )
+    res_one = _walk(one)
+    assert [(a.entry, a.subfolder, a.builds) for a in res_one.agents] == [
+        ("src/main.ts", "", ("langgraph",))
+    ]
+
+    # 2. src/main.ts directly builds StateGraph and barrel src/index.ts re-exports it -> src/main.ts stays.
+    two = tmp_path / "two"
+    _write(
+        two,
+        {
+            "package.json": json.dumps({"main": "dist/main.js"}),
+            "src/main.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "src/index.ts": "export * from './main.js';\n",
+        },
+    )
+    res_two = _walk(two)
+    assert [(a.entry, a.subfolder, a.builds) for a in res_two.agents] == [
+        ("src/main.ts", "", ("langgraph",))
+    ]
+
+
+def test_js_cross_file_env_layers_and_security_invariants(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps({"main": "dist/main.js"}),
+            ".env.example": (
+                "AGENTCC_MODEL=gpt-4o-mini\n"
+                "AGENTCC_API_KEY=\n"
+                "AGENTCC_BASE_URL=\n"
+                "VOUCHED_CUSTOM_FLAG=1\n"
+                "UNUSED_TEMPLATE_ONLY=never_read\n"
+                "FI_API_KEY=reserved\n"
+                'PEM_BLOB="-----BEGIN '
+                'PRIVATE KEY-----\n'
+                'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk=\n'
+                '-----END '
+                'PRIVATE KEY-----"\n'
+            ),
+            "src/main.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { loadConfig, loadShorthand, loadDestructured } from './config.js';\n"
+                "import { run } from './worker_a.js';\n"
+                "const env = process.env;\n"
+                "loadConfig(process.env);\n"
+                "loadShorthand({ env });\n"
+                "loadDestructured(process.env);\n"
+                "run(process.env);\n"
+                "const pi = Math.PI;\n"
+                "const keys = Object.KEYS;\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "src/config.ts": (
+                "export function loadConfig(src: Record<string, string | undefined>) {\n"
+                "  const model = src.AGENTCC_MODEL?.trim() || 'gpt-4o-mini';\n"
+                "  if (!src.AGENTCC_API_KEY) throw new Error('missing');\n"
+                "  const base = src.AGENTCC_BASE_URL ?? '';\n"
+                "  const ignored = src.FI_API_KEY || src.NODE_OPTIONS || src.HARNESS_WEBHOOK_URL;\n"
+                "  return { model, base, ignored };\n"
+                "}\n"
+                "export function loadShorthand({ env }: { env: Record<string, string> }) {\n"
+                "  return env.SHORTHAND_TOKEN;\n"
+                "}\n"
+                "export const loadDestructured = ({ DESTRUCTURED_OPT = '1', DESTRUCTURED_KEY }: any) =>\n"
+                "  DESTRUCTURED_OPT + DESTRUCTURED_KEY;\n"
+                "export function vouchReader(bag: any) {\n"
+                "  return bag.VOUCHED_CUSTOM_FLAG;\n"
+                "}\n"
+            ),
+            "src/worker_a.ts": "export function run(env: any) { return env.WORKER_A_KEY; }\n",
+            "src/worker_b.ts": "export function run(env: any) { return env.WORKER_B_KEY; }\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    names = set(agent.env_names)
+    assert {
+        "AGENTCC_API_KEY",
+        "AGENTCC_BASE_URL",
+        "AGENTCC_MODEL",
+        "DESTRUCTURED_KEY",
+        "DESTRUCTURED_OPT",
+        "SHORTHAND_TOKEN",
+        "VOUCHED_CUSTOM_FLAG",
+        "WORKER_A_KEY",
+    } <= names
+    # Generic-name collision guard: main.ts imports worker_a.ts, not worker_b.ts.
+    assert "WORKER_B_KEY" not in names
+    # Security & reserved invariants: unused template key, PEM, globals, reserved names never leak.
+    for forbidden in (
+        "UNUSED_TEMPLATE_ONLY",
+        "PEM_BLOB",
+        "PI",
+        "KEYS",
+        "FI_API_KEY",
+        "NODE_OPTIONS",
+        "HARNESS_WEBHOOK_URL",
+    ):
+        assert forbidden not in names
+    assert _kinds(agent)["AGENTCC_API_KEY"] == "required"
+    assert _kinds(agent)["AGENTCC_MODEL"] == "optional"
+    assert _kinds(agent)["DESTRUCTURED_OPT"] == "optional"
+
+
+def test_js_explicit_tools_win_over_fallback_and_skip_test_files(tmp_path: Path) -> None:
+    explicit_repo = tmp_path / "explicit"
+    _write(
+        explicit_repo,
+        {
+            "src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
+                "import { tools } from './tools.js';\n"
+                "const node = new ToolNode([a1, a2, a3, a4, a5, a6]);\n"
+                "export const g = new StateGraph<any>(s).addNode('tools', node);\n"
+            ),
+            "src/tools.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                + "".join(
+                    f"export const a{i} = tool(async () => 'ok', {{ name: 'tool_{i}' }});\n"
+                    for i in range(1, 7)
+                )
+            ),
+            "src/tools.test.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "const testOnly = tool(async () => 'ok', { name: 'test_only_tool' });\n"
+            ),
+            "src/__tests__/mock.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "const mockOnly = tool(async () => 'ok', { name: 'mock_only_tool' });\n"
+            ),
+        },
+    )
+    [agent] = _walk(explicit_repo).agents
+    assert agent.tools == 6
+
+    fallback_repo = tmp_path / "fallback"
+    _write(
+        fallback_repo,
+        {
+            "src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
+                "const node = new ToolNode([searchTool, scoreTool, emailTool]);\n"
+                "export const g = new StateGraph<any>(s).addNode('tools', node);\n"
+            ),
+        },
+    )
+    [fallback_agent] = _walk(fallback_repo).agents
+    assert fallback_agent.tools == 3
+
+
+def test_describe_entry_js_skips_tests_dist_minified_and_matches_walk_layers(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps({"name": "web", "main": "src/agent.ts"}),
+            ".env.example": "VOUCHED_KEY=\n",
+            "src/agent.ts": (
+                "import { load } from './cfg.js';\n"
+                "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
+                "load(process.env);\n"
+                "export const tn = new ToolNode([t1, t2]);\n"
+            ),
+            "src/cfg.ts": (
+                "export function load(env: Record<string, string>) { return env.PASSED_KEY; }\n"
+                "export const extra = (bag: any) => bag.VOUCHED_KEY;\n"
+            ),
+            "src/agent.test.ts": "const x = process.env.TEST_ONLY_ENV;\n",
+            "src/__tests__/helper.ts": "const x = process.env.TESTS_DIR_ENV;\n",
+            "dist/bundle.js": "const x = process.env.DIST_ONLY_ENV;\n",
+            "src/minified.js": "const x = process.env.MINIFIED_ENV; " + "a" * 70_000 + "\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "src/agent.ts", "", deadline=FOREVER)
+    assert described is not None
+    assert set(described.env_names) == {"PASSED_KEY", "VOUCHED_KEY"}
+    assert described.tools == 2
+
+
+def test_max_js_joined_cap_drops_excess_js_files_without_starving_python_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scan_walk, "_MAX_JS_JOINED", 3)
+    files = {
+        f"js/m{i:02}.ts": f"export const v{i} = process.env.JS_VAR_{i};\n"
+        for i in range(6)
+    }
+    files["py/agent.py"] = GRAPH
+    _write(tmp_path, files)
+
+    result = _walk(tmp_path)
+    assert result.stopped == ""
+    assert _entries(result) == ["py/agent.py"]

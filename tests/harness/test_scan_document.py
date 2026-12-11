@@ -171,7 +171,11 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "estimates",
     )
-    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names", "required_env_choices")
+    assert sd._OPTIONAL_AGENT_KEYS == (
+        "required_env_names",
+        "required_env_choices",
+        "instrumentation",
+    )
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
@@ -795,3 +799,43 @@ def test_bad_required_env_choices_are_refused(choices: Any, problem: str) -> Non
     )
 
     assert problem in wire_problems(document)
+
+
+@pytest.mark.parametrize(
+    ("instrumentation", "expected_present"),
+    [("traceai", True), ("opentelemetry", True), ("none", False)],
+)
+def test_instrumentation_wire_field_emitted_only_when_detected(
+    instrumentation: str, expected_present: bool
+) -> None:
+    row = Row(
+        _row("src/main.ts").candidate,
+        _framework("langgraph"),
+        True,
+        False,
+        instrumentation=instrumentation,
+    )
+    document, _, _ = _finish([row])
+    agent = document["agents"][0]
+    assert wire_problems(document) == []
+    if expected_present:
+        assert agent["instrumentation"] == instrumentation
+    else:
+        assert "instrumentation" not in agent
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "expected_problem"),
+    [
+        ("datadog", "agents[0].instrumentation.choice"),
+        ("other", "agents[0].instrumentation.choice"),
+        (123, "agents[0].instrumentation.choice"),
+        (None, "agents[0].instrumentation.null"),
+    ],
+)
+def test_bad_instrumentation_value_is_refused(
+    bad_value: Any, expected_problem: str
+) -> None:
+    document, _, _ = _finish([_row("src/main.ts")])
+    document["agents"][0]["instrumentation"] = bad_value
+    assert expected_problem in wire_problems(document)

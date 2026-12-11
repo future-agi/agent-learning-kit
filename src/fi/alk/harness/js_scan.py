@@ -1,0 +1,2153 @@
+"""Bounded linear-time TypeScript/JavaScript scanner for agent discovery and tracing.
+
+Reads JS/TS source without executing customer code, keeping every pass O(n) in file length
+with explicit token/work bounds. Shared by `framework_detection`, `scan_walk`, and
+`instrumentation_evidence`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+import re
+import stat
+from dataclasses import dataclass
+from typing import Any, Literal
+
+EnvKind = Literal["required", "optional", "unclear"]
+
+JS_SCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_JS_BUILT_FOLDERS = frozenset({"dist", "build", "static", "vendor", "node_modules"})
+_JS_BUILT_ENDINGS = (".min.js", ".d.ts", ".d.mts", ".d.cts")
+_JS_CONFIG_ENDINGS = tuple(".config" + suffix for suffix in JS_SCRIPT_SUFFIXES)
+
+_MAX_STR_LEN = 512
+_MAX_TEMPLATE_DEPTH = 64
+_MAX_GENERIC_TOKENS = 128
+_NAMES_PER_FILE = 200
+_PACKAGE_JSON_MAX_BYTES = 64 * 1024
+
+_UPPER_ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_CANDIDATE_UPPER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
+_KIND_RANK: dict[EnvKind, int] = {"optional": 0, "unclear": 1, "required": 2}
+
+_REGEX_PRECEDING_OPS = frozenset(
+    {
+        "(",
+        "[",
+        "{",
+        ",",
+        ";",
+        ":",
+        "=",
+        "!",
+        "?",
+        "??",
+        "||",
+        "&&",
+        "=>",
+        "+",
+        "-",
+        "*",
+        "/",
+        "%",
+        "&",
+        "|",
+        "^",
+        "~",
+        "<",
+        ">",
+        "<=",
+        ">=",
+        "==",
+        "!=",
+        "===",
+        "!==",
+        "...",
+        "${",
+    }
+)
+_REGEX_PRECEDING_KEYWORDS = frozenset(
+    {
+        "return",
+        "throw",
+        "case",
+        "in",
+        "of",
+        "typeof",
+        "void",
+        "delete",
+        "await",
+        "yield",
+        "new",
+        "else",
+        "do",
+        "export",
+        "default",
+    }
+)
+_TWO_CHAR_OPS = frozenset(
+    {"?.", "??", "||", "&&", "=>", "++", "--", "==", "!=", "<=", ">="}
+)
+_THREE_CHAR_OPS = frozenset({"...", "===", "!=="})
+
+_JS_BUILTIN_GLOBALS = frozenset(
+    {
+        "Array",
+        "BigInt",
+        "Boolean",
+        "Buffer",
+        "Date",
+        "Error",
+        "Function",
+        "HttpStatus",
+        "Intl",
+        "JSON",
+        "Map",
+        "Math",
+        "Number",
+        "Object",
+        "Promise",
+        "Proxy",
+        "Reflect",
+        "RegExp",
+        "Set",
+        "String",
+        "Symbol",
+        "URL",
+        "URLSearchParams",
+        "WeakMap",
+        "WeakSet",
+        "console",
+        "document",
+        "global",
+        "globalThis",
+        "process",
+        "window",
+    }
+)
+
+_API_KEY_PROPS = frozenset({"apiKey", "openAIApiKey", "anthropicApiKey", "api_key"})
+
+_TOOL_PACKAGES = frozenset(
+    {"@langchain/core/tools", "langchain/tools", "@langchain/core", "langchain"}
+)
+_TOOL_NODE_PACKAGES = frozenset(
+    {"@langchain/langgraph/prebuilt", "@langchain/langgraph"}
+)
+
+_JS_CLIENT_KEYS: dict[tuple[str, str], str] = {
+    ("@langchain/openai", "ChatOpenAI"): "OPENAI_API_KEY",
+    ("@langchain/openai", "OpenAI"): "OPENAI_API_KEY",
+    ("openai", "OpenAI"): "OPENAI_API_KEY",
+    ("@langchain/anthropic", "ChatAnthropic"): "ANTHROPIC_API_KEY",
+    ("@anthropic-ai/sdk", "Anthropic"): "ANTHROPIC_API_KEY",
+    ("@langchain/google-genai", "ChatGoogleGenerativeAI"): "GOOGLE_API_KEY",
+    ("@langchain/mistralai", "ChatMistralAI"): "MISTRAL_API_KEY",
+    ("@langchain/groq", "ChatGroq"): "GROQ_API_KEY",
+    ("@langchain/cohere", "ChatCohere"): "CO_API_KEY",
+}
+
+
+@dataclass(frozen=True)
+class _JsFrameworkRow:
+    framework: str
+    exact_packages: frozenset[str]
+    prefix_packages: tuple[str, ...]
+    builders: frozenset[str]
+    invokers: frozenset[str] = frozenset()
+
+
+_JS_FRAMEWORK_ROWS: tuple[_JsFrameworkRow, ...] = (
+    _JsFrameworkRow(
+        framework="deepagents",
+        exact_packages=frozenset({"deepagents"}),
+        prefix_packages=("deepagents/",),
+        builders=frozenset({"createDeepAgent"}),
+    ),
+    _JsFrameworkRow(
+        framework="langgraph",
+        exact_packages=frozenset({"@langchain/langgraph"}),
+        prefix_packages=("@langchain/langgraph/",),
+        builders=frozenset(
+            {
+                "StateGraph",
+                "MessageGraph",
+                "createReactAgent",
+                "entrypoint",
+                "createSupervisor",
+                "createSwarm",
+            }
+        ),
+    ),
+    _JsFrameworkRow(
+        framework="langchain",
+        exact_packages=frozenset({"langchain"}),
+        prefix_packages=("langchain/", "@langchain/"),
+        builders=frozenset(
+            {
+                "createAgent",
+                "createReactAgent",
+                "createToolCallingAgent",
+                "createOpenAIToolsAgent",
+                "createOpenAIFunctionsAgent",
+                "createStructuredChatAgent",
+                "AgentExecutor",
+                "initializeAgent",
+            }
+        ),
+    ),
+    _JsFrameworkRow(
+        framework="openai_agents",
+        exact_packages=frozenset({"@openai/agents"}),
+        prefix_packages=("@openai/agents/",),
+        builders=frozenset({"Agent", "RealtimeAgent"}),
+        invokers=frozenset({"run"}),
+    ),
+    _JsFrameworkRow(
+        framework="claude_agent_sdk",
+        exact_packages=frozenset(
+            {"@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"}
+        ),
+        prefix_packages=(
+            "@anthropic-ai/claude-agent-sdk/",
+            "@anthropic-ai/claude-code/",
+        ),
+        builders=frozenset({"query"}),
+    ),
+    _JsFrameworkRow(
+        framework="livekit",
+        exact_packages=frozenset({"@livekit/agents"}),
+        prefix_packages=("@livekit/agents/",),
+        builders=frozenset({"Agent", "AgentSession", "defineAgent", "cli"}),
+    ),
+    _JsFrameworkRow(
+        framework="google_adk",
+        exact_packages=frozenset({"@google/adk"}),
+        prefix_packages=("@google/adk/",),
+        builders=frozenset(
+            {
+                "Agent",
+                "LlmAgent",
+                "SequentialAgent",
+                "ParallelAgent",
+                "LoopAgent",
+                "BaseAgent",
+                "App",
+            }
+        ),
+        invokers=frozenset({"Runner", "InMemoryRunner"}),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class JsFileResult:
+    """Structured lexical facts extracted from one TypeScript/JavaScript file."""
+
+    builds: tuple[tuple[str, int], ...] = ()
+    invokes: tuple[tuple[str, int], ...] = ()
+    imports_found: tuple[tuple[str, int], ...] = ()
+    tools: tuple[str, ...] = ()
+    fallback_tools: tuple[str, ...] = ()
+    keys: tuple[str, ...] = ()
+    key_line: int = 0
+    local_imports: tuple[str, ...] = ()
+    env_reads: tuple[tuple[str, EnvKind, int], ...] = ()
+    env_call_sites: tuple[tuple[str, int | str], ...] = ()
+    env_param_reads: tuple[tuple[str, int | str, str, EnvKind, int], ...] = ()
+    candidate_prop_reads: tuple[tuple[str, EnvKind, int], ...] = ()
+    instrumentation_packages: tuple[str, ...] = ()
+
+
+def is_js_test_path(path: str) -> bool:
+    """Whether ``path`` is a JS/TS test file or sits inside ``__tests__/``."""
+    parts = path.replace("\\", "/").split("/")
+    if any(part == "__tests__" for part in parts[:-1]):
+        return True
+    lowered = parts[-1].lower()
+    if not lowered.endswith(JS_SCRIPT_SUFFIXES):
+        return False
+    return ".test." in lowered or ".spec." in lowered
+
+
+def is_js_built_or_config_path(path: str) -> bool:
+    """Whether ``path`` is built/vendored JS output, a `.d.ts` stub, or a tool config file."""
+    parts = path.replace("\\", "/").split("/")
+    name = parts[-1]
+    lowered = name.lower()
+    return (
+        any(part in _JS_BUILT_FOLDERS for part in parts[:-1])
+        or lowered.endswith(_JS_BUILT_ENDINGS)
+        or lowered.endswith(_JS_CONFIG_ENDINGS)
+    )
+
+
+def _match_framework_row(package: str) -> _JsFrameworkRow | None:
+    for row in _JS_FRAMEWORK_ROWS:
+        if package in row.exact_packages or any(
+            package.startswith(prefix) for prefix in row.prefix_packages
+        ):
+            return row
+    return None
+
+
+def _is_js_chat_model(package: str, symbol: str) -> bool:
+    if package == "@langchain/core" or package.startswith("@langchain/core/"):
+        return False
+    row = _match_framework_row(package)
+    if row is None or row.framework != "langchain":
+        return False
+    if symbol == "initChatModel":
+        return True
+    return symbol.startswith(("Chat", "AzureChat")) and not symbol.startswith(
+        ("ChatMessage", "ChatPrompt", "ChatGeneration", "ChatResult")
+    )
+
+
+def _is_id_start(ch: str) -> bool:
+    return ch.isalpha() or ch in ("_", "$")
+
+
+def _is_id_part(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _tokenize_js(text: str, work: Any | None = None) -> list[tuple[str, str, int]]:
+    """Bounded O(n) JS/TS tokenizer handling comments, strings, regexes, and `${...}` templates."""
+    tokens: list[tuple[str, str, int]] = []
+    n = len(text)
+    if work is not None:
+        work.charge(n)
+    i = 0
+    line = 1
+    prev_allows_regex = True
+    brace_depth = 0
+    template_depths: list[int] = []
+
+    def scan_template(
+        start_idx: int, start_line: int, resumed: bool
+    ) -> tuple[int, int]:
+        nonlocal prev_allows_regex, brace_depth
+        idx = start_idx
+        cur_line = start_line
+        buf: list[str] = []
+        keep = not resumed
+        while idx < n:
+            ch = text[idx]
+            if ch == "\\":
+                if idx + 1 < n:
+                    nxt = text[idx + 1]
+                    if nxt == "\n":
+                        cur_line += 1
+                    elif keep and len(buf) < _MAX_STR_LEN:
+                        buf.append(nxt)
+                    idx += 2
+                    continue
+                idx += 1
+                break
+            if ch == "`":
+                idx += 1
+                if not resumed:
+                    tokens.append(("STR", "".join(buf), start_line))
+                else:
+                    tokens.append(("TPL", "", cur_line))
+                prev_allows_regex = False
+                return idx, cur_line
+            if ch == "$" and idx + 1 < n and text[idx + 1] == "{":
+                idx += 2
+                tokens.append(("TPL", "", start_line))
+                tokens.append(("OP", "${", cur_line))
+                if len(template_depths) < _MAX_TEMPLATE_DEPTH:
+                    template_depths.append(brace_depth)
+                brace_depth += 1
+                prev_allows_regex = True
+                return idx, cur_line
+            if ch == "\n":
+                cur_line += 1
+            if keep and len(buf) < _MAX_STR_LEN:
+                buf.append(ch)
+            idx += 1
+        tokens.append(("TPL", "", start_line))
+        prev_allows_regex = False
+        return idx, cur_line
+
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t", "\r", "\f", "\v"):
+            i += 1
+            continue
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                nl = text.find("\n", i + 2)
+                if nl < 0:
+                    break
+                i = nl + 1
+                line += 1
+                continue
+            if nxt == "*":
+                end = text.find("*/", i + 2)
+                if end < 0:
+                    break
+                line += text.count("\n", i + 2, end)
+                i = end + 2
+                continue
+            if prev_allows_regex:
+                # Scan regex literal in O(k) without backtracking; bail to `/` on unescaped newline.
+                j = i + 1
+                in_class = False
+                closed = False
+                while j < n:
+                    rc = text[j]
+                    if rc == "\\":
+                        if j + 1 < n and text[j + 1] != "\n":
+                            j += 2
+                            continue
+                        break
+                    if rc == "\n":
+                        break
+                    if rc == "[":
+                        in_class = True
+                    elif rc == "]" and in_class:
+                        in_class = False
+                    elif rc == "/" and not in_class:
+                        j += 1
+                        while j < n and text[j].isalpha():
+                            j += 1
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    tokens.append(("REG", "", line))
+                    i = j
+                    prev_allows_regex = False
+                    continue
+        if ch in ("'", '"'):
+            quote = ch
+            start_line = line
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                sc = text[i]
+                if sc == "\\":
+                    if i + 1 < n:
+                        esc = text[i + 1]
+                        if esc == "\n":
+                            line += 1
+                        elif len(buf) < _MAX_STR_LEN:
+                            buf.append(esc)
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                if sc == quote:
+                    i += 1
+                    break
+                if sc == "\n":
+                    line += 1
+                    break
+                if len(buf) < _MAX_STR_LEN:
+                    buf.append(sc)
+                i += 1
+            tokens.append(("STR", "".join(buf), start_line))
+            prev_allows_regex = False
+            continue
+        if ch == "`":
+            i, line = scan_template(i + 1, line, resumed=False)
+            continue
+        if _is_id_start(ch):
+            start = i
+            i += 1
+            while i < n and _is_id_part(text[i]):
+                i += 1
+            word = text[start:i]
+            tokens.append(("ID", word, line))
+            prev_allows_regex = word in _REGEX_PRECEDING_KEYWORDS
+            continue
+        if ch.isdigit():
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in (".", "_")):
+                i += 1
+            tokens.append(("NUM", "", line))
+            prev_allows_regex = False
+            continue
+        if ch == "{":
+            brace_depth += 1
+            tokens.append(("OP", "{", line))
+            i += 1
+            prev_allows_regex = True
+            continue
+        if ch == "}":
+            brace_depth = max(brace_depth - 1, 0)
+            tokens.append(("OP", "}", line))
+            i += 1
+            if template_depths and brace_depth == template_depths[-1]:
+                template_depths.pop()
+                i, line = scan_template(i, line, resumed=True)
+            else:
+                prev_allows_regex = False
+            continue
+        three = text[i : i + 3]
+        if three in _THREE_CHAR_OPS:
+            tokens.append(("OP", three, line))
+            i += 3
+            prev_allows_regex = three in _REGEX_PRECEDING_OPS
+            continue
+        two = text[i : i + 2]
+        if two in _TWO_CHAR_OPS:
+            tokens.append(("OP", two, line))
+            i += 2
+            prev_allows_regex = two in _REGEX_PRECEDING_OPS
+            continue
+        tokens.append(("OP", ch, line))
+        i += 1
+        prev_allows_regex = ch in _REGEX_PRECEDING_OPS
+    return tokens
+
+
+def _skip_balanced(
+    tokens: list[tuple[str, str, int]], idx: int, open_ch: str, close_ch: str
+) -> int:
+    """Given ``tokens[idx]`` is ``open_ch``, return the index immediately after its matching ``close_ch``."""
+    n = len(tokens)
+    depth = 0
+    j = idx
+    while j < n:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val == open_ch or (open_ch == "{" and val == "${"):
+                depth += 1
+            elif val == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+        j += 1
+    return n
+
+
+def _skip_generic(tokens: list[tuple[str, str, int]], idx: int) -> int:
+    """Skip balanced TS generic type arguments ``<...>`` if immediately followed by ``(``."""
+    n = len(tokens)
+    if idx >= n or tokens[idx][:2] != ("OP", "<"):
+        return idx
+    depth = 0
+    j = idx
+    limit = min(n, idx + _MAX_GENERIC_TOKENS)
+    while j < limit:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val == ";":
+                return idx
+            if val == "<":
+                depth += 1
+            elif val == ">":
+                depth -= 1
+                if depth == 0:
+                    nxt = j + 1
+                    if nxt < n and tokens[nxt][:2] == ("OP", "("):
+                        return nxt
+                    return idx
+        j += 1
+    return idx
+
+
+def _split_top_level_args(
+    tokens: list[tuple[str, str, int]], open_paren: int, close_paren: int
+) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` index slices of comma-separated arguments inside ``(...)``."""
+    args: list[tuple[int, int]] = []
+    start = open_paren + 1
+    depth = 0
+    j = start
+    while j < close_paren:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                depth += 1
+            elif val in (")", "]", "}"):
+                depth = max(depth - 1, 0)
+            elif val == "," and depth == 0:
+                if start < j:
+                    args.append((start, j))
+                start = j + 1
+        j += 1
+    if start < close_paren:
+        args.append((start, close_paren))
+    return args
+
+
+def _object_literal_str_prop(
+    tokens: list[tuple[str, str, int]], start: int, end: int, wanted: str
+) -> str | None:
+    """Top-level ``wanted: "str"`` property in an object literal slice ``[start, end)``."""
+    if start >= end or tokens[start][:2] != ("OP", "{"):
+        return None
+    j = start + 1
+    depth = 1
+    while j < end and depth > 0:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                depth += 1
+            elif val in (")", "]", "}"):
+                depth -= 1
+        elif depth == 1 and kind in ("ID", "STR") and val == wanted:
+            if (
+                j + 2 < end
+                and tokens[j + 1][:2] == ("OP", ":")
+                and tokens[j + 2][0] == "STR"
+            ):
+                return tokens[j + 2][1]
+        j += 1
+    return None
+
+
+def _object_literal_has_any_prop(
+    tokens: list[tuple[str, str, int]], start: int, end: int, names: frozenset[str]
+) -> bool:
+    if start >= end or tokens[start][:2] != ("OP", "{"):
+        return False
+    j = start + 1
+    depth = 1
+    while j < end and depth > 0:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                depth += 1
+            elif val in (")", "]", "}"):
+                depth -= 1
+            elif depth == 1 and val == "...":
+                return True
+        elif depth == 1 and kind in ("ID", "STR") and val in names:
+            prev_op = tokens[j - 1][1] if j > start and tokens[j - 1][0] == "OP" else ""
+            nxt_op = (
+                tokens[j + 1][1] if j + 1 < end and tokens[j + 1][0] == "OP" else ""
+            )
+            if prev_op in ("{", ",") and nxt_op in (":", ",", "}"):
+                return True
+        j += 1
+    return False
+
+
+def _array_literal_idents(
+    tokens: list[tuple[str, str, int]], start: int, end: int
+) -> list[str]:
+    if start >= end or tokens[start][:2] != ("OP", "["):
+        return []
+    found: list[str] = []
+    j = start + 1
+    depth = 1
+    elem_start = j
+    while j < end and depth > 0:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                depth += 1
+            elif val in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    _take_tool_ident(tokens, elem_start, j, found)
+                    break
+            elif val == "," and depth == 1:
+                _take_tool_ident(tokens, elem_start, j, found)
+                elem_start = j + 1
+        j += 1
+    return found
+
+
+def _take_tool_ident(
+    tokens: list[tuple[str, str, int]], start: int, end: int, out: list[str]
+) -> None:
+    if start >= end or len(out) >= _NAMES_PER_FILE:
+        return
+    if tokens[start][:2] == ("OP", "..."):
+        return
+    # Collect identifier or dotted chain (`tools.search` -> `search`).
+    last_id: str | None = None
+    j = start
+    while j < end:
+        kind, val, _ = tokens[j]
+        if kind == "ID":
+            last_id = val
+            j += 1
+            if j < end and tokens[j][:2] == ("OP", "."):
+                j += 1
+                continue
+            break
+        return
+    if last_id and j == end:
+        out.append(last_id)
+
+
+def _keep_read(
+    reads: dict[str, tuple[EnvKind, int]], name: str, kind: EnvKind, line: int
+) -> None:
+    held = reads.get(name)
+    if held is None:
+        if len(reads) < _NAMES_PER_FILE:
+            reads[name] = (kind, line)
+    elif _KIND_RANK[kind] > _KIND_RANK[held[0]]:
+        reads[name] = (kind, line)
+
+
+def _env_read_kind(tokens: list[tuple[str, str, int]], start: int, end: int) -> EnvKind:
+    """Classify an env read spanning ``tokens[start:end]`` as required, optional, or unclear."""
+    n = len(tokens)
+    negated = start > 0 and tokens[start - 1][:2] == ("OP", "!")
+    if negated:
+        # Check enclosing `if (...) { throw / process.exit(`
+        j = start - 2
+        depth = 0
+        if_open = -1
+        for _ in range(64):
+            if j < 0:
+                break
+            k, v, _ = tokens[j]
+            if k == "OP":
+                if v in (")", "]", "}"):
+                    depth += 1
+                elif v in ("(", "[", "{"):
+                    if depth == 0 and v == "(":
+                        if j > 0 and tokens[j - 1][:2] == ("ID", "if"):
+                            if_open = j
+                        break
+                    depth = max(depth - 1, 0)
+                elif v == ";" and depth == 0:
+                    break
+            j -= 1
+        if if_open >= 0:
+            after_cond = _skip_balanced(tokens, if_open, "(", ")")
+            body_idx = after_cond
+            if body_idx < n and tokens[body_idx][:2] == ("OP", "{"):
+                body_idx += 1
+            if body_idx < n:
+                if tokens[body_idx][:2] == ("ID", "throw"):
+                    return "required"
+                if (
+                    body_idx + 3 < n
+                    and tokens[body_idx][:2] == ("ID", "process")
+                    and tokens[body_idx + 1][:2] == ("OP", ".")
+                    and tokens[body_idx + 2][:2] == ("ID", "exit")
+                    and tokens[body_idx + 3][:2] == ("OP", "(")
+                ):
+                    return "required"
+        return "unclear"
+    check = end
+    # Look past zero-arg chained cleanups such as `?.trim()` before checking `??` / `||`.
+    while (
+        check + 3 < n
+        and tokens[check][:2] in (("OP", "."), ("OP", "?."))
+        and tokens[check + 1][0] == "ID"
+        and tokens[check + 2][:2] == ("OP", "(")
+        and tokens[check + 3][:2] == ("OP", ")")
+    ):
+        check += 4
+    if check < n and tokens[check][0] == "OP" and tokens[check][1] in ("??", "||"):
+        return "optional"
+    if end < n and tokens[end][:2] == ("OP", "!"):
+        return "required"
+    return "unclear"
+
+
+def _is_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
+    if idx + 2 >= len(tokens):
+        return False
+    if (
+        tokens[idx][:2] != ("ID", "process")
+        or tokens[idx + 1][:2] != ("OP", ".")
+        or tokens[idx + 2][:2] != ("ID", "env")
+    ):
+        return False
+    if idx > 0 and tokens[idx - 1][:2] in (("OP", "."), ("OP", "?.")):
+        return False
+    return True
+
+
+def _is_bare_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
+    if not _is_process_env(tokens, idx):
+        return False
+    after = idx + 3
+    if after < len(tokens) and tokens[after][:2] in (
+        ("OP", "."),
+        ("OP", "?."),
+        ("OP", "["),
+    ):
+        return False
+    return True
+
+
+def _parse_destructure_keys(
+    tokens: list[tuple[str, str, int]], open_brace: int, close_brace: int
+) -> list[tuple[str, str, bool, int]]:
+    """Return ``(prop_name, local_name, has_default, line)`` for top-level keys in ``{ ... }``."""
+    items: list[tuple[str, str, bool, int]] = []
+    j = open_brace + 1
+    depth = 0
+    while j < close_brace:
+        kind, val, ln = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                depth += 1
+            elif val in (")", "]", "}"):
+                depth = max(depth - 1, 0)
+            j += 1
+            continue
+        if depth == 0 and kind in ("ID", "STR"):
+            if j > open_brace + 1 and tokens[j - 1][:2] == ("OP", "..."):
+                j += 1
+                continue
+            prop = val
+            local = val
+            has_default = False
+            k = j + 1
+            if k < close_brace and tokens[k][:2] == ("OP", ":"):
+                k += 1
+                if k < close_brace and tokens[k][0] == "ID":
+                    local = tokens[k][1]
+                    k += 1
+            # Advance to top-level `,` or end, noticing `=` default.
+            sub_depth = 0
+            while k < close_brace:
+                tk, tv, _ = tokens[k]
+                if tk == "OP":
+                    if tv in ("(", "[", "{", "${"):
+                        sub_depth += 1
+                    elif tv in (")", "]", "}"):
+                        sub_depth = max(sub_depth - 1, 0)
+                    elif tv == "=" and sub_depth == 0:
+                        has_default = True
+                    elif tv == "," and sub_depth == 0:
+                        k += 1
+                        break
+                k += 1
+            items.append((prop, local, has_default, ln))
+            j = k
+            continue
+        j += 1
+    return items
+
+
+def _read_prop_or_subscript(
+    tokens: list[tuple[str, str, int]], idx: int, *, require_upper: bool
+) -> tuple[str, int, int] | None:
+    """Given ``tokens[idx]`` is an object identifier, read ``.KEY`` / ``?.KEY`` / ``["KEY"]``.
+
+    Returns ``(name, end_idx, line)`` or ``None``.
+    """
+    n = len(tokens)
+    if idx + 2 >= n:
+        return None
+    op = tokens[idx + 1]
+    if op[:2] in (("OP", "."), ("OP", "?.")):
+        prop = tokens[idx + 2]
+        if prop[0] == "ID":
+            if not require_upper or _UPPER_ENV_RE.fullmatch(prop[1]):
+                return prop[1], idx + 3, prop[2]
+        if (
+            op[:2] == ("OP", "?.")
+            and prop[:2] == ("OP", "[")
+            and idx + 4 < n
+            and tokens[idx + 3][0] == "STR"
+            and tokens[idx + 4][:2] == ("OP", "]")
+        ):
+            name = tokens[idx + 3][1]
+            if not require_upper or _UPPER_ENV_RE.fullmatch(name):
+                return name, idx + 5, tokens[idx + 3][2]
+        return None
+    if op[:2] == ("OP", "["):
+        if (
+            idx + 3 < n
+            and tokens[idx + 2][0] == "STR"
+            and tokens[idx + 3][:2] == ("OP", "]")
+        ):
+            name = tokens[idx + 2][1]
+            if not require_upper or _UPPER_ENV_RE.fullmatch(name):
+                return name, idx + 4, tokens[idx + 2][2]
+    return None
+
+
+def _assigned_var_before(
+    tokens: list[tuple[str, str, int]], call_idx: int
+) -> str | None:
+    """If ``call_idx`` sits on the RHS of ``[export] [const|let|var] NAME [: Type] = [new] <call>``."""
+    j = call_idx - 1
+    if j >= 0 and tokens[j][:2] == ("ID", "new"):
+        j -= 1
+    if j >= 0 and tokens[j][:2] == ("ID", "await"):
+        j -= 1
+    if j < 1 or tokens[j][:2] != ("OP", "="):
+        return None
+    j -= 1
+    # Walk back past optional TS type annotation `: Type<...>`
+    depth = 0
+    cand = j
+    for _ in range(64):
+        if cand < 0:
+            return None
+        k, v, _ = tokens[cand]
+        if k == "OP":
+            if v in (")", "]", "}", ">"):
+                depth += 1
+            elif v in ("(", "[", "{", "<"):
+                depth = max(depth - 1, 0)
+            elif v == ":" and depth == 0:
+                cand -= 1
+                if cand >= 0 and tokens[cand][0] == "ID":
+                    return tokens[cand][1]
+                return None
+            elif v in (";", ",", "{", "}") and depth == 0:
+                break
+        elif depth == 0 and k == "ID" and cand == j:
+            return v
+        cand -= 1
+    return None
+
+
+def _is_env_type_after_colon(
+    tokens: list[tuple[str, str, int]], colon_idx: int
+) -> bool:
+    """Whether ``: NodeJS.ProcessEnv`` follows ``colon_idx``."""
+    n = len(tokens)
+    if (
+        colon_idx + 3 < n
+        and tokens[colon_idx + 1][:2] == ("ID", "NodeJS")
+        and tokens[colon_idx + 2][:2] == ("OP", ".")
+        and tokens[colon_idx + 3][:2] == ("ID", "ProcessEnv")
+    ):
+        return True
+    if colon_idx + 1 < n and tokens[colon_idx + 1][:2] == ("ID", "ProcessEnv"):
+        return True
+    return False
+
+
+def _collect_imports(
+    tokens: list[tuple[str, str, int]],
+) -> tuple[
+    dict[str, tuple[str, str]],
+    dict[str, str],
+    dict[str, str],
+    list[tuple[str, int]],
+    list[str],
+]:
+    """Extract named/namespace/default aliases, all package specs, and relative local imports."""
+    named_aliases: dict[str, tuple[str, str]] = {}
+    namespace_aliases: dict[str, str] = {}
+    default_aliases: dict[str, str] = {}
+    package_imports: list[tuple[str, int]] = []
+    local_imports: list[str] = []
+    seen_local: set[str] = set()
+    n = len(tokens)
+
+    def record_spec(spec: str, line: int) -> None:
+        if not spec:
+            return
+        if spec.startswith(("./", "../")) or spec in (".", ".."):
+            if spec not in seen_local and len(local_imports) < _NAMES_PER_FILE:
+                seen_local.add(spec)
+                local_imports.append(spec)
+        else:
+            if len(package_imports) < _NAMES_PER_FILE * 2:
+                package_imports.append((spec, line))
+
+    def bind_destructure(open_b: int, close_b: int, spec: str) -> None:
+        for prop, local, _, _ in _parse_destructure_keys(tokens, open_b, close_b):
+            named_aliases[local] = (spec, prop)
+
+    i = 0
+    while i < n:
+        kind, val, line = tokens[i]
+        # Static ES `import ... from "spec"` or `import "spec"` or dynamic `import("spec")`
+        if kind == "ID" and val == "import":
+            if i > 0 and tokens[i - 1][:2] in (("OP", "."), ("OP", "?.")):
+                i += 1
+                continue
+            # Dynamic `import("spec")`
+            if i + 2 < n and tokens[i + 1][:2] == ("OP", "("):
+                if tokens[i + 2][0] == "STR":
+                    record_spec(tokens[i + 2][1], tokens[i + 2][2])
+                i += 2
+                continue
+            # Skip `import type ...`
+            if i + 1 < n and tokens[i + 1][:2] == ("ID", "type"):
+                nxt_after_type = tokens[i + 2][:2] if i + 2 < n else ("", "")
+                if nxt_after_type != ("ID", "from") and nxt_after_type != ("OP", ","):
+                    i += 2
+                    continue
+            # Side-effect `import "spec"`
+            if i + 1 < n and tokens[i + 1][0] == "STR":
+                record_spec(tokens[i + 1][1], tokens[i + 1][2])
+                i += 2
+                continue
+            # Find `from "spec"` in this import statement.
+            j = i + 1
+            brace_open = -1
+            brace_close = -1
+            ns_name: str | None = None
+            def_name: str | None = None
+            spec: str | None = None
+            spec_line = line
+            while j < n:
+                tk, tv, tl = tokens[j]
+                if tk == "OP" and tv == ";":
+                    break
+                if (
+                    tk == "ID"
+                    and tv == "from"
+                    and j + 1 < n
+                    and tokens[j + 1][0] == "STR"
+                ):
+                    spec = tokens[j + 1][1]
+                    spec_line = tokens[j + 1][2]
+                    j += 2
+                    break
+                if tk == "OP" and tv == "{":
+                    brace_open = j
+                    brace_close = _skip_balanced(tokens, j, "{", "}") - 1
+                    j = brace_close + 1
+                    continue
+                if (
+                    tk == "OP"
+                    and tv == "*"
+                    and j + 2 < n
+                    and tokens[j + 1][:2] == ("ID", "as")
+                    and tokens[j + 2][0] == "ID"
+                ):
+                    ns_name = tokens[j + 2][1]
+                    j += 3
+                    continue
+                if tk == "ID" and j == i + 1:
+                    def_name = tv
+                j += 1
+            if spec is not None:
+                record_spec(spec, spec_line)
+                if ns_name:
+                    namespace_aliases[ns_name] = spec
+                if def_name:
+                    default_aliases[def_name] = spec
+                if brace_open >= 0 and brace_close > brace_open:
+                    k = brace_open + 1
+                    while k < brace_close:
+                        if (
+                            tokens[k][:2] == ("ID", "type")
+                            and k + 1 < brace_close
+                            and tokens[k + 1][0] == "ID"
+                        ):
+                            # Skip `type Foo [as Bar]` inside `{ ... }`
+                            k += 2
+                            if k + 1 < brace_close and tokens[k][:2] == ("ID", "as"):
+                                k += 2
+                            if k < brace_close and tokens[k][:2] == ("OP", ","):
+                                k += 1
+                            continue
+                        if tokens[k][0] == "ID":
+                            orig = tokens[k][1]
+                            alias = orig
+                            k += 1
+                            if (
+                                k + 1 < brace_close
+                                and tokens[k][:2] == ("ID", "as")
+                                and tokens[k + 1][0] == "ID"
+                            ):
+                                alias = tokens[k + 1][1]
+                                k += 2
+                            named_aliases[alias] = (spec, orig)
+                            if k < brace_close and tokens[k][:2] == ("OP", ","):
+                                k += 1
+                            continue
+                        k += 1
+            i = j
+            continue
+
+        # Re-exports: `export { ... } from "spec"` / `export * from "spec"`
+        if kind == "ID" and val == "export":
+            if i + 1 < n and tokens[i + 1][:2] == ("ID", "type"):
+                i += 2
+                continue
+            j = i + 1
+            if j < n and tokens[j][:2] == ("OP", "*"):
+                j += 1
+                if j + 1 < n and tokens[j][:2] == ("ID", "as"):
+                    j += 2
+                if (
+                    j + 1 < n
+                    and tokens[j][:2] == ("ID", "from")
+                    and tokens[j + 1][0] == "STR"
+                ):
+                    record_spec(tokens[j + 1][1], tokens[j + 1][2])
+                    i = j + 2
+                    continue
+            elif j < n and tokens[j][:2] == ("OP", "{"):
+                after_b = _skip_balanced(tokens, j, "{", "}")
+                if (
+                    after_b + 1 < n
+                    and tokens[after_b][:2] == ("ID", "from")
+                    and tokens[after_b + 1][0] == "STR"
+                ):
+                    record_spec(tokens[after_b + 1][1], tokens[after_b + 1][2])
+                    i = after_b + 2
+                    continue
+
+        # CommonJS `require("spec")` and `const { X } = await import("spec")` / `require("spec")`
+        if kind == "ID" and val == "require":
+            if (
+                (i == 0 or tokens[i - 1][:2] not in (("OP", "."), ("OP", "?.")))
+                and i + 3 < n
+                and tokens[i + 1][:2] == ("OP", "(")
+                and tokens[i + 2][0] == "STR"
+                and tokens[i + 3][:2] == ("OP", ")")
+            ):
+                spec = tokens[i + 2][1]
+                record_spec(spec, tokens[i + 2][2])
+                # Bind LHS `{ a, b: c } = require(...)` or `ns = require(...)`
+                eq_idx = i - 1
+                if eq_idx >= 1 and tokens[eq_idx][:2] == ("OP", "="):
+                    if tokens[eq_idx - 1][:2] == ("OP", "}"):
+                        # Find matching `{`
+                        b_close = eq_idx - 1
+                        b_depth = 0
+                        b_open = -1
+                        for k in range(b_close, max(-1, b_close - 256), -1):
+                            if tokens[k][:2] == ("OP", "}"):
+                                b_depth += 1
+                            elif tokens[k][:2] == ("OP", "{"):
+                                b_depth -= 1
+                                if b_depth == 0:
+                                    b_open = k
+                                    break
+                        if b_open >= 0:
+                            bind_destructure(b_open, b_close, spec)
+                    elif tokens[eq_idx - 1][0] == "ID":
+                        namespace_aliases[tokens[eq_idx - 1][1]] = spec
+                        default_aliases[tokens[eq_idx - 1][1]] = spec
+                i += 4
+                continue
+
+        # Destructured dynamic `const { X } = await import("spec")` or `const ns = await import("spec")`
+        if (
+            kind == "OP"
+            and val == "="
+            and i + 4 < n
+            and tokens[i + 1][:2] == ("ID", "await")
+            and tokens[i + 2][:2] == ("ID", "import")
+            and tokens[i + 3][:2] == ("OP", "(")
+            and tokens[i + 4][0] == "STR"
+        ):
+            spec = tokens[i + 4][1]
+            if i >= 1 and tokens[i - 1][:2] == ("OP", "}"):
+                b_close = i - 1
+                b_depth = 0
+                b_open = -1
+                for k in range(b_close, max(-1, b_close - 256), -1):
+                    if tokens[k][:2] == ("OP", "}"):
+                        b_depth += 1
+                    elif tokens[k][:2] == ("OP", "{"):
+                        b_depth -= 1
+                        if b_depth == 0:
+                            b_open = k
+                            break
+                if b_open >= 0:
+                    bind_destructure(b_open, b_close, spec)
+            elif i >= 1 and tokens[i - 1][0] == "ID":
+                namespace_aliases[tokens[i - 1][1]] = spec
+                default_aliases[tokens[i - 1][1]] = spec
+
+        i += 1
+
+    return (
+        named_aliases,
+        namespace_aliases,
+        default_aliases,
+        package_imports,
+        local_imports,
+    )
+
+
+def _collect_env_aliases(tokens: list[tuple[str, str, int]]) -> set[str]:
+    """Identifiers bound to ``process.env`` (with TS types/fallbacks) or typed ``NodeJS.ProcessEnv``."""
+    aliases: set[str] = set()
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val, _ = tokens[i]
+        # Pattern 1: `ident [: Type] = [expr ??| ||] process.env`
+        if kind == "ID" and val != "process":
+            prev_op = tokens[i - 1][:2] if i > 0 else ("", "")
+            if prev_op not in (("OP", "."), ("OP", "?.")):
+                j = i + 1
+                # Optional `?` for TS optional param `env?: NodeJS.ProcessEnv`
+                if j < n and tokens[j][:2] == ("OP", "?"):
+                    j += 1
+                # Optional TS type annotation `: ...`
+                if j < n and tokens[j][:2] == ("OP", ":"):
+                    if _is_env_type_after_colon(tokens, j):
+                        aliases.add(val)
+                    # Skip type annotation up to `=`, `,`, `)`, `;`, `{`
+                    t_depth = 0
+                    j += 1
+                    while j < n:
+                        tk, tv, _ = tokens[j]
+                        if tk == "OP":
+                            if tv in ("(", "[", "{", "<"):
+                                t_depth += 1
+                            elif tv in (")", "]", "}", ">"):
+                                if t_depth == 0:
+                                    break
+                                t_depth -= 1
+                            elif tv in ("=", ",", ";") and t_depth == 0:
+                                break
+                        j += 1
+                if j < n and tokens[j][:2] == ("OP", "="):
+                    rhs = j + 1
+                    if _is_bare_process_env(tokens, rhs):
+                        aliases.add(val)
+                    else:
+                        # Check fallback `= expr ?? process.env` / `= expr || process.env`
+                        # within same simple expression (max 24 tokens).
+                        sub_depth = 0
+                        for k in range(rhs, min(n, rhs + 24)):
+                            tk, tv, _ = tokens[k]
+                            if tk == "OP":
+                                if tv in ("(", "[", "{"):
+                                    sub_depth += 1
+                                elif tv in (")", "]", "}"):
+                                    if sub_depth == 0:
+                                        break
+                                    sub_depth -= 1
+                                elif tv in (";", ",") and sub_depth == 0:
+                                    break
+                                elif tv in ("??", "||") and sub_depth == 0:
+                                    if _is_bare_process_env(tokens, k + 1):
+                                        aliases.add(val)
+                                        break
+        i += 1
+    aliases.discard("process")
+    return aliases
+
+
+def _parse_function_params(
+    tokens: list[tuple[str, str, int]], open_paren: int, close_paren: int
+) -> tuple[dict[str, int], dict[str, str], list[tuple[str, int, EnvKind, int]]]:
+    """Parse JS/TS function parameters inside ``(...)``.
+
+    Returns:
+      - ``pos_params``: ``{local_param_name: positional_index}``
+      - ``obj_prop_params``: ``{local_name: object_prop_name}`` for ``({ env })`` / ``({ env: e })``
+      - ``direct_upper_params``: ``[(UPPER_NAME, pos_index, kind, line)]`` for ``({ AGENTCC_MODEL = "x" })``
+    """
+    pos_params: dict[str, int] = {}
+    obj_prop_params: dict[str, str] = {}
+    direct_upper_params: list[tuple[str, int, EnvKind, int]] = []
+    args = _split_top_level_args(tokens, open_paren, close_paren)
+    for idx, (a_start, a_end) in enumerate(args):
+        p = a_start
+        while p < a_end and tokens[p][:2] in (
+            ("ID", "public"),
+            ("ID", "private"),
+            ("ID", "protected"),
+            ("ID", "readonly"),
+            ("OP", "..."),
+        ):
+            p += 1
+        if p >= a_end:
+            continue
+        if tokens[p][0] == "ID":
+            pos_params[tokens[p][1]] = idx
+        elif tokens[p][:2] == ("OP", "{"):
+            b_end = _skip_balanced(tokens, p, "{", "}") - 1
+            if b_end < a_end:
+                for prop, local, has_default, ln in _parse_destructure_keys(
+                    tokens, p, b_end
+                ):
+                    if _CANDIDATE_UPPER_RE.fullmatch(prop):
+                        direct_upper_params.append(
+                            (prop, idx, "optional" if has_default else "unclear", ln)
+                        )
+                    else:
+                        obj_prop_params[local] = prop
+    return pos_params, obj_prop_params, direct_upper_params
+
+
+def _scan_function_scopes(
+    tokens: list[tuple[str, str, int]],
+    aliases: set[str],
+    param_reads_out: list[tuple[str, int | str, str, EnvKind, int]],
+    candidate_props: dict[str, tuple[EnvKind, int]],
+) -> None:
+    """Extract parameter env reads for named functions, arrow functions, and methods."""
+    n = len(tokens)
+    seen_entries: dict[tuple[str, int | str, str], int] = {}
+
+    def record_param_read(
+        fn_name: str, slot: int | str, env_name: str, kind: EnvKind, line: int
+    ) -> None:
+        key = (fn_name, slot, env_name)
+        existing_idx = seen_entries.get(key)
+        if existing_idx is None:
+            if len(param_reads_out) < _NAMES_PER_FILE:
+                seen_entries[key] = len(param_reads_out)
+                param_reads_out.append((fn_name, slot, env_name, kind, line))
+        elif _KIND_RANK[kind] > _KIND_RANK[param_reads_out[existing_idx][3]]:
+            param_reads_out[existing_idx] = (fn_name, slot, env_name, kind, line)
+
+    def scan_body(
+        fn_name: str,
+        pos_params: dict[str, int],
+        obj_prop_params: dict[str, str],
+        body_start: int,
+        body_end: int,
+    ) -> None:
+        if not pos_params and not obj_prop_params:
+            return
+        k = body_start
+        while k < body_end:
+            tk, tv, _ = tokens[k]
+            # Property/subscript read on param: `env.AGENTCC_MODEL` or `env["AGENTCC_MODEL"]`
+            if (
+                tk == "ID"
+                and (tv in pos_params or tv in obj_prop_params)
+                and tv not in aliases
+            ):
+                if k == body_start or tokens[k - 1][:2] not in (
+                    ("OP", "."),
+                    ("OP", "?."),
+                ):
+                    prop = _read_prop_or_subscript(tokens, k, require_upper=True)
+                    if prop is not None:
+                        name, end_i, ln = prop
+                        if _CANDIDATE_UPPER_RE.fullmatch(name):
+                            ek = _env_read_kind(tokens, k, end_i)
+                            slot: int | str = (
+                                pos_params[tv]
+                                if tv in pos_params
+                                else obj_prop_params[tv]
+                            )
+                            record_param_read(fn_name, slot, name, ek, ln)
+                        k = end_i
+                        continue
+            # Destructuring `const { AGENTCC_MODEL = "x" } = env` inside function body
+            if (
+                tk == "OP"
+                and tv == "="
+                and k + 1 < body_end
+                and tokens[k + 1][0] == "ID"
+                and (
+                    tokens[k + 1][1] in pos_params
+                    or tokens[k + 1][1] in obj_prop_params
+                )
+                and tokens[k + 1][1] not in aliases
+                and k > body_start
+                and tokens[k - 1][:2] == ("OP", "}")
+            ):
+                p_name = tokens[k + 1][1]
+                # Ensure it's bare `= env` (not `= env.foo`)
+                if k + 2 >= body_end or tokens[k + 2][:2] not in (
+                    ("OP", "."),
+                    ("OP", "?."),
+                ):
+                    b_close = k - 1
+                    b_depth = 0
+                    b_open = -1
+                    for m in range(b_close, max(body_start - 1, b_close - 256), -1):
+                        if tokens[m][:2] == ("OP", "}"):
+                            b_depth += 1
+                        elif tokens[m][:2] == ("OP", "{"):
+                            b_depth -= 1
+                            if b_depth == 0:
+                                b_open = m
+                                break
+                    if b_open >= body_start:
+                        slot = (
+                            pos_params[p_name]
+                            if p_name in pos_params
+                            else obj_prop_params[p_name]
+                        )
+                        for prop_n, _, has_def, ln in _parse_destructure_keys(
+                            tokens, b_open, b_close
+                        ):
+                            if _CANDIDATE_UPPER_RE.fullmatch(prop_n):
+                                record_param_read(
+                                    fn_name,
+                                    slot,
+                                    prop_n,
+                                    "optional" if has_def else "unclear",
+                                    ln,
+                                )
+            k += 1
+
+    _SKIP_METHOD_NAMES = frozenset(
+        {
+            "function",
+            "if",
+            "for",
+            "while",
+            "switch",
+            "catch",
+            "with",
+            "return",
+            "throw",
+            "new",
+            "typeof",
+            "delete",
+            "void",
+            "await",
+            "yield",
+            "import",
+            "require",
+            "super",
+        }
+    )
+
+    def _find_block_body_open(after_paren: int) -> int:
+        """Find the `{` starting a function/method body after `)`, skipping TS return types."""
+        j = after_paren
+        if j < n and tokens[j][:2] == ("OP", "{"):
+            return j
+        if j >= n or tokens[j][:2] != ("OP", ":"):
+            return -1
+        j += 1
+        t_depth = 0
+        while j < n:
+            tk, tv, _ = tokens[j]
+            if tk == "OP":
+                if tv in ("(", "[", "<"):
+                    t_depth += 1
+                elif tv in (")", "]", ">"):
+                    t_depth = max(t_depth - 1, 0)
+                elif tv == "{" and t_depth == 0:
+                    after_b = _skip_balanced(tokens, j, "{", "}")
+                    # Inline TS object return type (`: { a: string } {` or `: { a: string } | null {`)
+                    if after_b < n and tokens[after_b][:2] in (
+                        ("OP", "{"),
+                        ("OP", "|"),
+                        ("OP", "&"),
+                        ("OP", "["),
+                        ("OP", "=>"),
+                    ):
+                        j = after_b
+                        continue
+                    return j
+                elif tv in (";", "=>") and t_depth == 0:
+                    return -1
+            j += 1
+        return -1
+
+    i = 0
+    while i < n:
+        kind, val, _ = tokens[i]
+        fn_name: str | None = None
+        paren_open = -1
+        arrow_pos = -1
+        block_open = -1
+        # 1. `function name(...) [: Ret] { ... }`
+        if kind == "ID" and val == "function" and i + 2 < n:
+            idx_name = i + 1
+            if tokens[idx_name][:2] == ("OP", "*"):
+                idx_name += 1
+            if idx_name < n and tokens[idx_name][0] == "ID":
+                p = _skip_generic(tokens, idx_name + 1)
+                if p < n and tokens[p][:2] == ("OP", "("):
+                    p_end = _skip_balanced(tokens, p, "(", ")")
+                    b_open = _find_block_body_open(p_end)
+                    if b_open >= 0:
+                        fn_name = tokens[idx_name][1]
+                        paren_open = p
+                        block_open = b_open
+        # 2. `const name = [async] (...) [: Ret] => ...`
+        elif kind == "ID" and val not in _SKIP_METHOD_NAMES:
+            if i + 2 < n and tokens[i + 1][:2] == ("OP", "="):
+                p = i + 2
+                if p < n and tokens[p][:2] == ("ID", "async"):
+                    p += 1
+                p = _skip_generic(tokens, p)
+                if p < n and tokens[p][:2] == ("OP", "("):
+                    after_p = _skip_balanced(tokens, p, "(", ")")
+                    # Skip optional return type `: ReturnType` before `=>`
+                    arrow_idx = after_p
+                    if arrow_idx < n and tokens[arrow_idx][:2] == ("OP", ":"):
+                        t_depth = 0
+                        arrow_idx += 1
+                        while arrow_idx < n:
+                            tk, tv, _ = tokens[arrow_idx]
+                            if tk == "OP":
+                                if tv in ("(", "[", "{", "<"):
+                                    t_depth += 1
+                                elif tv in (")", "]", "}", ">"):
+                                    t_depth = max(t_depth - 1, 0)
+                                elif tv == "=>" and t_depth == 0:
+                                    break
+                                elif tv == ";" and t_depth == 0:
+                                    break
+                            arrow_idx += 1
+                    if arrow_idx < n and tokens[arrow_idx][:2] == ("OP", "=>"):
+                        fn_name = val
+                        paren_open = p
+                        arrow_pos = arrow_idx
+            # 3. Class / object method `name(...) [: Ret] { ... }`
+            elif i == 0 or tokens[i - 1][:2] not in (
+                ("OP", "."),
+                ("OP", "?."),
+                ("ID", "new"),
+                ("ID", "return"),
+                ("ID", "function"),
+            ):
+                p = _skip_generic(tokens, i + 1)
+                if p < n and tokens[p][:2] == ("OP", "("):
+                    p_end = _skip_balanced(tokens, p, "(", ")")
+                    b_open = _find_block_body_open(p_end)
+                    if b_open >= 0:
+                        fn_name = val
+                        paren_open = p
+                        block_open = b_open
+
+        if fn_name is not None and paren_open >= 0:
+            paren_close = _skip_balanced(tokens, paren_open, "(", ")") - 1
+            pos_params, obj_prop_params, direct_upper = _parse_function_params(
+                tokens, paren_open, paren_close
+            )
+            for prop_n, slot_i, ek, ln in direct_upper:
+                record_param_read(fn_name, slot_i, prop_n, ek, ln)
+                _keep_read(candidate_props, prop_n, ek, ln)
+            if block_open >= 0:
+                body_end = _skip_balanced(tokens, block_open, "{", "}")
+                scan_body(
+                    fn_name, pos_params, obj_prop_params, block_open + 1, body_end - 1
+                )
+            elif arrow_pos >= 0:
+                if arrow_pos + 1 < n and tokens[arrow_pos + 1][:2] == ("OP", "{"):
+                    body_end = _skip_balanced(tokens, arrow_pos + 1, "{", "}")
+                    scan_body(
+                        fn_name,
+                        pos_params,
+                        obj_prop_params,
+                        arrow_pos + 2,
+                        body_end - 1,
+                    )
+                else:
+                    e_end = arrow_pos + 1
+                    e_depth = 0
+                    while e_end < n:
+                        ek2, ev2, _ = tokens[e_end]
+                        if ek2 == "OP":
+                            if ev2 in ("(", "[", "{", "${"):
+                                e_depth += 1
+                            elif ev2 in (")", "]", "}"):
+                                if e_depth == 0:
+                                    break
+                                e_depth -= 1
+                            elif ev2 == ";" and e_depth == 0:
+                                break
+                        e_end += 1
+                    scan_body(
+                        fn_name, pos_params, obj_prop_params, arrow_pos + 1, e_end
+                    )
+            i = paren_close + 1
+            continue
+        i += 1
+
+
+def scan_js_file(data: bytes, path: str = "", work: Any | None = None) -> JsFileResult:
+    """Extract imports, frameworks, tools, env signals, and tracing packages from JS/TS bytes."""
+    text = data.decode("utf-8", errors="replace")
+    tokens = _tokenize_js(text, work=work)
+    if not tokens:
+        return JsFileResult()
+
+    (
+        named_aliases,
+        namespace_aliases,
+        default_aliases,
+        package_imports,
+        local_imports,
+    ) = _collect_imports(tokens)
+    aliases = _collect_env_aliases(tokens)
+
+    builds: dict[str, int] = {}
+    invokes: dict[str, int] = {}
+    imports_found: dict[str, int] = {}
+    instrumentation_pkgs: list[str] = []
+    seen_inst_pkgs: set[str] = set()
+
+    for spec, line in package_imports:
+        row = _match_framework_row(spec)
+        if row is not None:
+            imports_found.setdefault(row.framework, line)
+        if (
+            spec.startswith("@traceai/")
+            or spec == "@future-agi/omega-runtime"
+            or spec.startswith("@opentelemetry/")
+        ):
+            if (
+                spec not in seen_inst_pkgs
+                and len(instrumentation_pkgs) < _NAMES_PER_FILE
+            ):
+                seen_inst_pkgs.add(spec)
+                instrumentation_pkgs.append(spec)
+
+    # Track tool-related local aliases.
+    tool_fn_aliases: set[str] = set()
+    dynamic_tool_aliases: set[str] = set()
+    tool_base_aliases: set[str] = set()
+    tool_node_aliases: set[str] = set()
+    tool_ns_aliases: set[str] = set()
+
+    for local, (spec, orig) in named_aliases.items():
+        if spec in _TOOL_PACKAGES:
+            if orig == "tool":
+                tool_fn_aliases.add(local)
+            elif orig in ("DynamicStructuredTool", "DynamicTool"):
+                dynamic_tool_aliases.add(local)
+            elif orig in ("StructuredTool", "Tool"):
+                tool_base_aliases.add(local)
+        if spec in _TOOL_NODE_PACKAGES and orig == "ToolNode":
+            tool_node_aliases.add(local)
+    for local, spec in namespace_aliases.items():
+        if spec in _TOOL_PACKAGES:
+            tool_ns_aliases.add(local)
+
+    explicit_tools: list[str] = []
+    seen_explicit: set[str] = set()
+    fallback_tools: list[str] = []
+    seen_fallback: set[str] = set()
+    keys: set[str] = set()
+    key_line = 0
+    has_langchain_chat_model_line = 0
+    has_bind_tools = False
+
+    env_reads: dict[str, tuple[EnvKind, int]] = {}
+    candidate_props: dict[str, tuple[EnvKind, int]] = {}
+    env_call_sites: list[tuple[str, int | str]] = []
+    seen_call_sites: set[tuple[str, int | str]] = set()
+    env_param_reads: list[tuple[str, int | str, str, EnvKind, int]] = []
+
+    def add_explicit_tool(name: str) -> None:
+        if name and name not in seen_explicit and len(explicit_tools) < _NAMES_PER_FILE:
+            seen_explicit.add(name)
+            explicit_tools.append(name)
+
+    def add_fallback_tool(name: str) -> None:
+        if name and name not in seen_fallback and len(fallback_tools) < _NAMES_PER_FILE:
+            seen_fallback.add(name)
+            fallback_tools.append(name)
+
+    def add_call_site(callee: str, slot: int | str) -> None:
+        pair = (callee, slot)
+        if pair not in seen_call_sites and len(env_call_sites) < _NAMES_PER_FILE:
+            seen_call_sites.add(pair)
+            env_call_sites.append(pair)
+
+    def resolve_callee(idx: int) -> tuple[str, str, int, int] | None:
+        """Resolve an imported symbol or ``ns.sym`` at ``idx`` if followed by ``[generics](``."""
+        tok_k, tok_v, tok_l = tokens[idx]
+        if tok_k != "ID":
+            return None
+        if idx > 0 and tokens[idx - 1][:2] in (("OP", "."), ("OP", "?.")):
+            return None
+        # Namespace member `ns.Symbol`
+        if (
+            tok_v in namespace_aliases
+            and idx + 2 < len(tokens)
+            and tokens[idx + 1][:2] == ("OP", ".")
+            and tokens[idx + 2][0] == "ID"
+        ):
+            spec = namespace_aliases[tok_v]
+            sym = tokens[idx + 2][1]
+            p = _skip_generic(tokens, idx + 3)
+            if p < len(tokens) and tokens[p][:2] == ("OP", "("):
+                return spec, sym, p, tok_l
+        if tok_v in named_aliases:
+            spec, sym = named_aliases[tok_v]
+            p = _skip_generic(tokens, idx + 1)
+            if p < len(tokens) and tokens[p][:2] == ("OP", "("):
+                return spec, sym, p, tok_l
+        if tok_v in default_aliases:
+            spec = default_aliases[tok_v]
+            p = _skip_generic(tokens, idx + 1)
+            if p < len(tokens) and tokens[p][:2] == ("OP", "("):
+                return spec, tok_v, p, tok_l
+        return None
+
+    _scan_function_scopes(tokens, aliases, env_param_reads, candidate_props)
+
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val, line = tokens[i]
+
+        # 1. `class Foo extends StructuredTool|Tool { name = "..." }`
+        if kind == "ID" and val == "class" and i + 3 < n and tokens[i + 1][0] == "ID":
+            cls_name = tokens[i + 1][1]
+            ext_idx = i + 2
+            if ext_idx < n and tokens[ext_idx][:2] == ("OP", "<"):
+                # Skip class type params
+                ext_idx = _skip_balanced(tokens, ext_idx, "<", ">")
+            if ext_idx + 1 < n and tokens[ext_idx][:2] == ("ID", "extends"):
+                base = tokens[ext_idx + 1]
+                is_tool_base = False
+                body_search = ext_idx + 2
+                if base[0] == "ID" and base[1] in tool_base_aliases:
+                    is_tool_base = True
+                elif (
+                    base[0] == "ID"
+                    and base[1] in tool_ns_aliases
+                    and ext_idx + 3 < n
+                    and tokens[ext_idx + 2][:2] == ("OP", ".")
+                    and tokens[ext_idx + 3][0] == "ID"
+                    and tokens[ext_idx + 3][1] in ("StructuredTool", "Tool")
+                ):
+                    is_tool_base = True
+                    body_search = ext_idx + 4
+                if is_tool_base:
+                    b_open = body_search
+                    while b_open < n and tokens[b_open][:2] != ("OP", "{"):
+                        if tokens[b_open][:2] == ("OP", ";"):
+                            b_open = n
+                            break
+                        b_open += 1
+                    tool_name = cls_name
+                    if b_open < n:
+                        b_end = _skip_balanced(tokens, b_open, "{", "}") - 1
+                        k = b_open + 1
+                        depth = 1
+                        while k < b_end and depth > 0:
+                            tk, tv, _ = tokens[k]
+                            if tk == "OP":
+                                if tv in ("(", "[", "{", "${"):
+                                    depth += 1
+                                elif tv in (")", "]", "}"):
+                                    depth -= 1
+                            elif depth == 1 and tk == "ID" and tv == "name":
+                                if (
+                                    k + 2 < b_end
+                                    and tokens[k + 1][:2] == ("OP", "=")
+                                    and tokens[k + 2][0] == "STR"
+                                ):
+                                    tool_name = tokens[k + 2][1]
+                                    break
+                            k += 1
+                    add_explicit_tool(tool_name)
+
+        # 2. Direct `process.env` reads
+        if kind == "ID" and val == "process" and _is_process_env(tokens, i):
+            prop = _read_prop_or_subscript(tokens, i + 2, require_upper=False)
+            if prop is not None:
+                name, end_i, ln = prop
+                ek = _env_read_kind(tokens, i, end_i)
+                _keep_read(env_reads, name, ek, ln)
+                i = end_i
+                continue
+
+        # 3. Destructuring `const { A, B = 'x' } = process.env` or `= alias` or `= obj`
+        if kind == "OP" and val == "=" and i > 0 and tokens[i - 1][:2] == ("OP", "}"):
+            rhs_is_process_env = _is_bare_process_env(tokens, i + 1)
+            rhs_alias: str | None = None
+            rhs_candidate: str | None = None
+            if not rhs_is_process_env and i + 1 < n and tokens[i + 1][0] == "ID":
+                if i + 2 >= n or tokens[i + 2][:2] not in (("OP", "."), ("OP", "?.")):
+                    cand_id = tokens[i + 1][1]
+                    if cand_id in aliases:
+                        rhs_alias = cand_id
+                    elif cand_id not in _JS_BUILTIN_GLOBALS:
+                        rhs_candidate = cand_id
+            if rhs_is_process_env or rhs_alias or rhs_candidate:
+                b_close = i - 1
+                b_depth = 0
+                b_open = -1
+                for k in range(b_close, max(-1, b_close - 256), -1):
+                    if tokens[k][:2] == ("OP", "}"):
+                        b_depth += 1
+                    elif tokens[k][:2] == ("OP", "{"):
+                        b_depth -= 1
+                        if b_depth == 0:
+                            b_open = k
+                            break
+                if b_open >= 0:
+                    # Require `(const|let|var)` immediately before `{` to avoid arbitrary blocks.
+                    if b_open > 0 and tokens[b_open - 1][:2] in (
+                        ("ID", "const"),
+                        ("ID", "let"),
+                        ("ID", "var"),
+                    ):
+                        for prop_n, _, has_def, ln in _parse_destructure_keys(
+                            tokens, b_open, b_close
+                        ):
+                            ek: EnvKind = "optional" if has_def else "unclear"
+                            if rhs_is_process_env:
+                                _keep_read(env_reads, prop_n, ek, ln)
+                            elif rhs_alias and _UPPER_ENV_RE.fullmatch(prop_n):
+                                _keep_read(env_reads, prop_n, ek, ln)
+                            elif rhs_candidate and _CANDIDATE_UPPER_RE.fullmatch(
+                                prop_n
+                            ):
+                                _keep_read(candidate_props, prop_n, ek, ln)
+
+        # 4. Alias & non-builtin property reads (`env.AGENTCC_MODEL`, `cfg["AGENTCC_MODEL"]`)
+        if kind == "ID" and val != "process":
+            if i == 0 or tokens[i - 1][:2] not in (("OP", "."), ("OP", "?.")):
+                if val in aliases:
+                    prop = _read_prop_or_subscript(tokens, i, require_upper=True)
+                    if prop is not None:
+                        name, end_i, ln = prop
+                        ek = _env_read_kind(tokens, i, end_i)
+                        _keep_read(env_reads, name, ek, ln)
+                elif val not in _JS_BUILTIN_GLOBALS:
+                    prop = _read_prop_or_subscript(tokens, i, require_upper=True)
+                    if prop is not None:
+                        name, end_i, ln = prop
+                        if _CANDIDATE_UPPER_RE.fullmatch(name):
+                            ek = _env_read_kind(tokens, i, end_i)
+                            _keep_read(candidate_props, name, ek, ln)
+
+        # 5. `.bindTools(...)`
+        if (
+            kind == "ID"
+            and val == "bindTools"
+            and i > 0
+            and tokens[i - 1][:2] in (("OP", "."), ("OP", "?."))
+            and i + 1 < n
+            and tokens[i + 1][:2] == ("OP", "(")
+        ):
+            has_bind_tools = True
+            p_close = _skip_balanced(tokens, i + 1, "(", ")") - 1
+            call_args = _split_top_level_args(tokens, i + 1, p_close)
+            if call_args:
+                for tname in _array_literal_idents(
+                    tokens, call_args[0][0], call_args[0][1]
+                ):
+                    add_fallback_tool(tname)
+
+        # 6. Imported framework / tool / client calls
+        resolved = resolve_callee(i) if kind == "ID" else None
+        if resolved is not None:
+            spec, sym, open_p, call_line = resolved
+            close_p = _skip_balanced(tokens, open_p, "(", ")") - 1
+            call_args = _split_top_level_args(tokens, open_p, close_p)
+
+            row = _match_framework_row(spec)
+            if row is not None:
+                if sym in row.builders:
+                    builds.setdefault(row.framework, call_line)
+                elif sym in row.invokers:
+                    invokes.setdefault(row.framework, call_line)
+                if _is_js_chat_model(spec, sym) and not has_langchain_chat_model_line:
+                    has_langchain_chat_model_line = call_line
+
+            # Implied client API key — suppress whenever apiKey/openAIApiKey/anthropicApiKey
+            # is passed OR options come from an opaque variable (`new ChatOpenAI(cfg)`).
+            implied_key = _JS_CLIENT_KEYS.get((spec, sym))
+            if implied_key is not None:
+                suppress = False
+                if call_args:
+                    a0_s, a0_e = call_args[0]
+                    if tokens[a0_s][:2] == ("OP", "{"):
+                        if _object_literal_has_any_prop(
+                            tokens, a0_s, a0_e, _API_KEY_PROPS
+                        ):
+                            suppress = True
+                    else:
+                        suppress = True
+                if not suppress:
+                    keys.add(implied_key)
+                    if not key_line or call_line < key_line:
+                        key_line = call_line
+
+            # Explicit tool definitions: `tool(fn, { name })`
+            if spec in _TOOL_PACKAGES and sym == "tool":
+                tname: str | None = None
+                if len(call_args) >= 2:
+                    tname = _object_literal_str_prop(
+                        tokens, call_args[1][0], call_args[1][1], "name"
+                    )
+                if not tname and call_args:
+                    tname = _object_literal_str_prop(
+                        tokens, call_args[0][0], call_args[0][1], "name"
+                    )
+                if not tname:
+                    tname = _assigned_var_before(tokens, i) or f"{path}:{call_line}"
+                add_explicit_tool(tname)
+            elif spec in _TOOL_PACKAGES and sym in (
+                "DynamicStructuredTool",
+                "DynamicTool",
+            ):
+                tname = None
+                if call_args:
+                    tname = _object_literal_str_prop(
+                        tokens, call_args[0][0], call_args[0][1], "name"
+                    )
+                if not tname:
+                    tname = _assigned_var_before(tokens, i) or f"{path}:{call_line}"
+                add_explicit_tool(tname)
+
+            # Fallback tool lists: `new ToolNode([...])`, `createReactAgent({ tools: [...] })`
+            if spec in _TOOL_NODE_PACKAGES and sym == "ToolNode" and call_args:
+                for tname in _array_literal_idents(
+                    tokens, call_args[0][0], call_args[0][1]
+                ):
+                    add_fallback_tool(tname)
+            elif sym == "createReactAgent" and call_args:
+                a0_s, a0_e = call_args[0]
+                if tokens[a0_s][:2] == ("OP", "{"):
+                    k = a0_s + 1
+                    depth = 1
+                    while k < a0_e and depth > 0:
+                        tk, tv, _ = tokens[k]
+                        if tk == "OP":
+                            if tv in ("(", "[", "{", "${"):
+                                depth += 1
+                            elif tv in (")", "]", "}"):
+                                depth -= 1
+                        elif depth == 1 and tk == "ID" and tv == "tools":
+                            if k + 2 < a0_e and tokens[k + 1][:2] == ("OP", ":"):
+                                if tokens[k + 2][:2] == ("OP", "["):
+                                    arr_end = _skip_balanced(tokens, k + 2, "[", "]")
+                                    for tname in _array_literal_idents(
+                                        tokens, k + 2, min(arr_end, a0_e)
+                                    ):
+                                        add_fallback_tool(tname)
+                        k += 1
+
+        # 7. Env call sites: `callee(process.env)` / `obj.callee(process.env)` / `callee({ env })`
+        if kind == "ID" and val not in (
+            "if",
+            "for",
+            "while",
+            "switch",
+            "catch",
+            "function",
+            "import",
+            "require",
+        ):
+            p = _skip_generic(tokens, i + 1)
+            if p < n and tokens[p][:2] == ("OP", "("):
+                # Skip function definitions (`function foo(...)`, `foo(...) {`).
+                is_def = i > 0 and tokens[i - 1][:2] == ("ID", "function")
+                if not is_def:
+                    close_p = _skip_balanced(tokens, p, "(", ")") - 1
+                    after_call = close_p + 1
+                    if after_call < n and tokens[after_call][:2] == ("OP", "{"):
+                        is_def = True
+                    if not is_def:
+                        callee_name = val
+                        call_args = _split_top_level_args(tokens, p, close_p)
+                        for arg_idx, (a_s, a_e) in enumerate(call_args):
+                            if _is_bare_process_env(tokens, a_s) and (
+                                a_s + 3 == a_e
+                                or (
+                                    a_s + 3 < a_e
+                                    and tokens[a_s + 3][:2] == ("ID", "as")
+                                )
+                            ):
+                                add_call_site(callee_name, arg_idx)
+                            elif (
+                                tokens[a_s][0] == "ID"
+                                and tokens[a_s][1] in aliases
+                                and (
+                                    a_s + 1 == a_e
+                                    or (
+                                        a_s + 1 < a_e
+                                        and tokens[a_s + 1][:2] == ("ID", "as")
+                                    )
+                                )
+                            ):
+                                add_call_site(callee_name, arg_idx)
+                            elif tokens[a_s][:2] == ("OP", "{"):
+                                # Object arg: `{ env: process.env }`, `{ env: alias }`, or shorthand `{ env }`
+                                k = a_s + 1
+                                depth = 1
+                                while k < a_e and depth > 0:
+                                    tk, tv, _ = tokens[k]
+                                    if tk == "OP":
+                                        if tv in ("(", "[", "{", "${"):
+                                            depth += 1
+                                        elif tv in (")", "]", "}"):
+                                            depth -= 1
+                                    elif depth == 1 and tk == "ID":
+                                        prev_v = (
+                                            tokens[k - 1][1]
+                                            if tokens[k - 1][0] == "OP"
+                                            else ""
+                                        )
+                                        if prev_v in ("{", ","):
+                                            nxt = (
+                                                tokens[k + 1]
+                                                if k + 1 < a_e
+                                                else ("", "", 0)
+                                            )
+                                            if nxt[:2] == ("OP", ":"):
+                                                v_idx = k + 2
+                                                if _is_bare_process_env(
+                                                    tokens, v_idx
+                                                ) or (
+                                                    v_idx < a_e
+                                                    and tokens[v_idx][0] == "ID"
+                                                    and tokens[v_idx][1] in aliases
+                                                    and (
+                                                        v_idx + 1 >= a_e
+                                                        or tokens[v_idx + 1][:2]
+                                                        in (
+                                                            ("OP", ","),
+                                                            ("OP", "}"),
+                                                            ("ID", "as"),
+                                                        )
+                                                    )
+                                                ):
+                                                    add_call_site(callee_name, tv)
+                                            elif (
+                                                nxt[:2] in (("OP", ","), ("OP", "}"))
+                                                and tv in aliases
+                                            ):
+                                                add_call_site(callee_name, tv)
+                                    k += 1
+
+        i += 1
+
+    # Deterministic pure-LangChain.js rule: chat model + `.bindTools(` or explicit LangChain tool def.
+    if (
+        has_langchain_chat_model_line
+        and (has_bind_tools or explicit_tools)
+        and "langgraph" not in builds
+        and "deepagents" not in builds
+    ):
+        builds.setdefault("langchain", has_langchain_chat_model_line)
+
+    return JsFileResult(
+        builds=tuple(sorted(builds.items())),
+        invokes=tuple(sorted(invokes.items())),
+        imports_found=tuple(sorted(imports_found.items())),
+        tools=tuple(sorted(explicit_tools)),
+        fallback_tools=tuple(sorted(fallback_tools)),
+        keys=tuple(sorted(keys)),
+        key_line=key_line,
+        local_imports=tuple(local_imports),
+        env_reads=tuple((name, k, ln) for name, (k, ln) in sorted(env_reads.items())),
+        env_call_sites=tuple(env_call_sites),
+        env_param_reads=tuple(env_param_reads),
+        candidate_prop_reads=tuple(
+            (name, k, ln) for name, (k, ln) in sorted(candidate_props.items())
+        ),
+        instrumentation_packages=tuple(instrumentation_pkgs),
+    )
+
+
+def scan_js_framework(
+    data: bytes, work: Any | None = None
+) -> dict[tuple[str, str], int]:
+    """Framework findings ``{(framework, strength): line}`` for ``framework_detection``."""
+    parsed = scan_js_file(data, work=work)
+    found: dict[tuple[str, str], int] = {}
+    for framework, line in parsed.imports_found:
+        found.setdefault((framework, "import"), line)
+    for framework, line in parsed.builds:
+        found.setdefault((framework, "builds"), line)
+    for framework, line in parsed.invokes:
+        found.setdefault((framework, "invokes"), line)
+    return found
+
+
+def scan_js_instrumentation_imports(data: bytes) -> tuple[str, ...]:
+    """Static, dynamic, and CommonJS tracing package specifiers imported by JS/TS bytes."""
+    return scan_js_file(data).instrumentation_packages
+
+
+_START_SCRIPT_TARGET_RE = re.compile(
+    r"(?:^|\s)(?:\./)?([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.(?:[cm]?[jt]sx?))(?:\s|$)"
+)
+
+
+def parse_package_json_entries(path: str, folder: str) -> tuple[str, ...]:
+    """Bounded 64 KiB read of ``package.json`` entrypoint paths relative to the repo root.
+
+    Returns an empty tuple on symlinks, oversized files, invalid JSON, or missing fields.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ()
+        chunks: list[bytes] = []
+        remaining = _PACKAGE_JSON_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        return ()
+    finally:
+        os.close(fd)
+    if len(raw) > _PACKAGE_JSON_MAX_BYTES:
+        return ()
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return ()
+    if not isinstance(doc, dict):
+        return ()
+
+    candidates: list[str] = []
+
+    def add_target(raw_target: str) -> None:
+        cleaned = raw_target.strip()
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if not cleaned or cleaned.startswith("/"):
+            return
+        joined = f"{folder}/{cleaned}" if folder else cleaned
+        norm = posixpath.normpath(joined)
+        if norm in (".", "..") or norm.startswith(("../", "/")):
+            return
+        if norm not in candidates and len(candidates) < 16:
+            candidates.append(norm)
+        # Map compiled `dist/main.js` back to `src/main.ts` / `main.ts` as an entry hint.
+        parts = cleaned.split("/")
+        if len(parts) >= 2 and parts[0] in ("dist", "build"):
+            stem, ext = posixpath.splitext("/".join(parts[1:]))
+            if ext.lower() in (".js", ".mjs", ".cjs"):
+                for alt_prefix in ("src/", ""):
+                    for alt_ext in (
+                        ".ts",
+                        ".tsx",
+                        ".mts",
+                        ".cts",
+                        ".js",
+                        ".mjs",
+                        ".cjs",
+                    ):
+                        alt = f"{alt_prefix}{stem}{alt_ext}"
+                        joined_alt = f"{folder}/{alt}" if folder else alt
+                        norm_alt = posixpath.normpath(joined_alt)
+                        if (
+                            norm_alt not in candidates
+                            and not norm_alt.startswith(("../", "/"))
+                            and len(candidates) < 16
+                        ):
+                            candidates.append(norm_alt)
+
+    for key in ("main", "module"):
+        value = doc.get(key)
+        if isinstance(value, str):
+            add_target(value)
+    bin_field = doc.get("bin")
+    if isinstance(bin_field, str):
+        add_target(bin_field)
+    elif isinstance(bin_field, dict):
+        for value in list(bin_field.values())[:8]:
+            if isinstance(value, str):
+                add_target(value)
+    scripts = doc.get("scripts")
+    if isinstance(scripts, dict):
+        for script_key in ("start", "dev", "serve"):
+            cmd = scripts.get(script_key)
+            if isinstance(cmd, str):
+                for match in _START_SCRIPT_TARGET_RE.finditer(cmd):
+                    add_target(match.group(1))
+    return tuple(candidates)

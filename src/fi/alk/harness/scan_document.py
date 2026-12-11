@@ -86,7 +86,8 @@ _AGENT_KEYS = (
     "env_names",
     "estimates",
 )
-_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices")
+_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices", "instrumentation")
+_INSTRUMENTATIONS = ("traceai", "opentelemetry", "none")
 MODEL_PROVIDER_KEYS = frozenset(
     {
         "AGENTCC_API_KEY",
@@ -168,6 +169,7 @@ class Row:
     finished: bool
     found_by_ai: bool
     required_env_names: tuple[str, ...] = ()
+    instrumentation: str = "none"
 
 
 class ScanResultInvalid(Exception):
@@ -411,6 +413,11 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "env_names": merged_env,
         "required_env_names": list(required),
         **({"required_env_choices": choices} if choices else {}),
+        **(
+            {"instrumentation": row.instrumentation}
+            if row.instrumentation in ("traceai", "opentelemetry")
+            else {}
+        ),
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
     }
 
@@ -678,6 +685,10 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             problems.append(f"{where}.required_env_names.not_in_env_names")
     if "required_env_choices" in agent:
         problems += _choices_problems(agent, where)
+    if "instrumentation" in agent:
+        problems += _choice_problems(
+            agent["instrumentation"], f"{where}.instrumentation", _INSTRUMENTATIONS
+        )
     if "estimates" in agent:
         estimates = agent["estimates"]
         problems += _keys_problems(estimates, f"{where}.estimates", _ESTIMATE_KEYS)

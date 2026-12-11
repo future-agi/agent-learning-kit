@@ -1158,3 +1158,105 @@ def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path
         "planner_internal",
         "upper_ckpt",
     )
+
+
+@pytest.mark.parametrize(
+    ("files", "subfolder", "expected"),
+    [
+        (
+            {
+                "package.json": _package({"@traceai/langchain": "^1.0.0"}),
+                "src/main.ts": "export const ok = true;\n",
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "package.json": json.dumps(
+                    {
+                        "workspaces": ["apps/*"],
+                        "dependencies": {"@traceai/fi-core": "^1.0.0"},
+                    }
+                ),
+                "apps/screener/package.json": _package({"@langchain/langgraph": "^1.0.0"}),
+                "apps/screener/src/main.ts": "export const ok = true;\n",
+            },
+            "apps/screener",
+            "traceai",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "export async function setup() {\n"
+                    "  const { register } = await import('@traceai/fi-core');\n"
+                    "  const { LangChainInstrumentation } = await import('@traceai/langchain');\n"
+                    "  return [register, LangChainInstrumentation];\n"
+                    "}\n"
+                ),
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "scripts/helper.py": "import json\n",
+                "src/tracing.ts": "const mod = await import('@traceai/langchain');\n",
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                    "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n"
+                ),
+            },
+            None,
+            "opentelemetry",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                    "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';\n"
+                ),
+            },
+            None,
+            "none",
+        ),
+        (
+            {
+                "src/main.ts": "// await import('@traceai/langchain');\nexport const ok = 1;\n",
+                "src/main.test.ts": "import '@traceai/langchain';\n",
+                "tests/trace.ts": "import '@traceai/fi-core';\n",
+            },
+            None,
+            "none",
+        ),
+        (
+            {"package.json": _package({"@langchain/langgraph": "^1.0.0"}), "src/main.ts": "export {};\n"},
+            None,
+            "none",
+        ),
+    ],
+    ids=[
+        "package_json_traceai",
+        "workspace_hoisted_traceai",
+        "dynamic_import_without_package_json",
+        "dynamic_import_with_stray_python_helper",
+        "otel_sdk_with_http_exporter_in_ts",
+        "otel_sdk_with_grpc_exporter_only_in_ts",
+        "commented_and_test_imports_ignored",
+        "uninstrumented_ts_agent",
+    ],
+)
+def test_detect_script_instrumentation(
+    tmp_path: Path, files: dict[str, str], subfolder: str | None, expected: str
+) -> None:
+    repo = _repository(tmp_path / "repo", files)
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(repo, subfolder=subfolder)
+        == expected
+    )
