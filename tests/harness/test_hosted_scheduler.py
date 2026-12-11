@@ -7607,3 +7607,55 @@ def test_hosted_scheduler_cleans_up_orphan_snapshot_on_double_cancel_during_capt
         await pool.close()
 
     asyncio.run(_exercise())
+
+
+def test_target_agent_failed_errors_immediately_without_retrying() -> None:
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+        attempts = 0
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                nonlocal attempts
+                attempts += 1
+                raise hs.CallAborted(
+                    "Target agent failed with unrecoverable error: STT credit quota exhausted. (429 Too Many Requests)",
+                    code="target_agent_failed",
+                    partial=hs.CallOutcome(
+                        calls=(),
+                        turns=1,
+                        started_at="2026-12-10T12:43:00.000Z",
+                        ended_at="2026-12-10T12:45:10.000Z",
+                        duration_ms=130_000,
+                    ),
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)]
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert attempts == 1
+        assert receipt.status == "errored"
+        assert receipt.scenario_attempt == 1
+        assert receipt.failure is not None
+        assert receipt.failure.code == "target_agent_failed"
+        assert receipt.failure.domain == "agent"
+        assert "STT credit quota exhausted" in receipt.failure.message
+        await pool.close()
+
+    asyncio.run(scenario())
