@@ -734,9 +734,16 @@ def test_hosted_authoring_entrypoint_records_voice_transport_cause_and_exits_78(
     monkeypatch.setattr(hosted_entrypoint, "authoring_main", failed)
 
     assert hosted_entrypoint.main([]) == EXIT_REFUSED
-    assert json.loads(cause_path.read_text(encoding="utf-8")) == {
-        "cause": FailureCause.VOICE_TRANSPORT_UNSUPPORTED.value
+    cause_payload = json.loads(cause_path.read_text(encoding="utf-8"))
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == FailureCause.VOICE_TRANSPORT_UNSUPPORTED.value
+    assert cause_payload["reason"] == {
+        "code": "voice_transport_unsupported",
+        "owner": "unsupported",
+        "candidates": [],
     }
+    assert cause_payload["evidence"] == [{"path": "bot.py", "line": 1}]
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 def test_chat_modality_untouched_and_fallback_diagnostic_preserved(

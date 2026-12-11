@@ -725,6 +725,9 @@ jobs:
               tests/harness/test_golden_corpus.py \
               tests/harness/test_monotonic_hooks.py \
               tests/harness/test_kit_adapt_hook.py \
+              tests/harness/test_failure_cause_file.py \
+              tests/harness/test_failure_reasons.py \
+              tests/harness/test_failure_reasons_contract.py \
               tests/test_pydantic_floor.py
             echo "::endgroup::"
           done

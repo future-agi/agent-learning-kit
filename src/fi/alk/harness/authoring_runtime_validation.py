@@ -52,6 +52,16 @@ from .egress_failure import (
     strip_egress_blocked_note,
 )
 from .contract import AgentContract
+from .diagnostics import DiagnosticLocation, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    classify_env_missing,
+    classify_npm_lockfile,
+    classify_python_version,
+    has_env_missing_signal,
+    reason_of,
+)
 from .prove import JUDGED_CODES
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
@@ -990,6 +1000,7 @@ class RuntimeValidationError(RuntimeError):
         blocked_egress_notes: Sequence[str] = (),
         unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
         retryable_probe_candidate: bool = False,
+        reason: FailureReason | None = None,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -1004,6 +1015,7 @@ class RuntimeValidationError(RuntimeError):
             unconfirmed_proxy_blocked_hosts
         )
         self.retryable_probe_candidate = retryable_probe_candidate
+        self.reason: FailureReason | None = reason
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -1048,6 +1060,7 @@ def _with_egress_note(
         input_request=error.input_request,
         blocked_egress_notes=normalized_hosts,
         unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
+        reason=error.reason,
     )
     annotated.process_evidence = error.process_evidence
     annotated.target_process_evidence = error.target_process_evidence
@@ -2186,6 +2199,14 @@ def _unsupported_chat_ingress_error(
         f"{UNSUPPORTED_CHAT_INGRESS_CODE}: {diagnostic.redacted_message}",
         diagnostics=(diagnostic,),
         cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+        reason=FailureReason(
+            code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
+            owner=RepairOwner.UNSUPPORTED,
+            evidence=tuple(
+                DiagnosticLocation(source_path=path, line=1)
+                for path in refusal.evidence_paths
+            ),
+        ),
     )
 
 
@@ -2208,6 +2229,14 @@ def unsupported_voice_transport_error(
         f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
         diagnostics=(diagnostic,),
         cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
+        reason=FailureReason(
+            code=ReasonCode.VOICE_TRANSPORT_UNSUPPORTED,
+            owner=RepairOwner.UNSUPPORTED,
+            evidence=tuple(
+                DiagnosticLocation(source_path=path, line=1)
+                for path in refusal.evidence_paths
+            ),
+        ),
     )
 
 
@@ -3580,6 +3609,7 @@ async def validate_once(
                 input_request=detected_input,
                 blocked_egress_notes=exc.blocked_egress_notes,
                 unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
+                reason=exc.reason,
             )
         except Exception as exc:
             from .input_needed import (
@@ -3609,6 +3639,7 @@ async def validate_once(
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
                 failure=getattr(exc, "failure", None),
                 input_request=detected_input,
+                reason=reason_of(exc),
             )
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -3722,7 +3753,65 @@ async def validate_once(
                     failed_stage="validating_environment",
                     resume_stage="validation",
                 )
+            classified = _classify_validation_reason(
+                validation_error,
+                source=source,
+                job=job,
+                extra_text=raw_process_evidence,
+            )
+            if classified is not None:
+                validation_error.reason = classified
             raise validation_error from None
+
+
+def _classify_validation_reason(
+    exc: RuntimeValidationError,
+    *,
+    source: Path,
+    job: Any = None,
+    extra_text: str = "",
+) -> FailureReason | None:
+    """Attach a typed classifier reason when an error has none or is a generic startup crash."""
+    existing = reason_of(exc)
+    if existing is not None and existing.code is not ReasonCode.AGENT_CRASHED_ON_START:
+        return existing
+
+    parts = [
+        str(exc),
+        extra_text,
+        getattr(exc, "process_evidence", ""),
+        getattr(exc, "target_process_evidence", ""),
+    ]
+    combined = "\n".join(part for part in parts if part)
+    if not combined:
+        return existing
+
+    if existing is None:
+        npm_reason = classify_npm_lockfile(combined)
+        if npm_reason is not None:
+            return npm_reason
+        py_reason = classify_python_version(build_log=combined)
+        if py_reason is not None:
+            return py_reason
+
+    if has_env_missing_signal(combined) and source.is_dir():
+        try:
+            from .credentials import discover_credentials
+
+            job_source = getattr(job, "source", None)
+            subfolder = getattr(job_source, "subfolder", None)
+            manifest = discover_credentials(source, agent_subfolder=subfolder)
+            env_reason = classify_env_missing(
+                combined, manifest, source_root=source
+            )
+            if env_reason is not None:
+                return env_reason
+        except Exception:
+            logger.debug(
+                "skipping env-missing classification after credential scan error",
+                exc_info=True,
+            )
+    return existing
 
 
 logger = logging.getLogger(__name__)
@@ -4808,6 +4897,7 @@ async def _validate_and_repair(
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
+        last_error: RuntimeValidationError | None = None
         attempt = 0
         while (
             attempt
@@ -4826,6 +4916,12 @@ async def _validate_and_repair(
                 # How long one more validation takes, so a held-case round leaves room for it before the deadline.
                 last_validation = _held_clock() - validation_started
             except RuntimeValidationError as exc:
+                classified = _classify_validation_reason(
+                    exc, source=source, job=job
+                )
+                if classified is not None:
+                    exc.reason = classified
+                last_error = exc
                 if exc.input_request is not None:
                     # Missing user-supplied credentials/configuration cannot be invented
                     # by automated LLM repair; surface immediately so the platform can park
@@ -4929,6 +5025,22 @@ async def _validate_and_repair(
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    if (
+                        exc.reason is None
+                        and exc.cause is None
+                        and any(
+                            marker in decision.reason
+                            for marker in (
+                                "budget exhausted",
+                                "repeated diagnostics",
+                                "did not move the failure",
+                            )
+                        )
+                    ):
+                        exc.reason = FailureReason(
+                            code=ReasonCode.REPAIR_EXHAUSTED,
+                            owner=RepairOwner.AUTHORING,
+                        )
                     raise
                 # For PATCH_* actions, typical model repair-session time is covered by
                 # DEADLINE_MARGIN_SECONDS; RETRY_INFRASTRUCTURE also reserves its explicit backoff.
@@ -5259,6 +5371,7 @@ async def _validate_and_repair(
                     raise
                 candidate_hash = after_hash
             else:
+                last_error = None
                 # A validation that may not repair scenarios (certify-only) never reads or hands back held cases, and
                 # every round, with the validation it causes, fits in one time budget from the first round.
                 round_started = _held_clock()
@@ -5381,8 +5494,16 @@ async def _validate_and_repair(
                         + "\n"
                     )
                 return ValidationRepairOutcome(last_drivable)
+        exhausted_reason = (
+            reason_of(last_error) if last_error is not None else None
+        ) or FailureReason(
+            code=ReasonCode.REPAIR_EXHAUSTED,
+            owner=RepairOwner.AUTHORING,
+        )
         raise RuntimeValidationError(
-            "environment", "generic repair controller decision bound exhausted"
+            "environment",
+            "generic repair controller decision bound exhausted",
+            reason=exhausted_reason,
         )
 
     repairs = {"environment": 0, "scenarios": 0}

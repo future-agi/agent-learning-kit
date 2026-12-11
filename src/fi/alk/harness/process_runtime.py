@@ -70,7 +70,15 @@ from .bundle_v2 import (
     SourceProcess,
     StoreEntry,
 )
-from .diagnostics import DiagnosticLocation, HarnessDiagnostic
+from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    classify_npm_lockfile,
+    classify_python_version,
+    find_pyproject_line,
+    is_portable_relative_path,
+)
 from .world_roles import (
     DECLARED_ROLES_MARKER,
     DOOR_ROLE_GROUP,
@@ -221,6 +229,7 @@ class ProcessRuntimeError(RuntimeError):
         domain: FailureDomain | None = None,
         diagnostics: tuple[HarnessDiagnostic, ...] = (),
         cause: FailureCause | None = None,
+        reason: FailureReason | None = None,
     ) -> None:
         self.stage = stage
         self.code = code
@@ -228,6 +237,7 @@ class ProcessRuntimeError(RuntimeError):
         self.domain = domain
         self.diagnostics = diagnostics
         self.cause = cause
+        self.reason = reason
         located = f" ({process})" if process else ""
         super().__init__(f"{stage}/{code}{located}: {message}")
 
@@ -2053,6 +2063,53 @@ def _build_step_evidence(
     return evidence
 
 
+def _classify_build_step_failure(
+    build_dir: Path, working_directory: str, build_log: str
+) -> FailureReason | None:
+    """Classify deterministic source build failures from build output and project metadata."""
+    npm_reason = classify_npm_lockfile(build_log)
+    if npm_reason is not None:
+        return npm_reason
+
+    pyproject_path = build_dir / "pyproject.toml"
+    requires_python: str | None = None
+    pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
+    if pyproject_path.is_file():
+        try:
+            import tomllib
+
+            doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        project_table = doc.get("project") if isinstance(doc, dict) else None
+        if isinstance(project_table, dict):
+            raw_requires = project_table.get("requires-python")
+            if isinstance(raw_requires, str) and raw_requires.strip():
+                requires_python = raw_requires.strip()
+        rel_dir = working_directory.strip().strip("/")
+        rel_pyproject = (
+            "pyproject.toml"
+            if rel_dir in ("", ".")
+            else f"{rel_dir}/pyproject.toml"
+        )
+        line_no = find_pyproject_line(pyproject_path, "requires-python")
+        if is_portable_relative_path(rel_pyproject) and line_no is not None:
+            pyproject_evidence = (
+                DiagnosticLocation(source_path=rel_pyproject, line=line_no),
+            )
+
+    py_reason = classify_python_version(
+        requires_python,
+        build_log=build_log,
+        evidence=pyproject_evidence,
+    )
+    if py_reason is not None:
+        return py_reason
+    if requires_python:
+        return classify_python_version(build_log=build_log, evidence=pyproject_evidence)
+    return None
+
+
 def build_process_tree(
     process: SourceProcess,
     *,
@@ -2159,6 +2216,11 @@ def build_process_tree(
             "build_failed",
             "could not prepare build caches",
             process=process.name,
+            domain=FailureDomain.INFRASTRUCTURE,
+            reason=FailureReason(
+                code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+                owner=RepairOwner.INFRASTRUCTURE,
+            ),
         ) from exc
     if resolved_user is not None:
         user_files.own_tree(
@@ -2279,12 +2341,17 @@ def build_process_tree(
                 domain=FailureDomain.ENVIRONMENT,
             )
         if result.returncode != 0:
+            raw_build_log = f"{result.stderr or ''}\n{result.stdout or ''}"
+            build_reason = _classify_build_step_failure(
+                build_dir, process.working_directory, raw_build_log
+            )
             raise ProcessRuntimeError(
                 "build",
                 "build_failed",
                 f"build step exited {result.returncode}: {evidence[-2000:]}",
                 process=process.name,
                 domain=FailureDomain.AGENT,
+                reason=build_reason,
             )
     return build_dir
 
@@ -2366,6 +2433,9 @@ class PopenProcess:
 
     def is_running(self) -> bool:
         return self.popen.poll() is None
+
+    def exit_code(self) -> int | None:
+        return self.popen.poll()
 
     def captured_output(self) -> str:
         if self.log_thread and self.popen.poll() is not None:
@@ -4489,6 +4559,49 @@ def default_capability_prober(
     return _tcp_probe(host, port)
 
 
+def _unwrap_process_handle(
+    handle: SpawnedProcess | SpawnedWorldProcess | None,
+) -> SpawnedProcess | None:
+    if handle is None:
+        return None
+    inner = getattr(handle, "handle", None)
+    return inner if inner is not None else handle
+
+
+def _observed_exit_code(
+    handle: SpawnedProcess | SpawnedWorldProcess | None,
+) -> int | None:
+    """Return an observed integer exit code if ``handle`` exposes one, else ``None``."""
+    raw = _unwrap_process_handle(handle)
+    if raw is None:
+        return None
+    exit_code_fn = getattr(raw, "exit_code", None)
+    if callable(exit_code_fn):
+        code = exit_code_fn()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    returncode = getattr(raw, "returncode", None)
+    if isinstance(returncode, int) and not isinstance(returncode, bool):
+        return returncode
+    popen = getattr(raw, "popen", None)
+    poll = getattr(popen, "poll", None) if popen is not None else None
+    if callable(poll):
+        code = poll()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def _handle_exited(handle: SpawnedProcess | SpawnedWorldProcess | None) -> bool:
+    """Return True when ``handle`` has an observed exit code or is no longer running."""
+    raw = _unwrap_process_handle(handle)
+    if raw is None:
+        return False
+    if _observed_exit_code(raw) is not None:
+        return True
+    return not raw.is_running()
+
+
 def _poll_until(
     condition: Callable[[], bool],
     *,
@@ -4610,28 +4723,70 @@ def wait_for_dependency(
                         else FailureDomain.INFRASTRUCTURE
                     ),
                     cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                    reason=(
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
+                        if isinstance(dependency, SourceProcess)
+                        else None
+                    ),
                 )
             return False
 
         combined_timeout = max(probe.timeout_seconds for probe in probes)
+
+        def _probe_timeout_error() -> ProcessRuntimeError:
+            exited_source = isinstance(dependency, SourceProcess) and _handle_exited(
+                spawned.handle
+            )
+            return ProcessRuntimeError(
+                "depends_on",
+                "depends_on_timeout",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
+                process=dependency_name,
+                domain=(
+                    FailureDomain.AGENT
+                    if exited_source
+                    else FailureDomain.INFRASTRUCTURE
+                ),
+                cause=(
+                    FailureCause.AGENT_NOT_READY_IN_TIME
+                    if is_agent
+                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                ),
+                reason=(
+                    (
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
+                    )
+                    if exited_source
+                    else FailureReason(
+                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                        owner=RepairOwner.INFRASTRUCTURE,
+                    )
+                ),
+            )
+
         _poll_until(
             probe_ready_or_exited,
             timeout=combined_timeout,
             interval=min(probe.interval_seconds for probe in probes),
             clock=clock,
             sleep=sleep,
-            timeout_error=lambda: ProcessRuntimeError(
-                "depends_on",
-                "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
-                process=dependency_name,
-                domain=FailureDomain.INFRASTRUCTURE,
-                cause=(
-                    FailureCause.AGENT_NOT_READY_IN_TIME
-                    if is_agent
-                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-                ),
-            ),
+            timeout_error=_probe_timeout_error,
         )
         return
 
@@ -4671,8 +4826,54 @@ def wait_for_dependency(
                 process=dependency_name,
                 domain=FailureDomain.AGENT,
                 cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                reason=(
+                    FailureReason(
+                        code=ReasonCode.AGENT_CRASHED_ON_START,
+                        owner=RepairOwner.AGENT,
+                    )
+                    if is_agent
+                    else FailureReason(
+                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                        owner=RepairOwner.SOURCE,
+                    )
+                ),
             )
         return False
+
+    def _started_check_timeout_error() -> ProcessRuntimeError:
+        exited = _handle_exited(spawned.handle)
+        return ProcessRuntimeError(
+            "depends_on",
+            "depends_on_timeout",
+            f"{dependency_name}: started_check did not pass within "
+            f"{started_check.timeout_seconds}s{given}"
+            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
+            process=dependency_name,
+            domain=FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE,
+            cause=(
+                FailureCause.AGENT_NOT_READY_IN_TIME
+                if is_agent
+                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+            ),
+            reason=(
+                (
+                    FailureReason(
+                        code=ReasonCode.AGENT_CRASHED_ON_START,
+                        owner=RepairOwner.AGENT,
+                    )
+                    if is_agent
+                    else FailureReason(
+                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                        owner=RepairOwner.SOURCE,
+                    )
+                )
+                if exited
+                else FailureReason(
+                    code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                    owner=RepairOwner.INFRASTRUCTURE,
+                )
+            ),
+        )
 
     _poll_until(
         condition_or_exited,
@@ -4680,20 +4881,7 @@ def wait_for_dependency(
         interval=0.25,
         clock=clock,
         sleep=sleep,
-        timeout_error=lambda: ProcessRuntimeError(
-            "depends_on",
-            "depends_on_timeout",
-            f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s{given}"
-            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
-            process=dependency_name,
-            domain=FailureDomain.INFRASTRUCTURE,
-            cause=(
-                FailureCause.AGENT_NOT_READY_IN_TIME
-                if is_agent
-                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-            ),
-        ),
+        timeout_error=_started_check_timeout_error,
     )
 
 
@@ -6116,6 +6304,7 @@ def apply_store_seed(
                     domain=failed.domain or FailureDomain.ENVIRONMENT,
                     diagnostics=failed.diagnostics,
                     cause=failed.cause,
+                    reason=failed.reason,
                 ) from failed
         if files is store.migrations and after_migrations is not None:
             after_migrations()
@@ -6803,6 +6992,7 @@ def _wait_for_store_ready(
     *,
     port: int,
     context: SpawnContext,
+    handle: SpawnedProcess | SpawnedWorldProcess | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -6861,20 +7051,31 @@ def _wait_for_store_ready(
                 return False
         return True
 
-    _poll_until(
-        ready,
-        timeout=timeout,
-        interval=interval,
-        clock=clock,
-        sleep=sleep,
-        timeout_error=lambda: ProcessRuntimeError(
+    def _store_timeout_error() -> ProcessRuntimeError:
+        # Kit-managed stores (Postgres, Redis, RabbitMQ) are infrastructure — even if the
+        # store process exited before becoming ready, match wait_for_dependency's treatment
+        # of ManagedProcess and never blame user source.
+        _ = handle
+        return ProcessRuntimeError(
             "baseline",
             "depends_on_timeout",
             f"{process.name}: did not become ready within {timeout}s",
             process=process.name,
             domain=FailureDomain.INFRASTRUCTURE,
             cause=FailureCause.DEPENDENCY_NOT_READY_IN_TIME,
-        ),
+            reason=FailureReason(
+                code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                owner=RepairOwner.INFRASTRUCTURE,
+            ),
+        )
+
+    _poll_until(
+        ready,
+        timeout=timeout,
+        interval=interval,
+        clock=clock,
+        sleep=sleep,
+        timeout_error=_store_timeout_error,
     )
 
 
@@ -7123,7 +7324,9 @@ def _freeze_one_store(
     try:
         # B4, p6-review-r1: the engine has just been `exec`'d — the very next thing this function
         # does is talk to it.
-        _wait_for_store_ready(manifest, process, port=port, context=context)
+        _wait_for_store_ready(
+            manifest, process, port=port, context=context, handle=handle
+        )
 
         baseline_dbname = (
             _template_database_name(process.name)
@@ -7468,7 +7671,9 @@ def _seal_world_store(
         )
         # B4, p6-review-r1: fresh spawn from a just-restored data directory — the next line talks
         # to it immediately.
-        _wait_for_store_ready(manifest, process, port=port, context=context)
+        _wait_for_store_ready(
+            manifest, process, port=port, context=context, handle=new_handle
+        )
         if process.engine is ManagedEngine.POSTGRES:
             credentials = _require_credentials(
                 credentials, stage="reset", process_name=process.name
@@ -7526,7 +7731,7 @@ def _seal_world_store(
     )
     # B4, p6-review-r1: fresh spawn over a wiped data directory — the CREATE DATABASE/apply_
     # store_seed below talk to it immediately.
-    _wait_for_store_ready(manifest, process, port=port, context=context)
+    _wait_for_store_ready(manifest, process, port=port, context=context, handle=handle)
     if store is not None and strategy is BaselineStrategy.EMPTY:
         dbname = f"w{world_index}" if process.engine is ManagedEngine.POSTGRES else ""
         if process.engine is ManagedEngine.POSTGRES:
@@ -12919,7 +13124,13 @@ class ProcessRuntimeProvider:
                 require_declared_user=context.require_declared_user,
                 chown=context.chown,
             )
-            _wait_for_store_ready(self._manifest, process, port=port, context=context)
+            _wait_for_store_ready(
+                self._manifest,
+                process,
+                port=port,
+                context=context,
+                handle=new_handle,
+            )
             if process.engine is ManagedEngine.POSTGRES:
                 record = next(
                     (r for r in build_output.stores if r.process_name == process_name),
