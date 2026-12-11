@@ -6821,7 +6821,8 @@ def scenario_tools(
             lines.append(
                 f"\nA round is out and {len(out)} of its deals still have cases to write, a deal whose writer "
                 "stopped early (its turn limit, a refusal) among them. Brief one new scenario_writer for each deal "
-                f"no writer is working on now, ALL of them in ONE message. {where} holds what you passed as "
+                "no writer is working on now, ALL of them in ONE message, whatever the last writer kept; leave "
+                f"their cases to them and write none under a deal yourself. {where} holds what you passed as "
                 "`for_writers` (pass it again to change it), this summary and what each deal has left, so a brief "
                 f"is one line, for each deal its own: \"{writer_brief('<deal>', where)}\" A deal left out of that "
                 "message has no writer until every writer in it has returned:\n\n"

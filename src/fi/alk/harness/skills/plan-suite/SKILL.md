@@ -969,12 +969,15 @@ second step, never your first. First brief ONE writer, alone, with three cells o
 deal: where the cells allow, one case that changes a record, one the agent must refuse, one about something
 that does not exist. Wait for its report. Where a refusal named a sub-goal's check, repair that sub-goal
 yourself with `add_sub_goal` before anyone else writes against it, from the report and the check as
-`sub_goals.json` holds it: never brief a sub-agent to ask about a refusal. In the same turn as the repair,
+`sub_goals.json` holds it, and add the sub-goal a task had none of: never brief a sub-agent to ask about a
+refusal. Then, in that same turn and whatever the first writer kept, even nothing,
 brief every deal in one message (a plain
 `suite_progress` lists every deal that still has cases to write, with what each has left),
 the first deal with the cells it has left, and pass what that writer learned in `for_writers` on that
 `suite_progress`: what `setup_code` and the fixture may hold for this agent, how a check here must
-read the calls, and each refusal it met with what fixed it. Every writer starts cold, so a lesson left out
+read the calls, and each refusal it met with what fixed it. The cases the first writer could not get kept go
+back to a writer with the rest of its deal: your part is the catalogue and the briefs, and a case you write
+under a deal yourself is written alone while every other deal waits. Every writer starts cold, so a lesson left out
 is learned again by each of them, and a catalogue fault left in is met by all of them at once.
 
 Changing, dropping or restoring a scenario that already exists stays with you. While a round is out, call
