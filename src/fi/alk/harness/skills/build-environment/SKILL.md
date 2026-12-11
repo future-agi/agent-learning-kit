@@ -158,7 +158,9 @@ For a hardcoded process-local store with no connection or injection seam, this r
 run the submitted seed/loader and adopt its result. Do not hand-seed a plausible replica. The live
 target will construct its own process-local copy from that submitted fixture, so an invented row in
 the world is invisible to it even when schema and field values look valid. If the submitted loader
-cannot be invoked or its output cannot be adopted, stop and report the missing seam.
+cannot be invoked or its output cannot be adopted, stop and report the missing seam. Read the world with
+`inspect_world` before `save_world`: it must hold the records the agent starts with, because a scenario that
+names a record the world does not hold is refused.
 
 **Check the size afterwards, and say the number.** Compare what the world now holds against what
 the source holds. If the agent reads a thousand orders and the world has eight, the data was not
@@ -624,10 +626,11 @@ exact text. A quality of every call (turn length, tone, varied phrasing) is not 
 evals grade it on every call. An agent reached only by conversation has no world and no calls to read:
 then every sub-goal is judged.
 
-**Never write a sub-goal that checks calls to a tool the proof cannot run.** A tool that runs only inside
-the agent and has no endpoint here leaves no call for the proof to play, so a check on it awards credit when
-nothing happened, and every scenario that names it is refused. Judge that behaviour from the conversation
-or the agent's reply instead.
+**A check that reads `calls` counts only the calls that were answered.** Read them with
+`answered(calls, tool, ...)` for a lookup or an attempt, and with `succeeded(calls, tool, ...)` or `call.ok`
+for a change, a tool that only reads included. A check that matches a call's name and arguments alone awards
+credit when every attempt crashed, and every scenario that names it is refused. This holds for a tool that
+runs only inside the agent too: its calls are recorded, so check them the same way.
 
 ### A judged sub-goal is an eval: write its criteria
 

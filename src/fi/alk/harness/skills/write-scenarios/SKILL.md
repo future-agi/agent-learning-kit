@@ -161,9 +161,14 @@ Your brief is one of those. Write inside it, and:
 - Finish your whole brief. After a refusal, fix what it names and submit again, or drop that case and
   write the next one. Never end with cases left to write unless each of them was refused three times,
   and then say which ones and what the refusals said.
-- When a sub-goal you were given cannot pass its check here (it checks calls to a tool the proof
-  cannot run, so it is refused for awarding credit when nothing happened), leave it off that case and
-  keep writing. Never stop a brief because of it; name it in your report.
+- When a sub-goal you were given cannot pass its check here, leave it off that case and keep writing.
+  Never stop a brief because of it; name it and the refusal in your report. Never change a sub-goal
+  that is already in the catalogue: other writers' cases are graded by it while you write, and
+  whoever briefed you repairs it. Add a sub-goal of your own only for something only your case fixes.
+- Where the contract says the agent keeps its data inside its own process, leave `setup_code` empty,
+  give the fixture `origin: seed`, and use the records the world already holds, as they are.
+- When the case is about a record that does not exist, put the missing id in the situation and the
+  solution and leave it out of the fixture: a fixture names only records the world holds.
 - Do not widen the brief to take in something interesting you noticed. Say so when you finish and
   let the plan decide.
 - Do not write a second scenario because the person could be somebody else. The same test with a

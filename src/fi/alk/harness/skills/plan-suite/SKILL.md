@@ -956,6 +956,14 @@ brief and save; the writers write, all of them at the same time, so the suite is
 A brief does not carry the world's records. Tell each writer to read them with `inspect_world` before it names
 any record id, and to use only ids it finds there or creates in `setup_code`, never an invented one.
 
+**Before you deal ten or more, try the catalogue and the world on a few cases.** Brief one writer with three
+cases that differ: one that changes a record, one the agent must refuse, one about something that does not
+exist. Read its report. Where a refusal named a sub-goal's check, repair that sub-goal yourself with
+`add_sub_goal`. Then deal the rest, and put what that writer learned at the top of every brief, word for word
+the same in each: what `setup_code` and the fixture may hold for this agent, how a check here must read the
+calls, and each refusal it met with what fixed it. Every writer starts cold, so a lesson left out of the brief
+is learned again by each of them.
+
 Changing, dropping or restoring a scenario that already exists stays with you. While a round is out, call
 `suite_progress` with `end_round` once every writer has reported, then make the change.
 
@@ -978,7 +986,15 @@ what the plan holds, and the build reports "this agent supports about X distinct
 
 ## 8. Hand each writer its part
 
-The worker is called `scenario_writer`. **Every brief MUST carry, for each cell it deals:**
+The worker is called `scenario_writer`. **Every brief opens with what every writer needs, the same text in
+each brief:** where the agent keeps its data and whether `setup_code` may write to it; every axis of the grid
+with its levels as `aim_for` took them and a line on what each means, the axes a deal does not name included;
+the suite summary that comes with the deals, word for word; the persona values `offered_values` returns; each
+sub-goal with the cases it applies to; and what the first writer learned. Then its deal, word for word. Never
+write the scenarios themselves in a brief (their names, people, solutions or controls): that is the writer's
+work, and written here it is written one after another instead of at the same time.
+
+**Every brief MUST carry, for each cell it deals:**
 
 - the task the person wants done, end to end, and what the person must hold to finish it, including
   when the scenario's difficulty sits in an earlier step, so the call carries on past it (never a
