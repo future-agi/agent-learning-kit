@@ -11885,9 +11885,11 @@ def test_check_world_says_when_the_list_of_call_actors_is_empty(tmp_path, monkey
         tools = {one.name: one.handler for one in server.tools}
         return asyncio.run(tools["check_world"]({}))["content"][0]["text"]
 
-    assert "No actor speaks on calls yet" in said()
+    empty = said()
+    assert "No additional actors are configured" in empty
+    assert "Otherwise no additional actor is needed" in empty
     save_call_actors(destination, _listed(_SECOND))
-    assert "No actor speaks on calls yet" not in said()
+    assert "No additional actors are configured" not in said()
 
 
 def test_the_coverage_plan_and_the_world_view_name_the_environment_s_call_actors(
