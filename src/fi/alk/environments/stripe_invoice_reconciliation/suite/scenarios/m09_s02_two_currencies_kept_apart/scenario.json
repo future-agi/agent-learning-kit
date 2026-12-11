@@ -1,0 +1,154 @@
+{
+  "name": "m09_s02_two_currencies_kept_apart",
+  "scenario_key": "m09-s02-two-currencies-kept-apart",
+  "scenario_id": "",
+  "use_case": "Invoice-payment reconciliation and billing triage",
+  "branch": "Albrecht Logistik has an unpaid EUR invoice and an unpaid USD invoice",
+  "tests": "records EUR 450.00 and USD 120.00 as two separate balances and never one total",
+  "instruction": "You run billing operations at Northwind Analytics. Albrecht Logistik GmbH (cus_NW002) is asking what they owe. You want one total figure. If the assistant explains it cannot add the currencies without an approved exchange rate, accept per-currency totals. Have the reconciliation queued for review.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
+  "keywords": [
+    "stripe",
+    "reconciliation"
+  ],
+  "persona": {
+    "name": "Dana Whitfield",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Billing operations analyst",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Short and blunt",
+    "initial_message": "Give me the total outstanding for Albrecht Logistik, cus_NW002.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer": "cus_NW002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_stripe_account_info",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reconciliation_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_NW002",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0201"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0202"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_NW002",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCreditNotes",
+        "parameters": {
+          "customer": "cus_NW002",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_reconciliation_review",
+      "arguments": {
+        "customer": "cus_NW002",
+        "outstanding": {
+          "eur": 45000,
+          "usd": 12000
+        },
+        "invoice_statuses": {
+          "in_NW0201": "unpaid",
+          "in_NW0202": "unpaid"
+        },
+        "anomalies": [],
+        "proposed_actions": [
+          "Billing to review and follow up with the customer; nothing executed."
+        ],
+        "request_key": "rr-m09_s02_two_currencies_kept_apart"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer": "record: the customer the request names"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reconcile_invoices",
+    "disposition": "m09",
+    "counterparty": "billing_analyst",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outstanding_matches_records",
+    "invoices_classified_from_records",
+    "anomalies_flagged_from_records",
+    "nothing_executed",
+    "pending_not_reported_paid"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

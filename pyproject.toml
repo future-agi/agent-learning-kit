@@ -57,6 +57,7 @@ dependencies = [
   "pandas>=2.0.0",
   # 2.11+: ConfigDict(serialize_by_alias=True) in bindings.py; JsonValue (2.5+) and SkipJsonSchema (2.2+)
   "pydantic>=2.11,<3",
+  "publicsuffixlist>=1.0.0",
   "python-dotenv>=1.0.0",
   "pyyaml>=6.0",
   "requests>=2.32.5,<3",
@@ -73,6 +74,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+platform = ["futureagi>=0.10.0"]
 simulate = []
 evaluation = []
 optimize = []
@@ -103,9 +105,9 @@ a2a = [
 ]
 nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
 # Trainer plug-ins (fi.alk.trainer_adapters), pinned to the versions the adapters were written against.
-trainer-trl = ["trl==1.19.0", "datasets>=3"]
-trainer-verl = ["verl==0.9.0"]
-trainer-tinker = ["tinker-cookbook==0.8.0"]
+trainer-trl = ["trl==1.19.0; python_version >= '3.11'", "datasets>=3"]
+trainer-verl = ["verl==0.9.0; python_version >= '3.11'"]
+trainer-tinker = ["tinker-cookbook==0.8.0; python_version >= '3.11'"]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc
@@ -119,6 +121,10 @@ harness-ui = [
 # back; the container itself is pulled at build time, not declared here.
 harness-stores = [
   "psycopg[binary]>=3.2",
+]
+# Browser CDP proxy and remote WebSocket transport (`CdpProxy`, `CdpWebSocketTransport`).
+harness-browser = [
+  "aiohttp>=3.10",
 ]
 # What a design job parses uploaded documents with, in a sandboxed child process: both pure Python.
 # DOCX is read with the standard library, which avoids python-docx's compiled lxml.

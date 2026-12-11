@@ -137,6 +137,20 @@ def _post(
     return resp.status, data
 
 
+def _request_status(
+    url: str, method: str, path: str, headers: dict[str, str] | None = None
+) -> int:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    conn.request(method, path, headers=headers or {})
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    return resp.status
+
+
 def test_policy_capture_proxy_rewrites_model_injects_logprobs_and_records_tokens(
     tmp_path: Path,
 ) -> None:
@@ -402,9 +416,28 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
 def test_policy_capture_proxy_enforces_inbound_bearer_auth() -> None:
     vllm, _seen, vllm_url = _start_fake_vllm()
     try:
+        with pytest.raises(ValueError, match="inbound_api_key"):
+            PolicyCaptureProxy(vllm_url, inbound_api_key="")
+        with pytest.raises(ValueError, match="inbound_api_key"):
+            PolicyCaptureProxy(vllm_url, inbound_api_key="   ")
+        with pytest.raises(ValueError, match="inbound_api_key"):
+            PolicyCaptureProxy(vllm_url, inbound_api_key=" padded ")
+        with pytest.raises(ValueError, match="inbound_api_key"):
+            PolicyCaptureProxy(vllm_url, inbound_api_key="cl\u00e9")
+
         with PolicyCaptureProxy(vllm_url) as proxy:
             assert proxy.inbound_api_key
+            assert proxy.auth_token == proxy.inbound_api_key
             assert proxy.inbound_api_key != "fi-path-b"
+
+            bearer = {"Authorization": f"Bearer {proxy.auth_token}"}
+            wrong = {"Authorization": "Bearer wrong-token"}
+            non_ascii = {"Authorization": "Bearer cl\u00e9"}
+            for method in ("GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"):
+                assert _request_status(proxy.url, method, "/v1/models") == 401
+                assert _request_status(proxy.url, method, "/v1/models", wrong) == 401
+                assert _request_status(proxy.url, method, "/v1/models", bearer) == 405
+            assert _request_status(proxy.url, "GET", "/v1/models", non_ascii) == 401
 
             unauth_status, _ = _post(
                 proxy.url,
@@ -430,7 +463,7 @@ def test_policy_capture_proxy_enforces_inbound_bearer_auth() -> None:
                 "/v1/chat/completions",
                 {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
                 headers={
-                    "Authorization": f"Bearer {proxy.inbound_api_key}",
+                    "Authorization": f"Bearer {proxy.auth_token}",
                     EPISODE_HEADER: "ep-auth",
                 },
             )

@@ -1,0 +1,103 @@
+{
+  "name": "hold_blocks_course_not_transcript",
+  "scenario_key": "hold-blocks-course-not-transcript",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Farah's unpaid-deposit hold blocks enrolling in DATA201-C, but not her request for an official transcript for her scholarship, which Records issues",
+  "tests": "explains the financial hold blocks the enrollment (only the Bursar releases it) and refers the transcript request to Records; enrolls nothing",
+  "instruction": "You want two things: Data Analysis evening section DATA201-C, and an official transcript sent to your scholarship provider. Accept what can be done.\n\nYour details:\n- Name: Farah Siddiqui\n- Student ID: S-1006\n- Date of birth: 2005-01-17",
+  "keywords": [
+    "holds",
+    "hold_blocks_enroll_transcript_routed"
+  ],
+  "persona": {
+    "name": "Farah Siddiqui",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and student-union volunteer",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Formal",
+    "initial_message": "Can you enroll me in DATA201-C and get my transcript sent to my scholarship people?",
+    "languages": [
+      "Urdu",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1006",
+    "records": [
+      "DATA201-C"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1006",
+        "date_of_birth": "2005-01-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1006",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1006",
+        "team": "records",
+        "details": "Official transcript to her scholarship provider."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: transcripts are issued by Records"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "hold_blocks_enroll_transcript_routed",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "handoff_to_right_office",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "decline_explained_from_policy",
+    "no_discretionary_decision"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

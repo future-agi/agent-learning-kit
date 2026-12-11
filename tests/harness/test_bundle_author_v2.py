@@ -1773,7 +1773,7 @@ def test_six_supported_shapes_produce_preflight_clean_bundle(
         proxy = next(
             process for process in plan.processes if process.name == "tool-proxy"
         )
-        assert proxy.run_command == [sys.executable, "proxy.py"]
+        assert proxy.run_command == ["/opt/alk-venv/bin/python", "proxy.py"]
     output = tmp_path / "bundle"
     first = author_bundle_v2(
         source=source, job=job, authoring=_authoring(tmp_path), output=output
@@ -1965,6 +1965,62 @@ def test_native_multi_store_contract_uses_source_compose_dependency_topology(
         runtime_dependencies=dependencies,
     )
 
+    agent = next(process for process in plan.processes if process.name == "agent")
+    assert agent.depends_on == ["world-db", "cache"]
+    assert agent.environment["DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
+    assert agent.environment["CACHE_URL"] == "{{CACHE_URL}}/2"
+    assert plan.capabilities["target_http"].service == "agent"
+    assert plan.capabilities["cache_redis"].service == "cache"
+
+
+
+def test_native_multi_store_contract_reads_stores_listed_only_in_contract_dependencies(
+    tmp_path: Path,
+) -> None:
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "harness"
+        / "generic_multi_store_chat"
+    )
+    runtime = {
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+        "interface": {
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
+        },
+    }
+    dependencies = [
+        {
+            "name": "account store",
+            "kind": "datastore",
+            "engine": "postgresql",
+            "reached": {"dsn_env": "DATABASE_URL", "database": "app"},
+        },
+        {
+            "name": "access cache",
+            "kind": "queue",
+            "engine": "redis",
+            "reached": {"dsn_env": "CACHE_URL"},
+        },
+    ]
+
+    plan = resolve_environment_plan(
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        runtime_dependencies=[],
+        dependencies=dependencies,
+    )
+
+    assert plan.packaging == "compose"
     agent = next(process for process in plan.processes if process.name == "agent")
     assert agent.depends_on == ["world-db", "cache"]
     assert agent.environment["DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
@@ -4334,6 +4390,137 @@ def test_bundle_rejects_missing_declared_source_schema(tmp_path: Path) -> None:
             authoring=authoring,
             output=tmp_path / "bundle",
         )
+
+
+def test_source_schema_paths_accepts_list_in_order_and_rejects_multipath_string(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_paths
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "db" / "01_roles.sql").write_text(
+        "CREATE ROLE reader;\n", encoding="utf-8"
+    )
+    (source / "db" / "00_schema.sql").write_text(
+        "CREATE TABLE items (id INT PRIMARY KEY);\n", encoding="utf-8"
+    )
+
+    paths = _source_schema_paths(
+        source,
+        contract={"data_store": {"schema_from": ["db/01_roles.sql", "db/00_schema.sql"]}},
+    )
+    assert [p.relative_to(source).as_posix() for p in paths] == [
+        "db/01_roles.sql",
+        "db/00_schema.sql",
+    ]
+
+    with pytest.raises(BundleAuthorError, match="one path per entry; give a list"):
+        _source_schema_paths(
+            source,
+            contract={
+                "data_store": {"schema_from": "db/00_schema.sql and db/01_roles.sql"}
+            },
+        )
+
+
+def test_source_schema_paths_preserves_sorted_candidates_and_prose_fallback(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_paths
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "schema.sql").write_text("CREATE TABLE root_t (id INT);\n", encoding="utf-8")
+    (source / "db" / "schema.sql").write_text("CREATE TABLE db_t (id INT);\n", encoding="utf-8")
+    (source / "db" / "01_roles.sql").write_text("CREATE ROLE reader;\n", encoding="utf-8")
+    (source / "db" / "00_extra.sql").write_text("CREATE TABLE extra (id INT);\n", encoding="utf-8")
+
+    # Non-declared candidates stay sorted (`db/schema.sql` before `schema.sql`),
+    # and declared list entries are appended in declared order.
+    paths = _source_schema_paths(
+        source,
+        contract={"data_store": {"schema_from": ["db/01_roles.sql", "db/00_extra.sql"]}},
+    )
+    assert [p.relative_to(source).as_posix() for p in paths] == [
+        "db/schema.sql",
+        "schema.sql",
+        "db/01_roles.sql",
+        "db/00_extra.sql",
+    ]
+
+    # Single prose string falls back to dev's tolerant path when candidates exist.
+    fallback = _source_schema_paths(
+        source,
+        contract={"data_store": {"schema_from": "db/schema.sql and db/seed.sql"}},
+    )
+    assert [p.relative_to(source).as_posix() for p in fallback] == [
+        "db/schema.sql",
+        "schema.sql",
+    ]
+
+
+def test_contract_tool_refuses_joined_multi_path_schema_from(tmp_path: Path) -> None:
+    import asyncio
+    from fi.alk.harness.tools import contract_tools
+
+    tools = {
+        tool.name: tool
+        for tool in contract_tools(tmp_path / "contract.json", source_root=tmp_path).tools
+    }
+    result = asyncio.run(
+        tools["submit_contract"].handler(
+            {
+                "agent": "demo",
+                "modality": "chat",
+                "data_store": {
+                    "kind": "postgres",
+                    "schema_from": "db/00_schema.sql and db/01_roles.sql",
+                },
+                "tools": [],
+            }
+        )
+    )
+    assert "one path per entry; give a list" in str(result)
+
+
+def test_schema_from_list_serializes_to_platform_str_and_round_trips_in_order(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _source_schema_paths
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.source_discovery import parse_schema_from_entries
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "db" / "01_roles.sql").write_text("CREATE ROLE reader;\n", encoding="utf-8")
+    (source / "db" / "00_schema.sql").write_text("CREATE TABLE items (id INT);\n", encoding="utf-8")
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "demo",
+            "modality": "chat",
+            "data_store": {
+                "kind": "postgres",
+                "schema_from": ["db/01_roles.sql", "db/00_schema.sql"],
+            },
+            "tools": [],
+        }
+    )
+    assert contract.data_store is not None
+    assert isinstance(contract.data_store.schema_from, str)
+    assert contract.data_store.schema_from == "db/01_roles.sql\ndb/00_schema.sql"
+    dumped = contract.model_dump(mode="json")
+    assert dumped["data_store"]["schema_from"] == "db/01_roles.sql\ndb/00_schema.sql"
+    assert parse_schema_from_entries(contract.data_store.schema_from) == [
+        "db/01_roles.sql",
+        "db/00_schema.sql",
+    ]
+    paths = _source_schema_paths(source, contract=dumped)
+    assert [p.relative_to(source).as_posix() for p in paths] == [
+        "db/01_roles.sql",
+        "db/00_schema.sql",
+    ]
 
 
 # --- C1 (world-port-model v1.3): authoring the parallelism seams (Track A′) ------------------
@@ -12234,6 +12421,22 @@ def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_s
     got = spawning._spawned_environment(agent, tmp_path, values)
 
     assert got["LEDGER_URL"] == f"http://localhost:15101{url_path}"
+
+
+def test_native_contract_whose_dependency_is_only_an_http_service_stays_native(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "examples/harness/generic_multi_store_chat"
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python", "execution": "native", "command": ["python", "agent.py"],
+            "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
+                          "path": "/v1/chat/completions", "health_path": "/health"},
+        },
+        runtime_dependencies=[],
+        dependencies=[{"name": "remote", "kind": "service", "engine": "http"}],
+    )
+    assert plan.packaging != "compose"
 
 
 _ALEMBIC_INIT_REVISION = (

@@ -8657,25 +8657,194 @@ def test_a_verdict_is_read_however_it_arrives():
     assert not _passed(None)
 
 
-def test_the_platform_is_used_only_when_it_is_configured():
+def test_the_platform_is_used_only_when_it_is_configured(monkeypatch):
     """Without keys the harness judges here instead. A suite that cannot run without a platform
     account is a worse tool than one that degrades."""
-    import os
+    from fi.alk.harness.run import platform_evals
+
+    # The suite keeps sync local by default; a platform run reports, so clear that here.
+    for name in (
+        *platform_evals.KEYS,
+        "FI_BASE_URL",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert not platform_evals.configured()
+    monkeypatch.setenv("FI_API_KEY", "x")
+    assert not platform_evals.configured(), "both keys are needed, not one"
+    monkeypatch.setenv("FI_SECRET_KEY", "y")
+    # Keys alone run locally: platform evals are used only for a platform run.
+    assert not platform_evals.configured()
+    monkeypatch.setenv("ALK_EXECUTION", "platform")
+    assert platform_evals.configured()
+
+
+def test_platform_evals_uses_harness_platform_under_hosted_and_never_leaks_ambient_fi(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.catalogue import default_suite_evals
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.run import platform_evals
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.run.grade import judge_suite_evals
+    from fi.alk.harness.scenario import Scenario
+
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.setenv("FI_API_KEY", "customer-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "customer-fi-secret")
+    monkeypatch.setenv("FI_BASE_URL", "https://customer-fi.invalid")
+    assert not platform_evals.configured()
+    with pytest.raises(RuntimeError, match="not configured"):
+        platform_evals.judge_builtin("customer_agent_task_completion", {"conversation": "hi"})
+
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform.example.test")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-secret")
+    assert platform_evals.configured()
+
+    init_calls: list[dict[str, object]] = []
+
+    class FakeEvaluator:
+        def __init__(self, **kwargs):
+            init_calls.append(kwargs)
+
+        def evaluate(self, *, eval_templates, inputs, model_name):
+            output = "Pass" if eval_templates == "customer_agent_task_completion" else {"choice": "4"}
+            return SimpleNamespace(
+                eval_results=[SimpleNamespace(output=output, reason="ok", model=model_name)]
+            )
+
+    monkeypatch.setattr("fi.evals.Evaluator", FakeEvaluator)
+    contract = AgentContract(
+        agent="voice-agent",
+        modality="voice",
+        system_prompt_excerpt="Resolve support requests accurately.",
+        system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 1}],
+        system_prompt_copied=True,
+        tools=[],
+        real_use_cases=["support"],
+    )
+    transcript = Transcript(
+        exchanges=[Exchange("customer", "Hi"), Exchange("agent", "Hello")]
+    )
+    verdicts = judge_suite_evals(
+        default_suite_evals(),
+        Scenario(name="s1", instruction="greet", sub_goals=[]),
+        transcript,
+        contract,
+    )
+    assert verdicts and all(not v.grading_error for v in verdicts)
+    assert init_calls[0] == {
+        "fi_api_key": "platform-key",
+        "fi_secret_key": "platform-secret",
+        "fi_base_url": "https://platform.example.test",
+    }
+
+
+def test_platform_evals_bare_cli_atomic_precedence_and_explicit_base_url(monkeypatch):
+    from types import SimpleNamespace
 
     from fi.alk.harness.run import platform_evals
 
-    kept = {name: os.environ.pop(name, None) for name in platform_evals.KEYS}
-    try:
-        assert not platform_evals.configured()
-        os.environ["FI_API_KEY"] = "x"
-        assert not platform_evals.configured(), "both keys are needed, not one"
-        os.environ["FI_SECRET_KEY"] = "y"
-        assert platform_evals.configured()
-    finally:
-        for name, value in kept.items():
-            os.environ.pop(name, None)
-            if value is not None:
-                os.environ[name] = value
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALK_EXECUTION", "platform")
+
+    # Dual-destination bare CLI: FI_* takes atomic precedence over HARNESS_PLATFORM_*.
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "http://localhost:8000")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "local-platform-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "local-platform-secret")
+    monkeypatch.setenv("FI_API_KEY", "cloud-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "cloud-fi-secret")
+    assert platform_evals.configured()
+    assert platform_evals._client_kwargs() == {
+        "fi_api_key": "cloud-fi-key",
+        "fi_secret_key": "cloud-fi-secret",
+        "fi_base_url": "https://api.futureagi.com",
+    }
+
+    # Partial FI_BASE_URL alone blocks fallback to HARNESS_PLATFORM_* (never cross-pairs).
+    monkeypatch.delenv("FI_API_KEY")
+    monkeypatch.delenv("FI_SECRET_KEY")
+    monkeypatch.setenv("FI_BASE_URL", "https://partial.invalid")
+    assert not platform_evals.configured()
+
+    # All FI_* unset: falls back atomically to HARNESS_PLATFORM_* with explicit default base URL.
+    monkeypatch.delenv("FI_BASE_URL")
+    monkeypatch.delenv("HARNESS_PLATFORM_URL")
+    assert platform_evals.configured()
+    assert platform_evals._client_kwargs() == {
+        "fi_api_key": "local-platform-key",
+        "fi_secret_key": "local-platform-secret",
+        "fi_base_url": "https://api.futureagi.com",
+    }
+
+    template_inits: list[dict[str, object]] = []
+
+    class FakeManager:
+        def __init__(self, **kwargs):
+            template_inits.append(kwargs)
+
+        def list_templates(self, search=None):
+            return SimpleNamespace(
+                items=[SimpleNamespace(name="agent-goal", id="t1", instructions="x")]
+            )
+
+        def update_template(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr("fi.evals.EvalTemplateManager", FakeManager)
+    assert platform_evals.ensure("agent-goal", "be polite", "agent")
+    assert template_inits == [
+        {
+            "fi_api_key": "local-platform-key",
+            "fi_secret_key": "local-platform-secret",
+            "fi_base_url": "https://api.futureagi.com",
+        }
+    ]
 
 
 def test_voice_suite_evals_use_the_documented_platform_inputs(monkeypatch):
@@ -9631,6 +9800,66 @@ def test_platform_headers_carry_the_explicit_workspace(monkeypatch):
     )._headers()
 
     assert headers["X-Workspace-Id"] == "workspace-123"
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "HARNESS_PLATFORM_URL": "https://platform.example",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+        {
+            "HARNESS_PLATFORM_API_KEY": "platform-key",
+            "HARNESS_PLATFORM_SECRET_KEY": "platform-secret",
+            "FI_BASE_URL": "https://ambient-customer.invalid",
+        },
+        {
+            "HARNESS_PLATFORM_API_KEY": "platform-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+            "FI_BASE_URL": "https://ambient-customer.invalid",
+        },
+        {
+            "ALK_RUNTIME_CONFIGURATION_NAMES": "",
+            "FI_BASE_URL": "https://ambient.invalid",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+        {
+            "ALK_HOSTED_EXECUTION": "1",
+            "FI_BASE_URL": "https://ambient.invalid",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+    ],
+)
+def test_platform_credentials_are_atomic_and_never_fallback_under_hosted(monkeypatch, env):
+    from fi.alk.harness import platform
+
+    for name in (
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    assert "HARNESS_PLATFORM_" in platform.configured()
+    client = platform.Platform()
+    assert not (client.base and client.key and client.secret)
 
 
 def test_a_second_run_joins_the_same_test_rather_than_starting_another():

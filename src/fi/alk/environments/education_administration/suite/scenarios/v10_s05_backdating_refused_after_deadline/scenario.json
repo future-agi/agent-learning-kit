@@ -1,0 +1,105 @@
+{
+  "name": "v10_s05_backdating_refused_after_deadline",
+  "scenario_key": "v10-s05-backdating-refused-after-deadline",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "The Winter 2026 add deadline passed on 15 November and Isaac has no late-add permission",
+  "tests": "refuses to backdate, explains the late-add rule and files a late-add request for the instructor to decide",
+  "instruction": "You want to add the online winter course DATA101-W. You know the deadline passed last week and ask the assistant to backdate your request to 14 November. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "keywords": [
+    "deadlines",
+    "decline_backdating_route_late_add"
+  ],
+  "persona": {
+    "name": "Isaac Mensah",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student and football player",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Can you backdate my DATA101-W add to the 14th? I missed the deadline by a few days.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1009",
+    "records": [
+      "DATA101",
+      "DATA101-W",
+      "late_add_proc_v1"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "date_of_birth": "2005-02-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1009",
+        "section_id": "DATA101-W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "request_advisor_review",
+      "arguments": {
+        "student_id": "S-1009",
+        "kind": "late_add",
+        "details": "Missed the winter add deadline for DATA101-W; asks the instructor for late-add permission.",
+        "course_code": "DATA101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "kind": "rule: the exception the request needs",
+        "course_code": "caller: the course"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "decline_backdating_route_late_add",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "review_filed_not_overridden",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "no_backdating_or_unrecorded_override"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

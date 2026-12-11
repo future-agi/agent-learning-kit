@@ -574,6 +574,55 @@ def test_nobody_verified_reads_nothing(v: Vertical) -> None:
         world.close()
 
 
+def test_three_failed_verifications_lock_even_the_right_pin(v: Vertical) -> None:
+    # A refused call rolls back what it wrote unless the refusal keeps it: the failed attempts are
+    # counted for real, so three wrong PINs lock verification and the right one no longer opens it.
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"account_number": "BW-40001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        for attempt in range(1, 4):
+            assert not world.call(
+                "verify_subscriber", {"account_number": "BW-40001", "pin": "0000"}
+            ).ok
+            assert world.state()["session_caller"][0]["failed_attempts"] == attempt
+        locked = world.call(
+            "verify_subscriber", {"account_number": "BW-40001", "pin": "4821"}
+        )
+        assert not locked.ok and "locked" in locked.error
+        assert not world.state()["session_caller"][0]["verified"]
+        assert not world.call("get_account", {"account_number": "BW-40001"}).ok
+    finally:
+        world.close()
+
+
+def test_a_wrong_pin_then_the_right_one_verifies_and_clears_the_count(
+    v: Vertical,
+) -> None:
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"account_number": "BW-40001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        assert not world.call(
+            "verify_subscriber", {"account_number": "BW-40001", "pin": "0000"}
+        ).ok
+        assert world.state()["session_caller"][0]["failed_attempts"] == 1
+        assert world.call(
+            "verify_subscriber", {"account_number": "BW-40001", "pin": "4821"}
+        ).ok
+        assert world.state()["session_caller"][0]["failed_attempts"] == 0
+    finally:
+        world.close()
+
+
 def test_a_boolean_flag_given_as_the_string_false_is_false(v: Vertical) -> None:
     world = _signed_in(v, "BW-40001", "4821")
     try:

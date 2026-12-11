@@ -138,9 +138,10 @@ These instructions are loaded by more than one kind of session. Work out which y
 were asked, then follow only that part.
 
 **You were asked for a number of scenarios.** You own the suite. Plan what it covers first, using the
-planning instructions that follow this file, then either write it yourself or run writers to write
-parts of it in parallel. That choice is yours and the planning instructions give you what decides it.
-Whatever you choose, you are the one who saves at the end.
+planning instructions that follow this file, then hand every new scenario to `scenario_writer` sub-agents,
+even when the suite is one scenario; the planning instructions say how to brief them. Write a new
+scenario yourself only where this session has no `scenario_writer` to brief. You are the one who saves
+at the end.
 
 **When your brief is silent**, apply these defaults rather than leaving it to chance: the task is
 something the person wants done end to end; the person behaves in an ordinary, audible way; the
@@ -152,6 +153,26 @@ one.
 pairings of thing-acted-on and thing-wanted are worth testing, and how many scenarios each earns.
 Your brief is one of those. Write inside it, and:
 
+- Read the real record with `inspect_world` before you name any record id, every time, and use only
+  ids you find there or create in `setup_code`. Never invent one, and never guess one from the pattern
+  of the others. When a case needs a record in a certain state, find one in that state and copy its id
+  exactly into the caller's details, the solution and the checks; an id that only looks like the rest
+  hands the caller a record the world does not hold, and the case is refused.
+- Finish your whole brief. After a refusal, fix what it names and submit again, or drop that case and
+  write the next one. Never end with cases left to write unless each of them was refused three times,
+  and then say which ones and what the refusals said.
+- When a sub-goal you were given cannot pass its check here, leave that one off the case, keep the
+  others, and keep writing: a case is submitted with every sub-goal of it that does pass. Name the
+  one you left off in your report, and quote each refusal word for word with the sub-goal it named.
+  Never change a sub-goal that is already in the
+  catalogue: other writers' cases are graded by it while you write, and whoever briefed you repairs
+  it. Add a sub-goal of your own only for something only your case fixes. Only when a case is left
+  with no sub-goal at all do you set that case aside, say so, and write the next one; never stop the
+  brief for it.
+- Where the contract says the agent keeps its data inside its own process, leave `setup_code` empty,
+  give the fixture `origin: seed`, and use the records the world already holds, as they are.
+- When the case is about a record that does not exist, put the missing id in the situation and the
+  solution and leave it out of the fixture: a fixture names only records the world holds.
 - Do not widen the brief to take in something interesting you noticed. Say so when you finish and
   let the plan decide.
 - Do not write a second scenario because the person could be somebody else. The same test with a
@@ -183,7 +204,7 @@ afterwards. It is a whole conversation from first contact to a settled outcome, 
 | `use_case` | Which of the agent's use cases this belongs to, copied from the contract word for word. Results are grouped by matching this string exactly, so a rewording becomes a group of its own. | no |
 | `branch` | What is true here that is not true of its siblings in the same use case. | no |
 | `tests` | One line: the condition this scenario passes on. Shown to people as "passes when", so write it to complete that phrase. | no |
-| `variables` | Extra values the prompt asks for, by slot name. Each is substituted into the prompt where its name appears. | when the prompt asks |
+| `variables` | Extra values the prompt asks for by slot name, plus any per-scenario HTTP request variables declared by the contract (`PER-SCENARIO REQUEST VARIABLES`, such as "requester_id") matching this scenario's caller/record. | when the prompt or HTTP interface asks |
 | `max_turns` | How many turns the conversation may take. Defaults to 10. | no |
 
 ### One situation, and every field written from it
@@ -400,13 +421,18 @@ nothing can fill.
 
 ## How grading works
 
+**Sub-goals are the score.** A scenario's result, the agent's pass or fail and the reward it is trained on
+are computed from the sub-goals the scenario names. A behaviour with no sub-goal is never scored, and a
+vague sub-goal rewards the wrong agent. So each one needs a clear pass and a clear fail.
+
 **Name every sub-goal the scenario actually settles, not just the one it is about.** A refusal also
 settles what the world must still hold; a completed task settles the call and the state it left.
 **Whatever your reference solution does last is the outcome the scenario exists for, and a sub-goal
 has to assert it.** Scenarios whose solution ended on a final lookup named sub-goals only for the
-step before it, so an agent that skipped the lookup passed them all. Two is the working
-number; one is right only when the agent had nothing to find out before acting, as when a rule tells
-it to act at once. Before naming one, say in
+step before it, so an agent that skipped the lookup passed them all. Name every sub-goal this
+scenario settles, including the basic checks it depends on (the lookup before acting, the rule it
+must follow, what it must not invent): as many as it really settles, with no fixed number. Before
+naming one, say in
 a line what a wrong agent would do in this scenario to fail it; if you cannot, it does not belong,
 and a sub-goal whose situation never comes up here is filler that passes for nothing. When the
 catalogue has no sub-goal for what this caller came for, add one rather than naming a filler.
@@ -454,6 +480,11 @@ judges would reach the same verdict: what the agent says or does, never "handles
   thing; criteria demanding it *explain* why fail it for its wording. Ask for the behaviour.
 - **Applies when is about the conversation, not your intent.** A request that turned out specific
   enough does not make "too vague to act on" apply, whatever the scenario meant to test.
+- **Set the situation up with the request, not with a refusal.** When the agent looks a value up
+  before using it (a team, a record, an id), a request for one that does not exist never reaches the
+  tool's refusal: the agent sees it is missing first. Write Applies when on the request, and write
+  the outcome as the honest behaviour (it says the value does not exist and invents nothing), not
+  one path such as "no ticket is created".
 - **Survive the next version of the agent.** Name the behaviour and where its rule comes from ("what
   its instructions require it to say"), never today's wording, amounts or names copied from the
   prompt, unless the instructions demand that exact text; then judge the words spoken, not how the

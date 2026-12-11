@@ -42,7 +42,7 @@ lines given, submit once, and end your turn.
 - Tracing and observability: `LANGSMITH_*`, `LANGCHAIN_TRACING_V2`, `OTEL_*`, `FI_PROJECT_NAME`,
   `SENTRY_DSN`, `WANDB_API_KEY`.
 - Names read only in tests, evals or scripts.
-- Platform and runner names (`FI_API_KEY`, `FI_SECRET_KEY`, `FI_BASE_URL`, `HARNESS_PLATFORM_*`,
+- Platform and runner names (`HARNESS_OBSERVABILITY*`, `HARNESS_PLATFORM_*`,
   `SIMULATOR_*`, `ALK_*`, `HOME`, `PATH`, `PYTHONPATH`, `DOCKER_HOST`) and credential-file names
   (`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_APPLICATION_CREDENTIALS_JSON`): never include.
 

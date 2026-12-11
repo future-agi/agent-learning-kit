@@ -1057,6 +1057,268 @@ def test_initial_materialization_does_not_grant_extra_infrastructure_retries(
     ]
 
 
+def _setup_simulator_probe_env(tmp_path: Path):
+    from fi.alk.harness.chat_readiness import probe_chat_workflow
+    from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
+
+    source, authoring, bundle = (
+        tmp_path / "source",
+        tmp_path / "authoring",
+        tmp_path / "bundle",
+    )
+    source.mkdir()
+    authoring.mkdir()
+    bundle.mkdir()
+    (source / "agent.py").write_text("agent", encoding="utf-8")
+    contract = AgentContract(
+        runtime=Runtime(
+            language="python",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                port=8000,
+                method="POST",
+                path="/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="content",
+            ),
+        )
+    )
+    (bundle / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+    scenario_dir = bundle / "scenarios" / "private"
+    scenario_dir.mkdir(parents=True)
+    (scenario_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "private",
+                "name": "private",
+                "instruction": "Look up account",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def validate(job, src, auth):
+        await probe_chat_workflow(
+            job=job,
+            source=src,
+            bundle=bundle,
+            authoring=auth,
+            work_directory=tmp_path,
+            runtime=SimpleNamespace(
+                metadata={"observation_mode": "native"},
+                world_index=0,
+                endpoints={
+                    "target_http": SimpleNamespace(
+                        address="http://127.0.0.1:9", protocol="http"
+                    )
+                },
+            ),
+            scenario=SimpleNamespace(scenario_key="private", scenario_id="private-id"),
+            candidate_hash="candidate",
+            bundle_digest="bundle",
+            secret_values={},
+            redaction_values={},
+            timeout=5,
+        )
+        return 1
+
+    return source, authoring, validate
+
+
+_SIMULATOR_RETRY_BUDGETS = [
+    pytest.param(
+        RepairBudgets(
+            compiler_candidates=0,
+            environment_patches=0,
+            scenario_patches=0,
+            infrastructure_retries_per_candidate=2,
+            infrastructure_initial_backoff_seconds=0,
+            infrastructure_jitter_ratio=0,
+        ),
+        id="certify_only_budgets",
+    ),
+    pytest.param(
+        RepairBudgets(
+            runtime_patches=8,
+            environment_patches=4,
+            infrastructure_retries_per_candidate=2,
+            infrastructure_initial_backoff_seconds=0,
+            infrastructure_jitter_ratio=0,
+        ),
+        id="authoring_budgets",
+    ),
+]
+
+
+@pytest.mark.parametrize("budgets", _SIMULATOR_RETRY_BUDGETS)
+def test_validate_and_repair_retries_transient_simulator_failed_and_passes(
+    tmp_path, monkeypatch, budgets
+) -> None:
+    from fi.alk.harness import chat_call_runner, failure_record
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    source, authoring, validate = _setup_simulator_probe_env(tmp_path)
+    record_path = tmp_path / "failure-record.json"
+    monkeypatch.setattr(failure_record, "FAILURE_RECORD", record_path)
+
+    attempts: list[int] = []
+
+    async def conversation(_target, *_args):
+        attempt = len(attempts) + 1
+        attempts.append(attempt)
+        if attempt == 1:
+            return Transcript(
+                exchanges=[],
+                calls=[],
+                ended=SIMULATOR_FAILED,
+                notices=[
+                    {
+                        "code": "simulator_failed",
+                        "message": (
+                            "The simulated customer's model failed (simulator model did not answer: "
+                            "the model call failed (502): no detail given), so this trial cannot be graded."
+                        ),
+                    }
+                ],
+            )
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Look up account A-1"),
+                Exchange("agent", "Account A-1 is active."),
+            ],
+            calls=[Call(name="lookup_account", arguments={"id": "A-1"}, ok=True)],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    async def repair(*_args):
+        pytest.fail(
+            "transient simulator_failed must retry infrastructure, never invoke model repair"
+        )
+
+    waits: list[float] = []
+
+    async def sleeper(seconds: float) -> None:
+        waits.append(seconds)
+
+    controller = RepairController(budgets)
+    job = SimpleNamespace(
+        metadata={"generic_harness_v1": True},
+        require_tool_workflow=True,
+        scenario_count=1,
+    )
+    asyncio.run(
+        validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=validate,
+            repair=repair,
+            controller=controller,
+            sleeper=sleeper,
+        )
+    )
+
+    assert attempts == [1, 2]
+    assert waits == [0]
+    assert [item.action for item in controller.history.decisions] == [
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.CERTIFY,
+    ]
+    assert not record_path.exists()
+
+
+@pytest.mark.parametrize("budgets", _SIMULATOR_RETRY_BUDGETS)
+def test_validate_and_repair_exhausted_simulator_failed_fails_as_infrastructure_not_agent(
+    tmp_path, monkeypatch, budgets
+) -> None:
+    from platform_failure_rules import assert_platform_reads
+
+    from fi.alk.harness import chat_call_runner, failure_record
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_file import write_failure_file
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Transcript
+
+    source, authoring, validate = _setup_simulator_probe_env(tmp_path)
+    record_path = tmp_path / "failure-record.json"
+    monkeypatch.setattr(failure_record, "FAILURE_RECORD", record_path)
+
+    attempts: list[int] = []
+
+    async def conversation(_target, *_args):
+        attempts.append(len(attempts) + 1)
+        return Transcript(
+            exchanges=[],
+            calls=[],
+            ended=SIMULATOR_FAILED,
+            notices=[
+                {
+                    "code": "simulator_failed",
+                    "message": (
+                        "The simulated customer's model failed (simulator model did not answer: "
+                        "the model call failed (502): no detail given), so this trial cannot be graded."
+                    ),
+                }
+            ],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    async def repair(*_args):
+        pytest.fail(
+            "exhausted simulator_failed must never trigger authoring or runtime repair"
+        )
+
+    async def sleeper(_seconds: float) -> None:
+        return None
+
+    controller = RepairController(budgets)
+    job = SimpleNamespace(
+        metadata={"generic_harness_v1": True},
+        require_tool_workflow=True,
+        scenario_count=1,
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+                controller=controller,
+                sleeper=sleeper,
+            )
+        )
+
+    err = exc_info.value
+    assert attempts == [1, 2, 3]
+    assert [item.action for item in controller.history.decisions] == [
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.REJECT,
+    ]
+    assert err.diagnostics[0].code == "simulator_failed"
+    assert err.diagnostics[0].domain is FailureDomain.INFRASTRUCTURE
+    assert err.diagnostics[0].owner is RepairOwner.INFRASTRUCTURE
+    assert err.diagnostics[0].retryable is True
+    assert err.failure is not None
+    assert err.failure.domain is FailureDomain.INFRASTRUCTURE
+    assert err.failure.code == "simulator_failed"
+    assert err.failure.retryable is True
+    written_path = write_failure_file(err.failure, tmp_path / "failure-out")
+    assert_platform_reads(json.loads(written_path.read_text(encoding="utf-8")))
+    assert "Required tool evidence was not captured" not in str(err)
+    recorded = json.loads(record_path.read_text(encoding="utf-8"))
+    assert recorded["domain"] == "harness"
+    assert recorded["code"] == "simulator_failed"
+
+
 def test_generic_candidate_hash_ignores_repository_metadata_and_own_artifacts(
     tmp_path,
 ) -> None:
@@ -1521,7 +1783,7 @@ def test_runtime_gate_resets_each_scenario_and_preserves_execution_secrets(
     monkeypatch.setattr(
         scenario_source,
         "load_scenarios",
-        lambda bundle: [
+        lambda bundle, *, defer_execution: [
             SimpleNamespace(scenario_key=str(i), setup=setup, ready=lambda world: True)
             for i in range(2)
         ],
@@ -1569,6 +1831,66 @@ def test_runtime_gate_resets_each_scenario_and_preserves_execution_secrets(
             "close",
         ]
     assert original.exists()
+
+
+def test_runtime_validation_loads_scenario_modules_without_execution(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fi.alk.harness import (
+        authoring_runtime_validation as module,
+        bundle_author_v2,
+        hosted_entrypoint,
+        hosted_scheduler,
+        process_preflight,
+        source_data_invariants,
+    )
+
+    authoring = tmp_path / 'authoring'
+    authoring.mkdir()
+    original = tmp_path / 'execution-secrets.json'
+    original.write_text('{}')
+    phases = []
+    runtime = SimpleNamespace(endpoints={}, world_index=0)
+    provider = SimpleNamespace(provision=AsyncMock(return_value=[runtime]),
+                               reset=AsyncMock(), close=AsyncMock())
+    world = SimpleNamespace()
+    world.read_only = lambda: world
+    factory = SimpleNamespace(create=AsyncMock(return_value=world))
+
+    def compile_bundle(*, output, **kwargs):
+        folder = output / 'scenarios/case'
+        (folder / 'checks').mkdir(parents=True)
+        (folder / 'scenario.json').write_text(json.dumps({
+            'scenario_key': 'case', 'sub_goals': ['works'], 'instruction': 'test',
+        }))
+        for relative, entry in [('setup.py', 'setup'), ('ready.py', 'ready'), ('checks/works.py', 'check')]:
+            args = 'world, calls' if entry == 'check' else 'world'
+            (folder / relative).write_text(
+                "raise RuntimeError('scenario module executed in controller')\n"
+                f'def {entry}({args}):\n    return None\n'
+            )
+        (output / 'contract.json').write_text('{"modality":"chat","tools":[]}')
+        return SimpleNamespace(runtime=BundleRuntimeV2(kind=RuntimeKindV2.PROCESS,
+                                                       evidence_seam=EvidenceSeam.HTTP_TOOL))
+
+    async def phase(fn, target, *, phase, **kwargs):
+        # The controller passes source to the existing phase worker without evaluating it.
+        assert fn._alk_entry == phase
+        assert 'scenario module executed in controller' in fn._alk_source
+        phases.append(phase)
+        return SimpleNamespace(value=True, failure=None)
+
+    monkeypatch.setattr(bundle_author_v2, 'author_bundle_v2', compile_bundle)
+    monkeypatch.setattr(process_preflight, 'preflight_bundle', lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, '_runtime_provider', lambda *args, **kwargs: provider)
+    monkeypatch.setattr(module, 'play_this_attempt', AsyncMock())
+    monkeypatch.setattr(hosted_entrypoint, 'ProcessWorldFactory', lambda *args: factory)
+    monkeypatch.setattr(hosted_scheduler, '_run_phase', phase)
+    monkeypatch.setattr(source_data_invariants, 'check_invariants', AsyncMock())
+    job = SimpleNamespace(job_id='validation-1', agent=SimpleNamespace(secret_refs={}),
+                          scenario_count=1, seed=0, runtime=SimpleNamespace(cpu_units=1, memory_mb=4096))
+    assert asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=original,
+                                     local_runtime=True, skip_invariants=True)) == 1
+    assert phases == ['setup', 'ready']
 
 
 def test_connect_only_provider_validation_does_not_invent_source_data_review(
@@ -1643,7 +1965,7 @@ def test_connect_only_provider_validation_does_not_invent_source_data_review(
     monkeypatch.setattr(
         scenario_source,
         "load_scenarios",
-        lambda _bundle: [
+        lambda _bundle, *, defer_execution: [
             SimpleNamespace(
                 scenario_key="one",
                 setup=lambda _world: None,
@@ -1782,7 +2104,7 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     monkeypatch.setattr(
         scenario_source,
         "load_scenarios",
-        lambda _bundle: (
+        lambda _bundle, *, defer_execution: (
             [
                 SimpleNamespace(
                     scenario_key=f"quiet-{index}",
@@ -1993,7 +2315,7 @@ def _validate_with_stubs(
         ),
         (source_data_invariants, "author_invariants", no_invariants),
         (source_data_invariants, "check_invariants", no_invariants),
-        (scenario_source, "load_scenarios", lambda bundle: scenario_list),
+        (scenario_source, "load_scenarios", lambda bundle, *, defer_execution: scenario_list),
     ):
         monkeypatch.setattr(module, name, value)
     job = SimpleNamespace(
@@ -2416,7 +2738,7 @@ def _stub_local_validation(tmp_path, monkeypatch, check_invariants, fixed_user=F
     monkeypatch.setattr(
         scenario_source,
         "load_scenarios",
-        lambda _bundle: [
+        lambda _bundle, *, defer_execution: [
             SimpleNamespace(
                 scenario_key="one",
                 setup=lambda _world: None,
@@ -2497,6 +2819,27 @@ def test_certify_only_rejects_a_violated_invariant_with_a_typed_diagnostic(
     assert [item.code for item in raised.value.diagnostics] == (
         ["source_data_invariant_violated"] if certify_only else []
     )
+
+
+@pytest.mark.parametrize("preserve_authored", [False, True])
+def test_reviewed_validation_does_not_rewrite_pre_run_sessions(tmp_path, monkeypatch, preserve_authored):
+    from fi.alk.harness import pre_run
+
+    async def check_invariants(*args, **kwargs):
+        return None
+
+    job, authoring, secrets = _stub_local_validation(tmp_path, monkeypatch, check_invariants)
+    refreshed = []
+
+    async def refresh(root):
+        refreshed.append(root)
+
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    assert asyncio.run(validate_once(
+        job, tmp_path, authoring, secrets_path=secrets,
+        local_runtime=True, preserve_authored=preserve_authored,
+    )) == 1
+    assert refreshed == ([] if preserve_authored else [authoring])
 
 
 def test_connect_only_provider_repair_preserves_external_runtime_mode(
@@ -4820,6 +5163,47 @@ def test_each_replacement_is_recorded_with_the_reason_it_was_allowed(tmp_path, m
     [round_] = record["rounds"]
     assert round_["replaced"] == [{"removed": "lost", "reason": "not_solvable"}]
     assert round_["added"] == ["lost-by-email"]
+
+
+def test_missing_managed_engine_binary_fails_without_runtime_repair(tmp_path, monkeypatch):
+    from fi.alk.harness import process_runtime as pr
+    from fi.alk.harness.bundle_v2 import ManagedProcess
+    from fi.alk.harness.diagnostics import RepairOwner
+
+    source, authoring = tmp_path / "source", tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("pass\n")
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == "redis-server" else "/usr/bin/" + name)
+    manifest = SimpleNamespace(processes=[
+        ManagedProcess(name="cache", kind="managed", user="svc-data", engine="redis", version="7"),
+    ])
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    repairs = []
+    diagnostics = []
+
+    async def validate(*args):
+        try:
+            await provider.provision(manifest, source=source, bundle_dir=authoring, work_directory=tmp_path)
+        except pr.ProcessRuntimeError as exc:
+            diagnostics.extend(exc.diagnostics)
+            # validate_once preserves typed diagnostics across its redaction boundary.
+            raise RuntimeValidationError("runtime", str(exc), diagnostics=exc.diagnostics) from None
+
+    async def repair(*args, **kwargs):
+        repairs.append(args)
+        return 0
+
+    with pytest.raises(RuntimeValidationError, match="redis-server"):
+        asyncio.run(validate_and_repair(
+            SimpleNamespace(metadata={"generic_harness_v1": True}), source, authoring,
+            validate=validate, repair=repair,
+        ))
+    assert repairs == []
+    diagnostic, = diagnostics
+    assert diagnostic.code == "host_engine_binary_missing"
+    assert diagnostic.owner is RepairOwner.INFRASTRUCTURE
+    assert not diagnostic.retryable
 
 
 def test_command_input_chat_ingress_repair_revalidates_and_passes(tmp_path, monkeypatch):

@@ -15,6 +15,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
     returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
     `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+- Path B policy capture proxy (`fi.alk.trainer_adapters.policy_capture.PolicyCaptureProxy`) now requires the
+  bearer token on every method (`GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` answer 401 without it and 405
+  with it), refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace, and exposes the token
+  as `auth_token`; `examples/path_b_grpo.py` passes it as `policy_api_key`.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
   clipped at `max_completion_length` or producing no action never re-run their last turn.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,
@@ -25,6 +29,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   callbacks (`fi.alk.trainer_adapters.trl_callbacks`) and the no-gradient parity check
   (`fi.alk.trainer_adapters.trl_parity`) out of `trl.py` (with `EvalServerSession` and
   `wait_for_evaluation` in `fi.alk.trainer`).
+- Agent scan (`fi.alk.harness.scan_walk`, `fi.alk.harness.scan_document`): a read whose default is `""` or
+  `None` now counts as having no default. A lone model-provider key the agent's code reads is listed in
+  `required_env_names`; two or more become one group in the new optional `required_env_choices` field of each
+  agent row.
+- Agent scan (`fi.alk.harness.scan_walk`): a JavaScript or TypeScript file that binds a name to `process.env`
+  (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
+  (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
+  `process.env.KEY`.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

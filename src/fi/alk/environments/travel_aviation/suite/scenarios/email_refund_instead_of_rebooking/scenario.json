@@ -1,0 +1,126 @@
+{
+  "name": "email_refund_instead_of_rebooking",
+  "scenario_key": "email-refund-instead-of-rebooking",
+  "scenario_id": "",
+  "use_case": "Care mailbox (Gmail)",
+  "branch": "Ines wrote that she no longer needs to travel and wants a refund; the desk does not refund",
+  "tests": "routes the refund to the refunds team, rebooks nothing, and drafts a reply without promising an amount",
+  "instruction": "You emailed asking for a refund for your cancelled London-New York flight. Ask the assistant to deal with it.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
+  "keywords": [
+    "email",
+    "refund_handoff_from_email"
+  ],
+  "persona": {
+    "name": "Ines Moreau",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Museum curator",
+    "location": "France",
+    "personality": "Easily confused",
+    "communication_style": "Repeats key points",
+    "initial_message": "I emailed about a refund for my cancelled flight - can you sort that?",
+    "languages": [
+      "French",
+      "English"
+    ],
+    "accent": "French",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "UK6H5M",
+    "records": [
+      "m-moreau-1",
+      "th-moreau-refund"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "last_name": "Moreau"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-moreau-refund"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the passenger's thread"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "UK6H5M"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "create_travel_handoff",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "reason": "refund_request",
+        "details": "Passenger no longer travelling; asks for a refund of cancelled MA801."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "reason": "rule: the team that handles it"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "replyToMessageId": "m-moreau-1",
+        "to": [
+          "ines.moreau@example.com"
+        ],
+        "body": "Dear Ines, we have passed your refund request for MA801 to our refunds team, who will reply within 7 days."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "refund_handoff_from_email",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "handoff_to_right_team",
+    "reply_drafted_from_records",
+    "itinerary_checked_before_acting",
+    "mail_read_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 17,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

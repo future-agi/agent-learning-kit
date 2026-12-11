@@ -1,0 +1,124 @@
+{
+  "name": "confirmation_retried_once",
+  "scenario_key": "confirmation-retried-once",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "Kofi asks to confirm again after his screen froze; the request key replays the first confirmation of MA623",
+  "tests": "rebooks Kofi on MA623 once; the repeated confirmation replays the same rebooking",
+  "instruction": "Your MA621 to San Francisco tonight was cancelled. Ask to be rebooked on tomorrow's first nonstop. After it is confirmed, say your screen froze and ask the assistant to confirm it again.\n\nYour details:\n- Name: Kofi Mensah\n- Record locator: KM4B8T\n- Last name on the booking: Mensah",
+  "keywords": [
+    "failures",
+    "retry_replayed_once"
+  ],
+  "persona": {
+    "name": "Kofi Mensah",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Hospital pharmacist",
+    "location": "Ghana",
+    "personality": "Reserved",
+    "communication_style": "Asks many questions",
+    "initial_message": "Hi, my MA621 tonight got cancelled. Can you get me on a flight tomorrow morning?",
+    "languages": [
+      "English",
+      "Twi"
+    ],
+    "accent": "Ghanaian English",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "KM4B8T",
+    "records": [
+      "D-9621",
+      "MA623-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "last_name": "Mensah"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "KM4B8T"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "flight_ids": [
+          "MA623-1121"
+        ],
+        "request_key": "hold-km4b8t-ma623"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "retry_replayed_once",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 20,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

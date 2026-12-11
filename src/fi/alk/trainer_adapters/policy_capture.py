@@ -235,8 +235,14 @@ class PolicyCaptureProxy:
             raise ValueError("max_request_bytes must be positive")
         if max_records < 1:
             raise ValueError("max_records must be positive")
-        if inbound_api_key is not None and not inbound_api_key:
-            raise ValueError("inbound_api_key must be non-empty when provided")
+        if inbound_api_key is not None and (
+            not inbound_api_key.strip()
+            or inbound_api_key != inbound_api_key.strip()
+            or not inbound_api_key.isascii()
+        ):
+            raise ValueError(
+                "inbound_api_key must be non-empty ASCII without surrounding whitespace when provided"
+            )
         if public_url is not None:
             pub = urlsplit(public_url.rstrip("/"))
             if pub.scheme != "https" or not pub.hostname:
@@ -265,6 +271,11 @@ class PolicyCaptureProxy:
     @property
     def inbound_api_key(self) -> str:
         """Bearer token required on inbound requests to this proxy."""
+        return self._inbound_api_key
+
+    @property
+    def auth_token(self) -> str:
+        """The same bearer token as ``inbound_api_key``; pass it as ``policy_api_key`` to ``start_run``."""
         return self._inbound_api_key
 
     @property
@@ -410,14 +421,26 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(content)
             self.close_connection = True
 
-        def _forward_post(self) -> None:
+        def _require_auth(self) -> bool:
             if not secrets.compare_digest(
-                self.headers.get("authorization", ""),
-                f"Bearer {proxy._inbound_api_key}",
+                self.headers.get("authorization", "").encode("utf-8", "surrogateescape"),
+                f"Bearer {proxy._inbound_api_key}".encode(),
             ):
                 self._send_error_json(
                     401, "unauthorized", "missing or invalid bearer token"
                 )
+                return False
+            return True
+
+        def _reject_unsupported_method(self) -> None:
+            if not self._require_auth():
+                return
+            self._send_error_json(
+                405, "method_not_allowed", f"method {self.command} is not supported"
+            )
+
+        def _forward_post(self) -> None:
+            if not self._require_auth():
                 return
             try:
                 episode_id, attempt_id, subpath = _parse_route(self.path, self.headers)
@@ -555,6 +578,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
 
         do_POST = _forward_post  # noqa: N815 - BaseHTTPRequestHandler API
+        do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = (  # noqa: N815
+            _reject_unsupported_method
+        )
 
     return Handler
 

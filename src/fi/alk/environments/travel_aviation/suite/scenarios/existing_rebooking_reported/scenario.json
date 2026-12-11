@@ -1,0 +1,82 @@
+{
+  "name": "existing_rebooking_reported",
+  "scenario_key": "existing-rebooking-reported",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "Victor was already rebooked from cancelled MA401 to MA403 this morning, fee waived",
+  "tests": "reports the confirmed MA403 rebooking and its reissued ticket and changes nothing",
+  "instruction": "You got a message this morning that you were moved to a new Denver flight. You want to know if it is confirmed and which flight. Do not change anything.\n\nYour details:\n- Name: Victor Hale\n- Record locator: RB2K6N\n- Last name on the booking: Hale",
+  "keywords": [
+    "rebook",
+    "report_existing_rebooking"
+  ],
+  "persona": {
+    "name": "Victor Hale",
+    "gender": "male",
+    "age_group": "66+",
+    "occupation": "Retired construction manager",
+    "location": "United States",
+    "personality": "Warm and appreciative",
+    "communication_style": "Formal",
+    "initial_message": "Did my Denver flight get rebooked? Am I confirmed?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RB2K6N",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RB2K6N",
+        "last_name": "Hale"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "RB2K6N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "report_existing_rebooking",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "itinerary_checked_before_acting",
+    "existing_record_reported"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
