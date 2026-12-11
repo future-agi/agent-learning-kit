@@ -744,6 +744,10 @@ jobs:
               tests/harness/test_install_ladder_build_tree.py \
               tests/harness/test_install_ladder_promote.py \
               tests/harness/test_install_ladder_adapter.py \
+              tests/harness/test_observe_candidates.py \
+              tests/harness/test_observe_adapters.py \
+              tests/harness/test_runtime_repair_observed.py \
+              tests/harness/test_input_requests_observed.py \
               tests/test_pydantic_floor.py
             echo "::endgroup::"
           done

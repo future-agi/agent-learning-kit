@@ -28,9 +28,8 @@ ALLOWED: dict[tuple[str, str], frozenset[str]] = {
         {"install_ladder.for_context"}
     ),
     ("bundle_author_v2.py", "_author_bundle_v2_impl"): frozenset(
-        {"install_ladder.promote"}
+        {"install_ladder.promote", "observe.promote"}
     ),
-    # ALK-6 adds: ("bundle_author_v2.py", "_author_bundle_v2_impl"): {"observe.promote"}
 }
 GUARDED_MODULES = ("kit_adapt", "source_schema.live", "install_ladder", "observe")
 RUN_TIME_FILES = (

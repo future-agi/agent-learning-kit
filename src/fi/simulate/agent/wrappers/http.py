@@ -180,6 +180,7 @@ class HTTPAgentWrapper(AgentWrapper):
         request_variables: Optional[Mapping[str, str]] = None,
         allow_request_variable_defaults: bool = False,
         sse: Optional[Mapping[str, Any]] = None,
+        content_type: Optional[str] = None,
     ) -> None:
         if not endpoint:
             raise ValueError("endpoint is required")
@@ -190,6 +191,12 @@ class HTTPAgentWrapper(AgentWrapper):
         self.api_key_env = api_key_env
         self.headers = validate_http_headers(dict(headers or {}))
         self.headers_template = validate_http_headers(dict(headers_template or {}))
+        if content_type is not None and content_type not in {
+            "application/json",
+            "application/x-www-form-urlencoded",
+        }:
+            raise ValueError("HTTP content_type unsupported")
+        self.content_type = content_type
         self.timeout = float(timeout)
         self.total_timeout = total_timeout
         self._deadline: float | None = None
@@ -317,7 +324,11 @@ class HTTPAgentWrapper(AgentWrapper):
                 _template_context(
                     input,
                     defaults=variable_values,
-                    extra={**self._setup_values, **self._setup_secret_values},
+                    extra={
+                        **self._base_url_context(),
+                        **self._setup_values,
+                        **self._setup_secret_values,
+                    },
                 ),
             )
             self._response_text = ""
@@ -635,6 +646,12 @@ class HTTPAgentWrapper(AgentWrapper):
             resolved[name] = str(raw)
         return resolved
 
+    def _base_url_context(self) -> dict[str, str]:
+        parsed = urlparse(self.endpoint)
+        if parsed.scheme and parsed.netloc:
+            return {"base_url": f"{parsed.scheme}://{parsed.netloc}"}
+        return {}
+
     def _request_payload(self, input: AgentInput) -> dict[str, Any]:
         if self.protocol == "json_template":
             rendered = _render_template(
@@ -710,7 +727,22 @@ class HTTPAgentWrapper(AgentWrapper):
                 headers, item.get("headers_template", {}), confidential_context
             )
             encoding = item.get("encoding", "json")
-            options = {"encoding": encoding} if encoding != "json" else {}
+            captures = item.get("capture") or {}
+            if not isinstance(captures, Mapping):
+                raise ValueError("HTTP setup capture must be an object")
+            allow_non_json = (
+                bool(captures)
+                and all(
+                    isinstance(raw_path, str) and raw_path.startswith("cookie:")
+                    for raw_path in captures.values()
+                )
+                and not item.get("failure_rule")
+            )
+            options: dict[str, Any] = {}
+            if encoding != "json":
+                options["encoding"] = encoding
+            if allow_non_json:
+                options["allow_non_json"] = True
             status, payload = self._request_json(
                 endpoint,
                 method=method,
@@ -726,15 +758,35 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             if item.get("failure_rule"):
                 _raise_for_application_failure(payload, item["failure_rule"], status)
-            captures = item.get("capture") or {}
-            if not isinstance(captures, Mapping):
-                raise ValueError("HTTP setup capture must be an object")
             for raw_name, raw_path in captures.items():
                 name = str(raw_name)
-                self._setup_values[name] = _select_response_value(
-                    payload, str(raw_path)
-                )
-                context[name] = self._setup_values[name]
+                path_str = str(raw_path)
+                if path_str.startswith("cookie:"):
+                    cookie_name = path_str[len("cookie:") :]
+                    cookie_val = next(
+                        (
+                            cookie.value
+                            for cookie in reversed(list(self._cookies))
+                            if cookie.name == cookie_name and cookie.value
+                        ),
+                        None,
+                    )
+                    if (
+                        not isinstance(cookie_val, str)
+                        or not cookie_val
+                        or len(cookie_val) > 8192
+                        or any(
+                            ord(char) < 32 or ord(char) == 127 or ord(char) > 255
+                            for char in cookie_val
+                        )
+                    ):
+                        raise ValueError("HTTP setup cookie missing or invalid")
+                    self._setup_values[name] = cookie_val
+                    self._auth_values.add(cookie_val)
+                    context[name] = cookie_val
+                else:
+                    self._setup_values[name] = _select_response_value(payload, path_str)
+                    context[name] = self._setup_values[name]
             for name, header in (item.get("capture_headers") or {}).items():
                 value = self._response_headers.get(str(header).lower())
                 if (
@@ -762,11 +814,17 @@ class HTTPAgentWrapper(AgentWrapper):
         *,
         endpoint: str | None = None,
     ) -> tuple[int, Any]:
+        options = (
+            {"encoding": "form"}
+            if self.content_type == "application/x-www-form-urlencoded"
+            else {}
+        )
         return self._request_json(
             endpoint if endpoint is not None else self.endpoint,
             method="POST",
             payload=payload,
             headers=headers,
+            **options,
         )
 
     async def _post_sse(
@@ -1720,6 +1778,7 @@ class HTTPAgentWrapper(AgentWrapper):
         headers: Mapping[str, str],
         event_request: bool = False,
         encoding: str = "json",
+        allow_non_json: bool = False,
     ) -> tuple[int, Any]:
         self._response_text = ""
         self._response_status = 0
@@ -1820,7 +1879,7 @@ class HTTPAgentWrapper(AgentWrapper):
         try:
             return status, _decode_json_or_sse(text)
         except ValueError as exc:
-            if status >= 400:
+            if status >= 400 or allow_non_json:
                 return status, text
             raise _ResponseFailure("decode", status, str(exc)) from exc
 

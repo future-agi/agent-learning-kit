@@ -16,6 +16,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from . import features
 from .install_ladder import InstallLadderAdapter
+from .observe import (
+    ObserveBuildOutputAdapter,
+    ObserveEntrypointAdapter,
+    ObserveLauncherAdapter,
+    ObserveRequestShapeAdapter,
+)
 from .privilege import IsolationMode, isolation_mode
 from .source_schema.live import LiveSchemaAdapter
 
@@ -57,7 +63,14 @@ class Adapter(Protocol):
     async def __call__(self, ctx: AdaptContext) -> Adapted | None: ...
 
 
-ADAPTERS: tuple[Adapter, ...] = (LiveSchemaAdapter(), InstallLadderAdapter())
+ADAPTERS: tuple[Adapter, ...] = (
+    LiveSchemaAdapter(),
+    InstallLadderAdapter(),
+    ObserveEntrypointAdapter(),
+    ObserveLauncherAdapter(),
+    ObserveBuildOutputAdapter(),
+    ObserveRequestShapeAdapter(),
+)
 
 
 def signature(adapter: Adapter, ctx: AdaptContext) -> str:

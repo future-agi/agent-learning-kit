@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import features
 from .diagnostics import DiagnosticLocation
 from .failure_reasons import (
     MAX_CANDIDATE_CHARS,
@@ -75,6 +76,7 @@ MAX_WARM_SECONDS = 900
 NODE_LOCKFILE_OPTIONS = ("use_committed", "ignore_and_resolve")
 ENTRYPOINT_EXTENSIONS = (".py", ".js", ".mjs", ".ts")
 BUILD_INPUTS_RELPATH = Path(".futureagi") / "build-inputs.json"
+_OBSERVED_RELPATH = Path("generic-harness") / "observed.json"
 
 SECRET_NAME_RE = re.compile(
     r"(KEY|TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL)", re.IGNORECASE
@@ -831,6 +833,80 @@ def merge_job_input_state(source_job: Any, target_job: Any) -> None:
                     )
 
 
+def _load_observed_state(
+    authoring: Path | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[str, ...]]]:
+    """Read validated observed entrypoint answers and narrowed option lists from ``observed.json``."""
+    if authoring is None:
+        return {}, {}
+    target = Path(authoring) / _OBSERVED_RELPATH
+    if not target.is_file():
+        return {}, {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(raw, Mapping):
+        return {}, {}
+
+    answers: dict[str, dict[str, Any]] = {}
+    raw_answers = raw.get("answers")
+    if isinstance(raw_answers, Mapping):
+        for qid, val in raw_answers.items():
+            if not isinstance(qid, str) or not _QUESTION_ID_RE.fullmatch(qid):
+                continue
+            if isinstance(val, str) and is_portable_relative_path(
+                val, max_chars=MAX_OPTION_CHARS
+            ):
+                answers[qid] = {
+                    "type": InputType.CHOOSE_ENTRYPOINT.value,
+                    "subject": "entrypoint",
+                    "value": val,
+                    "secret_ref_alias": None,
+                }
+            elif (
+                isinstance(val, Mapping)
+                and val.get("type") == InputType.CHOOSE_ENTRYPOINT.value
+                and isinstance(val.get("value"), str)
+                and is_portable_relative_path(val["value"], max_chars=MAX_OPTION_CHARS)
+            ):
+                answers[qid] = {
+                    "type": InputType.CHOOSE_ENTRYPOINT.value,
+                    "subject": str(val.get("subject") or "entrypoint"),
+                    "value": val["value"],
+                    "secret_ref_alias": None,
+                }
+
+    narrow: dict[str, tuple[str, ...]] = {}
+    raw_narrow = raw.get("narrow")
+    if isinstance(raw_narrow, Mapping):
+        for qid, raw_opts in raw_narrow.items():
+            if (
+                not isinstance(qid, str)
+                or not _QUESTION_ID_RE.fullmatch(qid)
+                or not isinstance(raw_opts, list)
+            ):
+                continue
+            opts = tuple(
+                dict.fromkeys(
+                    item
+                    for item in raw_opts
+                    if isinstance(item, str)
+                    and is_portable_relative_path(item, max_chars=MAX_OPTION_CHARS)
+                )
+            )[:MAX_OPTIONS]
+            if opts:
+                narrow[qid] = opts
+
+    return answers, narrow
+
+
+def _observe_launch_enabled(job: Any) -> bool:
+    if "observe_launch" not in features.FEATURES:
+        return False
+    return features.enabled("observe_launch", job)
+
+
 @dataclass
 class InputPolicy:
     """Per-build typed input request capability, state, and deterministic override lookup."""
@@ -840,6 +916,7 @@ class InputPolicy:
     answered: dict[str, dict[str, Any]] = field(default_factory=dict)
     overrides: dict[str, Any] = field(default_factory=dict)
     asked: set[str] = field(default_factory=set)
+    narrow: dict[str, tuple[str, ...]] = field(default_factory=dict)
     _pending_requests: dict[str, InputRequest] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -847,9 +924,11 @@ class InputPolicy:
     _job_metadata: dict[str, Any] | None = field(
         default=None, repr=False, compare=False
     )
+    _observed_answered: set[str] = field(default_factory=set, repr=False, compare=False)
+    _observe_enabled: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
-    def from_job(cls, job: Any) -> InputPolicy:
+    def from_job(cls, job: Any, *, authoring: Path | None = None) -> InputPolicy:
         metadata = getattr(job, "metadata", None)
         if not isinstance(metadata, Mapping):
             metadata = {}
@@ -869,10 +948,23 @@ class InputPolicy:
 
         raw_answered = metadata.get("build_inputs")
         answered: dict[str, dict[str, Any]] = {}
+        observed_answered: set[str] = set()
         if isinstance(raw_answered, Mapping):
             for key, entry in raw_answered.items():
                 if isinstance(key, str) and isinstance(entry, Mapping):
                     answered[key] = dict(entry)
+
+        observe_enabled = _observe_launch_enabled(job)
+        obs_answers: dict[str, dict[str, Any]] = {}
+        obs_narrow: dict[str, tuple[str, ...]] = {}
+        if observe_enabled:
+            obs_answers, obs_narrow = _load_observed_state(authoring)
+            for qid, entry in obs_answers.items():
+                if qid not in answered:
+                    answered[qid] = entry
+                    observed_answered.add(qid)
+                elif answered[qid].get("value") == entry.get("value"):
+                    observed_answered.add(qid)
 
         raw_overrides = metadata.get("build_overrides")
         overrides: dict[str, Any] = {}
@@ -886,8 +978,47 @@ class InputPolicy:
             warm_seconds=warm_seconds,
             answered=answered,
             overrides=overrides,
+            narrow=obs_narrow,
             _job_metadata=metadata if isinstance(metadata, dict) else None,
+            _observed_answered=observed_answered,
+            _observe_enabled=observe_enabled,
         )
+
+    def reload_observed(self, authoring: Path | None) -> None:
+        """Reload ``observed.json`` into this policy after a kit-adaptation pass."""
+        if not self._observe_enabled:
+            return
+        obs_answers, obs_narrow = _load_observed_state(authoring)
+        for qid, entry in obs_answers.items():
+            if qid not in self.answered:
+                self.answered[qid] = entry
+                self._observed_answered.add(qid)
+            elif self.answered[qid].get("value") == entry.get("value"):
+                self._observed_answered.add(qid)
+        if obs_narrow:
+            self.narrow.update(obs_narrow)
+
+    def narrow_request(self, request: InputRequest) -> InputRequest:
+        """Return ``request`` with options filtered by ``self.narrow`` when present."""
+        allowed = self.narrow.get(request.question_id)
+        if not allowed or not request.options:
+            return request
+        allowed_set = set(allowed)
+        narrowed = tuple(opt for opt in request.options if opt in allowed_set)
+        if not narrowed or narrowed == request.options:
+            return request
+        updated = InputRequest(
+            question_id=request.question_id,
+            type=request.type,
+            subject=request.subject,
+            secret=request.secret,
+            options=narrowed,
+            evidence=request.evidence,
+            reason_code=request.reason_code,
+            asked_at=request.asked_at,
+        )
+        self._pending_requests[request.question_id] = updated
+        return updated
 
     def _subject_already_handled(self, subject: str) -> bool:
         if subject in self._asked_subjects:
@@ -903,7 +1034,8 @@ class InputPolicy:
         """Map a typed ``FailureReason`` to a bounded ``InputRequest``, or ``None``."""
         if not self.enabled or reason is None:
             return None
-        if len(self.asked | set(self.answered)) >= MAX_QUESTIONS_PER_BUILD:
+        user_questions = self.asked | (set(self.answered) - self._observed_answered)
+        if len(user_questions) >= MAX_QUESTIONS_PER_BUILD:
             return None
 
         code = reason.code
@@ -967,6 +1099,14 @@ class InputPolicy:
         ):
             return None
 
+        if options and qid in self.narrow:
+            allowed_set = set(self.narrow[qid])
+            narrowed = tuple(opt for opt in options if opt in allowed_set)
+            if narrowed and (
+                type_ is not InputType.CHOOSE_ENTRYPOINT or len(narrowed) >= 2
+            ):
+                options = narrowed
+
         request = InputRequest(
             question_id=qid,
             type=type_,
@@ -981,15 +1121,22 @@ class InputPolicy:
         self._pending_requests[qid] = request
         return request
 
-    def release_unasked(self, request: InputRequest) -> None:
+    def release_unasked(self, request: InputRequest | None) -> None:
         """Undo reservation for a question intercepted by a kit adapter before asking the user."""
-        if request.question_id in self.answered:
+        if request is None:
+            return
+        if (
+            request.question_id in self.answered
+            and request.question_id not in self._observed_answered
+        ):
             return
         self.asked.discard(request.question_id)
         self._pending_requests.pop(request.question_id, None)
         if not any(
-            isinstance(entry, Mapping) and entry.get("subject") == request.subject
-            for entry in self.answered.values()
+            qid not in self._observed_answered
+            and isinstance(entry, Mapping)
+            and entry.get("subject") == request.subject
+            for qid, entry in self.answered.items()
         ):
             self._asked_subjects.discard(request.subject)
 
@@ -1053,10 +1200,12 @@ class InputPolicy:
             write_build_input_env(authoring, req.subject, str(stored_value))
 
     def entrypoint_choice(self) -> str | None:
-        """Return the answered entrypoint value if enabled and recorded, else ``None``."""
-        if not self.enabled:
-            return None
+        """Return the answered entrypoint value if enabled or observed, else ``None``."""
         qid = question_id(InputType.CHOOSE_ENTRYPOINT, "entrypoint")
+        if not self.enabled and not (
+            self._observe_enabled and qid in self._observed_answered
+        ):
+            return None
         entry = self.answered.get(qid)
         if isinstance(entry, Mapping):
             value = entry.get("value")
