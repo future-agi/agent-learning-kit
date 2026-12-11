@@ -413,7 +413,7 @@ def _current_call():
         return None
     try:
         with open(path, encoding="utf-8") as handle:
-            return handle.read().strip() or None
+            return handle.read().split("\n", 1)[0].strip() or None
     except OSError:
         return None
 

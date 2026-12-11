@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +14,7 @@ import pytest
 
 from fi.alk.harness import scan_document as sd
 from fi.alk.harness.scan_document import (
+    ENV_NAMES_KEPT,
     Row,
     ScanResultInvalid,
     choose_rows,
@@ -43,6 +44,9 @@ class _Candidate:
     tools: int = 2
     prompt_files: int = 1
     evidence: tuple[tuple[str, str, int], ...] = ()
+    required_env: tuple[str, ...] = ()
+    unclear_env: tuple[str, ...] = ()
+    env_reads: tuple[tuple[str, str, str, int], ...] = ()
 
 
 def _framework(name: str = "langgraph", label: str | None = None) -> dict[str, Any]:
@@ -127,6 +131,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "confidence": "high",
                 "evidence": ["Builds with LangGraph in services/support/graph.py, line 12."],
                 "env_names": ["OPENAI_API_KEY", "SUPPORT_DB_URL"],
+                "required_env_names": [],
                 "estimates": {"tools": 3, "prompt_files": 1},
             },
             {
@@ -137,13 +142,25 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "confidence": "medium",
                 "evidence": [],
                 "env_names": ["OPENAI_API_KEY"],
+                "required_env_names": [],
                 "estimates": {"tools": 0, "prompt_files": 0},
             },
         ],
         "truncated": False,
         "error": None,
     }
-    assert [list(agent) for agent in document["agents"]] == [list(sd._AGENT_KEYS)] * 2
+    expected_keys = [
+        "name",
+        "subfolder",
+        "entry",
+        "framework",
+        "confidence",
+        "evidence",
+        "env_names",
+        "required_env_names",
+        "estimates",
+    ]
+    assert [list(agent) for agent in document["agents"]] == [expected_keys] * 2
     assert sd._AGENT_KEYS == (
         "name",
         "subfolder",
@@ -154,6 +171,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "estimates",
     )
+    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names",)
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
@@ -603,3 +621,71 @@ def test_a_chat_model_row_is_low_with_its_own_sentence() -> None:
     assert sd._sentence("model no such!", "app.py", 1) == (
         "Calls a chat model through an agent framework in app.py, line 1."
     )
+
+
+def test_env_names_past_the_cap_keep_the_names_the_code_reads_first() -> None:
+    code = tuple(f"CODE_{number:02d}" for number in range(ENV_NAMES_KEPT))
+    row = replace(
+        _row("main.py", env_names=code, unclear_env=code),
+        required_env_names=("CODE_03", "EXTRA_A", "EXTRA_B"),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["env_names"] == list(code)
+    assert agent["required_env_names"] == ["CODE_03"]
+
+
+def test_the_models_required_picks_are_kept_only_when_the_code_reads_them() -> None:
+    row = replace(
+        _row(
+            "main.py",
+            env_names=("LOG_LEVEL", "OPENAI_API_KEY"),
+            unclear_env=("OPENAI_API_KEY",),
+        ),
+        required_env_names=("EXTRA_A", "LOG_LEVEL", "OPENAI_API_KEY"),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["env_names"] == ["LOG_LEVEL", "OPENAI_API_KEY"]
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
+
+
+def test_required_env_names_outside_env_names_are_refused() -> None:
+    document, _, _ = _finish([_row("main.py")])
+    document["agents"][0].update(env_names=["A_KEY"], required_env_names=["OTHER_KEY"])
+
+    assert wire_problems(document) == ["agents[0].required_env_names.not_in_env_names"]
+
+
+def test_past_the_name_cap_required_then_unclear_then_read_names_are_kept() -> None:
+    optional = tuple(f"APP_OPT_{number:02d}" for number in range(ENV_NAMES_KEPT))
+    required = _row(
+        "main.py",
+        env_names=(*optional, "STRIPE_API_KEY"),
+        required_env=("STRIPE_API_KEY",),
+        env_reads=tuple((name, "optional", "config.py", 1) for name in optional),
+    )
+    templates = tuple(f"T{number:02d}" for number in range(ENV_NAMES_KEPT - 1))
+    ranked = _row(
+        "graph.py",
+        env_names=(*templates, "CODE_OPT", "MAYBE"),
+        unclear_env=("MAYBE",),
+        env_reads=(
+            *((name, "optional", ".env.example", 0) for name in templates),
+            ("CODE_OPT", "optional", "graph.py", 3),
+            ("MAYBE", "unclear", "graph.py", 4),
+        ),
+    )
+
+    kept = sd._wire_row(required, name="shop", shares=False)
+    order = sd._wire_row(ranked, name="shop", shares=False)
+
+    assert len(kept["env_names"]) == ENV_NAMES_KEPT
+    assert kept["required_env_names"] == ["STRIPE_API_KEY"]
+    assert "STRIPE_API_KEY" in kept["env_names"]
+    assert "APP_OPT_49" not in kept["env_names"]
+    assert order["env_names"] == [*templates[:-1], "CODE_OPT", "MAYBE"]

@@ -7,12 +7,17 @@ credentials, egress policy, tools and scenarios are outside this repair boundary
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import re
 import shlex
-from pathlib import Path
-from typing import Literal
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path, PurePosixPath
+from typing import Literal, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
@@ -22,6 +27,7 @@ from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
 from .contract import (
     AgentContract,
+    CommandInputMode,
     Dependency,
     Runtime,
     RuntimeConfigFile,
@@ -29,7 +35,14 @@ from .contract import (
     unfillable_placeholder_problem,
     write_contract,
 )
-from .diagnostics import HarnessDiagnostic
+from .diagnostics import (
+    PROVIDER_CREDENTIALS_MISSING,
+    PROVIDER_UNCONFIGURED,
+    HarnessDiagnostic,
+    UnsupportedTargetRefusal,
+    normalize_portable_evidence,
+)
+from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
 from .source_folder import SubfolderNotFound, bind_runtime, contract_folder, recorded_root
 
@@ -61,6 +74,115 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
     "yarn": {"dlx"},
 }
 _PACKAGE_RUNNERS = {"npx"}
+_SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
+UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
+_HTTP_SERVER_IMPORTS = frozenset(
+    {
+        "fastapi",
+        "flask",
+        "starlette",
+        "uvicorn",
+        "aiohttp",
+        "tornado",
+        "sanic",
+        "quart",
+        "litestar",
+        "gradio",
+        "streamlit",
+        "http.server",
+        "socketserver",
+        "werkzeug",
+        "django",
+        "falcon",
+        "bottle",
+        "google.adk",
+        "adk",
+        "mcp",
+        "gunicorn",
+        "hypercorn",
+    }
+)
+_HTTP_HANDLER_NAMES = frozenset(
+    {"BaseHTTPRequestHandler", "HTTPServer", "ThreadingHTTPServer"}
+)
+_NONINTERACTIVE_CLI_IMPORTS = frozenset(
+    {"argparse", "click", "typer", "fire", "docopt"}
+)
+_ALK_ENV_INPUT_VARS = frozenset(
+    {"ALK_USER_MESSAGE", "ALK_MESSAGES_JSON", "ALK_AGENT_INPUT_JSON"}
+)
+_REPL_SKIPPED_DIRS = frozenset(
+    {
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "tests",
+        "test",
+        "build",
+        "dist",
+    }
+)
+_EOF_EXCEPTION_NAMES = frozenset({"EOFError", "Exception", "BaseException"})
+
+
+class RuntimeRepairMode(str, Enum):
+    RUNTIME_PLAN = "runtime_plan"
+    CHAT_INGRESS = "chat_ingress"
+
+
+def _strip_runner_prefix(command: list[str]) -> list[str]:
+    if command and Path(command[0]).name in {"uv", "poetry"} and command[1:2] == ["run"]:
+        command = command[2:]
+        while command and command[0] in _SAFE_RUNNER_FLAGS:
+            command = command[1:]
+        if command and command[0] == "--":
+            command = command[1:]
+    return command
+
+
+def _nested_dict(mapping: object, *keys: str) -> dict[str, object]:
+    current: object = mapping
+    for key in keys:
+        if not isinstance(current, dict):
+            return {}
+        current = current.get(key)
+    return current if isinstance(current, dict) else {}
+
+
+def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path]:
+    agent_root = (
+        recorded_root(root, runtime.model_dump()).resolve()
+        if runtime is not None
+        else root
+    )
+    callable_folder = agent_root
+    if runtime is not None and runtime.source_subfolder and runtime.workdir:
+        candidate = (root / runtime.workdir).resolve()
+        if candidate.is_relative_to(agent_root) and candidate.is_dir():
+            callable_folder = candidate
+    return agent_root, callable_folder
+
+
+def _resolve_evidence_files(
+    root: Path,
+    evidence_paths: tuple[str, ...],
+    *,
+    check_secret_list: bool = True,
+) -> list[Path]:
+    evidence_files: list[Path] = []
+    for relative in evidence_paths:
+        evidence = (root / relative).resolve()
+        try:
+            evidence.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("runtime_repair_evidence_escapes_repository") from exc
+        if check_secret_list and secret_text(evidence.relative_to(root).as_posix()):
+            raise ValueError(f"runtime_repair_evidence_kept_out: {relative}")
+        if not evidence.exists():
+            raise ValueError(f"runtime_repair_evidence_missing: {relative}")
+        if evidence.is_file():
+            evidence_files.append(evidence)
+    return evidence_files
 
 
 def _contract_hash(contract: AgentContract) -> str:
@@ -73,7 +195,7 @@ class RuntimePlanPatch(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    mode: Literal["runtime_plan", "chat_ingress"] = "runtime_plan"
+    mode: RuntimeRepairMode = RuntimeRepairMode.RUNTIME_PLAN
     base_contract_hash: str
     runtime: Runtime
     runtime_dependencies: list[Dependency] | None = None
@@ -87,19 +209,17 @@ class RuntimePlanPatch(BaseModel):
     @field_validator("evidence_paths")
     @classmethod
     def _portable_evidence(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        normalized = []
-        for value in values:
-            path = Path(str(value).strip())
-            if not str(path) or path.is_absolute() or ".." in path.parts:
-                raise ValueError("runtime_repair_evidence_path_must_be_relative")
-            normalized.append(path.as_posix())
-        return tuple(dict.fromkeys(normalized))
+        return normalize_portable_evidence(values)
+
+
+class UnsupportedChatIngressRefusal(UnsupportedTargetRefusal):
+    """Evidence-backed refusal proving a repository has no supported noninteractive chat ingress."""
 
 
 class _RuntimeSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["runtime_plan", "chat_ingress"] = "runtime_plan"
+    mode: RuntimeRepairMode = RuntimeRepairMode.RUNTIME_PLAN
     runtime: Runtime
     runtime_dependencies: list[Dependency] | None = None
     evidence_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
@@ -316,46 +436,130 @@ def _process_error_clues(guidance: str) -> str:
     return "\n".join(clues)[:2000]
 
 
-def _explicit_dependency_candidate(
-    source_root: Path, contract: AgentContract, guidance: str
-) -> RuntimePlanPatch | None:
-    """Try one source-backed extra named explicitly by the failing target process."""
-    from packaging.utils import canonicalize_name
-
+def _process_logs(guidance: str) -> str | None:
+    """Extract the latest target process log block from repair guidance, if present."""
     marker = "<untrusted_current_target_process_logs>"
     closing = "</untrusted_current_target_process_logs>"
-    if marker not in guidance or closing not in guidance or contract.runtime is None:
+    if marker not in guidance or closing not in guidance:
         return None
-    logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
-    hints = {
+    return guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
+
+
+def _explicit_dependency_candidate(
+    source_root: Path,
+    contract: AgentContract,
+    guidance: str,
+    diagnostics: tuple[HarnessDiagnostic, ...] = (),
+) -> RuntimePlanPatch | None:
+    """Try one source-backed extra named explicitly by the failing target process or its error response."""
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+
+    if contract.runtime is None:
+        return None
+    target_logs = _process_logs(guidance) or ""
+    diagnostic_messages = [
+        item.redacted_message
+        for item in diagnostics
+        if item.code == "chat_ingress_failed" and item.redacted_message
+    ]
+    diagnostic_text = "\n".join(diagnostic_messages)
+    sources = [text for text in (target_logs, diagnostic_text) if text]
+    if not sources:
+        return None
+    evidence_text = "\n".join(sources)
+    installs = {
         (canonicalize_name(package), canonicalize_name(extra))
         for package, extra in re.findall(
             r"\binstall\s+[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*)\[([A-Za-z0-9][A-Za-z0-9_.-]*)\]",
-            logs,
+            evidence_text,
             re.I,
         )
     }
-    if len(hints) != 1:
+    module_source = (
+        diagnostic_text
+        if re.search(r"\bNo module named\b", diagnostic_text)
+        else target_logs
+    )
+    modules = {
+        canonicalize_name(mod.split(".", 1)[0])
+        for mod in re.findall(
+            r"\bNo module named ['\"]([A-Za-z_][A-Za-z0-9_.]*)['\"]",
+            module_source,
+        )
+    }
+    if (not installs and not modules) or len(installs) > 1 or len(modules) > 1:
         return None
-    package, extra = next(iter(hints))
-    matches = []
+
+    manifest_groups: list[tuple[Path, str, str | None, list[Requirement]]] = []
     for manifest, metadata in _source_project_manifests(source_root, contract.runtime):
         name = metadata.get("name")
+        project_name = canonicalize_name(name) if isinstance(name, str) and name.strip() else None
         groups = metadata.get("optional-dependencies", {})
-        if not isinstance(name, str) or canonicalize_name(name) != package:
-            continue
         if not isinstance(groups, dict):
             continue
-        matches.extend(
-            (manifest, group)
-            for group in groups
-            if isinstance(group, str) and canonicalize_name(group) == extra
-        )
-    if len(matches) != 1 or extra in {
+        for group, raw_reqs in groups.items():
+            if not isinstance(group, str):
+                continue
+            parsed_reqs: list[Requirement] = []
+            if isinstance(raw_reqs, list):
+                for raw_req in raw_reqs:
+                    if not isinstance(raw_req, str):
+                        continue
+                    try:
+                        parsed_reqs.append(Requirement(raw_req))
+                    except InvalidRequirement:
+                        continue
+            manifest_groups.append((manifest, group, project_name, parsed_reqs))
+
+    picked_install: tuple[Path, str] | None = None
+    if installs:
+        package, extra = next(iter(installs))
+        exact_install: list[tuple[Path, str]] = []
+        inferred_install: list[tuple[Path, str]] = []
+        for manifest, group, project_name, parsed_reqs in manifest_groups:
+            if project_name == package and canonicalize_name(group) == extra:
+                exact_install.append((manifest, group))
+            elif any(
+                canonicalize_name(req.name) == package
+                and extra in {canonicalize_name(req_extra) for req_extra in req.extras}
+                for req in parsed_reqs
+            ):
+                inferred_install.append((manifest, group))
+        candidates = exact_install or inferred_install
+        if len(candidates) != 1:
+            return None
+        picked_install = candidates[0]
+
+    picked_module: tuple[Path, str] | None = None
+    if modules:
+        mod = next(iter(modules))
+        exact_module: list[tuple[Path, str]] = []
+        inferred_module: list[tuple[Path, str]] = []
+        for manifest, group, _project_name, parsed_reqs in manifest_groups:
+            if canonicalize_name(group) == mod:
+                exact_module.append((manifest, group))
+            elif any(
+                canonicalize_name(req.name) == mod
+                or mod in {canonicalize_name(req_extra) for req_extra in req.extras}
+                for req in parsed_reqs
+            ):
+                inferred_module.append((manifest, group))
+        candidates = exact_module or inferred_module
+        if len(candidates) != 1:
+            return None
+        picked_module = candidates[0]
+
+    if picked_install is not None and picked_module is not None and picked_install != picked_module:
+        return None
+    chosen = picked_install or picked_module
+    if chosen is None:
+        return None
+    manifest, group = chosen
+    if canonicalize_name(group) in {
         canonicalize_name(item) for item in contract.runtime.extras
     }:
         return None
-    manifest, group = matches[0]
     patch = RuntimePlanPatch(
         base_contract_hash=_contract_hash(contract),
         runtime=contract.runtime.model_copy(
@@ -377,98 +581,637 @@ def _explicit_dependency_candidate(
     return patch
 
 
+_PROVIDER_SCAN_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts")
+_PROVIDER_SCAN_FILE_CAP = 2000
+_PROVIDER_QUOTED_LITERALS = re.compile(r"""["']([A-Za-z0-9][A-Za-z0-9_.-]{0,47})["']""")
+_PROVIDER_FAILING_RE = re.compile(
+    r"""(?:against\s+the\s+["']?(\w[\w-]*)["']?\s+provider|\bprovider\s+["'](\w[\w-]*)["'])""",
+    re.IGNORECASE,
+)
+_PROVIDER_ENV_GET_RE = re.compile(
+    r"""(?:getenv|get_secret_str|environ\.get|env::var)\(\s*["']([A-Z][A-Z0-9_]*)["'](?:\s*,\s*["']([^"']*)["'])?"""
+)
+_PROVIDER_JS_ENV_RE = re.compile(r"process\.env\.([A-Z][A-Z0-9_]*)")
+_ALIAS_PROVIDER_HINTS: dict[str, frozenset[str]] = {
+    "GOOGLE_API_KEY": frozenset({"google", "gemini"}),
+    "GEMINI_API_KEY": frozenset({"gemini", "google"}),
+    "AWS_ACCESS_KEY_ID": frozenset({"bedrock"}),
+    "AWS_BEARER_TOKEN_BEDROCK": frozenset({"bedrock"}),
+}
+
+
+class _ProviderFailure(NamedTuple):
+    kind: Literal["unconfigured", "credentials_missing"]
+    failing: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _ProviderSelector:
+    env_name: str
+    options: tuple[str, ...]
+    default: str | None
+    path: Path
+
+
+def _canon_provider(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+
+
+def _provider_failure(
+    guidance: str, diagnostics: tuple[HarnessDiagnostic, ...] = ()
+) -> _ProviderFailure | None:
+    parts: list[str] = []
+    logs = _process_logs(guidance)
+    if logs is not None:
+        parts.append(logs)
+    for item in diagnostics:
+        if item.redacted_message:
+            parts.append(item.redacted_message)
+    combined = "\n".join(parts)
+    if not combined:
+        return None
+    if PROVIDER_UNCONFIGURED.search(combined):
+        kind: Literal["unconfigured", "credentials_missing"] = "unconfigured"
+    elif PROVIDER_CREDENTIALS_MISSING.search(combined):
+        kind = "credentials_missing"
+    else:
+        return None
+    failing = frozenset(
+        _canon_provider(match.group(1) or match.group(2))
+        for match in _PROVIDER_FAILING_RE.finditer(combined)
+        if (match.group(1) or match.group(2))
+    )
+    return _ProviderFailure(kind=kind, failing=failing)
+
+
+def _alias_providers(aliases: frozenset[str]) -> frozenset[str]:
+    providers: set[str] = set()
+    for alias in aliases:
+        if alias in _ALIAS_PROVIDER_HINTS:
+            providers.update(_ALIAS_PROVIDER_HINTS[alias])
+            continue
+        match = re.fullmatch(r"([A-Z][A-Z0-9]*)_API_KEY", alias)
+        if match:
+            providers.add(_canon_provider(match.group(1)))
+    return frozenset(p for p in providers if p)
+
+
+def _is_base_settings_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        if isinstance(base, ast.Name) and base.id == "BaseSettings":
+            return True
+        if isinstance(base, ast.Attribute) and base.attr == "BaseSettings":
+            return True
+    return False
+
+
+def _extract_settings_config(node: ast.ClassDef) -> tuple[bool, str]:
+    """Return (supported, env_prefix) for a BaseSettings class; fail closed on dynamic/case-sensitive configs."""
+    env_prefix = ""
+
+    def _apply_option(opt_name: str | None, opt_val: ast.expr) -> tuple[bool, str | None]:
+        if opt_name is None:
+            return (False, None)
+        if opt_name == "alias_generator":
+            return (False, None)
+        if opt_name == "case_sensitive":
+            if not (isinstance(opt_val, ast.Constant) and opt_val.value is False):
+                return (False, None)
+        elif opt_name == "env_prefix":
+            if not (isinstance(opt_val, ast.Constant) and isinstance(opt_val.value, str)):
+                return (False, None)
+            return (True, opt_val.value)
+        return (True, None)
+
+    for kw in node.keywords:
+        ok, maybe_prefix = _apply_option(kw.arg, kw.value)
+        if not ok:
+            return (False, "")
+        if maybe_prefix is not None:
+            env_prefix = maybe_prefix
+
+    for stmt in node.body:
+        config_value: ast.expr | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == "model_config"
+        ) or (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "model_config"
+            and stmt.value is not None
+        ):
+            config_value = stmt.value
+
+        if config_value is not None:
+            if isinstance(config_value, ast.Call):
+                func = config_value.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else func.attr
+                    if isinstance(func, ast.Attribute)
+                    else ""
+                )
+                if config_value.args or func_name not in {
+                    "SettingsConfigDict",
+                    "ConfigDict",
+                    "dict",
+                }:
+                    return (False, "")
+                for kw in config_value.keywords:
+                    ok, maybe_prefix = _apply_option(kw.arg, kw.value)
+                    if not ok:
+                        return (False, "")
+                    if maybe_prefix is not None:
+                        env_prefix = maybe_prefix
+            elif isinstance(config_value, ast.Dict):
+                for k, v in zip(config_value.keys, config_value.values, strict=True):
+                    if k is None:
+                        return (False, "")
+                    if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                        return (False, "")
+                    ok, maybe_prefix = _apply_option(k.value, v)
+                    if not ok:
+                        return (False, "")
+                    if maybe_prefix is not None:
+                        env_prefix = maybe_prefix
+            else:
+                return (False, "")
+        elif isinstance(stmt, ast.ClassDef) and stmt.name == "Config":
+            for inner in stmt.body:
+                inner_name: str | None = None
+                inner_val: ast.expr | None = None
+                if (
+                    isinstance(inner, ast.Assign)
+                    and len(inner.targets) == 1
+                    and isinstance(inner.targets[0], ast.Name)
+                ):
+                    inner_name, inner_val = inner.targets[0].id, inner.value
+                elif (
+                    isinstance(inner, ast.AnnAssign)
+                    and isinstance(inner.target, ast.Name)
+                    and inner.value is not None
+                ):
+                    inner_name, inner_val = inner.target.id, inner.value
+                if inner_name is not None and inner_val is not None:
+                    ok, maybe_prefix = _apply_option(inner_name, inner_val)
+                    if not ok:
+                        return (False, "")
+                    if maybe_prefix is not None:
+                        env_prefix = maybe_prefix
+    return (True, env_prefix)
+
+
+def _annotation_literal_or_str(ann: ast.expr) -> tuple[Literal["literal", "str", "other"], tuple[str, ...]]:
+    """Inspect a Pydantic field annotation for Literal['a', 'b'] or str (including Optional / | None)."""
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        sides = [ann.left, ann.right]
+        non_none = [
+            s for s in sides if not (isinstance(s, ast.Constant) and s.value is None)
+        ]
+        if len(non_none) == 1:
+            return _annotation_literal_or_str(non_none[0])
+        return ("other", ())
+    if isinstance(ann, ast.Subscript):
+        base = ann.value
+        base_name = base.id if isinstance(base, ast.Name) else base.attr if isinstance(base, ast.Attribute) else ""
+        if base_name == "Optional":
+            return _annotation_literal_or_str(ann.slice)
+        if base_name == "Literal":
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            values: list[str] = []
+            for elt in elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    values.append(elt.value)
+                else:
+                    return ("other", ())
+            return ("literal", tuple(dict.fromkeys(values)))
+        return ("other", ())
+    if isinstance(ann, ast.Name) and ann.id == "str":
+        return ("str", ())
+    return ("other", ())
+
+
+def _field_default_or_skip(value: ast.expr | None) -> tuple[bool, str | None]:
+    """Return (supported, default_str) for an AnnAssign value; fail closed on Field(alias/validation_alias/env)."""
+    if value is None:
+        return (True, None)
+    if isinstance(value, ast.Constant):
+        if isinstance(value.value, str):
+            return (True, value.value)
+        if value.value is None:
+            return (True, None)
+        return (False, None)
+    if isinstance(value, ast.Call):
+        func = value.func
+        func_name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if func_name != "Field":
+            return (False, None)
+        default: str | None = None
+        if value.args:
+            first = value.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                default = first.value
+            elif isinstance(first, ast.Constant) and (
+                first.value is Ellipsis or first.value is None
+            ):
+                default = None
+            else:
+                return (False, None)
+        for kw in value.keywords:
+            if kw.arg in {"alias", "validation_alias", "env"}:
+                return (False, None)
+            if kw.arg == "default":
+                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    default = kw.value.value
+                elif isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    default = None
+                else:
+                    return (False, None)
+        return (True, default)
+    return (False, None)
+
+
+def _provider_selectors(path: Path, text: str) -> list[_ProviderSelector]:
+    """Extract env-var and Pydantic BaseSettings provider selectors from a source file."""
+    quoted = tuple(dict.fromkeys(_PROVIDER_QUOTED_LITERALS.findall(text)))
+    selectors: list[_ProviderSelector] = []
+    seen: set[tuple[str, tuple[str, ...], str | None]] = set()
+
+    def add(env_name: str, options: tuple[str, ...], default: str | None) -> None:
+        key = (env_name, options, default)
+        if key not in seen:
+            seen.add(key)
+            selectors.append(
+                _ProviderSelector(env_name=env_name, options=options, default=default, path=path)
+            )
+
+    for match in _PROVIDER_ENV_GET_RE.finditer(text):
+        name, default = match.group(1), match.group(2)
+        if "PROVIDER" in name:
+            add(name, quoted, default)
+    for match in _PROVIDER_JS_ENV_RE.finditer(text):
+        name = match.group(1)
+        if "PROVIDER" in name:
+            add(name, quoted, None)
+
+    if path.suffix == ".py":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return selectors
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef) or not _is_base_settings_class(node):
+                continue
+            supported_cfg, env_prefix = _extract_settings_config(node)
+            if not supported_cfg:
+                continue
+            for stmt in node.body:
+                if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                    continue
+                field_name = stmt.target.id
+                if not re.search(r"(?:^|_)provider$", field_name, re.IGNORECASE):
+                    continue
+                kind, lit_options = _annotation_literal_or_str(stmt.annotation)
+                if kind == "other":
+                    continue
+                supported_field, default = _field_default_or_skip(stmt.value)
+                if not supported_field:
+                    continue
+                options = lit_options if kind == "literal" else quoted
+                env_name = f"{env_prefix}{field_name}".upper()
+                add(env_name, options, default)
+
+    return selectors
+
+
+def _safe_workdir(root: Path, runtime: Runtime) -> tuple[str, Path] | None:
+    """Validate and resolve runtime.workdir inside root; None when unsafe or missing."""
+    raw = (runtime.workdir or "").strip()
+    if any(ch in raw for ch in ("\\", "$", "\x00")):
+        return None
+    trimmed = raw.strip("/")
+    rel = PurePosixPath(trimmed) if trimmed else PurePosixPath(".")
+    if (
+        raw.startswith("/")
+        or ".." in rel.parts
+        or any(part in {".git", ".aws", ".ssh"} for part in rel.parts)
+    ):
+        return None
+    resolved_root = root.resolve()
+    rel_s = "" if str(rel) == "." else rel.as_posix()
+    if not rel_s:
+        return ("", resolved_root)
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        resolved_dir = cur.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not resolved_dir.is_relative_to(resolved_root) or not resolved_dir.is_dir():
+        return None
+    return (rel_s, resolved_dir)
+
+
+def _workdir_config_paths(root: Path, runtime: Runtime) -> tuple[str, ...]:
+    """Selector dotenv candidate paths inside runtime.workdir; () when workdir is unsafe."""
+    safe = _safe_workdir(root, runtime)
+    if safe is None:
+        return ()
+    rel_s, _ = safe
+    return tuple(f"{rel_s}/{name}" if rel_s else name for name in (".env", ".alk-runtime.env"))
+
+
+def _selector_config_path(
+    root: Path, runtime: Runtime, name: str, provider: str, aliases: frozenset[str]
+) -> str | None:
+    """Choose the config file for a provider selector without clobbering user aliases or symlinks."""
+    if name in aliases:
+        return None
+    for resource in runtime.config_files.values():
+        if name in resource.secret_aliases:
+            return None
+    existing_paths = [
+        path
+        for path, resource in runtime.config_files.items()
+        if name in resource.values
+    ]
+    if len(existing_paths) > 1:
+        return None
+    if len(existing_paths) == 1:
+        existing_path = existing_paths[0]
+        if runtime.config_files[existing_path].values.get(name) == provider:
+            return None
+        return existing_path
+    for candidate in _workdir_config_paths(root, runtime):
+        if candidate in runtime.config_files or not os.path.lexists(root / candidate):
+            return candidate
+    return None
+
+
+def _traceback_provider_sources(
+    source_root: Path, root: Path, logs: str
+) -> tuple[list[tuple[Path, str]], list[_ProviderSelector]]:
+    """Collect provider selectors from source files cited in target tracebacks."""
+    file_texts: list[tuple[Path, str]] = []
+    seen_paths: set[Path] = set()
+    for raw in re.findall(r'File "([^"]+)", line \d+', logs):
+        parts = Path(raw).parts
+        for index in range(len(parts)):
+            candidate = source_root.joinpath(*parts[index:])
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+                if (
+                    resolved in seen_paths
+                    or not resolved.is_relative_to(root)
+                    or not resolved.is_file()
+                    or resolved.stat().st_size > 1_000_000
+                ):
+                    continue
+                rel = resolved.relative_to(root).as_posix()
+                if secret_text(rel):
+                    continue
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+            except (OSError, RuntimeError, ValueError):
+                continue
+            seen_paths.add(resolved)
+            file_texts.append((resolved, text))
+            break
+
+    selectors: list[_ProviderSelector] = []
+    for path, text in file_texts:
+        selectors.extend(_provider_selectors(path, text))
+    return file_texts, selectors
+
+
+def _scan_provider_sources(
+    root: Path, runtime: Runtime, launcher_token: str
+) -> tuple[list[tuple[Path, str]], list[_ProviderSelector], str | None] | None:
+    """Walk the process's source scope for provider selectors and launcher evidence (fail closed at cap)."""
+    agent_root, _callable_folder = _chat_ingress_scope(root, runtime)
+    safe_workdir = _safe_workdir(root, runtime)
+    if safe_workdir is None:
+        return None
+    workdir_rel, candidate_workdir = safe_workdir
+    scan_root = agent_root
+    if workdir_rel and candidate_workdir.is_relative_to(agent_root):
+        scan_root = candidate_workdir
+    if not scan_root.is_relative_to(root) or not scan_root.is_dir():
+        return None
+
+    file_texts: list[tuple[Path, str]] = []
+    selectors: list[_ProviderSelector] = []
+    launcher_evidence: str | None = None
+    files_seen = 0
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        pruned: list[str] = []
+        for d in sorted(dirnames):
+            if d in _REPL_SKIPPED_DIRS or d.startswith("."):
+                continue
+            if (Path(dirpath) / d).is_symlink():
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
+        for filename in sorted(filenames):
+            candidate = Path(dirpath) / filename
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
+                rel = resolved.relative_to(root).as_posix()
+                if secret_text(rel):
+                    continue
+                files_seen += 1
+                if files_seen > _PROVIDER_SCAN_FILE_CAP:
+                    return None
+                if resolved.stat().st_size > 1_000_000:
+                    continue
+                if (
+                    launcher_token
+                    and launcher_evidence is None
+                    and resolved.suffix not in _PROVIDER_SCAN_SUFFIXES
+                    and filename in {"pyproject.toml", "package.json", "Dockerfile", "Makefile"}
+                ):
+                    meta_text = resolved.read_text(encoding="utf-8", errors="replace")
+                    if _whole_word(launcher_token, meta_text[:100_000]):
+                        launcher_evidence = rel
+                    continue
+                if resolved.suffix not in _PROVIDER_SCAN_SUFFIXES:
+                    continue
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if (
+                launcher_token
+                and launcher_evidence is None
+                and _whole_word(launcher_token, text[:100_000])
+            ):
+                launcher_evidence = rel
+            file_texts.append((resolved, text))
+            selectors.extend(_provider_selectors(resolved, text))
+    return file_texts, selectors, launcher_evidence
+
+
 def _provider_selector_candidate(
     source_root: Path,
     contract: AgentContract,
     guidance: str,
+    diagnostics: tuple[HarnessDiagnostic, ...] = (),
     *,
+    available_secret_aliases: frozenset[str] = frozenset(),
     diagnostic_code: Literal[
         "chat_ingress_failed", "chat_tool_evidence_unverified"
     ] = "chat_ingress_failed",
 ) -> RuntimePlanPatch | None:
-    """Select a source-declared provider when the target reports none is configured."""
-    marker = "<untrusted_current_target_process_logs>"
-    closing = "</untrusted_current_target_process_logs>"
+    """Select a source-declared provider when the target reports none is configured or default creds are missing."""
     runtime = contract.runtime
     interface = runtime.interface if runtime else None
-    if (
-        marker not in guidance
-        or closing not in guidance
-        or not interface
-    ):
+    if runtime is None or not interface:
         return None
-    logs = guidance.rsplit(marker, 1)[1].split(closing, 1)[0]
-    if not re.search(
-        r"(?:no_provider_configured|provider.{0,40}(?:not|isn't).{0,20}configured|"
-        r"not connected to any AI provider)",
-        logs,
-        re.I,
-    ):
+    failure = _provider_failure(guidance, diagnostics)
+    if failure is None:
         return None
 
-    providers = _provider_values(runtime)
+    root = source_root.resolve()
+    logs = _process_logs(guidance) or ""
 
-    evidence: list[tuple[Path, str, str, int]] = []
-    for raw in re.findall(r'File "([^"]+)", line \d+', logs):
-        parts = Path(raw).parts
-        for index in range(len(parts)):
-            path = source_root.joinpath(*parts[index:])
-            try:
-                resolved = path.resolve()
-                if (
-                    resolved.is_relative_to(source_root.resolve())
-                    and resolved.is_file()
-                    and resolved.stat().st_size <= 1_000_000
+    # 1. Inspect traceback-cited files first (existing behavior).
+    file_texts, selectors = _traceback_provider_sources(source_root, root, logs)
+
+    # 2. If tracebacks yielded no selector, walk the process's source scope (fail closed at 2000 files).
+    launcher_token = (
+        runtime.command[0]
+        if runtime.command
+        and Path(runtime.command[0]).name.casefold() not in _SAFE_RUNTIME_LAUNCHERS
+        else ""
+    )
+    launcher_evidence: str | None = None
+    if not selectors:
+        scanned = _scan_provider_sources(root, runtime, launcher_token)
+        if scanned is None:
+            return None
+        scanned_texts, scanned_selectors, launcher_evidence = scanned
+        file_texts.extend(scanned_texts)
+        selectors.extend(scanned_selectors)
+
+    if not selectors:
+        return None
+
+    chosen: tuple[Path, str, str] | None = None
+    # 3a. Preserve existing _provider_values scoring for `unconfigured` first.
+    if failure.kind == "unconfigured":
+        providers = _provider_values(runtime)
+        text_by_path = dict(file_texts)
+        evidence: list[tuple[Path, str, str, int]] = []
+        for sel in selectors:
+            text = text_by_path.get(sel.path, "")
+            default_canon = _canon_provider(sel.default) if sel.default is not None else None
+            for provider_rank, provider in enumerate(providers):
+                if _canon_provider(provider) in failure.failing:
+                    continue
+                matched_opt = next(
+                    (opt for opt in sel.options if opt.lower() == provider.lower()),
+                    None,
+                )
+                if matched_opt is None or (
+                    default_canon is not None and _canon_provider(matched_opt) == default_canon
                 ):
-                    text = resolved.read_text(encoding="utf-8", errors="replace")
-                    names = set(
-                        re.findall(
-                            r"(?:getenv|get_secret_str|environ\.get|env::var)"
-                            r"\(\s*[\"']([A-Z][A-Z0-9_]*)[\"']",
-                            text,
-                        )
-                    ) | set(re.findall(r"process\.env\.([A-Z][A-Z0-9_]*)", text))
-                    for name in names:
-                        if "PROVIDER" not in name:
-                            continue
-                        for provider_rank, provider in enumerate(providers):
-                            if re.search(
-                                rf"[\"']{re.escape(provider)}[\"']", text, re.I
-                            ):
-                                score = (
-                                    (20 if name.endswith("INFERENCE_PROVIDER") else 0)
-                                    + (10 if name.endswith("MODEL_PROVIDER") else 0)
-                                    + text.count(name)
-                                    + len(providers)
-                                    - provider_rank
-                                )
-                                evidence.append((resolved, name, provider, score))
-                    break
-            except (OSError, RuntimeError, ValueError):
+                    continue
+                score = (
+                    (20 if sel.env_name.endswith("INFERENCE_PROVIDER") else 0)
+                    + (10 if sel.env_name.endswith("MODEL_PROVIDER") else 0)
+                    + text.count(sel.env_name)
+                    + len(providers)
+                    - provider_rank
+                )
+                evidence.append((sel.path, sel.env_name, matched_opt, score))
+        if evidence:
+            evidence.sort(key=lambda item: (-item[3], item[1], item[2], str(item[0])))
+            top = evidence[0]
+            if (
+                len(evidence) > 1
+                and evidence[1][3] == top[3]
+                and evidence[1][1:3] != top[1:3]
+            ):
+                return None
+            chosen = (top[0], top[1], top[2])
+
+    # 3b. Alias-backed selection for `credentials_missing`, or fallback for `unconfigured`.
+    if chosen is None:
+        alias_providers = _alias_providers(available_secret_aliases)
+        if not alias_providers:
+            return None
+        if failure.kind == "credentials_missing" and (failure.failing & alias_providers):
+            return None
+        model_namespace = (
+            _canon_provider(interface.model.split("/", 1)[0])
+            if interface.model and "/" in interface.model
+            else ""
+        )
+        candidates: dict[tuple[str, str], _ProviderSelector] = {}
+        for sel in selectors:
+            default_canon = _canon_provider(sel.default) if sel.default is not None else None
+            if (
+                failure.kind == "credentials_missing"
+                and default_canon
+                and default_canon in alias_providers
+            ):
                 continue
-    if not evidence:
+            for opt in sel.options:
+                canon_opt = _canon_provider(opt)
+                if (
+                    canon_opt in alias_providers
+                    and canon_opt not in failure.failing
+                    and canon_opt != default_canon
+                ):
+                    candidates.setdefault((sel.env_name, opt), sel)
+        if len(candidates) != 1:
+            return None
+        (env_name, opt), sel = next(iter(candidates.items()))
+        if model_namespace:
+            # If interface.model explicitly names a *different* option declared on this selector, fail closed.
+            declared_canons = {_canon_provider(o) for o in sel.options}
+            ns_variants = {model_namespace, model_namespace.removesuffix("-ai")}
+            matching_ns = declared_canons & ns_variants
+            if matching_ns and _canon_provider(opt) not in matching_ns:
+                return None
+        chosen = (sel.path, env_name, opt)
+
+    path, name, provider = chosen
+    config_path = _selector_config_path(
+        root, runtime, name, provider, available_secret_aliases
+    )
+    if config_path is None:
         return None
-    evidence.sort(key=lambda item: (-item[3], item[1], item[2], str(item[0])))
-    selected = evidence[0]
-    if (
-        len(evidence) > 1
-        and evidence[1][3] == selected[3]
-        and evidence[1][1:3] != selected[1:3]
-    ):
-        return None
-    path, name, provider, _score = selected
     resources = dict(runtime.config_files)
-    config_path = ".env" if not (source_root / ".env").exists() else ".alk-runtime.env"
     previous = resources.get(config_path, RuntimeConfigFile())
-    if previous.values.get(name) == provider:
-        return None
     resources[config_path] = previous.model_copy(
         update={"values": {**previous.values, name: provider}}
     )
+    rel_selector = path.relative_to(root).as_posix()
+    evidence_paths_list = [rel_selector]
+    if launcher_token:
+        sel_text = dict(file_texts).get(path, "")
+        if (
+            not _whole_word(launcher_token, sel_text[:100_000])
+            and launcher_evidence
+            and launcher_evidence not in evidence_paths_list
+        ):
+            evidence_paths_list.append(launcher_evidence)
     patch = RuntimePlanPatch(
         base_contract_hash=_contract_hash(contract),
         runtime=runtime.model_copy(update={"config_files": resources}),
-        evidence_paths=(path.relative_to(source_root.resolve()).as_posix(),),
+        evidence_paths=tuple(evidence_paths_list),
         diagnostic_codes=(diagnostic_code,),
         summary="Select the source-declared model provider requested by the submitted runtime.",
     )
@@ -478,6 +1221,7 @@ def _provider_selector_candidate(
             contract,
             patch,
             allowed_diagnostic_codes={diagnostic_code},
+            available_secret_aliases=available_secret_aliases,
         )
     except (OSError, ValueError):
         return None
@@ -509,6 +1253,9 @@ def _source_backed_provider_selector_update(
     original: Runtime | None,
     runtime: Runtime,
     evidence_files: list[Path],
+    available_secret_aliases: frozenset[str] = frozenset(),
+    *,
+    root: Path,
 ) -> bool:
     if (
         original is None
@@ -517,11 +1264,12 @@ def _source_backed_provider_selector_update(
         or not original.config_files.keys() <= runtime.config_files.keys()
     ):
         return False
+    allowed_new_paths = set(_workdir_config_paths(root, runtime))
     changes: list[tuple[str, str]] = []
     for path, resource in runtime.config_files.items():
         previous = original.config_files.get(path)
         if previous is None:
-            if path not in {".env", ".alk-runtime.env"} or resource.secret_aliases:
+            if path not in allowed_new_paths or resource.secret_aliases:
                 return False
             before = {}
         else:
@@ -540,18 +1288,28 @@ def _source_backed_provider_selector_update(
     if len(changes) != 1:
         return False
     name, provider = changes[0]
-    if "PROVIDER" not in name or provider not in _provider_values(runtime):
+    if "PROVIDER" not in name:
         return False
-    return any(
-        path.stat().st_size <= 1_000_000
-        and re.search(
-            rf"(?:getenv|get_secret_str|environ\.get|env::var)\(\s*[\"']{re.escape(name)}[\"']|"
-            rf"process\.env\.{re.escape(name)}",
-            text := path.read_text(encoding="utf-8", errors="replace"),
-        )
-        and re.search(rf"[\"']{re.escape(provider)}[\"']", text, re.I)
-        for path in evidence_files
-    )
+    allowed_runtime_providers = set(_provider_values(runtime))
+    alias_providers = _alias_providers(available_secret_aliases)
+    if (
+        provider not in allowed_runtime_providers
+        and _canon_provider(provider) not in alias_providers
+    ):
+        return False
+    for path in evidence_files:
+        if path.stat().st_size > 1_000_000:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for sel in _provider_selectors(path, text):
+            default_canon = _canon_provider(sel.default) if sel.default is not None else None
+            if (
+                sel.env_name == name
+                and provider in sel.options
+                and (default_canon is None or _canon_provider(provider) != default_canon)
+            ):
+                return True
+    return False
 
 
 _FILE_SECRET_ALIAS_SUFFIXES = ("_JSON", "_FILE", "_PATH")
@@ -757,6 +1515,192 @@ def _secret_file_alias_candidate(
     return patch
 
 
+_SPLIT_POSTGRES_LOG_RE = re.compile(
+    r"""(?:password authentication failed for user ["']?postgres["']?"""
+    r"""|role ["']?postgres["']? does not exist"""
+    r"""|port 5432 failed"""
+    r"""|ECONNREFUSED[^\n]{0,60}:5432)""",
+    re.IGNORECASE,
+)
+_SPLIT_DB_SCAN_MAX_FILES = 1_000
+_SPLIT_DB_SCAN_MAX_BYTES = 20_000_000
+
+
+def _split_database_candidate(
+    source_root: Path,
+    contract: AgentContract,
+    guidance: str,
+    *,
+    diagnostic_code: Literal[
+        "chat_ingress_failed", "process_dependency_timeout"
+    ] = "chat_ingress_failed",
+) -> RuntimePlanPatch | None:
+    """Wire split PostgreSQL settings to the world database when the target hits localhost:5432/postgres."""
+    from .contract import RuntimeConfigFile
+    from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
+
+    runtime = contract.runtime
+    if runtime is None or runtime.execution == "compose" or runtime.compose_file:
+        return None
+    logs = _process_logs(guidance)
+    if logs is None or not _SPLIT_POSTGRES_LOG_RE.search(logs):
+        return None
+
+    root = source_root.resolve()
+    safe_workdir = _safe_workdir(root, runtime)
+    if safe_workdir is None:
+        return None
+    workdir_rel, scan_root = safe_workdir
+    if not scan_root.is_dir():
+        return None
+
+    config_rel = f"{workdir_rel}/.alk-world-database.env" if workdir_rel else ".alk-world-database.env"
+    config_disk = root / config_rel
+
+    existing_values: dict[str, str] = {
+        key: value
+        for resource in runtime.config_files.values()
+        for key, value in resource.values.items()
+    }
+    existing_secret_names: set[str] = {
+        name
+        for resource in runtime.config_files.values()
+        for name in (*resource.secret_aliases, *resource.secret_aliases.values())
+    }
+    part_tokens = tuple(f"{{{{{part}}}}}" for part in WORLD_DATABASE_PARTS)
+    hit_families: list[tuple[str, str, str, str, str]] = []
+    evidence_paths: list[str] = []
+    launcher_token = (
+        runtime.command[0]
+        if runtime.command
+        and Path(runtime.command[0]).name.casefold() not in _SAFE_RUNTIME_LAUNCHERS
+        else ""
+    )
+    launcher_evidence: str | None = None
+
+    files_scanned = 0
+    bytes_scanned = 0
+    stop_scan = False
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        if stop_scan:
+            break
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _REPL_SKIPPED_DIRS
+            and not d.startswith(".")
+            and not (Path(dirpath) / d).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if (
+                files_scanned >= _SPLIT_DB_SCAN_MAX_FILES
+                or bytes_scanned >= _SPLIT_DB_SCAN_MAX_BYTES
+            ):
+                stop_scan = True
+                break
+            candidate = Path(dirpath) / filename
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
+                rel = resolved.relative_to(root).as_posix()
+                if secret_text(rel):
+                    continue
+                if resolved.stat().st_size > 1_000_000:
+                    continue
+                raw = resolved.read_bytes()
+            except OSError:
+                continue
+            files_scanned += 1
+            bytes_scanned += len(raw)
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            if (
+                launcher_token
+                and launcher_evidence is None
+                and _whole_word(launcher_token, text[:100_000])
+            ):
+                launcher_evidence = rel
+            matched_here = False
+            for family in SPLIT_DATABASE_SETTINGS:
+                if any(_whole_word(member, text) for member in family):
+                    matched_here = True
+                    if family not in hit_families:
+                        hit_families.append(family)
+            if matched_here and rel not in evidence_paths and len(evidence_paths) < 7:
+                evidence_paths.append(rel)
+            if (
+                len(hit_families) == len(SPLIT_DATABASE_SETTINGS)
+                and len(evidence_paths) >= 7
+                and (not launcher_token or launcher_evidence is not None)
+            ):
+                stop_scan = True
+                break
+
+    if launcher_evidence and launcher_evidence not in evidence_paths:
+        evidence_paths.append(launcher_evidence)
+
+    target_tokens: dict[str, str] = {}
+    for family in hit_families:
+        if any(member in existing_secret_names for member in family):
+            continue
+        if all(
+            existing_values.get(member) == token
+            for member, token in zip(family, part_tokens, strict=True)
+        ):
+            continue
+        for member, token in zip(family, part_tokens, strict=True):
+            target_tokens[member] = token
+    if not target_tokens or not evidence_paths:
+        return None
+
+    resources = {
+        path: resource.model_copy(
+            update={
+                "values": {
+                    key: target_tokens.get(key, value)
+                    for key, value in resource.values.items()
+                }
+            }
+        )
+        for path, resource in runtime.config_files.items()
+    }
+    remaining = {
+        key: token
+        for key, token in target_tokens.items()
+        if key not in existing_values
+    }
+    if remaining:
+        if (
+            config_rel in runtime.config_files
+            or config_disk.exists()
+            or config_disk.is_symlink()
+        ):
+            return None
+        resources[config_rel] = RuntimeConfigFile(values=remaining)
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=runtime.model_copy(update={"config_files": resources}),
+        evidence_paths=tuple(evidence_paths),
+        diagnostic_codes=(diagnostic_code,),
+        summary="Wire source-declared split PostgreSQL settings to the world database.",
+    )
+    try:
+        validate_runtime_plan_patch(
+            source_root,
+            contract,
+            patch,
+            allowed_diagnostic_codes={diagnostic_code},
+        )
+    except (OSError, ValueError):
+        return None
+    patch._kit_made = True
+    return patch
+
+
 def _repair_progress(event: Event) -> None:
     """Log only tool names and typed outcomes; source reads may contain secrets."""
     if event.kind == TOOL:
@@ -829,14 +1773,12 @@ def _command_behavior(command):
     return result
 
 
-def _validate_ingress_command(root, runtime, evidence_files):
+def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | None = None):
     import tomllib
 
-    command = list(runtime.command)
-    if not command:
-        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
-    if command[0] in {"uv", "poetry"} and command[1:2] == ["run"]:
-        command = command[2:]
+    from .framework_servers import adk_server_evidenced
+
+    command = _strip_runner_prefix(list(runtime.command))
     if not command:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     launcher = Path(command[0]).name
@@ -864,11 +1806,14 @@ def _validate_ingress_command(root, runtime, evidence_files):
     project = {}
     if pyproject in evidence and pyproject.stat().st_size <= 1_000_000:
         project = tomllib.loads(pyproject.read_text())
-        package_dir = project.get("tool", {}).get("setuptools", {}).get("package-dir", {})
-        if isinstance(package_dir, dict) and isinstance(package_dir.get(""), str):
+        package_dir = _nested_dict(project, "tool", "setuptools", "package-dir")
+        if isinstance(package_dir.get(""), str):
             candidate = (workdir / package_dir[""]).resolve()
             if candidate.is_relative_to(root) and candidate.is_dir():
                 import_roots.add(candidate)
+        src_dir = (workdir / "src").resolve()
+        if src_dir.is_relative_to(root) and src_dir.is_dir():
+            import_roots.add(src_dir)
 
     def module(value):
         name = value.partition(":")[0]
@@ -879,23 +1824,75 @@ def _validate_ingress_command(root, runtime, evidence_files):
                  Path(*parts) / "__init__.py")
         return any((base / path).resolve() in evidence for base in import_roots for path in paths)
 
+    def uvicorn_target(args):
+        idx = 0
+        while idx < len(args):
+            token = args[idx]
+            if token.startswith("-"):
+                flag, has_eq, _ = token.partition("=")
+                if not has_eq and flag not in {"--factory", "--reload", "--proxy-headers", "--no-proxy-headers", "--access-log", "--no-access-log"}:
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            return token if ":" in token else None
+        return None
+
     if launcher.startswith("python"):
         valid = len(command) >= 3 and command[1] == "-m" and module(command[2])
+        valid = valid or (
+            len(command) >= 5
+            and command[1:4] == ["-m", "streamlit", "run"]
+            and script(command[4])
+        )
+        valid = valid or (
+            len(command) >= 4
+            and command[1:3] == ["-m", "uvicorn"]
+            and bool(target := uvicorn_target(command[3:]))
+            and module(target)
+        )
         valid = valid or (len(command) >= 2 and not command[1].startswith("-") and script(command[1]))
+    elif launcher == "streamlit":
+        valid = len(command) >= 3 and command[1] == "run" and script(command[2])
+    elif launcher == "uvicorn":
+        target = uvicorn_target(command[1:])
+        valid = bool(target and module(target))
     elif launcher in {"node", "bun"}:
         index = 2 if command[1:2] == ["run"] else 1
         valid = len(command) > index and script(command[index])
+    elif launcher == "npx":
+        idx = 1
+        while idx < len(command) and command[idx] in {"--no-install", "--no"}:
+            idx += 1
+        valid = (
+            len(command) > idx + 1
+            and command[idx] == "tsx"
+            and script(command[idx + 1])
+        )
     else:
         valid = script(command[0])
     if valid:
+        return
+    evidence_text = (
+        declared
+        if declared is not None
+        else "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+            if path.stat().st_size <= 1_000_000
+        )
+    )
+    if adk_server_evidenced(root, command, runtime.workdir, evidence_text):
         return
     for path in evidence_files:
         if path.stat().st_size > 1_000_000:
             continue
         if path == pyproject:
             body = project
-            scripts = body.get("project", {}).get("scripts", {})
-            scripts = {**body.get("tool", {}).get("poetry", {}).get("scripts", {}), **scripts}
+            scripts = {
+                **_nested_dict(body, "tool", "poetry", "scripts"),
+                **_nested_dict(body, "project", "scripts"),
+            }
             target = scripts.get(launcher)
             target = target.get("reference") if isinstance(target, dict) else target
             if isinstance(target, str) and module(target):
@@ -904,7 +1901,7 @@ def _validate_ingress_command(root, runtime, evidence_files):
             body = json.loads(path.read_text())
             if launcher in {"npm", "pnpm", "yarn", "bun"}:
                 index = 2 if command[1:2] == ["run"] else 1
-                if len(command) > index and command[index] in body.get("scripts", {}):
+                if len(command) > index and command[index] in _nested_dict(body, "scripts"):
                     return
             bins = body.get("bin", {})
             if isinstance(bins, str):
@@ -914,23 +1911,292 @@ def _validate_ingress_command(root, runtime, evidence_files):
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
-def _validate_ingress_repair(root, contract, runtime, evidence_files):
+_STANDARD_LLM_PROVIDER_ENV_VARS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_MODEL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "DEEPSEEK_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+        "COHERE_API_KEY",
+        "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY",
+        "XAI_API_KEY",
+        "LITELLM_API_KEY",
+        "MODEL_API_KEY",
+        "LLM_API_KEY",
+    }
+)
+_VALID_PROCESS_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+_LOCAL_EDITABLE_INSTALL_RE = re.compile(
+    r"^(?:uv\s+pip|pip3?|python3?\s+-m\s+pip)\s+install\s+(?:-e\s+\.|--editable\s+\.|\.)(?:\[[\w,.-]+\])?$"
+)
+
+
+def _is_allowed_required_env_addition(
+    before: dict[str, list[str]],
+    after: dict[str, list[str]],
+    available_secret_aliases: frozenset[str],
+) -> bool:
+    """Allow additive required_environment entries for declared secrets or standard LLM provider env vars."""
+    if before == after:
+        return True
+    for proc, vars_before in before.items():
+        if proc not in after or not set(vars_before) <= set(after[proc]):
+            return False
+    allowed_vars = available_secret_aliases | _STANDARD_LLM_PROVIDER_ENV_VARS
+    for proc, vars_after in after.items():
+        if not _VALID_PROCESS_NAME.fullmatch(proc):
+            return False
+        added = set(vars_after) - set(before.get(proc, ()))
+        if any(var not in allowed_vars for var in added):
+            return False
+    return True
+
+
+def _is_allowed_ingress_install(before: str, after: str) -> bool:
+    if before == after:
+        return True
+    normalized = " ".join(after.strip().split())
+    return bool(_LOCAL_EDITABLE_INSTALL_RE.fullmatch(normalized))
+
+
+def _is_allowed_ingress_extras(root: Path, original: Runtime, runtime: Runtime) -> bool:
+    if original.extras == runtime.extras:
+        return True
+    from packaging.utils import canonicalize_name
+
+    from .generated_runtime import (
+        _context_excludes,
+        python_workspace_root,
+        select_python_extras,
+    )
+
+    before_names = {canonicalize_name(name) for name in original.extras}
+    after_names = {canonicalize_name(name) for name in runtime.extras}
+    if not (before_names <= after_names):
+        return False
+    dependency_root = _dependency_root(root, runtime)
+    if dependency_root is None:
+        return False
+    try:
+        workspace_root = python_workspace_root(root, dependency_root)
+        prefix = dependency_root.relative_to(workspace_root)
+        select_python_extras(
+            workspace_root,
+            runtime.extras,
+            context_excludes=tuple(
+                (prefix / path).as_posix()
+                for path in _context_excludes(
+                    dependency_root, runtime, "pyproject.toml", runtime.command
+                )
+            ),
+        )
+    except Exception:  # noqa: BLE001 - reject any unselectable or undeclared extra
+        return False
+    return True
+
+
+_CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
+    {
+        "kind",
+        "protocol",
+        "port",
+        "path",
+        "health_path",
+        "request_template",
+        "response_path",
+        "model",
+        "entrypoint",
+        "mcp_tool",
+        "mcp_arg_name",
+        "command_input",
+    }
+)
+_SOURCE_ORIGIN_HEADERS = frozenset({"origin", "referer"})
+_SOURCE_ORIGIN_HEADER_PATTERNS = {
+    "origin": re.compile(r"(?<![A-Za-z])origins?(?![A-Za-z])", re.IGNORECASE),
+    "referer": re.compile(r"(?<![A-Za-z])referr?er(?![A-Za-z])", re.IGNORECASE),
+}
+
+
+def _source_origin_header_patch(
+    original: Runtime | None,
+    runtime: Runtime,
+    evidence_files: list[Path],
+) -> bool:
+    """Validate an exclusive additive static ``Origin`` / ``Referer`` header patch grounded in
+    cited source files (for servers whose CORS/CSRF middleware rejects requests lacking a trusted
+    local origin). Returns ``False`` when the patch adds no ``Origin``/``Referer`` header."""
+    if (
+        original is None
+        or original.interface is None
+        or runtime.interface is None
+        or original.interface.kind != "http"
+        or runtime.interface.kind != "http"
+        or len(runtime.interface.setup_requests) != len(original.interface.setup_requests)
+    ):
+        return False
+
+    orig_iface = original.interface
+    new_iface = runtime.interface
+    added: list[tuple[str, str]] = []
+
+    orig_top_lower = {k.lower() for k in orig_iface.headers_template}
+    added_top_keys: list[str] = []
+    for k, v in new_iface.headers_template.items():
+        if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_top_lower:
+            added_top_keys.append(k)
+            added.append((k, v))
+
+    added_setup_keys: list[list[str]] = []
+    for orig_req, new_req in zip(orig_iface.setup_requests, new_iface.setup_requests, strict=True):
+        orig_req_lower = {k.lower() for k in orig_req.headers_template}
+        req_added: list[str] = []
+        for k, v in new_req.headers_template.items():
+            if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_req_lower:
+                req_added.append(k)
+                added.append((k, v))
+        added_setup_keys.append(req_added)
+
+    if not added:
+        return False
+
+    stripped = runtime.model_dump()
+    for k in added_top_keys:
+        stripped["interface"]["headers_template"].pop(k, None)
+    for idx, keys in enumerate(added_setup_keys):
+        for k in keys:
+            stripped["interface"]["setup_requests"][idx]["headers_template"].pop(k, None)
+    if stripped != original.model_dump():
+        raise ValueError("runtime_repair_origin_header_repair_must_be_exclusive")
+
+    texts = [
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in evidence_files
+        if path.stat().st_size <= 1_000_000
+    ]
+    if not texts:
+        raise ValueError("runtime_repair_origin_header_evidence_required")
+
+    for header_name, value in added:
+        if (
+            not value
+            or not value.isascii()
+            or "{{" in value
+            or "}}" in value
+            or "\\" in value
+            or any(ch.isspace() for ch in value)
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        parsed = urlsplit(value)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("runtime_repair_origin_header_invalid") from exc
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.netloc.endswith(":")
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        origin_literal = f"{parsed.scheme}://{parsed.netloc}"
+        header_lower = header_name.lower()
+        if header_lower == "origin" and value != origin_literal:
+            raise ValueError("runtime_repair_origin_header_invalid")
+        if header_lower == "referer" and (
+            parsed.fragment
+            or "#" in value
+            or not value.startswith(origin_literal)
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        origin_pat = re.compile(
+            r"(?<![A-Za-z])" + re.escape(origin_literal) + r"(?![0-9A-Za-z.:@-])"
+        )
+        header_pat = _SOURCE_ORIGIN_HEADER_PATTERNS[header_lower]
+        if not any(origin_pat.search(text) and header_pat.search(text) for text in texts):
+            raise ValueError("runtime_repair_origin_header_evidence_required")
+    return True
+
+
+def _validate_ingress_repair(
+    root,
+    contract,
+    runtime,
+    evidence_files,
+    *,
+    available_secret_aliases: frozenset[str] = frozenset(),
+    declared: str | None = None,
+):
     from .contract import _runtime_template_names
 
     original = contract.runtime
-    if original is None or contract.modality != "chat" or runtime.model_dump(
-        exclude={"command", "workdir", "interface"}
-    ) != original.model_dump(exclude={"command", "workdir", "interface"}):
+    if (
+        original is None
+        or contract.modality != "chat"
+        or runtime.model_dump(
+            exclude={
+                "command",
+                "workdir",
+                "interface",
+                "required_environment",
+                "install",
+                "extras",
+            }
+        )
+        != original.model_dump(
+            exclude={
+                "command",
+                "workdir",
+                "interface",
+                "required_environment",
+                "install",
+                "extras",
+            }
+        )
+        or not _is_allowed_required_env_addition(
+            original.required_environment,
+            runtime.required_environment,
+            available_secret_aliases,
+        )
+        or not _is_allowed_ingress_install(original.install, runtime.install)
+        or not _is_allowed_ingress_extras(root, original, runtime)
+    ):
         raise ValueError("runtime_repair_ingress_runtime_changed")
     if (root / runtime.workdir).resolve() != (root / original.workdir).resolve():
         raise ValueError("runtime_repair_ingress_component_changed")
     if runtime.command != original.command:
-        _validate_ingress_command(root, runtime, evidence_files)
+        _validate_ingress_command(root, runtime, evidence_files, declared=declared)
     before, after = original.interface, runtime.interface
-    fields = {"kind", "protocol", "port", "path", "health_path", "request_template", "response_path", "model"}
-    if before is None or after is None or before.model_dump(exclude=fields) != after.model_dump(exclude=fields):
+    if (
+        before is None
+        or after is None
+        or before.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+        != after.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+    ):
         raise ValueError("runtime_repair_ingress_policy_changed")
-    if runtime.command == original.command and after == before:
+    if after.kind == "command" and not runtime.command:
+        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
+    if (
+        runtime.command == original.command
+        and after == before
+        and runtime.required_environment == original.required_environment
+        and runtime.install == original.install
+        and runtime.extras == original.extras
+    ):
         raise ValueError("runtime_repair_ingress_material_change_required")
     for path in (after.path, after.health_path):
         endpoint = urlsplit(urljoin("http://alk-runtime.invalid/", path.lstrip("/")))
@@ -967,7 +2233,7 @@ def _validate_ingress_repair(root, contract, runtime, evidence_files):
             or _request_behavior(before.request_template) != _request_behavior(after.request_template)):
         raise ValueError("runtime_repair_ingress_behavior_changed")
     if after.protocol == "json_template":
-        conversation_names = {"messages", "new_message", "new_message_content"}
+        conversation_names = {"messages", "new_message", "new_message_content", "user_message"}
 
         def canonical_values(value):
             if isinstance(value, dict):
@@ -1353,48 +2619,63 @@ def validate_runtime_plan_patch(
             )
         except SubfolderNotFound as exc:
             raise ValueError(f"runtime_repair_subfolder_not_found: {exc.subfolder}") from exc
-    if patch.mode not in {"runtime_plan", "chat_ingress"}:
+    if patch.mode not in {RuntimeRepairMode.RUNTIME_PLAN, RuntimeRepairMode.CHAT_INGRESS}:
         raise ValueError("runtime_repair_mode_invalid")
-    ingress_repair = patch.mode == "chat_ingress"
-    if ingress_repair and (not allow_ingress_repair or allowed_diagnostic_codes != {"chat_ingress_failed"}):
+    ingress_repair = patch.mode is RuntimeRepairMode.CHAT_INGRESS
+    if ingress_repair and (
+        not allow_ingress_repair
+        or allowed_diagnostic_codes
+        not in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+    ):
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
         raise ValueError("runtime_repair_base_contract_hash_mismatch")
-    from .framework_servers import langgraph_config_problem
+    from .framework_servers import (
+        adk_cli_chat_problem,
+        adk_server_evidenced,
+        langgraph_config_problem,
+    )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
     problem = langgraph_config_problem(root, patch.runtime.model_dump())
     if problem:
         raise ValueError(f"runtime_repair_langgraph_config_invalid: {problem}")
+    if contract.modality == "chat" and patch.runtime.command:
+        if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
+            raise ValueError(adk_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
         raise ValueError("runtime_repair_diagnostic_code_not_allowed")
-    evidence_files: list[Path] = []
-    for relative in patch.evidence_paths:
-        evidence = (root / relative).resolve()
-        try:
-            evidence.relative_to(root)
-        except ValueError as exc:
-            raise ValueError("runtime_repair_evidence_escapes_repository") from exc
-        if check_secret_list and secret_text(evidence.relative_to(root).as_posix()):
-            # Judged where it resolves, before it is opened or checked for: a listed file, a link
-            # to one and one that is missing get this same answer, so no guess is ever checked.
-            raise ValueError(f"runtime_repair_evidence_kept_out: {relative}")
-        if not evidence.exists():
-            raise ValueError(f"runtime_repair_evidence_missing: {relative}")
-        if evidence.is_file():
-            evidence_files.append(evidence)
+    evidence_files = _resolve_evidence_files(
+        root, patch.evidence_paths, check_secret_list=check_secret_list
+    )
 
     if check_secret_list and _runtime_names_listed_file(root, patch.runtime, contract.runtime):
         # The same answer as for evidence: a run of a listed file would put its first line in a
         # traceback or build error that goes back to the model.
         raise ValueError("runtime_repair_runtime_names_kept_out_file")
 
+    declared = (
+        "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            for path in evidence_files
+        )
+        if (ingress_repair or patch.runtime.command)
+        else ""
+    )
+
     if ingress_repair:
         if not evidence_files or len(evidence_files) != len(patch.evidence_paths):
             raise ValueError("runtime_repair_ingress_source_evidence_required")
-        _validate_ingress_repair(root, contract, patch.runtime, evidence_files)
+        _validate_ingress_repair(
+            root,
+            contract,
+            patch.runtime,
+            evidence_files,
+            available_secret_aliases=available_secret_aliases,
+            declared=declared,
+        )
 
     if patch.runtime_dependencies is not None:
         if allowed_diagnostic_codes != {"generated_runtime_plan_invalid"} or set(
@@ -1413,10 +2694,7 @@ def validate_runtime_plan_patch(
                 exclude={"reached": {"loader_module"}}
             ) != replacement.model_dump(exclude={"reached": {"loader_module"}}):
                 raise ValueError("runtime_repair_dependency_identity_changed")
-            if not original.engine or any(
-                getattr(original.reached, field)
-                for field in ("dsn_env", "host", "config_key", "loader_module")
-            ):
+            if not original.needs_connection_seam():
                 raise ValueError("runtime_repair_dependency_seam_already_configured")
             module = replacement.reached.loader_module
             parts = module.split(".")
@@ -1457,7 +2735,11 @@ def validate_runtime_plan_patch(
     provider_selector_repair = (
         allowed_diagnostic_codes == {"chat_tool_evidence_unverified"}
         and _source_backed_provider_selector_update(
-            contract.runtime, runtime, evidence_files
+            contract.runtime,
+            runtime,
+            evidence_files,
+            available_secret_aliases,
+            root=root,
         )
     )
     from .contract import _runtime_template_names
@@ -1526,7 +2808,7 @@ def validate_runtime_plan_patch(
                 if not isinstance(request, dict):
                     raise ValueError("runtime_repair_tool_observation_conversation_required")
                 if not _runtime_template_names(request) & {
-                    "messages", "new_message", "new_message_content",
+                    "messages", "new_message", "new_message_content", "user_message",
                 }:
                     raise ValueError("runtime_repair_tool_observation_conversation_required")
             if _request_behavior(before.request_template) != _request_behavior(
@@ -1556,20 +2838,32 @@ def validate_runtime_plan_patch(
             if path.stat().st_size <= 1_000_000
         ):
             raise ValueError("runtime_repair_local_auth_source_evidence_required")
+    origin_only = (
+        not ingress_repair
+        and bool(
+            allowed_diagnostic_codes
+            & {"credential_missing", "chat_ingress_failed", "chat_ingress_timeout"}
+        )
+        and _source_origin_header_patch(contract.runtime, runtime, evidence_files)
+    )
     repair_setup_auth = allowed_diagnostic_codes == {"credential_missing"} and bool(original_auth)
     add_local_auth = (
         allowed_diagnostic_codes == {"credential_missing"}
         and original_auth is None
         and auth is not None
     )
-    if allowed_diagnostic_codes == {"credential_missing"}:
+    if allowed_diagnostic_codes == {"credential_missing"} and not origin_only:
         if not auth:
             raise ValueError("runtime_repair_local_auth_addition_required")
         if runtime.model_dump(exclude={"interface"}) != contract.runtime.model_dump(
             exclude={"interface"}
         ):
             raise ValueError("runtime_repair_credential_only_local_auth_allowed")
-    if not ingress_repair and allowed_diagnostic_codes & {"chat_ingress_failed", "credential_missing"}:
+    if not ingress_repair and not origin_only and allowed_diagnostic_codes & {
+        "chat_ingress_failed",
+        "chat_ingress_timeout",
+        "credential_missing",
+    }:
         from packaging.utils import canonicalize_name
         from .generated_runtime import (
             _context_excludes,
@@ -1578,11 +2872,34 @@ def validate_runtime_plan_patch(
         )
 
         original = contract.runtime
+        ingress_hint = (
+            ": correcting command, interface kind/protocol, port/path/health_path, "
+            "request_template, response_path, or command_input requires mode=chat_ingress"
+            if (
+                allow_ingress_repair
+                and allowed_diagnostic_codes == {"chat_ingress_failed"}
+                and contract.modality == "chat"
+                and original is not None
+                and original.interface is not None
+                and runtime.interface is not None
+                and runtime.model_dump(exclude={"command", "interface"})
+                == original.model_dump(exclude={"command", "interface"})
+                and runtime.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+                == original.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+            )
+            else ""
+        )
         mutable = {"extras", "requirements_files", "config_files", "interface"}
+        if original is not None and _is_allowed_required_env_addition(
+            original.required_environment,
+            runtime.required_environment,
+            available_secret_aliases,
+        ):
+            mutable.add("required_environment")
         if original is None or runtime.model_dump(
             exclude=mutable
         ) != original.model_dump(exclude=mutable):
-            raise ValueError("runtime_repair_readiness_only_setup_allowed")
+            raise ValueError("runtime_repair_readiness_only_setup_allowed" + ingress_hint)
         if (runtime.interface is None) != (original.interface is None):
             raise ValueError("runtime_repair_readiness_interface_changed")
         if runtime.interface is not None and original.interface is not None:
@@ -1590,17 +2907,24 @@ def validate_runtime_plan_patch(
                 "setup_requests", "setup_secrets", "local_auth", "headers_template",
             }
             if (
-                allowed_diagnostic_codes == {"chat_ingress_failed"}
+                allowed_diagnostic_codes
+                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
                 and original.interface.kind == "http"
                 and original.interface.protocol == "json_template"
             ):
                 mutable_interface.add("response_path")
+            if (
+                allowed_diagnostic_codes
+                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+                and original.interface.kind in {"mcp", "callable"}
+            ):
+                mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
                 exclude=mutable_interface
             ) != original.interface.model_dump(
                 exclude=mutable_interface
             ):
-                raise ValueError("runtime_repair_readiness_interface_changed")
+                raise ValueError("runtime_repair_readiness_interface_changed" + ingress_hint)
             original_setup = original.interface.setup_requests
             repaired_setup = runtime.interface.setup_requests
             added_setup = repaired_setup[len(original_setup):]
@@ -1702,7 +3026,7 @@ def validate_runtime_plan_patch(
             raise ValueError("runtime_repair_readiness_requires_additive_dependencies")
         setup_changed = any(
             getattr(original, field) != getattr(runtime, field)
-            for field in ("config_files", "interface")
+            for field in ("config_files", "interface", "required_environment")
         )
         if setup_changed and not evidence_files:
             raise ValueError("runtime_repair_readiness_setup_evidence_required")
@@ -1732,35 +3056,45 @@ def validate_runtime_plan_patch(
     if not workdir.is_dir():
         raise ValueError("runtime_repair_workdir_missing")
     if runtime.command:
+        command_changed = (
+            contract.runtime is None or runtime.command != contract.runtime.command
+        )
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
-        declared = "\n".join(
-            path.read_text(encoding="utf-8", errors="replace")[:100_000]
-            for path in evidence_files
-        )
-        if launcher not in _SAFE_RUNTIME_LAUNCHERS and not _whole_word(
-            runtime.command[0], declared
+        if (
+            command_changed
+            and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
+            and not _whole_word(runtime.command[0], declared)
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
-        if launcher in _LAUNCHERS_OF_A_PROGRAM:
+        if command_changed and launcher in _LAUNCHERS_OF_A_PROGRAM:
             # A safe launcher doesn't vouch for the program it runs (uv run script -c ...).
             verb = _runner_verb(runtime.command, 0)
             if verb is not None and runtime.command[verb].casefold() in {"run", "exec"}:
-                program = None
-                arguments = iter(runtime.command[verb + 1:])
-                for token in arguments:
+                program_index: int | None = None
+                idx = verb + 1
+                while idx < len(runtime.command):
+                    token = runtime.command[idx]
                     if token in _PROGRAM_VALUE_OPTIONS:
-                        next(arguments, None)
+                        idx += 2
                     elif token == "--":
-                        continue
+                        idx += 1
                     elif not token.startswith("-"):
-                        program = token
+                        program_index = idx
                         break
+                    else:
+                        idx += 1
+                program = runtime.command[program_index] if program_index is not None else None
+                program_argv = (
+                    list(runtime.command[program_index:]) if program_index is not None else []
+                )
                 name = Path(program).name.casefold() if program else ""
                 if program and not (
                     _PYTHON_NAME.fullmatch(name)
                     or _SCRIPT_NAME.fullmatch(name)
+                    or adk_server_evidenced(root, program_argv, runtime.workdir, declared)
                     or (
                         program.endswith(_SOURCE_SUFFIXES)
                         and ((workdir / program).is_file() or (root / program).is_file())
@@ -1771,7 +3105,7 @@ def validate_runtime_plan_patch(
         entry_tokens = runtime.command[1:]
         verb = _runner_verb(runtime.command, 0)
         subcommand = runtime.command[verb].casefold() if verb is not None else ""
-        if (
+        if command_changed and (
             launcher in _PACKAGE_RUNNERS
             or subcommand in _PACKAGE_RUNNER_SUBCOMMANDS.get(launcher, set())
         ):
@@ -1934,6 +3268,693 @@ def apply_runtime_plan_patch(
     return write_contract(repaired, contract_path.parent)
 
 
+def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
+    import tomllib
+
+    workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
+    if not workdir.is_relative_to(root) or not workdir.is_dir():
+        return None
+    command = _strip_runner_prefix(list(runtime.command))
+    if not command:
+        return None
+    launcher = Path(command[0]).name
+
+    import_roots = [workdir]
+    pyproject = workdir / "pyproject.toml"
+    project: dict[str, object] = {}
+    if pyproject.is_file() and pyproject.stat().st_size <= 1_000_000:
+        try:
+            project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            project = {}
+        package_dir = _nested_dict(project, "tool", "setuptools", "package-dir")
+        if isinstance(package_dir.get(""), str):
+            candidate = (workdir / package_dir[""]).resolve()
+            if candidate.is_relative_to(root) and candidate.is_dir():
+                import_roots.append(candidate)
+    src_dir = (workdir / "src").resolve()
+    if src_dir.is_relative_to(root) and src_dir.is_dir() and src_dir not in import_roots:
+        import_roots.append(src_dir)
+
+    def resolve_module(dotted_name: str) -> Path | None:
+        module_name = dotted_name.partition(":")[0]
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module_name):
+            return None
+        parts = module_name.split(".")
+        candidates = (
+            Path(*parts).with_suffix(".py"),
+            Path(*parts) / "__main__.py",
+            Path(*parts) / "__init__.py",
+        )
+        for base in import_roots:
+            for relative in candidates:
+                resolved = (base / relative).resolve()
+                if resolved.is_relative_to(root) and resolved.is_file():
+                    return resolved
+        return None
+
+    if launcher.startswith("python"):
+        if len(command) >= 3 and command[1] == "-m":
+            return resolve_module(command[2])
+        if len(command) >= 2 and not command[1].startswith("-"):
+            script_path = (workdir / command[1]).resolve()
+            if (
+                script_path.is_relative_to(root)
+                and script_path.is_file()
+                and script_path.suffix == ".py"
+            ):
+                return script_path
+        return None
+
+    if project:
+        scripts = {
+            **_nested_dict(project, "tool", "poetry", "scripts"),
+            **_nested_dict(project, "project", "scripts"),
+        }
+        target = scripts.get(launcher)
+        target = target.get("reference") if isinstance(target, dict) else target
+        if isinstance(target, str):
+            return resolve_module(target)
+    return None
+
+
+def _is_interactive_repl_module(path: Path) -> bool:
+    try:
+        if path.stat().st_size > 1_000_000:
+            return False
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return False
+
+    sys_names: set[str] = {"sys"}
+    sys_exit_funcs: set[str] = set()
+    builtins_modules: set[str] = {"builtins"}
+    getpass_modules: set[str] = set()
+    getpass_funcs: set[str] = set()
+    rich_prompt_names: set[str] = set()
+    prompt_toolkit_modules: set[str] = set()
+    prompt_toolkit_funcs: set[str] = set()
+    prompt_toolkit_session_classes: set[str] = set()
+    prompt_session_instances: set[str] = set()
+
+    nodes = list(ast.walk(tree))
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_level = alias.name.split(".", 1)[0]
+                if top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                    return False
+                if alias.name == "sys":
+                    sys_names.add(alias.asname or "sys")
+                elif alias.name == "builtins":
+                    builtins_modules.add(alias.asname or "builtins")
+                elif alias.name == "getpass":
+                    getpass_modules.add(alias.asname or "getpass")
+                elif alias.name == "prompt_toolkit":
+                    prompt_toolkit_modules.add(alias.asname or "prompt_toolkit")
+                elif top_level == "prompt_toolkit" and alias.asname:
+                    prompt_toolkit_modules.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            module_name = node.module or ""
+            top_level = module_name.split(".", 1)[0]
+            if module_name == "sys":
+                if any(alias.name in {"stdin", "argv"} for alias in node.names):
+                    return False
+                for alias in node.names:
+                    if alias.name == "exit":
+                        sys_exit_funcs.add(alias.asname or "exit")
+            if top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                return False
+            if module_name == "getpass":
+                for alias in node.names:
+                    if alias.name == "getpass":
+                        getpass_funcs.add(alias.asname or "getpass")
+            elif module_name == "rich.prompt":
+                for alias in node.names:
+                    if alias.name in {"Prompt", "Confirm"}:
+                        rich_prompt_names.add(alias.asname or alias.name)
+            elif top_level == "prompt_toolkit":
+                for alias in node.names:
+                    if alias.name == "prompt":
+                        prompt_toolkit_funcs.add(alias.asname or "prompt")
+                    elif alias.name == "PromptSession":
+                        prompt_toolkit_session_classes.add(
+                            alias.asname or "PromptSession"
+                        )
+
+    def is_prompt_session_constructor(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id in prompt_toolkit_session_classes
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return (
+                callee.value.id in prompt_toolkit_modules
+                and callee.attr == "PromptSession"
+            )
+        return False
+
+    for node in nodes:
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in _ALK_ENV_INPUT_VARS
+        ):
+            return False
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in sys_names
+            and node.attr in {"stdin", "argv"}
+        ):
+            return False
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if is_prompt_session_constructor(node.value):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        prompt_session_instances.add(target.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Call)
+            and is_prompt_session_constructor(node.value)
+        ):
+            prompt_session_instances.add(node.target.id)
+
+    def is_stdin_input_call(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id == "input"
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return callee.value.id in builtins_modules and callee.attr == "input"
+        return False
+
+    def is_non_stdin_prompt_call(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id in getpass_funcs or callee.id in prompt_toolkit_funcs
+        if isinstance(callee, ast.Attribute):
+            if isinstance(callee.value, ast.Name):
+                return (
+                    (callee.value.id in getpass_modules and callee.attr == "getpass")
+                    or (callee.value.id in rich_prompt_names and callee.attr == "ask")
+                    or (
+                        callee.value.id in prompt_toolkit_modules
+                        and callee.attr == "prompt"
+                    )
+                    or (
+                        callee.value.id in prompt_session_instances
+                        and callee.attr == "prompt"
+                    )
+                )
+            if isinstance(callee.value, ast.Call) and callee.attr == "prompt":
+                return is_prompt_session_constructor(callee.value)
+        return False
+
+    def matches_eof_exception(expr: ast.expr | None) -> bool:
+        if expr is None:
+            return True
+        if isinstance(expr, ast.Name):
+            return expr.id in _EOF_EXCEPTION_NAMES
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            return (
+                expr.value.id in builtins_modules
+                and expr.attr in _EOF_EXCEPTION_NAMES
+            )
+        if isinstance(expr, ast.Tuple):
+            return any(matches_eof_exception(element) for element in expr.elts)
+        return False
+
+    def is_clean_exit_arg(call: ast.Call) -> bool:
+        if call.keywords:
+            return False
+        if not call.args:
+            return True
+        if len(call.args) == 1 and isinstance(call.args[0], ast.Constant):
+            value = call.args[0].value
+            return value in (0, None) and not isinstance(value, bool)
+        return False
+
+    def is_sys_exit_call(call: ast.Call) -> bool:
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            return callee.id in sys_exit_funcs
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return callee.value.id in sys_names and callee.attr == "exit"
+        return False
+
+    def is_clean_system_exit(expr: ast.expr | None) -> bool:
+        if isinstance(expr, ast.Name) and expr.id == "SystemExit":
+            return True
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in builtins_modules
+            and expr.attr == "SystemExit"
+        ):
+            return True
+        if isinstance(expr, ast.Call):
+            callee = expr.func
+            is_system_exit_cls = (
+                isinstance(callee, ast.Name) and callee.id == "SystemExit"
+            ) or (
+                isinstance(callee, ast.Attribute)
+                and isinstance(callee.value, ast.Name)
+                and callee.value.id in builtins_modules
+                and callee.attr == "SystemExit"
+            )
+            return is_system_exit_cls and is_clean_exit_arg(expr)
+        return False
+
+    def statements_exit_cleanly(
+        statements: list[ast.stmt], *, allow_break: bool, allow_return: bool
+    ) -> bool:
+        for statement in statements:
+            if isinstance(statement, ast.Break):
+                return allow_break
+            if isinstance(statement, ast.Return):
+                return allow_return
+            if isinstance(statement, ast.Continue):
+                return False
+            if isinstance(statement, ast.Raise):
+                return is_clean_system_exit(statement.exc)
+            if isinstance(statement, ast.Expr) and isinstance(
+                statement.value, ast.Call
+            ):
+                if is_sys_exit_call(statement.value):
+                    return is_clean_exit_arg(statement.value)
+            if isinstance(statement, ast.If):
+                if (
+                    statement.orelse
+                    and statements_exit_cleanly(
+                        statement.body,
+                        allow_break=allow_break,
+                        allow_return=allow_return,
+                    )
+                    and statements_exit_cleanly(
+                        statement.orelse,
+                        allow_break=allow_break,
+                        allow_return=allow_return,
+                    )
+                ):
+                    return True
+                if not statements_have_no_error_exit(
+                    statement.body
+                ) or not statements_have_no_error_exit(statement.orelse):
+                    return False
+        return False
+
+    def statements_have_no_error_exit(statements: list[ast.stmt]) -> bool:
+        for statement in statements:
+            if isinstance(statement, ast.Raise):
+                return is_clean_system_exit(statement.exc)
+            if isinstance(statement, ast.Expr) and isinstance(
+                statement.value, ast.Call
+            ):
+                if is_sys_exit_call(statement.value):
+                    return is_clean_exit_arg(statement.value)
+            if isinstance(statement, ast.Return):
+                return True
+            if isinstance(statement, ast.If):
+                if not statements_have_no_error_exit(statement.body):
+                    return False
+                if not statements_have_no_error_exit(statement.orelse):
+                    return False
+        return True
+
+    def eof_handler_for_try(try_node: ast.AST) -> ast.ExceptHandler | None:
+        for handler in try_node.handlers:
+            if matches_eof_exception(handler.type):
+                return handler
+        return None
+
+    def is_protected_by_eof_exit(
+        ancestors: list[tuple[str, ast.AST]],
+        *,
+        in_function: bool,
+        allow_loop_exit: bool,
+    ) -> bool:
+        for index in range(len(ancestors) - 1, -1, -1):
+            kind, ancestor = ancestors[index]
+            if kind != "try":
+                continue
+            handler = eof_handler_for_try(ancestor)
+            if handler is None:
+                continue
+            if not allow_loop_exit:
+                return statements_exit_cleanly(
+                    handler.body, allow_break=False, allow_return=False
+                )
+            loops_above_try = sum(
+                1 for outer_kind, _ in ancestors[:index] if outer_kind == "loop"
+            )
+            if loops_above_try == 0:
+                return statements_have_no_error_exit(handler.body)
+            return statements_exit_cleanly(
+                handler.body,
+                allow_break=(loops_above_try == 1),
+                allow_return=in_function,
+            )
+        return False
+
+    try_node_types: tuple[type[ast.AST], ...] = (
+        (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    )
+
+    def walk_scope(
+        statements: list[ast.stmt],
+        on_call: Callable[[ast.Call, list[tuple[str, ast.AST]]], None],
+    ) -> None:
+        def visit(node: ast.AST, ancestors: list[tuple[str, ast.AST]]) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(node, ast.Call):
+                on_call(node, ancestors)
+            if isinstance(node, ast.While):
+                loop_ancestors = [*ancestors, ("loop", node)]
+                visit(node.test, loop_ancestors)
+                for statement in node.body:
+                    visit(statement, loop_ancestors)
+                for statement in node.orelse:
+                    visit(statement, ancestors)
+                return
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                visit(node.iter, ancestors)
+                visit(node.target, ancestors)
+                loop_ancestors = [*ancestors, ("loop", node)]
+                for statement in node.body:
+                    visit(statement, loop_ancestors)
+                for statement in node.orelse:
+                    visit(statement, ancestors)
+                return
+            if isinstance(node, try_node_types):
+                try_ancestors = [*ancestors, ("try", node)]
+                for statement in node.body:
+                    visit(statement, try_ancestors)
+                for handler in node.handlers:
+                    for statement in handler.body:
+                        visit(statement, ancestors)
+                for statement in node.orelse:
+                    visit(statement, ancestors)
+                for statement in node.finalbody:
+                    visit(statement, ancestors)
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child, ancestors)
+
+        for statement in statements:
+            visit(statement, [])
+
+    direct_stdin_input_functions: set[str] = set()
+    direct_non_stdin_prompt_functions: set[str] = set()
+    function_callees: dict[str, set[str]] = {}
+    unprotected_stdin_callees: dict[str, set[str]] = {}
+
+    def collect_functions(container_nodes: list[ast.AST]) -> None:
+        for node in container_nodes:
+            if isinstance(node, ast.ClassDef):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                callees: set[str] = set()
+                stdin_callees: set[str] = set()
+
+                def record_function_call(
+                    call: ast.Call, ancestors: list[tuple[str, ast.AST]]
+                ) -> None:
+                    eof_protected = is_protected_by_eof_exit(
+                        ancestors,
+                        in_function=True,
+                        allow_loop_exit=any(kind == "loop" for kind, _ in ancestors),
+                    )
+                    if is_non_stdin_prompt_call(call):
+                        direct_non_stdin_prompt_functions.add(node.name)
+                    elif is_stdin_input_call(call) and not eof_protected:
+                        direct_stdin_input_functions.add(node.name)
+                    if isinstance(call.func, ast.Name):
+                        callees.add(call.func.id)
+                        if not eof_protected:
+                            stdin_callees.add(call.func.id)
+
+                walk_scope(node.body, record_function_call)
+                function_callees.setdefault(node.name, set()).update(callees)
+                unprotected_stdin_callees.setdefault(node.name, set()).update(
+                    stdin_callees
+                )
+            collect_functions(list(ast.iter_child_nodes(node)))
+
+    collect_functions(list(tree.body))
+
+    def propagate_prompt_functions(
+        seed: set[str], call_graph: dict[str, set[str]]
+    ) -> set[str]:
+        propagated = set(seed)
+        changed = True
+        while changed:
+            changed = False
+            for function_name, callees in call_graph.items():
+                if function_name not in propagated and callees & propagated:
+                    propagated.add(function_name)
+                    changed = True
+        return propagated
+
+    non_stdin_prompt_functions = propagate_prompt_functions(
+        direct_non_stdin_prompt_functions, function_callees
+    )
+    stdin_input_functions = propagate_prompt_functions(
+        direct_stdin_input_functions, unprotected_stdin_callees
+    )
+
+    scopes: list[tuple[list[ast.stmt], bool]] = [(tree.body, False)]
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append((node.body, True))
+        elif isinstance(node, ast.ClassDef):
+            scopes.append((node.body, False))
+
+    found_unbreakable_prompt = False
+    for scope_statements, in_function in scopes:
+
+        def check_loop_call(
+            call: ast.Call, ancestors: list[tuple[str, ast.AST]]
+        ) -> None:
+            nonlocal found_unbreakable_prompt
+            if found_unbreakable_prompt or not any(
+                kind == "loop" for kind, _ in ancestors
+            ):
+                return
+            if is_non_stdin_prompt_call(call) or (
+                isinstance(call.func, ast.Name)
+                and call.func.id in non_stdin_prompt_functions
+            ):
+                found_unbreakable_prompt = True
+                return
+            if is_stdin_input_call(call) or (
+                isinstance(call.func, ast.Name)
+                and call.func.id in stdin_input_functions
+            ):
+                if not is_protected_by_eof_exit(
+                    ancestors, in_function=in_function, allow_loop_exit=True
+                ):
+                    found_unbreakable_prompt = True
+
+        walk_scope(scope_statements, check_loop_call)
+        if found_unbreakable_prompt:
+            return True
+
+    return False
+
+
+def _repo_has_alternative_chat_ingress(
+    root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
+) -> bool:
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    def has_contained_file(folder: Path, filename: str) -> bool:
+        resolved = (folder / filename).resolve()
+        return resolved.is_relative_to(agent_root) and resolved.is_file()
+
+    for scope_folder in dict.fromkeys((callable_folder, agent_root)):
+        if has_contained_file(scope_folder, "langgraph.json") or has_contained_file(
+            scope_folder, "package.json"
+        ):
+            return True
+        if any(has_contained_file(scope_folder, filename) for filename in COMPOSE_FILE_NAMES):
+            return True
+    try:
+        if _discover_callback_entrypoint(callable_folder) is not None:
+            return True
+    except BundleAuthorError:
+        return True
+    try:
+        if _langgraph_entrypoint(callable_folder) is not None:
+            return True
+    except BundleAuthorError:
+        return True
+
+    for directory, subdirectories, filenames in os.walk(agent_root):
+        subdirectories[:] = sorted(
+            name
+            for name in subdirectories
+            if name not in _REPL_SKIPPED_DIRS
+            and not name.startswith(".")
+            and not (Path(directory) / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if (
+                not filename.endswith(".py")
+                or filename.startswith("test_")
+                or filename.endswith("_test.py")
+                or filename == "conftest.py"
+            ):
+                continue
+            candidate = (Path(directory) / filename).resolve()
+            if not candidate.is_relative_to(agent_root) or not candidate.is_relative_to(root):
+                continue
+            if secret_text(candidate.relative_to(root).as_posix()):
+                continue
+            try:
+                if not candidate.is_file() or candidate.stat().st_size > 1_000_000:
+                    continue
+                tree = ast.parse(candidate.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, SyntaxError):
+                continue
+            is_other_file = candidate != entrypoint_path
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top_level = alias.name.split(".", 1)[0]
+                        if alias.name in _HTTP_SERVER_IMPORTS or top_level in _HTTP_SERVER_IMPORTS:
+                            return True
+                        if is_other_file and top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                            return True
+                elif isinstance(node, ast.ImportFrom):
+                    module_name = node.module or ""
+                    top_level = module_name.split(".", 1)[0]
+                    if module_name in _HTTP_SERVER_IMPORTS or top_level in _HTTP_SERVER_IMPORTS:
+                        return True
+                    if is_other_file and (
+                        top_level in _NONINTERACTIVE_CLI_IMPORTS
+                        or (
+                            module_name == "sys"
+                            and any(alias.name == "stdin" for alias in node.names)
+                        )
+                    ):
+                        return True
+                elif isinstance(node, ast.Name) and node.id in _HTTP_HANDLER_NAMES:
+                    return True
+                elif isinstance(node, ast.Attribute):
+                    if node.attr in _HTTP_HANDLER_NAMES:
+                        return True
+                    if (
+                        is_other_file
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id == "sys"
+                        and node.attr == "stdin"
+                    ):
+                        return True
+                elif (
+                    is_other_file
+                    and isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value in _ALK_ENV_INPUT_VARS
+                ):
+                    return True
+    return False
+
+
+def detect_unsupported_chat_ingress(
+    source_root: Path,
+    contract: AgentContract,
+    *,
+    skip_stdin_text: bool = True,
+) -> UnsupportedChatIngressRefusal | None:
+    """Detect when a chat command entrypoint is strictly an interactive console REPL."""
+    runtime = contract.runtime
+    if (
+        contract.modality != "chat"
+        or runtime is None
+        or runtime.interface is None
+        or runtime.interface.kind != "command"
+        or not runtime.command
+    ):
+        return None
+    skipped_modes = {CommandInputMode.ARGV, CommandInputMode.TEMP_FILE}
+    if skip_stdin_text:
+        skipped_modes.add(CommandInputMode.STDIN_TEXT)
+    if (
+        runtime.interface.command_input is not None
+        and runtime.interface.command_input.mode in skipped_modes
+    ):
+        return None
+    root = source_root.resolve()
+    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        return None
+    entrypoint_path = _resolve_python_command_entrypoint(root, runtime)
+    if (
+        entrypoint_path is None
+        or not entrypoint_path.is_relative_to(agent_root)
+        or secret_text(entrypoint_path.relative_to(root).as_posix())
+    ):
+        return None
+    if not _is_interactive_repl_module(entrypoint_path):
+        return None
+    if _repo_has_alternative_chat_ingress(root, agent_root, callable_folder, entrypoint_path):
+        return None
+    relative_path = entrypoint_path.relative_to(root).as_posix()
+    return UnsupportedChatIngressRefusal(
+        evidence_paths=(relative_path,),
+        reason=(
+            f"Interactive console REPL detected in {relative_path} (reads interactive "
+            "terminal input in a loop) with no supported HTTP, callable, LangGraph, or "
+            "noninteractive CLI chat ingress."
+        ),
+    )
+
+
+def validate_unsupported_chat_ingress_refusal(
+    source_root: Path,
+    contract: AgentContract,
+    refusal: UnsupportedChatIngressRefusal,
+    *,
+    allowed_diagnostic_codes: set[str],
+    allow_ingress_repair: bool = False,
+    check_secret_list: bool = True,
+) -> UnsupportedChatIngressRefusal:
+    """Validate an evidence-backed unsupported chat ingress refusal fail-closed."""
+    if not allow_ingress_repair or allowed_diagnostic_codes != {"chat_ingress_failed"}:
+        raise ValueError("runtime_repair_ingress_refusal_not_allowed")
+    root = source_root.resolve()
+    evidence_files = _resolve_evidence_files(
+        root, refusal.evidence_paths, check_secret_list=check_secret_list
+    )
+    if not evidence_files or len(evidence_files) != len(refusal.evidence_paths):
+        raise ValueError("runtime_repair_ingress_source_evidence_required")
+    agent_root, callable_folder = _chat_ingress_scope(root, contract.runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        raise ValueError("runtime_repair_subfolder_not_found")
+    if any(not evidence_file.is_relative_to(agent_root) for evidence_file in evidence_files):
+        raise ValueError("runtime_repair_evidence_escapes_subfolder")
+    repl_files = [
+        evidence_file
+        for evidence_file in evidence_files
+        if _is_interactive_repl_module(evidence_file)
+    ]
+    if not repl_files:
+        raise ValueError("runtime_repair_repl_evidence_required")
+    if any(
+        _repo_has_alternative_chat_ingress(
+            root, agent_root, callable_folder, repl_file
+        )
+        for repl_file in repl_files
+    ):
+        raise ValueError("runtime_repair_supported_chat_ingress_exists")
+    return refusal
+
+
 async def request_runtime_plan_patch(
     source_root: Path,
     contract: AgentContract,
@@ -1942,17 +3963,30 @@ async def request_runtime_plan_patch(
     guidance: str = "",
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
-) -> RuntimePlanPatch | None:
+) -> RuntimePlanPatch | UnsupportedChatIngressRefusal | None:
     """Inspect an unfamiliar repository and submit one constrained runtime-plan revision."""
 
     allowed = {item.code for item in diagnostics}
-    setup_investigation = allowed in ({"chat_ingress_failed"}, {"credential_missing"})
+    setup_investigation = allowed in (
+        {"chat_ingress_failed"},
+        {"chat_ingress_timeout"},
+        {"credential_missing"},
+    )
+    if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
+        detected_refusal = detect_unsupported_chat_ingress(
+            source_root, contract, skip_stdin_text=False
+        )
+        if detected_refusal is not None:
+            print("runtime repair: unsupported interactive chat ingress", flush=True)
+            return detected_refusal
     if allowed in ({"chat_ingress_failed"}, {"chat_tool_evidence_unverified"}):
         diagnostic_code = next(iter(allowed))
         candidate = _provider_selector_candidate(
             source_root,
             contract,
             guidance,
+            diagnostics,
+            available_secret_aliases=available_secret_aliases,
             diagnostic_code=diagnostic_code,
         )
         if candidate is not None:
@@ -1979,20 +4013,29 @@ async def request_runtime_plan_patch(
             print("runtime repair: supplied config-file alias", flush=True)
             return candidate
     if allowed == {"chat_ingress_failed"}:
-        candidate = _explicit_dependency_candidate(source_root, contract, guidance)
+        candidate = _explicit_dependency_candidate(
+            source_root, contract, guidance, diagnostics
+        )
         if candidate is not None:
             print("runtime repair: source-declared dependency candidate", flush=True)
             return candidate
+    if allowed in ({"chat_ingress_failed"}, {"process_dependency_timeout"}):
+        diagnostic_code = next(iter(allowed))
+        candidate = _split_database_candidate(
+            source_root, contract, guidance, diagnostic_code=diagnostic_code
+        )
+        if candidate is not None:
+            print("runtime repair: source-declared split world database", flush=True)
+            return candidate
     captured: list[RuntimePlanPatch] = []
     submission_schema = _RuntimeSubmission.model_json_schema()
-    if not allow_ingress_repair or allowed != {"chat_ingress_failed"}:
+    if not allow_ingress_repair or allowed not in (
+        {"chat_ingress_failed"},
+        {"chat_ingress_timeout"},
+    ):
         submission_schema["properties"].pop("mode")
     missing_loader = any(
-        dependency.engine
-        and not any(
-            getattr(dependency.reached, field)
-            for field in ("dsn_env", "host", "config_key", "loader_module")
-        )
+        dependency.needs_connection_seam()
         for dependency in contract.runtime_dependencies
     )
     if allowed != {"generated_runtime_plan_invalid"} or not missing_loader:
@@ -2067,6 +4110,20 @@ approve credential-like material, rewrite it, or disable scanning. Every retaine
 the packaged context must build and answer a real chat before the plan is accepted.
 Simple * and ** patterns may exclude repeated test-only files when the diagnostic proves exact
 paths would be impractical. Patterns cannot exclude a required command or dependency manifest.
+Entrypoint capabilities supported natively by ALK:
+- interface.kind="command" supports the {{user_message}} placeholder inside runtime.command argv
+  tokens (e.g. ["agent_s", "--provider", "openai", "--task", "{{user_message}}"]). Prefer
+  kind="command" over kind="callable" whenever the repository provides a CLI script
+  (console_scripts or argparse entrypoint) rather than an importable zero-arg chat function.
+- Streamlit chat apps (e.g. streamlit.py using st.chat_input / st.chat_message) are supported
+  natively via runtime.command=["streamlit", "run", "<script>.py"] with interface.kind="command"
+  (ALK automatically wraps Streamlit into /health and /invoke).
+- ASGI apps exposed on class attributes (e.g. module:PlaygroundServer or module:PlaygroundServer.app)
+  or factory callables work natively with uvicorn <module:Class.app> --host 0.0.0.0 --port $PORT.
+- For HTTP json_template endpoints expecting a single string field (e.g. {"prompt": "..."}), use
+  "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
+- Native Python runs on the sandbox's preinstalled 3.11–3.14; CPython downloads are blocked, so set
+  runtime.version empty or to one of those that requires-python admits, never a version outside them.
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing
@@ -2100,7 +4157,12 @@ route's auth guard. A source-owned login exchange may use the generated credenti
 request body and capture its returned token or cookie for chat. Never put the credential in a URL
 or the ordinary chat request body. Preserve every unrelated setup field.
 Chat headers_template applies after setup completes and is not inherited by setup requests.
-Keep existing local_auth, top-level headers, setup_secrets and all other runtime fields unchanged.
+When a native HTTP server rejects requests with 403 due to a missing or untrusted Origin/Referer
+(CORS/CSRF origin guard), you may instead submit, alone, a static `Origin` (or `Referer`) header
+whose value is a trusted origin literally listed in the cited source — on each rejected
+`setup_requests[*].headers_template` and on `interface.headers_template` if chat is guarded too.
+Use no placeholders, do not add `local_auth`, and make no other changes; never invent an origin or weaken the guard.
+Keep existing local_auth, top-level headers (except this addition), setup_secrets and all other runtime fields unchanged.
 On chat_ingress_failed for an existing HTTP json_template interface, you may also correct
 response_path when the source response shape proves the selector wrong. Cite the response code.
 Use dot-separated keys and numeric list indexes, including negative indexes, not bracket indexing.
@@ -2114,14 +4176,22 @@ required component input is bound. Configure the requested target provider/model
 repository's supported component or setting; changing templates without binding a model is not a
 repair.
 The identical chat request and reset must pass after rebuilding before readiness is established."""
-    if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
+    if allow_ingress_repair and allowed in (
+        {"chat_ingress_failed"},
+        {"chat_ingress_timeout"},
+    ):
         system_prompt += """ Before certification only, you may instead select mode=chat_ingress
 when the generated connection declaration itself is wrong. This is separate from runtime_plan
 setup repair: do not combine the two. Correct only command, interface kind/protocol,
-port/path/health_path, request_template and response_path. Preserve the resolved working directory
+port/path/health_path, request_template, response_path, and command_input (mode/filename for
+kind=command: stdin_json, stdin_text, argv with exact {{new_message_content}} argv token, or
+temp_file with exact {{input_file}} argv token), plus additive LLM provider or
+declared-secret required_environment entries, local editable install `pip install -e .` /
+`uv pip install -e .`, or source-declared extras when a CLI entrypoint or API key is missing.
+Preserve the resolved working directory
 and package/component selection; equivalent workdir spelling is allowed. Cite regular source files containing
-the existing launcher, route handler and shared agent invocation. Do not generate a bridge or
-replace the agent. Preserve execution/deployment/install selection, dependencies, config, auth,
+the existing launcher, route handler or CLI entrypoint, and shared agent invocation. Do not generate a bridge or
+replace the agent. Preserve execution/deployment selection, dependencies, config, auth,
 secret bindings, known model/profile selectors, tools, failure rules and completed-tool mappings.
 A previously absent API profile may be declared only from its source handler/config evidence;
 it is an API selector, never permission to change the backing model/provider or required job intent.
@@ -2158,12 +4228,14 @@ system instructions or fabricated prompts. Preserve existing failure predicate v
 translate their source response paths. You may add a source-backed failure rule when absent.
 Use source event identifiers to pair actions with completed observations and retain error results.
 Inspect success, error and rejection event producers, including native tool result wrappers.
-Completion status alone does not prove success. When source defines a nullable boolean or string
-error field inside the result, declare result_error_path relative to result_path. A JSON-text
-result is decoded once for classification and the original is retained. Missing, null, false or
-empty string reports no error; true or nonempty string reports failure. Other values or invalid
-traversal invalidate the evidence. Use this only for a source-established convention and preserve
-existing boolean error_path semantics. Declare distinct failed terminal kinds in
+Completion status alone does not prove success. Use error_path only for a boolean or nullable
+boolean/string error field directly on each row or observation event; do not copy result_error_path
+into error_path when the error field lives inside result. When source defines a nullable boolean or
+string error field inside the result, declare result_error_path relative to result_path. A JSON-text
+result is decoded once for classification and the original is retained. For both fields, missing,
+null, false or empty string reports no error; true or nonempty string reports failure. Other values
+or invalid traversal invalidate the evidence. Use these only for source-established conventions and
+preserve any valid error_path on the row or observation. Declare distinct failed terminal kinds in
 completed_tool_events.failure_events with kind, action_id_path and result_path. All terminal
 kinds must join the same action identifier; do not mistake chronological parents for action
 references. Failure events always record ok=false and require a non-null error result. Select
@@ -2300,7 +4372,12 @@ The private conversation must capture actual completed tool evidence after recom
 
 __all__ = [
     "RuntimePlanPatch",
+    "RuntimeRepairMode",
+    "UNSUPPORTED_CHAT_INGRESS_CODE",
+    "UnsupportedChatIngressRefusal",
     "apply_runtime_plan_patch",
+    "detect_unsupported_chat_ingress",
     "request_runtime_plan_patch",
     "validate_runtime_plan_patch",
+    "validate_unsupported_chat_ingress_refusal",
 ]

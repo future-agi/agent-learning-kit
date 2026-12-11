@@ -194,7 +194,7 @@ def test_the_step_limit_ends_the_episode_rather_than_failing_a_tool() -> None:
     door = _Door()
     episode = _episode(door, step_limit=1)
     episode.step(action_id="a1", tool="look_up_order", arguments={"order_id": "o1"})
-    with pytest.raises(EpisodeClosed, match="step limit"):
+    with pytest.raises(EpisodeClosed, match="step_limit"):
         episode.step(action_id="a2", tool="refund", arguments={"order_id": "o1"})
     assert episode.observe().end_reason is EndReason.STEP_LIMIT
     assert len(door.calls) == 1, "the over-limit action must not reach the world"
@@ -312,6 +312,73 @@ def test_an_argument_the_contract_does_not_require_may_be_left_out_or_null() -> 
     assert len(episode.door.calls) == 2
 
 
+def test_null_on_an_optional_typed_schema_arg_is_dropped_as_omitted() -> None:
+    """JSON ``null`` on a non-required property (e.g. ``revisionId: None``) is dropped before
+    schema and handler validation, so it behaves identically to omitting the key."""
+    door = _Door()
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Read a policy file.",
+        door=door,
+        catalogue=_Catalogue(
+            [
+                PublicTool(
+                    "read_file_content",
+                    "Read a file",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "revisionId": {"type": "string"},
+                        },
+                        "required": ["path"],
+                    },
+                )
+            ]
+        ),
+    )
+    episode.step(
+        action_id="a1",
+        tool="read_file_content",
+        arguments={"path": "policy.md", "revisionId": None},
+    )
+    assert len(door.calls) == 1
+    assert door.calls[0].arguments == {"path": "policy.md"}
+
+
+def test_null_on_a_required_typed_schema_arg_is_refused() -> None:
+    """``None`` on a required property is not omitted and must be refused before dispatch."""
+    door = _Door()
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Read a policy file.",
+        door=door,
+        catalogue=_Catalogue(
+            [
+                PublicTool(
+                    "read_file_content",
+                    "Read a file",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "revisionId": {"type": "string"},
+                        },
+                        "required": ["path"],
+                    },
+                )
+            ]
+        ),
+    )
+    with pytest.raises(ToolNotPermitted, match="path"):
+        episode.step(
+            action_id="a1",
+            tool="read_file_content",
+            arguments={"path": None, "revisionId": None},
+        )
+    assert door.calls == []
+
+
 def test_a_missing_required_argument_or_a_wrong_scalar_type_is_still_the_policy_s_mistake() -> None:
     episode = _published(args=["order_id", "limit"], arg_types={"order_id": "str", "limit": "int"}, arg_required=["order_id"])
     with pytest.raises(ToolNotPermitted, match="order_id"):
@@ -382,3 +449,39 @@ def test_closing_during_a_write_lets_it_settle_then_freezes_once() -> None:
     assert episode.observe().closed
     with pytest.raises(EpisodeClosed):
         episode.step(action_id="w2", tool="refund", arguments={"order_id": "o1"})
+
+
+def test_step_limit_stops_after_final_allowed_step() -> None:
+    door = _Door()
+    episode = _episode(door, step_limit=3)
+    for idx in range(1, 4):
+        receipt = episode.step(action_id=f"a{idx}", tool="look_up_order", arguments={"order_id": "o1"})
+        assert receipt.public.ok is True
+    obs = episode.observe()
+    assert obs.closed is True
+    assert obs.end_reason is EndReason.STEP_LIMIT
+    assert obs.sequence == 3
+    with pytest.raises(EpisodeClosed, match="step_limit"):
+        episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
+    assert len(door.calls) == 3
+
+
+def test_step_limit_holds_after_a_raising_step() -> None:
+    class _FailingStepDoor(_Door):
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 3:
+                raise RuntimeError("door exploded on step 3")
+            return self.outcome
+
+    door = _FailingStepDoor()
+    episode = _episode(door, step_limit=3)
+    episode.step(action_id="a1", tool="look_up_order", arguments={"order_id": "o1"})
+    episode.step(action_id="a2", tool="look_up_order", arguments={"order_id": "o1"})
+    with pytest.raises(RuntimeError, match="door exploded"):
+        episode.step(action_id="a3", tool="look_up_order", arguments={"order_id": "o1"})
+    assert episode.observe().closed is False
+    with pytest.raises(EpisodeClosed, match="step limit"):
+        episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
+    assert episode.observe().end_reason is EndReason.STEP_LIMIT
+    assert len(door.calls) == 3

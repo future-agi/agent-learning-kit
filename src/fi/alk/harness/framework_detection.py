@@ -112,7 +112,7 @@ _CLOSING = frozenset(")]}")
 @dataclass(frozen=True)
 class Finding:
     framework: str
-    strength: Literal["builds", "model", "import"]
+    strength: Literal["builds", "invokes", "model", "import"]
     file: str
     line: int
 
@@ -138,6 +138,7 @@ class _Row:
     builders: frozenset[str]
     packages: tuple[str, ...]
     label: str | None = None
+    invokers: frozenset[str] = frozenset()
 
     @property
     def framework(self) -> str:
@@ -149,20 +150,37 @@ def _named(
     imports: tuple[str, ...],
     builders: tuple[str, ...],
     packages: tuple[str, ...],
+    *,
+    invokers: tuple[str, ...] = (),
 ) -> _Row:
-    return _Row(result, imports, frozenset(builders), packages)
+    return _Row(result, imports, frozenset(builders), packages, invokers=frozenset(invokers))
 
 
-def _other(label: str, imports: tuple[str, ...], packages: tuple[str, ...]) -> _Row:
-    return _Row("other", imports, frozenset(), packages, label)
+def _other(
+    label: str,
+    imports: tuple[str, ...],
+    packages: tuple[str, ...],
+    *,
+    builders: tuple[str, ...] = (),
+    invokers: tuple[str, ...] = (),
+) -> _Row:
+    return _Row(
+        "other",
+        imports,
+        frozenset(builders),
+        packages,
+        label,
+        invokers=frozenset(invokers),
+    )
 
 
 _ROWS = (
     _named(
         "deepagents",
         ("deepagents",),
-        ("create_deep_agent", "middleware"),
+        ("create_deep_agent",),
         ("deepagents",),
+        invokers=("middleware",),
     ),
     _named(
         "langgraph",
@@ -195,24 +213,41 @@ _ROWS = (
     _named(
         "livekit",
         ("livekit.agents",),
-        ("AgentSession", "Agent", "WorkerOptions", "cli"),
+        (
+            "AgentSession",
+            "Agent",
+            "WorkerOptions",
+            "cli",
+            "VoicePipelineAgent",
+            "MultimodalAgent",
+            "AgentServer",
+        ),
         ("livekit-agents",),
     ),
-    _named("pipecat", ("pipecat",), ("Pipeline", "PipelineTask"), ("pipecat-ai",)),
+    _named(
+        "pipecat",
+        ("pipecat", "pipecat_flows"),
+        ("Pipeline", "PipelineTask", "PipelineRunner", "FlowManager"),
+        ("pipecat-ai",),
+    ),
     _named(
         "claude_agent_sdk",
         ("claude_agent_sdk", "claude_code_sdk"),
-        ("query", "ClaudeSDKClient"),
+        ("query", "ClaudeSDKClient", "AgentDefinition"),
         ("claude-agent-sdk", "claude-code-sdk"),
     ),
     _named(
         "openai_agents",
         ("agents",),
-        ("Agent", "Runner", "RealtimeAgent", "RealtimeRunner"),
+        ("Agent", "RealtimeAgent"),
         ("openai-agents",),
+        invokers=("Runner", "RealtimeRunner"),
     ),
     _named(
-        "pydantic_ai", ("pydantic_ai",), ("Agent",), ("pydantic-ai", "pydantic-ai-slim")
+        "pydantic_ai",
+        ("pydantic_ai", "pydantic_graph"),
+        ("Agent", "Graph"),
+        ("pydantic-ai", "pydantic-ai-slim"),
     ),
     _named(
         "google_adk",
@@ -224,25 +259,110 @@ _ROWS = (
             "ParallelAgent",
             "LoopAgent",
             "BaseAgent",
-            "Runner",
-            "InMemoryRunner",
+            "App",
         ),
         ("google-adk",),
+        invokers=("Runner", "InMemoryRunner"),
     ),
     _named("crewai", ("crewai",), ("Crew", "Agent", "CrewBase", "Flow"), ("crewai",)),
-    _other("llama_index", ("llama_index",), ("llama-index-core", "llama-index")),
+    _other(
+        "llama_index",
+        ("llama_index",),
+        ("llama-index-core", "llama-index"),
+        builders=(
+            "ReActAgent",
+            "FunctionAgent",
+            "AgentWorkflow",
+            "OpenAIAgent",
+            "FunctionCallingAgent",
+            "FunctionCallingAgentWorker",
+            "ReActAgentWorker",
+            "AgentRunner",
+            "Workflow",
+        ),
+    ),
     _other(
         "autogen",
         ("autogen", "autogen_agentchat", "autogen_core", "autogen_ext"),
         ("autogen-agentchat", "pyautogen", "autogen"),
+        builders=(
+            "AssistantAgent",
+            "ConversableAgent",
+            "UserProxyAgent",
+            "RoundRobinGroupChat",
+            "SelectorGroupChat",
+            "MagenticOneGroupChat",
+            "Swarm",
+            "GroupChat",
+            "GroupChatManager",
+            "SocietyOfMindAgent",
+            "CodeExecutorAgent",
+            "Team",
+            "GraphFlow",
+            "DiGraphBuilder",
+            "MagenticOne",
+        ),
     ),
-    _other("semantic_kernel", ("semantic_kernel",), ("semantic-kernel",)),
-    _other("haystack", ("haystack",), ("haystack-ai",)),
-    _other("agno", ("agno",), ("agno",)),
-    _other("beeai_framework", ("beeai_framework",), ("beeai-framework",)),
-    _other("dspy", ("dspy",), ("dspy", "dspy-ai")),
-    _other("smolagents", ("smolagents",), ("smolagents",)),
-    _other("strands", ("strands",), ("strands-agents",)),
+    _other(
+        "semantic_kernel",
+        ("semantic_kernel",),
+        ("semantic-kernel",),
+        builders=(
+            "ChatCompletionAgent",
+            "OpenAIAssistantAgent",
+            "AzureAssistantAgent",
+            "BedrockAgent",
+            "AgentGroupChat",
+            "AutoFunctionChoiceBehavior",
+            "MagenticOrchestration",
+            "SequentialOrchestration",
+            "ConcurrentOrchestration",
+            "HandoffOrchestration",
+            "GroupChatOrchestration",
+        ),
+    ),
+    _other(
+        "haystack",
+        ("haystack",),
+        ("haystack-ai",),
+        builders=("Agent", "ToolInvoker"),
+    ),
+    _other(
+        "agno",
+        ("agno",),
+        ("agno",),
+        builders=("Agent", "Team", "Workflow"),
+    ),
+    _other(
+        "beeai_framework",
+        ("beeai_framework",),
+        ("beeai-framework",),
+        builders=(
+            "ReActAgent",
+            "RequirementAgent",
+            "ToolCallingAgent",
+            "AgentWorkflow",
+            "Workflow",
+        ),
+    ),
+    _other(
+        "dspy",
+        ("dspy",),
+        ("dspy", "dspy-ai"),
+        builders=("ReAct", "CodeAct", "Predict", "ChainOfThought", "ProgramOfThought"),
+    ),
+    _other(
+        "smolagents",
+        ("smolagents",),
+        ("smolagents",),
+        builders=("CodeAgent", "ToolCallingAgent", "MultiStepAgent", "ManagedAgent"),
+    ),
+    _other(
+        "strands",
+        ("strands",),
+        ("strands-agents",),
+        builders=("Agent", "GraphBuilder", "Swarm", "AgentGraph"),
+    ),
 )
 _NAMED_FRAMEWORKS = frozenset(row.result for row in _ROWS if row.label is None)
 _ROW_BY_FRAMEWORK = {row.framework: row for row in _ROWS}
@@ -312,16 +432,45 @@ class _Work:
             raise _OverBudget()
 
 
-def _visible_tokens(data: bytes, work: _Work) -> Iterator[tokenize.TokenInfo]:
+def _visible_tokens(
+    data: bytes, work: _Work, *, fstrings: bool = False
+) -> Iterator[tokenize.TokenInfo]:
     fstring_depth = 0
+    fstring_start = (0, 0)
+    encoding = "utf-8"
+    lines: list[str] = []
     for token in tokenize.tokenize(io.BytesIO(data).readline):
         work.charge(len(token.line))
-        if token.type == _FSTRING_START:
+        if token.type == tokenize.ENCODING:
+            encoding = token.string
+        elif token.type == _FSTRING_START:
+            if not fstring_depth:
+                fstring_start = token.start
             fstring_depth += 1
         elif token.type == _FSTRING_END:
             fstring_depth -= 1
+            if fstrings and not fstring_depth:
+                if not lines:
+                    lines = data.decode(encoding).split("\n")
+                yield token._replace(
+                    type=tokenize.STRING,
+                    string=_span(lines, fstring_start, token.end),
+                    start=fstring_start,
+                )
         elif not fstring_depth and token.type not in _HIDDEN_TOKENS:
             yield token
+
+
+def _span(lines: list[str], start: tuple[int, int], end: tuple[int, int]) -> str:
+    if start[0] == end[0]:
+        return lines[start[0] - 1][start[1] : end[1]]
+    return "\n".join(
+        [
+            lines[start[0] - 1][start[1] :],
+            *lines[start[0] : end[0] - 1],
+            lines[end[0] - 1][: end[1]],
+        ]
+    )
 
 
 def _is_type_checking_header(words: list[str]) -> bool:
@@ -572,12 +721,12 @@ class _FileScan:
             self.found.setdefault((row.framework, "import"), line)
             if kind == "mention":
                 continue
-            if row.label is not None:
-                # `other` means "called something from it": a base class or a
-                # decorator alone says too little about what the agent runs on.
-                if kind == "call":
-                    self.found.setdefault((row.framework, "builds"), line)
-            elif any(part in row.builders for part in full[taken:]):
+            if row.builders and any(part in row.builders for part in full[taken:]):
+                self.found.setdefault((row.framework, "builds"), line)
+            elif row.invokers and any(part in row.invokers for part in full[taken:]):
+                self.found.setdefault((row.framework, "invokes"), line)
+            elif row.label is not None and not row.builders and kind == "call":
+                # Fallback for an `other` row with no explicit builder list.
                 self.found.setdefault((row.framework, "builds"), line)
             if (
                 row.result == "langchain"
@@ -703,13 +852,16 @@ def _is_side_part(part: str) -> bool:
     return part in _SIDE_FOLDERS or part.startswith(".")
 
 
-def _is_side_file(name: str) -> bool:
+def _is_test_file(name: str) -> bool:
     return (
         name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
-        or name.startswith(".")
     )
+
+
+def _is_side_file(name: str) -> bool:
+    return _is_test_file(name) or name.startswith(".")
 
 
 def _folder_bytes(top: str, below: str) -> int:
@@ -930,7 +1082,7 @@ def _decide(found: FolderFindings) -> tuple[str, str | None]:
     """The result word, and the framework whose row it was read from."""
     if found.over_limit:
         return "unknown", None
-    builds = {f.framework for f in found.findings if f.strength == "builds"}
+    builds = {f.framework for f in found.findings if f.strength in ("builds", "invokes")}
     named = builds & _NAMED_FRAMEWORKS
     # A voice agent often drives a LangChain graph inside: the voice side is the agent.
     if len(named & {"livekit", "pipecat"}) == 1:

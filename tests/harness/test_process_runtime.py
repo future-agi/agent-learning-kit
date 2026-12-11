@@ -2303,10 +2303,10 @@ def test_spawn_managed_process_bootstraps_postgres_once_via_sync_run(
         sync_run=fake_sync_run,
     )
     assert len(bootstrap_calls) == 1
-    assert bootstrap_calls[0][0] == "initdb"
+    assert Path(bootstrap_calls[0][0]).name == "initdb"
     assert "--encoding=UTF8" in bootstrap_calls[0]
     assert "--locale=C" in bootstrap_calls[0]
-    assert run_calls[0][0] == "postgres"
+    assert Path(run_calls[0][0]).name == "postgres"
     # No pwfile left behind after bootstrap.
     assert not any(p.name.endswith(".pwfile") for p in data_dir.parent.glob(".*"))
 
@@ -2866,10 +2866,11 @@ def test_spawn_world_spawns_in_dependency_order_and_waits_between(
     result = pr.spawn_world(manifest, world_index=0, context=context)
     assert set(result.handles) == {"postgres", "tools-api", "agent"}
     # postgres has no dependency; tools-api depends on postgres; agent depends on both.
-    assert spawn_order.index("postgres") < spawn_order.index(
+    spawn_names = [Path(cmd).name for cmd in spawn_order]
+    assert spawn_names.index("postgres") < spawn_names.index(
         "node"
     )  # tools-api's run_command[0]
-    assert spawn_order.index("node") < spawn_order.index(
+    assert spawn_names.index("node") < spawn_names.index(
         "python3"
     )  # agent's run_command[0]
 
@@ -3416,6 +3417,236 @@ def test_probe_http_reports_not_ready_when_nothing_listens() -> None:
         )
         is False
     )
+
+
+def test_probe_http_without_path_falls_back_to_tcp_for_post_only_server() -> None:
+    """An HTTP server with no GET readiness path (e.g. a POST-only chat server returning 501
+    on GET) cannot pass GET /health, so path=None/'' falls back to TCP listen readiness while
+    an explicit path (including '/') continues to require an HTTP 2xx/3xx response."""
+    import http.server
+    import threading
+
+    class PostOnlyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - stdlib method name
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"reply":"ok"}')
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("localhost", 0), PostOnlyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="/health",
+            )
+            is False
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="/",
+            )
+            is False
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="",
+            )
+            is True
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+def test_probe_http_without_path_reports_not_ready_when_nothing_listens() -> None:
+    assert (
+        pr.default_capability_prober(
+            protocol=CapabilityProtocol.HTTP, host="localhost", port=1, path=None
+        )
+        is False
+    )
+
+
+def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    serving = tmp_path / "serving"
+    script = (
+        "import http.server, sys, time\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n"
+        "print(server.server_address[1], flush=True)\n"
+        "release, serving = sys.argv[1], sys.argv[2]\n"
+        "deadline = time.monotonic() + 10\n"
+        "while time.monotonic() < deadline:\n"
+        "    try:\n"
+        "        open(release).close()\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.05)\n"
+        "open(serving, 'w').close()\n"
+        "server.serve_forever()\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(release), str(serving)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        port = int(process.stdout.readline())
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert not serving.exists()
+        release.touch()
+        deadline = time.monotonic() + 10
+        while not serving.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert serving.exists()
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path="/health",
+            )
+            is True
+        )
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(
+    tmp_path: Path,
+) -> None:
+    """End-to-end regression for TH-14692: a real POST-only HTTP server that answers 501 to
+    GET /health must pass readiness and healthy() when its readiness probe has path=None."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "server.py").write_text(
+        "import http.server, os\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_POST(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(b'{\"reply\":\"ok\"}')\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()\n",
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    work_dir = tmp_path / "work"
+    manifest = EnvironmentBundleV2.model_validate(
+        {
+            "schema_version": "futureagi.environment-bundle.v2",
+            "digest": "sha256:" + "a" * 64,
+            "name": "post-only-agent",
+            "runtime": {
+                "kind": "process",
+                "control_service": "agent",
+                "evidence_seam": "tool_trace",
+            },
+            "processes": [
+                {
+                    "name": "agent",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "run_command": [sys.executable, "server.py"],
+                    "environment": {"PORT": "{{PORT_agent}}"},
+                    "user": "svc-agent",
+                }
+            ],
+            "capabilities": {
+                "target_http": {
+                    "protocol": "http",
+                    "service": "agent",
+                    "container_port": 8080,
+                    "configuration_name": "TARGET_HTTP_URL",
+                }
+            },
+            "readiness": [
+                {
+                    "capability": "target_http",
+                    "path": None,
+                    "timeout_seconds": 10.0,
+                    "interval_seconds": 0.05,
+                }
+            ],
+            "provenance": {
+                "source_kind": "repository",
+                "repository": "example/post-only-agent",
+                "source_digest": "b" * 64,
+            },
+        }
+    )
+    provider = pr.ProcessRuntimeProvider(
+        secrets_path=tmp_path / "secrets.json",
+        user_resolver=lambda _: None,
+        cpu_observer=lambda: 64,
+        mem_observer=lambda: 64,
+    )
+
+    async def exercise() -> None:
+        try:
+            runtimes = await provider.provision(
+                manifest,
+                source=source,
+                bundle_dir=bundle_dir,
+                work_directory=work_dir,
+                instances=1,
+                require_declared_user=False,
+            )
+            assert len(runtimes) == 1
+            assert await provider.healthy(runtimes[0], work_directory=work_dir) is True
+        finally:
+            await provider.close(work_directory=work_dir)
+
+    asyncio.run(exercise())
 
 
 # =================================================================================================
@@ -6448,6 +6679,168 @@ def test_provider_provision_failure_surfaces_redacted_provider_output(
     assert "provider rejected assistant definition" in message
     assert "[REDACTED]" in message
     assert "test-secret-value" not in message
+
+
+def _policy_lifecycle_setup(
+    tmp_path: Path,
+    *,
+    required_secrets: list[str],
+    secrets: dict[str, str],
+    secret_purpose_map: dict[str, str],
+    policy_endpoint_meta: dict[str, Any] | None,
+    lifecycle_run: Callable[..., subprocess.CompletedProcess],
+) -> tuple[Any, Any, Path, Path]:
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_lifecycle": {
+                    "type": "vapi",
+                    "scope": "world",
+                    "process": "agent",
+                    "public_capability": "tools",
+                    "provision": {"command": ["python", "provider.py", "provision"]},
+                    "destroy": {"command": ["python", "provider.py", "destroy"]},
+                    "required_secrets": required_secrets,
+                    "output": "provider-target.json",
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
+    if policy_endpoint_meta is not None:
+        (tmp_path / "job.json").write_text(
+            json.dumps({"metadata": {"policy_endpoint": policy_endpoint_meta}}),
+            encoding="utf-8",
+        )
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(json.dumps(secrets), encoding="utf-8")
+    provider = _sql_spy_provider(
+        secrets_path=secrets_path,
+        secret_purpose_map=secret_purpose_map,
+        sync_run=lifecycle_run,
+        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+    )
+    return provider, manifest, source, bundle_dir
+
+
+def test_provider_lifecycle_uses_policy_relay_for_model_secrets_on_path_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
+    captured_envs: list[tuple[str, dict[str, str]]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] in {"provision", "destroy"}:
+            captured_envs.append((argv[-1], dict(kwargs["env"])))
+        if argv[-1] == "provision":
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-real-key",
+            "OPENAI_API_KEY": "sk-real-openai-key",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "OPENAI_API_KEY": "target_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lifecycle_run,
+    )
+
+    runtimes = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtimes[0].metadata["provider_target_id"] == "asst-test"
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert [cmd for cmd, _ in captured_envs] == ["provision", "destroy"]
+    for _, env in captured_envs:
+        assert env["OPENAI_API_KEY"]
+        assert env["OPENAI_API_KEY"] != "sk-real-openai-key"
+        assert env["OPENAI_API_KEY"] != "sk-trainer-real-key"
+        assert env["OPENAI_BASE_URL"].startswith("http://127.0.0.1:")
+
+
+def test_provider_lifecycle_still_requires_non_model_secrets_on_path_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY"],
+        secrets={"FI_POLICY_API_KEY": "sk-trainer-real-key"},
+        secret_purpose_map={"FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lifecycle_run,
+    )
+
+    with pytest.raises(
+        pr.ProcessRuntimeError, match="provider_required_secrets_missing: VAPI_API_KEY"
+    ):
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+
+def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
+    tmp_path: Path,
+) -> None:
+    captured_envs: list[dict[str, str]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] in {"provision", "destroy"}:
+            captured_envs.append(dict(kwargs["env"]))
+        if argv[-1] == "provision":
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    provider_missing, manifest_missing, source_missing, bundle_missing = (
+        _policy_lifecycle_setup(
+            missing_dir,
+            required_secrets=["OPENAI_API_KEY"],
+            secrets={},
+            secret_purpose_map={},
+            policy_endpoint_meta=None,
+            lifecycle_run=lifecycle_run,
+        )
+    )
+    with pytest.raises(
+        pr.ProcessRuntimeError,
+        match="provider_required_secrets_missing: OPENAI_API_KEY",
+    ):
+        _provision_one(
+            provider_missing, manifest_missing, source_missing, bundle_missing, missing_dir
+        )
+
+    present_dir = tmp_path / "present"
+    present_dir.mkdir()
+    provider_present, manifest_present, source_present, bundle_present = (
+        _policy_lifecycle_setup(
+            present_dir,
+            required_secrets=["OPENAI_API_KEY"],
+            secrets={"OPENAI_API_KEY": "sk-real-openai-key"},
+            secret_purpose_map={"OPENAI_API_KEY": "target_provider"},
+            policy_endpoint_meta=None,
+            lifecycle_run=lifecycle_run,
+        )
+    )
+    _provision_one(
+        provider_present, manifest_present, source_present, bundle_present, present_dir
+    )
+    asyncio.run(provider_present.close(work_directory=present_dir))
+
+    assert captured_envs[0]["OPENAI_API_KEY"] == "sk-real-openai-key"
+    assert "OPENAI_BASE_URL" not in captured_envs[0]
 
 
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
@@ -12056,6 +12449,24 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
     assert asyncio.run(provider.clone_world_database(runtime, "lane0")) is None
     assert statements == []
+
+
+def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
+    assert provider.can_snapshot_world_database(runtime) is True
+    # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
+    provider._context.require_declared_user = True
+    assert provider.can_snapshot_world_database(runtime) is True
+
+    for strategies, shared in (
+        ([pr.BaselineStrategy.DATADIR_COPY], True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE] * 2, True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE], False),
+    ):
+        other_provider, other_runtime, _ = _clone_provider(strategies, shared=shared)
+        assert other_provider.can_snapshot_world_database(other_runtime) is False
+
+
 def test_build_failure_retains_redacted_output_and_late_error(tmp_path: Path) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     retained = []
@@ -12238,6 +12649,267 @@ print('configured')
         assert spawned.handle.captured_output() == "configured\n"
     assert not (build / "settings").exists()
     assert (build / "owned.txt").read_text() == "source"
+
+
+def test_native_config_literal_yields_to_user_supplied_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'MODE': 'testing',
+    'MODEL': 'openai/gemini-3.7-flash',
+    'OPENAI_API_KEY': 'agentcc-secret',
+}
+assert os.environ['MODEL'] == 'openai/gemini-3.7-flash'
+assert os.environ['MODE'] == 'testing'
+assert os.environ['OPENAI_API_KEY'] == 'agentcc-secret'
+print('user-model-won')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"MODEL": "openai/gpt-4o-mini", "MODE": "testing"},
+                "secret_aliases": {"OPENAI_API_KEY": "OPENAI_API_KEY"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "MODEL": "openai/gemini-3.7-flash",
+            "OPENAI_API_KEY": "agentcc-secret",
+        },
+        secret_purposes={
+            "MODEL": "target_provider",
+            "OPENAI_API_KEY": "target_provider",
+        },
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "user-model-won\n"
+
+
+def test_native_config_explicit_alias_reads_its_source_not_same_name_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {'API_KEY': 'private'}
+assert os.environ['API_KEY'] == 'private'
+print('alias-won')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "secret_aliases": {"API_KEY": "SUPPLIED_KEY"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={"API_KEY": "other", "SUPPLIED_KEY": "private"},
+        secret_purposes={"API_KEY": "target_provider", "SUPPLIED_KEY": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "alias-won\n"
+
+
+def test_materialize_config_resources_empty_secret_keeps_literal_and_address_wins(tmp_path):
+    from fi.alk.harness.contract import RuntimeConfigFile
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    env = materialize_config_resources(
+        tmp_path,
+        {
+            ".env": RuntimeConfigFile(
+                values={
+                    "MODEL": "openai/gpt-4o-mini",
+                    "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+                }
+            )
+        },
+        [],
+        {"MODEL": "", "DATABASE_URL": "postgresql://customer-host/db"},
+        {"DATABASE_URL": "postgresql://world-host/db"},
+    )
+    assert env == {
+        "MODEL": "openai/gpt-4o-mini",
+        "DATABASE_URL": "postgresql://world-host/db",
+    }
+    parsed = {
+        k: json.loads(v)
+        for k, v in (
+            line.split("=", 1) for line in (tmp_path / ".env").read_text().splitlines()
+        )
+    }
+    assert parsed == env
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["line1\nline2", "null\x00byte", "${OTHER_SECRET}", "x" * 70000],
+)
+def test_materialize_config_resources_rejects_invalid_supplied_override(tmp_path, bad_value):
+    from fi.alk.harness.contract import RuntimeConfigFile
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    with pytest.raises(OSError):
+        materialize_config_resources(
+            tmp_path,
+            {".env": RuntimeConfigFile(values={"MODEL": "openai/gpt-4o-mini"})},
+            [],
+            {"MODEL": bad_value},
+            {},
+        )
+    assert not (tmp_path / ".env").exists()
+
+
+def test_native_config_provisioner_endpoint_not_overwritten_by_user_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://127.0.0.1:18787'
+print('endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        environment={"TOOLS_API_URL": "{{TOOLS_API_URL}}"},
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "endpoint-safe\n"
+
+
+def test_native_config_configuration_address_not_overwritten_when_undeclared_in_env(
+    tmp_path,
+):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://fallback:9000'
+print('undeclared-endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "undeclared-endpoint-safe\n"
+
+
+def test_native_config_literal_ignores_observability_export_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'FI_API_KEY': 'placeholder',
+    'MODEL': 'openai/gemini-3.7-flash',
+}
+assert 'platform-export-secret' not in pathlib.Path('.env').read_text()
+print('obs-secret-excluded')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {
+                    "FI_API_KEY": "placeholder",
+                    "MODEL": "openai/gpt-4o-mini",
+                }
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "FI_API_KEY": "platform-export-secret",
+            "MODEL": "openai/gemini-3.7-flash",
+        },
+        secret_purposes={
+            "FI_API_KEY": "observability_export",
+            "MODEL": "target_provider",
+        },
+        customer_code_environment={"FI_SIMULATION_EXPORT": "1"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "obs-secret-excluded\n"
 
 
 @pytest.mark.parametrize(
@@ -12570,6 +13242,55 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
     assert not stale.exists()
 
 
+@pytest.mark.parametrize("engine,binary,package", [
+    ("postgres", "postgres", "postgresql"),
+    ("postgres", "initdb", "postgresql"),
+    ("redis", "redis-server", "redis"),
+    ("rabbitmq", "rabbitmq-server", "rabbitmq"),
+])
+def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypatch, engine, binary, package):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
+    # A host PostgreSQL install outside PATH would otherwise satisfy the check.
+    monkeypatch.setattr(pr, "_resolve_postgres_binary", lambda name: name)
+    process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    with pytest.raises(pr.ProcessRuntimeError) as caught:
+        _provision_one(provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path)
+    error = caught.value
+    assert error.code == "host_engine_binary_missing"
+    assert binary in str(error)
+    assert "brew install " + package in str(error)
+    assert "PATH" in str(error)
+    diagnostic, = error.diagnostics
+    assert diagnostic.code == error.code
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert not diagnostic.retryable
+
+
+def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_missing(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    from fi.alk.harness import process_runtime as runtime
+
+    command = [runtime.HARNESS_PYTHON, "server.py"]
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(tmp_path / "missing" / "python"))
+    assert runtime.harness_interpreter([runtime.HARNESS_PYTHON, "server.py"]) == [
+        sys.executable,
+        "server.py",
+    ]
+    present = tmp_path / "python"
+    present.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(present))
+    assert runtime.harness_interpreter([str(present), "server.py"]) == [str(present), "server.py"]
+    # Any other command is left exactly as sealed.
+    assert runtime.harness_interpreter(command[1:]) == ["server.py"]
+    assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
+
+
 def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(
     tmp_path: Path,
 ) -> None:
@@ -12609,6 +13330,179 @@ def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_t
     assert all("sk-trainer-7d1" not in json.dumps(env) for env in envs.values())
 
 
+def test_policy_environment_forwards_url_mode_path_from_endpoint(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    context = SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1", "path"),
+        policy_relays={},
+        work_directory=tmp_path,
+    )
+    try:
+        env = pr._policy_environment(context, 0)
+        relay = context.policy_relays[0]
+        assert relay._url_mode == "path"
+        assert env["OPENAI_BASE_URL"] == relay.url
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+
+def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_non_openai_sdk(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [],
+            "processes": [
+                body["processes"][0],
+                {
+                    **body["processes"][1],
+                    "secret_purposes": ["target_provider"],
+                    "environment": {
+                        "GATEWAY_BASE_URL": "https://tool-model.example",
+                    },
+                },
+                {
+                    **body["processes"][2],
+                    "secret_purposes": ["target_provider"],
+                    "environment": {
+                        **body["processes"][2]["environment"],
+                        "GATEWAY_BASE_URL": "https://old-agent.example",
+                    },
+                },
+            ],
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
+    envs: dict[str, dict[str, str]] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        envs[argv[1]] = dict(env)
+        return FakeHandle()
+
+    context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(manifest, world_index=0, context=context)
+        relay = context.policy_relays[0]
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+    # SVC_TOOLS must NEVER be routed to PolicyRelay or have its model creds stripped.
+    assert envs["server.js"]["GATEWAY_BASE_URL"] == "https://tool-model.example"
+    assert envs["server.js"]["OPENAI_API_KEY"] == "customer-key"
+    assert "OPENAI_BASE_URL" not in envs["server.js"]
+    # SVC_AGENT IS routed to PolicyRelay and its gateway/model vars are overridden.
+    assert envs["agent.py"]["OPENAI_BASE_URL"] == relay.url
+    assert envs["agent.py"]["GATEWAY_BASE_URL"] == relay.url
+    assert envs["agent.py"]["OPENAI_API_KEY"] != "customer-key"
+
+    # Non-OpenAI SDK secret owned by SVC_TOOLS only (SVC_AGENT does not claim target_provider)
+    # must NOT fail the Path B run.
+    tools_only_manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [],
+            "processes": [
+                body["processes"][0],
+                {**body["processes"][1], "secret_purposes": ["target_provider"]},
+                {**body["processes"][2], "secret_purposes": []},
+            ],
+        }
+    )
+    tools_only_context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(tools_only_manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(tools_only_manifest, world_index=0, context=tools_only_context)
+    finally:
+        for one in tools_only_context.policy_relays.values():
+            one.close()
+
+    # Non-OpenAI SDK secret claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
+    bad_context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        with pytest.raises(pr.ProcessRuntimeError) as exc_info:
+            pr.spawn_world(manifest, world_index=0, context=bad_context)
+        assert exc_info.value.code == "policy_unsupported_sdk"
+    finally:
+        for one in bad_context.policy_relays.values():
+            one.close()
+
+
+def test_policy_endpoint_wires_model_from_job_metadata(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "policy_endpoint": {
+                        "base_url": "https://trainer.example/v1",
+                        "url_mode": "path",
+                        "model": "Qwen/Qwen2.5-3B-Instruct",
+                        "rl_attempt": 2,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pr._read_policy_model(tmp_path) == "Qwen/Qwen2.5-3B-Instruct"
+
+    for dropped_field, value in (
+        ("episode_path_routing", True),
+        ("attempt_id", "infra-42"),
+        ("platform_attempt", 1),
+    ):
+        (tmp_path / "job.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "policy_endpoint": {
+                            "base_url": "https://trainer.example/v1",
+                            dropped_field: value,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(pr.ProcessRuntimeError):
+            pr._read_policy_endpoint_config(tmp_path)
+
+
 def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     tmp_path: Path,
 ) -> None:
@@ -12643,3 +13537,49 @@ def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     assert captured["env"]["ALK_WORLD_DOOR_MARK"] == metadata["world_door_mark"]
     assert metadata["world_door_mark"] == str(stale)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("content", [b"fixture-file-token\n", b"", b"\x00\xffbinary"])
+def test_spawn_source_process_rematerializes_generic_credential_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    from types import SimpleNamespace
+
+    mounted = tmp_path / "controller-only-token"
+    mounted.write_bytes(content)
+    mounted.chmod(0o600)
+    original_open = os.open
+
+    def open_mounted(path, *args, **kwargs):
+        if str(path) == "/run/futureagi/credential-TOKEN_FILE":
+            path = mounted
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_mounted)
+    user = SimpleNamespace(pw_uid=12345, pw_gid=12346)
+    owners = []
+    world = tmp_path / "world"
+    world.mkdir()
+    process = _source_process(secret_purposes=["target_provider"])
+    for _ in range(2):  # Reset rematerializes, including empty and binary files.
+        result = pr._materialize_process_secret_files(
+            process, injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
+            world_dir=world, resolved_user=user,
+            chown=lambda path, uid, gid: owners.append((Path(path), uid, gid)),
+        )
+        copied = Path(result["TOKEN_FILE"])
+        assert copied.is_relative_to(world)
+        assert copied.read_bytes() == content
+        assert copied.stat().st_mode & 0o777 == 0o600
+        assert copied.parent.stat().st_mode & 0o777 == 0o700
+        assert (copied, 12345, 12346) in owners
+        assert (copied.parent, 12345, 12346) in owners
+
+
+def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path: Path) -> None:
+    process = _source_process(secret_purposes=["target_provider"])
+    values = {"TOKEN_FILE": "/run/futureagi/simulator-secrets.json"}
+    assert pr._materialize_process_secret_files(
+        process, injected=values, world_dir=tmp_path, resolved_user=None,
+        chown=lambda *args: None,
+    ) == values

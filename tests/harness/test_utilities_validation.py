@@ -561,6 +561,27 @@ def test_world_checks_hold_after_setup_and_after_the_reference(
     assert after_setup == {} and after_reference == {}, (after_setup, after_reference)
 
 
+def test_a_failed_verification_is_counted(v: Vertical) -> None:
+    # A refused call rolls back what it wrote unless the refusal keeps it: each failed attempt is
+    # recorded on the session, not undone with the refusal.
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"account_number": "UA-50001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        for attempt in range(1, 4):
+            assert not world.call(
+                "verify_account", {"account_number": "UA-50001", "postcode": "NV9 9ZZ"}
+            ).ok
+            assert world.state()["session_caller"][0]["failed_attempts"] == attempt
+        assert not world.state()["session_caller"][0]["verified"]
+    finally:
+        world.close()
+
+
 def test_mail_opens_only_for_the_verified_account_holder(v: Vertical) -> None:
     world = restore(v.world_root)
     try:

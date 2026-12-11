@@ -41,8 +41,18 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from fi._diagnostics import sanitize_diagnostic
 
+from .actor_model import ActorModelFailed
 from .json_schemas import value_problems
-from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
+from .run.conversation import (
+    DONE,
+    FINISHED,
+    GAVE_UP,
+    RAN_OUT,
+    SIMULATOR_FAILED,
+    STUCK,
+    Exchange,
+    Transcript,
+)
 from .world.runtime import WORLD_RULE
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
 
@@ -67,6 +77,7 @@ class EndReason(str, Enum):
     # two (`finished`, `gave-up`), and a person who left satisfied is not one who gave up.
     CUSTOMER_DONE = "customer_done"
     CUSTOMER_GAVE_UP = "customer_gave_up"
+    SIMULATOR_FAILED = "simulator_failed"
 
 
 def _public_end(reason: "EndReason | None") -> str:
@@ -82,6 +93,7 @@ _TRANSCRIPT_ENDED = {
     EndReason.CUSTOMER_DONE: FINISHED,
     EndReason.CUSTOMER_GAVE_UP: GAVE_UP,
     EndReason.STEP_LIMIT: RAN_OUT,
+    EndReason.SIMULATOR_FAILED: SIMULATOR_FAILED,
 }
 
 
@@ -118,14 +130,28 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+def _omit_optional_nulls(
+    schema: Mapping[str, Any], arguments: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Drop ``None`` on non-required arguments so JSON ``null`` acts as omitted, while
+    preserving ``None`` on required arguments so schema validation still refuses them."""
+    required = set(schema.get("required") or ())
+    return {
+        name: value
+        for name, value in arguments.items()
+        if value is not None or name in required
+    }
+
+
 def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | None:
     """What is wrong with the arguments against the tool's published schema, in words a model can
     act on, or None. Only the shape the release itself publishes is checked, never world state."""
     schema = tool.input_schema or {}
-    missing = [name for name in schema.get("required") or () if name not in arguments]
+    cleaned = _omit_optional_nulls(schema, arguments)
+    missing = [name for name in schema.get("required") or () if name not in cleaned]
     if missing:
         return f"{tool.name!r} needs the argument {', '.join(missing)}"
-    for name, value in arguments.items():
+    for name, value in cleaned.items():
         wanted = str(
             ((schema.get("properties") or {}).get(name) or {}).get("type") or ""
         )
@@ -135,11 +161,9 @@ def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | No
             not isinstance(value, kinds)
             or (isinstance(value, bool) and wanted != "boolean")
         ):
-            if value is None:
-                continue
             return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"
     # Anything deeper the schema states (an object's own fields, an enum, a list's items).
-    if problems := value_problems(dict(schema), dict(arguments)):
+    if problems := value_problems(dict(schema), cleaned):
         return f"{tool.name!r} arguments do not fit its schema: {'; '.join(problems)}"
     return None
 
@@ -162,6 +186,10 @@ class PublicResult:
     # The tool's own answer when it said no (a `world_rule` refusal only), which the agent's model reads in a hosted run
     # too, cleaned of anything shaped like a credential. None for every other outcome: their reasons are an operator's.
     refusal: str | None = None
+    # Optional multimodal ORS content blocks (e.g. base64 PNG image + DOM/AXTree text) for CUA episodes.
+    blocks: tuple[Mapping[str, Any], ...] = ()
+    # Optional per-step dense milestone/process reward surfaced alongside intermediate actions.
+    step_reward: float | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +228,10 @@ class PublicObservation:
     sequence: int = 0
     closed: bool = False
     end_reason: EndReason | None = None
+    # Optional multimodal ORS observation blocks (e.g. initial screenshot + DOM/AXTree) for Browser/Desktop CUA.
+    blocks: tuple[Mapping[str, Any], ...] = ()
+    # The published tool the agent speaks to the participant through; None when there is no conversation.
+    speech_tool: str | None = None
 
 
 class ToolCatalogue(Protocol):
@@ -239,6 +271,19 @@ class Customer(Protocol):
     def close(self) -> None:
         """Release whatever the person holds. Safe to call more than once."""
         ...
+
+
+_MIN_DEFAULT_STEP_LIMIT = 25
+_STEPS_PER_TURN = 6
+
+
+def default_step_limit(max_turns: int) -> int:
+    """Default per-episode step cap derived from a scenario's ``max_turns``.
+
+    Scales ``max_turns`` by ``_STEPS_PER_TURN`` with a floor of ``_MIN_DEFAULT_STEP_LIMIT`` so
+    multi-tool turns have headroom while runaway tool loops still terminate.
+    """
+    return max(_MIN_DEFAULT_STEP_LIMIT, max_turns * _STEPS_PER_TURN)
 
 
 @dataclass
@@ -282,6 +327,9 @@ class Episode:
         self._transcript = Transcript()
         try:
             opening = self.customer.opening()
+        except ActorModelFailed as exc:
+            self._record_simulator_failed(exc)
+            return
         except BaseException:
             self._close_customer()
             raise
@@ -299,6 +347,7 @@ class Episode:
             sequence=self._sequence,
             closed=self._closed,
             end_reason=self._end_reason,
+            speech_tool=self.speech_tool if self.customer is not None else None,
         )
 
     def step(
@@ -317,7 +366,7 @@ class Episode:
                     f"episode {self.episode_id} stopped accepting actions"
                     f" ({_public_end(self._end_reason)})"
                 )
-            self._reject_unpublished(tool, arguments or {})
+            cleaned = self._reject_unpublished(tool, arguments or {})
             if self.step_limit is not None and self._sequence >= self.step_limit:
                 # Truncation is the episode's end, not a tool error: the trainer must be able to
                 # tell "I ran out of steps" from "the world refused me".
@@ -325,11 +374,15 @@ class Episode:
                 raise EpisodeClosed(f"episode {self.episode_id} reached its step limit")
             self._sequence += 1
             sequence = self._sequence
-            call = self._call_for(tool, arguments or {}, action_id)
+            call = self._call_for(tool, cleaned, action_id)
             outcome = self.door.enter(call)
             receipt = self._receipt(action_id, sequence, tool, call.action, outcome)
             if self.customer is not None and tool == self.speech_tool and receipt.public.ok:
-                receipt = self._customer_replies(receipt, str((arguments or {}).get("message", "")))
+                receipt = self._customer_replies(receipt, str(cleaned.get("message", "")))
+            if not self._closed and self.step_limit is not None and self._sequence >= self.step_limit:
+                # Close on the final allowed step so the caller receives this receipt and
+                # subsequent calls see EpisodeClosed instead of running past the limit.
+                self._stop(EndReason.STEP_LIMIT)
         return receipt
 
     def say(self, *, action_id: str, tool: str, message: str) -> StepReceipt:
@@ -400,6 +453,21 @@ class Episode:
         assert self._transcript is not None
         self._transcript.exchanges.append(Exchange(speaker, text, time.time()))
 
+    def _record_simulator_failed(self, exc: ActorModelFailed) -> None:
+        """Map a simulator-provider failure to an unmeasured SIMULATOR_FAILED ending. Caller holds the lock (or is in __post_init__)."""
+        self._stop(EndReason.SIMULATOR_FAILED)
+        if self._transcript is not None:
+            self._transcript.ended = SIMULATOR_FAILED
+            self._transcript.notices.append(
+                {
+                    "code": "simulator_failed",
+                    "message": (
+                        f"The simulated customer's model failed ({exc}), "
+                        "so this trial cannot be graded."
+                    ),
+                }
+            )
+
     def _customer_replies(self, receipt: StepReceipt, said: str) -> StepReceipt:
         """The customer answers one delivered line, and their words join the action's result.
 
@@ -412,6 +480,15 @@ class Episode:
         self._record("agent", said or "(said nothing)")
         try:
             raw = self.customer.reply(said or "(no response)")  # type: ignore[union-attr]
+        except ActorModelFailed as exc:
+            self._record_simulator_failed(exc)
+            output = {
+                "result": public.output,
+                "customer": "",
+                "conversation_ended": True,
+            }
+            self._heard[public.action_id] = output
+            return replace(receipt, public=replace(public, output=output))
         except BaseException:
             # A person who cannot answer is an infrastructure failure, not a trainer mistake:
             # stop, so the trial is refused grading rather than scored on half a conversation.
@@ -435,11 +512,12 @@ class Episode:
             self._stop(EndReason.STEP_LIMIT)
         return replace(receipt, public=replace(public, output=output))
 
-    def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> None:
+    def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """Refuse anything the release does not publish, before the world is touched.
 
         Validating here rather than in the world is what keeps SQL, workspace access, reset and
         the actor roster unreachable: none of them is a published tool, so none can be named.
+        Returns the arguments with ``None`` on optional fields omitted.
         """
         published = {one.name: one for one in self.catalogue.published()}
         declared = published.get(tool)
@@ -451,9 +529,11 @@ class Episode:
                 raise ToolNotPermitted(
                     f"{tool!r} does not declare the argument(s) {', '.join(unknown)}"
                 )
-        problem = argument_problem(declared, arguments)
+        cleaned = _omit_optional_nulls(declared.input_schema or {}, arguments)
+        problem = argument_problem(declared, cleaned)
         if problem:
             raise ToolNotPermitted(problem)
+        return cleaned
 
     def _call_for(self, tool: str, arguments: Mapping[str, Any], action_id: str) -> ToolCall:
         """The world call for one action, with identity this layer vouches for.
