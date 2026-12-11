@@ -1041,7 +1041,14 @@ def test_a_closed_checker_answers_in_this_process(
     tmp_path: Path, warnings: pytest.LogCaptureFixture, thread_checks: list[dict[str, Any]]
 ) -> None:
     checker, folder = _checker(tmp_path, {})
-    assert asyncio.run(_scan(checker)) == FOUND
+
+    async def ready() -> None:
+        assert await _scan(checker) == FOUND
+        # A scan can answer before the separate instrumentation message arrives.
+        # This test closes a checker with known instrumentation and verifies reuse.
+        await _until(lambda: checker._instrumentation == "traceai")
+
+    asyncio.run(ready())
     checker.close()
 
     async def main() -> tuple[Any, Any]:

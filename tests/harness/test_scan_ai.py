@@ -741,9 +741,12 @@ def test_tool_paths_are_relative(tmp_path):
     assert _said(_call(tools["read"], {"path": "pkg/agent.py"})) == "1\tneedle"
 
 
-def test_a_capped_search_says_it_stopped_early(tmp_path):
+def test_a_capped_search_says_it_stopped_early(tmp_path, monkeypatch):
+    # Exercise the entry cap without thousands of filesystem operations competing
+    # with the other CI workers. The result must still report an incomplete search.
+    monkeypatch.setattr(scan_ai, "MAX_ENTRIES", 32)
     source = tmp_path / "repo"
-    for index in range(2_100):
+    for index in range(40):
         _write(source / f"many/f{index:04}.txt", "")
     tools = _tools(source)
 
