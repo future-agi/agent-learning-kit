@@ -76,7 +76,7 @@ class ReviewedBuild:
     def brief(self) -> str:
         return (
             f"\n\n## Approved source cases\nUse the reviewed_sources read_source tool "
-            f"for exactly {len(self.cases)} assigned cases in its cases section. "
+            f"for the approved cases your deal names ({len(self.cases)} in all) in its cases section. "
             "Explicitly test each assigned case's expected behavior using its cited passage or row. "
             f"{SOURCE_OUTCOME_GUIDANCE}"
             "For routing rows, the test must check the named queue, priority, and escalation code. "

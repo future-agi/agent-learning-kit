@@ -194,6 +194,26 @@ def _load_world(workspace):
     )
 
 
+async def _dealt_submit(stage, args):
+    """Submit an approved case as the build does: deal a round, then the writer whose deal names the case writes it."""
+    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+
+    said = await _tool(stage.spec.servers, "scenarios", "suite_progress")({})
+    text = "".join(part.get("text", "") for part in said.get("content", []))
+    case_id = args["fixture"]["reviewed_source"]
+    deal = next(
+        (
+            line.split("deal ", 1)[1].split(" ", 1)[0]
+            for line in text.splitlines()
+            if "Approved source cases for deal" in line and case_id in line
+        ),
+        "",
+    )
+    assert deal, text
+    writer = stage.spec.workers[WRITER].servers[SCENARIO_SERVER]
+    return await _tool({SCENARIO_SERVER: writer}, SCENARIO_SERVER, "submit_scenario")({**args, "deal": deal})
+
+
 def _arguments(case, name="Track a shipment"):
     eta = next((f["value"] for f in case.get("starting_facts", []) if f["field"].rsplit("/", 1)[-1] == "eta"), "Tuesday")
     return {
@@ -258,9 +278,7 @@ def test_foreground_uses_approved_case_and_native_proof(tmp_path, monkeypatch):
         assert "private-review-id" not in repr(runtime.job)
         assert {fact["value"] for fact in case["starting_facts"]} >= {"shipped", eta}
         assert any(span["source_id"] == "public-policy" for span in case["citations"])
-        response = asyncio.run(
-            _tool(stage.spec.servers, "scenarios", "submit_scenario")(_arguments(case))
-        )
+        response = asyncio.run(_dealt_submit(stage, _arguments(case)))
         assert not response.get("is_error"), response
         saved = scenarios.load_scenarios(workspace)
         runtime.reviewed.check_complete(saved, workspace)
@@ -327,9 +345,7 @@ def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch):
         read = _tool(stage.spec.servers, "reviewed_sources", "read_source")
         result = await read({"section": "cases", "index": 1})
         case = json.loads(result["content"][0]["text"])
-        response = await _tool(stage.spec.servers, "scenarios", "submit_scenario")(
-            _arguments(case)
-        )
+        response = await _dealt_submit(stage, _arguments(case))
         assert not response.get("is_error"), response
         assert until()
 

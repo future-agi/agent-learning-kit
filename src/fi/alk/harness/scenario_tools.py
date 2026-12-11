@@ -1228,6 +1228,13 @@ def capacity_line(supports: int, written: int, asked: int) -> str:
     return f"this agent supports about {supports} distinct scenarios; wrote {written} of {asked}"
 
 
+def _reviewed_case_id(args: dict[str, Any]) -> str:
+    """The approved source case a submission names in fixture.reviewed_source (an id, or a dict with one)."""
+    fixture = args.get("fixture") if isinstance(args.get("fixture"), dict) else {}
+    named = fixture.get("reviewed_source")
+    return str((named.get("id") if isinstance(named, dict) else named) or "").strip()
+
+
 def _dealt_axes(grid: dict[str, list[str]] | None) -> dict[str, list[str]]:
     """The axes a deal divides: every one but those rare by design, which each writer spreads across its own cases."""
     return {
@@ -4686,7 +4693,7 @@ def scenario_tools(
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
-    allow_direct_submit: bool = False,
+    evidence_design_submits_directly: bool = False,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
 
@@ -4751,7 +4758,7 @@ def scenario_tools(
 
     def _must_deal() -> bool:
         """One invariant: once intended size leaves > deal_above() cases to write, every submit must be dealt."""
-        if allow_direct_submit:
+        if evidence_design_submits_directly:
             return False
         return (cap() - len(kept)) > deal_above()
 
@@ -5673,7 +5680,7 @@ def scenario_tools(
             "names_taken checks a list of names before you write a case"
         )
 
-    def _off_its_deal(deal: str, held: Scenario | None, coverage: Any) -> str:
+    def _off_its_deal(deal: str, held: Scenario | None, coverage: Any, source_case: str = "") -> str:
         """Why this deal may not write, change or remove this case, or "" when it may. `held` is the case being
         changed or removed, None for a new one; `coverage` where it would sit, None for a removal. While a round is
         out, a case is changed or removed only under the deal that wrote it; without a deal, only between rounds."""
@@ -5704,6 +5711,12 @@ def scenario_tools(
             return ""
         if held is None and len(dealt["owned"]) >= sum(dealt["cells"].values()):
             return f"Deal {deal} is written. Report what you wrote and stop."
+        if held is None and (ids := dealt.get("reviewed_ids")) is not None and source_case not in ids:
+            return (
+                f"Approved case {source_case or '(none)'} is not one of deal {deal}'s: write only "
+                + (", ".join(ids) or "nothing")
+                + ", and set fixture.reviewed_source to its id."
+            )
         cell = _cell_of(coverage, dealt["axes"])
         taken = Counter(
             where
@@ -5745,7 +5758,7 @@ def scenario_tools(
             if restoring_as_saved
             else (
                 _off_the_grid(args.get("coverage"), target.get("axes"))
-                or _off_its_deal(deal, held, args.get("coverage") or {})
+                or _off_its_deal(deal, held, args.get("coverage") or {}, _reviewed_case_id(args))
             )
         )
         if strayed:
@@ -6747,10 +6760,6 @@ def scenario_tools(
                 one["open"] = False
         if dealing:
             variations_mode = bool(target.get("variations"))
-            if not target.get("axes") and not variations_mode:
-                return _err(
-                    "Declare the grid with aim_for first: a deal is cells of it."
-                )
             for one in deals.values():
                 one["open"] = False
             if variations_mode:
@@ -6805,9 +6814,11 @@ def scenario_tools(
                     writers_at_once=MOST_WORKERS_AT_ONCE,
                 )
             else:
-                axes = list(_dealt_axes(target["axes"]))
+                # With no grid declared (a rebuild adds cases to a built suite), a deal is a count with no cells.
+                grid = target.get("axes") or {}
+                axes = list(_dealt_axes(grid))
                 shares = deal_cells(
-                    target["axes"],
+                    grid,
                     kept,
                     remaining,
                     writers_at_once=MOST_WORKERS_AT_ONCE,
@@ -6823,9 +6834,17 @@ def scenario_tools(
             contract_arg_names = _contract_tool_argument_names(contract)
             n_deals = len(shares)
             parent_cursor = 0
+            # A reviewed build deals its approved cases: each deal gets its own disjoint slice, so no two writers
+            # race for the same case.
+            open_cases = [one["id"] for one in reviewed.remaining(kept)] if reviewed is not None else []
+            case_cursor = 0
             for deal_index, share in enumerate(shares):
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
+                if reviewed is not None:
+                    size = sum(share.values())
+                    deals[name]["reviewed_ids"] = open_cases[case_cursor : case_cursor + size]
+                    case_cursor += size
                 records = _slice_records_for_deal(
                     full_world_records,
                     deal_index,
@@ -6847,15 +6866,21 @@ def scenario_tools(
                         )
                         deal_parents = parents[parent_cursor : parent_cursor + take]
                         parent_cursor += take
-                briefs.append(
-                    deal_brief(
-                        name,
-                        share,
-                        axes,
-                        records=records,
-                        parents=deal_parents or None,
-                    )
+                brief = deal_brief(
+                    name,
+                    share,
+                    axes,
+                    records=records,
+                    parents=deal_parents or None,
                 )
+                if reviewed is not None:
+                    ids = deals[name]["reviewed_ids"]
+                    brief += (
+                        f"\n  Approved source cases for deal {name} (read each with read_source; write these and only "
+                        "these, one scenario per case, with fixture.reviewed_source set to its id): "
+                        + (", ".join(ids) if ids else "none")
+                    )
+                briefs.append(brief)
             if not full_world_records:
                 lines.append(
                     "Note: world state cannot be read here (native_runtime or empty world), "

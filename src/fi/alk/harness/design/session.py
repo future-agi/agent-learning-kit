@@ -111,6 +111,9 @@ def open_for_designing(
             without=FIXED_ENVIRONMENT_TOOLS,
             skill=DESIGNER,
             postgres_proof=view_proof.scenario,
+            # A design grounded in reviewed evidence runs with no writers (below: writers would get file tools
+            # that can read the raw sources), so it is the one session that submits its approved cases itself.
+            evidence_design_submits_directly=bool(evidence),
         )
         if evidence:
             stage.configure(replace(stage.spec, builtins=(ASK_TOOL,), workers={}))

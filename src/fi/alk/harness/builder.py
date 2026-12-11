@@ -1044,7 +1044,7 @@ def open_builder(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
-    allow_direct_submit: bool = False,
+    evidence_design_submits_directly: bool = False,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
@@ -1065,7 +1065,7 @@ def open_builder(
         reviewed=reviewed,
         removed_lookup=removed_lookup,
         progress_factory=progress_factory,
-        allow_direct_submit=allow_direct_submit,
+        evidence_design_submits_directly=evidence_design_submits_directly,
     )
 
     def _main_session_tool(spec: Any) -> Any:
@@ -1097,7 +1097,7 @@ def open_builder(
 
     servers: dict[str, ToolServer] = {
         SCENARIO_SERVER: server
-        if allow_direct_submit
+        if evidence_design_submits_directly
         else replace(server, tools=[_main_session_tool(spec) for spec in server.tools]),
         KNOWLEDGE_SERVER: knowledge_server(contract, out),
         "suite": suite_server(
