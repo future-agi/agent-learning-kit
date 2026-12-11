@@ -83,6 +83,7 @@ GUARDED = (
     "_is_caller_turn",
     "_after_the_caller",
     "_turn_text",
+    "_has_content",
     "_REPLY_ITEM_KINDS",
     "_STREAM_ANSWER_TYPES",
     "_STREAM_ANSWER_FIELDS",

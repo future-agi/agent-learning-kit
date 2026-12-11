@@ -200,13 +200,15 @@ def _after_the_caller(items: Any) -> Any:
     return items[start:]
 
 
+def _has_content(item: Any) -> bool:
+    if isinstance(item, dict):
+        return "content" in item
+    return hasattr(item, "content")
+
+
 def _turn_text(turn: Any, depth: int) -> str:
     """Text of one agent turn; a turn with no ``content`` says nothing, never its printed form."""
-    if isinstance(turn, dict):
-        has_content = "content" in turn
-    else:
-        has_content = hasattr(turn, "content")
-    return _text_of(turn, depth) if has_content else ""
+    return _text_of(turn, depth) if _has_content(turn) else ""
 
 
 def _is_spoken_by_the_agent(item: Any) -> bool:
@@ -218,7 +220,11 @@ def _is_message(item: Any) -> bool:
     kind = _field(item, "type")
     if kind in ("ai", "AIMessageChunk") or _is_spoken_by_the_agent(item):
         return True
-    return _role(item) in _AGENT_ROLES and kind in (None, "message", "chat")
+    if kind not in (None, "message", "chat"):
+        return False
+    # A Gemini ``Content`` (role ``model``, its text in ``parts``) is read by its own reader.
+    role = _role(item)
+    return role == "assistant" or (role in _AGENT_ROLES and _has_content(item))
 
 
 def _is_agent_turn(item: Any) -> bool:
