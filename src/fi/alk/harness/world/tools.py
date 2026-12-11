@@ -1551,6 +1551,7 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
         from ..bundle_author_v2 import in_process_door_bindings
         from ..mcp_stdio_plan import (
             is_browser_only,
+            mcp_dependency_tools,
             plan_process_stdio_servers,
             unstartable_servers,
         )
@@ -1576,6 +1577,12 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
                 getattr(contract, "environment_needs", ()) or (),
                 agent_tools,
                 bound,
+            ),
+            mcp_tools=mcp_dependency_tools(
+                [
+                    one.model_dump() if hasattr(one, "model_dump") else one
+                    for one in getattr(contract, "dependencies", None) or ()
+                ]
             ),
         )
         if result.plan is not None and not result.plan.unreadable:

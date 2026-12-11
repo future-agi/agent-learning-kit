@@ -342,11 +342,13 @@ def plan_stdio_servers(
     in_process: Iterable[Mapping[str, str]],
     *,
     config_path: str = MCP_CONFIG_FILE,
+    mcp_tools: Iterable[str] = (),
 ) -> StdioPlan | None:
     """The stdio plan for an agent that starts in `folder` (`config_path` is the file's path below the build tree),
     or None when the folder has no `.mcp.json` or the file names no stdio server.
 
-    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`)."""
+    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`). `mcp_tools` are the
+    tools the contract says the agent reaches through an MCP server (`mcp_dependency_tools`)."""
     path = folder / MCP_CONFIG_FILE
     if not path.is_file():
         return None
@@ -371,6 +373,10 @@ def plan_stdio_servers(
     modules = {name: server_modules(entry) for name, entry in stdio.items()}
     servers: dict[str, dict[str, str]] = {name: {} for name in stdio}
     moved: set[str] = set()
+    only = next(iter(stdio)) if len(entries) == 1 and len(stdio) == 1 else None
+    # A tool the contract reaches over MCP belongs to the only server when the sandbox can't start it, even when
+    # the reading also bound it to a function no server runs (a test fake of that server, say).
+    reached_over_mcp = set(mcp_tools) if only is not None and sandbox_cannot_start(stdio[only]) else set()
     # Longest server name first, so `mcp__a__b__c` goes to server `a__b` when both `a` and `a__b` exist.
     by_length = sorted(stdio, key=len, reverse=True)
     for tool in agent_tools:
@@ -392,9 +398,9 @@ def plan_stdio_servers(
                 # process; then the door stays in front of it there too.
                 if not server_module_loaded_by_agent(folder, module):
                     moved.add(tool)
-            continue
-        if len(entries) == 1 and len(stdio) == 1:
-            [only] = stdio
+            if owner is not None or tool not in reached_over_mcp:
+                continue
+        if only is not None:
             servers[only][tool] = tool
     return StdioPlan(config=config_path, servers=servers, moved=frozenset(moved & set(door)))
 
@@ -441,6 +447,16 @@ def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
     }
 
 
+def mcp_dependency_tools(dependencies: Iterable[Any]) -> set[str]:
+    """The tools the contract says the agent reaches through an MCP server: `used_by` of its `mcp` dependencies."""
+    return {
+        str(tool)
+        for dependency in dependencies or ()
+        if isinstance(dependency, Mapping) and "mcp" in str(dependency.get("engine") or "").lower()
+        for tool in dependency.get("used_by") or ()
+    }
+
+
 def is_browser_only(
     environment_needs: Iterable[str] = (),
     agent_tools: Sequence[str] = (),
@@ -468,6 +484,7 @@ def plan_process_stdio_servers(
     in_process: Iterable[Mapping[str, str]] = (),
     language: str = "python",
     browser_only: bool = False,
+    mcp_tools: Iterable[str] = (),
 ) -> ProcessStdioPlanResult:
     """Shared stdio MCP planner for prebuilt, user-built Bundle V2, authoring, and validation runs.
 
@@ -500,6 +517,7 @@ def plan_process_stdio_servers(
         agent_tools,
         in_process,
         config_path=relative.as_posix(),
+        mcp_tools=mcp_tools,
     )
     return ProcessStdioPlanResult(
         plan=plan,

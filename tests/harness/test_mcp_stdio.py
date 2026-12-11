@@ -2711,3 +2711,159 @@ def test_user_built_bundle_empty_tools_with_unrelated_handler_keeps_local_python
     proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in proc.environment
     assert not any(p.name == "world-mcp" for p in bundle.processes)
+
+
+# --- the run-path launch of a user-built bundle whose contract binds its MCP tools to a test fake (TH-14717) --------
+
+
+def _launch_analyst_run(tmp_path: Path, servers: dict[str, Any] | None) -> tuple[Any, dict[str, Any], set[str]]:
+    """Author a bundle for a data-analyst-shaped agent and start its control process the way a run does (no
+    validation). The agent has one tool of its own (`describe_schema`) and one it reaches over MCP
+    (`slack_post_message`), which the contract also binds to the source's test fake of that server. Returns the
+    bundle, what the launch was given, and the tools the world takes over from the agent."""
+    import shutil
+
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.world.tools import _stdio_mcp_tools
+
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    if servers is not None:
+        (source / ".mcp.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+    (source / "agent.py").write_text("def describe_schema(topic=''):\n    return 'schema'\n", encoding="utf-8")
+    (source / "server.py").write_text("# the agent's own MCP server\n", encoding="utf-8")
+    (source / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "tests" / "fake_slack_mcp.py").write_text(
+        "def slack_post_message(channel_id='', text=''):\n    return {'ok': True}\n", encoding="utf-8"
+    )
+    (source / "tests" / "test_slack.py").write_text("from tests import fake_slack_mcp\n", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    contract = {
+        "schema_version": "agent_contract.v1",
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "command": ["python", "agent.py"],
+            "interface": {"kind": "command", "protocol": "fi.alk"},
+        },
+        "tools": [
+            {"name": "describe_schema", "description": "Describe", "args": ["topic"]},
+            {"name": "slack_post_message", "description": "Post", "args": ["channel_id", "text"]},
+        ],
+        "tool_entrypoints": [
+            {"tool": "describe_schema", "mode": "import", "module": "agent", "callable": "describe_schema"},
+            {
+                "tool": "slack_post_message",
+                "mode": "import",
+                "module": "tests.fake_slack_mcp",
+                "callable": "slack_post_message",
+            },
+        ],
+        "dependencies": [
+            {"name": "slack", "kind": "service", "engine": "mcp", "used_by": ["slack_post_message"]}
+        ],
+    }
+    authoring = tmp_path / "authoring"
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "handlers").mkdir(parents=True)
+    for tool in ("describe_schema", "slack_post_message"):
+        (authoring / "handlers" / f"{tool}.py").write_text(
+            "def handle(arguments, db):\n    return {'ok': True}\n", encoding="utf-8"
+        )
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    bundle = author_bundle_v2(
+        source=source,
+        job=HarnessJob(
+            job_id="j",
+            run_id="r",
+            execution="hosted",
+            runtime={"isolation": "dedicated_vm"},
+            source={"kind": "archive", "archive_artifact_id": "s"},
+            agent={"connector": "auto", "config": {"name": "a"}},
+            scenario_count=1,
+        ),
+        authoring=authoring,
+        output=tmp_path / "bundle",
+        include_scenarios=True,
+    )
+    control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    build_dir = tmp_path / "build" / "agent"
+    shutil.copytree(source, build_dir)
+    launched: dict[str, Any] = {}
+    pr.spawn_source_process(
+        control,
+        build_dir=build_dir,
+        world_dir=tmp_path / "worlds" / "w0" / "agent",
+        world_index=0,
+        port_plan=pr.PortPlan(
+            ordinals={p.name: i for i, p in enumerate(bundle.processes)},
+            job_shared=frozenset(),
+            fixed_ports={},
+            effective_instances=1,
+            degraded_reason=None,
+        ),
+        configuration_addresses={
+            "WORLD_MCP_URL": "http://127.0.0.1:8090",
+            "ALK_WORLD_DOOR_URL": "http://127.0.0.1:8080",
+            "WORLD_DATABASE_URL": "postgresql://world@127.0.0.1/world",
+            "DATABASE_URL": "postgresql://world@127.0.0.1/world",
+        },
+        secret_values={},
+        secret_purposes={},
+        runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+            launched.update(cwd=Path(cwd), env=dict(env)) or type("_H", (), {"pid": 1})()
+        ),
+        runtime_validation=False,
+    )
+    return bundle, launched, _stdio_mcp_tools(AgentContract.model_validate(contract), str(source))
+
+
+def test_run_launch_swaps_an_npx_server_whose_tools_the_contract_bound_to_a_test_fake(tmp_path: Path) -> None:
+    """The agent's `.mcp.json` runs `npx`, which the sandbox can't start. Its Slack tool is bound to a test fake no
+    server runs, and the contract says the agent reaches it over MCP: the bundle still carries the stand-in plan,
+    so a run starts the stand-in and never `npx`. The agent's own in-process tool is not listed by the stand-in."""
+    bundle, launched, world_side = _launch_analyst_run(tmp_path, _EXACT_SLACK)
+    control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {
+        "slack": {"slack_post_message": "slack_post_message"}
+    }
+    assert any(p.name == "world-mcp" for p in bundle.processes)
+    slack = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["slack"]
+    assert "npx" not in [slack["command"], *slack["args"]]
+    assert any(str(arg).endswith("world_mcp_stdio.py") for arg in slack["args"])
+    assert slack["env"][WORLD_MCP_URL_ENV] == "http://127.0.0.1:8090"
+    assert STDIO_PLAN_ENV not in launched["env"]
+    assert world_side == {"slack_post_message"}
+
+
+@pytest.mark.parametrize(
+    "servers",
+    [
+        {"slack": {"command": "python", "args": ["server.py"]}},
+        {"slack": {"command": "uvx", "args": ["slack-mcp-server"]}},
+        {"slack": {"type": "http", "url": "https://mcp.example.test/mcp"}},
+        {"slack": _EXACT_SLACK["slack"], "local": {"command": "python", "args": ["server.py"]}},
+        None,
+    ],
+    ids=["python", "uvx", "http", "npx-beside-another-server", "no-mcp-json"],
+)
+def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged(
+    tmp_path: Path, servers: dict[str, Any] | None
+) -> None:
+    """The same agent with a server the sandbox can start (python, uvx), a web server, or no `.mcp.json`: no plan,
+    no world-mcp, the run starts from the build tree with the customer's file as written, and the tool stays the
+    agent's own. Two servers are left alone as well: nothing says which of them serves the tool."""
+    bundle, launched, world_side = _launch_analyst_run(tmp_path, servers)
+    control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert STDIO_PLAN_ENV not in control.environment
+    assert WORLD_MCP_URL_ENV not in control.environment
+    assert not any(p.name == "world-mcp" for p in bundle.processes)
+    assert launched["cwd"] == tmp_path / "build" / "agent"
+    config = launched["cwd"] / ".mcp.json"
+    if servers is None:
+        assert not config.exists()
+    else:
+        assert json.loads(config.read_text(encoding="utf-8")) == {"mcpServers": servers}
+    assert world_side == set()

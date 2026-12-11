@@ -5197,6 +5197,7 @@ def with_stdio_mcp(
         STDIO_PLAN_ENV,
         WORLD_MCP_URL_ENV,
         is_browser_only,
+        mcp_dependency_tools,
         plan_process_stdio_servers,
         unstartable_servers,
     )
@@ -5232,6 +5233,7 @@ def with_stdio_mcp(
         in_process=bound,
         language=language,
         browser_only=effective_browser_only,
+        mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
     )
     if result.plan is None or result.plan.unreadable:
         return plan
