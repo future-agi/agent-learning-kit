@@ -3782,9 +3782,10 @@ def _proves_on_its_own_copy(world_root: Path) -> bool:
 
 
 def _proofs_at_once() -> int:
-    """How many proofs run side by side: one a CPU, which leaves the shared worker pool (CPUs + 4) room for the
-    keep that follows a proof, so the step holding the admission lock never waits behind proofs."""
-    return max(1, os.cpu_count() or 1)
+    """How many proofs run side by side: one a CPU and never more than 28, which leaves the shared worker pool
+    (CPUs + 4, at most 32) room for the keep that follows a proof, so the step holding the admission lock never
+    waits behind proofs."""
+    return max(1, min(os.cpu_count() or 1, 28))
 
 
 def accept_scenario(
@@ -4699,8 +4700,6 @@ def scenario_tools(
     admitting = asyncio.Lock()
     # Proofs made ahead of the keep, outside `admitting`, wait here for their turn, never in the worker pool.
     proving = asyncio.Semaphore(_proofs_at_once())
-    # Proofs that ran out of time while their thread was still running: no case is proved or kept past one.
-    stuck: list[StepGuard] = []
     accept_guard = StepGuard("scenario admission")
 
     def call_actor_share() -> float:
@@ -5568,20 +5567,6 @@ def scenario_tools(
             if early:
                 return early
             try:
-                for one in list(stuck):
-                    if one.is_running():
-                        one.try_acquire()  # raises what a stuck admission raises
-                    stuck.remove(one)
-            except StepAbandonedError as exc:
-                write_retryable_timeout_failure(
-                    destination,
-                    code="step_abandoned",
-                    message=str(exc),
-                    stage=HarnessStage.GENERATING_SCENARIOS,
-                )
-                return tool_error_result(str(exc))
-            proof_guard = StepGuard("scenario admission")
-            try:
                 async with proving:
                     ahead = (
                         await run_blocking_with_progress(
@@ -5592,15 +5577,14 @@ def scenario_tools(
                             persist=False,
                             used=set(used),
                             prove_only=True,
-                            guard=proof_guard,
                             max_duration_seconds=600.0,
                             progress_factory=progress_factory,
                             keepalive_message="proving scenario",
                         )
                     ).get("proved")
             except TimeoutError:
-                # Its thread may still be running: nothing is kept, and it is never proved again under the lock.
-                stuck.append(proof_guard)
+                # It kept nothing and wrote nothing, so the writer is told and nobody waits: it is never proved
+                # again under the lock.
                 raise
             except Exception:  # noqa: BLE001 - proved under the lock below instead, as it always was
                 ahead = None

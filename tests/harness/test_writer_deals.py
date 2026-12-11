@@ -450,29 +450,46 @@ def test_a_proof_made_on_another_basis_is_made_again_before_the_case_is_kept(
 def test_a_proof_that_runs_out_of_time_keeps_nothing_and_leaves_the_next_writer_free(
     tmp_path, monkeypatch, _one_cell_holds_the_count
 ):
+    """Through the real proof and a real thread: the first case's proof outlasts its budget. Its writer is told,
+    nothing of it is kept, the writer beside it is kept without waiting, and the case is kept when sent again."""
+    import time
+
     handlers, kept = _proved_for_real(tmp_path, 5)
-    real = tools_module.run_blocking_with_progress
-    late = {"left": 1}
+    real_prove = tools_module.prove
+    real_run = tools_module.run_blocking_with_progress
+    slow = {"left": 1}
 
-    async def once_too_slow(func: Any, *args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("prove_only") and late["left"]:
-            late["left"] -= 1
-            raise TimeoutError("proving scenario exceeded its 600.0s budget")
-        return await real(func, *args, **kwargs)
+    def first_proof_is_slow(scenario: Any, *args: Any, **kwargs: Any) -> Any:
+        if scenario.name == "keep_note_0_0" and slow["left"]:
+            slow["left"] -= 1
+            time.sleep(1.0)
+        return real_prove(scenario, *args, **kwargs)
 
-    monkeypatch.setattr(tools_module, "run_blocking_with_progress", once_too_slow)
+    async def short_budget_for_proofs(func: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("prove_only"):
+            kwargs["max_duration_seconds"] = 0.3
+        return await real_run(func, *args, **kwargs)
+
+    monkeypatch.setattr(tools_module, "prove", first_proof_is_slow)
+    monkeypatch.setattr(tools_module, "run_blocking_with_progress", short_budget_for_proofs)
+
+    took: list[float] = []
 
     async def both() -> list[dict[str, Any]]:
-        return await asyncio.gather(
+        started = time.monotonic()
+        replies = await asyncio.gather(
             handlers["submit_scenario"](_real_case(0, 0)),
             handlers["submit_scenario"](_real_case(1, 0)),
         )
+        took.append(time.monotonic() - started)
+        return replies
 
     first, second = asyncio.run(both())
 
     # The timeout is worded for the writer as it always was.
     assert first.get("is_error") and "timed out" in _text(first)
     assert " kept. " in _text(second) and [one.name for one in kept] == ["keep_note_1_0"]
+    assert took[0] < 0.9, "the writer beside it waited for the slow proof"
     again = _text(asyncio.run(handlers["submit_scenario"](_real_case(0, 0))))
     assert " kept. " in again and len(kept) == 2
 
