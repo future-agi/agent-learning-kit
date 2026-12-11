@@ -309,3 +309,23 @@ def test_the_process_asked_for_is_the_one_the_runtime_selects(tmp_path, runtime,
 
     assert asked is not None and under in asked
     assert 'under "  "' not in asked
+
+
+def test_a_folder_that_fails_does_not_spend_the_question(tmp_path, source):
+    # A contract refused because the job's folder can't be read is not asked about settings:
+    # nothing in that folder was read, so the question is kept for a contract whose folder is.
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=source, subfolder="agents/a")
+    tool = next(one for one in server.tools if one.name == "submit_contract")
+
+    first = asyncio.run(tool.handler(dict(payload())))
+
+    assert first.get("is_error"), first
+    assert ASKED not in text_of(first)
+
+    (source / "agents" / "a").mkdir(parents=True)
+    (source / "agents" / "a" / "agent.py").write_text("x = 1\n", encoding="utf-8")
+    second = asyncio.run(tool.handler(dict(payload())))
+
+    assert second.get("is_error"), second
+    assert ASKED in text_of(second)
