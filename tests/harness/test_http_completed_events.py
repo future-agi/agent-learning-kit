@@ -223,7 +223,8 @@ def test_native_paginated_tools_recorded_once_without_execution_or_continuation(
         [{"items": [DONE], "next": None}],
         [{"items": [ACTION, ACTION, DONE], "next": None}],
         [{"items": [ACTION, DONE, DONE], "next": None}],
-        [{"items": [ACTION, dict(DONE, failed="false")], "next": None}],
+        [{"items": [ACTION, dict(DONE, failed=0)], "next": None}],
+        [{"items": [ACTION, dict(DONE, failed={})], "next": None}],
         [{"items": [], "next": "again"}],
     ],
 )
@@ -487,3 +488,23 @@ def test_multiple_failure_kinds_use_declared_payloads_and_always_fail():
     assert [(call["result"], call["ok"]) for call in response.metadata["native_completed_tools"]] == [
         ("invalid arguments", False), ({"reason": "tool unavailable"}, False),
     ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_ok"),
+    [
+        ({}, True),
+        ({"failed": None}, True),
+        ({"failed": False}, True),
+        ({"failed": ""}, True),
+        ({"failed": True}, False),
+        ({"failed": "tool timed out"}, False),
+    ],
+)
+def test_endpoint_error_path_accepts_optional_bool_or_string(extra, expected_ok):
+    observation = {key: value for key, value in DONE.items() if key != "failed"}
+    observation.update(extra)
+    with server(pages=[{"items": [ACTION, observation], "next": None}]) as (base, _):
+        response = invoke(wrapper(base))
+    assert response.metadata["external_agent"]["success"] is True
+    assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok

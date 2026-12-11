@@ -660,6 +660,7 @@ jobs:
           tests/harness/test_openai_agents_reference.py
           tests/harness/test_hosted_entrypoint.py
           tests/harness/test_hosted_entrypoint_provision_retry.py
+          tests/harness/test_hosted_scheduler.py
           tests/harness/test_pydantic_ai_reference.py
           tests/harness/test_instrumentation_evidence.py
           --deselect tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
@@ -886,11 +887,57 @@ jobs:
           tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time
           tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base
 
+  postgres-judge-snapshot:
+    # Exercise real PostgreSQL 16 scratch-clone isolation and off-slot judge overlap tests
+    # against a live Postgres service so @real_postgres tests never silently skip in PR CI.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: false
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: kit-tests-newest
+      - name: Install test dependencies
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+      - name: Run real Postgres 16 judge-snapshot tests (failing if any skips)
+        shell: bash
+        env:
+          ALK_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_world_database_role.py \
+            -k "judge_snapshot_clone or off_slot_judge_on_real_postgres or what_an_agent_does_to_its_own_role or role_settings_neither_refuse" | tee pytest.out
+          ! grep -qi "skipped" pytest.out
+
   kit-tests:
     # Final gate for the sharded suites (preserving exact required check names and
     # test_claude_cost.py's main_jobs == ["kit-tests"] invariant) plus spend/cost and
     # LiveKit-pinned reference reruns.
-    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract]
+    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract, postgres-judge-snapshot]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
