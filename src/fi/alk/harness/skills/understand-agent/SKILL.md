@@ -224,6 +224,13 @@ Find, in roughly this order:
    Never declare token values, disable authentication, override supplied credentials, or use this
    for external provider/account keys. This facility requires native HTTP, not Compose or CLI.
 
+   For a native HTTP server whose middleware rejects requests lacking a trusted `Origin`/`Referer`
+   (CORS used as access control or CSRF origin checks), inspect that guard. Declare a static
+   `Origin` (or `Referer`) header with a trusted origin literally listed in the source, in
+   `headers_template` and on every guarded `setup_requests[*].headers_template` (setup does not
+   inherit chat headers). Never invent an origin, add it to a server with no such guard, or weaken
+   the guard. Token-based CSRF (cookie plus `X-CSRF-Token`) is not supported; record it in `notes`.
+
    Inspect the selected chat route's response producers for structured application failures,
    including errors returned with HTTP 200. Declare `runtime.interface.failure_rule` using the
    source-defined status field, failure or success values, and error message path. A readable

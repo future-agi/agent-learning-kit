@@ -2024,6 +2024,112 @@ _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
         "command_input",
     }
 )
+_SOURCE_ORIGIN_HEADERS = frozenset({"origin", "referer"})
+_SOURCE_ORIGIN_HEADER_PATTERNS = {
+    "origin": re.compile(r"(?<![A-Za-z])origins?(?![A-Za-z])", re.IGNORECASE),
+    "referer": re.compile(r"(?<![A-Za-z])referr?er(?![A-Za-z])", re.IGNORECASE),
+}
+
+
+def _source_origin_header_patch(
+    original: Runtime | None,
+    runtime: Runtime,
+    evidence_files: list[Path],
+) -> bool:
+    """Validate an exclusive additive static ``Origin`` / ``Referer`` header patch grounded in
+    cited source files (for servers whose CORS/CSRF middleware rejects requests lacking a trusted
+    local origin). Returns ``False`` when the patch adds no ``Origin``/``Referer`` header."""
+    if (
+        original is None
+        or original.interface is None
+        or runtime.interface is None
+        or original.interface.kind != "http"
+        or runtime.interface.kind != "http"
+        or len(runtime.interface.setup_requests) != len(original.interface.setup_requests)
+    ):
+        return False
+
+    orig_iface = original.interface
+    new_iface = runtime.interface
+    added: list[tuple[str, str]] = []
+
+    orig_top_lower = {k.lower() for k in orig_iface.headers_template}
+    added_top_keys: list[str] = []
+    for k, v in new_iface.headers_template.items():
+        if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_top_lower:
+            added_top_keys.append(k)
+            added.append((k, v))
+
+    added_setup_keys: list[list[str]] = []
+    for orig_req, new_req in zip(orig_iface.setup_requests, new_iface.setup_requests, strict=True):
+        orig_req_lower = {k.lower() for k in orig_req.headers_template}
+        req_added: list[str] = []
+        for k, v in new_req.headers_template.items():
+            if k.lower() in _SOURCE_ORIGIN_HEADERS and k.lower() not in orig_req_lower:
+                req_added.append(k)
+                added.append((k, v))
+        added_setup_keys.append(req_added)
+
+    if not added:
+        return False
+
+    stripped = runtime.model_dump()
+    for k in added_top_keys:
+        stripped["interface"]["headers_template"].pop(k, None)
+    for idx, keys in enumerate(added_setup_keys):
+        for k in keys:
+            stripped["interface"]["setup_requests"][idx]["headers_template"].pop(k, None)
+    if stripped != original.model_dump():
+        raise ValueError("runtime_repair_origin_header_repair_must_be_exclusive")
+
+    texts = [
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in evidence_files
+        if path.stat().st_size <= 1_000_000
+    ]
+    if not texts:
+        raise ValueError("runtime_repair_origin_header_evidence_required")
+
+    for header_name, value in added:
+        if (
+            not value
+            or not value.isascii()
+            or "{{" in value
+            or "}}" in value
+            or "\\" in value
+            or any(ch.isspace() for ch in value)
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        parsed = urlsplit(value)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("runtime_repair_origin_header_invalid") from exc
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.netloc.endswith(":")
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        origin_literal = f"{parsed.scheme}://{parsed.netloc}"
+        header_lower = header_name.lower()
+        if header_lower == "origin" and value != origin_literal:
+            raise ValueError("runtime_repair_origin_header_invalid")
+        if header_lower == "referer" and (
+            parsed.fragment
+            or "#" in value
+            or not value.startswith(origin_literal)
+        ):
+            raise ValueError("runtime_repair_origin_header_invalid")
+        origin_pat = re.compile(
+            r"(?<![A-Za-z])" + re.escape(origin_literal) + r"(?![0-9A-Za-z.:@-])"
+        )
+        header_pat = _SOURCE_ORIGIN_HEADER_PATTERNS[header_lower]
+        if not any(origin_pat.search(text) and header_pat.search(text) for text in texts):
+            raise ValueError("runtime_repair_origin_header_evidence_required")
+    return True
 
 
 def _validate_ingress_repair(
@@ -2732,20 +2838,28 @@ def validate_runtime_plan_patch(
             if path.stat().st_size <= 1_000_000
         ):
             raise ValueError("runtime_repair_local_auth_source_evidence_required")
+    origin_only = (
+        not ingress_repair
+        and bool(
+            allowed_diagnostic_codes
+            & {"credential_missing", "chat_ingress_failed", "chat_ingress_timeout"}
+        )
+        and _source_origin_header_patch(contract.runtime, runtime, evidence_files)
+    )
     repair_setup_auth = allowed_diagnostic_codes == {"credential_missing"} and bool(original_auth)
     add_local_auth = (
         allowed_diagnostic_codes == {"credential_missing"}
         and original_auth is None
         and auth is not None
     )
-    if allowed_diagnostic_codes == {"credential_missing"}:
+    if allowed_diagnostic_codes == {"credential_missing"} and not origin_only:
         if not auth:
             raise ValueError("runtime_repair_local_auth_addition_required")
         if runtime.model_dump(exclude={"interface"}) != contract.runtime.model_dump(
             exclude={"interface"}
         ):
             raise ValueError("runtime_repair_credential_only_local_auth_allowed")
-    if not ingress_repair and allowed_diagnostic_codes & {
+    if not ingress_repair and not origin_only and allowed_diagnostic_codes & {
         "chat_ingress_failed",
         "chat_ingress_timeout",
         "credential_missing",
@@ -4041,7 +4155,12 @@ route's auth guard. A source-owned login exchange may use the generated credenti
 request body and capture its returned token or cookie for chat. Never put the credential in a URL
 or the ordinary chat request body. Preserve every unrelated setup field.
 Chat headers_template applies after setup completes and is not inherited by setup requests.
-Keep existing local_auth, top-level headers, setup_secrets and all other runtime fields unchanged.
+When a native HTTP server rejects requests with 403 due to a missing or untrusted Origin/Referer
+(CORS/CSRF origin guard), you may instead submit, alone, a static `Origin` (or `Referer`) header
+whose value is a trusted origin literally listed in the cited source — on each rejected
+`setup_requests[*].headers_template` and on `interface.headers_template` if chat is guarded too.
+Use no placeholders, do not add `local_auth`, and make no other changes; never invent an origin or weaken the guard.
+Keep existing local_auth, top-level headers (except this addition), setup_secrets and all other runtime fields unchanged.
 On chat_ingress_failed for an existing HTTP json_template interface, you may also correct
 response_path when the source response shape proves the selector wrong. Cite the response code.
 Use dot-separated keys and numeric list indexes, including negative indexes, not bracket indexing.
