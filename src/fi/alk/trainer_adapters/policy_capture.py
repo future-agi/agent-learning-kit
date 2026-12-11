@@ -976,6 +976,8 @@ def make_path_b_rollout_func(
                 **start_run_options,
             )
         run_id = str(run["run_id"])
+        rollout_func.run_ids.append(run_id)  # type: ignore[attr-defined]
+        rollout_func.last_run_id = run_id  # type: ignore[attr-defined]
         deadline = time.monotonic() + timeout
         while True:
             if run_episodes_fn is not None:
@@ -1015,6 +1017,8 @@ def make_path_b_rollout_func(
                 )
             time.sleep(poll_interval)
 
+    rollout_func.run_ids = []  # type: ignore[attr-defined]
+    rollout_func.last_run_id = None  # type: ignore[attr-defined]
     return rollout_func
 
 

@@ -946,3 +946,46 @@ def test_path_b_unscored_and_missing_episodes_emit_pad_id_not_empty() -> None:
     from fi.alk.trainer_adapters.trl import rollout_reward_func
 
     assert rollout_reward_func(rewards=eos_batch["rewards"]) == [1.0, None, None]
+
+
+def test_path_b_rollout_func_records_run_ids_and_last_run_id() -> None:
+    started = iter(["run-first", "run-second"])
+
+    rollout_fn = path_b_rollout_func(
+        "retail@retail_base",
+        policy_base_url="https://tunnel.example",
+        policy_api_key="k",
+        poll_interval=0.0,
+        start_run_fn=lambda *_a, **_kw: {"run_id": next(started)},
+        run_episodes_fn=lambda run_id: {
+            "run_id": run_id,
+            "state": "completed",
+            "episodes": [
+                {
+                    "episode_id": f"ep-{run_id}",
+                    "attempt_number": 1,
+                    "task_spec": "t1",
+                    "reward": 1.0,
+                    "grading": {"graded": True},
+                    "model_calls": [
+                        {
+                            "prompt_token_ids": [1, 2],
+                            "completion_token_ids": [3],
+                            "logprobs": [-0.1],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    assert rollout_fn.run_ids == []  # type: ignore[attr-defined]
+    assert rollout_fn.last_run_id is None  # type: ignore[attr-defined]
+
+    rollout_fn(["t1"])
+    assert rollout_fn.run_ids == ["run-first"]  # type: ignore[attr-defined]
+    assert rollout_fn.last_run_id == "run-first"  # type: ignore[attr-defined]
+
+    rollout_fn(["t1"])
+    assert rollout_fn.run_ids == ["run-first", "run-second"]  # type: ignore[attr-defined]
+    assert rollout_fn.last_run_id == "run-second"  # type: ignore[attr-defined]
