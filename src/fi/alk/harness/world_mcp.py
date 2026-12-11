@@ -95,6 +95,7 @@ def build_app(world: WorldTools) -> Starlette:
     return Starlette(
         routes=[
             Route(MCP_PATH, endpoint=_Endpoint(manager)),
+            Route(f"{MCP_PATH}/", endpoint=_Endpoint(manager)),
             Route(HEALTH_PATH, endpoint=health),
         ],
         lifespan=lifespan,
@@ -108,7 +109,7 @@ def main() -> None:
 
     here = Path.cwd()
     binding_file = here / BINDING_FILE
-    database_url = os.environ["DATABASE_URL"]
+    database_url = os.environ.get("DATABASE_URL", "")
     world = WorldTools(
         load_handlers(here / "tools.json", here / "handlers"),
         load_tools(here),

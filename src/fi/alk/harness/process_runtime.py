@@ -3831,13 +3831,18 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    effective_addresses = (
+        {"WORLD_MCP_URL": "", **configuration_addresses}
+        if runtime_validation
+        else configuration_addresses
+    )
     rendered = render_environment(
         process,
         job_id=job_id,
         world_index=world_index,
         world_dir=world_dir,
         port_plan=port_plan,
-        configuration_addresses=configuration_addresses,
+        configuration_addresses=effective_addresses,
         site_key=site_key,
     )
     injected = select_process_secrets(
@@ -3904,31 +3909,20 @@ def spawn_source_process(
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
     validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
     if not stdio_plan and runtime_validation:
-        from .bundle_author_v2 import _unwrapped_start
-        from .mcp_stdio_plan import MCP_CONFIG_FILE, plan_stdio_servers
+        from .mcp_stdio_plan import plan_process_stdio_servers
 
-        root = build_dir.resolve()
-        _, folder = _unwrapped_start(list(process.run_command))
-        config_file = root / folder / MCP_CONFIG_FILE
-        if config_file.exists() or config_file.is_symlink():
-            start = (root / folder).resolve()
-            if not start.is_relative_to(root):
-                if plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None:
-                    logger.warning(
-                        "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
-                        config_file,
-                        process.name,
-                        start,
-                        root,
-                    )
-            else:
-                relative = start.relative_to(root) / MCP_CONFIG_FILE
-                stdio = plan_stdio_servers(
-                    start, (), (), config_path=relative.as_posix()
-                )
-                if stdio is not None and not stdio.unreadable:
-                    stdio_plan = stdio.as_environment()
-                    validation = True
+        result = plan_process_stdio_servers(build_dir, process.run_command)
+        if result.outside_root:
+            logger.warning(
+                "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
+                result.config_file,
+                process.name,
+                result.start,
+                result.root,
+            )
+        elif result.plan is not None and not result.plan.unreadable:
+            stdio_plan = result.plan.as_environment()
+            validation = True
     private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces

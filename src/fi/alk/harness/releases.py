@@ -65,7 +65,7 @@ from .mcp_stdio_plan import (
     WORLD_MCP_URL_ENV,
     StdioPlan,
     config_folders,
-    plan_stdio_servers,
+    plan_process_stdio_servers,
     server_only_environment,
 )
 from .provider_import import ProfileCleaningRule
@@ -2758,14 +2758,13 @@ def _code_agent_stdio_plan(
     its tools each serves; None when it has none."""
     if not _is_python(language):
         return None
-    root = (source / control.working_directory).resolve()
-    start = _code_agent_start(source, control)
-    if start is None:
-        return None
-    relative = start.relative_to(root) / MCP_CONFIG_FILE
-    return plan_stdio_servers(
-        start, agent_tools, bound, config_path=relative.as_posix()
-    )
+    return plan_process_stdio_servers(
+        source,
+        control.run_command,
+        working_directory=control.working_directory,
+        agent_tools=agent_tools,
+        in_process=bound,
+    ).plan
 
 
 def _is_python(language: str) -> bool:

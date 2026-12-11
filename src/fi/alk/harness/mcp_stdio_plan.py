@@ -399,6 +399,62 @@ def plan_stdio_servers(
     return StdioPlan(config=config_path, servers=servers, moved=frozenset(moved & set(door)))
 
 
+@dataclass(frozen=True)
+class ProcessStdioPlanResult:
+    """Result of planning stdio MCP servers for one process relative to its build/source root."""
+
+    plan: StdioPlan | None
+    outside_root: bool = False
+    config_file: Path | None = None
+    start: Path | None = None
+    root: Path | None = None
+
+
+def plan_process_stdio_servers(
+    base: Path,
+    run_command: Sequence[str],
+    *,
+    working_directory: str = ".",
+    agent_tools: Sequence[str] = (),
+    in_process: Iterable[Mapping[str, str]] = (),
+) -> ProcessStdioPlanResult:
+    """Shared stdio MCP planner for prebuilt, user-built Bundle V2, and validation runs.
+
+    Unwraps ``run_command`` to find the folder it starts in, guards against start folders
+    resolving outside ``base / working_directory``, and plans stdio servers from ``.mcp.json``.
+    """
+    from .bundle_author_v2 import _unwrapped_start
+
+    root = (base / (working_directory or ".")).resolve()
+    _, folder = _unwrapped_start(list(run_command))
+    config_file = root / folder / MCP_CONFIG_FILE
+    if not (config_file.exists() or config_file.is_symlink()):
+        return ProcessStdioPlanResult(plan=None, config_file=config_file, root=root)
+    start = (root / folder).resolve()
+    if not start.is_relative_to(root):
+        outside = plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None
+        return ProcessStdioPlanResult(
+            plan=None,
+            outside_root=outside,
+            config_file=config_file,
+            start=start,
+            root=root,
+        )
+    relative = start.relative_to(root) / MCP_CONFIG_FILE
+    plan = plan_stdio_servers(
+        start,
+        agent_tools,
+        in_process,
+        config_path=relative.as_posix(),
+    )
+    return ProcessStdioPlanResult(
+        plan=plan,
+        config_file=config_file,
+        start=start,
+        root=root,
+    )
+
+
 def rewrite_config(
     data: Mapping[str, Any],
     plan_servers: Mapping[str, Mapping[str, str]],

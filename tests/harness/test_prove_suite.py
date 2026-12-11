@@ -11,7 +11,7 @@ from fi.alk.harness import prove as module
 from fi.alk.harness import prove_suite as suite_module
 from fi.alk.harness.prove_suite import main, prove_suite
 
-from proof_world import REFUND_CATALOGUE, catalogue, install, refund_case
+from proof_world import REFUND_CATALOGUE, catalogue, install, refund_case, scenario
 
 
 def _suite(monkeypatch, cases):
@@ -197,3 +197,133 @@ def test_an_unplayed_case_is_not_proved_only_when_a_live_server_would_have_run_i
     # its offline proof says.
     assert (proof["blocked_reason"] == "validation_incomplete") is downgraded
     assert proof["kept_as_written"] is not downgraded
+
+
+def test_world_mcp_endpoint_binds_for_live_proving_and_marks_suite_proven(monkeypatch, tmp_path):
+    import socket
+    import threading
+    from dataclasses import dataclass, field
+    from types import SimpleNamespace
+
+    import uvicorn
+
+    from fi.alk.harness import authoring_runtime_validation as arv
+    from fi.alk.harness import live_proof
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.process_runtime import RuntimeEndpoint
+    from fi.alk.harness.scenario import Step
+    from fi.alk.harness.world.handle import WORLD_MCP_ROUTE, HostedWorld
+    from fi.alk.harness.world_mcp import build_app
+
+    @dataclass
+    class _Tool:
+        name: str
+        description: str = ""
+        parameters: dict = field(default_factory=lambda: {"type": "object", "properties": {}})
+
+    @dataclass
+    class _Outcome:
+        status: str
+        content: str = ""
+        error: str = ""
+
+    class _World:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        def tools(self):
+            return [_Tool("describe_schema"), _Tool("run_sql")]
+
+        def call(self, name: str, arguments: dict):
+            self.calls.append((name, arguments))
+            return _Outcome("ok", json.dumps({"tool": name, "ok": True}))
+
+        def close(self) -> None:
+            pass
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+    state = _World()
+    server = uvicorn.Server(uvicorn.Config(build_app(state), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+    try:
+        url = f"http://127.0.0.1:{port}"
+        endpoints = {"world_mcp": RuntimeEndpoint(capability="world_mcp", protocol="http", address=url)}
+        contract = AgentContract.model_validate(
+            {
+                "tools": [{"name": "describe_schema"}, {"name": "run_sql"}],
+                "tool_entrypoints": [],
+            }
+        )
+        world_mcp_tools = live_proof.served_by_world_mcp(endpoints)
+        assert world_mcp_tools == {"describe_schema", "run_sql"}
+        bound = live_proof.service_endpoints(contract, endpoints, world_mcp_tools=world_mcp_tools)
+        assert bound == {
+            "describe_schema": f"{WORLD_MCP_ROUTE}describe_schema",
+            "run_sql": f"{WORLD_MCP_ROUTE}run_sql",
+        }
+
+        world_handle = HostedWorld.__new__(HostedWorld)
+        world_handle._tool_proxy = ""
+        world_handle._mcp_toolbox = ""
+        world_handle._world_mcp = ""
+        world_handle._site_url = ""
+        world_handle._site_key = ""
+        world_handle._site_tools = set()
+        world_handle.calls = []
+        world_handle.endpoint_for = {}
+        world_handle.runtime_tools = set()
+
+        arv._bind_certification_world_tools(
+            world=world_handle,
+            runtime=SimpleNamespace(endpoints=endpoints),
+            contract=contract,
+            bundle=tmp_path,
+            authoring=tmp_path,
+        )
+        assert world_handle.endpoint_for == bound
+        assert module.executes(world_handle, "describe_schema") is True
+        assert module.executes(world_handle, "run_sql") is True
+        result = world_handle.call("run_sql", {"sql": "SELECT 1"})
+        assert result.ok is True
+        assert state.calls == [("run_sql", {"sql": "SELECT 1"})]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    # Offline, runtime_tools={"describe_schema", "run_sql"} is kept as written; with live results it is proven.
+    install(monkeypatch, runtime_tools={"describe_schema", "run_sql"})
+    case = scenario(
+        [Step(tool="describe_schema"), Step(tool="run_sql", arguments={"sql": "SELECT 1"})],
+        name="sql_case",
+        scenario_key="sql_case",
+        sub_goals=["refund_once"],
+        negative_controls=refund_case().negative_controls,
+    )
+    _suite(monkeypatch, [case])
+    alone = prove_suite(tmp_path, tmp_path / "alone.json")
+    assert alone["sql_case"]["kept_as_written"] is True
+    assert "these tools have no endpoint here" in alone["sql_case"]["why"]
+
+    live_proof.write_live(
+        tmp_path,
+        {
+            "sql_case": {
+                "assumed": [],
+                "with_solution": [{"name": "refund_once", "held": True, "said": "ok"}],
+                "with_nothing": [{"name": "refund_once", "held": False, "said": "missing"}],
+                "outcome": "change",
+                "controls": [{"name": "double_refund", "failed": True, "failing": ["refund_once"], "ran": True}],
+            }
+        },
+    )
+    proofs = prove_suite(tmp_path, tmp_path / "proofs.json")
+    assert proofs["sql_case"]["proved"] is True
+    assert proofs["sql_case"]["live"] is True
+    assert proofs["sql_case"]["kept_as_written"] is False

@@ -5101,6 +5101,116 @@ def with_in_process_workers(
     return replace(plan, processes=processes)
 
 
+def with_stdio_mcp(
+    plan: EnvironmentPlanV2,
+    source: Path,
+    contract_body: dict[str, Any] | None,
+    *,
+    language: str = "python",
+) -> EnvironmentPlanV2:
+    """Plan `.mcp.json` stdio tool servers for the control service and wire `world-mcp`."""
+    if not plan.control_service:
+        return plan
+    from .mcp_stdio_plan import (
+        STDIO_PLAN_ENV,
+        WORLD_MCP_URL_ENV,
+        plan_process_stdio_servers,
+    )
+    from .releases import TOOL_SERVER_DIRECTORY, WORLD_MCP, WORLD_MCP_CAPABILITY
+
+    control = next(
+        (
+            process
+            for process in plan.processes
+            if isinstance(process, SourceProcess) and process.name == plan.control_service
+        ),
+        None,
+    )
+    if control is None or STDIO_PLAN_ENV in control.environment:
+        return plan
+    contract = contract_body or {}
+    agent_tools = [
+        str(tool.get("name") or "").strip()
+        for tool in (contract.get("tools") or [])
+        if isinstance(tool, dict) and str(tool.get("name") or "").strip()
+    ]
+    bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
+    result = plan_process_stdio_servers(
+        source,
+        control.run_command,
+        working_directory=control.working_directory,
+        agent_tools=agent_tools,
+        in_process=bound,
+    )
+    if result.plan is None:
+        return plan
+    if result.plan.unreadable:
+        raise BundleAuthorError(
+            f"compose_agent_tools_unbound: {result.plan.unreadable}"
+        )
+    names = {process.name for process in plan.processes}
+    processes: list[ManagedProcess | SourceProcess] = []
+    for process in plan.processes:
+        if isinstance(process, SourceProcess) and process.name == plan.control_service:
+            depends = [
+                *process.depends_on,
+                *([] if WORLD_MCP in process.depends_on else [WORLD_MCP]),
+            ]
+            process = process.model_copy(
+                update={
+                    "environment": {
+                        **process.environment,
+                        STDIO_PLAN_ENV: result.plan.as_environment(),
+                        WORLD_MCP_URL_ENV: f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+                    },
+                    "depends_on": depends,
+                }
+            )
+        processes.append(process)
+    capabilities = dict(plan.capabilities)
+    readiness = list(plan.readiness)
+    if WORLD_MCP not in names:
+        has_db = "world-db" in names
+        processes.append(
+            SourceProcess(
+                name=WORLD_MCP,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=[HARNESS_PYTHON, "-m", "fi.alk.harness.world_mcp"],
+                environment={
+                    "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
+                    **(
+                        {"DATABASE_URL": "{{WORLD_DATABASE_URL}}"}
+                        if has_db
+                        else {}
+                    ),
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db"] if has_db else [],
+            )
+        )
+        capabilities[WORLD_MCP_CAPABILITY] = CapabilityV2(
+            protocol=CapabilityProtocol.HTTP,
+            service=WORLD_MCP,
+            container_port=8090,
+            configuration_name=f"{WORLD_MCP_CAPABILITY.upper()}_URL",
+        )
+        readiness.append(
+            ReadinessProbeV2(
+                capability=WORLD_MCP_CAPABILITY,
+                path="/healthz",
+                timeout_seconds=180,
+            )
+        )
+    return replace(
+        plan,
+        processes=tuple(processes),
+        capabilities=capabilities,
+        readiness=tuple(readiness),
+    )
+
+
 def _mcp_toolbox_definition(root: Path) -> tuple[Path, dict[str, Any]] | None:
     """Find one source-owned MCP Toolbox SQL configuration.
 
@@ -8078,17 +8188,26 @@ def author_bundle_v2(
                 bindings=trace_bindings,
             ),
         )
-    plan = with_in_process_door(
-        plan,
-        contract_body.get("tool_entrypoints"),
+    agent_language = (
         "node"
         if node_control
         else str(
             (runtime if isinstance(runtime, dict) else {}).get("language") or "python"
-        ),
+        )
+    )
+    plan = with_in_process_door(
+        plan,
+        contract_body.get("tool_entrypoints"),
+        agent_language,
         environment_needs=contract_body.get("environment_needs") or (),
     )
     plan = with_in_process_workers(plan, contract_body)
+    plan = with_stdio_mcp(
+        plan,
+        source_root,
+        contract_body,
+        language=agent_language,
+    )
     if contract_body:
         contract_body = with_door_unreached(
             contract_body,
@@ -8195,10 +8314,72 @@ def author_bundle_v2(
         from .releases import (
             TOOL_SERVER_DIRECTORY,
             TOOLS as RELEASE_TOOLS_FILE,
+            WORLD_MCP,
             _copy_site_assets,
             load_site_manifest,
             site_runtime,
         )
+
+        def _stage_tool_server(site_server_dir: Path, *, copy_site: bool) -> None:
+            site_server_dir.mkdir(parents=True, exist_ok=True)
+            if copy_site:
+                _copy_site_assets(authoring_root, site_server_dir)
+            handlers_dest = site_server_dir / "handlers"
+            handlers_src = authoring_root / "world" / "handlers"
+            if not handlers_src.is_dir():
+                handlers_src = authoring_root / "handlers"
+            if handlers_src.is_dir():
+                shutil.copytree(handlers_src, handlers_dest, dirs_exist_ok=True)
+            else:
+                handlers_dest.mkdir(parents=True, exist_ok=True)
+            compiled_handlers = temporary / "handlers"
+            if compiled_handlers.is_dir():
+                for handler_file in compiled_handlers.glob("*.py"):
+                    dest_file = handlers_dest / handler_file.name
+                    if not dest_file.exists():
+                        shutil.copyfile(handler_file, dest_file)
+            tools_src = authoring_root / RELEASE_TOOLS_FILE
+            if tools_src.is_file():
+                shutil.copyfile(tools_src, site_server_dir / RELEASE_TOOLS_FILE)
+            else:
+                handler_files = {
+                    p.stem for p in handlers_dest.glob("*.py") if p.is_file()
+                }
+                raw_tools = contract_body.get("tools") or []
+                tool_defs: list[dict[str, Any]] = []
+                seen_names: set[str] = set()
+                for t in raw_tools:
+                    if not isinstance(t, dict):
+                        continue
+                    tname = str(t.get("name") or "").strip()
+                    if not tname or tname not in handler_files:
+                        continue
+                    seen_names.add(tname)
+                    tool_defs.append(
+                        {
+                            "name": tname,
+                            "description": str(t.get("description") or ""),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    str(a): {"type": "string"}
+                                    for a in (t.get("args") or [])
+                                },
+                            },
+                        }
+                    )
+                for hname in sorted(handler_files - seen_names):
+                    tool_defs.append(
+                        {
+                            "name": hname,
+                            "description": hname,
+                            "parameters": {"type": "object", "properties": {}},
+                        }
+                    )
+                (site_server_dir / RELEASE_TOOLS_FILE).write_text(
+                    json.dumps(tool_defs, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
 
         authoring_site = load_site_manifest(authoring_root)
         surface_needs = [
@@ -8232,62 +8413,7 @@ def author_bundle_v2(
                 surface_needs=surface_needs,
             )
             if authoring_site is not None:
-                site_server_dir = temporary / TOOL_SERVER_DIRECTORY
-                site_server_dir.mkdir(parents=True, exist_ok=True)
-                _copy_site_assets(authoring_root, site_server_dir)
-                handlers_src = authoring_root / "world" / "handlers"
-                if not handlers_src.is_dir():
-                    handlers_src = authoring_root / "handlers"
-                if handlers_src.is_dir():
-                    shutil.copytree(
-                        handlers_src, site_server_dir / "handlers", dirs_exist_ok=True
-                    )
-                else:
-                    (site_server_dir / "handlers").mkdir(parents=True, exist_ok=True)
-                tools_src = authoring_root / RELEASE_TOOLS_FILE
-                if tools_src.is_file():
-                    shutil.copyfile(tools_src, site_server_dir / RELEASE_TOOLS_FILE)
-                else:
-                    handler_files = {
-                        p.stem
-                        for p in (site_server_dir / "handlers").glob("*.py")
-                        if p.is_file()
-                    }
-                    raw_tools = contract_body.get("tools") or []
-                    tool_defs: list[dict[str, Any]] = []
-                    seen_names: set[str] = set()
-                    for t in raw_tools:
-                        if not isinstance(t, dict):
-                            continue
-                        tname = str(t.get("name") or "").strip()
-                        if not tname or tname not in handler_files:
-                            continue
-                        seen_names.add(tname)
-                        tool_defs.append(
-                            {
-                                "name": tname,
-                                "description": str(t.get("description") or ""),
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        str(a): {"type": "string"}
-                                        for a in (t.get("args") or [])
-                                    },
-                                },
-                            }
-                        )
-                    for hname in sorted(handler_files - seen_names):
-                        tool_defs.append(
-                            {
-                                "name": hname,
-                                "description": hname,
-                                "parameters": {"type": "object", "properties": {}},
-                            }
-                        )
-                    (site_server_dir / RELEASE_TOOLS_FILE).write_text(
-                        json.dumps(tool_defs, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8",
-                    )
+                _stage_tool_server(temporary / TOOL_SERVER_DIRECTORY, copy_site=True)
             if (
                 site_rt.workspaces
                 and "contract.json" in adopted_chat_files
@@ -8307,6 +8433,10 @@ def author_bundle_v2(
         adopted_chat_files.extend(
             _compile_source_tool_handlers(contract_body, temporary)
         )
+        if any(process.name == WORLD_MCP for process in plan.processes) and not (
+            temporary / TOOL_SERVER_DIRECTORY / RELEASE_TOOLS_FILE
+        ).is_file():
+            _stage_tool_server(temporary / TOOL_SERVER_DIRECTORY, copy_site=False)
         if any(process.name == "tool-proxy" for process in plan.processes):
             _seal_tool_proxy(temporary / "generated" / "tool-proxy", contract_body)
         (temporary / DOOR_FILE).write_text(

@@ -357,6 +357,14 @@ class WorldTools:
         runs in a savepoint rolled back on its own. With ``remember`` (a provider's operation id
         in ``tool_call_id``) the outcome is stored in that transaction too, and a repeat delivery
         of the operation gets the stored outcome without running or tracing it again."""
+        if not self.database_url:
+            return run_bound_call(
+                self.binding,
+                agent_tool,
+                arguments,
+                run_operation=lambda tool, values: self._run(None, tool, values),
+                environment_tools=self._tools_for(agent_tool),
+            )
         try:
             with (
                 psycopg.connect(
@@ -455,7 +463,7 @@ class WorldTools:
         return {agent_tool}
 
     def _run(
-        self, connection: psycopg.Connection, tool: str, arguments: dict[str, Any]
+        self, connection: psycopg.Connection | None, tool: str, arguments: dict[str, Any]
     ) -> Any:
         if self.attached is not None and tool in self.attached.names:
             return self.attached.call(tool, arguments)

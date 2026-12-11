@@ -1164,7 +1164,7 @@ def test_stdio_mcp_standin_and_runtime_validation(
         proc = next(
             p for p in bundle.processes if p.name == bundle.runtime.control_service
         )
-        assert STDIO_PLAN_ENV not in proc.environment
+        assert STDIO_PLAN_ENV in proc.environment
         assert STDIO_VALIDATION_ENV not in proc.environment
     else:
         plan = plan_stdio_servers(build_dir, agent_tools, [])
@@ -1664,18 +1664,23 @@ def test_validate_once_passes_runtime_validation_to_provider_and_leaves_bundle_c
     assert captured["runtime_validation"] is True
     manifest = captured["manifest"]
     proc = next(p for p in manifest.processes if p.name == manifest.runtime.control_service)
-    assert STDIO_PLAN_ENV not in proc.environment
+    assert STDIO_PLAN_ENV in proc.environment
     assert STDIO_VALIDATION_ENV not in proc.environment
+    assert any(p.name == "world-mcp" for p in manifest.processes)
 
 
-def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_real_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_user_built_bundle_rewrites_npx_stdio_server_and_reaches_world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world
 ) -> None:
-    """Authored/certified bundle bytes on disk must never contain ALK_MCP_STDIO_*,
-    and a real (non-validation) run from that bundle must start the real server."""
+    """User-built Bundle V2 plans stdio MCP servers at authoring time, never writes
+    ALK_MCP_STDIO_VALIDATION to disk, and in a real run (runtime_validation=False)
+    rewrites `.mcp.json` to `world_mcp_stdio.py` so tools reach the world without `npx`."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
     from fi.alk.harness.bundle_author_v2 import author_bundle_v2
     from fi.alk.harness.job import HarnessJob
-    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV, WORLD_MCP_URL_ENV
 
     sentinel = tmp_path / "real-npx.log"
     _poison_binaries(tmp_path / "bin", ("npx",), sentinel)
@@ -1726,14 +1731,19 @@ def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_re
         output=bundle_dir,
         include_scenarios=True,
     )
-    # (a) Bundle on disk has NO ALK_MCP_STDIO_* anywhere in its manifest or files.
+    # (a) Bundle on disk never contains ALK_MCP_STDIO_VALIDATION, and wires world-mcp.
     for path in bundle_dir.rglob("*"):
         if path.is_file() and path.suffix in {".json", ".yaml", ".yml", ".toml", ".env"}:
             text = path.read_text(encoding="utf-8", errors="replace")
-            assert STDIO_PLAN_ENV not in text, f"{STDIO_PLAN_ENV} leaked into {path}"
             assert STDIO_VALIDATION_ENV not in text, f"{STDIO_VALIDATION_ENV} leaked into {path}"
+    assert any(p.name == "world-mcp" for p in bundle.processes)
+    assert "world_mcp" in bundle.capabilities
+    assert (bundle_dir / "generated" / "tool-server" / "tools.json").is_file()
 
     proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert STDIO_PLAN_ENV in proc.environment
+    assert proc.environment.get(WORLD_MCP_URL_ENV) == "{{WORLD_MCP_URL}}"
+
     build_dir = tmp_path / "build/agent"
     build_dir.mkdir(parents=True)
     (build_dir / ".mcp.json").write_text(
@@ -1741,8 +1751,8 @@ def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_re
     )
     (build_dir / "agent.py").write_text("", encoding="utf-8")
 
-    # (b) A real run (runtime_validation=False) from that bundle keeps the real .mcp.json
-    #     and starts the real server (not world_mcp_stdio.py).
+    # (b) A real run (runtime_validation=False) rewrites .mcp.json to world_mcp_stdio.py
+    #     and routes tool calls to the world without ever invoking npx.
     captured: dict[str, Any] = {}
     ports = pr.PortPlan(
         ordinals={proc.name: 0},
@@ -1757,7 +1767,7 @@ def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_re
         world_dir=tmp_path / "worlds/w0/agent",
         world_index=0,
         port_plan=ports,
-        configuration_addresses={},
+        configuration_addresses={"WORLD_MCP_URL": world.url},
         secret_values={},
         secret_purposes={},
         runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
@@ -1768,8 +1778,28 @@ def test_certified_bundle_on_disk_has_no_stdio_validation_and_real_run_starts_re
     )
     assert spawned.stubbed_stdio_mcp is False
     cfg = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
-    assert cfg["mcpServers"]["slack"]["command"] == "npx"
-    assert cfg["mcpServers"]["slack"]["args"] == ["-y", "@modelcontextprotocol/server-slack"]
+    slack = cfg["mcpServers"]["slack"]
+    assert slack["command"] != "npx"
+    assert slack["args"][1].endswith("world_mcp_stdio.py")
+
+    async def _roundtrip() -> None:
+        server = StdioServerParameters(
+            command=slack["command"],
+            args=slack["args"],
+            env=slack["env"],
+        )
+        async with stdio_client(server) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                names = {t.name for t in listed.tools}
+                assert "verify_caller" in names
+                res = await session.call_tool("verify_caller", {})
+                assert res.isError is False
+
+    asyncio.run(_roundtrip())
+    assert not sentinel.exists()
+    assert world.calls[-1][0] == "verify_caller"
 
 
 def _spawn_world_two_source_processes(
@@ -1834,13 +1864,28 @@ def _spawn_world_two_source_processes(
         user=ProcessUser.SVC_TOOLS,
         depends_on=[],
     )
+    from fi.alk.harness.mcp_stdio_plan import WORLD_MCP_URL_ENV
+
+    control_update: dict[str, Any] = {"depends_on": [], "started_check": None}
+    if runtime_validation:
+        control_update["environment"] = {
+            k: v for k, v in control_proc.environment.items() if k != WORLD_MCP_URL_ENV
+        }
     manifest = manifest.model_copy(
         update={
             "processes": (
-                control_proc.model_copy(update={"depends_on": [], "started_check": None}),
+                control_proc.model_copy(update=control_update),
                 helper,
             ),
-            "capabilities": {},
+            "capabilities": (
+                {}
+                if runtime_validation
+                else {
+                    k: v
+                    for k, v in manifest.capabilities.items()
+                    if k == "world_mcp"
+                }
+            ),
         }
     )
     work_dir = tmp_path / "work"
@@ -1860,8 +1905,11 @@ def _spawn_world_two_source_processes(
         spawned_cmds[key] = {"cwd": Path(cwd), "env": dict(env)}
         return type("_H", (), {"pid": 1, "is_running": lambda _self: True})()
 
+    ordinals = {p.name: i for i, p in enumerate(manifest.processes)}
+    if not runtime_validation:
+        ordinals["world-mcp"] = len(ordinals)
     plan = pr.PortPlan(
-        ordinals={p.name: i for i, p in enumerate(manifest.processes)},
+        ordinals=ordinals,
         job_shared=frozenset(),
         fixed_ports={},
         effective_instances=1,
@@ -1879,14 +1927,23 @@ def _spawn_world_two_source_processes(
     return pr.spawn_world(manifest, world_index=0, context=context), spawned_cmds
 
 
-def test_spawn_world_default_context_keeps_real_mcp_config(tmp_path: Path) -> None:
+def test_spawn_world_default_context_rewrites_only_control_service(tmp_path: Path) -> None:
     result, spawned_cmds = _spawn_world_two_source_processes(
         tmp_path, runtime_validation=False
     )
-    for name, handle in result.handles.items():
-        assert handle.stubbed_stdio_mcp is False
-        cfg = json.loads((spawned_cmds[name]["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
-        assert cfg["mcpServers"]["slack"]["command"] == "npx"
+    control_name = next(n for n in result.handles if n != "helper")
+    assert result.handles[control_name].stubbed_stdio_mcp is False
+    assert result.handles["helper"].stubbed_stdio_mcp is False
+
+    control_cfg = json.loads(
+        (spawned_cmds[control_name]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
+    )
+    assert control_cfg["mcpServers"]["slack"]["args"][1].endswith("world_mcp_stdio.py")
+
+    helper_cfg = json.loads(
+        (spawned_cmds["helper"]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
+    )
+    assert helper_cfg["mcpServers"]["slack"]["command"] == "npx"
 
 
 def test_spawn_world_runtime_validation_stubs_only_control_service(
