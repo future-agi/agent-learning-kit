@@ -11,7 +11,8 @@ own, never the global one, so any tracing the agent sets up itself is left as it
 instrumentors' spans leave the process, with the model, tokens and timing kept. The instrumentors
 hide prompts and replies; our exporter also drops tool definitions, span events and error text,
 and the resource holds the simulation's own attributes only. They go to the address the sandbox
-names under the agent's ingest key, and the mark hook stamps each with the call it belongs to.
+names under the agent's ingest key, never following a redirect elsewhere, and the mark hook stamps
+each with the call it belongs to.
 
 A model call this cannot see makes the process ``partial``: one through an SDK with no instrumentor
 here, through an SDK the agent instruments itself, or a raw HTTP request to a model API: a public
@@ -248,6 +249,7 @@ def _provider():
                 "x-secret-key": os.environ[_INGEST_SECRET_KEY],
             },
         )
+        _refuse_redirects(exporter)
         # The simulation's pairs only. Resource.create would also read the agent's own
         # OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME, and the collector stores every
         # resource attribute with the span.
@@ -279,6 +281,29 @@ def _provider():
         )
         _state["provider"] = provider
         return provider
+
+
+def _refuse_redirects(exporter) -> None:
+    """Stop our exporter from following a redirect, as the mark hook does for its own: the
+    session drops only ``Authorization`` on the way, so the ingest key would reach whatever host
+    the redirect names, and with no redirect allowed the export fails instead. A session whose
+    redirects cannot be limited gets blank keys, failing closed. Never raises."""
+    try:
+        session = exporter._session
+        if hasattr(session, "max_redirects"):
+            session.max_redirects = 0
+            return
+    except Exception:
+        pass
+    _say("failed")
+    for held in (lambda: exporter._headers, lambda: exporter._session.headers):
+        try:
+            headers = held()
+            for name in list(headers):
+                if str(name).lower() in ("x-api-key", "x-secret-key"):
+                    headers[name] = ""
+        except Exception:
+            pass
 
 
 # The only attributes a measured span carries: what fi-collector reads for its model, provider,

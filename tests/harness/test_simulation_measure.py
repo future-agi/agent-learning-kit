@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import importlib
+import io
 import json
 import os
 import signal
@@ -28,6 +29,7 @@ import textwrap
 import threading
 import time
 import types
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1103,6 +1105,99 @@ def test_the_exit_flush_sends_the_span_a_reply_left_in_the_batch(
         assert [span["name"] for span in collector.spans()] == ["model call"]
     finally:
         provider.shutdown()
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_from_the_collector_never_carries_the_measuring_key(
+    measuring, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """Nothing touches the network: every request a `requests` session sends is kept and
+    answered here, the collector's with the redirect under test and any other host's with 200."""
+    import requests
+    import requests.adapters
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    module, _marked = measuring
+    requested: list[tuple[str, str, dict[str, str]]] = []
+
+    def answer(_adapter, request, **_options):
+        host = urllib.parse.urlsplit(request.url).hostname
+        requested.append(
+            (request.method, host, {k.lower(): v for k, v in request.headers.items()})
+        )
+        response = requests.Response()
+        response.status_code = 200
+        if host == "collector.test":
+            response.status_code = status
+            response.headers["Location"] = "http://elsewhere.test:4318/v1/traces"
+        response.reason = "stand-in"
+        response.url = request.url
+        response.request = request
+        response.raw = io.BytesIO(b"")
+        response._content = b""
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", answer)
+    # The control: a plain session follows the same redirect with a custom header on it.
+    requests.Session().post(
+        "http://collector.test:4318/v1/traces", headers={"x-team": "a"}
+    )
+    assert ("elsewhere.test", "a") in [
+        (host, headers.get("x-team")) for _method, host, headers in requested
+    ]
+    del requested[:]
+
+    outcomes: list[str] = []
+    export = OTLPSpanExporter.export
+
+    def recorded(self, spans):
+        try:
+            result = export(self, spans)
+        except Exception as error:
+            outcomes.append(type(error).__name__)
+            raise
+        outcomes.append(getattr(result, "name", repr(result)))
+        return result
+
+    monkeypatch.setattr(OTLPSpanExporter, "export", recorded)
+    monkeypatch.setenv(
+        "FI_SIMULATION_TRACES_ENDPOINT", "http://collector.test:4318/v1/traces"
+    )
+    monkeypatch.setattr(module, "_BATCH_DELAY_MS", 60_000)
+    provider = module._provider()
+    try:
+        provider.get_tracer(module.SCOPE).start_span("model call").end()
+        module._flush()
+    finally:
+        provider.shutdown()
+
+    # The export reached the collector with the ingest key, and the redirect failed it visibly.
+    assert ("collector.test", INGEST[0], INGEST[1]) in [
+        (host, headers.get("x-api-key"), headers.get("x-secret-key"))
+        for _method, host, headers in requested
+    ]
+    assert outcomes and "SUCCESS" not in outcomes
+    # Nothing of any method went to the host the redirect named.
+    assert {host for _method, host, _headers in requested} == {"collector.test"}
+
+
+def test_a_session_whose_redirects_cannot_be_limited_gets_blank_keys(
+    measuring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, _marked = measuring
+    lines: list[str] = []
+    monkeypatch.setattr(module, "_write", lines.append)
+    keys = {"x-api-key": INGEST[0], "x-secret-key": INGEST[1], "x-team": "a"}
+    exporter = types.SimpleNamespace(
+        _headers=dict(keys), _session=types.SimpleNamespace(headers=dict(keys))
+    )
+
+    module._refuse_redirects(exporter)
+
+    blank = {"x-api-key": "", "x-secret-key": "", "x-team": "a"}
+    assert exporter._headers == blank
+    assert exporter._session.headers == blank
+    assert lines == ["failed"]
 
 
 def test_an_http_client_request_to_a_model_api_marks_partial(measuring) -> None:

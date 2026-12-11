@@ -16,7 +16,8 @@ When the launcher also hands the process the agent's ingest key, the hook makes 
 OTLP span exporters, and traceAI's exporters built on them, send to our collector with that key
 instead of the customer's own ``FI_API_KEY``: only the Future AGI authentication headers are
 replaced, only on exports to the collector, and the customer's key stays in the environment for
-the rest of their code.
+the rest of their code. Those exports over HTTP refuse redirects, so the key never follows one to
+another host: a redirecting collector fails the export where it can be seen.
 
 When the sandbox names a call file, every span the process starts is also stamped with the id of
 the call the sandbox is running at that moment. The stamp rides on the SDK tracer rather than a
@@ -229,6 +230,10 @@ def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | Non
 def _host_port(endpoint) -> tuple[str, int | None] | None:
     if not endpoint:
         return None
+    # urlsplit reads "http://evil.test\@collector.test/" as host collector.test, while
+    # urllib3 connects to evil.test; an endpoint with a backslash is never the collector.
+    if isinstance(endpoint, str) and "\\" in endpoint:
+        return None
     parts = urllib.parse.urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
     host = (parts.hostname or "").lower()
     if not host:
@@ -294,6 +299,29 @@ def _without_auth(bound, supplied) -> None:
     bound.arguments["headers"] = dict(kept + [(name, "") for name in _AUTH_HEADERS])
 
 
+def _refuse_redirects(exporter) -> None:
+    """Stop an HTTP exporter to our collector from following a redirect. Its session follows one
+    by default and drops only ``Authorization`` on the way, so our key would reach whatever host
+    the redirect names; with no redirect allowed the export fails instead. A session whose
+    redirects cannot be limited gets blank keys, failing closed. Never raises."""
+    try:
+        session = exporter._session
+        if hasattr(session, "max_redirects"):
+            session.max_redirects = 0
+            return
+    except Exception:
+        pass
+    _write("failed")
+    for held in (lambda: exporter._headers, lambda: exporter._session.headers):
+        try:
+            headers = held()
+            for name in list(headers):
+                if str(name).lower() in _AUTH_HEADERS:
+                    headers[name] = ""
+        except Exception:
+            pass
+
+
 def _patch_exporter(module, ingest, lower: bool) -> None:
     cls = module.OTLPSpanExporter
     original = cls.__init__
@@ -331,7 +359,11 @@ def _patch_exporter(module, ingest, lower: bool) -> None:
                     call_args, call_kwargs = aimed_at_us.args, aimed_at_us.kwargs
                 except Exception:
                     pass
-        return original(*call_args, **call_kwargs)
+        # Outside the try: a failure of the original constructor is the caller's, not ours.
+        result = original(*call_args, **call_kwargs)
+        if aimed_at_us is not None and not lower:
+            _refuse_redirects(self)
+        return result
 
     setattr(wrapper, _PATCHED, True)
     cls.__init__ = wrapper
@@ -402,7 +434,11 @@ def _patch_traceai(module, ingest) -> None:
                 entries = []
             # No environment headers here: traceAI keeps them away from Future AGI endpoints.
             bound.arguments["headers"] = _with_ingest(entries, ours, True)
-            return _original(self, *bound.args, **bound.kwargs)
+            result = _original(self, *bound.args, **bound.kwargs)
+            if not _grpc:
+                # After traceAI's own pin step, which may set the session's headers again.
+                _refuse_redirects(self)
+            return result
 
         functools.update_wrapper(wrapper, original)
         setattr(wrapper, _PATCHED, True)
