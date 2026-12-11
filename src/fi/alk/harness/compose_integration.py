@@ -548,6 +548,8 @@ async def validate_native(
                     else (),
                     scenario_id=scenario.scenario_id,
                     timeout=_chat_target_timeout_seconds(),
+                    job=job,
+                    runtime=runtime,
                 )
         evidence_path = authoring / "generic-harness" / "native-no-action.json"
         evidence_path.parent.mkdir(parents=True, exist_ok=True)
