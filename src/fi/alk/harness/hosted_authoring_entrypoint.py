@@ -86,9 +86,12 @@ def _span_secret_values(
     """The values spans replace whole: everything in both files, except the platform settings a
     span keeps. Each file is read on its own and the tuples joined, so a name in both masks both
     values."""
+    normalized_gateway = observability.normalize_platform_observability_aliases(
+        gateway_values
+    )
     return (
         *observability.declared_values(all_values, _PLATFORM_ONLY_SETTINGS),
-        *observability.declared_values(gateway_values),
+        *observability.declared_values(normalized_gateway),
     )
 
 
@@ -127,25 +130,18 @@ def _configure_generation_environment(values: dict[str, str]) -> None:
         )
 
 
-# Unprefixed, so read from the raw channel rather than the SIMULATOR_ view.
+# Unprefixed, so read from the platform gateway channel only (never customer secrets.json).
 _OBSERVABILITY_PASSTHROUGH = {
-    "FI_API_KEY",
-    "FI_BASE_URL",
-    "FI_HARNESS_PROJECT",
-    "FI_SECRET_KEY",
     "HARNESS_OBSERVABILITY",
+    "HARNESS_OBSERVABILITY_API_KEY",
+    "HARNESS_OBSERVABILITY_PROJECT",
+    "HARNESS_OBSERVABILITY_SECRET_KEY",
+    "HARNESS_OBSERVABILITY_URL",
 }
 
 
-def _configure_observability_environment(all_values: dict[str, str]) -> None:
-    # Read without consuming: the run process loads and deletes this file, and needs it intact.
-    values = dict(all_values)
-    try:
-        body = json.loads(_SIMULATOR_SECRETS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        body = {}
-    if isinstance(body, dict):
-        values.update({str(k): str(v) for k, v in body.items() if v not in (None, "")})
+def _configure_observability_environment(gateway_values: dict[str, str]) -> None:
+    values = observability.normalize_platform_observability_aliases(gateway_values)
     for name in _OBSERVABILITY_PASSTHROUGH:
         if values.get(name):
             os.environ[name] = values[name]
@@ -207,9 +203,12 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
     # the file for hosted_entrypoint to consume and delete. Never copy customer target credentials
     # here.
     try:
-        gateway_values = _load_values(_SIMULATOR_SECRETS_PATH)
+        raw_gateway_values = _load_values(_SIMULATOR_SECRETS_PATH)
     except (OSError, ValueError):
-        gateway_values = {}
+        raw_gateway_values = {}
+    gateway_values = observability.normalize_platform_observability_aliases(
+        raw_gateway_values
+    )
     values.update(
         {
             name: gateway_values[name]
@@ -224,7 +223,7 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
         }
     )
     _configure_generation_environment(values)
-    _configure_observability_environment(all_values)
+    _configure_observability_environment(gateway_values)
     return all_values, gateway_values
 
 

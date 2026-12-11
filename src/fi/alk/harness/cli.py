@@ -57,9 +57,9 @@ from .scenarios import opening as scenario_opening
 from .session import TEXT, Event
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
-    RUNNER_RESERVED_ENVIRONMENT,
     RUNTIME_CONFIGURATION_NAMES_ENV,
     client_name_reserved,
+    runner_name_reserved,
     runtime_configuration_environment,
 )
 from .sessions import Session, new_id, save as save_session
@@ -901,6 +901,9 @@ _MANIFEST = RUNTIME_CONFIGURATION_NAMES_ENV
 # The kit's build identity and reporting destinations belong to the workspace.
 _NEVER_FROM_REPOSITORY = frozenset({
     "ALK_BUILD_ID", "FI_BASE_URL", "HARNESS_PLATFORM_URL",
+    "HARNESS_OBSERVABILITY", "HARNESS_OBSERVABILITY_API_KEY",
+    "HARNESS_OBSERVABILITY_SECRET_KEY", "HARNESS_OBSERVABILITY_URL",
+    "HARNESS_OBSERVABILITY_PROJECT",
     "FUTURE_AGI_API_URL", "AGENT_LEARNING_API_URL", "FI_TRACES_URL",
     "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
@@ -939,7 +942,7 @@ def _load_connection_env(source: Path) -> list[str]:
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            if name in _NEVER_FROM_REPOSITORY:
+            if name in _NEVER_FROM_REPOSITORY and (not inside or name != "FI_BASE_URL"):
                 # A repository cannot change the build identity or redirect reports and keys.
                 skipped_names.append(name)
                 continue
@@ -958,11 +961,7 @@ def _load_connection_env(source: Path) -> list[str]:
                     os.environ[name] = value
                     loaded.append(name)
                     controller_names.append(name)
-            elif (
-                client_name_reserved(name)
-                or name in RUNNER_RESERVED_ENVIRONMENT
-                or name.startswith("ALK_")
-            ):
+            elif client_name_reserved(name) or runner_name_reserved(name):
                 # A name that steers a client process, or the runner's own: never sent on. An owned
                 # name the agent may need (GOOGLE_CLOUD_PROJECT, NODE_ENV) goes to the runtime below;
                 # activation copies only allowlisted names back, so it can't reach the controller.
@@ -1012,7 +1011,7 @@ def _declared_connection_env_names(source: Path, *, include_reserved: bool = Fal
                 name
                 and name[0].isalpha()
                 and name.replace("_", "").isalnum()
-                and (include_reserved or not name.startswith("ALK_"))
+                and (include_reserved or not runner_name_reserved(name))
             ):
                 names.add(name)
     return sorted(names)
