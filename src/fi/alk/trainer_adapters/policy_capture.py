@@ -12,7 +12,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
 
 from .. import trainer as sdk
@@ -870,6 +870,17 @@ def _validate_public_https_url(url: str) -> str:
     return url.rstrip("/")
 
 
+class PathBRolloutFunc(Protocol):
+    """TRL-compatible rollout callable that tracks started Path B run IDs."""
+
+    run_ids: list[str]
+    last_run_id: str | None
+
+    def __call__(
+        self, prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
+    ) -> dict[str, list[Any]]: ...
+
+
 def make_path_b_rollout_func(
     environment: str,
     *,
@@ -887,8 +898,12 @@ def make_path_b_rollout_func(
     transport: Any = None,
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
-) -> Callable[..., dict[str, list[Any]]]:
-    """Build a TRL-compatible ``rollout_func(prompts, trainer)`` for Path B hosted-agent runs."""
+) -> PathBRolloutFunc:
+    """Build a TRL-compatible ``rollout_func(prompts, trainer)`` for Path B hosted-agent runs.
+
+    Exposes ``run_ids`` (started run IDs in call order) and ``last_run_id`` (most recently
+    started run ID, initially ``None``) on the returned callable.
+    """
     if url_mode not in ("path", "header"):
         raise ValueError("url_mode must be 'path' or 'header'")
     raw_policy_url = (
@@ -926,100 +941,103 @@ def make_path_b_rollout_func(
         if k not in {"base_url", "api_key", "secret_key", "transport"}
     }
 
-    def rollout_func(
-        prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
-    ) -> dict[str, list[Any]]:
-        if proxy is not None:
-            proxy.clear()
-        prompt_tasks = _extract_tasks(prompts)
-        tasks = list(dict.fromkeys(prompt_tasks))
-        unique_tasks = tasks or None
-        num_generations = getattr(getattr(trainer, "args", None), "num_generations", None)
-        if num_generations is not None:
-            effective_trials = int(num_generations)
-        elif (
-            tasks
-            and len(prompt_tasks) > len(tasks)
-            and len(prompt_tasks) % len(tasks) == 0
-        ):
-            per_task = len(prompt_tasks) // len(tasks)
-            counts = Counter(prompt_tasks)
-            effective_trials = (
-                per_task if all(counts[t] == per_task for t in tasks) else trials
-            )
-        else:
-            effective_trials = trials
+    class _RolloutFunc:
+        def __init__(self) -> None:
+            self.run_ids: list[str] = []
+            self.last_run_id: str | None = None
 
-        if start_run_fn is not None:
-            run = start_run_fn(
-                environment,
-                policy={
-                    "base_url": effective_policy_url,
-                    "api_key": effective_policy_api_key,
-                    "url_mode": url_mode,
-                },
-                tasks=unique_tasks,
-                trials=effective_trials,
-            )
-        else:
-            run = sdk.start_run(
-                environment,
-                policy_base_url=effective_policy_url,
-                policy_api_key=effective_policy_api_key,
-                policy_url_mode=url_mode,
-                tasks=unique_tasks,
-                trials=effective_trials,
-                base_url=effective_base_url,
-                api_key=effective_api_key,
-                secret_key=effective_secret_key,
-                transport=effective_transport,
-                **start_run_options,
-            )
-        run_id = str(run["run_id"])
-        rollout_func.run_ids.append(run_id)  # type: ignore[attr-defined]
-        rollout_func.last_run_id = run_id  # type: ignore[attr-defined]
-        deadline = time.monotonic() + timeout
-        while True:
-            if run_episodes_fn is not None:
-                resp = run_episodes_fn(run_id)
+        def __call__(
+            self, prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
+        ) -> dict[str, list[Any]]:
+            if proxy is not None:
+                proxy.clear()
+            prompt_tasks = _extract_tasks(prompts)
+            tasks = list(dict.fromkeys(prompt_tasks))
+            unique_tasks = tasks or None
+            num_generations = getattr(getattr(trainer, "args", None), "num_generations", None)
+            if num_generations is not None:
+                effective_trials = int(num_generations)
+            elif (
+                tasks
+                and len(prompt_tasks) > len(tasks)
+                and len(prompt_tasks) % len(tasks) == 0
+            ):
+                per_task = len(prompt_tasks) // len(tasks)
+                counts = Counter(prompt_tasks)
+                effective_trials = (
+                    per_task if all(counts[t] == per_task for t in tasks) else trials
+                )
             else:
-                resp = sdk.run_episodes(
-                    run_id,
+                effective_trials = trials
+
+            if start_run_fn is not None:
+                run = start_run_fn(
+                    environment,
+                    policy={
+                        "base_url": effective_policy_url,
+                        "api_key": effective_policy_api_key,
+                        "url_mode": url_mode,
+                    },
+                    tasks=unique_tasks,
+                    trials=effective_trials,
+                )
+            else:
+                run = sdk.start_run(
+                    environment,
+                    policy_base_url=effective_policy_url,
+                    policy_api_key=effective_policy_api_key,
+                    policy_url_mode=url_mode,
+                    tasks=unique_tasks,
+                    trials=effective_trials,
                     base_url=effective_base_url,
                     api_key=effective_api_key,
                     secret_key=effective_secret_key,
                     transport=effective_transport,
+                    **start_run_options,
                 )
-            state = str(resp.get("state") or resp.get("status") or "").lower()
-            if state in _TERMINAL_RUN_STATES or resp.get("done") is True:
-                join_trials = (
-                    1
-                    if (
-                        prompt_tasks
-                        and effective_trials > 1
-                        and len(prompt_tasks) == len(tasks) * effective_trials
+            run_id = str(run["run_id"])
+            self.run_ids.append(run_id)
+            self.last_run_id = run_id
+            deadline = time.monotonic() + timeout
+            while True:
+                if run_episodes_fn is not None:
+                    resp = run_episodes_fn(run_id)
+                else:
+                    resp = sdk.run_episodes(
+                        run_id,
+                        base_url=effective_base_url,
+                        api_key=effective_api_key,
+                        secret_key=effective_secret_key,
+                        transport=effective_transport,
                     )
-                    else effective_trials
-                )
-                tokenizer = getattr(trainer, "_tokenizer", None) or getattr(
-                    trainer, "processing_class", None
-                )
-                return join_path_b_rollouts(
-                    resp,
-                    proxy,
-                    expected_tasks=prompt_tasks if prompt_tasks else None,
-                    trials=join_trials,
-                    pad_id=resolve_pad_id(tokenizer),
-                )
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Path B run {run_id!r} did not finish within {timeout}s"
-                )
-            time.sleep(poll_interval)
+                state = str(resp.get("state") or resp.get("status") or "").lower()
+                if state in _TERMINAL_RUN_STATES or resp.get("done") is True:
+                    join_trials = (
+                        1
+                        if (
+                            prompt_tasks
+                            and effective_trials > 1
+                            and len(prompt_tasks) == len(tasks) * effective_trials
+                        )
+                        else effective_trials
+                    )
+                    tokenizer = getattr(trainer, "_tokenizer", None) or getattr(
+                        trainer, "processing_class", None
+                    )
+                    return join_path_b_rollouts(
+                        resp,
+                        proxy,
+                        expected_tasks=prompt_tasks if prompt_tasks else None,
+                        trials=join_trials,
+                        pad_id=resolve_pad_id(tokenizer),
+                    )
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Path B run {run_id!r} did not finish within {timeout}s"
+                    )
+                time.sleep(poll_interval)
 
-    rollout_func.run_ids = []  # type: ignore[attr-defined]
-    rollout_func.last_run_id = None  # type: ignore[attr-defined]
-    return rollout_func
+    return _RolloutFunc()
 
 
 __all__ = [
@@ -1028,6 +1046,7 @@ __all__ = [
     "CALL_SEQ_HEADER",
     "EPISODE_HEADER",
     "ORIGINAL_MODEL_HEADER",
+    "PathBRolloutFunc",
     "PolicyCaptureProxy",
     "build_grpo_batch",
     "join_path_b_rollouts",

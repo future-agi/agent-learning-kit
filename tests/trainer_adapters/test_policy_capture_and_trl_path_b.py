@@ -979,13 +979,13 @@ def test_path_b_rollout_func_records_run_ids_and_last_run_id() -> None:
         },
     )
 
-    assert rollout_fn.run_ids == []  # type: ignore[attr-defined]
-    assert rollout_fn.last_run_id is None  # type: ignore[attr-defined]
+    assert rollout_fn.run_ids == []
+    assert rollout_fn.last_run_id is None
 
     rollout_fn(["t1"])
-    assert rollout_fn.run_ids == ["run-first"]  # type: ignore[attr-defined]
-    assert rollout_fn.last_run_id == "run-first"  # type: ignore[attr-defined]
+    assert rollout_fn.run_ids == ["run-first"]
+    assert rollout_fn.last_run_id == "run-first"
 
     rollout_fn(["t1"])
-    assert rollout_fn.run_ids == ["run-first", "run-second"]  # type: ignore[attr-defined]
-    assert rollout_fn.last_run_id == "run-second"  # type: ignore[attr-defined]
+    assert rollout_fn.run_ids == ["run-first", "run-second"]
+    assert rollout_fn.last_run_id == "run-second"
