@@ -337,6 +337,43 @@ def test_selected_python_package_keeps_its_qualified_http_import(tmp_path, launc
     )
 
 
+@pytest.mark.parametrize("launcher", [["python3"], ["uv", "run", "python"]])
+@pytest.mark.parametrize("module", ["hrdesk.cli", "hrdesk"])
+def test_selected_package_starts_its_declared_python_module(tmp_path, launcher, module):
+    import subprocess
+    import sys
+
+    from test_bundle_author_v2 import _plan_for
+
+    package = tmp_path / "hrdesk"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "cli.py").write_text("print('native module started')\n")
+    (package / "__main__.py").write_text("from . import cli\n")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname="hrdesk"\nversion="0.1.0"\ndependencies=[]\n'
+    )
+    plan = _plan_for(
+        tmp_path,
+        "hrdesk",
+        {
+            "command": [*launcher, "-m", module, "serve", "--port", "8765"],
+            "interface": {"kind": "http", "protocol": "json_template", "path": "/chat"},
+        },
+        kind="http",
+    )
+    process = next(one for one in plan.processes if one.name == plan.control_service)
+    assert process.run_command[:3] != ["sh", "-c", 'cd "./$1" && shift && exec "$@"']
+    result = subprocess.run(
+        [sys.executable, "-m", module, "serve", "--port", "8765"],
+        cwd=tmp_path / process.working_directory,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "native module started"
+
+
 @pytest.mark.parametrize(
     "target,options",
     [
@@ -361,6 +398,24 @@ def test_python_server_folder_does_not_override_unrelated_or_explicit_imports(
         )
         == selected
     )
+
+
+@pytest.mark.parametrize("module", ["cli", "other.cli", "hrdesk.cli"])
+def test_python_module_folder_preserves_resolvable_or_unrelated_modules(tmp_path, module):
+    from fi.alk.harness.bundle_author_v2 import _python_server_run_folder
+
+    selected = tmp_path / "hrdesk"
+    selected.mkdir()
+    (selected / "__init__.py").write_text("")
+    (selected / "cli.py").write_text("")
+    nested = selected / "hrdesk"
+    nested.mkdir()
+    (nested / "__init__.py").write_text("")
+    (nested / "cli.py").write_text("")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "cli.py").write_text("")
+    assert _python_server_run_folder(tmp_path, selected, ["python", "-m", module]) == selected
 
 
 @pytest.mark.parametrize(

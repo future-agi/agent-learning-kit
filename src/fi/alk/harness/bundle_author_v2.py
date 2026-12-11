@@ -3772,32 +3772,40 @@ def _install_root_for(root: Path, run_folder: Path, found: Path) -> tuple[Path, 
 def _python_server_run_folder(
     component: Path, selected: Path, command: Sequence[str]
 ) -> Path:
-    """A package-qualified Uvicorn app starts from its proven import root.
+    """A package-qualified Python module or Uvicorn app uses its proven import root.
 
     Selecting ``hrdesk`` selects the agent's source, not a different import name:
-    ``hrdesk.app:app`` still needs the containing project on sys.path. Only move
-    when that exact app exists inside the selected package; explicit app-dir and
-    targets already resolvable from the selected directory retain their meaning.
+    ``hrdesk.app:app`` and ``python -m hrdesk.cli`` still need the containing project
+    on sys.path. Only move when that exact module exists inside the selected package;
+    explicit app-dir and already resolvable targets retain their meaning.
     """
     tokens = _unwrap_runner_prefix(command)
     if not tokens or not (selected / "__init__.py").is_file():
         return selected
     if Path(tokens[0]).name == "uvicorn":
         arguments = tokens[1:]
+        modules = []
     elif (
         _INTERPRETER.fullmatch(Path(tokens[0]).name)
-        and tokens[1:3] == ["-m", "uvicorn"]
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
     ):
         arguments = tokens[3:]
+        modules = [] if tokens[2] == "uvicorn" else [tokens[2]]
     else:
         return selected
     if any(item.partition("=")[0] in _IMPORT_FOLDER_OPTIONS for item in arguments):
         return selected
-    for item in arguments:
-        target = re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item)
-        if not target:
+    if not modules:
+        modules = [
+            target[1]
+            for item in arguments
+            if (target := re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item))
+        ]
+    for name in modules:
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name):
             continue
-        module = Path(*target[1].split("."))
+        module = Path(*name.split("."))
         for suffix in (module.with_suffix(".py"), module / "__init__.py"):
             if (selected / suffix).exists():
                 return selected
