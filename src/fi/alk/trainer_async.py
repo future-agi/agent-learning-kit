@@ -52,6 +52,7 @@ from .trainer import (
     _root,
     _starting,
     _waited_too_long,
+    retry_terminal,
 )
 
 logger = logging.getLogger(__name__)
@@ -397,7 +398,16 @@ class AsyncEpisode:
                     raise TrainerError(
                         "this environment advertises no terminal tool to end an episode"
                     )
-                payload = await self._run(terminal, {}, uuid.uuid4().hex)
+                action_id = uuid.uuid4().hex
+                try:
+                    payload = await self._run(terminal, {}, action_id)
+                except (TrainerError, httpx.HTTPError) as exc:
+                    if not retry_terminal(exc):
+                        raise
+                    # Same id: the service replays the call if it already ran, never runs it twice.
+                    payload = await self._run(
+                        terminal, {}, action_id, reconnecting=True
+                    )
         finally:
             try:
                 status, body = await asyncio.shield(

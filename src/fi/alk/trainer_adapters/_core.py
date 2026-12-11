@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import warnings
@@ -22,6 +23,8 @@ from ..trainer import (
     is_connect_error,
     speech_tool_name,
 )
+
+logger = logging.getLogger(__name__)
 
 # Live sessions an organisation holds across all its processes (HTTP 429 rl_session_limit past it).
 ORG_SESSION_LIMIT = 20
@@ -80,6 +83,7 @@ def classify(error: BaseException, *, gate: "SessionGate | None" = None) -> Drop
         raise error
     if gate is not None:
         gate.record_drop(reason, detail=str(error))
+    logger.warning("episode dropped (%s): %s: %s", reason, type(error).__name__, error)
     return Dropped(reason)
 
 

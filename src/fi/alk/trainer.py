@@ -286,6 +286,19 @@ def drop_reason(error: BaseException) -> str | None:
     return None
 
 
+def retry_terminal(error: BaseException) -> bool:
+    """Whether a failed terminal call is worth one more try: it failed before running, so nothing was graded twice."""
+    if isinstance(error, ActionAmbiguous):
+        return False
+    if _is_transient_transport(error):
+        return True
+    return (
+        isinstance(error, TrainerError)
+        and error.status in _TRANSIENT_HTTP_STATUSES
+        and bool(error.retryable)
+    )
+
+
 class ActionAmbiguous(TrainerError):
     """A write may or may not have landed, and the service could not say which.
 
@@ -1031,7 +1044,16 @@ class Episode:
                     raise TrainerError(
                         "this environment advertises no terminal tool to end an episode"
                     )
-                payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
+                action_id = uuid.uuid4().hex
+                try:
+                    payload = self._run(self._terminal_tool, {}, action_id)
+                except (TrainerError, requests.RequestException) as exc:
+                    if not retry_terminal(exc):
+                        raise
+                    # Same id: the service replays the call if it already ran, never runs it twice.
+                    payload = self._run(
+                        self._terminal_tool, {}, action_id, reconnecting=True
+                    )
         finally:
             try:
                 status, body = self._transport.request(

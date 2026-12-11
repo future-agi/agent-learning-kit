@@ -2444,3 +2444,18 @@ def test_trl_explicit_tools_and_renamed_tools_keep_enum_and_items() -> None:
         Probed.refund_order,
         Probed.end_conversation,
     ]
+
+
+def test_a_dropped_episode_logs_why(caplog: pytest.LogCaptureFixture) -> None:
+    from fi.alk.trainer_adapters._core import classify
+
+    error = TrainerError(
+        "sandbox busy", code="sandbox_unavailable", status=503, retryable=True
+    )
+    with caplog.at_level("WARNING", logger="fi.alk.trainer_adapters._core"):
+        dropped = classify(error)
+    assert dropped == Dropped("sandbox_unavailable")
+    assert (
+        "episode dropped (sandbox_unavailable): TrainerError: sandbox busy"
+        in caplog.text
+    )
