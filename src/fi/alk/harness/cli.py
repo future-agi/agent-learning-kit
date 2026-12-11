@@ -19,9 +19,10 @@ import shutil
 import sys
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..providers.agent import _redact
 from . import spend
@@ -315,7 +316,31 @@ def _report_failure_file(output: Path) -> None:
 
 
 async def _understand(args: argparse.Namespace) -> int:
+    from .job import SourceKind
+
     job = getattr(args, "job", None)
+    is_website_job = (
+        job is not None
+        and getattr(getattr(job, "source", None), "kind", None) is SourceKind.WEBSITE
+    ) or getattr(args, "kind", None) == "website"
+    if is_website_job:
+        destination = Path(args.out) if args.out else artifact_dir(args.name)
+        contract = load(destination)
+        if contract is None:
+            print(
+                f"\nNo synthesized website contract found at {destination}.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"agent: {contract.agent}  (website)")
+        print(f"out:   {destination}")
+        print(
+            f"\ncontract: {len(contract.tools)} tools, "
+            f"{len(contract.hard_constraints)} rules, "
+            f"{len(contract.real_use_cases)} use cases, "
+            f"{len(contract.open_questions)} open questions"
+        )
+        return 0
     subfolder = (
         job.source.subfolder
         if job is not None and getattr(job, "source", None) is not None
@@ -1146,14 +1171,48 @@ async def _auto(args: argparse.Namespace) -> int:
     developing the harness, but a submitted agent must not depend on somebody knowing their
     order, nudging a model, or repairing an artifact between stages.
     """
-    source = Path(args.path).expanduser().resolve()
-    loaded_connection = _load_connection_env(source)
-    name = (args.name or source.name).strip()
-    destination = (
-        Path(args.out).expanduser().resolve()
-        if args.out
-        else artifact_dir(new_id(name))
+    from .job import SourceKind
+
+    existing_job = getattr(args, "job", None)
+    is_website_job = (
+        existing_job is not None
+        and getattr(getattr(existing_job, "source", None), "kind", None)
+        is SourceKind.WEBSITE
     )
+    if is_website_job:
+        website = existing_job.source.website
+        url_host = (
+            (urlsplit(website.url).hostname or "website")
+            if website is not None
+            else "website"
+        )
+        raw_name = (
+            getattr(args, "name", None)
+            or (
+                existing_job.metadata.get("agent_name")
+                if isinstance(getattr(existing_job, "metadata", None), Mapping)
+                else None
+            )
+            or url_host
+        )
+        name = str(raw_name).strip() or "website"
+        destination = (
+            Path(args.out).expanduser().resolve()
+            if getattr(args, "out", None)
+            else artifact_dir(new_id(name))
+        )
+        raw_path = getattr(args, "path", None)
+        source = Path(raw_path).expanduser().resolve() if raw_path else destination
+        loaded_connection: list[str] = []
+    else:
+        source = Path(args.path).expanduser().resolve()
+        loaded_connection = _load_connection_env(source)
+        name = (args.name or source.name).strip()
+        destination = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else artifact_dir(new_id(name))
+        )
     if getattr(args, "certified", False) and getattr(args, "job", None) is None:
         from fi.simulate.runtime.spec import RuntimeRequirements, SecretRef
 
@@ -1341,6 +1400,10 @@ async def _auto_stages(
     from .events import BufferedEventSink, EventOutbox
     from .job import SourceKind
 
+    is_website_job = (
+        getattr(getattr(job, "source", None), "kind", None) is SourceKind.WEBSITE
+    )
+
     (destination / "job.json").write_text(
         job.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
@@ -1408,23 +1471,33 @@ async def _auto_stages(
     _AUTO_EVENT_SINK = emit_model_event
 
     now = time.time()
+    from .visual_evidence import _strip_url_secrets
+
+    session_kind = (
+        "website" if is_website_job else getattr(args, "kind", "repo")
+    )
+    session_source = (
+        _strip_url_secrets(job.source.website.url)
+        if is_website_job and job.source.website is not None
+        else str(source)
+    )
     save_session(
         Session(
             id=destination.name,
             path=destination,
             agent=name,
-            source=str(source),
-            kind=args.kind,
+            source=session_source,
+            kind=session_kind,
             created=now,
             updated=now,
-            stage="understand",
+            stage="capturing_site" if is_website_job else "understand",
             title=name,
         )
     )
 
     print("automatic acceptance run")
     print(f"agent:  {name}")
-    print(f"source: {source}")
+    print(f"source: {session_source}")
     print(f"out:    {destination}")
     print("operator input: disabled\n")
     if loaded_connection:
@@ -1445,6 +1518,7 @@ async def _auto_stages(
         getattr(args, "authoring_only", False)
     )
     readiness = getattr(args, "runtime_readiness", None)
+    scenario_count = getattr(args, "count", job.scenario_count)
 
     async def check_runtime_readiness(stage_args):
         from .contract import AgentContract
@@ -1453,7 +1527,10 @@ async def _auto_stages(
         contract = AgentContract.model_validate_json(
             (destination / "contract.json").read_text(encoding="utf-8")
         )
-        if contract.modality == "voice" or job.source.kind is SourceKind.PROVIDER:
+        if contract.modality == "voice" or job.source.kind in (
+            SourceKind.PROVIDER,
+            SourceKind.WEBSITE,
+        ):
             print("internal chat readiness: not applicable to this target", flush=True)
             return 0
         from .authoring_runtime_validation import RuntimeValidationError
@@ -1484,58 +1561,69 @@ async def _auto_stages(
             raise
         return 0
 
-    stages = [
-        (
-            "understand",
-            _understand,
-            argparse.Namespace(
-                name=name,
-                path=str(source),
-                kind=args.kind,
-                out=str(destination),
-                interactive=False,
-                model=args.model,
-                guidance=list(base_guidance),
-                job=job,
-                provider_profile=getattr(args, "provider_profile", None),
+    stages: list[tuple[str, Any, argparse.Namespace]] = []
+    if not is_website_job:
+        stages.append(
+            (
+                "understand",
+                _understand,
+                argparse.Namespace(
+                    name=name,
+                    path=str(source),
+                    kind=session_kind,
+                    out=str(destination),
+                    interactive=False,
+                    model=getattr(args, "model", None),
+                    guidance=list(base_guidance),
+                    job=job,
+                    provider_profile=getattr(args, "provider_profile", None),
+                ),
+            )
+        )
+    stages.extend(
+        [
+            (
+                "environment",
+                _build,
+                argparse.Namespace(
+                    name=name,
+                    path="" if is_website_job else str(source),
+                    out=str(destination),
+                    interactive=False,
+                    guidance=list(base_guidance),
+                    # Hosted V2 authoring resolves and provisions the submitted runtime inside the
+                    # sandbox guest.  The authoring worker still creates the same logical world and
+                    # scenarios, but must not start customer Compose/Docker resources on the control
+                    # plane worker merely to describe them.
+                    skip_source_provision=authoring_only or is_website_job,
+                    # A source-free provider or website build has no local agent source entrypoint.
+                    external_runtime=(
+                        (authoring_only and session_kind == "provider")
+                        or is_website_job
+                    ),
+                    reviewed=reviewed,
+                ),
             ),
-        ),
-        (
-            "environment",
-            _build,
-            argparse.Namespace(
-                name=name,
-                path=str(source),
-                out=str(destination),
-                interactive=False,
-                guidance=list(base_guidance),
-                # Hosted V2 authoring resolves and provisions the submitted runtime inside the
-                # Daytona guest.  The authoring worker still creates the same logical world and
-                # scenarios, but must not start customer Compose/Docker resources on the control
-                # plane worker merely to describe them.
-                skip_source_provision=authoring_only,
-                # A source-free provider connection deliberately keeps the provider's deployed
-                # HTTP tools in place. Their real execution is observed during calls; no local
-                # source entrypoint exists or is required.
-                external_runtime=authoring_only and args.kind == "provider",
-                reviewed=reviewed,
+            (
+                "scenarios",
+                _scenarios,
+                argparse.Namespace(
+                    name=name,
+                    out=str(destination),
+                    count=scenario_count,
+                    interactive=False,
+                    guidance=list(base_guidance),
+                    job=job,
+                    reviewed=reviewed,
+                ),
             ),
-        ),
-        (
-            "scenarios",
-            _scenarios,
-            argparse.Namespace(
-                name=name,
-                out=str(destination),
-                count=args.count,
-                interactive=False,
-                guidance=list(base_guidance),
-                job=job,
-                reviewed=reviewed,
-            ),
-        ),
-    ]
-    if readiness is not None and job.metadata.get("generic_harness_v1") is True:
+        ]
+    )
+    if (
+        readiness is not None
+        and job.metadata.get("generic_harness_v1") is True
+        and not is_website_job
+    ):
         stages.insert(
             2,
             ("runtime_readiness", check_runtime_readiness, argparse.Namespace()),
@@ -1549,7 +1637,7 @@ async def _auto_stages(
                     name=name,
                     out=str(destination),
                     only=None,
-                    model=args.run_model,
+                    model=getattr(args, "run_model", None),
                 ),
             )
         )
@@ -1557,6 +1645,56 @@ async def _auto_stages(
 
     cleanup_failed: ProvisionError | None = None
     try:
+        if is_website_job:
+            from .url_gym.blueprint import CaptureFailureError
+            from .url_gym.pipeline import run_website_capture_pipeline
+
+            raw_target_secrets = getattr(args, "target_secrets", None)
+            secrets_path = Path(raw_target_secrets) if raw_target_secrets else None
+            try:
+                await run_website_capture_pipeline(
+                    job,
+                    destination,
+                    emit=emit,
+                    secrets_path=secrets_path,
+                )
+            except (CaptureFailureError, ReleaseError) as exc:
+                from .outbound import redact_outbound_text
+
+                safe_msg = redact_outbound_text(str(exc))
+                print(f"\nautomatic run stopped: {safe_msg}", file=sys.stderr)
+                return EXIT_REFUSED
+            except (ValueError, RuntimeError) as exc:
+                msg = str(exc)
+                if msg.startswith(
+                    (
+                        "url_gym_mode_infeasible:",
+                        "website_capture_requires_remote_browser:",
+                        "website_auth_secret_",
+                        "website_provider_secret_",
+                        "undeclared_secret_alias:",
+                    )
+                ):
+                    from .outbound import redact_outbound_text
+
+                    safe_msg = redact_outbound_text(msg)
+                    print(f"\nautomatic run stopped: {safe_msg}", file=sys.stderr)
+                    return EXIT_REFUSED
+                raise
+            from .browser_environment import refuse_saved_contract
+
+            refusal = refuse_saved_contract(
+                destination, getattr(job, "metadata", None)
+            )
+            if refusal is not None:
+                emit(
+                    "harness.stage.failed",
+                    "classifying_site",
+                    status=EXIT_REFUSED,
+                    code=refusal,
+                )
+                _report_failure_file(destination)
+                return EXIT_REFUSED
         stage_index = 0
         adjustment_cursor = 0
         applying: dict[str, list[str]] = {label: [] for label, *_ in stages}

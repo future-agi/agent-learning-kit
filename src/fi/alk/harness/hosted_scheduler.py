@@ -4623,6 +4623,28 @@ class HostedScheduler:
                     world_state = await asyncio.to_thread(world.state)
                 except Exception:  # noqa: BLE001
                     world_state = None
+            is_live_web = bool(getattr(surface_browser, "is_remote", False))
+            provider_disconnect = (
+                is_live_web
+                and hasattr(surface_browser, "is_alive")
+                and not surface_browser.is_alive()
+            )
+            presented = getattr(scenario, "presented", None)
+            presented_fields = getattr(scenario, "presented_fields", None)
+            scenario_task = ""
+            for candidate in (
+                presented.get("situation") if isinstance(presented, Mapping) else None,
+                presented_fields.get("instruction")
+                if isinstance(presented_fields, Mapping)
+                else None,
+                getattr(scenario, "instruction", None),
+                getattr(scenario, "situation", None),
+                getattr(scenario, "goal", None),
+                getattr(scenario, "task", None),
+            ):
+                if isinstance(candidate, str) and candidate.strip():
+                    scenario_task = candidate.strip()
+                    break
             surface_grade = await asyncio.to_thread(
                 grade_surface,
                 surface_task_obj,
@@ -4640,6 +4662,13 @@ class HostedScheduler:
                 pre_browser_snap=pre_dom_snap,
                 final_reply=last_reply,
                 actor_committed=actor_committed,
+                live_web=is_live_web,
+                visual_dir=(
+                    visual_recorder.output_dir if visual_recorder is not None else None
+                ),
+                provider_disconnect=provider_disconnect,
+                task_text=scenario_task or "",
+                scenario_key=scenario.scenario_key,
             )
             cua_guards = surface_grade.guards
             surface_evaluations.extend(surface_grade.evaluations)

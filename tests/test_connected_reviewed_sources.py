@@ -291,10 +291,18 @@ def test_foreground_uses_approved_case_and_native_proof(tmp_path, monkeypatch):
     assert results[0][0]["tests"] != results[2][0]["tests"]
 
 
-def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch):
+@pytest.mark.parametrize("runtime_failure", [False, True])
+@pytest.mark.parametrize("generic", [False, True])
+def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch, runtime_failure, generic):
     _, job_path, snapshot, source, workspace = _launch(
         tmp_path / "case", _only("reference")
     )
+    metadata = {"agent_name": "order-support"}
+    if generic:
+        raw_job = json.loads(job_path.read_text())
+        raw_job["metadata"]["generic_harness_v1"] = True
+        job_path.write_text(json.dumps(raw_job))
+        metadata["generic_harness_v1"] = True
     monkeypatch.setattr(
         authoring_entrypoint, "initialize_hosted_compose", lambda *args: None
     )
@@ -313,7 +321,7 @@ def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch):
     monkeypatch.setattr(scenarios, "HANDS_OUT_ABOVE", 1)
 
     async def understand(args):
-        assert args.job.metadata == {"agent_name": "order-support"}
+        assert args.job.metadata == metadata
         (workspace / "contract.json").write_text(_contract().model_dump_json())
         return 0
 
@@ -336,6 +344,40 @@ def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_understand", understand)
     monkeypatch.setattr(cli, "_build", build)
     monkeypatch.setattr(cli, "_converse", author)
+    validated = []
+    module = authoring_entrypoint.authoring_runtime_validation
+    validate_and_repair = module.validate_and_repair
+    approved_files = {}
+
+    async def runtime_validation(job, source, output):
+        if runtime_failure:
+            raise module.RuntimeValidationError("environment", "Seed does not satisfy source invariants")
+        return 1
+
+    async def validate(job, source, output, **kwargs):
+        validated.append(output)
+        assert kwargs["validate"].func is module.validate_once
+        assert kwargs["validate"].keywords == {"preserve_authored": True}
+        budgets = kwargs["controller"].budgets
+        assert (
+            budgets.compiler_candidates, budgets.runtime_patches,
+            budgets.environment_patches, budgets.scenario_patches, budgets.held_case_rounds,
+        ) == (0, 0, 0, 0, 0)
+        for path in [output / "contract.json", output / PIN_FILE, *output.glob("scenarios/**/*")]:
+            if path.is_file():
+                approved_files[path] = path.read_bytes()
+        kwargs["validate"] = runtime_validation
+        await validate_and_repair(job, source, output, **kwargs)
+
+    def no_held_repair(*args, **kwargs):
+        pytest.fail("Reviewed scenarios must not be handed back for repair")
+
+    monkeypatch.setattr(module, "read_held", no_held_repair)
+
+    monkeypatch.setattr(
+        authoring_entrypoint.authoring_runtime_validation, "validate_and_repair", validate
+    )
+    monkeypatch.setattr(authoring_entrypoint, "_prove_scenarios", lambda *a, **kw: None)
     assert (
         hosted_authoring_entrypoint.main(
             [
@@ -348,12 +390,13 @@ def test_fallback_generates_safe_grounded_suite(tmp_path, monkeypatch):
                 str(snapshot),
             ]
         )
-        == 0
+        == (78 if runtime_failure else 0)
     )
     assert "Tuesday" in json.dumps(scenarios.load_scenarios(workspace)[0].fixture)
-    assert json.loads((workspace / "job.json").read_bytes())["metadata"] == {
-        "agent_name": "order-support"
-    }
+    assert validated == [workspace], "Reviewed-source builds must produce runtime readiness evidence"
+    assert json.loads((workspace / "job.json").read_bytes())["metadata"] == metadata
+    assert all(path.read_bytes() == body for path, body in approved_files.items())
+    assert (workspace / "runtime-validation.json").exists() is not runtime_failure
 
 
 def test_parallel_writers_get_disjoint_case_allocations(tmp_path, monkeypatch):

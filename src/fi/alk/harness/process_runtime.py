@@ -1414,15 +1414,17 @@ def select_process_secrets(
     preflight_bundle`'s own `secret_refs` argument uses, so a caller that already ran preflight
     has this for free.
 
-    `SecretPurpose.SOURCE_CHECKOUT` and `SecretPurpose.SIMULATOR_PROVIDER` are excluded
-    unconditionally. Checkout credentials are gateway-only. Simulator credentials belong to the
-    harness control/caller and must never enter a customer-authored process environment, even if
-    an untrusted or generated bundle attempts to claim that purpose. `SecretPurpose.
-    OBSERVABILITY_EXPORT` is the opposite: the platform owns it and, when
-    `include_observability_export` is true (the process's platform-decided environment holds
-    `FI_SIMULATION_EXPORT`), the process gets it whether or not the bundle claims it
-    (preflight refuses a claim, and a claim that reaches here is dropped). Without a mode it gets
-    none.
+    `SecretPurpose.SOURCE_CHECKOUT`, `SecretPurpose.SIMULATOR_PROVIDER`,
+    `SecretPurpose.POLICY_ENDPOINT`, `SecretPurpose.BROWSER_PROVIDER`, and
+    `SecretPurpose.TARGET_SITE_LOGIN` are excluded unconditionally. Checkout credentials are
+    gateway-only; simulator, trainer policy-endpoint, remote browser provider, and target-site
+    capture login credentials belong to the harness control plane and must never enter a
+    customer-authored process environment, even if an untrusted or generated bundle attempts to
+    claim those purposes. `SecretPurpose.OBSERVABILITY_EXPORT` is the opposite: the platform owns
+    it and, when `include_observability_export` is true (the process's platform-decided
+    environment holds `FI_SIMULATION_EXPORT`), the process gets it whether or not the bundle
+    claims it (preflight refuses a claim, and a claim that reaches here is dropped). Without a
+    mode it gets none.
     """
     claimed = {
         purpose.value
@@ -1433,6 +1435,8 @@ def select_process_secrets(
             SecretPurpose.SIMULATOR_PROVIDER,
             SecretPurpose.OBSERVABILITY_EXPORT,
             SecretPurpose.POLICY_ENDPOINT,
+            SecretPurpose.BROWSER_PROVIDER,
+            SecretPurpose.TARGET_SITE_LOGIN,
         }
     }
     if include_observability_export:
@@ -10950,6 +10954,28 @@ class ProcessRuntimeProvider:
         }
         return secret_values, policy_env
 
+    def _lifecycle_target_secret_values(
+        self,
+        raw_secret_values: Mapping[str, str],
+        required_secrets: Iterable[str],
+    ) -> dict[str, str]:
+        """Exclude harness-only secrets while preserving keys for missing-secret checks."""
+        return {
+            name: (
+                raw_secret_values.get(name, "")
+                if (
+                    self._secret_purposes.get(name) == SecretPurpose.TARGET_PROVIDER.value
+                    or (
+                        self._context is not None
+                        and self._context.policy_endpoint is not None
+                        and is_known_model_env_var(name)
+                    )
+                )
+                else ""
+            )
+            for name in required_secrets
+        }
+
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
@@ -11023,8 +11049,13 @@ class ProcessRuntimeProvider:
             or datetime.fromtimestamp(time.time() + 7200, tz=timezone.utc),
         )
         context_path = lifecycle_directory / "context.json"
-        secret_values, policy_env = self._lifecycle_environment(
+        raw_secret_values, policy_env = self._lifecycle_environment(
             world_index, spec.required_secrets, process
+        )
+        # P0-2: provider_lifecycle commands run customer bundle code and must NEVER receive
+        # harness-only secrets (browser_provider, target_site_login, simulator_provider, etc.).
+        secret_values = self._lifecycle_target_secret_values(
+            raw_secret_values, spec.required_secrets
         )
         try:
             # Inside the try: the lifecycle user owns its folder and what it holds from the
@@ -11323,7 +11354,9 @@ class ProcessRuntimeProvider:
                 lifecycle_directory=lifecycle_directory,
                 context_path=lifecycle_directory / "context.json",
                 context=context,
-                required_secret_values=secret_values,
+                required_secret_values=self._lifecycle_target_secret_values(
+                    secret_values, spec.required_secrets
+                ),
                 output_relative_path=spec.output,
                 receipt_path=lifecycle_directory / spec.output,
                 extra_environment=policy_env or None,
