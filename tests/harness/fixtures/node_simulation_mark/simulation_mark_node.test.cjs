@@ -5,8 +5,10 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
+const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -92,6 +94,52 @@ function envFor(collector, callFile) {
     FI_SIMULATION_EXPORT: "our_keys",
     ...(callFile ? { FI_SIMULATION_CALL_FILE: callFile } : {}),
   };
+}
+
+// A certificate for 127.0.0.1 that signs itself, made when the test runs, so the repository holds
+// no key. Node has no certificate builder, so it is written in DER here.
+function selfSigned() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  // A tag, the length of the contents in its shortest form, and the contents.
+  const der = (tag, ...contents) => {
+    const body = Buffer.concat(contents);
+    const n = body.length;
+    const length = n < 0x80 ? [n] : n < 0x100 ? [0x81, n] : [0x82, n >> 8, n & 0xff];
+    return Buffer.concat([Buffer.from([tag, ...length]), body]);
+  };
+  const bytes = (...values) => Buffer.from(values);
+  const oid = (...values) => der(0x06, bytes(...values));
+  const yes = der(0x01, bytes(0xff));
+  // UTCTime, YYMMDDHHMMSSZ.
+  const time = (ms) => der(0x17, Buffer.from(new Date(ms).toISOString().replace(/[-:T]/g, "").slice(2, 14) + "Z"));
+  // ecdsa-with-SHA256, which takes no parameters.
+  const algorithm = der(0x30, oid(0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02));
+  // CN=collector, the issuer and the subject both.
+  const name = der(0x30, der(0x31, der(0x30, oid(0x55, 0x04, 0x03), der(0x0c, Buffer.from("collector")))));
+  const now = Date.now();
+  const extensions = [
+    // basicConstraints, critical: a CA, so the certificate is its own trust anchor.
+    der(0x30, oid(0x55, 0x1d, 0x13), yes, der(0x04, der(0x30, yes))),
+    // subjectAltName: the IP address 127.0.0.1, the only name Node checks for an IP host.
+    der(0x30, oid(0x55, 0x1d, 0x11), der(0x04, der(0x30, der(0x87, bytes(127, 0, 0, 1))))),
+  ];
+  const tbs = der(
+    0x30,
+    der(0xa0, der(0x02, bytes(2))),
+    der(0x02, bytes(1)),
+    algorithm,
+    name,
+    der(0x30, time(now - 3600000), time(now + 86400000)),
+    name,
+    publicKey.export({ type: "spki", format: "der" }),
+    der(0xa3, der(0x30, ...extensions)),
+  );
+  const signature = crypto.sign("sha256", tbs, privateKey);
+  const certificate = new crypto.X509Certificate(der(0x30, tbs, algorithm, der(0x03, bytes(0), signature)));
+  // A certificate built wrong fails here, not as a refused handshake in the agent.
+  assert.ok(certificate.verify(publicKey));
+  assert.equal(certificate.checkIP("127.0.0.1"), "127.0.0.1");
+  return { key: privateKey.export({ type: "pkcs8", format: "pem" }), cert: certificate.toString() };
 }
 
 test("marks fetch and http exports to the collector and leaves every other request alone", async (t) => {
@@ -217,6 +265,80 @@ test("marks fetch and http exports to the collector and leaves every other reque
   }
   assert.equal(get.method, "GET");
   assert.equal(get.headers["x-api-key"], "customer-key");
+});
+
+test("marks https exports to a TLS collector, with the ingest key and the call", async (t) => {
+  const seen = [];
+  const credentials = selfSigned();
+  const collector = https.createServer(credentials, (req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      seen.push({ headers: req.headers, body: Buffer.concat(chunks) });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => collector.listen(0, "127.0.0.1", resolve));
+  t.after(() => collector.close());
+  const port = collector.address().port;
+  // The agent trusts the collector's certificate as a deployment trusts its own CA.
+  const caFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-tls-")), "collector.pem");
+  fs.writeFileSync(caFile, credentials.cert);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-call-"));
+  const callFile = path.join(dir, "simulation_call_execution_id");
+  fs.writeFileSync(callFile, "call-a");
+  const start = fs.statSync(callFile, { bigint: true }).mtimeNs + 1000n;
+  const body = JSON.stringify(otlp([span("llm", start, [{ key: "fi.span.kind", value: { stringValue: "LLM" } }])]));
+  const script = `
+    import https, { request } from "node:https";
+    const body = ${JSON.stringify(body)};
+    const headers = { "content-type": "application/json", "x-api-key": "customer-key", "x-secret-key": "customer-secret" };
+    // The OpenTelemetry JS exporter's way: https.request on the endpoint's URL.
+    await new Promise((resolve, reject) => {
+      const req = https.request("https://127.0.0.1:${port}/v1/traces", { method: "POST", headers },
+        (res) => { res.resume(); res.on("end", resolve); });
+      req.on("error", reject);
+      req.end(body);
+    });
+    // A named ESM import, with options that name no scheme and a Content-Length the hook must correct.
+    await new Promise((resolve, reject) => {
+      const req = request({
+        host: "127.0.0.1", port: ${port}, path: "/v1/traces", method: "POST",
+        headers: { ...headers, "content-length": Buffer.byteLength(body) },
+      }, (res) => { res.resume(); res.on("end", resolve); });
+      req.on("error", reject);
+      req.end(body);
+    });
+  `;
+  const env = {
+    ...envFor({ port }, callFile),
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `https://127.0.0.1:${port}/v1/traces`,
+    NODE_EXTRA_CA_CERTS: caFile,
+  };
+  const result = await run(script, env);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /simulation mark hook: applied/);
+  assert.doesNotMatch(result.stderr, /failed/);
+  assert.equal(seen.length, 2);
+  for (const sent of seen) {
+    assert.equal(sent.headers["x-api-key"], "ingest-key");
+    assert.equal(sent.headers["x-secret-key"], "ingest-secret");
+    if (sent.headers["content-length"] !== undefined) {
+      assert.equal(Number(sent.headers["content-length"]), sent.body.length);
+    }
+    const exported = JSON.parse(sent.body.toString());
+    assert.deepEqual(attributes(exported.resourceSpans[0].resource.attributes), {
+      "service.name": "fixed",
+      project_name: "Our Agent",
+      "fi.simulation.origin": "simulation",
+      "fi.simulation.job_id": "job-1",
+      "fi.simulation.run_id": "run-1",
+    });
+    assert.deepEqual(attributes(exported.resourceSpans[0].scopeSpans[0].spans[0].attributes), {
+      "fi.span.kind": "LLM",
+      "fi.simulator.call_execution_id": "call-a",
+    });
+  }
 });
 
 test("one batch with two resources and several scopes is marked in every group", async (t) => {
