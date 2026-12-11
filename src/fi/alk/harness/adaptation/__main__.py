@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..releases import BindingMode
-from .errors import AdaptationFailure
+from .errors import AdaptationFailure, turn_failure_code
 from .hosted import failed_before_start
 from .workbench import RESULT, Approve, Workbench
 
@@ -78,7 +78,10 @@ async def _with_session(workbench: Workbench, approve: Approve) -> None:
             if workbench.done:
                 return
             if turn.error or turn.outcome != "success":
-                workbench.fail("model_call_failed", turn.error or turn.outcome)
+                workbench.fail(
+                    turn_failure_code(turn.outcome, turn.error or ""),
+                    turn.error or turn.outcome,
+                )
                 return
             turn = await stage.say(
                 "[The adaptation is not finished:\n- "
@@ -89,7 +92,10 @@ async def _with_session(workbench: Workbench, approve: Approve) -> None:
             )
     if not workbench.done:
         if turn.error or turn.outcome != "success":
-            workbench.fail("model_call_failed", turn.error or turn.outcome)
+            workbench.fail(
+                turn_failure_code(turn.outcome, turn.error or ""),
+                turn.error or turn.outcome,
+            )
         else:
             workbench.fail(
                 "adaptation_unfinished", "the session ended without finishing"

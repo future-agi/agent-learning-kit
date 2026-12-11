@@ -210,6 +210,7 @@ def _missing_approval(bench, monkeypatch, *, renamed=False):
     schema = {
         "type": "object",
         "properties": {"channel": {}, "text": {}, "approval_id": {}},
+        "required": ["approval_id"],
     }
     bench.environment_tools = [
         SimpleNamespace(name="slack_send_message", parameters=schema)
@@ -389,3 +390,122 @@ def test_declared_schema_default_does_not_require_an_agent_argument(bench, monke
     bench.binding.tools[0].steps[0].arguments["approval_id"] = Value(const="A123")
     bench.pause_for_help("Repair response formatting.")
     assert bench.recovery["repairable"] is True
+
+
+def test_no_binding_does_not_prejudge_an_argument_rename(bench, monkeypatch):
+    _missing_approval(bench, monkeypatch, renamed=True)
+    bench.binding = None
+    assert bench.capability_gaps() == []
+
+
+def test_optional_constant_is_not_a_capability_gap(bench, monkeypatch):
+    from fi.alk.harness.bindings import Value
+
+    _missing_approval(bench, monkeypatch, renamed=True)
+    bench.binding.tools[0].steps[0].arguments["channel"] = Value(const="support")
+    bench.profile.agent_tools[0]["parameters"]["properties"].pop("channel")
+    assert bench.capability_gaps() == []
+
+
+def test_fixture_cannot_fabricate_an_approval(bench, monkeypatch):
+    from fi.alk.harness.bindings import Value
+
+    _missing_approval(bench, monkeypatch)
+    bench.binding.fixtures = {"approval": "A123"}
+    bench.binding.tools[0].steps[0].arguments["approval_id"] = Value(fixture="approval")
+    bench.pause_for_help("Approval cannot be supplied.")
+    assert bench.recovery["repairable"] is False
+
+
+def test_proof_can_identify_an_optional_required_input(bench, monkeypatch):
+    _missing_approval(bench, monkeypatch)
+    bench.environment_tools[0].parameters["required"] = []
+    assert bench.capability_gaps() == []
+    bench.verdicts = {
+        "approval": SimpleNamespace(
+            status="failed", reason="approval_id must be supplied"
+        )
+    }
+    assert "approval_id" in str(bench.capability_gaps())
+
+
+@pytest.mark.parametrize("persisted", ["result", "recovery", "invalid"])
+def test_restarted_adaptation_never_buys_a_nudge_before_loading_state(
+    tmp_path, persisted
+):
+    from fi.alk.harness.adaptation.hosted import ADAPTATION_DIRECTORY
+    from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime as Runtime
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.workspace = tmp_path
+    runtime.workbench = None
+    runtime._build_is_over = lambda: False
+    runtime._adapting = lambda: True
+    output = tmp_path / ADAPTATION_DIRECTORY
+    output.mkdir()
+    if persisted == "result":
+        (output / module.RESULT).write_text('{"status":"failed"}')
+    else:
+        (output / module.STATE).write_text(
+            '{"recovery":{"repairable":false}}'
+            if persisted == "recovery"
+            else "invalid"
+        )
+    assert asyncio.run(runtime._carry_on()) is False
+
+
+@pytest.mark.parametrize(
+    ("outcome", "detail", "code"),
+    [
+        ("read_loop", "repeated unchanged reads", "read_loop"),
+        ("call_budget_spent", "", "call_budget_spent"),
+        ("failed", "Reached maximum number of turns (200)", "max_turns_exceeded"),
+        ("failed", "provider quota exceeded", "model_call_failed"),
+    ],
+)
+def test_session_limits_keep_specific_failure_codes(outcome, detail, code):
+    from fi.alk.harness.adaptation.errors import turn_failure_code
+
+    assert turn_failure_code(outcome, detail) == code
+
+
+def test_a_pause_reads_each_sealed_scenario_only_once(bench, monkeypatch):
+    from unittest.mock import Mock
+
+    _missing_approval(bench, monkeypatch)
+    read = Mock(wraps=module.read_folder)
+    monkeypatch.setattr(module, "read_folder", read)
+    bench.pause_for_help("Missing approval.")
+    asyncio.run(
+        bench.resolve_blocker(AsyncMock(return_value="Try repairing this mapping"))
+    )
+    bench.capability_gaps()
+    assert read.call_count == 1
+
+
+@pytest.mark.parametrize("value", [{"const": "A123"}, {"fixture": "approval"}])
+def test_sealing_and_capability_checks_reject_the_same_fabricated_token(
+    bench, monkeypatch, value
+):
+    from fi.alk.harness.bindings import AgentTool, Value, binding_problems
+
+    _missing_approval(bench, monkeypatch)
+    bench.binding.tools[0].steps[0].arguments["approval_id"] = Value.model_validate(
+        value
+    )
+    problems = binding_problems(
+        agent_tools=[
+            AgentTool(
+                name="post_reply",
+                description="Reply",
+                parameters=bench.profile.agent_tools[0]["parameters"],
+                admission="routed",
+            )
+        ],
+        tools=bench.binding.tools,
+        fixtures={"approval": "A123"},
+        aliases={},
+        environment_tools=bench.environment_tools,
+    )
+    assert any("approval_id" in problem for problem in problems)
+    assert bench.capability_gaps()

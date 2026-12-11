@@ -2739,10 +2739,29 @@ class HostedChatRuntime:
         them and resumes; otherwise it is told the build is not finished. Waits on the person
         while a question is open, backs off on failed turns, and stops with a build failure
         if turns keep failing or three turns make no progress."""
-        if self._build_is_over() or (
-            self._adapting() and self.workbench is not None and self.workbench.done
-        ):
+        if self._build_is_over():
             return False
+        if self._adapting():
+            if self.workbench is not None and (
+                self.workbench.done or getattr(self.workbench, "recovery", None) is not None
+            ):
+                return False
+            # A resumed process has not opened a stage/workbench yet. Consult the
+            # persisted result and blocker before purchasing an automatic turn.
+            from .adaptation.hosted import ADAPTATION_DIRECTORY
+            from .adaptation.workbench import RESULT, STATE
+
+            output = self.workspace / ADAPTATION_DIRECTORY
+            if (output / RESULT).is_file():
+                return False
+            try:
+                state = json.loads((output / STATE).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {}
+            except (OSError, ValueError):
+                return False  # Unreadable recovery state cannot authorize a paid retry.
+            if not isinstance(state, dict) or state.get("recovery") is not None:
+                return False
         if (
             not (self._control_only() or self._designing())
             or self._side_chat()
@@ -3686,7 +3705,9 @@ class HostedChatRuntime:
         # A failed adaptation must not buy another model turn or proof silently.
         # Keep the terminal result before checkpointing so reopening cannot retry it.
         if self._adapting() and self.workbench is not None and not self.workbench.done:
-            self.workbench.fail("model_call_failed", text)
+            from .adaptation.errors import turn_failure_code
+
+            self.workbench.fail(turn_failure_code(error, text), text)
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
