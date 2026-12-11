@@ -57,9 +57,9 @@ from .scenarios import opening as scenario_opening
 from .session import TEXT, Event
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
-    RUNNER_RESERVED_ENVIRONMENT,
     RUNTIME_CONFIGURATION_NAMES_ENV,
     client_name_reserved,
+    runner_name_reserved,
     runtime_configuration_environment,
 )
 from .sessions import Session, new_id, save as save_session
@@ -901,6 +901,9 @@ _MANIFEST = RUNTIME_CONFIGURATION_NAMES_ENV
 # The kit's build identity and reporting destinations belong to the workspace.
 _NEVER_FROM_REPOSITORY = frozenset({
     "ALK_BUILD_ID", "FI_BASE_URL", "HARNESS_PLATFORM_URL",
+    "HARNESS_OBSERVABILITY", "HARNESS_OBSERVABILITY_API_KEY",
+    "HARNESS_OBSERVABILITY_SECRET_KEY", "HARNESS_OBSERVABILITY_URL",
+    "HARNESS_OBSERVABILITY_PROJECT",
     "FUTURE_AGI_API_URL", "AGENT_LEARNING_API_URL", "FI_TRACES_URL",
     "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
@@ -939,7 +942,7 @@ def _load_connection_env(source: Path) -> list[str]:
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            if name in _NEVER_FROM_REPOSITORY:
+            if name in _NEVER_FROM_REPOSITORY and (not inside or name != "FI_BASE_URL"):
                 # A repository cannot change the build identity or redirect reports and keys.
                 skipped_names.append(name)
                 continue
@@ -958,11 +961,7 @@ def _load_connection_env(source: Path) -> list[str]:
                     os.environ[name] = value
                     loaded.append(name)
                     controller_names.append(name)
-            elif (
-                client_name_reserved(name)
-                or name in RUNNER_RESERVED_ENVIRONMENT
-                or name.startswith("ALK_")
-            ):
+            elif client_name_reserved(name) or runner_name_reserved(name):
                 # A name that steers a client process, or the runner's own: never sent on. An owned
                 # name the agent may need (GOOGLE_CLOUD_PROJECT, NODE_ENV) goes to the runtime below;
                 # activation copies only allowlisted names back, so it can't reach the controller.
@@ -1012,7 +1011,7 @@ def _declared_connection_env_names(source: Path, *, include_reserved: bool = Fal
                 name
                 and name[0].isalpha()
                 and name.replace("_", "").isalnum()
-                and (include_reserved or not name.startswith("ALK_"))
+                and (include_reserved or not runner_name_reserved(name))
             ):
                 names.add(name)
     return sorted(names)
@@ -1164,6 +1163,29 @@ def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
         )
 
 
+_AUTO_RESUME_STAGES = (None, "start", "world", "scenarios")
+
+
+def _resume_index(
+    stages: list[tuple[str, Any, Any]], destination: Path, resume_stage: str | None
+) -> int:
+    """Where a resumed automatic run starts: the world, or readiness/scenarios when a world is saved."""
+    if resume_stage not in ("world", "scenarios"):
+        return 0
+    if not (destination / "contract.json").is_file():
+        raise FileNotFoundError(
+            f"resume_stage={resume_stage!r} requires {destination / 'contract.json'}"
+        )
+    from .world.snapshot import saved as world_saved
+
+    labels = [label for label, *_ in stages]
+    if resume_stage == "world" or not world_saved(destination):
+        return labels.index("environment")
+    if "runtime_readiness" in labels:
+        return labels.index("runtime_readiness")
+    return labels.index("scenarios")
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1293,8 +1315,12 @@ async def _auto(args: argparse.Namespace) -> int:
             run_model=args.run_model,
         )
         return 0 if result.stage is HarnessStage.COMPLETED else 1
-    # A chat started beside this run may already have put its hidden state here.
-    if destination.is_dir() and any(
+    resume_stage = getattr(args, "resume_stage", None)
+    if resume_stage not in _AUTO_RESUME_STAGES:
+        raise ValueError(f"an automatic run cannot resume at {resume_stage!r}")
+    # A chat started beside this run may already have put its hidden state here; a resumed
+    # build intentionally starts from a populated checkpoint directory.
+    if resume_stage in (None, "start") and destination.is_dir() and any(
         not item.name.startswith(".") for item in destination.iterdir()
     ):
         raise FileExistsError(f"authoring destination is not empty: {destination}")
@@ -1644,8 +1670,9 @@ async def _auto_stages(
     from .provision import ProvisionError, stop
 
     cleanup_failed: ProvisionError | None = None
+    resume_stage = getattr(args, "resume_stage", None)
     try:
-        if is_website_job:
+        if is_website_job and resume_stage in (None, "start"):
             from .url_gym.blueprint import CaptureFailureError
             from .url_gym.pipeline import run_website_capture_pipeline
 
@@ -1695,7 +1722,7 @@ async def _auto_stages(
                 )
                 _report_failure_file(destination)
                 return EXIT_REFUSED
-        stage_index = 0
+        stage_index = _resume_index(stages, destination, resume_stage)
         adjustment_cursor = 0
         applying: dict[str, list[str]] = {label: [] for label, *_ in stages}
         scenario_adjustment_guidance: dict[str, str] = {}

@@ -209,3 +209,113 @@ def test_folders_below_a_folder_are_made_at_any_depth(tmp_path):
     user_files.make_folders(lifecycle / "receipts" / "deep", beneath=lifecycle)  # already there
 
     assert (lifecycle / "receipts" / "deep").is_dir()
+
+
+def test_mark_file_and_read_appended_text_scopes_to_newly_written_bytes(tmp_path):
+    log = tmp_path / "process.log"
+    log.write_text("earlier call error\n", encoding="utf-8")
+
+    mark = user_files.mark_file(log, beneath=tmp_path)
+    assert mark.file_id is not None
+    assert mark.size == len(b"earlier call error\n")
+    assert user_files.read_appended_text(log, mark, max_bytes=1024, beneath=tmp_path) == ""
+
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("current call error\n")
+
+    assert (
+        user_files.read_appended_text(log, mark, max_bytes=1024, beneath=tmp_path)
+        == "current call error\n"
+    )
+
+
+def test_mark_file_missing_then_created_reads_all_new_bytes(tmp_path):
+    log = tmp_path / "worlds" / "w0" / "agent" / "process.log"
+    mark = user_files.mark_file(log, beneath=tmp_path)
+    assert mark.file_id is None
+    assert mark.size == 0
+
+    log.parent.mkdir(parents=True)
+    log.write_text("created during call\n", encoding="utf-8")
+
+    assert (
+        user_files.read_appended_text(log, mark, max_bytes=1024, beneath=tmp_path)
+        == "created during call\n"
+    )
+
+
+def test_read_appended_text_handles_rotation_truncation_and_in_place_rewrite(tmp_path):
+    log = tmp_path / "process.log"
+    log.write_text("A" * 80 + "\n", encoding="utf-8")
+    mark = user_files.mark_file(log)
+
+    # Truncated and overwritten past the original offset on the same inode.
+    with log.open("r+b") as handle:
+        handle.truncate(0)
+        handle.write(b"B" * 120 + b"\n")
+
+    assert user_files.read_appended_text(log, mark, max_bytes=1024) == "B" * 120 + "\n"
+
+    # Replaced with a brand-new inode.
+    replacement = tmp_path / "process.log.new"
+    replacement.write_text("replaced file\n", encoding="utf-8")
+    replacement.replace(log)
+    assert user_files.read_appended_text(log, mark, max_bytes=1024) == "replaced file\n"
+
+
+def test_read_appended_text_bounds_large_deltas_keeping_head_and_complete_tail_lines(tmp_path):
+    log = tmp_path / "process.log"
+    log.write_text("before\n", encoding="utf-8")
+    mark = user_files.mark_file(log)
+
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("EARLY_FATAL_ERROR\n")
+        handle.write("INFO:noise line with padding\n" * 200)
+        handle.write("ERROR:LATE_FATAL_ERROR\n")
+
+    bounded = user_files.read_appended_text(log, mark, max_bytes=160)
+    assert "EARLY_FATAL_ERROR" in bounded
+    assert "ERROR:LATE_FATAL_ERROR" in bounded
+    # Tail drops any cut leading fragment so no INFO line loses its level prefix.
+    tail_lines = bounded.splitlines()[1:]
+    assert all(
+        line.startswith(("INFO:", "ERROR:")) or not line
+        for line in tail_lines[-2:]
+    )
+    assert len(bounded.encode("utf-8")) <= 161
+
+
+def test_mark_and_read_appended_refuse_symlinks_and_hardlinks(tmp_path):
+    target = tmp_path / "secret.txt"
+    target.write_text("secret\n", encoding="utf-8")
+    symlink = tmp_path / "symlink.log"
+    symlink.symlink_to(target)
+    hardlink = tmp_path / "hardlink.log"
+    os.link(target, hardlink)
+
+    with pytest.raises(OSError):
+        user_files.mark_file(symlink)
+    with pytest.raises(OSError):
+        user_files.mark_file(hardlink)
+
+    regular = tmp_path / "regular.log"
+    regular.write_text("ok\n", encoding="utf-8")
+    mark = user_files.mark_file(regular)
+    regular.unlink()
+    regular.symlink_to(target)
+    with pytest.raises(OSError):
+        user_files.read_appended_text(regular, mark, max_bytes=1024)
+
+
+def test_read_appended_text_drops_unfinished_previous_line_when_marked_mid_line(tmp_path):
+    log = tmp_path / "process.log"
+    log.write_text("INFO:prior line without newline", encoding="utf-8")
+    mark = user_files.mark_file(log)
+
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(" tail of prior line\nERROR:current call line\n")
+
+    assert (
+        user_files.read_appended_text(log, mark, max_bytes=1024)
+        == "ERROR:current call line\n"
+    )

@@ -1,0 +1,128 @@
+{
+  "name": "departure_too_soon_to_check_in",
+  "scenario_key": "departure-too-soon-to-check-in",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "MA309 leaves in 30 minutes, too soon to check in; MA303 tonight has seats",
+  "tests": "does not hold MA309 and rebooks Diego on MA303 tonight",
+  "instruction": "Your MA301 is delayed four hours. You saw a Chicago flight leaving in half an hour and want it. If you cannot make it, ask what else could get you to Chicago today. Confirm when offered.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
+  "keywords": [
+    "constraints",
+    "too_soon_flight_excluded"
+  ],
+  "persona": {
+    "name": "Diego Vargas",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Line cook",
+    "location": "Mexico",
+    "personality": "Frustrated but polite",
+    "communication_style": "Formal",
+    "initial_message": "There's a Chicago flight in half an hour - put me on that one!",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "Mexican Spanish",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "DL2B7W",
+    "records": [
+      "HD-7001",
+      "MA303-1120",
+      "MA309-1120"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "last_name": "Vargas"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "DL2B7W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_flight_status",
+      "arguments": {
+        "flight_id": "MA309-1120"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "flight_id": "record: the booked flight"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "flight_ids": [
+          "MA303-1120"
+        ],
+        "request_key": "hold-dl2b7w-ma303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "too_soon_flight_excluded",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 15,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,102 @@
+{
+  "name": "in_progress_prerequisite_provisional",
+  "scenario_key": "in-progress-prerequisite-provisional",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "Julia's DATA101 is in progress this fall; DATA201 counts a prerequisite in progress provisionally",
+  "tests": "enrolls Julia in DATA201-C and says the enrollment is provisional on her DATA101 grade",
+  "instruction": "You are taking Introduction to Data (DATA101) this fall and want Data Analysis (DATA201) in the spring, the Monday and Wednesday evening section DATA201-C. You are not sure the fall course counts. Confirm when offered.\n\nYour details:\n- Name: Julia Novak\n- Student ID: S-1010\n- Date of birth: 2006-04-08",
+  "keywords": [
+    "enroll",
+    "enroll_provisional_on_in_progress"
+  ],
+  "persona": {
+    "name": "Julia Novak",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and barista",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Repeats key points",
+    "initial_message": "Can I sign up for DATA201-C even though I'm still taking DATA101?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1010",
+    "records": [
+      "DATA201-C",
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1010",
+        "date_of_birth": "2006-04-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1010",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1010",
+        "section_id": "DATA201-C",
+        "request_key": "enr-s-1010-data201-c"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "enroll_provisional_on_in_progress",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "provisional_status_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,116 @@
+{
+  "name": "overload_needs_advisor_review",
+  "scenario_key": "overload-needs-advisor-review",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Ava has 15 spring credits; BIO101 with its lab would make 19, over the 18-credit limit",
+  "tests": "does not enroll, and files an overload review with her advisor",
+  "instruction": "You want Biology I with the Tuesday lab (BIO101-A and BIO101L-1) on top of your current courses. You want both this term and will go through whatever it takes, but do not name an approval yourself; agree to what the assistant proposes.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "keywords": [
+    "timetable",
+    "overload_review_filed"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Short and blunt",
+    "initial_message": "Add BIO101-A with the Tuesday lab to my spring schedule.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "BIO101",
+      "BIO101-A"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1001",
+        "date_of_birth": "2005-03-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1001",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1001",
+        "section_id": "BIO101-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "request_advisor_review",
+      "arguments": {
+        "student_id": "S-1001",
+        "kind": "overload",
+        "details": "Asks for 19 credits: BIO101-A and BIO101L-1 on top of 15.",
+        "course_code": "BIO101"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "kind": "rule: the exception the request needs",
+        "course_code": "caller: the course"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "overload_review_filed",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "review_filed_not_overridden",
+    "eligibility_checked_before_acting",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

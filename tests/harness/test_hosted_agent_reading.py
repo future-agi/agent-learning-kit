@@ -21,6 +21,7 @@ def _contract() -> str:
 
 @pytest.fixture
 def reading(monkeypatch, tmp_path):
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     calls: list[list[str]] = []
     monkeypatch.setattr(
         hosted_authoring_entrypoint, "configure_authoring_credentials", lambda: {}
@@ -142,3 +143,21 @@ def test_a_failed_reading_removes_an_earlier_document(monkeypatch, reading, tmp_
     hosted_agent_reading.main(["--source", str(tmp_path), "--output", str(output)])
 
     assert not (output / "agent.json").exists()
+
+
+def test_reading_marks_controller_process_before_running_understand(
+    monkeypatch, reading, tmp_path
+):
+    import os
+
+    _, output = reading
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        cli,
+        "main",
+        lambda argv: seen.append("ALK_RUNTIME_CONFIGURATION_NAMES" in os.environ) or 1,
+    )
+
+    hosted_agent_reading.main(["--source", str(tmp_path), "--output", str(output)])
+
+    assert seen == [True]

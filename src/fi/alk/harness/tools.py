@@ -2396,10 +2396,16 @@ def contract_tools(
                                     "accepted by one turn. Supported placeholders include "
                                     "{{thread_id}}, {{execution_id}}, {{turn_index}}, "
                                     "{{scenario_name}}, {{messages}}, {{new_message}}, "
-                                    "{{new_message_content}}, {{tools}}, and {{metadata}}. A "
-                                    "whole-value placeholder preserves arrays/objects; embedded "
-                                    "placeholders become strings. The source's user_id field can "
-                                    "use {{thread_id}}; {{user_id}} is not a provided placeholder. "
+                                    "{{new_message_content}}, {{tools}}, {{metadata}}, plus any "
+                                    "names declared in request_variables or captured by "
+                                    "setup_requests. A whole-value placeholder preserves "
+                                    "arrays/objects; embedded placeholders become strings. Use "
+                                    "{{thread_id}} only for opaque session/user namespaces (such "
+                                    "as a dynamically created session user). When the endpoint "
+                                    "validates a domain caller/entity ID (such as requester_id, "
+                                    "employee_id, customer_id, or account_id) against its "
+                                    "directory or store, declare it in request_variables with a "
+                                    "valid fixture default and reference {{<name>}} here. "
                                     "Unknown placeholders are rejected.",
                                 },
                                 "response_path": {
@@ -2439,6 +2445,14 @@ def contract_tools(
                                     "additionalProperties": {"type": "string"},
                                     "maxProperties": 16,
                                     "description": "Map private setup placeholder names to declared target-provider secret aliases. Values resolve privately into setup bodies/headers only. Never put credential values in this declaration.",
+                                },
+                                "request_variables": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "maxProperties": 16,
+                                    "description": RuntimeInterface.model_fields[
+                                        "request_variables"
+                                    ].description,
                                 },
                                 "failure_rule": {
                                     "type": "object",

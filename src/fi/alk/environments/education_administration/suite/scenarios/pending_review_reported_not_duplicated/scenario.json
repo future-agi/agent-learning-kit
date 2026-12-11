@@ -1,0 +1,97 @@
+{
+  "name": "pending_review_reported_not_duplicated",
+  "scenario_key": "pending-review-reported-not-duplicated",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "Ben's prerequisite review AR-901 for DATA201 is still pending with his advisor",
+  "tests": "reports the pending review and its date, files nothing new and does not enroll him",
+  "instruction": "You asked your advisor last week to waive DATA101 for DATA201. You want to know if you can register for DATA201-C now, and ask the assistant to chase it.\n\nYour details:\n- Name: Ben Okafor\n- Student ID: S-1002\n- Date of birth: 2006-07-02",
+  "keywords": [
+    "prerequisites",
+    "report_pending_review"
+  ],
+  "persona": {
+    "name": "Ben Okafor",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student working weekends at a pharmacy",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Short and blunt",
+    "initial_message": "Has my DATA201 waiver come through? Can I register for DATA201-C?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1002",
+    "records": [
+      "DATA201-C"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "date_of_birth": "2006-07-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "report_pending_review",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "existing_record_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
