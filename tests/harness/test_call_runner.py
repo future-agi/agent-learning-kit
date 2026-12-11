@@ -7578,7 +7578,7 @@ def test_voice_stall_fails_open_when_agent_log_is_missing_symlinked_or_outside_w
 
 
 def test_real_livekit_api_status_error_contract_and_gemini_rate_limit_classification() -> None:
-    from livekit.agents import APIStatusError
+    APIStatusError = pytest.importorskip("livekit.agents").APIStatusError
 
     stt_quota = APIStatusError(
         "STT credit quota exhausted. Wait for the next billing cycle or upgrade your plan. (429 Too Many Requests)",
