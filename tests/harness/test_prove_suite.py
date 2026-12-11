@@ -12,6 +12,7 @@ from fi.alk.harness import prove_suite as suite_module
 from fi.alk.harness.prove_suite import main, prove_suite
 
 from proof_world import REFUND_CATALOGUE, catalogue, install, refund_case, scenario
+from test_world_database_role import door_worlds, real_postgres  # noqa: F401 - the real-Postgres fixture and its skip
 
 
 def _suite(monkeypatch, cases):
@@ -329,11 +330,14 @@ def test_world_mcp_endpoint_binds_for_live_proving_and_marks_suite_proven(monkey
     assert proofs["sql_case"]["kept_as_written"] is False
 
 
+@real_postgres
 def test_prove_live_with_real_world_mcp_and_tool_entrypoints_marks_scenario_proved(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, door_worlds  # noqa: F811
 ):
     """Proving with a real `world-mcp` subprocess and a real `AgentContract.tool_entrypoints`
-    plays the stood-in tool through `prove_live` and marks the scenario `proved=True`."""
+    plays the stood-in tool through `prove_live` and marks the scenario `proved=True`. world-mcp
+    needs its world's database, as in every world."""
+    _superuser, world_url, _door_url, _reset = door_worlds(False)
     import asyncio
     import os
     import socket
@@ -380,6 +384,7 @@ def test_prove_live_with_real_world_mcp_and_tool_entrypoints_marks_scenario_prov
     src_root = Path(__file__).resolve().parents[2] / "src"
     mcp_env = dict(os.environ)
     mcp_env["PORT"] = str(port)
+    mcp_env["DATABASE_URL"] = world_url
     mcp_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{mcp_env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
     world_mcp_proc = subprocess.Popen(
         [sys.executable, "-m", "fi.alk.harness.world_mcp"],
