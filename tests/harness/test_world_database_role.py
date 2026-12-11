@@ -77,8 +77,10 @@ def test_a_world_s_database_opens_only_after_its_own_role_is_the_only_one_let_in
         role=role,
     )
 
+    # The reset clears memberships the harness did not grant before it clones (`_NORMALISE_MEMBERSHIPS`).
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "w3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w3" TEMPLATE "baseline_t" ALLOW_CONNECTIONS false',
         'REVOKE ALL ON DATABASE "w3" FROM PUBLIC',
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'alk_w3') THEN "
@@ -121,8 +123,10 @@ def test_with_one_fixed_user_a_world_s_database_resets_as_before():
         process_name="db",
     )
 
+    # The reset clears memberships the harness did not grant before it clones (`_NORMALISE_MEMBERSHIPS`).
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "baseline_t"',
     ]
 
@@ -2825,7 +2829,8 @@ def test_seeds_a_superuser_load_took_still_build_as_the_restricted_login(tmp_pat
 @pytest.mark.parametrize(
     ("seed", "said"),
     (
-        ("CREATE ROLE anon NOLOGIN;\n", "Roles are the harness's own"),
+        # A seed may now create NOLOGIN roles (the CREATEROLE migrator); one that can log in is still refused.
+        ("CREATE ROLE anon LOGIN;\n", "anon"),
         ("COPY public.items FROM '/etc/hostname';\n", "COPY ... FROM STDIN"),
         ("SELECT 1;\n\\! touch {marker}\n", "line 2: \\! is a psql command, not SQL"),
     ),
