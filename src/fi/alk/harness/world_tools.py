@@ -22,8 +22,8 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Sequence
-from contextlib import AsyncExitStack
+from collections.abc import Iterator, Sequence
+from contextlib import AsyncExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import CodeType
@@ -313,10 +313,14 @@ class WorldTools:
         *,
         binding: Any = None,
         attached: AttachedServers | None = None,
+        records_url: str | None = None,
     ) -> None:
         self.handlers = handlers
         self.environment_tools = list(environment_tools)
         self.database_url = database_url
+        # Beside a world's door the two roles are apart, as in the door itself: a call's rows are written with
+        # the world's own role (`records_url`), its line in the call log with `database_url`, the door's.
+        self.records_url = records_url
         self.binding = binding
         self.attached = attached
 
@@ -368,7 +372,7 @@ class WorldTools:
         try:
             with (
                 psycopg.connect(
-                    self.database_url,
+                    self.records_url or self.database_url,
                     options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
                 ) as connection,
                 connection.transaction(),
@@ -402,14 +406,15 @@ class WorldTools:
                         operation.keep_writes for operation in outcome.operations
                     ):
                         raise psycopg.Rollback(effect)
-                self._trace(
-                    connection,
-                    outcome,
-                    agent_tool,
-                    arguments,
-                    provider_call_id,
-                    tool_call_id,
-                )
+                with self._log(connection) as log:
+                    self._trace(
+                        log,
+                        outcome,
+                        agent_tool,
+                        arguments,
+                        provider_call_id,
+                        tool_call_id,
+                    )
                 if remembered:
                     connection.execute(
                         "INSERT INTO _alk_tool_responses "
@@ -494,6 +499,17 @@ class WorldTools:
                 if getattr(tool, "name", None) == tool_name:
                     return bool(getattr(tool, "mutates_state", True))
         return True
+
+    @contextmanager
+    def _log(self, connection: psycopg.Connection) -> Iterator[psycopg.Connection]:
+        """The connection a call's line in the call log is written on: the call's own, so both commit together, or
+        one of the log's role when the call's rows are written with another (`records_url`). That line is then
+        written just before the call's rows commit, so rows the world keeps still always have their record."""
+        if not self.records_url:
+            yield connection
+            return
+        with psycopg.connect(self.database_url, autocommit=True) as log:
+            yield log
 
     def _trace(
         self,

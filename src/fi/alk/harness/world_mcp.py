@@ -12,6 +12,9 @@ It runs from the bundle's tool-server directory (`tools.json`, `servers.json`, `
 carry state into the next scenario.
 
     PORT=8090 DATABASE_URL=postgresql://... python -m fi.alk.harness.world_mcp
+
+Beside a world's door it takes the door's two addresses: `DATABASE_URL` is the door's role, which alone may write
+the call log, and `WORLD_RECORDS_DATABASE_URL` the world's own, which each call's rows are written with.
 """
 
 from __future__ import annotations
@@ -127,6 +130,7 @@ def main() -> None:
         attached=attach_servers(
             load_servers(here), os.environ.get("WORLD_READER_DATABASE_URL"), cwd=here
         ),
+        records_url=os.environ.get("WORLD_RECORDS_DATABASE_URL") or None,
     )
     uvicorn.run(
         build_app(world),

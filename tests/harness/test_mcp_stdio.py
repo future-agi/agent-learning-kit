@@ -2866,6 +2866,11 @@ def test_run_launch_swaps_an_npx_server_whose_tools_the_contract_bound_to_a_test
     assert slack["env"][WORLD_MCP_URL_ENV] == "http://127.0.0.1:8090"
     assert STDIO_PLAN_ENV not in launched["env"]
     assert world_side == {"slack_post_message"}
+    # Beside the door, world-mcp logs with the door's role and writes a call's rows with the world's own.
+    world_mcp = next(p for p in bundle.processes if p.name == "world-mcp")
+    assert world_mcp.user.value == "svc-door"
+    assert world_mcp.environment["DATABASE_URL"] == "{{WORLD_DOOR_DATABASE_URL}}"
+    assert world_mcp.environment["WORLD_RECORDS_DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
 
 
 def test_run_launch_swaps_an_npx_server_none_of_whose_tools_the_contract_names(tmp_path: Path) -> None:
@@ -2966,7 +2971,10 @@ def test_recorded_contract_shapes_swap_the_npx_server(tmp_path: Path, shape: str
     assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {"chat": {tool: tool for tool in stood_in}}
     assert control.environment[WORLD_MCP_URL_ENV]
     assert "world-mcp" in control.depends_on
-    assert any(p.name == "world-mcp" for p in plan.processes)
+    # No door in this plan, so the world's own role still has the call log.
+    world_mcp = next(p for p in plan.processes if p.name == "world-mcp")
+    assert world_mcp.user.value == "svc-tools"
+    assert "WORLD_RECORDS_DATABASE_URL" not in world_mcp.environment
 
 
 @pytest.mark.parametrize("shape", ["mcp_tools_bound_to_test_fake.json", "mcp_tools_dropped.json"])
@@ -2984,3 +2992,134 @@ def test_recorded_contract_shapes_leave_a_server_the_sandbox_can_start(
 ) -> None:
     before, plan = _plan_for_contract_shape(tmp_path, shape, server)
     assert plan == before
+
+
+# --- world-mcp beside a world's door, on the roles the runtime makes (a real Postgres) ------------------------------
+
+from test_world_database_role import door_worlds, real_postgres  # noqa: E402, F401 - the fixture and its skip
+
+_RIDER_HANDLER = (
+    "def handle(arguments, db):\n"
+    "    db.execute('INSERT INTO riders (name) VALUES (?)', (arguments['name'],))\n"
+    "    return {\n"
+    "        'riders': [row['name'] for row in db.query('SELECT name FROM riders ORDER BY id')],\n"
+    "        'as': db.one('SELECT current_user AS role')['role'],\n"
+    "    }\n"
+)
+_LOG_READER_HANDLER = "def handle(arguments, db):\n    return db.query('SELECT name FROM _alk_tool_trace')\n"
+
+
+def _logged(superuser: str) -> list[tuple[str, bool]]:
+    import psycopg
+
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        return connection.execute("SELECT name, ok FROM _alk_tool_trace ORDER BY id").fetchall()
+
+
+@real_postgres
+def test_a_stand_in_call_beside_a_door_returns_the_worlds_rows_and_is_logged(door_worlds, tmp_path: Path) -> None:  # noqa: F811
+    """The whole path a run takes for a stood-in tool: the agent's MCP client starts the stand-in from the rewritten
+    `.mcp.json`, the stand-in calls the real `world-mcp` process, and that runs the handler on a world whose call
+    log only the door's role may write. The call answers with the world's rows, written as the world's own role,
+    and leaves its line in the log; a handler still can't read the log."""
+    import urllib.request
+
+    import psycopg
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    superuser, world_url, door_url, _reset = door_worlds(True)
+    tool_server = tmp_path / "tool-server"
+    (tool_server / "handlers").mkdir(parents=True)
+    (tool_server / "handlers" / "add_rider.py").write_text(_RIDER_HANDLER, encoding="utf-8")
+    (tool_server / "handlers" / "read_log.py").write_text(_LOG_READER_HANDLER, encoding="utf-8")
+    (tool_server / "tools.json").write_text(
+        json.dumps(
+            [
+                {"name": name, "description": name, "mutates_state": True, "parameters": {"type": "object"}}
+                for name in ("add_rider", "read_log")
+            ]
+        ),
+        encoding="utf-8",
+    )
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    served = subprocess.Popen(
+        [sys.executable, "-m", "fi.alk.harness.world_mcp"],
+        cwd=tool_server,
+        # What `with_stdio_mcp` gives world-mcp beside a door: the door's role, and the world's own for the rows.
+        env={
+            **os.environ,
+            "PORT": str(port),
+            "PYTHONPATH": str(source_root),
+            "DATABASE_URL": door_url,
+            "WORLD_RECORDS_DATABASE_URL": world_url,
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while True:
+            assert served.poll() is None, served.communicate(timeout=2)
+            try:
+                with urllib.request.urlopen(f"{url}/healthz", timeout=1):
+                    break
+            except OSError:
+                assert time.monotonic() < deadline, "world-mcp did not start"
+                time.sleep(0.1)
+        slack = rewrite_config(
+            {"mcpServers": _EXACT_SLACK},
+            {"slack": {"add_rider": "add_rider", "read_log": "read_log"}},
+            interpreter=sys.executable,
+            stand_in=str(STAND_IN),
+            world_url=url,
+        )["mcpServers"]["slack"]
+
+        async def calls() -> tuple[Any, Any]:
+            server = StdioServerParameters(command=slack["command"], args=slack["args"], env=slack["env"])
+            async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
+                await session.initialize()
+                return (
+                    await session.call_tool("add_rider", {"name": "ana"}),
+                    await session.call_tool("read_log", {}),
+                )
+
+        added, read_log = asyncio.run(calls())
+    finally:
+        served.terminate()
+        served.wait(timeout=10)
+    assert added.isError is False
+    world_role = psycopg.conninfo.conninfo_to_dict(world_url)["user"]
+    assert json.loads(added.content[0].text) == {"riders": ["ana"], "as": world_role}
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        assert connection.execute("SELECT name FROM riders").fetchall() == [("ana",)]
+    assert read_log.isError is True
+    assert "permission denied" in read_log.content[0].text
+    assert _logged(superuser) == [("add_rider", True), ("read_log", False)]
+
+
+@real_postgres
+def test_world_mcp_given_only_the_worlds_own_role_beside_a_door_can_log_nothing(door_worlds) -> None:  # noqa: F811
+    """Why world-mcp takes the door's role beside a door: with the world's own role alone its call can't write the
+    log, so the whole call is undone and the agent is answered with the fault."""
+    import psycopg
+
+    from fi.alk.harness.releases import ToolDefinition
+    from fi.alk.harness.world_tools import WorldTools
+
+    superuser, world_url, door_url, _reset = door_worlds(True)
+    tool = ToolDefinition(name="add_rider", description="add", mutates_state=True, parameters={"type": "object"})
+    handlers = {"add_rider": (_RIDER_HANDLER, compile(_RIDER_HANDLER, "<handler:add_rider>", "exec"))}
+
+    alone = WorldTools(handlers, [tool], world_url).call("add_rider", {"name": "ana"})
+    assert alone.status == "fault"
+    assert "_alk_tool_trace" in alone.error
+    assert _logged(superuser) == []
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        assert connection.execute("SELECT count(*) FROM riders").fetchone() == (0,)
+
+    both = WorldTools(handlers, [tool], door_url, records_url=world_url).call("add_rider", {"name": "ana"})
+    assert both.status == "ok"
+    assert _logged(superuser) == [("add_rider", True)]

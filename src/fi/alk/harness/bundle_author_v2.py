@@ -5286,6 +5286,18 @@ def with_stdio_mcp(
     readiness = list(plan.readiness)
     if WORLD_MCP not in names:
         has_db = "world-db" in names
+        # Beside a door only the door's role may write the call log (`DOOR_TABLE_RIGHTS`), so world-mcp, which
+        # logs every call it serves, runs there as the door does: the door's role for the log, the world's own
+        # for a call's rows. Without a door the world's own role still has the log.
+        beside_door = WORLD_DOOR_PROCESS in names
+        database = (
+            {
+                "DATABASE_URL": "{{WORLD_DOOR_DATABASE_URL}}",
+                "WORLD_RECORDS_DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+            }
+            if beside_door
+            else {"DATABASE_URL": "{{WORLD_DATABASE_URL}}"}
+        )
         processes.append(
             SourceProcess(
                 name=WORLD_MCP,
@@ -5294,14 +5306,10 @@ def with_stdio_mcp(
                 run_command=[HARNESS_PYTHON, "-m", "fi.alk.harness.world_mcp"],
                 environment={
                     "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
-                    **(
-                        {"DATABASE_URL": "{{WORLD_DATABASE_URL}}"}
-                        if has_db
-                        else {}
-                    ),
+                    **(database if has_db else {}),
                 },
                 started_check=StartedCheck(port=True, timeout_seconds=180),
-                user=ProcessUser.SVC_TOOLS,
+                user=ProcessUser.SVC_DOOR if beside_door else ProcessUser.SVC_TOOLS,
                 depends_on=["world-db"] if has_db else [],
             )
         )
