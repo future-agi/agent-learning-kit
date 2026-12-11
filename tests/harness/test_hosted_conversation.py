@@ -805,7 +805,7 @@ def test_answer_does_not_acknowledge_queued_followup(tmp_path, monkeypatch):
     assert client.events[-1]["acknowledge_through"] == 4
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 413, 422])
 def test_definite_conversation_errors_do_not_retry(status, monkeypatch):
     from types import SimpleNamespace
     from fi.alk.harness.hosted_conversation import ConversationTransportError
