@@ -943,8 +943,13 @@ one.
 **Hand every new scenario to `scenario_writer` sub-agents, even when the suite is one scenario.** You plan,
 brief and save; the writers write, all of them at the same time, so the suite is written as fast as it can be.
 
-- **Fewer than ten left to write:** brief one writer with all of them, directly. No deal.
-- **Ten or more left to write:** declare the grid with `aim_for`, then call `suite_progress` with `deal: true`.
+- **You choose how many writers a round has.** Enough that each writer has a few cases and the whole round is
+  written at the same time: one or two cases are one writer; around ten are at least three writers; a large
+  suite takes as many as a round allows (`suite_progress` holds the number to its ceiling). Each writer reads
+  the world once, so never give a writer a single case when the suite has many.
+- **One or two left to write:** brief one writer with them, directly. No deal.
+- **More left to write:** declare the grid with `aim_for`, then call `suite_progress` with `writers` set to
+  the number you chose.
   It deals everything still to write in one round: one deal per writer, each the writer's own share of your
   grid's cells. While the suite holds no scenario yet, one writer goes first, alone (below). Then brief one
   `scenario_writer` per deal, ALL of them in ONE message so they run in parallel, each

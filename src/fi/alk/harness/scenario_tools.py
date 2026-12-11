@@ -6655,7 +6655,9 @@ def scenario_tools(
             if deal_above() >= DEAL_ABOVE_OFF
             else "\n\n"
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
-            f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
+            f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Pass "
+            "`writers` with the number of writers you choose for the round instead: everything left is dealt across "
+            f"that many (never more than {MOST_WORKERS_AT_ONCE}), whatever the size of the suite. Brief one "
             "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
             "comes with them, never the cases already written. A writer submits under its deal and is stopped when "
             "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
@@ -6667,10 +6669,17 @@ def scenario_tools(
             "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
             "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
-        schema({"names": bool, "deal": bool, "end_round": bool}, []),
+        schema({"names": bool, "deal": bool, "end_round": bool, "writers": int}, []),
     )
     async def suite_progress(args: dict[str, Any]) -> dict[str, Any]:
         design = {"axes": target.get("axes") or {}}
+        # How many writers the builder chose for this round; naming a number deals the round.
+        try:
+            chosen = max(0, int(args.get("writers") or 0))
+        except (TypeError, ValueError):
+            chosen = 0
+        if chosen:
+            args = {**args, "deal": True}
         from .proofs import proof_counts
 
         counts = proof_counts(
@@ -6691,12 +6700,17 @@ def scenario_tools(
             lines.append(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
-        if args.get("deal") is True and cap() - len(kept) <= deal_above():
-            # Parallel writers are dealt only above the threshold; below it one writer takes what is left.
+        if (
+            args.get("deal") is True
+            and cap() - len(kept) <= deal_above()
+            and (not chosen or deal_above() >= DEAL_ABOVE_OFF)
+        ):
+            # Without a number of writers, a round is dealt only above the threshold; a deployment can switch it off.
             return _err(
                 "\n".join(lines)
                 + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; brief "
                 "one scenario_writer with all of them."
+                + ("" if deal_above() >= DEAL_ABOVE_OFF else " To deal them, pass `writers` with how many.")
             )
         if args.get("deal") is not None:
             # An explicit choice for the build: false writes it without rounds, true deals again.
@@ -6717,11 +6731,16 @@ def scenario_tools(
             for one in deals.values():
                 one["open"] = False
             axes = list(_dealt_axes(target["axes"]))
+            left = cap() - len(kept)
+            # The builder's number of writers, held only to the ceiling, shares out everything left; with none
+            # named, each writer takes the default share.
+            at_once = min(chosen, MOST_WORKERS_AT_ONCE) if chosen else MOST_WORKERS_AT_ONCE
             shares = deal_cells(
                 target["axes"],
                 kept,
-                cap() - len(kept),
-                writers_at_once=MOST_WORKERS_AT_ONCE,
+                left,
+                writers_at_once=at_once,
+                per_writer=-(-left // min(at_once, left)) if chosen and left > 0 else 0,
             )
             if not shares:
                 return _ok(
