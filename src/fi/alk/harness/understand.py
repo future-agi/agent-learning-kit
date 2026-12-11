@@ -155,6 +155,39 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     }
 
 
+def job_requires_tool_entrypoints(
+    job: Any,
+    source_root: Path | None,
+    *,
+    interactive: bool = False,
+) -> bool:
+    """Whether a job's builder or reading stage requires tool_entrypoints for declared tools.
+
+    Shares ``reading_settings`` and ``requires_tool_entrypoints`` with ``submit_contract`` so
+    ``declare_tool`` and the contract save gate cannot drift. Never fetches a provider profile.
+    """
+    from .job import SourceKind
+    from .tools import requires_tool_entrypoints
+
+    settings = reading_settings(job, interactive=interactive)
+    metadata = getattr(job, "metadata", None) if job is not None else None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    source = getattr(job, "source", None) if job is not None else None
+    is_provider_source = getattr(source, "kind", None) is SourceKind.PROVIDER
+    raw_kind = str(metadata.get("source_kind") or "repo")
+    source_kind = (
+        "provider"
+        if is_provider_source
+        else (raw_kind if raw_kind in {"repo", "spec"} else "repo")
+    )
+    return requires_tool_entrypoints(
+        require_setup_contract=bool(settings["require_setup_contract"])
+        and source_kind == "repo",
+        provider_owned_tools=bool(settings["provider_owned_tools"]),
+        source_root=source_root if source_kind == "repo" else None,
+    )
+
+
 def open_stage(
     source: AgentSource,
     *,

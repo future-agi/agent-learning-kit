@@ -3419,6 +3419,236 @@ def test_probe_http_reports_not_ready_when_nothing_listens() -> None:
     )
 
 
+def test_probe_http_without_path_falls_back_to_tcp_for_post_only_server() -> None:
+    """An HTTP server with no GET readiness path (e.g. a POST-only chat server returning 501
+    on GET) cannot pass GET /health, so path=None/'' falls back to TCP listen readiness while
+    an explicit path (including '/') continues to require an HTTP 2xx/3xx response."""
+    import http.server
+    import threading
+
+    class PostOnlyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - stdlib method name
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"reply":"ok"}')
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("localhost", 0), PostOnlyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="/health",
+            )
+            is False
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="/",
+            )
+            is False
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="",
+            )
+            is True
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+def test_probe_http_without_path_reports_not_ready_when_nothing_listens() -> None:
+    assert (
+        pr.default_capability_prober(
+            protocol=CapabilityProtocol.HTTP, host="localhost", port=1, path=None
+        )
+        is False
+    )
+
+
+def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    serving = tmp_path / "serving"
+    script = (
+        "import http.server, sys, time\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n"
+        "print(server.server_address[1], flush=True)\n"
+        "release, serving = sys.argv[1], sys.argv[2]\n"
+        "deadline = time.monotonic() + 10\n"
+        "while time.monotonic() < deadline:\n"
+        "    try:\n"
+        "        open(release).close()\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.05)\n"
+        "open(serving, 'w').close()\n"
+        "server.serve_forever()\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(release), str(serving)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        port = int(process.stdout.readline())
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert not serving.exists()
+        release.touch()
+        deadline = time.monotonic() + 10
+        while not serving.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert serving.exists()
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path="/health",
+            )
+            is True
+        )
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(
+    tmp_path: Path,
+) -> None:
+    """End-to-end regression for TH-14692: a real POST-only HTTP server that answers 501 to
+    GET /health must pass readiness and healthy() when its readiness probe has path=None."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "server.py").write_text(
+        "import http.server, os\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_POST(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(b'{\"reply\":\"ok\"}')\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()\n",
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    work_dir = tmp_path / "work"
+    manifest = EnvironmentBundleV2.model_validate(
+        {
+            "schema_version": "futureagi.environment-bundle.v2",
+            "digest": "sha256:" + "a" * 64,
+            "name": "post-only-agent",
+            "runtime": {
+                "kind": "process",
+                "control_service": "agent",
+                "evidence_seam": "tool_trace",
+            },
+            "processes": [
+                {
+                    "name": "agent",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "run_command": [sys.executable, "server.py"],
+                    "environment": {"PORT": "{{PORT_agent}}"},
+                    "user": "svc-agent",
+                }
+            ],
+            "capabilities": {
+                "target_http": {
+                    "protocol": "http",
+                    "service": "agent",
+                    "container_port": 8080,
+                    "configuration_name": "TARGET_HTTP_URL",
+                }
+            },
+            "readiness": [
+                {
+                    "capability": "target_http",
+                    "path": None,
+                    "timeout_seconds": 10.0,
+                    "interval_seconds": 0.05,
+                }
+            ],
+            "provenance": {
+                "source_kind": "repository",
+                "repository": "example/post-only-agent",
+                "source_digest": "b" * 64,
+            },
+        }
+    )
+    provider = pr.ProcessRuntimeProvider(
+        secrets_path=tmp_path / "secrets.json",
+        user_resolver=lambda _: None,
+        cpu_observer=lambda: 64,
+        mem_observer=lambda: 64,
+    )
+
+    async def exercise() -> None:
+        try:
+            runtimes = await provider.provision(
+                manifest,
+                source=source,
+                bundle_dir=bundle_dir,
+                work_directory=work_dir,
+                instances=1,
+                require_declared_user=False,
+            )
+            assert len(runtimes) == 1
+            assert await provider.healthy(runtimes[0], work_directory=work_dir) is True
+        finally:
+            await provider.close(work_directory=work_dir)
+
+    asyncio.run(exercise())
+
+
 # =================================================================================================
 # Phase 6: seed application, baseline freeze, world clone, reset, conformance gate, provision/close
 # =================================================================================================
@@ -12219,6 +12449,24 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
     assert asyncio.run(provider.clone_world_database(runtime, "lane0")) is None
     assert statements == []
+
+
+def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
+    assert provider.can_snapshot_world_database(runtime) is True
+    # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
+    provider._context.require_declared_user = True
+    assert provider.can_snapshot_world_database(runtime) is True
+
+    for strategies, shared in (
+        ([pr.BaselineStrategy.DATADIR_COPY], True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE] * 2, True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE], False),
+    ):
+        other_provider, other_runtime, _ = _clone_provider(strategies, shared=shared)
+        assert other_provider.can_snapshot_world_database(other_runtime) is False
+
+
 def test_build_failure_retains_redacted_output_and_late_error(tmp_path: Path) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     retained = []

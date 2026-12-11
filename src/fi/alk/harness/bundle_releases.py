@@ -167,6 +167,7 @@ class _Trial:
         *,
         checked: Any = None,
         door: Callable[[list[Any]], Any] | None = None,
+        user_built: bool = False,
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
@@ -177,6 +178,9 @@ class _Trial:
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
         self.door = chat_door(world, None, {}, self.faults) if door is None else door(self.faults)
+        self.user_built = bool(user_built)
+        self.sub_goal_reasons: dict[str, str] | None = None
+        self.episode_log_snapshot: dict[str, Any] | None = None
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
         self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 
@@ -339,7 +343,20 @@ def _decision_parts(
     )
     if not decision.graded:
         # An ungraded trial carries no label, so none of its parts may be read as one either.
+        trial.sub_goal_reasons = None
         return decision, parts
+    # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
+    if trial.user_built and str(trial.provenance.get("split") or "") == TRAIN:
+        reasons: dict[str, str] = {}
+        for result in task_results(results):
+            if result.held is not False:
+                continue
+            raw_reason = (result.reason or "").strip()
+            if raw_reason:
+                reasons[result.name] = raw_reason
+        trial.sub_goal_reasons = reasons
+    else:
+        trial.sub_goal_reasons = None
     return replace(decision, sub_goals={result.name: result.held for result in task_results(results)}), parts
 
 
@@ -444,12 +461,15 @@ class BundleReleases(Served):
         judge: Judge = judge_sub_goal,
         joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
+        user_built: bool = False,
     ) -> None:
         self._judge = judge
         # As the hosted scheduler: judged sub-goals go to one judge together, which also reports a customer
         # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
         self._joint_judge = joint_judge
         self._customer = customer
+        # False for sealed/ready-made bundles; set by explicit user-built bundle callers/tests (hosted user-built uses LaneReleases).
+        self._user_built = bool(user_built)
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
         rosters = dict(rosters or {})
@@ -557,6 +577,7 @@ class BundleReleases(Served):
                     release.catalogue,
                     speech,
                     provenance={**release.identity, "task": task, "split": release.splits[task]},
+                    user_built=self._user_built,
                 ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,

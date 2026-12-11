@@ -1302,6 +1302,65 @@ def test_one_world_at_a_time_is_recorded_as_a_field_not_only_as_a_sentence(tmp_p
     assert any("one world at a time" in item for item in evidence.limitations)
 
 
+def test_write_runtime_evidence_records_stubbed_stdio_mcp_limitation(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import certification
+    from fi.alk.harness.mcp_stdio_plan import STDIO_VALIDATION_ENV
+
+    captured = {}
+
+    class Store:
+        def __init__(self, _job):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(fingerprint="sha256:" + "b" * 64, engine="none")
+
+        def read_world_ir(self):
+            return SimpleNamespace(fingerprint="sha256:" + "c" * 64)
+
+        def write_runtime_evidence(self, evidence):
+            captured["evidence"] = evidence
+
+        def write_tool_certification(self, _report):
+            pass
+
+        def write_action_certification(self, _report):
+            pass
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text("{}", encoding="utf-8")
+    manifest = SimpleNamespace(
+        provenance=SimpleNamespace(source_digest="a" * 64),
+        digest="sha256:" + "d" * 64,
+        processes=(
+            SimpleNamespace(name="agent", environment={STDIO_VALIDATION_ENV: "1"}),
+        ),
+    )
+
+    _write_runtime_evidence(
+        job=SimpleNamespace(),
+        authoring=authoring,
+        manifest=manifest,
+        count=1,
+        external_provider=False,
+        tool_report=SimpleNamespace(certified_or_runtime_only=1, total=1),
+        action_report=SimpleNamespace(passed=1, certified=1, executable=1, total=1),
+        reset_equivalence=CheckStatus.PASSED,
+        world_isolation=CheckStatus.NOT_APPLICABLE,
+        chat_ingress=CheckStatus.PASSED,
+    )
+
+    evidence = captured["evidence"]
+    assert (
+        "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
+        in evidence.limitations
+    )
+
+
 @pytest.mark.parametrize(
     "source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE]
 )
@@ -1771,9 +1830,18 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
 
 
 def _validate_with_stubs(
-    tmp_path, monkeypatch, *, runtime=None, certified=None, allow_db_clones=True, on_reset=None
+    tmp_path,
+    monkeypatch,
+    *,
+    runtime=None,
+    certified=None,
+    allow_db_clones=True,
+    on_reset=None,
+    modality="voice",
+    endpoints=None,
+    scenarios=None,
 ):
-    """validate_once over a generic voice contract with every collaborator stubbed; the clones made."""
+    """validate_once over a generic contract with every collaborator stubbed; the clones made."""
     from fi.alk.harness import (
         action_certification,
         authoring_runtime_validation,
@@ -1795,6 +1863,19 @@ def _validate_with_stubs(
     (authoring / "generic-harness").mkdir(parents=True)
     (authoring / "contract.json").write_text("{}")
     clones = []
+    runtime_endpoints = {} if endpoints is None else endpoints
+    scenario_list = (
+        scenarios
+        if scenarios is not None
+        else [
+            SimpleNamespace(
+                scenario_key=str(i),
+                setup=lambda world: None,
+                ready=lambda world: True,
+            )
+            for i in range(10)
+        ]
+    )
 
     class Provider:
         def __init__(self, **kwargs):
@@ -1803,7 +1884,7 @@ def _validate_with_stubs(
         async def provision(self, *args, work_directory, **kwargs):
             (work_directory / "artifacts").mkdir()
             (work_directory / "artifacts" / "build.json").write_text("{}")
-            return [SimpleNamespace(endpoints={}, world_index=0)]
+            return [SimpleNamespace(endpoints=runtime_endpoints, world_index=0)]
 
         async def clone_world_database(self, runtime, name):
             if not allow_db_clones:
@@ -1848,11 +1929,19 @@ def _validate_with_stubs(
         kwargs["output"].mkdir()
         (kwargs["output"] / "contract.json").write_text("{}")
         return SimpleNamespace(
+            digest="sha256:test",
             runtime=BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.HTTP_TOOL,
-            )
+            ),
         )
+
+    class _StubAgentContract:
+        @classmethod
+        def model_validate_json(cls, text):
+            return SimpleNamespace(
+                modality=modality, runtime=runtime, tool_names=lambda: [], tools=[]
+            )
 
     for module, name, value in (
         (authoring_runtime_validation, "_database_lanes", lambda: 3),
@@ -1870,7 +1959,7 @@ def _validate_with_stubs(
         (
             authoring_runtime_validation,
             "_setup_check_keys",
-            lambda *args: [str(i) for i in range(10)],
+            lambda *args: [str(i) for i in range(len(scenario_list))],
         ),
         (
             authoring_runtime_validation,
@@ -1881,15 +1970,7 @@ def _validate_with_stubs(
         (process_runtime, "ProcessRuntimeProvider", Provider),
         (hosted_entrypoint, "ProcessWorldFactory", Factory),
         (certification, "GenericHarnessArtifactStore", Store),
-        (
-            contract,
-            "AgentContract",
-            SimpleNamespace(
-                model_validate_json=lambda text: SimpleNamespace(
-                    modality="voice", runtime=runtime, tool_names=lambda: [], tools=[]
-                )
-            ),
-        ),
+        (contract, "AgentContract", _StubAgentContract),
         (
             tool_certification,
             "certify_tool_inventory",
@@ -1912,23 +1993,12 @@ def _validate_with_stubs(
         ),
         (source_data_invariants, "author_invariants", no_invariants),
         (source_data_invariants, "check_invariants", no_invariants),
-        (
-            scenario_source,
-            "load_scenarios",
-            lambda bundle: [
-                SimpleNamespace(
-                    scenario_key=str(i),
-                    setup=lambda world: None,
-                    ready=lambda world: True,
-                )
-                for i in range(10)
-            ],
-        ),
+        (scenario_source, "load_scenarios", lambda bundle: scenario_list),
     ):
         monkeypatch.setattr(module, name, value)
     job = SimpleNamespace(
         agent=SimpleNamespace(secret_refs={}),
-        scenario_count=10,
+        scenario_count=len(scenario_list),
         seed=0,
         runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
         metadata={"generic_harness_v1": True},
@@ -1936,7 +2006,7 @@ def _validate_with_stubs(
 
     assert (
         asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=original))
-        == 10
+        == len(scenario_list)
     )
     return clones
 
@@ -2018,6 +2088,212 @@ def test_in_place_setup_check_failure_logs_and_retries_with_full_restart(
     # First in-place setup reset raised, immediately retried with keep_processes=False.
     first_true = reset_calls.index(True)
     assert reset_calls[first_true + 1] is False
+
+
+def _chat_scenarios(count: int = 3, *, requires_tool_evidence: bool) -> list:
+    return [
+        SimpleNamespace(
+            scenario_key=f"s{i}",
+            scenario_id=f"id-{i}",
+            source_scenario_key=None,
+            requires_tool_evidence=requires_tool_evidence,
+            setup=lambda world: None,
+            ready=lambda world: True,
+        )
+        for i in range(count)
+    ]
+
+
+def _chat_ingress_error(message: str, *, phase: str = "runtime"):
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    return RuntimeValidationError(
+        phase,
+        message,
+        diagnostics=(
+            HarnessDiagnostic.create(
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="chat_readiness",
+                code="chat_ingress_failed",
+                message=message,
+            ),
+        ),
+    )
+
+
+def _validate_chat_with_stubs(
+    tmp_path,
+    monkeypatch,
+    *,
+    scenarios,
+    workflow_probe,
+    ingress_probe,
+    uncovered_tools,
+    on_reset,
+):
+    from fi.alk.harness import (
+        authoring_runtime_validation,
+        call_runner,
+        chat_call_runner,
+        chat_readiness,
+        tool_routing,
+    )
+
+    monkeypatch.setenv("ALK_VALIDATION_RESET_IN_PLACE", "1")
+    for module, name, value in (
+        (chat_readiness, "probe_chat_workflow", workflow_probe),
+        (chat_readiness, "probe_chat_ingress", ingress_probe),
+        (chat_call_runner, "_scenario_document", lambda bundle, key: {"scenario_key": key}),
+        (chat_call_runner, "_with_scenario_edits", lambda doc, metadata, key: doc),
+        (chat_call_runner, "_tools", lambda contract: ()),
+        (authoring_runtime_validation, "_representative_chat_candidates", lambda items, bundle: list(items)),
+        (authoring_runtime_validation, "_readiness_probe_timeout_and_headers", lambda *args: (1.0, None)),
+        (authoring_runtime_validation, "_generic_candidate_hash", lambda *args: "sha256:cand"),
+        (call_runner, "collect_file_tool_calls", lambda runtime: ()),
+        (tool_routing, "world_call_log", lambda runtime, since: ()),
+        (tool_routing, "record_tool_routing", lambda *args, **kwargs: None),
+        (tool_routing, "request_uncovered_tools", uncovered_tools),
+    ):
+        monkeypatch.setattr(module, name, value)
+
+    return _validate_with_stubs(
+        tmp_path,
+        monkeypatch,
+        modality="chat",
+        runtime=SimpleNamespace(
+            interface=SimpleNamespace(kind="http", include_tools=False),
+            source_subfolder=None,
+            workdir=None,
+        ),
+        endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:8000")},
+        scenarios=scenarios,
+        allow_db_clones=False,
+        on_reset=on_reset,
+    )
+
+
+@pytest.mark.parametrize("requires_tool_evidence", [True, False])
+def test_chat_probe_runs_against_a_restarted_agent_after_setup_check(
+    tmp_path, monkeypatch, requires_tool_evidence
+):
+    state: dict[str, object] = {"pool_dead": False, "events": []}
+
+    def on_reset(*args, keep_processes=False, **kwargs):
+        state["events"].append(("reset", bool(keep_processes)))
+        # In-place Postgres template reset terminates active backends under a live agent process.
+        state["pool_dead"] = bool(keep_processes)
+
+    async def agent_call(**kwargs):
+        state["events"].append(("probe", None))
+        if state["pool_dead"]:
+            raise _chat_ingress_error(
+                "AdminShutdown: terminating connection due to administrator command"
+            )
+
+    _validate_chat_with_stubs(
+        tmp_path,
+        monkeypatch,
+        scenarios=_chat_scenarios(requires_tool_evidence=requires_tool_evidence),
+        workflow_probe=agent_call,
+        ingress_probe=agent_call,
+        uncovered_tools=agent_call,
+        on_reset=on_reset,
+    )
+
+    events = state["events"]
+    first_probe_idx = next(i for i, (kind, _) in enumerate(events) if kind == "probe")
+    assert events[first_probe_idx - 1] == ("reset", False)
+    # Scenario setup walk after the chat probe still uses in-place resets for speed.
+    assert ("reset", True) in events[first_probe_idx + 1 :]
+
+
+def test_chat_workflow_probe_retry_restarts_the_agent_once_per_candidate(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+
+    state: dict[str, object] = {"pool_dead": False, "events": [], "probed": []}
+
+    def on_reset(*args, keep_processes=False, **kwargs):
+        state["events"].append(("reset", bool(keep_processes)))
+        state["pool_dead"] = bool(keep_processes)
+
+    async def workflow_probe(**kwargs):
+        key = kwargs["scenario"].scenario_key
+        state["probed"].append(key)
+        state["events"].append(("probe", key))
+        if state["pool_dead"]:
+            raise _chat_ingress_error(
+                "AdminShutdown: terminating connection due to administrator command"
+            )
+        if len(state["probed"]) == 1:
+            raise _chat_ingress_error("first candidate failed", phase="environment")
+
+    async def unexpected_ingress_probe(**kwargs):
+        raise AssertionError("ingress probe not expected")
+
+    async def uncovered_tools(**kwargs):
+        if state["pool_dead"]:
+            raise RuntimeValidationError("runtime", "AdminShutdown")
+
+    _validate_chat_with_stubs(
+        tmp_path,
+        monkeypatch,
+        scenarios=_chat_scenarios(requires_tool_evidence=True),
+        workflow_probe=workflow_probe,
+        ingress_probe=unexpected_ingress_probe,
+        uncovered_tools=uncovered_tools,
+        on_reset=on_reset,
+    )
+
+    assert state["probed"] == ["s0", "s1"]
+    events = state["events"]
+    p0 = events.index(("probe", "s0"))
+    p1 = events.index(("probe", "s1"))
+    between = events[p0 + 1 : p1]
+    assert between == [("reset", False)]
+
+
+@pytest.mark.parametrize("requires_tool_evidence", [True, False])
+def test_chat_probe_fails_fast_when_full_restart_leaves_runtime_unhealthy(
+    tmp_path, monkeypatch, requires_tool_evidence
+):
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.job import HarnessStage
+    from fi.alk.harness.process_runtime import RuntimeState
+
+    resets = {"count": 0}
+    called = []
+
+    def on_reset(rt, *args, keep_processes=False, **kwargs):
+        resets["count"] += 1
+        rt.state = RuntimeState.UNHEALTHY
+
+    async def unexpected_probe(**kwargs):
+        called.append(kwargs)
+        raise AssertionError("probe should not run when restarted runtime is unhealthy")
+
+    with pytest.raises(
+        RuntimeValidationError, match="s0: agent did not become healthy after restart"
+    ) as exc_info:
+        _validate_chat_with_stubs(
+            tmp_path,
+            monkeypatch,
+            scenarios=_chat_scenarios(requires_tool_evidence=requires_tool_evidence),
+            workflow_probe=unexpected_probe,
+            ingress_probe=unexpected_probe,
+            uncovered_tools=unexpected_probe,
+            on_reset=on_reset,
+        )
+
+    assert resets["count"] == 1
+    assert not called
+    assert exc_info.value.phase == "runtime"
+    assert [(d.stage, d.code) for d in exc_info.value.diagnostics] == [
+        (HarnessStage.BUILDING_ENVIRONMENT, "process_dependency_timeout")
+    ]
 
 
 @pytest.mark.parametrize(

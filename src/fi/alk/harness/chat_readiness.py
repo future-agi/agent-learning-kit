@@ -475,6 +475,8 @@ async def probe_chat_workflow(
         cause=None,
         confirmed_blocked_hosts=(),
         noted_blocked_hosts=(),
+        *,
+        retryable_probe_candidate=False,
     ):
         if confirmed_blocked_hosts:
             egress_failure = egress_blocked_failure(
@@ -550,6 +552,7 @@ async def probe_chat_workflow(
             cause=cause,
             blocked_egress_notes=note_hosts,
             unconfirmed_proxy_blocked_hosts=detection.unconfirmed_proxy_hosts,
+            retryable_probe_candidate=retryable_probe_candidate,
         )
 
     async def retain_interrupted_conversation(exc):
@@ -611,6 +614,7 @@ async def probe_chat_workflow(
                 "Required tool evidence was not captured. Inspect source-supported "
                 "observation mapping. This may be target noncompliance; do not "
                 "fabricate evidence or change business logic.",
+                retryable_probe_candidate=True,
             )
         if not graded:
             receipt["tool_evidence_status"] = "not_observed"
