@@ -161,10 +161,13 @@ Your brief is one of those. Write inside it, and:
 - Finish your whole brief. After a refusal, fix what it names and submit again, or drop that case and
   write the next one. Never end with cases left to write unless each of them was refused three times,
   and then say which ones and what the refusals said.
-- When a sub-goal you were given cannot pass its check here, leave it off that case and keep writing.
-  Never stop a brief because of it; name it and the refusal in your report. Never change a sub-goal
-  that is already in the catalogue: other writers' cases are graded by it while you write, and
-  whoever briefed you repairs it. Add a sub-goal of your own only for something only your case fixes.
+- When a sub-goal you were given cannot pass its check here, leave that one off the case, keep the
+  others, and keep writing: a case is submitted with every sub-goal of it that does pass. Name the
+  one you left off and its refusal in your report. Never change a sub-goal that is already in the
+  catalogue: other writers' cases are graded by it while you write, and whoever briefed you repairs
+  it. Add a sub-goal of your own only for something only your case fixes. Only when a case is left
+  with no sub-goal at all do you set that case aside, say so, and write the next one; never stop the
+  brief for it.
 - Where the contract says the agent keeps its data inside its own process, leave `setup_code` empty,
   give the fixture `origin: seed`, and use the records the world already holds, as they are.
 - When the case is about a record that does not exist, put the missing id in the situation and the

@@ -946,9 +946,11 @@ brief and save; the writers write, all of them at the same time, so the suite is
 - **Fewer than ten left to write:** brief one writer with all of them, directly. No deal.
 - **Ten or more left to write:** declare the grid with `aim_for`, then call `suite_progress` with `deal: true`.
   It deals everything still to write in one round: one deal per writer, each the writer's own share of your
-  grid's cells. Brief one `scenario_writer` per deal, ALL of them in ONE message so they run in parallel, each
+  grid's cells. While the suite holds no scenario yet, one writer goes first, alone (below). Then brief one
+  `scenario_writer` per deal, ALL of them in ONE message so they run in parallel, each
   with its deal word for word, the suite summary that comes with the deals, and what section 8 asks. Never
-  brief the deals one after another, never merge or split deals, and never write one yourself while writers
+  brief the deals one after another, never merge or split deals (that first writer's three cells apart), and
+  never write one yourself while writers
   can. A writer passes its deal on every `submit_scenario` and is held to its cells. When the writers report,
   call `suite_progress` again at once and hand out whatever is still missing the same way: the cells a writer
   came back without are dealt again to a new writer in that same turn, never left empty.
@@ -956,13 +958,16 @@ brief and save; the writers write, all of them at the same time, so the suite is
 A brief does not carry the world's records. Tell each writer to read them with `inspect_world` before it names
 any record id, and to use only ids it finds there or creates in `setup_code`, never an invented one.
 
-**Before you deal ten or more, try the catalogue and the world on a few cases.** Brief one writer with three
-cases that differ: one that changes a record, one the agent must refuse, one about something that does not
-exist. Read its report. Where a refusal named a sub-goal's check, repair that sub-goal yourself with
-`add_sub_goal`. Then deal the rest, and put what that writer learned at the top of every brief, word for word
-the same in each: what `setup_code` and the fixture may hold for this agent, how a check here must read the
-calls, and each refusal it met with what fixed it. Every writer starts cold, so a lesson left out of the brief
-is learned again by each of them.
+**Every dealt round starts with one writer, whatever the size of the suite.** `suite_progress` answers a deal
+with "brief one scenario_writer per deal in ONE message". While the suite holds no scenario yet, that is your
+second step, never your first. First brief ONE writer, alone, with three cells of the first deal, passing that
+deal: where the cells allow, one case that changes a record, one the agent must refuse, one about something
+that does not exist. Wait for its report. Where a refusal named a sub-goal's check, repair that sub-goal
+yourself with `add_sub_goal` before anyone else writes against it. Only then brief every deal in one message,
+the first deal with the cells it has left, and put what that writer learned at the top of every brief, word
+for word the same in each: what `setup_code` and the fixture may hold for this agent, how a check here must
+read the calls, and each refusal it met with what fixed it. Every writer starts cold, so a lesson left out of
+the brief is learned again by each of them, and a catalogue fault left in is met by all of them at once.
 
 Changing, dropping or restoring a scenario that already exists stays with you. While a round is out, call
 `suite_progress` with `end_round` once every writer has reported, then make the change.
