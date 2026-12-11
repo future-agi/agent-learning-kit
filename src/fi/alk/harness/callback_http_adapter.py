@@ -69,6 +69,7 @@ _ENVELOPE_KINDS = (
     "user",
     "assistant",
     "message",
+    "chat",
 )
 # A streamed chunk of a type the customer chose is answer text only when its type is one of these,
 # compared without regard to case, "-" or "_". Any other type, dotted or not, gives nothing.
@@ -94,6 +95,8 @@ _STREAM_ANSWER_FIELDS = ("content", "text", "delta")
 # ``source`` and carry no ``role``.
 _SPOKEN_KINDS = ("TextMessage", "MultiModalMessage", "StopMessage", "final_answer")
 _CHAT_ROLES = frozenset(("assistant", "user", "system", "tool", "developer", "model"))
+# Roles the agent speaks in; any other role is another speaker.
+_AGENT_ROLES = ("assistant", "model", "ai")
 _REPLY_ITEM_KINDS = frozenset(
     _TEXT_KINDS
     + _ENVELOPE_KINDS
@@ -164,13 +167,46 @@ def _block_text(block: Any, depth: int = 0) -> str:
     return ""
 
 
-def _said_by_another(item: Any) -> bool:
-    """Said by the caller, the system or a tool, going by its ``role`` or its ``source``."""
+def _role(item: Any) -> Any:
+    """An item's ``role`` in lower case, or None when it has no string role."""
     role = _field(item, "role")
-    if isinstance(role, str) and role in _CHAT_ROLES:
-        if role not in ("assistant", "model"):
-            return True
+    return role.lower() if isinstance(role, str) else None
+
+
+def _said_by_another(item: Any) -> bool:
+    """Said by the caller, the system, a tool or any speaker but the agent, going by its
+    ``role`` (any role other than an agent's) or its ``source``."""
+    role = _role(item)
+    if role is not None and role not in _AGENT_ROLES:
+        return True
     return _field(item, "source") == "user"
+
+
+def _is_caller_turn(item: Any) -> bool:
+    """A message of the caller, by its role, its type, or an AutoGen ``source``."""
+    return (
+        _role(item) in ("user", "human")
+        or _field(item, "type") in ("human", "user")
+        or (_role(item) is None and _field(item, "source") == "user")
+    )
+
+
+def _after_the_caller(items: Any) -> Any:
+    """The items after the caller's last message: this turn's, never an earlier exchange's."""
+    start = 0
+    for index, item in enumerate(items):
+        if _is_caller_turn(item):
+            start = index + 1
+    return items[start:]
+
+
+def _turn_text(turn: Any, depth: int) -> str:
+    """Text of one agent turn; a turn with no ``content`` says nothing, never its printed form."""
+    if isinstance(turn, dict):
+        has_content = "content" in turn
+    else:
+        has_content = hasattr(turn, "content")
+    return _text_of(turn, depth) if has_content else ""
 
 
 def _is_spoken_by_the_agent(item: Any) -> bool:
@@ -182,14 +218,14 @@ def _is_message(item: Any) -> bool:
     kind = _field(item, "type")
     if kind in ("ai", "AIMessageChunk") or _is_spoken_by_the_agent(item):
         return True
-    return _field(item, "role") == "assistant" and kind in (None, "message")
+    return _role(item) in _AGENT_ROLES and kind in (None, "message", "chat")
 
 
 def _is_agent_turn(item: Any) -> bool:
     """A message the agent said, by its role, its type, or a spoken type and its speaker."""
-    role, kind = _field(item, "role"), _field(item, "type")
+    kind = _field(item, "type")
     return (
-        role in ("assistant", "model")
+        _role(item) in _AGENT_ROLES
         or kind in ("ai", "AIMessageChunk", "assistant")
         or _is_spoken_by_the_agent(item)
     )
@@ -263,8 +299,8 @@ def _text_of(content: Any, depth: int = 0) -> str:
     each other are joined with ``""``, because one answer can be split across several of them.
     Every other pair of pieces, plain strings and blocks with no ``type`` (a Bedrock Converse
     ``{"text": ...}``, a Gemini part), is joined with ``" "``. A list holding assistant messages is a history: only its last assistant message
-    counts (``AIMessage``, ``{"role": "assistant", "content"}``), and its content is joined as
-    above. Any other block (thinking, redacted_thinking, tool_use, tool_result, image,
+    after the caller's last message counts (``AIMessage``, ``{"role": "assistant",
+    "content"}``), and its content is joined as above; with none there, it gives ``""``. Any other block (thinking, redacted_thinking, tool_use, tool_result, image,
     unknown) gives ``""``, never its repr, and a typed block is never unwrapped as a message.
     A message inside a message is read down to ``_MOST_DEPTH`` levels; anything nested deeper
     gives ``""``.
@@ -276,9 +312,12 @@ def _text_of(content: Any, depth: int = 0) -> str:
     if content is None:
         return ""
     if isinstance(content, (list, tuple)):
-        for item in reversed(content):
-            if _is_message(item):
-                return _block_text(item, depth)
+        if any(_is_message(item) for item in content):
+            # A list of messages: the agent's last one after the caller's last message.
+            for item in reversed(_after_the_caller(content)):
+                if _is_message(item):
+                    return _block_text(item, depth)
+            return ""
         text = ""
         after_typed = False
         for item in content:
@@ -309,10 +348,10 @@ def _text_of(content: Any, depth: int = 0) -> str:
     ):
         # Only the agent's own turn is its reply: never the caller's words or a tool's output.
         messages = content["messages"]
-        turns = [item for item in messages if _is_agent_turn(item)]
+        turns = [item for item in _after_the_caller(messages) if _is_agent_turn(item)]
         if turns:
-            return _text_of(turns[-1], depth + 1)
-        if any(_is_history_item(item) for item in messages):
+            return _turn_text(turns[-1], depth + 1)
+        if any(_is_history_item(item) or _is_agent_turn(item) for item in messages):
             return ""
         return _text_of(messages[-1], depth + 1)
     if isinstance(content, dict):
@@ -432,6 +471,7 @@ def _extract_content_blocks(value: Any) -> str:
     return str(value)
 
 
+# --- begin readable (kept identical in the hosted adapters) ---
 # The fields ``_text_of`` reads; ``_readable`` keeps only these.
 _WALKED_TEXT_FIELDS = (
     "type",
@@ -479,8 +519,8 @@ def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
     """
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (bytes, bytearray)):
+        return _bytes_text(value) or None
     if depth > _MOST_DEPTH:
         return None
     if isinstance(value, (list, tuple)):
@@ -495,6 +535,8 @@ def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
         if not present:
             continue
         if name in ("type", "role"):
+            if isinstance(getattr(field, "value", None), str):
+                field = field.value  # an enum member: its value
             if field is not None:
                 kept[name] = field if isinstance(field, str) else "unknown"
         elif name == "content":
@@ -513,6 +555,9 @@ def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
                 kept[name] = True
         elif isinstance(field, str):
             kept[name] = field
+    if "role" in kept and "content" not in kept and not kept.get("messages"):
+        # A message with no content says nothing; it is never printed whole.
+        kept["content"] = None
     if (
         is_node
         and not isinstance(kept.get("type"), str)
@@ -523,9 +568,29 @@ def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
     return kept
 
 
+def _bytes_text(value: Any) -> str:
+    """Bytes as their UTF-8 text; ``""`` when they are not text, or are JSON (a record sent
+    as bytes is never read whole)."""
+    try:
+        text = bytes(value).decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    stripped = text.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            json.loads(stripped)
+        except ValueError:
+            return text
+        return ""
+    return text
+
+
 def _reply_text(value: Any) -> str:
     """The one way a reply's text leaves this adapter: ``_text_of`` of ``_readable``."""
     return _text_of(_readable(value))
+
+
+# --- end readable ---
 
 
 # Keys a callback's dict commonly puts its answer under, read in this order when it
@@ -543,8 +608,62 @@ _REASONING_KEYS = frozenset(
         "reasoning",
         "reasoning_content",
         "reasoningContent",
+        "thoughts",
     }
 )
+_REASONING_ITEM_KINDS = frozenset(
+    ("thinking", "redacted_thinking", "reasoning", "reasoning_content")
+)
+_EMPTIED = object()
+
+
+def _plain_data(node: Any, depth: int = 0) -> Any:
+    """``node`` as plain JSON data less its reasoning, at every level; ``_MISSING`` when any part
+    is not plain data or, below the top, looks like a message or a block. A record that held
+    only reasoning is left out."""
+    if node is None or isinstance(node, (str, bool, int, float)):
+        return node
+    if depth > _MOST_DEPTH:
+        return _MISSING
+    if isinstance(node, Mapping):
+        if depth and (
+            _is_block_or_message(node)
+            or any(key in node for key in ("content", "messages", "parts", "choices"))
+        ):
+            return _MISSING
+        kept: dict[str, Any] = {}
+        for key, item in node.items():
+            if not isinstance(key, str):
+                return _MISSING
+            if key in _REASONING_KEYS:
+                continue
+            value = _plain_data(item, depth + 1)
+            if value is _MISSING:
+                return _MISSING
+            if value is not _EMPTIED:
+                kept[key] = value
+        return _EMPTIED if node and not kept else kept
+    if isinstance(node, (list, tuple)):
+        items: list[Any] = []
+        for item in node:
+            if isinstance(item, Mapping) and (
+                item.get("type") in _REASONING_ITEM_KINDS or item.get("thought") is True
+            ):
+                continue
+            value = _plain_data(item, depth + 1)
+            if value is _MISSING:
+                return _MISSING
+            if value is not _EMPTIED:
+                items.append(value)
+        return items
+    return _MISSING
+
+
+def _speaks(value: Mapping) -> bool:
+    """A record with ``content`` that names its kind or its speaker: read as a message."""
+    return "content" in value and any(
+        isinstance(value.get(key), str) for key in ("type", "role", "source")
+    )
 
 
 def _object_text(value: Any) -> str:
@@ -560,7 +679,7 @@ def _object_text(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", errors="replace")
+        return _bytes_text(value)
     if (
         _is_block_or_message(value)
         or isinstance(value, (list, tuple))
@@ -607,10 +726,11 @@ def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
                 **_json_fields(value),
                 "content": _reply_text({"messages": turns}) if turns else "",
             }
-        elif _is_block_or_message(value):
+        elif _is_block_or_message(value) or _speaks(value):
             # A message or a block returned whole is read as one: a message of the
-            # caller, the system or a tool, or a thinking or tool block, gives nothing.
-            # Only an agent's message keeps its other fields.
+            # caller, the system, a tool or any other speaker, a record of a kind that is
+            # not the agent's words (a tool-call summary, a handoff), or a thinking or tool
+            # block, gives nothing. Only an agent's message keeps its other fields.
             body = dict(value) if _is_agent_turn(value) else {}
             body["content"] = _reply_text(value)
         else:
@@ -632,21 +752,16 @@ def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
         body["message"] = _reply_text(body["message"])
     if "content" not in body:
         # A reply under one of the usual answer keys is read by the shared rule. A reply
-        # under none of them goes out whole only when it is flat, plain data, less any
-        # reasoning or signature key: nothing left in it can hold thinking or a tool's
-        # output.
+        # under none of them goes out as JSON only when it is plain data with no part that
+        # looks like a message or a block, less any reasoning or signature key or
+        # reasoning item at every level.
         for key in _ANSWER_KEYS:
             if body.get(key) is not None:
                 body["content"] = _reply_text(body[key])
                 break
         else:
-            plain = {
-                key: item for key, item in body.items() if key not in _REASONING_KEYS
-            }
-            if plain and all(
-                item is None or isinstance(item, (str, int, float, bool))
-                for item in plain.values()
-            ):
+            plain = _plain_data(body)
+            if isinstance(plain, dict) and plain:
                 body["content"] = json.dumps(plain, default=str)
     body.setdefault("content", "")
     return body

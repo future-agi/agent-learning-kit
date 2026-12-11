@@ -17,6 +17,7 @@ from fi.simulate.environment import (
 )
 from fi.simulate.agent.content import (
     answer_text as _answer_text,
+    caller_text as _caller_text,
     choices_content as _choices_content,
     content_blocks_text as _content_blocks_text,
     field as _field,
@@ -292,7 +293,7 @@ class GenericAgentWrapper(AgentWrapper):
             return input
 
         messages = self._messages_with_system(input.messages)
-        latest_text = _message_content(input.new_message) if input.new_message else ""
+        latest_text = _caller_text(input.new_message) if input.new_message else ""
 
         if mode == "messages":
             return messages

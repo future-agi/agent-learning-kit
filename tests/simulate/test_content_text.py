@@ -78,6 +78,11 @@ GUARDED = (
     "_TEXT_KINDS",
     "_ENVELOPE_KINDS",
     "_CHAT_ROLES",
+    "_AGENT_ROLES",
+    "_role",
+    "_is_caller_turn",
+    "_after_the_caller",
+    "_turn_text",
     "_REPLY_ITEM_KINDS",
     "_STREAM_ANSWER_TYPES",
     "_STREAM_ANSWER_FIELDS",
@@ -99,6 +104,32 @@ GUARDED = (
     "_is_message",
     "_text_of",
 )
+
+
+READABLE = re.compile(r"^# --- begin readable.*?^# --- end readable ---$", re.S | re.M)
+READABLE_GUARDED = (
+    "_WALKED_TEXT_FIELDS",
+    "_present",
+    "_object_fields",
+    "_readable",
+    "_bytes_text",
+    "_reply_text",
+)
+
+
+def test_the_hosted_adapters_read_a_reply_with_the_same_code():
+    regions = set()
+    for name in ("callback_http_adapter", "langgraph_http_adapter"):
+        source = COPIES[name].read_text(encoding="utf-8")
+        match = READABLE.search(source)
+        assert match, f"{name} has no readable region"
+        regions.add(match.group(0))
+        names = _bindings(source)
+        for helper in READABLE_GUARDED:
+            assert names.count(helper) == 1, (
+                f"{name} binds {helper} {names.count(helper)} times"
+            )
+    assert len(regions) == 1, "the hosted adapters' readable copies drifted"
 
 
 def test_the_three_copies_are_the_same_code():

@@ -60,6 +60,7 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,7 @@ _ENVELOPE_KINDS = (
     "user",
     "assistant",
     "message",
+    "chat",
 )
 # A streamed chunk of a type the customer chose is answer text only when its type is one of these,
 # compared without regard to case, "-" or "_". Any other type, dotted or not, gives nothing.
@@ -101,6 +103,8 @@ _STREAM_ANSWER_FIELDS = ("content", "text", "delta")
 # ``source`` and carry no ``role``.
 _SPOKEN_KINDS = ("TextMessage", "MultiModalMessage", "StopMessage", "final_answer")
 _CHAT_ROLES = frozenset(("assistant", "user", "system", "tool", "developer", "model"))
+# Roles the agent speaks in; any other role is another speaker.
+_AGENT_ROLES = ("assistant", "model", "ai")
 _REPLY_ITEM_KINDS = frozenset(
     _TEXT_KINDS
     + _ENVELOPE_KINDS
@@ -171,13 +175,46 @@ def _block_text(block: Any, depth: int = 0) -> str:
     return ""
 
 
-def _said_by_another(item: Any) -> bool:
-    """Said by the caller, the system or a tool, going by its ``role`` or its ``source``."""
+def _role(item: Any) -> Any:
+    """An item's ``role`` in lower case, or None when it has no string role."""
     role = _field(item, "role")
-    if isinstance(role, str) and role in _CHAT_ROLES:
-        if role not in ("assistant", "model"):
-            return True
+    return role.lower() if isinstance(role, str) else None
+
+
+def _said_by_another(item: Any) -> bool:
+    """Said by the caller, the system, a tool or any speaker but the agent, going by its
+    ``role`` (any role other than an agent's) or its ``source``."""
+    role = _role(item)
+    if role is not None and role not in _AGENT_ROLES:
+        return True
     return _field(item, "source") == "user"
+
+
+def _is_caller_turn(item: Any) -> bool:
+    """A message of the caller, by its role, its type, or an AutoGen ``source``."""
+    return (
+        _role(item) in ("user", "human")
+        or _field(item, "type") in ("human", "user")
+        or (_role(item) is None and _field(item, "source") == "user")
+    )
+
+
+def _after_the_caller(items: Any) -> Any:
+    """The items after the caller's last message: this turn's, never an earlier exchange's."""
+    start = 0
+    for index, item in enumerate(items):
+        if _is_caller_turn(item):
+            start = index + 1
+    return items[start:]
+
+
+def _turn_text(turn: Any, depth: int) -> str:
+    """Text of one agent turn; a turn with no ``content`` says nothing, never its printed form."""
+    if isinstance(turn, dict):
+        has_content = "content" in turn
+    else:
+        has_content = hasattr(turn, "content")
+    return _text_of(turn, depth) if has_content else ""
 
 
 def _is_spoken_by_the_agent(item: Any) -> bool:
@@ -189,14 +226,14 @@ def _is_message(item: Any) -> bool:
     kind = _field(item, "type")
     if kind in ("ai", "AIMessageChunk") or _is_spoken_by_the_agent(item):
         return True
-    return _field(item, "role") == "assistant" and kind in (None, "message")
+    return _role(item) in _AGENT_ROLES and kind in (None, "message", "chat")
 
 
 def _is_agent_turn(item: Any) -> bool:
     """A message the agent said, by its role, its type, or a spoken type and its speaker."""
-    role, kind = _field(item, "role"), _field(item, "type")
+    kind = _field(item, "type")
     return (
-        role in ("assistant", "model")
+        _role(item) in _AGENT_ROLES
         or kind in ("ai", "AIMessageChunk", "assistant")
         or _is_spoken_by_the_agent(item)
     )
@@ -270,8 +307,8 @@ def _text_of(content: Any, depth: int = 0) -> str:
     each other are joined with ``""``, because one answer can be split across several of them.
     Every other pair of pieces, plain strings and blocks with no ``type`` (a Bedrock Converse
     ``{"text": ...}``, a Gemini part), is joined with ``" "``. A list holding assistant messages is a history: only its last assistant message
-    counts (``AIMessage``, ``{"role": "assistant", "content"}``), and its content is joined as
-    above. Any other block (thinking, redacted_thinking, tool_use, tool_result, image,
+    after the caller's last message counts (``AIMessage``, ``{"role": "assistant",
+    "content"}``), and its content is joined as above; with none there, it gives ``""``. Any other block (thinking, redacted_thinking, tool_use, tool_result, image,
     unknown) gives ``""``, never its repr, and a typed block is never unwrapped as a message.
     A message inside a message is read down to ``_MOST_DEPTH`` levels; anything nested deeper
     gives ``""``.
@@ -283,9 +320,12 @@ def _text_of(content: Any, depth: int = 0) -> str:
     if content is None:
         return ""
     if isinstance(content, (list, tuple)):
-        for item in reversed(content):
-            if _is_message(item):
-                return _block_text(item, depth)
+        if any(_is_message(item) for item in content):
+            # A list of messages: the agent's last one after the caller's last message.
+            for item in reversed(_after_the_caller(content)):
+                if _is_message(item):
+                    return _block_text(item, depth)
+            return ""
         text = ""
         after_typed = False
         for item in content:
@@ -316,10 +356,10 @@ def _text_of(content: Any, depth: int = 0) -> str:
     ):
         # Only the agent's own turn is its reply: never the caller's words or a tool's output.
         messages = content["messages"]
-        turns = [item for item in messages if _is_agent_turn(item)]
+        turns = [item for item in _after_the_caller(messages) if _is_agent_turn(item)]
         if turns:
-            return _text_of(turns[-1], depth + 1)
-        if any(_is_history_item(item) for item in messages):
+            return _turn_text(turns[-1], depth + 1)
+        if any(_is_history_item(item) or _is_agent_turn(item) for item in messages):
             return ""
         return _text_of(messages[-1], depth + 1)
     if isinstance(content, dict):
@@ -334,6 +374,128 @@ def _text_of(content: Any, depth: int = 0) -> str:
 
 
 # --- end text_of ---
+
+
+# --- begin readable (kept identical in the hosted adapters) ---
+# The fields ``_text_of`` reads; ``_readable`` keeps only these.
+_WALKED_TEXT_FIELDS = (
+    "type",
+    "role",
+    "source",
+    "content",
+    "text",
+    "thought",
+    "refusal",
+    "messages",
+)
+
+
+def _present(node: Any, name: str) -> tuple[bool, Any]:
+    if isinstance(node, Mapping):
+        return (name in node, node.get(name))
+    return (hasattr(node, name), getattr(node, name, None))
+
+
+def _object_fields(value: Any) -> dict[str, Any] | None:
+    """A dataclass's or a model's fields, or None."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    for method_name in ("model_dump", "dict"):
+        method = getattr(value, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            dumped = method()
+        except TypeError:
+            continue
+        if isinstance(dumped, Mapping):
+            return dict(dumped)
+    return None
+
+
+def _readable(value: Any, depth: int = 0, is_node: bool = True) -> Any:
+    """``value`` cut down to what ``_text_of`` reads, with nothing it would print whole.
+
+    Mirrors ``_readable`` in ``fi.simulate.agent.content``, except that a model's or a
+    dataclass's fields are read as they are, not first made plain. ``_text_of`` ends in
+    ``str(content)`` for a node with no string ``type`` and no ``content``; such a node
+    is replaced by None (no text) here, and fields ``_text_of`` never reads are left
+    out.
+    """
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return _bytes_text(value) or None
+    if depth > _MOST_DEPTH:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [_readable(item, depth + 1, False) for item in value]
+    if not isinstance(value, Mapping):
+        fields = _object_fields(value)
+        if fields is not None:
+            value = fields
+    kept: dict[str, Any] = {}
+    for name in _WALKED_TEXT_FIELDS:
+        present, field = _present(value, name)
+        if not present:
+            continue
+        if name in ("type", "role"):
+            if isinstance(getattr(field, "value", None), str):
+                field = field.value  # an enum member: its value
+            if field is not None:
+                kept[name] = field if isinstance(field, str) else "unknown"
+        elif name == "content":
+            kept[name] = _readable(field, depth + 1, True)
+        elif name == "messages":
+            if isinstance(field, (list, tuple)) and field:
+                items = [_readable(item, depth + 1, False) for item in field[:-1]]
+                kept[name] = [*items, _readable(field[-1], depth + 1, True)]
+        elif name == "text":
+            if isinstance(field, str):
+                kept[name] = field
+            elif isinstance(field, Mapping) and isinstance(field.get("value"), str):
+                kept[name] = {"value": field["value"]}
+        elif name == "thought":
+            if field is True:
+                kept[name] = True
+        elif isinstance(field, str):
+            kept[name] = field
+    if "role" in kept and "content" not in kept and not kept.get("messages"):
+        # A message with no content says nothing; it is never printed whole.
+        kept["content"] = None
+    if (
+        is_node
+        and not isinstance(kept.get("type"), str)
+        and "content" not in kept
+        and not kept.get("messages")
+    ):
+        return None
+    return kept
+
+
+def _bytes_text(value: Any) -> str:
+    """Bytes as their UTF-8 text; ``""`` when they are not text, or are JSON (a record sent
+    as bytes is never read whole)."""
+    try:
+        text = bytes(value).decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    stripped = text.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            json.loads(stripped)
+        except ValueError:
+            return text
+        return ""
+    return text
+
+
+def _reply_text(value: Any) -> str:
+    """The one way a reply's text leaves this adapter: ``_text_of`` of ``_readable``."""
+    return _text_of(_readable(value))
+
+
+# --- end readable ---
 
 
 def _load_graph() -> Any:
@@ -392,9 +554,10 @@ def _response_text(state: Any) -> str:
             return report
         messages = state.get("messages")
         if isinstance(messages, list) and messages:
-            # The shared rule reads the whole history: the agent's last turn, never a tool's
-            # output or the caller's words.
-            return _text_of({"messages": messages})
+            # The shared rule reads the whole history: the agent's turn after the caller's last
+            # message, never a tool's output or the caller's words, and never a part it
+            # cannot read.
+            return _reply_text({"messages": messages})
     raise ValueError("declared LangGraph graph returned no assistant content")
 
 
