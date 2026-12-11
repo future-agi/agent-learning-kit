@@ -5138,29 +5138,6 @@ def _world_served_tools(authoring: Path | None) -> set[str]:
     return served
 
 
-def _stdio_source_dirs(
-    source: Path,
-    working_directory: str,
-    start: Path | None,
-) -> list[str]:
-    """Relative directories under the bundle root that hold agent modules imported by handlers."""
-    root = source.resolve()
-    candidates: list[Path] = []
-    wd = (root / (working_directory or ".")).resolve()
-    candidates.append(wd)
-    if start is not None:
-        candidates.append(start.resolve())
-    candidates.append(root)
-    seen: list[str] = []
-    for candidate in candidates:
-        if not candidate.is_relative_to(root):
-            continue
-        rel = candidate.relative_to(root).as_posix() or "."
-        if rel not in seen:
-            seen.append(rel)
-    return seen
-
-
 def with_stdio_mcp(
     plan: EnvironmentPlanV2,
     source: Path,
@@ -5269,9 +5246,6 @@ def with_stdio_mcp(
     readiness = list(plan.readiness)
     if WORLD_MCP not in names:
         has_db = "world-db" in names
-        source_dirs = _stdio_source_dirs(
-            source, control.working_directory, result.start
-        )
         processes.append(
             SourceProcess(
                 name=WORLD_MCP,
@@ -5280,7 +5254,6 @@ def with_stdio_mcp(
                 run_command=[HARNESS_PYTHON, "-m", "fi.alk.harness.world_mcp"],
                 environment={
                     "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
-                    "ALK_WORLD_MCP_SOURCE_DIRS": ":".join(source_dirs),
                     **(
                         {"DATABASE_URL": "{{WORLD_DATABASE_URL}}"}
                         if has_db

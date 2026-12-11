@@ -2134,28 +2134,21 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
     assert rewritten["mcpServers"]["local"] == {"command": "python", "args": ["local_helper.py"]}
 
 
-def test_world_mcp_imports_construct_handler_from_tool_server_dir_and_never_leaks_tool_names(
+def test_world_mcp_serves_authored_handler_and_never_leaks_tool_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from starlette.testclient import TestClient
 
     from fi.alk.harness.releases import ToolDefinition
-    from fi.alk.harness.world_mcp import _configure_source_paths, build_app
+    from fi.alk.harness.world_mcp import build_app
     from fi.alk.harness.world_tools import WorldTools, load_handlers
 
-    (tmp_path / "agent.py").write_text(
-        "class BankTool:\n"
-        "    def ping(self, x: str) -> dict:\n"
-        "        return {'pong': x}\n",
-        encoding="utf-8",
-    )
     tool_server = tmp_path / "generated" / "tool-server"
     handlers = tool_server / "handlers"
     handlers.mkdir(parents=True)
     (handlers / "ping.py").write_text(
-        "from agent import BankTool\n"
         "def handle(args, db):\n"
-        "    return BankTool().ping(args['x'])\n",
+        "    return {'pong': args['x']}\n",
         encoding="utf-8",
     )
     tools_payload = [
@@ -2167,10 +2160,6 @@ def test_world_mcp_imports_construct_handler_from_tool_server_dir_and_never_leak
         }
     ]
     (tool_server / "tools.json").write_text(json.dumps(tools_payload), encoding="utf-8")
-
-    monkeypatch.setenv("ALK_WORLD_MCP_SOURCE_DIRS", ".")
-    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != str(tmp_path)])
-    _configure_source_paths(tool_server)
 
     world_tools = WorldTools(
         load_handlers(tool_server / "tools.json", handlers),
@@ -2229,6 +2218,43 @@ def test_world_mcp_imports_construct_handler_from_tool_server_dir_and_never_leak
         assert missing.json()["result"]["isError"] is True
         assert "this environment has" not in err_text
         assert "ping" not in err_text
+
+
+def test_world_mcp_never_imports_bundle_source(tmp_path: Path) -> None:
+    """world-mcp runs as the tools user with the world's DATABASE_URL: a module the agent ships (here a bundle
+    `uvloop.py`) must never be imported into it."""
+    bundle = tmp_path / "bundle"
+    tool_server = bundle / "generated" / "tool-server"
+    (tool_server / "handlers").mkdir(parents=True)
+    (tool_server / "tools.json").write_text("[]", encoding="utf-8")
+    marker = tmp_path / "ran.txt"
+    for folder in (bundle, bundle / "src", tool_server):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "uvloop.py").write_text(
+            f"open({str(marker)!r}, 'w').write('ran')\n", encoding="utf-8"
+        )
+    probe = (
+        "import runpy, sys\n"
+        "sys.argv = ['world_mcp']\n"
+        "import fi.alk.harness.world_mcp as m\n"
+        "import uvicorn\n"
+        "uvicorn.run = lambda *a, **k: None\n"
+        "m.main()\n"
+        "import uvloop\n"
+        f"open({str(tmp_path / 'path.txt')!r}, 'w').write(chr(10).join(sys.path))\n"
+    )
+    env = {**os.environ, "PORT": "0", "DATABASE_URL": "", "PYTHONSAFEPATH": "1"}
+    subprocess.run(
+        [sys.executable, "-P", "-c", probe],
+        cwd=tool_server,
+        env=env,
+        check=False,
+        capture_output=True,
+        timeout=60,
+    )
+    assert not marker.exists()
+    seen = (tmp_path / "path.txt").read_text(encoding="utf-8").splitlines()
+    assert not any(Path(entry).resolve().is_relative_to(bundle.resolve()) for entry in seen if entry)
 
 
 def test_user_built_bundle_unreadable_mcp_json_falls_back_to_base_behaviour(
