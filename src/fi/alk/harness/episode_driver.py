@@ -33,6 +33,7 @@ through the door's own idempotency rather than acting twice.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -143,6 +144,32 @@ def _omit_optional_nulls(
     }
 
 
+# The words a tool's schema reads a flag from.
+_FLAG_WORDS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off", "t", "f", "y", "n"})
+
+
+def _unread_as(value: str, declared: Any) -> str | None:
+    """The type a string was sent for and cannot be read as, or None. A number or a flag is published as that type or
+    the string a tool's schema coerces ("5", "2.5", "true"); a string that is no such number or flag ("$75.00") is
+    not one the tool would take, and sent on it fails inside the tool as the world's fault."""
+    types = (declared or {}).get("type") if isinstance(declared, Mapping) else None
+    if not isinstance(types, list) or "string" not in types or len(types) != 2:
+        return None
+    (wanted,) = [one for one in types if one != "string"]
+    text = value.strip()
+    try:
+        if wanted == "integer":
+            int(text)
+        elif wanted == "number":
+            if not math.isfinite(float(text)):
+                return wanted
+        elif wanted == "boolean" and text.lower() not in _FLAG_WORDS:
+            return wanted
+    except ValueError:
+        return wanted
+    return None
+
+
 def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | None:
     """What is wrong with the arguments against the tool's published schema, in words a model can
     act on, or None. Only the shape the release itself publishes is checked, never world state."""
@@ -162,6 +189,8 @@ def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | No
             or (isinstance(value, bool) and wanted != "boolean")
         ):
             return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"
+        if isinstance(value, str) and (unread := _unread_as(value, (schema.get("properties") or {}).get(name))):
+            return f"{tool.name!r} argument {name} must be {'an' if unread[0] in 'aeiou' else 'a'} {unread}"
     # Anything deeper the schema states (an object's own fields, an enum, a list's items).
     if problems := value_problems(dict(schema), cleaned):
         return f"{tool.name!r} arguments do not fit its schema: {'; '.join(problems)}"

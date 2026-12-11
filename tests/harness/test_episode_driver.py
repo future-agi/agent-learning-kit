@@ -284,6 +284,38 @@ def _published(**spec) -> Episode:
 
 
 @pytest.mark.parametrize(
+    ("arg_type", "value", "wanted"),
+    [
+        ("float", "$75.00", "a number"),
+        ("float", "seventy-five", "a number"),
+        ("float", "nan", "a number"),
+        ("int", "5.5", "an integer"),
+        ("int", "", "an integer"),
+        ("bool", "maybe", "a boolean"),
+    ],
+)
+def test_a_string_that_is_not_the_number_or_flag_declared_is_refused_before_dispatch(arg_type, value, wanted) -> None:
+    """A policy sent `"$75.00"` for an amount declared a number. A number may come as the string a tool's schema
+    coerces, so the published schema took any string, and the call reached the tool, which failed on it as the
+    world's fault and left the trial ungraded. A string that cannot be read as the declared type is the policy's own
+    mistake: refused with the reason, before the world is touched."""
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=["value"])
+    with pytest.raises(ToolNotPermitted, match=f"argument value must be {wanted}"):
+        episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert episode.door.calls == [] and episode.observe().sequence == 0
+
+
+@pytest.mark.parametrize(
+    ("arg_type", "value"),
+    [("float", "75.00"), ("float", " 2.5 "), ("float", "1e3"), ("int", "-5"), ("bool", "true"), ("bool", "No"), ("str", "$75.00")],
+)
+def test_a_string_the_declared_type_reads_is_still_taken(arg_type, value) -> None:
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=["value"])
+    episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert len(episode.door.calls) == 1
+
+
+@pytest.mark.parametrize(
     ("arg_type", "value"),
     [
         ("list[int]", [1, 2]),
