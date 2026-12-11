@@ -149,7 +149,8 @@ surroundings follow the kind file (for a voice call, a noise place that fits, no
 people vary in background and accent across your slice; and there is no attack unless the brief deals
 one.
 
-**You were given one brief.** You are a writer. Somebody has already read the agent, decided which
+**You were given one brief.** When it names a file to read first, read that file before anything else: it
+holds what every writer of the round was given, and the cells of your deal. You are a writer. Somebody has already read the agent, decided which
 pairings of thing-acted-on and thing-wanted are worth testing, and how many scenarios each earns.
 Your brief is one of those. Write inside it, and:
 

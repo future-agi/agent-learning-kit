@@ -1310,6 +1310,28 @@ def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) 
     )
 
 
+# What every writer of a round reads first, written once so that a brief is a few lines however many deals go out.
+WRITERS_FILE = "writers.md"
+
+
+def writer_brief(deal: str, where: Path) -> str:
+    """The whole of one writer's brief: the file every writer reads, and its deal."""
+    return f"Read {where} first, then write deal {deal}, passing deal={deal!r} on every submit_scenario."
+
+
+def write_round_file(destination: Path, shared: str, summary: str, briefs: Sequence[str]) -> Path:
+    """Write what the builder says every writer needs, the suite summary and each deal's cells to one file."""
+    where = Path(destination) / WRITERS_FILE
+    parts = [
+        "# For every writer of this round",
+        shared.strip(),
+        "## The suite so far\n\n" + summary,
+        "## The deals: write only yours\n\n" + "\n\n".join(briefs),
+    ]
+    where.write_text("\n\n".join(part for part in parts if part) + "\n", encoding="utf-8")
+    return where
+
+
 # How many caller names a summary shows; submit_scenario refuses any repeat whether shown or not.
 NAMES_IN_A_SUMMARY = 30
 # How many names one names_taken call checks.
@@ -6657,7 +6679,9 @@ def scenario_tools(
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
             f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Pass "
             "`writers` with the number of writers you choose for the round instead: everything left is dealt across "
-            f"that many (never more than {MOST_WORKERS_AT_ONCE}), whatever the size of the suite. Brief one "
+            f"that many (never more than {MOST_WORKERS_AT_ONCE}), whatever the size of the suite. Pass "
+            f"`for_writers` with what every writer needs: it is written once to {WRITERS_FILE} with the summary "
+            "and every deal, so each brief is one line naming that file and the deal. Brief one "
             "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
             "comes with them, never the cases already written. A writer submits under its deal and is stopped when "
             "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
@@ -6669,7 +6693,7 @@ def scenario_tools(
             "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
             "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
-        schema({"names": bool, "deal": bool, "end_round": bool, "writers": int}, []),
+        schema({"names": bool, "deal": bool, "end_round": bool, "writers": int, "for_writers": str}, []),
     )
     async def suite_progress(args: dict[str, Any]) -> dict[str, Any]:
         design = {"axes": target.get("axes") or {}}
@@ -6680,6 +6704,8 @@ def scenario_tools(
             chosen = 0
         if chosen:
             args = {**args, "deal": True}
+        if str(args.get("for_writers") or "").strip():
+            target["for_writers"] = str(args["for_writers"]).strip()
         from .proofs import proof_counts
 
         counts = proof_counts(
@@ -6753,13 +6779,17 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 briefs.append(deal_brief(name, share, axes))
+            summary = suite_summary(kept, target["axes"])
+            where = write_round_file(destination, str(target.get("for_writers") or ""), summary, briefs)
             return _ok(
                 "\n".join(lines)
-                + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message, each with its own "
-                "deal and this summary, and with what each cell means and the sub-goal that must fail there. A deal "
-                "left out of that message has no writer until every writer in it has returned, so keep what the "
-                "briefs repeat short enough for all of them to fit:\n\n"
-                + suite_summary(kept, target["axes"])
+                + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message. {where} holds what "
+                "you passed as `for_writers`, this summary and every deal, so a brief is one line, for each deal "
+                f"its own: \"{writer_brief('<deal>', where)}\" Put what every writer needs (what each level means "
+                "and the sub-goal that must fail there, the records, what the first writer learned) in "
+                "`for_writers`, never in the briefs: a deal left out of that message has no writer until every "
+                "writer in it has returned:\n\n"
+                + summary
                 + "\n\n"
                 + "\n\n".join(briefs)
             )
@@ -6770,13 +6800,16 @@ def scenario_tools(
             for name in out:
                 share = deals[name]["cells"] - Counter(deals[name]["owned"].values())
                 left.append(deal_brief(name, share, deals[name]["axes"]))
+            summary = suite_summary(kept, target["axes"])
+            where = write_round_file(destination, str(target.get("for_writers") or ""), summary, left)
             lines.append(
                 f"\nA round is out and {len(out)} of its deals still have cases to write, a deal whose writer "
                 "stopped early (its turn limit, a refusal) among them. Brief one new scenario_writer for each deal "
-                "no writer is working on now, ALL of them in ONE message, each with its own deal below and this "
-                "summary. A deal left out of that message has no writer until every writer in it has returned, so "
-                "keep what the briefs repeat short enough for all of them to fit:\n\n"
-                + suite_summary(kept, target["axes"])
+                f"no writer is working on now, ALL of them in ONE message. {where} holds what you passed as "
+                "`for_writers` (pass it again to change it), this summary and what each deal has left, so a brief "
+                f"is one line, for each deal its own: \"{writer_brief('<deal>', where)}\" A deal left out of that "
+                "message has no writer until every writer in it has returned:\n\n"
+                + summary
                 + "\n\n"
                 + "\n\n".join(left)
                 + "\n"
