@@ -203,6 +203,54 @@ def test_write_rl_serve_data_skips_and_unlinks_when_prerequisites_missing(tmp_pa
     assert not stale_cert.exists()
 
 
+def test_rl_serve_written_at_the_end_of_a_build_before_its_bundle_step(tmp_path: Path, caplog) -> None:
+    """A build's entrypoint ends with the certified bundle only under generic-harness/certified-bundle: the step that
+    copies it to environment-bundle runs after the entrypoint has exited. rl-serve.json is written from the frozen copy,
+    stamped with the digest the certificate is for, so the platform knows what is unserved when the build seals."""
+    import shutil
+
+    built = lane_fixture.build(tmp_path)
+    endpoints = {TOOLS_SERVICE: RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:9001")}
+    drivable = _drivable_for(built.authoring, endpoints)
+    expected = rl_serve_payload(built.authoring, drivable)
+    # The tree as validation leaves it: the bundle it certified frozen beside the certificate, no environment-bundle.
+    frozen = built.authoring / CERTIFICATIONS / "certified-bundle"
+    shutil.move(str(built.authoring / BUNDLE), str(frozen))
+    target = built.authoring / authoring_entrypoint.RL_SERVE_FILE
+
+    authoring_entrypoint._write_rl_serve_data(built.authoring, drivable)
+
+    written = json.loads(target.read_text(encoding="utf-8"))
+    assert written == expected
+    assert written["bundle_digest"] == load_bundle_v2(frozen).digest
+
+    # With neither copy of the bundle the skip is said, never silent, and nothing stale is left behind.
+    shutil.rmtree(frozen)
+    with caplog.at_level("WARNING", logger=authoring_entrypoint.logger.name):
+        authoring_entrypoint._write_rl_serve_data(built.authoring, drivable)
+    assert not target.exists()
+    assert "Could not write rl-serve.json: no certified bundle" in caplog.text
+
+
+def test_rl_serve_reads_the_bundle_validation_froze_over_an_older_environment_bundle(tmp_path: Path) -> None:
+    """A certify of a restored pair holds the earlier build's environment-bundle beside the bundle this validation
+    froze: the file is stamped with the frozen one's digest, which is the bundle the certify seals."""
+    import shutil
+
+    built = lane_fixture.build(tmp_path)
+    frozen = built.authoring / CERTIFICATIONS / "certified-bundle"
+    shutil.copytree(built.authoring / BUNDLE, frozen)
+    manifest_path = built.authoring / BUNDLE / "manifest.json"
+    older = json.loads(manifest_path.read_text(encoding="utf-8"))
+    older["digest"] = "sha256:" + "0" * 64
+    manifest_path.write_text(json.dumps(older), encoding="utf-8")
+
+    authoring_entrypoint._write_rl_serve_data(built.authoring, _drivable_for(built.authoring, {}))
+
+    written = json.loads((built.authoring / authoring_entrypoint.RL_SERVE_FILE).read_text(encoding="utf-8"))
+    assert written["bundle_digest"] == load_bundle_v2(frozen).digest != older["digest"]
+
+
 def test_rl_serve_written_on_certify_without_prove(tmp_path: Path, monkeypatch) -> None:
     import test_certify_only as certify_helpers
 
