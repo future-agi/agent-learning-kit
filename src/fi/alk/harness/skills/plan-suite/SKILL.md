@@ -958,7 +958,7 @@ brief and save; the writers write, all of them at the same time, so the suite is
 A brief does not carry the world's records. Tell each writer to read them with `inspect_world` before it names
 any record id, and to use only ids it finds there or creates in `setup_code`, never an invented one.
 
-**Every dealt round starts with one writer, whatever the size of the suite.** `suite_progress` answers a deal
+**The first dealt round starts with one writer, whatever the size of the suite.** `suite_progress` answers a deal
 with "brief one scenario_writer per deal in ONE message". While the suite holds no scenario yet, that is your
 second step, never your first. First brief ONE writer, alone, with three cells of the first deal, passing that
 deal: where the cells allow, one case that changes a record, one the agent must refuse, one about something
