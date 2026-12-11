@@ -3769,6 +3769,44 @@ def _install_root_for(root: Path, run_folder: Path, found: Path) -> tuple[Path, 
     return run_folder, found.relative_to(run_folder).as_posix()
 
 
+def _python_server_run_folder(
+    component: Path, selected: Path, command: Sequence[str]
+) -> Path:
+    """A package-qualified Uvicorn app starts from its proven import root.
+
+    Selecting ``hrdesk`` selects the agent's source, not a different import name:
+    ``hrdesk.app:app`` still needs the containing project on sys.path. Only move
+    when that exact app exists inside the selected package; explicit app-dir and
+    targets already resolvable from the selected directory retain their meaning.
+    """
+    tokens = _unwrap_runner_prefix(command)
+    if not tokens or not (selected / "__init__.py").is_file():
+        return selected
+    if Path(tokens[0]).name == "uvicorn":
+        arguments = tokens[1:]
+    elif (
+        _INTERPRETER.fullmatch(Path(tokens[0]).name)
+        and tokens[1:3] == ["-m", "uvicorn"]
+    ):
+        arguments = tokens[3:]
+    else:
+        return selected
+    if any(item.partition("=")[0] in _IMPORT_FOLDER_OPTIONS for item in arguments):
+        return selected
+    for item in arguments:
+        target = re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item)
+        if not target:
+            continue
+        module = Path(*target[1].split("."))
+        for suffix in (module.with_suffix(".py"), module / "__init__.py"):
+            if (selected / suffix).exists():
+                return selected
+            app = (component / suffix).resolve()
+            if app.is_relative_to(selected.resolve()) and app.is_file():
+                return component
+    return selected
+
+
 def _runtime_component(
     root: Path, configured_workdir: str, *, python_project: bool = True
 ) -> Path:
@@ -6566,7 +6604,11 @@ def resolve_environment_plan(
                     else _dockerfile_run(component)
                 )
             ),
-            run_folder=run_folder if subfolder and not js_runtime else None,
+            run_folder=(
+                _python_server_run_folder(component, run_folder, runtime_command)
+                if is_http_runtime and subfolder and not js_runtime
+                else run_folder if subfolder and not js_runtime else None
+            ),
         )
         if is_graph:
             python_command = process.run_command
@@ -6757,7 +6799,9 @@ def resolve_environment_plan(
             process = _python_component_command(
                 source=root,
                 component=(
-                    run_folder if subfolder else root if is_callback else component
+                    _python_server_run_folder(component, run_folder, runtime_command)
+                    if is_http_runtime and subfolder and not js_runtime
+                    else run_folder if subfolder else root if is_callback else component
                 ),
                 process=process,
             )

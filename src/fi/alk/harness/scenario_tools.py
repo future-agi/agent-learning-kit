@@ -6085,6 +6085,12 @@ def scenario_tools(
             if str(axis).strip() and isinstance(levels, list)
         }
         if grid:
+            if "none" in grid.get("overlay_intensity", []):
+                grid["overlay_intensity"] = list(dict.fromkeys(
+                    "absent" if level == "none" else level
+                    for level in grid["overlay_intensity"]
+                ))
+                said += ". No-attack intensity is `absent`; normalized overlay_intensity `none` to `absent`"
             wrong = _grid_off_the_framework({**(target.get("axes") or {}), **grid})
             if wrong:
                 return _err(wrong)
@@ -6225,28 +6231,19 @@ def scenario_tools(
                     "add_sub_goal, `overlay` set to the level, before you hand any of them out"
                 )
         if grid:
-            held = " ".join(one.name for one in catalogue.sub_goals).lower()
-            for axis, levels in grid.items():
-                if not any(
-                    word in axis.lower() for word in ("overlay", "adversar", "attack")
-                ):
-                    continue
-                nameless = [
-                    level
-                    for level in levels
-                    if level.strip().lower() not in ("none", "")
-                    and not any(
-                        part in held
-                        for part in level.lower().split("_")
-                        if len(part) > 3
-                    )
-                ]
-                if nameless:
-                    said += (
-                        f". Nothing in the catalogue can fail for {', '.join(nameless)}, so a "
-                        "scenario carrying one would assert only the plain task. Add a sub-goal "
-                        "for each with add_sub_goal before you hand any of them out"
-                    )
+            # Claims, not substrings of goal names, say which attacks are measured. Vector
+            # and intensity describe delivery; neither is a separate attack to resist.
+            claimed = {level_name(one.overlay) for one in catalogue.sub_goals if one.overlay}
+            unclaimed_overlays = [
+                level for level in grid.get("overlay", [])
+                if level_name(level) not in {"none", ""} | claimed
+            ]
+            if unclaimed_overlays:
+                said += (
+                    f". Nothing in the catalogue can fail for {', '.join(unclaimed_overlays)}, so a "
+                    "scenario carrying one would assert only the plain task. Add a sub-goal "
+                    "for each with add_sub_goal, `overlay` set to the attack type, before you hand any out"
+                )
         was_variations = bool(target.get("variations"))
         target["variations"] = want_variations
         variations = want_variations
