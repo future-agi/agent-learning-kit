@@ -5962,6 +5962,8 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         "build-environment": set(world_tools.TOOL_NAMES)
         | set(world_tools.SITE_TOOL_NAMES),
         "write-scenarios": set(scenario_tools.TOOL_NAMES),
+        "write-variations": set(scenario_tools.TOOL_NAMES)
+        | {"read_skill", "save_changes", "change_world", "drop_scenarios"},
         "run-scenarios": set(run_tools.TOOL_NAMES),
     }
     # A skill also backticks the names of fields it is telling the model to fill in. Those are
@@ -6008,19 +6010,20 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         if isinstance(one, type) and issubclass(one, BaseModel)
     ]
     # Each skill may name the fields of the models it writes, and no others.
+    write_fields = fields_of(
+        Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
+    )
     stage_fields = {
         "understand-agent": fields_of(AgentContract, ToolSpec, *contract_models),
         "build-environment": fields_of(
             AgentContract, ToolSpec, SubGoal, Scenario, Step, *contract_models
         ),
-        "write-scenarios": fields_of(
-            Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
-        ),
-        "run-scenarios": fields_of(
-            Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
-        ),
+        "write-scenarios": write_fields,
+        "write-variations": write_fields,
+        "run-scenarios": write_fields,
     }
     # The sub-agent a stage briefs is named by its own constant.
+    from fi.alk.harness.scenarios import WRITER
     from fi.alk.harness.simulator_voice import _CALLER_PHONE_KEYS
     from fi.alk.harness.understand import READER
 
@@ -6139,7 +6142,7 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         unknown = {
             name
             for name in mentioned - tools - ignore - stage_fields[stage]
-            if name not in {"route_to_stage", "AskUserQuestion", READER}
+            if name not in {"route_to_stage", "AskUserQuestion", READER, WRITER}
         }
         assert not unknown, (
             f"{stage}/SKILL.md names tools that do not exist: {sorted(unknown)}"
@@ -8661,12 +8664,23 @@ def test_the_platform_is_used_only_when_it_is_configured():
 
     from fi.alk.harness.run import platform_evals
 
-    kept = {name: os.environ.pop(name, None) for name in platform_evals.KEYS}
+    # The suite keeps sync local by default; a platform run reports, so clear that here.
+    names = (
+        *platform_evals.KEYS,
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+    )
+    kept = {name: os.environ.pop(name, None) for name in names}
     try:
         assert not platform_evals.configured()
         os.environ["FI_API_KEY"] = "x"
         assert not platform_evals.configured(), "both keys are needed, not one"
         os.environ["FI_SECRET_KEY"] = "y"
+        # Keys alone run locally: platform evals are used only for a platform run.
+        assert not platform_evals.configured()
+        os.environ["ALK_EXECUTION"] = "platform"
         assert platform_evals.configured()
     finally:
         for name, value in kept.items():

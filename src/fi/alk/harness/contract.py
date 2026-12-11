@@ -783,7 +783,8 @@ class RuntimeHttpSetupRequest(BaseModel):
         default_factory=dict,
         description="Headers for this setup request only. Chat headers_template is not applied "
         "during setup. If this route requires local_auth, bind its template_variable here too. "
-        "Earlier setup captures are available; later captures are not.",
+        "A source origin guard may require a static Origin (or Referer) header set to a trusted "
+        "origin cited from source. Earlier setup captures are available; later captures are not.",
     )
     capture_headers: dict[str, str] = Field(default_factory=dict)
     accepted_statuses: list[int] = Field(default_factory=lambda: [200, 201, 204, 409])
@@ -984,7 +985,9 @@ class RuntimeInterface(BaseModel):
         default_factory=dict,
         description="Chat headers rendered after setup completes, using setup captures or local "
         "auth. These are not inherited by setup_requests; declare required auth headers on each "
-        "protected setup request. Session cookies are preserved in an isolated cookie jar.",
+        "protected setup request. A source origin guard may require a static Origin (or Referer) "
+        "header set to a trusted origin cited from source. Session cookies are preserved in an "
+        "isolated cookie jar.",
     )
     completed_tool_events: CompletedToolEvents | None = None
     completed_tools: CompletedToolRows | None = None
@@ -1396,14 +1399,20 @@ class Runtime(BaseModel):
         "that exact Bun version in the image, and a command starting with bun. Node "
         "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
         "holds the package's package.json, and either that folder or its workspace root holds "
-        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); packageManager "
+        "at most one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); npm projects "
+        "without a lockfile install natively with npm install --ignore-scripts --no-package-lock "
+        "(pnpm, yarn, and pinned non-npm require their lockfile, and multiple or unsupported "
+        "lockfiles are refused); packageManager "
         "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
         "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
         "whatever version the source asks for, and supports node (including node --import tsx), "
         "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
         "and pnpm exec tsx).",
     )
-    version: str = ""
+    version: str = Field(
+        default="",
+        description="Python: leave empty unless the source pins an interpreter (.python-version, Dockerfile FROM, runtime.txt); never copy the requires-python floor.",
+    )
     install: str = Field(
         default="",
         description="Source install command recorded as evidence only; never executed. Required source-declared optional groups must also appear in extras.",

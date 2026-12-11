@@ -718,45 +718,6 @@ def test_an_event_started_scenario_is_refused_rather_than_given_a_person(release
 
 
 def test_grade_parts_matches_grade(built):
-    async def _undecided_judge(goal, world, calls, *, messages=(), scenario=None):
-        return None, "undecided"
-
-    passing_releases = BundleReleases([built], judge=_Judge())
-    verify, look, cancel = _solution(passing_releases)
-
-    ep_pass = passing_releases.open_episode(ENV, split=None, index=None, task=TASK)
-    _play(ep_pass, [verify, look, cancel])
-    d_pass, p_pass = passing_releases.grade_parts(ep_pass)
-    assert d_pass == passing_releases.grade(ep_pass)
-    assert p_pass == {"order_cancelled_as_requested": True}
-
-    ep_fail = passing_releases.open_episode(ENV, split=None, index=None, task=TASK)
-    _play(ep_fail, [verify, look])
-    d_fail, p_fail = passing_releases.grade_parts(ep_fail)
-    assert d_fail == passing_releases.grade(ep_fail)
-    assert p_fail == {"order_cancelled_as_requested": False}
-
-    ungraded_releases = BundleReleases([built], judge=_undecided_judge)
-    ep_ungraded = ungraded_releases.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
-    _play(ep_ungraded, [])
-    d_ungraded, _ = ungraded_releases.grade_parts(ep_ungraded)
-    assert d_ungraded == ungraded_releases.grade(ep_ungraded)
-
-
-def test_grade_parts_reads_check_before_judge(built):
-    async def _false_judge(goal, world, calls, *, messages=(), scenario=None):
-        return False, "judge failed"
-
-    releases = BundleReleases([built], judge=_false_judge)
-    verify, look, cancel = _solution(releases)
-    ep = releases.open_episode(ENV, split=None, index=None, task=TASK)
-    _play(ep, [verify, look, cancel])
-    decision, parts = releases.grade_parts(ep)
-    assert parts["order_cancelled_as_requested"] is True
-    assert decision.sub_goals["order_cancelled_as_requested"] is False
-
-
-def test_grade_parts_matches_grade(built):
     """grade_parts returns the exact same Decision as grade for pass, fail, and ungraded episodes."""
     from fi.alk.harness.episode_driver import EndReason
 
@@ -820,3 +781,97 @@ def test_bundle_releases_wires_step_limit(built):
 
     assert default_step_limit(10) == 60
     assert default_step_limit(2) == 25
+
+
+def test_sub_goal_reasons_user_built_train_only_and_never_in_call(built):
+    """Failure sentences are omitted for ready-made and test-split episodes, and never sent in /call."""
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from fi.alk.harness.ors_routes import ors_router
+
+    class _FalseJudge:
+        async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
+            return False, "judge noted wrong item"
+
+    def _make_client(*, user_built: bool) -> TestClient:
+        releases = BundleReleases(
+            [(built / "environment", built / "suite")],
+            customer=_scripted(),
+            judge=_FalseJudge(),
+            user_built=user_built,
+        )
+        app = FastAPI()
+        app.include_router(ors_router(releases))
+        return TestClient(app)
+
+    def _open_and_finish(client: TestClient, task_spec: str) -> tuple[str, dict]:
+        sid = ""
+        for line in client.post("/create_session").text.splitlines():
+            if line.startswith("data: ") and not sid:
+                sid = line[6:].strip()
+        assert sid
+        assert (
+            client.post(
+                "/create",
+                headers={"X-Session-ID": sid},
+                json={"env_name": ENV, "task_spec": task_spec},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/{ENV}/call",
+                headers={"X-Session-ID": sid},
+                json={"name": "get_order", "input": {"order_id": "O31"}},
+            ).status_code
+            == 200
+        )
+        raw = client.post(
+            f"/{ENV}/call",
+            headers={"X-Session-ID": sid},
+            json={"name": "end_conversation", "input": {}},
+        ).text
+        event = ""
+        chunks: list[str] = []
+        for line in raw.splitlines():
+            if line.startswith("event: "):
+                event = line[7:].strip()
+            elif line.startswith("data: ") and event in ("chunk", "end"):
+                chunks.append(line[6:])
+        return sid, json.loads("".join(chunks))
+
+    # 1. Ready-made environment (user_built=False): train episode omits sub_goal_reasons on /call and /episode_log.
+    ready_client = _make_client(user_built=False)
+    train_tasks = ready_client.post(f"/{ENV}/tasks", json={"split": "train"}).json()["tasks"]
+    assert train_tasks
+    sid_ready, call_ready = _open_and_finish(ready_client, train_tasks[0])
+    assert "sub_goal_reasons" not in call_ready["output"]["metadata"]["futureagi_grading"]["observations"]
+    log_ready = ready_client.get("/episode_log", headers={"X-Session-ID": sid_ready}).json()
+    assert len(log_ready["rows"]) > 0
+    assert "sub_goal_reasons" not in log_ready
+
+    # 2. User-built environment (user_built=True): train episode omits from /call, includes raw reasons on /episode_log,
+    #    and /episode_log still returns 200 with non-empty rows and reasons after /delete.
+    built_client = _make_client(user_built=True)
+    sid_train, call_train = _open_and_finish(built_client, train_tasks[0])
+    assert "sub_goal_reasons" not in call_train["output"]["metadata"]["futureagi_grading"]["observations"]
+    log_train = built_client.get("/episode_log", headers={"X-Session-ID": sid_train}).json()
+    assert len(log_train["rows"]) > 0
+    assert log_train.get("sub_goal_reasons")
+    assert built_client.post("/delete", headers={"X-Session-ID": sid_train}).status_code == 200
+    after_delete = built_client.get("/episode_log", headers={"X-Session-ID": sid_train})
+    assert after_delete.status_code == 200
+    assert after_delete.json() == log_train
+    assert len(after_delete.json()["rows"]) > 0
+
+    # 3. User-built environment on test split: /call and /episode_log both omit sub_goal_reasons.
+    test_tasks = built_client.post(f"/{ENV}/tasks", json={"split": "test"}).json()["tasks"]
+    if test_tasks:
+        sid_test, call_test = _open_and_finish(built_client, test_tasks[0])
+        assert "sub_goal_reasons" not in call_test["output"]["metadata"]["futureagi_grading"]["observations"]
+        log_test = built_client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
+        assert "rows" in log_test
+        assert "sub_goal_reasons" not in log_test

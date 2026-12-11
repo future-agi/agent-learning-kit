@@ -48,6 +48,7 @@ from .base import (
     DELEGATE_TOOL,
     KNOWN_BUILTINS,
     MOST_WORKERS_AT_ONCE,
+    READ_LOOP,
     Call,
     CallBudgetSpent,
     ModelReply,
@@ -61,6 +62,7 @@ from .base import (
     WorkerSpec,
     tool_input_schema,
 )
+from .claude_rereads import Rereads, guard_rereads
 from .files import internal_read_rules, secret_read_rules
 
 logger = logging.getLogger(__name__)
@@ -202,6 +204,7 @@ class _CallCount:
         self.total = 0
         self._numbers: dict[str, int] = {}
         self._tools_inside: set[str] = set()
+        self._tool_calls: dict[str, int] = {}
         # The number of the call the last message seen belongs to.
         self.latest = 0
 
@@ -225,11 +228,16 @@ class _CallCount:
                 self._numbers[message_id] = self.total
         number = self._numbers[message_id] if message_id else self.total
         self.latest = number
-        if self.budget <= 0 or number <= self.budget:
-            self._tools_inside.update(
-                block.id for block in received.content if isinstance(block, ToolUseBlock)
-            )
+        for block in received.content:
+            if isinstance(block, ToolUseBlock):
+                self._tool_calls[block.id] = number
+                if self.budget <= 0 or number <= self.budget:
+                    self._tools_inside.add(block.id)
         return new
+
+    def call_of(self, tool_use_id: str | None) -> int | None:
+        """The model-call number that issued ``tool_use_id``, or None if not yet seen."""
+        return self._tool_calls.get(tool_use_id) if tool_use_id else None
 
     def add(self, calls: int) -> None:
         """Count calls made whose replies never reach the stream."""
@@ -417,9 +425,11 @@ class ClaudeSession:
         terminal_save_tools: frozenset[str] = TERMINAL_SAVE_TOOLS,
         stopped_by_hook: list[bool] | None = None,
         calls: _CallCount | None = None,
+        rereads: Rereads | None = None,
     ) -> None:
         self._options = options
         self._calls = calls or _CallCount(0)
+        self._rereads = rereads
         self._reported_model = reported_model
         self._streaming = streaming
         self._interrupt_on_terminal_save = interrupt_on_terminal_save
@@ -460,6 +470,8 @@ class ClaudeSession:
         if self._client is None:
             raise RuntimeError("session is not open")
         self._stopped_by_hook.clear()
+        if self._rereads is not None:
+            self._rereads.on_user_turn()
         await self._client.query(message)
 
     async def interrupt(self) -> bool:
@@ -509,6 +521,18 @@ class ClaudeSession:
                         # succeeded; do not treat that intentional stop as an incomplete error.
                         reply = dataclasses.replace(
                             reply, outcome="success", is_error=False, errors=[]
+                        )
+                    elif not terminal and self._rereads is not None and self._rereads.stopped:
+                        errors = (
+                            list(reply.errors)
+                            if self._rereads.stopped in reply.errors
+                            else [*reply.errors, self._rereads.stopped]
+                        )
+                        reply = dataclasses.replace(
+                            reply,
+                            outcome=READ_LOOP,
+                            is_error=True,
+                            errors=errors,
                         )
                     reply = self._with_calls(reply, self._calls.total - calls_before)
                 yield reply
@@ -786,6 +810,7 @@ class ClaudeBackend:
         context = spec.conversation
         options = self._options(spec)
         calls = _CallCount(spec.call_budget)
+        rereads = guard_rereads(options, call_of=calls.call_of)
         if spec.call_budget > 0:
             _refuse_after_budget(
                 options, calls, extra_save_tools=spec.extra_terminal_save_tools
@@ -802,6 +827,7 @@ class ClaudeBackend:
             terminal_save_tools=terminal_save_tools,
             stopped_by_hook=stopped_by_hook,
             calls=calls,
+            rereads=rereads,
         )
 
     def _options(self, spec: SessionSpec) -> ClaudeAgentOptions:

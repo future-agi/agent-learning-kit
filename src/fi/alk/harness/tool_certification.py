@@ -209,6 +209,31 @@ def framework_coordination(
     return None
 
 
+def traced_framework_tool(entry: Any, source: Path) -> bool:
+    """Whether the source supplies an Agents SDK tool observed in its own process."""
+    from .python_source import read_module
+
+    if entry.mode != "unreachable" or not entry.module or not entry.callable:
+        return False
+    parts = entry.module.split(".")
+    name = entry.callable.rsplit(".", 1)[-1]
+    if not all(part.isidentifier() for part in parts) or not name.isidentifier():
+        return False
+    if not _source_imports(source, "agents"):
+        return False
+    module = "/".join(parts)
+    pattern = re.compile(rf"^[ \t]*(?:async[ \t]+)?def[ \t]+{re.escape(name)}[ \t]*\(", re.M)
+    for path in (*source.rglob(f"{module}.py"), *source.rglob(f"{module}/__init__.py")):
+        if any(
+            part.startswith(".") or part in {"site-packages", "node_modules"}
+            for part in path.relative_to(source).parts
+        ):
+            continue
+        if pattern.search(read_module(path) or ""):
+            return True
+    return False
+
+
 def _watched_in_source(entry: Any, source: Path) -> bool:
     """Whether an entry with no callable seam still names a module-level function the submitted source defines,
     so the bundle can watch it while the agent runs: mode ``unreachable`` (or unset), a dotted module that resolves

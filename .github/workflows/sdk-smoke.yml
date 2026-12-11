@@ -196,6 +196,8 @@ jobs:
           tests/harness/test_scan_folders.py
           tests/harness/test_scan_document.py
           tests/harness/test_scan_ai.py
+          tests/harness/test_scan_env_ai.py
+          tests/harness/test_scan_multi_agent_and_scripts.py
           tests/harness/test_import_lines.py
           tests/harness/test_import_lines_diff.py
           tests/harness/test_reading_entry.py
@@ -246,7 +248,7 @@ jobs:
     # The kit's browser against a real Chromium: the hosted image's build, from the Playwright
     # release Dockerfile.hosted pins, installed for this job only. Its start, its sites and its
     # relay are tried only here.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -273,7 +275,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+          key: playwright-ubuntu24.04-${{ steps.pw.outputs.version }}
       - name: Install the kit, and Playwright at the hosted image's pin with its Chromium
         shell: bash
         run: |
@@ -308,7 +310,7 @@ jobs:
 
   cua-desktop-xvfb:
     # Real Xvfb + Openbox + xdotool + scrot + headed Chromium desktop CUA tests; fails if anything skips.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -332,10 +334,10 @@ jobs:
             uv.lock
             pyproject.toml
           cache-suffix: cua-desktop-xvfb-${{ steps.pw.outputs.version }}
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+          key: playwright-ubuntu24.04-${{ steps.pw.outputs.version }}
       - name: Install desktop X11 runtime dependencies and Playwright Chromium
         shell: bash
         run: |
@@ -498,8 +500,8 @@ jobs:
       fail-fast: false
       matrix:
         dependencies: [minimum-livekit, newest]
-        shard: [1, 2, 3]
-    name: kit-tests-shard (${{ matrix.dependencies }}, ${{ matrix.shard }}/3)
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    name: kit-tests-shard (${{ matrix.dependencies }}, ${{ matrix.shard }}/7)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -548,7 +550,7 @@ jobs:
           uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
           print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
           if p['name'] == 'claude-agent-sdk'))")"
-      - name: Run engine + dispatch + acceptance tests (shard ${{ matrix.shard }}/3)
+      - name: Run engine + dispatch + acceptance tests (shard ${{ matrix.shard }}/7)
         # Scoped to the suites this PR adds/relies on. The broader tests/ tree has
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
         # init presets, plus test_config_and_facades hangs) — track those
@@ -560,7 +562,8 @@ jobs:
         run: >-
           python -m pytest -q --durations=25
           -n 3 --dist=worksteal
-          --splits=3 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
+          --splits=7 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
+          --durations-path=.github/test_durations.json
           tests/runtime/test_livekit_engine.py
           tests/runtime/test_manifest_engine_dispatch.py
           tests/test_acceptance_regressions.py
@@ -607,9 +610,6 @@ jobs:
           tests/harness/test_claude_workers.py
           tests/test_harness.py
           --deselect tests/test_harness.py::test_the_system_prompt_stays_within_budget
-          tests/harness/test_contract_model.py
-          --deselect tests/harness/test_contract_model.py::test_a_crafted_line_of_lookups_does_not_hold_up_the_check
-          tests/harness/test_contract_writer.py
           tests/harness/test_runtime_repair.py
           tests/harness/test_runtime_selection_admission.py
           tests/harness/test_nudge_turn.py
@@ -645,6 +645,14 @@ jobs:
           tests/harness/test_process_preflight.py
           tests/harness/test_process_diagnostics.py
           tests/providers
+          --deselect tests/providers/test_secret_shapes.py::test_five_mib_cleans_within_the_budget
+          --deselect tests/providers/test_secret_shapes.py::test_a_name_in_a_url_host_cleans_in_linear_time
+          --deselect tests/providers/test_secret_shapes.py::test_rule_1b_costs_at_most_twice_the_cleaner_without_it
+          --deselect tests/providers/test_secret_shapes.py::test_rule_1s_shapes_grow_with_the_text
+          --deselect tests/providers/test_secret_shapes.py::test_the_round_five_patterns_clean_adversarial_text_in_linear_time
+          --deselect tests/providers/test_providers_agent_build.py::test_a_long_run_of_scheme_characters_cleans_in_linear_time
+          --deselect tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time
+          --deselect tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base
           tests/harness/test_observability.py
           tests/harness/test_scenario_source_provision_agent.py
           tests/harness/test_outbound.py
@@ -654,6 +662,7 @@ jobs:
           tests/harness/test_openai_agents_reference.py
           tests/harness/test_hosted_entrypoint.py
           tests/harness/test_hosted_entrypoint_provision_retry.py
+          tests/harness/test_hosted_scheduler.py
           tests/harness/test_pydantic_ai_reference.py
           tests/harness/test_instrumentation_evidence.py
           --deselect tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
@@ -681,11 +690,14 @@ jobs:
           tests/harness/test_scan_folders.py
           tests/harness/test_scan_document.py
           tests/harness/test_scan_ai.py
+          tests/harness/test_scan_env_ai.py
+          tests/harness/test_scan_multi_agent_and_scripts.py
           tests/harness/test_agent_scan.py
           tests/harness/test_authoring_entrypoint_find_agents.py
           tests/harness/test_seed_contract.py
           tests/harness/test_browser_environment.py
           tests/harness/test_container_image.py
+          tests/harness/test_egress_failure.py
           tests/test_bump_deployment_values.py
           tests/test_release_workflow.py
           tests/test_e2b_template_build_id.py
@@ -701,11 +713,236 @@ jobs:
           tests/trainer_adapters
           tests/test_pydantic_floor.py
 
+  kit-tests-serial:
+    # Serial + timing-budget tail from kit-tests, run in parallel with kit-tests-shard so it
+    # starts at t=0 rather than waiting on shards.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [minimum-livekit, newest]
+    name: kit-tests-serial (${{ matrix.dependencies }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: false
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: kit-tests-${{ matrix.dependencies }}
+      - name: Install test dependencies on the newest versions
+        if: matrix.dependencies == 'newest'
+        run: |
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
+      - name: Install test dependencies
+        if: matrix.dependencies == 'minimum-livekit'
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
+          'livekit-plugins-cartesia==1.8.3'
+          'livekit-plugins-deepgram==1.8.3'
+          'livekit-plugins-elevenlabs==1.8.3'
+          'livekit-plugins-google==1.8.3'
+          'livekit-plugins-openai==1.8.3'
+          'livekit-plugins-silero==1.8.3'
+      - name: Pin the Claude Agent SDK to the lock's version
+        run: >-
+          uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
+          print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
+          if p['name'] == 'claude-agent-sdk'))")"
+      - name: Run sandbox server and single-worker timing-budget tests
+        run: >-
+          python -m pytest -q --durations=10
+          tests/test_harness_sandbox_server.py
+          tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
+          tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
+
+  kit-tests-contract:
+    # Uncontended single-worker contract AST scan and QUICK_SECONDS=1.0 micro-benchmarks,
+    # run in parallel from t=0 without xdist CPU contention.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [minimum-livekit, newest]
+    name: kit-tests-contract (${{ matrix.dependencies }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: false
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: kit-tests-${{ matrix.dependencies }}
+      - name: Install test dependencies on the newest versions
+        if: matrix.dependencies == 'newest'
+        run: |
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
+      - name: Install test dependencies
+        if: matrix.dependencies == 'minimum-livekit'
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
+          'livekit-plugins-cartesia==1.8.3'
+          'livekit-plugins-deepgram==1.8.3'
+          'livekit-plugins-elevenlabs==1.8.3'
+          'livekit-plugins-google==1.8.3'
+          'livekit-plugins-openai==1.8.3'
+          'livekit-plugins-silero==1.8.3'
+      - name: Pin the Claude Agent SDK to the lock's version
+        run: >-
+          uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
+          print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
+          if p['name'] == 'claude-agent-sdk'))")"
+      - name: Run contract model and contract writer suites
+        run: >-
+          python -m pytest -q --durations=10
+          tests/harness/test_contract_model.py
+          tests/harness/test_contract_writer.py
+
+  kit-tests-timing:
+    # Uncontended subprocess timing-budget checks from test_secret_shapes.py and
+    # test_providers_agent_build.py, isolated from xdist CPU contention and run in parallel
+    # from t=0 across 2 legs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [minimum-livekit, newest]
+        leg: [shapes, build]
+    name: kit-tests-timing (${{ matrix.dependencies }}, ${{ matrix.leg }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: false
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: kit-tests-${{ matrix.dependencies }}
+      - name: Install test dependencies on the newest versions
+        if: matrix.dependencies == 'newest'
+        run: |
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
+      - name: Install test dependencies
+        if: matrix.dependencies == 'minimum-livekit'
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
+          'livekit-plugins-cartesia==1.8.3'
+          'livekit-plugins-deepgram==1.8.3'
+          'livekit-plugins-elevenlabs==1.8.3'
+          'livekit-plugins-google==1.8.3'
+          'livekit-plugins-openai==1.8.3'
+          'livekit-plugins-silero==1.8.3'
+      - name: Pin the Claude Agent SDK to the lock's version
+        run: >-
+          uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
+          print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
+          if p['name'] == 'claude-agent-sdk'))")"
+      - name: Run uncontended secret-shape subprocess timing tests
+        if: matrix.leg == 'shapes'
+        run: >-
+          python -m pytest -q --durations=10
+          tests/providers/test_secret_shapes.py::test_five_mib_cleans_within_the_budget
+          tests/providers/test_secret_shapes.py::test_a_name_in_a_url_host_cleans_in_linear_time
+          tests/providers/test_secret_shapes.py::test_rule_1b_costs_at_most_twice_the_cleaner_without_it
+          tests/providers/test_secret_shapes.py::test_rule_1s_shapes_grow_with_the_text
+      - name: Run uncontended agent-build and round-five timing tests
+        if: matrix.leg == 'build'
+        run: >-
+          python -m pytest -q --durations=10
+          tests/providers/test_secret_shapes.py::test_the_round_five_patterns_clean_adversarial_text_in_linear_time
+          tests/providers/test_providers_agent_build.py::test_a_long_run_of_scheme_characters_cleans_in_linear_time
+          tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time
+          tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base
+
+  postgres-judge-snapshot:
+    # Exercise real PostgreSQL 16 scratch-clone isolation and off-slot judge overlap tests
+    # against a live Postgres service so @real_postgres tests never silently skip in PR CI.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          save-cache: false
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: kit-tests-newest
+      - name: Install test dependencies
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+      - name: Run real Postgres 16 judge-snapshot tests (failing if any skips)
+        shell: bash
+        env:
+          ALK_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_world_database_role.py \
+            -k "judge_snapshot_clone or off_slot_judge_on_real_postgres or what_an_agent_does_to_its_own_role or role_settings_neither_refuse" | tee pytest.out
+          ! grep -qi "skipped" pytest.out
+
   kit-tests:
     # Final gate for the sharded suites (preserving exact required check names and
     # test_claude_cost.py's main_jobs == ["kit-tests"] invariant) plus spend/cost and
     # LiveKit-pinned reference reruns.
-    needs: [kit-tests-shard]
+    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract, postgres-judge-snapshot]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -754,13 +991,9 @@ jobs:
           if p['name'] == 'claude-agent-sdk'))")"
       - name: Run engine + dispatch + acceptance tests
         run: >-
-          python -m pytest -q
+          python -m pytest -q --durations=10
           tests/harness/test_spend.py
           tests/harness/test_claude_cost.py
-          tests/test_harness_sandbox_server.py
-          tests/harness/test_contract_model.py::test_a_crafted_line_of_lookups_does_not_hold_up_the_check
-          tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
-          tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
