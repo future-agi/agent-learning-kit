@@ -842,6 +842,7 @@ def _checked_against_source(
     if (
         runtime is not None
         and asked is not None
+        and not subfolder_failed
         and "required-environment" not in asked
         and (
             unanswered := _settings_unanswered(
