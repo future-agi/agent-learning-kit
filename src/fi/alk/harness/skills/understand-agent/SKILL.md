@@ -435,8 +435,8 @@ Find, in roughly this order:
    so the repository's real interaction path can still be proved. In particular, a source field
    named user ID is not itself a built-in template variable: map an opaque session/user namespace
    (such as a dynamically created session user) to `{{thread_id}}`, but when the server validates a
-   domain caller or entity identifier (such as `requester_id`, `employee_id`, `customer_id`, or
-   `account_id`) against its directory or data store, declare it in
+   domain caller or entity identifier (such as "requester_id", "employee_id", "customer_id", or
+   "account_id") against its directory or data store, declare it in
    `runtime.interface.request_variables` with a valid active default from source fixtures (for
    example `{"requester_id": "E001"}`) and reference `{{requester_id}}` in `request_template`,
    `headers_template`, `path`, or `setup_requests`.
