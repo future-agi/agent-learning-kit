@@ -279,20 +279,40 @@ def test_a_plan_too_thin_for_the_count_stops_at_what_it_holds_and_says_so(
     assert record["supports"]["why"] == why
     assert supported_count(tmp_path, 50) == supports
 
-    for n in range(supports + 1):
+    dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    dealt_cells = [
+        (deal_name, cell) for deal_name, cells in dealt.items() for cell in cells
+    ]
+    assert len(dealt_cells) == supports
+    for n, (deal_name, cell) in enumerate(dealt_cells):
         reply = asyncio.run(
             handlers["submit_scenario"](
                 {
                     "name": f"case-{n}",
+                    "deal": deal_name,
                     "instruction": "Keep a note.",
                     "coverage": {
                         **{axis: "plain" for axis in CANONICAL_AXES},
-                        "task": "t1",
-                        "disposition": MOODS[n % 3],
+                        "task": cell[0],
+                        "disposition": cell[1],
                     },
                 }
             )
         )
+        assert "kept" in _text(reply), _text(reply)
+    reply = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                "name": f"case-{supports}",
+                "instruction": "Keep a note.",
+                "coverage": {
+                    **{axis: "plain" for axis in CANONICAL_AXES},
+                    "task": "t1",
+                    "disposition": MOODS[0],
+                },
+            }
+        )
+    )
     assert len(kept) == supports and "This is complete" in _text(reply)
 
     # A plan widened to hold the count clears it.
@@ -488,15 +508,14 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(
     )
     assert "kept" in said
 
-    # Opting out of rounds with end_round=True, deal=False closes the round and deals nothing.
-    opt_out = asyncio.run(
-        handlers["suite_progress"]({"end_round": True, "deal": False})
+    # end_round=True closes the round and deals nothing; undealt submits stay refused above 9 remaining.
+    closed = asyncio.run(handlers["suite_progress"]({"end_round": True}))
+    assert not closed.get("is_error") and not _deals_in(_text(closed))
+    undealt = asyncio.run(
+        handlers["submit_scenario"](_case("alone", ("t1", "hurried")))
     )
-    assert not opt_out.get("is_error") and not _deals_in(_text(opt_out))
-    alone = _text(
-        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
-    )
-    assert "kept" in alone and len(kept) == 2
+    assert undealt.get("is_error") and "must be dealt first" in _text(undealt)
+    assert len(kept) == 1
 
     # Dealing again deals a fresh round.
     dealt_again = _deals_in(
@@ -565,18 +584,13 @@ def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatc
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
 
-    alone = _text(
-        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
-    )
-    assert "kept" in alone
-
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     for index, cell in enumerate(dealt["d1"]):
         said = _text(
             asyncio.run(handlers["submit_scenario"](_case(f"mine-{index}", cell, "d1")))
         )
         assert "kept" in said, said
-    assert len(kept) == 5
+    assert len(kept) == len(dealt["d1"])
     assert "Deal d1 is written" in _text(
         asyncio.run(
             handlers["submit_scenario"](_case("one-more", dealt["d1"][0], "d1"))
@@ -584,27 +598,40 @@ def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatc
     )
 
 
-def test_deal_false_lets_one_session_write_without_rounds(tmp_path, monkeypatch):
-    monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
-    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
-    handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
+def test_ten_plus_remaining_refuses_deal_false_and_undealt_submit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    handlers, kept = _server(tmp_path, monkeypatch, 10, _grid(), can_grow=True)
 
-    asyncio.run(handlers["suite_progress"]({"deal": False}))
-    for index, task in enumerate(TASKS):
-        said = _text(
-            asyncio.run(
-                handlers["submit_scenario"](_case(f"solo-{index}", (task, "hurried")))
-            )
-        )
-        assert "kept" in said, said
-    # Explicit deal=False lets one session write without dealing a round.
-    assert "Deal d" not in _text(
-        asyncio.run(handlers["suite_progress"]({"deal": False}))
+    opt_out = asyncio.run(handlers["suite_progress"]({"deal": False}))
+    assert opt_out.get("is_error")
+    assert "dealing is mandatory" in _text(opt_out)
+
+    undealt = asyncio.run(
+        handlers["submit_scenario"](_case("solo-before-round", ("t1", "hurried")))
     )
-    assert "Deal d" in _text(asyncio.run(handlers["suite_progress"]({})))
-    assert "A round of writers is out" in _text(
-        asyncio.run(handlers["submit_scenario"](_case("after", ("t1", "sceptical"))))
+    assert undealt.get("is_error")
+    assert "must be dealt first" in _text(undealt)
+
+    dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert len(dealt) >= 2
+    first_deal = next(iter(dealt))
+    kept_reply = asyncio.run(
+        handlers["submit_scenario"](_case("dealt-1", dealt[first_deal][0], first_deal))
     )
+    assert not kept_reply.get("is_error") and "kept" in _text(kept_reply)
+    assert len(kept) == 1
+
+    # Once 9 or fewer remain, end_round + undealt submit_scenario and deal=False work.
+    assert not asyncio.run(handlers["suite_progress"]({"end_round": True})).get(
+        "is_error"
+    )
+    assert not asyncio.run(handlers["suite_progress"]({"deal": False})).get("is_error")
+    solo = asyncio.run(
+        handlers["submit_scenario"](_case("solo-under-ten", ("t2", "hurried")))
+    )
+    assert not solo.get("is_error") and "kept" in _text(solo)
 
 
 def test_below_the_deal_threshold_one_session_writes_unless_a_round_is_asked_for(
@@ -1315,7 +1342,7 @@ def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(
             False,
             True,
         ),
-        (True, True, "start_return", "order_id", "ORD-999", "", 0, False, False),
+        (True, True, "start_return", "order_id", "ORD-999", "", 0, False, True),
     ],
 )
 def test_submit_scenario_record_id_check_and_native_runtime(
@@ -1348,14 +1375,17 @@ def test_submit_scenario_record_id_check_and_native_runtime(
                 "endpoint": "/orders/checkout",
             },
         ]
-    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
-    handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
-        "is_error"
+    target_count = 40 if dealt else 3
+    server, _ = scenario_tools(
+        contract, tmp_path, tmp_path, wanted=target_count, can_grow=True
     )
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(
+        handlers["aim_for"]({"count": target_count, "axes": _grid()})
+    ).get("is_error")
 
     deal_name = None
-    if dealt and not native:
+    if dealt:
         deals = _deals_in(
             _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
         )
@@ -1374,11 +1404,12 @@ def test_submit_scenario_record_id_check_and_native_runtime(
     reply = asyncio.run(handlers["submit_scenario"](case))
     assert bool(reply.get("is_error")) is want_error
     if want_error:
-        assert (
-            oid in _text(reply)
-            and "ORD-101" in _text(reply)
-            and "ORD-102" in _text(reply)
-        )
+        said = _text(reply)
+        assert oid in said
+        if native:
+            assert "Create every record you reference in setup_code" in said
+        else:
+            assert "ORD-101" in said and "ORD-102" in said
 
 
 def test_invented_record_id_gate_allows_undeclared_effect_write_tool(
@@ -2023,3 +2054,208 @@ def test_prepared_exception_defers_to_accept_scenario(tmp_path, monkeypatch):
     said = _text(reply)
     assert "setup failed: prepared exploded" in said
     assert "not in the world's readable records" not in said
+
+
+def test_variations_deal_only_requested_parents_and_keep_brief_size_flat(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
+
+    def _run_for_size(
+        total_existing: int, *, explicit_parents: bool
+    ) -> tuple[int, list[str]]:
+        sub = tmp_path / f"suite_{total_existing}_{int(explicit_parents)}"
+        sub.mkdir()
+        existing = [
+            Scenario(
+                name=f"case_{i:04d}",
+                instruction=f"Handle existing scenario {i:04d}",
+                coverage={axis: "plain" for axis in CANONICAL_AXES}
+                | {"task": f"t{(i % 5) + 1}", "disposition": "hurried"},
+                persona={"name": f"Caller {i:04d}"},
+                setup_code=f"def setup(world):\n    world.tag = 'p{i}'\n",
+                solution=[
+                    {
+                        "tool": "start_return",
+                        "arguments": {"order_id": "ORD-101"},
+                        "fixed": {"order_id": f"parent {i}"},
+                    }
+                ],
+                fixture={"order_id": "ORD-101", "idx": i},
+            )
+            for i in range(total_existing)
+        ]
+        server, _ = scenario_tools(
+            contract,
+            tmp_path,
+            sub,
+            wanted=total_existing + 10,
+            start_from=existing,
+            can_grow=True,
+        )
+        handlers = {one.name: one.handler for one in server.tools}
+        requested = [f"case_{i:04d}" for i in range(10)]
+        aim_args: dict[str, Any] = {
+            "count": total_existing + 10,
+            "axes": _grid(),
+            "variations": True,
+        }
+        if explicit_parents:
+            aim_args["parents"] = requested
+        assert not asyncio.run(handlers["aim_for"](aim_args)).get("is_error")
+        said = _text(asyncio.run(handlers["suite_progress"]({})))
+        sections = said.split("\n\nDeal ")[1:]
+        assert len(sections) == 2
+        embedded: list[str] = []
+        for section in sections:
+            found = [one.name for one in existing if f'"name": "{one.name}"' in section]
+            assert found
+            embedded.extend(found)
+        assert len(embedded) == 10
+        assert len(set(embedded)) == 10
+        if explicit_parents:
+            assert set(embedded) == set(requested)
+        return len(said), embedded
+
+    sizes_explicit = [
+        _run_for_size(n, explicit_parents=True)[0] for n in (50, 200, 1000)
+    ]
+    assert max(sizes_explicit) - min(sizes_explicit) < 200
+    sizes_capped = [
+        _run_for_size(n, explicit_parents=False)[0] for n in (50, 200, 1000)
+    ]
+    assert max(sizes_capped) - min(sizes_capped) < 200
+
+
+def test_rank_decides_core_table_pins_over_attached_capability_and_fk_tables(
+    tmp_path, monkeypatch
+):
+    from fi.alk.environments.attach_capability import ATTACHMENTS
+
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    # Use an attached capability table that does NOT start with drive_/gmail_/calendar_
+    # and sorts alphabetically before the 4 core z_* tables. With 10 tables total (>8
+    # _bounded_records cap), restoring the old prefix list would give a_slack_channels
+    # aux_tier=0 and displace z_invoices out of the 4 pin slots and off Deal d1.
+    (tmp_path / ATTACHMENTS).write_text(
+        json.dumps({"slack_collab": {"tables": ["a_slack_channels"]}}),
+        encoding="utf-8",
+    )
+
+    class CommerceWithSlack(GeneratedWorld):
+        name = "commerce_with_slack"
+        tools: ClassVar[list[dict[str, Any]]] = [{"name": "fulfill_order"}]
+        handlers: ClassVar[dict[str, str]] = {
+            "fulfill_order": "def handle(args, db):\n    return {}\n"
+        }
+
+    world = CommerceWithSlack(":memory:")
+    world.connection.executescript(
+        "\n".join(
+            [
+                "CREATE TABLE a_slack_channels(channel_id TEXT);",
+                "INSERT INTO a_slack_channels(channel_id) VALUES ('CH-1');",
+                "CREATE TABLE b_notes(note_id TEXT);",
+                "INSERT INTO b_notes(note_id) VALUES ('N-1');",
+                "CREATE TABLE c_logs(log_id TEXT);",
+                "INSERT INTO c_logs(log_id) VALUES ('L-1');",
+                "CREATE TABLE d_tags(tag_id TEXT);",
+                "INSERT INTO d_tags(tag_id) VALUES ('T-1');",
+                "CREATE TABLE e_events(event_id TEXT);",
+                "INSERT INTO e_events(event_id) VALUES ('E-1');",
+                "CREATE TABLE f_audits(audit_id TEXT);",
+                "INSERT INTO f_audits(audit_id) VALUES ('A-1');",
+                "CREATE TABLE z_customers(customer_id TEXT);",
+                "INSERT INTO z_customers(customer_id) VALUES ('CUST-1');",
+                "CREATE TABLE z_orders(order_id TEXT);",
+                "INSERT INTO z_orders(order_id) VALUES ('ORD-1');",
+                "CREATE TABLE z_products(product_id TEXT);",
+                "INSERT INTO z_products(product_id) VALUES ('PROD-1');",
+                "CREATE TABLE z_invoices(invoice_id TEXT);",
+                "INSERT INTO z_invoices(invoice_id) VALUES ('INV-1');",
+            ]
+        )
+    )
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="commerce_with_slack",
+        real_use_cases=["fulfill order"],
+        tools=[
+            ToolSpec(
+                name="fulfill_order",
+                args=[
+                    "channel_id",
+                    "customer_id",
+                    "order_id",
+                    "product_id",
+                    "invoice_id",
+                ],
+            )
+        ],
+    )
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+    sections = said.split("\n\nDeal ")[1:]
+    assert len(sections) >= 2
+    for core in (
+        "z_customers.customer_id:",
+        "z_orders.order_id:",
+        "z_products.product_id:",
+        "z_invoices.invoice_id:",
+    ):
+        assert all(core in section for section in sections), core
+
+
+def test_native_runtime_setup_code_allows_created_id_and_refuses_uncreated_id(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, ["ORD-101"], native=True)
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    first_deal = next(iter(deals))
+    setup = "def setup(world):\n    world.seed_order('ORD-A')\n"
+
+    good = {
+        **_case("native_created", deals[first_deal][0], first_deal),
+        "setup_code": setup,
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "ORD-A"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
+    }
+    good_reply = asyncio.run(handlers["submit_scenario"](good))
+    assert not good_reply.get("is_error"), _text(good_reply)
+
+    bad = {
+        **_case("native_uncreated", deals[first_deal][1], first_deal),
+        "setup_code": setup,
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "ORD-B"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
+    }
+    bad_reply = asyncio.run(handlers["submit_scenario"](bad))
+    assert bad_reply.get("is_error")
+    said = _text(bad_reply)
+    assert "ORD-B" in said and "Create every record you reference in setup_code" in said

@@ -3356,6 +3356,27 @@ def _setup_code_string_literals(setup_code: str) -> tuple[str, ...]:
     )
 
 
+def _setup_code_id_literals(setup_code: str) -> set[str]:
+    """Return non-docstring string and integer id literals present in ``setup_code``."""
+    literals = {
+        one.strip() for one in _setup_code_string_literals(setup_code) if one.strip()
+    }
+    if not (setup_code or "").strip():
+        return literals
+    try:
+        tree = ast.parse(textwrap.dedent(setup_code))
+    except SyntaxError:
+        return literals
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+        ):
+            literals.add(str(node.value))
+    return literals
+
+
 def _extract_filename_mentions(text: str) -> list[tuple[str, bool]]:
     """Return ``(filename, is_creation_target)`` pairs mentioned in ``text`` outside URLs."""
     if not text:
@@ -5667,13 +5688,19 @@ def scenario_tools(
         out = _round_out()
         dealt = deals.get(deal)
         if not deal:
-            if not out:
-                return ""
-            return (
-                f"A round of writers is out ({', '.join(out)}): a case is written, changed or removed only under "
-                "the deal your brief names. Whoever dealt the round changes the suite once it ends: dealing again, "
-                "or suite_progress with end_round once every writer has reported."
-            )
+            if out:
+                return (
+                    f"A round of writers is out ({', '.join(out)}): a case is written, changed or removed only under "
+                    "the deal your brief names. Whoever dealt the round changes the suite once it ends: dealing again, "
+                    "or suite_progress with end_round once every writer has reported."
+                )
+            remaining = cap() - len(kept)
+            if held is None and coverage is not None and remaining > deal_above():
+                return (
+                    f"A suite with {remaining} cases left to write (more than {deal_above()}) must be dealt first: "
+                    "call suite_progress to deal a round and pass deal=<its name> on each submit_scenario."
+                )
+            return ""
         if dealt is None:
             return f"There is no deal {deal!r}."
         if not dealt["open"]:
@@ -6180,6 +6207,11 @@ def scenario_tools(
                     "Duplicate caller names, duplicate scenario keys, and verbatim duplicate prompts "
                     "or openings remain blocked.",
                 },
+                "parents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional parent scenario names or scenario_keys to vary when variations=true.",
+                },
                 "people": {"type": "string", "enum": ["varied", "alike"]},
                 "asked_for": {
                     "type": "object",
@@ -6507,6 +6539,14 @@ def scenario_tools(
                     )
         was_variations = bool(target.get("variations"))
         target["variations"] = want_variations
+        if args.get("parents") is not None:
+            target["parents"] = [
+                str(one).strip()
+                for one in (args.get("parents") or [])
+                if str(one).strip()
+            ]
+        elif not want_variations:
+            target.pop("parents", None)
         variations = want_variations
         if want_variations:
             said += (
@@ -6663,7 +6703,15 @@ def scenario_tools(
             "Brief one scenario_writer per deal in one message, or write a deal yourself by passing "
             "deal=<its name> on each submit_scenario."
         ),
-        schema({"names": bool, "deal": bool, "end_round": bool}, []),
+        schema(
+            {
+                "names": bool,
+                "deal": bool,
+                "end_round": bool,
+                "parents": {"type": "array", "items": {"type": "string"}},
+            },
+            [],
+        ),
     )
     async def suite_progress(args: dict[str, Any]) -> dict[str, Any]:
         design = {"axes": target.get("axes") or {}}
@@ -6693,6 +6741,11 @@ def scenario_tools(
                 "\n".join(lines)
                 + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write the suite in this session."
             )
+        if args.get("deal") is False and remaining > deal_above():
+            return _err(
+                "\n".join(lines)
+                + f"\n\nNot dealt: dealing is mandatory when more than {deal_above()} cases remain ({remaining} remaining); deal=False is refused."
+            )
         dealing = args.get("deal") is True or (
             args.get("deal") is not False
             and not bool(args.get("end_round"))
@@ -6718,7 +6771,27 @@ def scenario_tools(
                     remaining,
                     writers_at_once=MOST_WORKERS_AT_ONCE,
                 )
-                parents = list(kept)
+                requested_parents = (
+                    args.get("parents")
+                    if args.get("parents") is not None
+                    else target.get("parents")
+                )
+                if requested_parents is not None:
+                    wanted_parent_ids = {
+                        str(one).strip()
+                        for one in (requested_parents or [])
+                        if str(one).strip()
+                    }
+                    parents = [
+                        one
+                        for one in kept
+                        if one.name in wanted_parent_ids
+                        or (one.scenario_key and one.scenario_key in wanted_parent_ids)
+                    ]
+                elif remaining > 0 and len(kept) > remaining:
+                    parents = list(kept[-remaining:])
+                else:
+                    parents = list(kept)
                 if parents and len(shares) > len(parents):
                     merged: list[Counter[tuple[str, ...]]] = [
                         Counter() for _ in range(len(parents))
@@ -8305,32 +8378,34 @@ def _invented_record_id(
                     to_check.append((step_index, str(key), cleaned))
     if not to_check:
         return ""
+    is_native = native_runtime(world_root)
     if candidate.setup_code:
-        if native_runtime(world_root):
-            return ""
-        try:
-            trial, applied, _ready = prepared(candidate, world_root)
+        if is_native:
+            known_values = _setup_code_id_literals(candidate.setup_code)
+        else:
             try:
-                if not getattr(applied, "ok", True):
-                    return ""
-                post_state = trial.state()
-                by_table = _record_ids_from_state(
-                    post_state,
-                    limit_per_column=None,
-                    limit_tables=None,
-                    limit_columns=None,
+                trial, applied, _ready = prepared(candidate, world_root)
+                try:
+                    if not getattr(applied, "ok", True):
+                        return ""
+                    post_state = trial.state()
+                    by_table = _record_ids_from_state(
+                        post_state,
+                        limit_per_column=None,
+                        limit_tables=None,
+                        limit_columns=None,
+                    )
+                    known_values = _world_scalar_values(post_state)
+                finally:
+                    trial.close()
+            except Exception:  # broken setup is reported by accept_scenario
+                logger.warning(
+                    "setup_code failed during _invented_record_id check", exc_info=True
                 )
-                known_values = _world_scalar_values(post_state)
-            finally:
-                trial.close()
-        except Exception:  # broken setup is reported by accept_scenario
-            logger.warning(
-                "setup_code failed during _invented_record_id check", exc_info=True
-            )
-            return ""
+                return ""
     if not known_values:
         for step_index, argument, value in to_check:
-            if not native_runtime(world_root) and _step_creates_value(
+            if not is_native and _step_creates_value(
                 candidate, world_root, step_index, value
             ):
                 continue
@@ -8345,8 +8420,15 @@ def _invented_record_id(
     for step_index, argument, value in to_check:
         if any(same_id(one, value) for one in known_values):
             continue
-        if _step_creates_value(candidate, world_root, step_index, value):
+        if not is_native and _step_creates_value(
+            candidate, world_root, step_index, value
+        ):
             continue
+        if is_native:
+            return (
+                f"Reference step uses {argument}={value!r}, which is not created by setup_code. "
+                "Create every record you reference in setup_code."
+            )
         matching_ids = [
             oid
             for table, cols in by_table.items()
