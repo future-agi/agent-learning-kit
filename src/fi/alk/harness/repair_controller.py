@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from pydantic import (
@@ -16,6 +17,8 @@ from pydantic import (
 )
 
 from .diagnostics import HarnessDiagnostic, RepairOwner
+from .failure_reasons import FailureReason, ReasonCode, reason_of
+from .input_requests import InputPolicy, InputRequest, InputType, question_id
 from .job import HarnessStage
 
 
@@ -39,6 +42,7 @@ def is_chat_setup_investigation(diagnostics) -> bool:
 
 class RepairAction(str, Enum):
     CERTIFY = "certify"
+    ASK = "ask"
     RETRY_INFRASTRUCTURE = "retry_infrastructure"
     RECOMPILE = "recompile"
     PATCH_ENVIRONMENT = "patch_environment"
@@ -139,6 +143,7 @@ class RepairDecision(BaseModel):
     diagnostic_fingerprints: tuple[str, ...]
     repair_strategies: tuple[str, ...] = ()
     retry_after_seconds: float | None = Field(default=None, ge=0)
+    request: InputRequest | None = None
 
 
 class RepairOutcome(str, Enum):
@@ -186,8 +191,10 @@ class RepairController:
         budgets: RepairBudgets | None = None,
         *,
         rng: random.Random | None = None,
+        input_policy: InputPolicy | None = None,
     ) -> None:
         self.budgets = budgets or RepairBudgets()
+        self.input_policy = input_policy
         self._rng = rng or random.Random()
         self._compiler_candidates = 0
         self._runtime_patches = 0
@@ -218,6 +225,7 @@ class RepairController:
         reason: str,
         diagnostics: tuple[HarnessDiagnostic, ...],
         retry_after_seconds: float | None = None,
+        request: InputRequest | None = None,
     ) -> RepairDecision:
         decision = RepairDecision(
             sequence=len(self._history) + 1,
@@ -237,6 +245,7 @@ class RepairController:
                 )
             ),
             retry_after_seconds=retry_after_seconds,
+            request=request,
         )
         self._history.append(decision)
         return decision
@@ -309,7 +318,14 @@ class RepairController:
         self._results.append(result)
         return result
 
-    def decide(self, observation: CandidateObservation) -> RepairDecision:
+    def decide(
+        self,
+        observation: CandidateObservation,
+        *,
+        error: BaseException | None = None,
+        reason: FailureReason | None = None,
+        source: Path | None = None,
+    ) -> RepairDecision:
         diagnostics = tuple(
             sorted(
                 observation.diagnostics,
@@ -323,6 +339,37 @@ class RepairController:
                 "candidate passed validation",
                 diagnostics,
             )
+
+        resolved_reason = (
+            reason
+            if reason is not None
+            else (reason_of(error) if error is not None else None)
+        )
+        if self.input_policy is not None and resolved_reason is not None:
+            req = self.input_policy.question_for(resolved_reason, source=source)
+            if req is not None:
+                return self._decision(
+                    observation,
+                    RepairAction.ASK,
+                    f"awaiting typed user input: {req.question_id}",
+                    diagnostics,
+                    request=req,
+                )
+            if (
+                self.input_policy.enabled
+                and resolved_reason.code is ReasonCode.RUNTIME_ENV_VAR_MISSING
+                and resolved_reason.candidates
+                and question_id(
+                    InputType.SUPPLY_MISSING_ENV_VAR, resolved_reason.candidates[0]
+                )
+                in self.input_policy.answered
+            ):
+                return self._decision(
+                    observation,
+                    RepairAction.REJECT,
+                    "supplied environment variable is still missing at runtime",
+                    diagnostics,
+                )
 
         if (
             observation.phase is RepairPhase.ENVIRONMENT

@@ -2549,6 +2549,7 @@ def _runtime_provider(
         ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
         runtime_validation=True,
+        build_inputs_path=authoring / ".futureagi" / "build-inputs.json",
     )
 
 
@@ -2691,10 +2692,16 @@ async def validate_once(
         prefix="runtime-validation-", dir=temporary_parent
     ) as root:
         work = Path(root)
+        from . import input_requests
+
+        build_input_values = input_requests.sync_non_secret_build_inputs(job, authoring)
         secrets = _prepare_runtime_work(
             job, work, secrets_path, local_runtime=local_runtime
         )
-        redaction_values = json.loads(secrets.read_text())
+        raw_secrets = json.loads(secrets.read_text())
+        # Redact both secrets and non-secret build inputs from process evidence so user-supplied
+        # env values never leak into LLM repair prompts.
+        redaction_values = {**build_input_values, **raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
         validation_error = None
@@ -2705,7 +2712,12 @@ async def validate_once(
             secrets, job_secret_purposes(job)
         )
         secret_values = tuple(
-            str(value) for value in json.loads(secrets.read_text()).values()
+            dict.fromkeys(
+                [
+                    *(str(value) for value in raw_secrets.values()),
+                    *build_input_values.values(),
+                ]
+            )
         )
         provider = _runtime_provider(
             job, secrets, authoring, local_runtime=local_runtime, generic=generic
@@ -4607,19 +4619,29 @@ async def validate_and_repair(
 ) -> ValidationRepairOutcome:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
     the build is stopped, when known: repair rounds and held-case rewrites stop before running into it."""
+    from . import input_requests
+
+    policy = (
+        controller.input_policy
+        if controller is not None
+        and getattr(controller, "input_policy", None) is not None
+        else input_requests.InputPolicy.from_job(job)
+    )
     token = _SOURCE_MASKS.set({})
     try:
-        return await _validate_and_repair(
-            job,
-            source,
-            authoring,
-            validate=validate,
-            repair=repair,
-            controller=controller,
-            sleeper=sleeper,
-            readiness_only=readiness_only,
-            deadline_at=deadline_at,
-        )
+        with input_requests.use_input_policy(policy):
+            return await _validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+                controller=controller,
+                sleeper=sleeper,
+                readiness_only=readiness_only,
+                deadline_at=deadline_at,
+                input_policy=policy,
+            )
     finally:
         _SOURCE_MASKS.reset(token)
 
@@ -4635,6 +4657,7 @@ async def _validate_and_repair(
     sleeper,
     readiness_only: bool,
     deadline_at: float | None = None,
+    input_policy=None,
 ) -> ValidationRepairOutcome:
     from .job import HarnessJob
 
@@ -4815,7 +4838,9 @@ async def _validate_and_repair(
     _active_repair_diagnostics = ()
     _active_soft_cua_certification = False
     if generic:
+        from . import input_requests
         from .certification import GenericHarnessArtifactStore
+        from .input_requests import InputPolicy, MAX_QUESTIONS_PER_BUILD
         from .repair_controller import (
             CandidateObservation,
             RepairBudgets,
@@ -4824,13 +4849,26 @@ async def _validate_and_repair(
             held_case_repair_seconds,
         )
 
-        repair_controller = controller or RepairController(
-            RepairBudgets(
-                held_case_seconds=held_case_repair_seconds(
-                    int(getattr(job, "scenario_count", 0) or 0)
-                )
-            )
+        policy = (
+            input_policy
+            if input_policy is not None
+            else InputPolicy.from_job(job)
         )
+        if controller is not None:
+            repair_controller = controller
+            if repair_controller.input_policy is None:
+                repair_controller.input_policy = policy
+            else:
+                policy = repair_controller.input_policy
+        else:
+            repair_controller = RepairController(
+                RepairBudgets(
+                    held_case_seconds=held_case_repair_seconds(
+                        int(getattr(job, "scenario_count", 0) or 0)
+                    )
+                ),
+                input_policy=policy,
+            )
         artifacts = GenericHarnessArtifactStore(authoring / "generic-harness")
 
         def write_history():
@@ -4898,11 +4936,13 @@ async def _validate_and_repair(
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
         last_error: RuntimeValidationError | None = None
+        ask_loop_headroom = MAX_QUESTIONS_PER_BUILD if policy.enabled else 0
         attempt = 0
         while (
             attempt
             < decision_bound
             + budgets.held_case_rounds
+            + ask_loop_headroom
             + kit_adapt_rounds * (1 + budgets.infrastructure_retries_per_candidate)
         ):
             attempt += 1
@@ -4922,7 +4962,7 @@ async def _validate_and_repair(
                 if classified is not None:
                     exc.reason = classified
                 last_error = exc
-                if exc.input_request is not None:
+                if exc.input_request is not None and not policy.enabled:
                     # Missing user-supplied credentials/configuration cannot be invented
                     # by automated LLM repair; surface immediately so the platform can park
                     # and ask the user.
@@ -4969,9 +5009,16 @@ async def _validate_and_repair(
                         candidate_hash=candidate_hash,
                         phase=phase,
                         diagnostics=diagnostics,
-                    )
+                    ),
+                    error=exc,
+                    source=source,
                 )
                 write_history()
+                if (
+                    exc.input_request is not None
+                    and decision.action is not RepairAction.ASK
+                ):
+                    raise
                 attempt_seconds = max(0.0, _held_clock() - validation_started)
                 if (
                     decision.action in _KIT_TERMINAL
@@ -5022,6 +5069,26 @@ async def _validate_and_repair(
                             candidate_hash = after_hash
                             kit_adapt_rounds += 1
                             continue
+                if decision.action is RepairAction.ASK:
+                    assert decision.request is not None
+                    started_wait = _wall_clock()
+                    input_requests.write_request(decision.request)
+                    answer = await input_requests.await_answer(
+                        decision.request,
+                        warm_seconds=policy.warm_seconds,
+                        sleeper=sleeper,
+                    )
+                    if deadline_at is not None:
+                        deadline_at += max(0.0, _wall_clock() - started_wait)
+                    input_requests.clear_request()
+                    policy.apply(answer, request=decision.request, authoring=authoring)
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=candidate_hash,
+                        outcome=RepairOutcome.APPLIED,
+                    )
+                    write_history()
+                    continue
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed

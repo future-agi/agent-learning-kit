@@ -3760,6 +3760,7 @@ def spawn_source_process(
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
     runtime_validation: bool = False,
+    build_inputs: Mapping[str, str] | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -4128,11 +4129,25 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    safe_build_inputs: dict[str, str] = {}
+    if build_inputs and process.user is ProcessUser.SVC_AGENT:
+        from .input_requests import is_allowed_input_env_name, is_secret_env_name
+
+        safe_build_inputs = {
+            str(key): str(value)
+            for key, value in build_inputs.items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and value
+            and is_allowed_input_env_name(key)
+            and not is_secret_env_name(key)
+        }
     env = _base_process_env(
         runtime_dir,
         {
             **(process.build_environment or {}),
             **rendered,
+            **safe_build_inputs,
             **injected,
             **config_environment,
             **authoritative_endpoints,
@@ -6506,6 +6521,7 @@ class SpawnContext:
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
     site_keys: dict[int, str] = field(default_factory=dict, repr=False)
     site_tls: dict[int, Any] = field(default_factory=dict, repr=False)
+    build_inputs: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -6699,6 +6715,7 @@ def spawn_world(
                         context.runtime_validation
                         and name == manifest.runtime.control_service
                     ),
+                    build_inputs=context.build_inputs or None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -10628,6 +10645,7 @@ class ProcessRuntimeProvider:
         generic_artifact_root: Path | None = None,
         check_host_engine_binaries: bool = False,
         runtime_validation: bool = False,
+        build_inputs_path: Path | None = None,
     ) -> None:
         self._check_host_engine_binaries = check_host_engine_binaries
         self._runner = runner
@@ -10668,6 +10686,8 @@ class ProcessRuntimeProvider:
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
         self._runtime_validation = runtime_validation
+        self._build_inputs_path = build_inputs_path
+        self._build_input_env: dict[str, str] = {}
         self._diagnostic_work_directory: Path | None = None
         self._diagnostic_logs_retained = 0
         self._diagnostic_engine_secrets: dict[str, str] = {}
@@ -11209,6 +11229,20 @@ class ProcessRuntimeProvider:
                     secret_purpose_map=self._secret_purpose_map,
                 )
                 self._secrets_loaded = True
+            from .input_requests import BUILD_INPUTS_RELPATH, load_build_input_env
+
+            # Build inputs always live OUTSIDE the sealed bundle directory so preflight's
+            # strict manifest file-list check (`_verify_path_safety`) stays untouched.
+            merged_build_inputs: dict[str, str] = {}
+            for candidate_inputs in (
+                bundle_dir.parent.parent / BUILD_INPUTS_RELPATH,
+                bundle_dir.parent / BUILD_INPUTS_RELPATH,
+                work_directory / "authoring" / BUILD_INPUTS_RELPATH,
+                self._build_inputs_path,
+            ):
+                if candidate_inputs is not None:
+                    merged_build_inputs.update(load_build_input_env(candidate_inputs))
+            self._build_input_env = merged_build_inputs
             # C2 §4 item 1b / D10: a per-ref resolution gap is a typed JOB FAILURE (fail closed);
             # a corrupt/missing file already raised inside the load above.
             self._verify_secret_refs_resolved(work_directory)
@@ -11335,6 +11369,7 @@ class ProcessRuntimeProvider:
                 generic_artifact_root=self._generic_artifact_root,
                 retain_process_log=self._retain_process_log,
                 runtime_validation=self._runtime_validation,
+                build_inputs=dict(self._build_input_env),
             )
             # N3, p6-review-r2 (MAJOR): the job identity (`_manifest`/`_bundle_digest`) is
             # committed only AFTER `build_process_trees`/`freeze_baseline` both succeed —

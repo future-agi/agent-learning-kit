@@ -441,7 +441,7 @@ def test_repair_exhaustion_preserves_last_error_reason_or_defaults_to_repair_exh
         def __init__(self) -> None:
             super().__init__(zero_budget_controller.budgets)
 
-        def decide(self, observation):  # type: ignore[override]
+        def decide(self, observation, *_args, **_kwargs):  # type: ignore[override]
             from fi.alk.harness.repair_controller import RepairAction
 
             return self._decision(
@@ -522,7 +522,7 @@ def test_repair_exhaustion_preserves_last_error_reason_or_defaults_to_repair_exh
                 )
             )
 
-        def decide(self, observation):  # type: ignore[override]
+        def decide(self, observation, *_args, **_kwargs):  # type: ignore[override]
             from fi.alk.harness.repair_controller import RepairAction
 
             return self._decision(

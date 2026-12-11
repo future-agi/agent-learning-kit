@@ -2533,6 +2533,16 @@ class HostedChatRuntime:
         capabilities = self.client.turn_context.get("capabilities") or {}
         return bool(capabilities.get("control_only"))
 
+    def _typed_input_requests_enabled(self) -> bool:
+        job = getattr(self, "job", None)
+        metadata = job.get("metadata") if isinstance(job, dict) else None
+        raw = metadata.get("input_requests") if isinstance(metadata, dict) else None
+        return (
+            isinstance(raw, dict)
+            and type(raw.get("version")) is int
+            and raw.get("version") == 1
+        )
+
     def _build_is_over(self) -> bool:
         """A control-only build conversation has nothing left to build: it was refused, or its job ended."""
         if not self._control_only():
@@ -3749,7 +3759,13 @@ class HostedChatRuntime:
             said = str(pending[0]["kind"]) not in _NOT_MESSAGES
             # While building, the person speaking stops the turn so they are answered now;
             # the build carries on after. Afterwards a new message waits for the turn to end.
-            if str(pending[0]["kind"]) != "interrupt" and not (said and self._control_only()):
+            # When typed input_requests are enabled on a build turn, a stray user message
+            # does not interrupt the build turn; only an explicit interrupt command does.
+            if str(pending[0]["kind"]) != "interrupt" and not (
+                said
+                and self._control_only()
+                and not self._typed_input_requests_enabled()
+            ):
                 continue
             interrupt = pending[0]
             interrupt_response = getattr(self.conversation, "interrupt_response", None)

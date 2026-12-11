@@ -319,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         observability.stage("authoring")
     try:
+        from . import input_requests
         from .authoring_runtime_validation import RuntimeValidationError
         from .input_needed import (
             EXIT_NEEDS_INPUT,
@@ -327,8 +328,10 @@ def main(argv: list[str] | None = None) -> int:
             missing_inputs_from_exception,
             write_input_needed,
         )
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT
         from .outbound import redact_outbound_text
 
+        input_requests.clear_request()
         output_dir = _authoring_output_dir(forwarded)
 
         def park(input_request: BuildInputRequest | None) -> int | None:
@@ -344,6 +347,9 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             return authoring_main(forwarded, validate_runtime=True)
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
         except RuntimeValidationError as exc:
             if exc.failure is None:
                 parked = park(
