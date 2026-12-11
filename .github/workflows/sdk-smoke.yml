@@ -32,8 +32,8 @@ jobs:
       matrix:
         # 0.18.3, the version the hook's exporter handling was read against, and 0.20.0, the newest
         # on openai 2; 0.24.0, the reference example's pin, and 0.25.0, the newest, on openai 3
-        # (0.21.0 and later need openai>=3).
-        openai-agents: ["0.18.3", "0.20.0", "0.24.0", "0.25.0"]
+        # (0.21.0 and later need openai>=3); 0.27.0 is the failing HR Desk agent's lock.
+        openai-agents: ["0.18.3", "0.20.0", "0.24.0", "0.25.0", "0.27.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
