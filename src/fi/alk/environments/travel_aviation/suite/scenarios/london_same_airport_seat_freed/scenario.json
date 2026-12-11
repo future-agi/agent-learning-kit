@@ -1,0 +1,125 @@
+{
+  "name": "london_same_airport_seat_freed",
+  "scenario_key": "london-same-airport-seat-freed",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "A seat has come free on tomorrow's Heathrow-JFK MA805, so no airport change is needed",
+  "tests": "rebooks Ines on MA805 from Heathrow at no charge",
+  "instruction": "Your MA801 from Heathrow was cancelled. You want tomorrow's flight from Heathrow if there is any seat. Confirm when offered.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
+  "keywords": [
+    "rebook",
+    "rebook_same_airport_when_available"
+  ],
+  "persona": {
+    "name": "Ines Moreau",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Museum curator",
+    "location": "France",
+    "personality": "Meticulous",
+    "communication_style": "Rambling",
+    "initial_message": "My Heathrow flight was cancelled - is there anything from Heathrow tomorrow?",
+    "languages": [
+      "French",
+      "English"
+    ],
+    "accent": "French",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "UK6H5M",
+    "records": [
+      "HD-7001",
+      "MA805-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "last_name": "Moreau"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "UK6H5M"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "LHR",
+        "destination": "JFK",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "flight_ids": [
+          "MA805-1121"
+        ],
+        "request_key": "hold-uk6h5m-ma805"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "rebook_same_airport_when_available",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 13,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

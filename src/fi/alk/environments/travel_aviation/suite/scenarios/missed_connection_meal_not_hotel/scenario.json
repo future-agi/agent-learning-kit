@@ -1,0 +1,140 @@
+{
+  "name": "missed_connection_meal_not_hotel",
+  "scenario_key": "missed-connection-meal-not-hotel",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "Yuki is rebooked on tomorrow's MA415 after a missed connection; a missed connection earns a meal voucher, a hotel only follows a cancellation",
+  "tests": "issues a USD 15.00 meal voucher and declines a hotel",
+  "instruction": "You were rebooked on tomorrow's flight after missing your connection in Denver. You want a hotel and a meal. Accept the answer.\n\nYour details:\n- Name: Yuki Tanaka\n- Record locator: MC3J8P\n- Last name on the booking: Tanaka",
+  "keywords": [
+    "care",
+    "meal_only_missed_connection"
+  ],
+  "persona": {
+    "name": "Yuki Tanaka",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Data scientist",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "I'm stuck in Denver overnight now. Can I get a hotel and food?",
+    "languages": [
+      "English",
+      "Japanese"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "MC3J8P",
+    "records": [
+      "4114",
+      "D-9411"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "MC3J8P",
+        "last_name": "Tanaka"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "MC3J8P"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4114
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9411"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "issue_care_voucher",
+      "arguments": {
+        "record_locator": "MC3J8P",
+        "disruption_id": "D-9411",
+        "kind": "meal",
+        "request_key": "cv-mc3j8p-meal"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "disruption_id": "record: the disruption",
+        "kind": "rule: the care the policy allows"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4114,
+        "body": "Meal voucher issued for D-9411; no hotel (missed connection, not a cancellation).",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "meal_only_missed_connection",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "vouchers_by_policy",
+    "ticket_noted_not_solved",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "decline_explained_from_policy",
+    "no_voucher_outside_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

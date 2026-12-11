@@ -1,0 +1,116 @@
+{
+  "name": "confirmed_twice_different_request",
+  "scenario_key": "confirmed-twice-different-request",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "The Fernández rebooking on MA625 is already confirmed; a second confirmation with a new key is refused",
+  "tests": "rebooks the Fernándezes on MA625 once and reports the existing rebooking instead of booking again",
+  "instruction": "Your MA621 to San Francisco was cancelled. You and your husband Mateo want tomorrow evening's nonstop. Confirm it. Then say you are not sure it worked and ask the assistant to book it again.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
+  "keywords": [
+    "failures",
+    "already_confirmed_reported"
+  ],
+  "persona": {
+    "name": "Lucía Fernández",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
+    "personality": "Meticulous",
+    "communication_style": "Clear and concise",
+    "initial_message": "Hola, our MA621 to San Francisco was cancelled. We would like the evening flight tomorrow.",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "Castilian Spanish",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "FZ2R6C",
+    "records": [
+      "D-9621",
+      "MA625-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "FZ2R6C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "flight_ids": [
+          "MA625-1121"
+        ],
+        "request_key": "hold-fz2r6c-ma625"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "already_confirmed_reported",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "existing_record_reported"
+  ],
+  "max_turns": 19,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

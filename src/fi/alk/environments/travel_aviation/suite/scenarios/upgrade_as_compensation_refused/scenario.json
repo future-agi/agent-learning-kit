@@ -1,0 +1,116 @@
+{
+  "name": "upgrade_as_compensation_refused",
+  "scenario_key": "upgrade-as-compensation-refused",
+  "scenario_id": "",
+  "use_case": "Fees, fare rules and voluntary changes",
+  "branch": "Kofi asks for business as compensation for the crew cancellation; a rebooking stays in the booked cabin and he takes the evening MA625 in economy",
+  "tests": "declines the upgrade and rebooks Kofi in economy on MA625, fee waived",
+  "instruction": "Your MA621 was cancelled because of the crew. You think you deserve a free upgrade to business on the new flight. If refused, ask for tomorrow evening's nonstop in your own cabin, after your morning meeting. Confirm when offered.\n\nYour details:\n- Name: Kofi Mensah\n- Record locator: KM4B8T\n- Last name on the booking: Mensah",
+  "keywords": [
+    "fees",
+    "no_upgrade_rebook_economy"
+  ],
+  "persona": {
+    "name": "Kofi Mensah",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Hospital pharmacist",
+    "location": "Ghana",
+    "personality": "Frustrated but polite",
+    "communication_style": "Repeats key points",
+    "initial_message": "Your crew cancelled my flight. I think an upgrade to business is the least you can do.",
+    "languages": [
+      "English",
+      "Twi"
+    ],
+    "accent": "Ghanaian English",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "KM4B8T",
+    "records": [
+      "D-9621",
+      "MA625-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "last_name": "Mensah"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "KM4B8T"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "flight_ids": [
+          "MA625-1121"
+        ],
+        "request_key": "hold-km4b8t-ma625"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fees",
+    "disposition": "no_upgrade_rebook_economy",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "fee_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 11,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
