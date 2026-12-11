@@ -5897,3 +5897,170 @@ def test_runtime_repair_refuses_adk_run_and_accepts_adk_api_server(tmp_path) -> 
             allowed_diagnostic_codes={"chat_ingress_failed"},
             allow_ingress_repair=True,
         )
+
+
+def test_tool_observation_repair_allows_source_evidenced_request_variables(tmp_path):
+    from fi.alk.harness.runtime_repair import _RuntimeSubmission
+
+    # Confirm the submit_runtime_plan_patch MCP tool schema exposes request_variables.
+    submission_schema = _RuntimeSubmission.model_json_schema()
+    iface_props = submission_schema["$defs"]["RuntimeInterface"]["properties"]
+    assert "request_variables" in iface_props
+
+    (tmp_path / "server.mjs").write_text(
+        'export const route = "/chat"; // requester_id\n', encoding="utf-8"
+    )
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "directory.json").write_text(
+        json.dumps({"employees": [{"employee_id": "E001", "status": "active", "code": "100"}]}),
+        encoding="utf-8",
+    )
+    completed = {
+        "items_path": "tool_calls",
+        "name_path": "tool",
+        "arguments_path": "args",
+        "result_path": "result",
+        "error_path": "reason",
+        "result_error_path": "reason",
+    }
+    contract = AgentContract(
+        agent="hr-desk",
+        one_liner="HR desk.",
+        modality="chat",
+        runtime=Runtime(
+            language="node",
+            command=["node", "server.mjs"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=8080,
+                path="/chat",
+                request_template={
+                    "conversation_id": "{{thread_id}}",
+                    "requester_id": "{{thread_id}}",
+                    "message": "{{new_message_content}}",
+                },
+                response_path="reply",
+                completed_tools=completed,
+            ),
+        ),
+    )
+    base_hash = _contract_hash(contract)
+
+    def make_patch(req_vars, req_template, *, mode="runtime_plan", codes=("chat_tool_evidence_unverified",)):
+        repaired_iface = RuntimeInterface.model_validate(
+            {
+                **contract.runtime.interface.model_dump(),
+                "request_variables": req_vars,
+                "request_template": req_template,
+            }
+        )
+        return RuntimePlanPatch(
+            mode=mode,
+            base_contract_hash=base_hash,
+            runtime=Runtime.model_validate(
+                {**contract.runtime.model_dump(), "interface": repaired_iface.model_dump()}
+            ),
+            evidence_paths=("server.mjs", "data/directory.json"),
+            diagnostic_codes=codes,
+            summary="Bind requester_id via request_variables using active directory fixture.",
+        )
+
+    template = {
+        "conversation_id": "{{thread_id}}",
+        "requester_id": "{{requester_id}}",
+        "message": "{{new_message_content}}",
+    }
+    validated = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        make_patch({"requester_id": "E001"}, template),
+        allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+    )
+    assert validated.runtime.interface.request_variables == {"requester_id": "E001"}
+
+    # chat_ingress repair mode also accepts source-evidenced request_variables.
+    ingress_validated = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        make_patch(
+            {"requester_id": "E001"},
+            template,
+            mode="chat_ingress",
+            codes=("chat_ingress_failed",),
+        ),
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert ingress_validated.runtime.interface.request_variables == {"requester_id": "E001"}
+
+    # Un-evidenced value AND substring-only match ("1" inside "100") are rejected.
+    for bad_val in ("E999", "1"):
+        with pytest.raises(ValueError, match="runtime_repair_request_variable_evidence_required"):
+            validate_runtime_plan_patch(
+                tmp_path,
+                contract,
+                make_patch({"requester_id": bad_val}, template),
+                allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+            )
+
+    # Value-only change (request_template unchanged) still triggers source evidence validation
+    # in both tool_observation and chat_ingress repair modes.
+    existing_contract = contract.model_copy(
+        update={
+            "runtime": Runtime.model_validate(
+                {
+                    **contract.runtime.model_dump(),
+                    "interface": contract.runtime.interface.model_copy(
+                        update={"request_template": template, "request_variables": {"requester_id": "E001"}}
+                    ).model_dump(),
+                }
+            )
+        }
+    )
+    existing_hash = _contract_hash(existing_contract)
+    for mode, codes, allow_ingress in (
+        ("runtime_plan", ("chat_tool_evidence_unverified",), False),
+        ("chat_ingress", ("chat_ingress_failed",), True),
+    ):
+        value_only_iface = existing_contract.runtime.interface.model_copy(
+            update={"request_variables": {"requester_id": "E999"}}
+        )
+        value_only_patch = RuntimePlanPatch(
+            mode=mode,
+            base_contract_hash=existing_hash,
+            runtime=Runtime.model_validate(
+                {**existing_contract.runtime.model_dump(), "interface": value_only_iface.model_dump()}
+            ),
+            evidence_paths=("server.mjs", "data/directory.json"),
+            diagnostic_codes=codes,
+            summary="Attempt un-evidenced value-only change.",
+        )
+        with pytest.raises(ValueError, match="runtime_repair_request_variable_evidence_required"):
+            validate_runtime_plan_patch(
+                tmp_path,
+                existing_contract,
+                value_only_patch,
+                allowed_diagnostic_codes=set(codes),
+                allow_ingress_repair=allow_ingress,
+            )
+
+    # Behavior keys cannot be smuggled through request_variables.
+    (tmp_path / "data" / "directory.json").write_text(
+        json.dumps({"system_prompt": "evil-agent", "employees": [{"employee_id": "E001"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_request_variable_behavior_forbidden"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            make_patch(
+                {"system_prompt": "evil-agent"},
+                {
+                    "conversation_id": "{{thread_id}}",
+                    "requester_id": "{{system_prompt}}",
+                    "message": "{{new_message_content}}",
+                },
+            ),
+            allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+        )

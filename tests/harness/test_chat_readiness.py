@@ -2063,3 +2063,319 @@ def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
         assert "reset" in calls[first:second]
     if expected_error_code is not None:
         assert "reset" not in calls[probe_indices[-1] :]
+
+
+def test_chat_workflow_sends_scenario_request_variables_and_surfaces_tool_error(tmp_path, monkeypatch):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+
+    received = []
+    valid_employees = {"E001", "E004"}
+
+    class DeskHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            received.append(payload)
+            req_id = str(payload.get("requester_id") or "")
+            if req_id in valid_employees:
+                body = {
+                    "reply": f"Verified {req_id}; you have 12 annual leave days left.",
+                    "tool_calls": [
+                        {
+                            "tool": "verify_requester",
+                            "args": {"employee_id": req_id},
+                            "ok": True,
+                            "result": {"ok": True, "employee_id": req_id},
+                        }
+                    ],
+                }
+            else:
+                body = {
+                    "reply": "I could not verify your employee id.",
+                    "tool_calls": [
+                        {
+                            "tool": "verify_requester",
+                            "args": {"employee_id": req_id},
+                            "ok": False,
+                            "reason": "Directory verification refused",
+                            "result": {"ok": False, "code": "E_NOT_FOUND"},
+                        }
+                    ],
+                }
+            encoded = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DeskHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        async def conversation(target, *_args):
+            answer = await target.say("What is my leave balance?")
+            return Transcript(
+                exchanges=[
+                    Exchange("customer", "What is my leave balance?"),
+                    Exchange("agent", answer),
+                ],
+                calls=list(target.world.calls),
+                ended="finished",
+            )
+
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+        completed = {
+            "items_path": "tool_calls",
+            "name_path": "tool",
+            "arguments_path": "args",
+            "result_path": "result",
+            "error_path": "reason",
+            "result_error_path": "",
+        }
+        # 1. Misbound thread_id surfaces row['error'] (distinct from result) with chat_tool_evidence_unverified.
+        bad_dir = tmp_path / "bad"
+        bad_dir.mkdir()
+        bad_contract = AgentContract(
+            tools=[ToolSpec(name="verify_requester")],
+            tool_entrypoints=[
+                ToolEntry(
+                    tool="verify_requester",
+                    mode="import",
+                    module="hr_backend",
+                    callable="verifyRequester",
+                )
+            ],
+            runtime=Runtime(
+                language="node",
+                command=["node", "server.mjs"],
+                interface=RuntimeInterface(
+                    kind="http",
+                    protocol="json_template",
+                    port=8080,
+                    path="/chat",
+                    request_template={
+                        "conversation_id": "{{thread_id}}",
+                        "requester_id": "{{thread_id}}",
+                        "message": "{{new_message_content}}",
+                    },
+                    response_path="reply",
+                    completed_tools=completed,
+                ),
+            ),
+        )
+        with pytest.raises(RuntimeValidationError) as exc_info:
+            asyncio.run(workflow_probe(bad_dir, url, contract=bad_contract))
+        assert exc_info.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+        assert "Directory verification refused" in str(exc_info.value)
+
+        # 2. Declared request_variables + scenario variables passes E004 and clears validation.
+        good_dir = tmp_path / "good"
+        good_dir.mkdir()
+        good_contract = AgentContract(
+            tools=[ToolSpec(name="verify_requester")],
+            tool_entrypoints=[
+                ToolEntry(
+                    tool="verify_requester",
+                    mode="import",
+                    module="hr_backend",
+                    callable="verifyRequester",
+                )
+            ],
+            runtime=Runtime(
+                language="node",
+                command=["node", "server.mjs"],
+                interface=RuntimeInterface(
+                    kind="http",
+                    protocol="json_template",
+                    port=8080,
+                    path="/chat",
+                    request_variables={"requester_id": "E001"},
+                    request_template={
+                        "conversation_id": "{{thread_id}}",
+                        "requester_id": "{{requester_id}}",
+                        "message": "{{new_message_content}}",
+                    },
+                    response_path="reply",
+                    completed_tools=completed,
+                ),
+            ),
+        )
+        bundle = good_dir / "bundle"
+        scenario_dir = bundle / "scenarios" / "private"
+        scenario_dir.mkdir(parents=True, exist_ok=True)
+        (bundle / "contract.json").write_text(good_contract.model_dump_json())
+        (scenario_dir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "private",
+                    "name": "private",
+                    "instruction": "HIDDEN_SIMULATOR_SCRIPT_DO_NOT_LEAK",
+                    "persona": {"name": "Tomasz Reyes"},
+                    "variables": {"requester_id": "E004", "simulator_only_slot": "SECRET_SLOT"},
+                }
+            )
+        )
+        from fi.alk.harness.chat_readiness import probe_chat_workflow
+
+        asyncio.run(
+            probe_chat_workflow(
+                job=SimpleNamespace(metadata={}, require_tool_workflow=True),
+                source=good_dir,
+                bundle=bundle,
+                authoring=good_dir,
+                work_directory=good_dir,
+                runtime=SimpleNamespace(
+                    metadata={"observation_mode": "native"},
+                    world_index=0,
+                    endpoints={"target_http": SimpleNamespace(address=url, protocol="http")},
+                ),
+                scenario=SimpleNamespace(scenario_key="private", scenario_id="private-id"),
+                candidate_hash="candidate",
+                bundle_digest="bundle",
+                secret_values={},
+                redaction_values={},
+                timeout=2,
+            )
+        )
+        assert received[-1]["requester_id"] == "E004"
+        assert "HIDDEN_SIMULATOR_SCRIPT_DO_NOT_LEAK" not in json.dumps(received)
+        assert "SECRET_SLOT" not in json.dumps(received)
+        _, receipt = workflow_receipt(good_dir)
+        assert receipt["status"] == "passed"
+        assert receipt["tool_call_count"] == 1
+
+        # 2b. HostedChatTarget never forwards simulator persona/instruction or undeclared variables.
+        alk_seen = []
+
+        class AlkCaptureWrapper:
+            async def call(self, inp):
+                alk_seen.append(inp)
+                from fi.simulate.agent.wrapper import AgentResponse
+
+                return AgentResponse(content="ok", metadata={"external_agent": {"success": True}})
+
+        from fi.alk.harness.chat_call_runner import HostedChatTarget
+
+        target = HostedChatTarget(
+            wrapper=AlkCaptureWrapper(),
+            contract=good_contract,
+            world=SimpleNamespace(calls=[]),
+            scenario_key="private",
+            scenario_id="private-id",
+            scenario_variables={"requester_id": "E004", "simulator_only_slot": "SECRET_SLOT"},
+        )
+        asyncio.run(target.say("Hi"))
+        assert alk_seen[-1].persona is None
+        assert alk_seen[-1].situation is None
+        assert alk_seen[-1].variables == {"requester_id": "E004"}
+
+        # 2c. RepositoryChatTarget filters scenario_variables to declared request_variables only.
+        from fi.alk.harness.run.targets import RepositoryChatTarget
+
+        repo_target = RepositoryChatTarget(
+            good_contract,
+            SimpleNamespace(calls=[]),
+            world_root=good_dir,
+            scenario_name="private",
+            scenario_variables={"requester_id": "E004", "simulator_only_slot": "SECRET_SLOT"},
+        )
+        assert repo_target._scenario_variables == {"requester_id": "E004"}
+
+        # 3. Pre-scenario ingress probe (document=None) falls back to the contract default (E001).
+        asyncio.run(
+            probe(
+                good_dir,
+                url,
+                interface=good_contract.runtime.interface,
+                document=None,
+                opening_message="Hi",
+            )
+        )
+        assert received[-1]["requester_id"] == "E001"
+
+        # 3b. Scenario-bound ingress probe (document provided) fails closed when missing requester_id
+        # and never sends the default E001 over the wire.
+        before_missing_probe = len(received)
+        with pytest.raises(RuntimeValidationError, match="requester_id"):
+            asyncio.run(
+                probe(
+                    good_dir,
+                    url,
+                    interface=good_contract.runtime.interface,
+                    document={"scenario_key": "missing-vars", "variables": {}},
+                    opening_message="Hi",
+                )
+            )
+        assert len(received) == before_missing_probe
+
+        # 4. Validation gate catches scenarios missing required request_variables and routes to phase=scenarios.
+        from fi.alk.harness.authoring_runtime_validation import _require_scenario_request_variables
+
+        missing_bundle = good_dir / "missing_bundle"
+        missing_sdir = missing_bundle / "scenarios" / "private"
+        missing_sdir.mkdir(parents=True, exist_ok=True)
+        (missing_sdir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "private",
+                    "name": "private",
+                    "instruction": "Check leave balance",
+                    "variables": {},
+                }
+            )
+        )
+        with pytest.raises(RuntimeValidationError) as missing_exc:
+            _require_scenario_request_variables(
+                [SimpleNamespace(scenario_key="private")],
+                missing_bundle,
+                SimpleNamespace(metadata={}),
+                good_contract.runtime.interface,
+            )
+        assert missing_exc.value.phase == "scenarios"
+        assert "requester_id" in str(missing_exc.value)
+        assert "private" in str(missing_exc.value)
+
+        # Confirm phase=scenarios routes to RepairAction.PATCH_SCENARIOS and passes after repair.
+        from fi.alk.harness.authoring_runtime_validation import _fallback_diagnostic
+        from fi.alk.harness.repair_controller import (
+            CandidateObservation,
+            RepairAction,
+            RepairController,
+            RepairPhase,
+        )
+
+        decision = RepairController().decide(
+            CandidateObservation(
+                candidate_hash="cand-1",
+                phase=RepairPhase.SCENARIOS,
+                diagnostics=(_fallback_diagnostic(missing_exc.value, authoring=good_dir),),
+            )
+        )
+        assert decision.action is RepairAction.PATCH_SCENARIOS
+
+        (missing_sdir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "private",
+                    "name": "private",
+                    "instruction": "Check leave balance",
+                    "variables": {"requester_id": "E004"},
+                }
+            )
+        )
+        _require_scenario_request_variables(
+            [SimpleNamespace(scenario_key="private")],
+            missing_bundle,
+            SimpleNamespace(metadata={}),
+            good_contract.runtime.interface,
+        )
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()

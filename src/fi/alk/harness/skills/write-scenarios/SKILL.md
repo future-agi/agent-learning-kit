@@ -183,7 +183,7 @@ afterwards. It is a whole conversation from first contact to a settled outcome, 
 | `use_case` | Which of the agent's use cases this belongs to, copied from the contract word for word. Results are grouped by matching this string exactly, so a rewording becomes a group of its own. | no |
 | `branch` | What is true here that is not true of its siblings in the same use case. | no |
 | `tests` | One line: the condition this scenario passes on. Shown to people as "passes when", so write it to complete that phrase. | no |
-| `variables` | Extra values the prompt asks for, by slot name. Each is substituted into the prompt where its name appears. | when the prompt asks |
+| `variables` | Extra values the prompt asks for by slot name, plus any per-scenario HTTP request variables declared by the contract (`PER-SCENARIO REQUEST VARIABLES`, such as `requester_id`) matching this scenario's caller/record. | when the prompt or HTTP interface asks |
 | `max_turns` | How many turns the conversation may take. Defaults to 10. | no |
 
 ### One situation, and every field written from it

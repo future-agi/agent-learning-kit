@@ -105,6 +105,54 @@ def _scenario_mentions_external_url(document: Mapping[str, Any]) -> bool:
     return False
 
 
+def _require_scenario_request_variables(scenarios, bundle: Path, job, interface) -> None:
+    """Ensure every saved scenario supplies valid values for ``interface.request_variables``.
+
+    When ``runtime_repair`` adds ``request_variables`` to an existing contract after scenarios
+    were authored, raising under ``phase="scenarios"`` routes the suite to scenario repair so
+    every scenario gets its own real caller/record value instead of running as a default.
+    """
+    from fi.simulate.agent.wrappers.http import is_valid_request_variable_value
+
+    from .chat_call_runner import _scenario_document, _with_scenario_edits
+
+    req_vars = (
+        getattr(interface, "request_variables", None) or {}
+        if interface is not None and getattr(interface, "kind", None) == "http"
+        else {}
+    )
+    if not req_vars:
+        return
+    missing_by_scenario: list[str] = []
+    for item in scenarios:
+        source_key = getattr(item, "source_scenario_key", None) or item.scenario_key
+        document = _with_scenario_edits(
+            _scenario_document(bundle, source_key),
+            getattr(job, "metadata", None),
+            source_key,
+        )
+        raw_vars = document.get("variables") if isinstance(document, dict) else None
+        provided = raw_vars if isinstance(raw_vars, dict) else {}
+        missing = sorted(
+            name
+            for name in req_vars
+            if not is_valid_request_variable_value(provided.get(name))
+        )
+        if missing:
+            missing_by_scenario.append(f"{item.scenario_key} ({', '.join(missing)})")
+    if missing_by_scenario:
+        examples = ", ".join(
+            f"{name} (e.g. {default!r})" for name, default in sorted(req_vars.items())
+        )
+        raise RuntimeValidationError(
+            "scenarios",
+            "Scenario(s) are missing valid HTTP request variable(s) "
+            f"{examples}: {'; '.join(missing_by_scenario)}. "
+            "Populate each required key in each scenario's variables matching that "
+            "scenario's caller/record.",
+        )
+
+
 def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
     """Rank representative scenarios for seal chat verification.
 
@@ -2271,6 +2319,9 @@ async def validate_once(
                             "environment",
                             "Chat readiness requires a representative scenario",
                         )
+                    _require_scenario_request_variables(
+                        scenarios, bundle, job, interface
+                    )
                     candidates = _representative_chat_candidates(scenarios, bundle)
                     representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")

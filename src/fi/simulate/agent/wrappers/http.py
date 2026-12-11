@@ -177,6 +177,8 @@ class HTTPAgentWrapper(AgentWrapper):
         completed_tool_events: Optional[Mapping[str, Any]] = None,
         completed_tools: Optional[Mapping[str, Any]] = None,
         setup_secrets: Optional[Mapping[str, str]] = None,
+        request_variables: Optional[Mapping[str, str]] = None,
+        allow_request_variable_defaults: bool = False,
         sse: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not endpoint:
@@ -254,6 +256,20 @@ class HTTPAgentWrapper(AgentWrapper):
             if not isinstance(value, str) or not value or len(value.encode()) > 65536:
                 raise ValueError("HTTP setup target secret missing or oversized")
             self._setup_secret_values[name] = value
+        self.request_variables: dict[str, str] = {}
+        self.allow_request_variable_defaults = bool(allow_request_variable_defaults)
+        if len(request_variables or {}) > 16:
+            raise ValueError("HTTP request variables exceed limit")
+        for name, default in (request_variables or {}).items():
+            if (
+                not isinstance(name, str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                or name in HTTP_TEMPLATE_BUILTIN_NAMES
+                or name in self._setup_secret_values
+                or not is_valid_request_variable_value(default)
+            ):
+                raise ValueError("HTTP request variable declaration invalid")
+            self.request_variables[name] = str(default)
         self._correlation_id: str | None = None
         self._observed_event_ids: set[tuple[str, str]] = set()
         self._response_text = ""
@@ -294,11 +310,14 @@ class HTTPAgentWrapper(AgentWrapper):
         try:
             headers = self._request_headers()
             await self._run_request(self._ensure_setup, input, headers)
+            variable_values = self._variable_values(input)
             headers = _template_headers(
                 headers,
                 self.headers_template,
                 _template_context(
-                    input, extra={**self._setup_values, **self._setup_secret_values}
+                    input,
+                    defaults=variable_values,
+                    extra={**self._setup_values, **self._setup_secret_values},
                 ),
             )
             self._response_text = ""
@@ -306,7 +325,10 @@ class HTTPAgentWrapper(AgentWrapper):
             stage = "transport"
             request_payload = self._request_payload(input)
             endpoint = _render_endpoint_path(
-                self.endpoint, _template_context(input, extra=self._setup_values)
+                self.endpoint,
+                _template_context(
+                    input, defaults=variable_values, extra=self._setup_values
+                ),
             )
             stream_result = None
             async_content_override: str | None = None
@@ -593,11 +615,35 @@ class HTTPAgentWrapper(AgentWrapper):
             raise TimeoutError("HTTP call deadline exceeded")
         return min(self.timeout, remaining)
 
+    def _variable_values(self, input: AgentInput) -> dict[str, str]:
+        if not self.request_variables:
+            return {}
+        provided = input.variables if isinstance(input.variables, Mapping) else {}
+        resolved: dict[str, str] = {}
+        for name, default in self.request_variables.items():
+            raw = provided.get(name)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                if self.allow_request_variable_defaults:
+                    resolved[name] = default
+                    continue
+                raise ValueError(
+                    f"HTTP request variable {name!r} is required by the interface "
+                    "but missing from scenario variables"
+                )
+            if not is_valid_request_variable_value(raw):
+                raise ValueError(f"HTTP request variable {name!r} is invalid")
+            resolved[name] = str(raw)
+        return resolved
+
     def _request_payload(self, input: AgentInput) -> dict[str, Any]:
         if self.protocol == "json_template":
             rendered = _render_template(
                 self.request_template,
-                _template_context(input, extra=self._setup_values),
+                _template_context(
+                    input,
+                    defaults=self._variable_values(input),
+                    extra=self._setup_values,
+                ),
             )
             if not isinstance(rendered, Mapping):
                 raise ValueError("json_template request must render to a JSON object")
@@ -642,7 +688,11 @@ class HTTPAgentWrapper(AgentWrapper):
     ) -> None:
         if self._setup_complete or not self.setup_requests:
             return
-        context = _template_context(input, extra=self._setup_values)
+        context = _template_context(
+            input,
+            defaults=self._variable_values(input),
+            extra=self._setup_values,
+        )
         parsed = urlparse(self.endpoint)
         origin = f"{parsed.scheme}://{parsed.netloc}/"
         for item in self.setup_requests:
@@ -1802,7 +1852,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 identities.add(key)
             if spec.id_path and identity in self._observed_event_ids:
                 continue
-            error = _select_optional_error(
+            error = _select_optional_error_value(
                 item,
                 spec.error_path,
                 invalid_path_message="invalid completed tool row",
@@ -1815,14 +1865,16 @@ class HTTPAgentWrapper(AgentWrapper):
                 or not isinstance(arguments, dict)
             ):
                 raise ValueError("invalid completed tool row")
-            result_error = _tool_result_error(result, spec.result_error_path)
+            result_error = _tool_result_error_value(result, spec.result_error_path)
             json.dumps([arguments, result], allow_nan=False)
+            error_text = _error_text(error, result_error)
             completed.append(
                 {
                     "name": name,
                     "arguments": arguments,
                     "result": result,
-                    "ok": not (error or result_error),
+                    "ok": not (bool(error) or bool(result_error)),
+                    **({"error": error_text} if error_text else {}),
                     # The id the agent gave the call, kept on the kit's record of it; nothing pairs records by it yet.
                     **({"id": key} if key else {}),
                 }
@@ -1974,10 +2026,10 @@ class HTTPAgentWrapper(AgentWrapper):
                 observation, failure.result_path if failure else spec.result_path
             )
             if failure:
-                error = True
+                error: bool | str = True
             else:
                 try:
-                    error = _select_optional_error(
+                    error = _select_optional_error_value(
                         observation,
                         spec.error_path,
                         invalid_path_message="invalid completed tool data",
@@ -1999,16 +2051,18 @@ class HTTPAgentWrapper(AgentWrapper):
                 raise _ResponseFailure(
                     "tool_events", self._response_status, "invalid completed tool data"
                 )
-            result_error = (
-                False if failure else _tool_result_error(result, spec.result_error_path)
+            result_error: bool | str = (
+                False if failure else _tool_result_error_value(result, spec.result_error_path)
             )
             json.dumps([arguments, result], allow_nan=False)
+            error_text = _error_text(error, result_error)
             completed.append(
                 {
                     "name": name,
                     "arguments": arguments,
                     "result": result,
-                    "ok": not (error or result_error),
+                    "ok": not (bool(error) or bool(result_error)),
+                    **({"error": error_text} if error_text else {}),
                     # The id the agent gave the call: the one its action and its completion share.
                     **({"id": str(key)} if key not in (None, "") else {}),
                 }
@@ -2141,25 +2195,63 @@ def _latest_user_message_text(input: AgentInput) -> str:
     return ""
 
 
+HTTP_TEMPLATE_BUILTIN_NAMES = frozenset(
+    {
+        "thread_id",
+        "execution_id",
+        "turn_index",
+        "scenario_name",
+        "persona",
+        "situation",
+        "expected_outcome",
+        "messages",
+        "new_message",
+        "new_message_content",
+        "user_message",
+        "tools",
+        "metadata",
+    }
+)
+
+
+def is_valid_request_variable_value(value: Any) -> bool:
+    """Whether ``value`` is a safe non-empty scalar string for HTTP request_variables."""
+    if not isinstance(value, str):
+        return False
+    if not value or value != value.strip() or len(value) > 256:
+        return False
+    if "{{" in value or "}}" in value:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    return True
+
+
 def _template_context(
-    input: AgentInput, *, extra: Optional[Mapping[str, Any]] = None
+    input: AgentInput,
+    *,
+    extra: Optional[Mapping[str, Any]] = None,
+    defaults: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     latest_user_message = _latest_user_message_text(input)
-    context = {
-        "thread_id": input.thread_id,
-        "execution_id": input.execution_id,
-        "turn_index": input.turn_index,
-        "scenario_name": input.scenario_name,
-        "persona": input.persona,
-        "situation": input.situation,
-        "expected_outcome": input.expected_outcome,
-        "messages": [dict(message) for message in input.messages],
-        "new_message": dict(input.new_message or {}),
-        "new_message_content": str((input.new_message or {}).get("content") or ""),
-        "user_message": latest_user_message,
-        "tools": list(input.tools),
-        "metadata": dict(input.metadata),
-    }
+    context: dict[str, Any] = dict(defaults or {})
+    context.update(
+        {
+            "thread_id": input.thread_id,
+            "execution_id": input.execution_id,
+            "turn_index": input.turn_index,
+            "scenario_name": input.scenario_name,
+            "persona": input.persona,
+            "situation": input.situation,
+            "expected_outcome": input.expected_outcome,
+            "messages": [dict(message) for message in input.messages],
+            "new_message": dict(input.new_message or {}),
+            "new_message_content": str((input.new_message or {}).get("content") or ""),
+            "user_message": latest_user_message,
+            "tools": list(input.tools),
+            "metadata": dict(input.metadata),
+        }
+    )
     context.update(dict(extra or {}))
     return context
 
@@ -2272,14 +2364,14 @@ def _decode_json_or_sse(text: str) -> Any:
         )
 
 
-def _select_optional_error(
+def _select_optional_error_value(
     source: Any,
     path: str,
     *,
     invalid_path_message: str,
     invalid_value_message: str,
-) -> bool:
-    """Resolve an optional missing, null, boolean, or string error flag."""
+) -> bool | str:
+    """Resolve an optional missing, null, boolean, or string error flag, preserving string text."""
     if not path:
         return False
     if path.startswith("$") and not path.startswith("$."):
@@ -2301,22 +2393,53 @@ def _select_optional_error(
             raise ValueError(invalid_path_message)
     if current is None:
         return False
-    if type(current) is bool or isinstance(current, str):
-        return bool(current)
+    if type(current) is bool:
+        return current
+    if isinstance(current, str):
+        return current if current else False
     raise ValueError(invalid_value_message)
 
 
-def _tool_result_error(result: Any, path: str) -> bool:
+def _select_optional_error(
+    source: Any,
+    path: str,
+    *,
+    invalid_path_message: str,
+    invalid_value_message: str,
+) -> bool:
+    """Resolve an optional missing, null, boolean, or string error flag."""
+    return bool(
+        _select_optional_error_value(
+            source,
+            path,
+            invalid_path_message=invalid_path_message,
+            invalid_value_message=invalid_value_message,
+        )
+    )
+
+
+def _tool_result_error_value(result: Any, path: str) -> bool | str:
     if not path:
         return False
     current = json.loads(result) if isinstance(result, str) else result
     json.dumps(current, allow_nan=False)
-    return _select_optional_error(
+    return _select_optional_error_value(
         current,
         path,
         invalid_path_message="invalid tool result error path",
         invalid_value_message="tool result error must be null, boolean or string",
     )
+
+
+def _tool_result_error(result: Any, path: str) -> bool:
+    return bool(_tool_result_error_value(result, path))
+
+
+def _error_text(*values: bool | str) -> str:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value[:512]
+    return ""
 
 
 def _select_response_value(payload: Any, path: str, *, text: bool = False) -> Any:

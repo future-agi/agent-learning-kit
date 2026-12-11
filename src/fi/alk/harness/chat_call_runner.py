@@ -988,12 +988,19 @@ class HostedChatTarget:
         scenario_id: str,
         faults: list[dict[str, Any]] | None = None,
         door: Any = None,
+        scenario_variables: Mapping[str, Any] | None = None,
     ) -> None:
+        from .chat_transport import filter_request_variables
+
+        interface = contract.runtime.interface if contract.runtime else None
         self._wrapper = wrapper
         self._contract = contract
         self.world = world
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
+        self._scenario_variables = filter_request_variables(
+            interface, dict(scenario_variables or {})
+        )
         self._messages: list[dict[str, Any]] = []
         self._tool_call_ids: set[str] = set()
         self._turn = 0
@@ -1090,6 +1097,7 @@ class HostedChatTarget:
                     and self._contract.runtime.interface
                     and self._contract.runtime.interface.include_tools
                     else [],
+                    variables=dict(self._scenario_variables),
                 )
             )
             trace = dict((response.metadata or {}).get("external_agent") or {})
@@ -1772,6 +1780,9 @@ class HostedChatCallRunner:
                 scenario_key=scenario.scenario_key,
                 scenario_id=scenario.scenario_id,
                 door=door,
+                scenario_variables=document.get("variables")
+                if isinstance(document.get("variables"), Mapping)
+                else None,
             )
             self.received = target.received
         try:
