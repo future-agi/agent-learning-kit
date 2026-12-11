@@ -548,7 +548,7 @@ def _setup_validate_once_harness(
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
     monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", make_bundle)
     monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(scenario_source, "load_scenarios", lambda *a: scenarios)
+    monkeypatch.setattr(scenario_source, "load_scenarios", lambda *a, **k: scenarios)
     monkeypatch.setattr(source_data_invariants, "author_invariants", invariants)
     monkeypatch.setattr(source_data_invariants, "check_invariants", check)
     monkeypatch.setattr(validation, "_freeze_certified_bundle", freeze)

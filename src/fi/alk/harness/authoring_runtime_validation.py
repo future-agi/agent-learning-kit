@@ -187,6 +187,7 @@ def _write_runtime_evidence(
     world_isolation,
     chat_ingress,
     native_observation: bool = False,
+    invariants_skipped: bool = False,
     source_invariants_warnings: tuple[str, ...] = (),
     source_invariants_skipped: bool = False,
 ) -> None:
@@ -259,6 +260,12 @@ def _write_runtime_evidence(
             limitations.append(
                 "No saved source-data invariants applied to this candidate agent version; "
                 "source invariants were not re-authored during certify-only"
+            )
+        if invariants_skipped:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                "source invariants were not re-checked for an uploaded bundle; "
+                "its seed is digest-verified"
             )
     one_world_at_a_time = (
         world_isolation is CheckStatus.NOT_APPLICABLE
@@ -1608,6 +1615,7 @@ def _runtime_provider(
     capabilities = None if local_runtime else outbound.load_capabilities(unlink=False)
     transport = outbound.RequestsTransport()
     return process_runtime.ProcessRuntimeProvider(
+        check_host_engine_binaries=local_runtime,
         secrets_path=secrets,
         secret_purpose_map=hosted_entrypoint.job_secret_purposes(job),
         # A local parity run shares the host/container process namespace and must resolve
@@ -1660,6 +1668,7 @@ async def validate_once(
     secrets_path=Path("/run/futureagi/secrets.json"),
     local_runtime: bool = False,
     reuse_invariants_only: bool = False,
+    skip_invariants: bool = False,
     warn_on_source_invariants: bool = False,
     invariant_warnings: list[str] | None = None,
     review=None,
@@ -1982,7 +1991,8 @@ async def validate_once(
                 return 0
             lanes = len(runtimes) or 1
             phase = "scenarios"
-            scenarios = await asyncio.to_thread(load_scenarios, bundle)
+            # Loading must not run uploaded module bodies in this credential-bearing controller.
+            scenarios = await asyncio.to_thread(load_scenarios, bundle, defer_execution=True)
             if len(scenarios) != job.scenario_count:
                 raise RuntimeValidationError(
                     phase, "Runtime scenario count differs from the requested count"
@@ -2397,18 +2407,26 @@ async def validate_once(
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-            print("runtime validation: reviewing source data invariants", flush=True)
-            invariants[:] = await author_invariants(
-                source,
-                authoring,
-                baseline.read_only(),
-                endpoints=runtime.endpoints,
-                reuse_only=reuse_invariants_only,
-                allow_empty_on_reuse=warn_on_source_invariants,
-            )
-            # Review probes may have effects; none belongs in the test baseline.
-            await provider.reset(runtime, work_directory=work)
-            baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
+            if skip_invariants:
+                print(
+                    "source-data invariants: skipped for an uploaded bundle "
+                    "(seed is digest-verified)",
+                    flush=True,
+                )
+                invariants[:] = []
+            else:
+                print("runtime validation: reviewing source data invariants", flush=True)
+                invariants[:] = await author_invariants(
+                    source,
+                    authoring,
+                    baseline.read_only(),
+                    endpoints=runtime.endpoints,
+                    reuse_only=reuse_invariants_only,
+                    allow_empty_on_reuse=warn_on_source_invariants,
+                )
+                # Review probes may have effects; none belongs in the test baseline.
+                await provider.reset(runtime, work_directory=work)
+                baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
             try:
                 await check_invariants(baseline.read_only(), invariants)
             except ValueError as exc:
@@ -2586,6 +2604,7 @@ async def validate_once(
                     reset_equivalence=CheckStatus.PASSED,
                     world_isolation=world_isolation,
                     chat_ingress=chat_ingress,
+                    invariants_skipped=skip_invariants,
                     source_invariants_warnings=tuple(collected_invariant_warnings),
                     source_invariants_skipped=bool(
                         warn_on_source_invariants and not invariants

@@ -105,6 +105,10 @@ class UnsupportedTargetRefusal(BaseModel):
 
 _POLICIES = MappingProxyType(
     {
+        "host_engine_binary_missing": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+        ),
         "schema_type_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.COMPILER,
