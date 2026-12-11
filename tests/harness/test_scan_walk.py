@@ -3909,7 +3909,7 @@ def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed
     }
     assert _kinds(agent) == {
         "AGENTCC_MODEL": "optional",
-        "AGENT_FAKE_MODEL": "optional",
+        "AGENT_FAKE_MODEL": "unclear",
         "COPIED_FLAG": "optional",
         "GATEWAY_URL": "required",
         "LIVE_MODEL": "unclear",
@@ -3921,6 +3921,11 @@ def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed
     [
         ("x = os.environ['KEY']\n", "required"),
         ("x = os.getenv('KEY', 'fallback')\n", "optional"),
+        ("x = os.getenv('KEY', '')\n", "unclear"),
+        ("x = os.environ.get('KEY', None)\n", "unclear"),
+        ("x = os.getenv('KEY', default='')\n", "unclear"),
+        ("client = Client(api_key=os.environ.get('KEY', ''))\n", "required"),
+        ("settings = Settings(key=os.environ.get('KEY', ''))\n", "unclear"),
         ("x = os.environ.get('KEY') or 'fallback'\n", "optional"),
         ("x = os.environ.get('KEY') == '1'\n", "optional"),
         ("x = os.getenv('KEY')\n", "unclear"),
