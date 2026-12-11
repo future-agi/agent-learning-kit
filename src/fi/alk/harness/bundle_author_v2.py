@@ -5243,19 +5243,19 @@ def with_stdio_mcp(
     swapped_servers: dict[str, dict[str, str]] = {}
     swapped_passthrough: set[str] = set()
     # The world stands in only for servers the sandbox can't start (`sandbox_cannot_start`: Node launchers). Any
-    # server the sandbox can run (a local python script, uvx, a binary) keeps running as on dev. A mapped server is
-    # swapped only when world-mcp serves every tool it maps; a passthrough one (the agent declares no tools, so
-    # world-mcp forwards the world's) only when the world serves tools at all.
+    # server the sandbox can run (a local python script, uvx, a binary) keeps running as on dev. One it can't start
+    # is always swapped, so the agent never starts it: with the tools of it world-mcp serves, which may be none
+    # (the contract may name none of them). A passthrough one (the agent declares no tools, so world-mcp forwards
+    # the world's) stays passthrough only when the world serves tools at all.
     unstartable = unstartable_servers(result)
     for server_name, mapped in result.plan.servers.items():
         if server_name not in unstartable:
             continue
-        if server_name in result.plan.passthrough:
-            if world_tools:
-                swapped_passthrough.add(server_name)
-                swapped_servers[server_name] = dict(mapped)
-        elif mapped and set(mapped.values()) <= world_tools:
-            swapped_servers[server_name] = dict(mapped)
+        if server_name in result.plan.passthrough and world_tools:
+            swapped_passthrough.add(server_name)
+        swapped_servers[server_name] = {
+            shown: tool for shown, tool in mapped.items() if tool in world_tools
+        }
     if not swapped_servers and not swapped_passthrough:
         return plan
     filtered_plan = replace(

@@ -2074,7 +2074,7 @@ def test_with_stdio_mcp_skips_node_and_browser_only_agents(tmp_path: Path) -> No
     assert STDIO_PLAN_ENV not in browser_plan.processes[0].environment
 
 
-def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_tools(
+def test_with_stdio_mcp_swaps_only_servers_the_sandbox_cant_start_with_the_tools_the_world_serves(
     tmp_path: Path,
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
@@ -2090,16 +2090,19 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
         ),
         encoding="utf-8",
     )
-    # Empty world: neither server is swapped.
+    def swapped(plan: Any) -> dict[str, Any]:
+        control = next(p for p in plan.processes if p.name == "agent")
+        return json.loads(control.environment[STDIO_PLAN_ENV])["servers"]
+
+    # Empty world: the sandbox can't start `bank`, so it is swapped with no tools; `local` is not touched.
     empty_plan = with_stdio_mcp(
         _plan_with_control(["python", "agent.py"]),
         tmp_path,
         {"tools": [], "tool_entrypoints": []},
     )
-    assert all(p.name != "world-mcp" for p in empty_plan.processes)
-    assert STDIO_PLAN_ENV not in empty_plan.processes[0].environment
+    assert swapped(empty_plan) == {"bank": {}}
 
-    # Partial world: `bank` exposes `mcp__bank__a` and `mcp__bank__b`, world only serves `mcp__bank__a`.
+    # The world serves neither of `bank`'s tools: swapped, and the stand-in lists none of them.
     partial_plan = with_stdio_mcp(
         _plan_with_control(["python", "agent.py"]),
         tmp_path,
@@ -2110,10 +2113,9 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
             ],
         },
     )
-    assert all(p.name != "world-mcp" for p in partial_plan.processes)
+    assert swapped(partial_plan) == {"bank": {}}
 
-    # A door-bound (in-process) tool is not served by world-mcp, so it never justifies a swap: the
-    # agent keeps its own working server.
+    # A door-bound (in-process) tool is not served by world-mcp, so the stand-in does not list it.
     door_only_plan = with_stdio_mcp(
         _plan_with_control(["python", "agent.py"]),
         tmp_path,
@@ -2124,8 +2126,7 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
             ],
         },
     )
-    assert all(p.name != "world-mcp" for p in door_only_plan.processes)
-    assert STDIO_PLAN_ENV not in door_only_plan.processes[0].environment
+    assert swapped(door_only_plan) == {"bank": {}}
 
     # Full coverage for `bank` by the world's authored tools, none for `local`: only `bank` is in
     # STDIO_PLAN_ENV, `local` stays untouched.
@@ -2738,11 +2739,14 @@ def test_user_built_bundle_empty_tools_with_unrelated_handler_keeps_local_python
 # --- the run-path launch of a user-built bundle whose contract binds its MCP tools to a test fake (TH-14717) --------
 
 
-def _launch_analyst_run(tmp_path: Path, servers: dict[str, Any] | None) -> tuple[Any, dict[str, Any], set[str]]:
+def _launch_analyst_run(
+    tmp_path: Path, servers: dict[str, Any] | None, *, names_slack_tool: bool = True
+) -> tuple[Any, dict[str, Any], set[str]]:
     """Author a bundle for a data-analyst-shaped agent and start its control process the way a run does (no
     validation). The agent has one tool of its own (`describe_schema`) and one it reaches over MCP
-    (`slack_post_message`), which the contract also binds to the source's test fake of that server. Returns the
-    bundle, what the launch was given, and the tools the world takes over from the agent."""
+    (`slack_post_message`), which the contract also binds to the source's test fake of that server, or leaves out
+    altogether (`names_slack_tool=False`: the builder dropped it). Returns the bundle, what the launch was given,
+    and the tools the world takes over from the agent."""
     import shutil
 
     from fi.alk.harness.bundle_author_v2 import author_bundle_v2
@@ -2787,6 +2791,10 @@ def _launch_analyst_run(tmp_path: Path, servers: dict[str, Any] | None) -> tuple
             {"name": "slack", "kind": "service", "engine": "mcp", "used_by": ["slack_post_message"]}
         ],
     }
+    if not names_slack_tool:
+        contract["tools"] = contract["tools"][:1]
+        contract["tool_entrypoints"] = contract["tool_entrypoints"][:1]
+        contract["dependencies"][0]["used_by"] = []
     authoring = tmp_path / "authoring"
     (authoring / "scenarios" / "s1").mkdir(parents=True)
     (authoring / "handlers").mkdir(parents=True)
@@ -2860,24 +2868,50 @@ def test_run_launch_swaps_an_npx_server_whose_tools_the_contract_bound_to_a_test
     assert world_side == {"slack_post_message"}
 
 
+def test_run_launch_swaps_an_npx_server_none_of_whose_tools_the_contract_names(tmp_path: Path) -> None:
+    """The builder dropped the Slack tools from the contract, so nothing maps to the `npx` server. It is swapped
+    all the same, with no tools, so a run never starts `npx`; the agent keeps its own tool."""
+    bundle, launched, world_side = _launch_analyst_run(tmp_path, _EXACT_SLACK, names_slack_tool=False)
+    control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {"slack": {}}
+    assert any(p.name == "world-mcp" for p in bundle.processes)
+    slack = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["slack"]
+    assert "npx" not in [slack["command"], *slack["args"]]
+    assert any(str(arg).endswith("world_mcp_stdio.py") for arg in slack["args"])
+    assert world_side == set()
+
+
+def test_run_launch_swaps_only_the_npx_server_beside_one_the_sandbox_can_start(tmp_path: Path) -> None:
+    """Two servers, so nothing says which serves the tool: the `npx` one is swapped with no tools, the python one
+    is left exactly as written, and the tool stays the agent's own."""
+    local = {"command": "python", "args": ["server.py"]}
+    bundle, launched, world_side = _launch_analyst_run(tmp_path, {"slack": _EXACT_SLACK["slack"], "local": local})
+    control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert json.loads(control.environment[STDIO_PLAN_ENV])["servers"] == {"slack": {}}
+    servers = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["local"] == local
+    assert any(str(arg).endswith("world_mcp_stdio.py") for arg in servers["slack"]["args"])
+    assert world_side == set()
+
+
+@pytest.mark.parametrize("names_slack_tool", [True, False], ids=["tool-named", "tool-dropped"])
 @pytest.mark.parametrize(
     "servers",
     [
         {"slack": {"command": "python", "args": ["server.py"]}},
         {"slack": {"command": "uvx", "args": ["slack-mcp-server"]}},
         {"slack": {"type": "http", "url": "https://mcp.example.test/mcp"}},
-        {"slack": _EXACT_SLACK["slack"], "local": {"command": "python", "args": ["server.py"]}},
         None,
     ],
-    ids=["python", "uvx", "http", "npx-beside-another-server", "no-mcp-json"],
+    ids=["python", "uvx", "http", "no-mcp-json"],
 )
 def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged(
-    tmp_path: Path, servers: dict[str, Any] | None
+    tmp_path: Path, servers: dict[str, Any] | None, names_slack_tool: bool
 ) -> None:
     """The same agent with a server the sandbox can start (python, uvx), a web server, or no `.mcp.json`: no plan,
     no world-mcp, the run starts from the build tree with the customer's file as written, and the tool stays the
-    agent's own. Two servers are left alone as well: nothing says which of them serves the tool."""
-    bundle, launched, world_side = _launch_analyst_run(tmp_path, servers)
+    agent's own."""
+    bundle, launched, world_side = _launch_analyst_run(tmp_path, servers, names_slack_tool=names_slack_tool)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in control.environment
     assert WORLD_MCP_URL_ENV not in control.environment
