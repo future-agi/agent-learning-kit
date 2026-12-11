@@ -6260,13 +6260,12 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         # A host the desktop file says nothing listens on.
         | {"localhost"}
     )
-    handed = [
-        path
-        for folder in ("kinds", "modules")
-        for path in sorted((SKILLS_ROOT / folder).glob("*.md"))
-    ]
-    # An empty folder would leave nothing to check.
-    assert handed
+    kind_files = sorted((SKILLS_ROOT / "kinds").glob("*.md"))
+    module_files = sorted((SKILLS_ROOT / "modules").glob("*.md"))
+    # Either folder left empty would leave its files unchecked.
+    assert kind_files, "skills/kinds/ holds no files"
+    assert module_files, "skills/modules/ holds no files"
+    handed = [*kind_files, *module_files]
     for path in handed:
         text = path.read_text(encoding="utf-8")
         tools = surface["write-scenarios"] | cua_tools
