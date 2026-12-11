@@ -47,7 +47,9 @@ def _environment(root: Path) -> AgentContract:
         handlers = {"put": "def handle(args, db):\n    return {'ok': 1}\n"}
 
     world = Notes(":memory:")
-    world.connection.executescript("CREATE TABLE note(id TEXT); INSERT INTO note(id) VALUES ('note-1');")
+    world.connection.executescript(
+        "CREATE TABLE note(id TEXT); INSERT INTO note(id) VALUES ('note-1');"
+    )
     save(world, root, notes="test", sequences=[])
     save_catalogue(Catalogue(sub_goals=[]), root)
     return AgentContract(
@@ -218,8 +220,7 @@ def test_a_writer_brief_stays_the_same_size_at_a_thousand_cases():
     grid = _grid()
     large_records = {
         f"t{t:02d}": {
-            f"c{c:02d}_id": [f"r-{t}-{c}-{r}" for r in range(30)]
-            for c in range(20)
+            f"c{c:02d}_id": [f"r-{t}-{c}-{r}" for r in range(30)] for c in range(20)
         }
         for t in range(10)
     }
@@ -261,14 +262,18 @@ def test_a_plan_too_thin_for_the_count_stops_at_what_it_holds_and_says_so(
     # Only once it cannot vary further, with why, does the suite stop at what it holds.
     why = "the agent has one tool and one kind of caller"
     said = _text(
-        asyncio.run(handlers["aim_for"]({"count": 50, "axes": thin, "cannot_widen": why}))
+        asyncio.run(
+            handlers["aim_for"]({"count": 50, "axes": thin, "cannot_widen": why})
+        )
     )
     line = f"this agent supports about {supports} distinct scenarios; wrote 0 of 50"
     assert line in said and why in said
     record = json.loads(
         (tmp_path / "generic-harness" / "yield.json").read_text(encoding="utf-8")
     )
-    assert record["supports"]["line"] == line and record["supports"]["cases"] == supports
+    assert (
+        record["supports"]["line"] == line and record["supports"]["cases"] == supports
+    )
     assert record["supports"]["why"] == why
     assert supported_count(tmp_path, 50) == supports
 
@@ -307,9 +312,16 @@ def test_a_bad_setting_never_stops_the_kit_importing():
     import subprocess
     import sys
 
-    env = {**os.environ, "ALK_HARNESS_CASES_PER_CELL": "four", "ALK_HARNESS_CASES_PER_WRITER": "0"}
+    env = {
+        **os.environ,
+        "ALK_HARNESS_CASES_PER_CELL": "four",
+        "ALK_HARNESS_CASES_PER_WRITER": "0",
+    }
     ran = subprocess.run(
-        [sys.executable, "-c", "import fi.alk.harness.scenario_tools"], env=env, capture_output=True, text=True
+        [sys.executable, "-c", "import fi.alk.harness.scenario_tools"],
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert ran.returncode == 0, ran.stderr[-500:]
 
@@ -328,16 +340,24 @@ def _one_round(tmp_path, monkeypatch):
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     assert sorted(deals) == ["d1", "d2"]
     for name, cells in deals.items():
-        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"{name}-0", cells[0], name))))
+        said = _text(
+            asyncio.run(handlers["submit_scenario"](_case(f"{name}-0", cells[0], name)))
+        )
         assert "kept" in said, said
     return handlers, kept, deals
 
 
-def _case(name: str, cell: tuple[str, str], deal: str = "", **more: Any) -> dict[str, Any]:
+def _case(
+    name: str, cell: tuple[str, str], deal: str = "", **more: Any
+) -> dict[str, Any]:
     return {
         "name": name,
         "instruction": "Keep a note.",
-        "coverage": {**{axis: "plain" for axis in CANONICAL_AXES}, "task": cell[0], "disposition": cell[1]},
+        "coverage": {
+            **{axis: "plain" for axis in CANONICAL_AXES},
+            "task": cell[0],
+            "disposition": cell[1],
+        },
         "deal": deal,
         **more,
     }
@@ -347,13 +367,17 @@ def _key(kept: list[Scenario], name: str) -> str:
     return next(one.scenario_key for one in kept if one.name == name)
 
 
-def test_a_deal_never_replaces_another_deal_s_case_by_name_or_key(tmp_path, monkeypatch):
+def test_a_deal_never_replaces_another_deal_s_case_by_name_or_key(
+    tmp_path, monkeypatch
+):
     # Dealing is on only above its threshold; these test a round once one is dealt.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
     handlers, kept, deals = _one_round(tmp_path, monkeypatch)
     theirs = deals["d2"][0]
 
-    by_name = _text(asyncio.run(handlers["submit_scenario"](_case("d2-0", theirs, "d1"))))
+    by_name = _text(
+        asyncio.run(handlers["submit_scenario"](_case("d2-0", theirs, "d1")))
+    )
     by_key = _text(
         asyncio.run(
             handlers["submit_scenario"](
@@ -362,7 +386,9 @@ def test_a_deal_never_replaces_another_deal_s_case_by_name_or_key(tmp_path, monk
         )
     )
 
-    assert "not written under deal d1" in by_name and "not written under deal d1" in by_key
+    assert (
+        "not written under deal d1" in by_name and "not written under deal d1" in by_key
+    )
     assert {one.name for one in kept} == {"d1-0", "d2-0"}
 
 
@@ -373,38 +399,70 @@ def test_a_deal_moves_its_own_case_only_onto_its_own_cells(tmp_path, monkeypatch
     off = next(cell for cell in deals["d2"] if cell not in deals["d1"])
 
     moved = _text(asyncio.run(handlers["submit_scenario"](_case("d1-0", off, "d1"))))
-    kept_on = _text(asyncio.run(handlers["submit_scenario"](_case("d1-0", deals["d1"][1], "d1"))))
+    kept_on = _text(
+        asyncio.run(handlers["submit_scenario"](_case("d1-0", deals["d1"][1], "d1")))
+    )
 
     assert "is not a cell of deal d1" in moved and "kept" in kept_on
     # Moving its own case frees the cell it left and keeps the deal's count: it still has two to write.
     for index in (0, 2):
-        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"d1-new-{index}", deals["d1"][index], "d1"))))
+        said = _text(
+            asyncio.run(
+                handlers["submit_scenario"](
+                    _case(f"d1-new-{index}", deals["d1"][index], "d1")
+                )
+            )
+        )
         assert "kept" in said, said
     assert sum(1 for one in kept if one.name.startswith("d1-")) == 3
 
 
-def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrote_the_case(tmp_path, monkeypatch):
+def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrote_the_case(
+    tmp_path, monkeypatch
+):
     # Dealing is on only above its threshold; these test a round once one is dealt.
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
     handlers, kept, deals = _one_round(tmp_path, monkeypatch)
     theirs = _key(kept, "d2-0")
 
     unowned_edit = _text(
-        asyncio.run(handlers["edit_scenario"]({"scenario_key": theirs, "name": "renamed", "deal": "d1"}))
+        asyncio.run(
+            handlers["edit_scenario"](
+                {"scenario_key": theirs, "name": "renamed", "deal": "d1"}
+            )
+        )
     )
-    plain_edit = _text(asyncio.run(handlers["edit_scenario"]({"scenario_key": theirs, "name": "renamed"})))
-    unowned_drop = _text(asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d1"})))
+    plain_edit = _text(
+        asyncio.run(
+            handlers["edit_scenario"]({"scenario_key": theirs, "name": "renamed"})
+        )
+    )
+    unowned_drop = _text(
+        asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d1"}))
+    )
     plain_drop = _text(asyncio.run(handlers["drop_scenario"]({"name": "d2-0"})))
-    everything = _text(asyncio.run(handlers["drop_scenario"]({"name": "*", "everything": True})))
-    plain_resubmit = _text(asyncio.run(handlers["submit_scenario"](_case("d2-0", deals["d2"][0]))))
+    everything = _text(
+        asyncio.run(handlers["drop_scenario"]({"name": "*", "everything": True}))
+    )
+    plain_resubmit = _text(
+        asyncio.run(handlers["submit_scenario"](_case("d2-0", deals["d2"][0])))
+    )
 
-    assert "not written under deal d1" in unowned_edit and "not written under deal d1" in unowned_drop
-    assert "A round of writers is out" in plain_edit and "A round of writers is out" in plain_drop
+    assert (
+        "not written under deal d1" in unowned_edit
+        and "not written under deal d1" in unowned_drop
+    )
+    assert (
+        "A round of writers is out" in plain_edit
+        and "A round of writers is out" in plain_drop
+    )
     assert "A round of writers is out" in plain_resubmit and "Not dropped" in everything
     assert {one.name for one in kept} == {"d1-0", "d2-0"}
 
     # The deal that wrote it may drop it, and that frees its place.
-    owned = _text(asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d2"})))
+    owned = _text(
+        asyncio.run(handlers["drop_scenario"]({"name": "d2-0", "deal": "d2"}))
+    )
     assert "dropped" in owned and {one.name for one in kept} == {"d1-0"}
 
     # Once the round ends, whoever dealt it changes the suite freely.
@@ -412,7 +470,9 @@ def test_while_a_round_is_out_edits_and_drops_go_only_through_the_deal_that_wrot
     assert "dropped" in _text(asyncio.run(handlers["drop_scenario"]({"name": "d1-0"})))
 
 
-def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(tmp_path, monkeypatch):
+def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 40, _grid(), can_grow=True)
@@ -420,7 +480,9 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(t
     # Plain progress check without deal=True never deals a round by itself; undealt submits stay kept.
     plain = _text(asyncio.run(handlers["suite_progress"]({})))
     assert not _deals_in(plain)
-    alone = _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
+    alone = _text(
+        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    )
     assert "kept" in alone and len(kept) == 1
 
     # Opting out of rounds never deals or refuses.
@@ -430,7 +492,9 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(t
     # Asked for nothing in particular after opting back in, progress deals the round itself.
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     assert len(dealt) == 10 and all(len(cells) >= 3 for cells in dealt.values())
-    said = _text(asyncio.run(handlers["submit_scenario"](_case("d1-0", dealt["d1"][0], "d1"))))
+    said = _text(
+        asyncio.run(handlers["submit_scenario"](_case("d1-0", dealt["d1"][0], "d1")))
+    )
     assert "kept" in said
 
 
@@ -440,10 +504,14 @@ def test_a_suite_within_one_writer_s_share_needs_no_deal(tmp_path, monkeypatch):
     handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
 
     assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
-    assert "kept" in _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
+    assert "kept" in _text(
+        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    )
 
 
-def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(tmp_path, monkeypatch):
+def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness import pre_run
 
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "16")
@@ -452,7 +520,9 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(tmp
     assert "kept" in _text(asyncio.run(handlers["submit_scenario"](first)))
 
     async def never(*_args, **_kwargs):
-        raise AssertionError("a pre-run conversation was written for a case with a taken name")
+        raise AssertionError(
+            "a pre-run conversation was written for a case with a taken name"
+        )
 
     monkeypatch.setattr(pre_run, "written", never)
     again = {
@@ -462,11 +532,25 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(tmp
     }
     said = _text(asyncio.run(handlers["submit_scenario"](again)))
 
-    assert "'Priya Raman' is taken by 'first'" in said and [one.name for one in kept] == ["first"]
+    assert "'Priya Raman' is taken by 'first'" in said and [
+        one.name for one in kept
+    ] == ["first"]
     # The same case resubmitted under its own name keeps its name.
-    assert "kept" in _text(asyncio.run(handlers["submit_scenario"]({**first, "instruction": "Keep a note, please."})))
-    checked = _text(asyncio.run(handlers["names_taken"]({"names": ["Priya Raman", "Tomas Herrera"]})))
-    assert "Priya Raman: taken by 'first'" in checked and "Tomas Herrera: free" in checked
+    assert "kept" in _text(
+        asyncio.run(
+            handlers["submit_scenario"](
+                {**first, "instruction": "Keep a note, please."}
+            )
+        )
+    )
+    checked = _text(
+        asyncio.run(
+            handlers["names_taken"]({"names": ["Priya Raman", "Tomas Herrera"]})
+        )
+    )
+    assert (
+        "Priya Raman: taken by 'first'" in checked and "Tomas Herrera: free" in checked
+    )
 
 
 def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatch):
@@ -474,16 +558,22 @@ def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatc
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
 
-    alone = _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
+    alone = _text(
+        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    )
     assert "kept" in alone
 
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     for index, cell in enumerate(dealt["d1"]):
-        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"mine-{index}", cell, "d1"))))
+        said = _text(
+            asyncio.run(handlers["submit_scenario"](_case(f"mine-{index}", cell, "d1")))
+        )
         assert "kept" in said, said
     assert len(kept) == 5
     assert "Deal d1 is written" in _text(
-        asyncio.run(handlers["submit_scenario"](_case("one-more", dealt["d1"][0], "d1")))
+        asyncio.run(
+            handlers["submit_scenario"](_case("one-more", dealt["d1"][0], "d1"))
+        )
     )
 
 
@@ -494,7 +584,11 @@ def test_deal_false_lets_one_session_write_without_rounds(tmp_path, monkeypatch)
 
     asyncio.run(handlers["suite_progress"]({"deal": False}))
     for index, task in enumerate(TASKS):
-        said = _text(asyncio.run(handlers["submit_scenario"](_case(f"solo-{index}", (task, "hurried")))))
+        said = _text(
+            asyncio.run(
+                handlers["submit_scenario"](_case(f"solo-{index}", (task, "hurried")))
+            )
+        )
         assert "kept" in said, said
     # Later progress calls deal nothing while the choice stands; dealing again is explicit.
     assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
@@ -504,16 +598,23 @@ def test_deal_false_lets_one_session_write_without_rounds(tmp_path, monkeypatch)
     )
 
 
-def test_below_the_deal_threshold_one_session_writes_unless_a_round_is_asked_for(tmp_path, monkeypatch):
+def test_below_the_deal_threshold_one_session_writes_unless_a_round_is_asked_for(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "30")
     handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
 
     assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
-    assert "kept" in _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
+    assert "kept" in _text(
+        asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    )
     # Below the threshold the builder cannot deal a round itself either.
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
-    assert "Deal d" not in said and "dealing is off for suites with 30 or fewer cases left to write" in said
+    assert (
+        "Deal d" not in said
+        and "dealing is off for suites with 30 or fewer cases left to write" in said
+    )
 
 
 @pytest.mark.parametrize(
@@ -539,7 +640,10 @@ def test_progress_reports_the_proof_counts_on_record(tmp_path, monkeypatch):
 
     said = _text(asyncio.run(handlers["suite_progress"]({})))
 
-    assert "2 of 12 written. Proofs on record: 1 proved, 0 kept as written, 1 not proved." in said
+    assert (
+        "2 of 12 written. Proofs on record: 1 proved, 0 kept as written, 1 not proved."
+        in said
+    )
 
 
 def _seeded_environment(
@@ -554,9 +658,14 @@ def _seeded_environment(
         }
 
     world = Orders(":memory:")
-    ddl = ["CREATE TABLE orders(orderId TEXT);", *[f"CREATE TABLE t{i:02d}(id TEXT);" for i in range(extra_tables)]]
+    ddl = [
+        "CREATE TABLE orders(orderId TEXT);",
+        *[f"CREATE TABLE t{i:02d}(id TEXT);" for i in range(extra_tables)],
+    ]
     world.connection.executescript("\n".join(ddl))
-    world.connection.executemany("INSERT INTO orders(orderId) VALUES (?)", [(o,) for o in order_ids])
+    world.connection.executemany(
+        "INSERT INTO orders(orderId) VALUES (?)", [(o,) for o in order_ids]
+    )
     for i in range(extra_tables):
         world.connection.execute(f"INSERT INTO t{i:02d}(id) VALUES (?)", (f"r-{i}",))
     save(world, root, notes="test", sequences=[])
@@ -568,15 +677,53 @@ def _seeded_environment(
     return AgentContract(
         agent="orders",
         real_use_cases=["look up an order"],
-        tools=[ToolSpec(name="get_order", read_only=True), ToolSpec(name="start_return")],
+        tools=[
+            ToolSpec(name="get_order", read_only=True),
+            ToolSpec(name="start_return"),
+        ],
         tool_entrypoints=[
-            {"tool": "get_order", "method": "GET", "effect": "read", "endpoint": "/orders"},
-            {"tool": "start_return", "method": "POST", "effect": "write", "endpoint": "/returns"},
-            {"tool": "create_return", "method": "POST", "effect": "write", "endpoint": "/returns/create"},
-            {"tool": "cancel_order", "method": "POST", "effect": "write", "endpoint": "/orders/cancel"},
-            {"tool": "check_out_order", "method": "POST", "effect": "write", "endpoint": "/orders/checkout"},
-            {"tool": "update_customer", "method": "POST", "effect": "write", "endpoint": "/customers"},
-            {"tool": "create_order", "method": "POST", "effect": "write", "endpoint": "/orders/create"},
+            {
+                "tool": "get_order",
+                "method": "GET",
+                "effect": "read",
+                "endpoint": "/orders",
+            },
+            {
+                "tool": "start_return",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/returns",
+            },
+            {
+                "tool": "create_return",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/returns/create",
+            },
+            {
+                "tool": "cancel_order",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/orders/cancel",
+            },
+            {
+                "tool": "check_out_order",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/orders/checkout",
+            },
+            {
+                "tool": "update_customer",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/customers",
+            },
+            {
+                "tool": "create_order",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/orders/create",
+            },
         ],
     )
 
@@ -584,15 +731,23 @@ def _seeded_environment(
 def test_deal_brief_lists_bounded_readable_record_ids(tmp_path, monkeypatch):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    contract = _seeded_environment(tmp_path, [f"ORD-{i:03d}" for i in range(1, 31)], extra_tables=12)
+    contract = _seeded_environment(
+        tmp_path, [f"ORD-{i:03d}" for i in range(1, 31)], extra_tables=12
+    )
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=12, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 12, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 12, "axes": _grid()})).get(
+        "is_error"
+    )
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = said.split("\n\nDeal ")[1:]
     assert len(_deals_in(said)) == 2 and len(sections) == 2
-    assert "orders.orderId: ORD-001" in sections[0] and "ORD-020" in sections[0] and "ORD-021" not in sections[0]
+    assert (
+        "orders.orderId: ORD-001" in sections[0]
+        and "ORD-020" in sections[0]
+        and "ORD-021" not in sections[0]
+    )
     assert "t11.id:" not in sections[0]
 
 
@@ -602,14 +757,15 @@ def test_deal_briefs_offset_record_slices_per_deal(tmp_path, monkeypatch):
     contract = _seeded_environment(tmp_path, [f"ORD-{i:03d}" for i in range(1, 21)])
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=15, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 15, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 15, "axes": _grid()})).get(
+        "is_error"
+    )
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = [part for part in said.split("\n\nDeal ") if "orders.orderId:" in part]
     assert len(sections) == 3
     first_ids = [
-        part.split("orders.orderId: ")[1].split(",")[0].strip()
-        for part in sections
+        part.split("orders.orderId: ")[1].split(",")[0].strip() for part in sections
     ]
     assert len(set(first_ids)) == 3
 
@@ -617,10 +773,14 @@ def test_deal_briefs_offset_record_slices_per_deal(tmp_path, monkeypatch):
 def test_deal_briefs_window_over_twenty_ids_and_rotate_tables(tmp_path, monkeypatch):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    contract = _seeded_environment(tmp_path, [f"ORD-{i:03d}" for i in range(1, 36)], extra_tables=10)
+    contract = _seeded_environment(
+        tmp_path, [f"ORD-{i:03d}" for i in range(1, 36)], extra_tables=10
+    )
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=15, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 15, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 15, "axes": _grid()})).get(
+        "is_error"
+    )
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = said.split("\n\nDeal ")[1:]
@@ -635,7 +795,9 @@ def test_deal_briefs_window_over_twenty_ids_and_rotate_tables(tmp_path, monkeypa
     assert "t09.id:" in said
 
 
-def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_created_rows(tmp_path, monkeypatch):
+def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_created_rows(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
 
@@ -678,14 +840,31 @@ def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_create
             ToolSpec(name="create_support_ticket"),
         ],
         tool_entrypoints=[
-            {"tool": "update_contact", "method": "POST", "effect": "write", "endpoint": "/contact"},
-            {"tool": "adjust_stock", "method": "POST", "effect": "write", "endpoint": "/stock"},
-            {"tool": "create_support_ticket", "method": "POST", "effect": "write", "endpoint": "/tickets"},
+            {
+                "tool": "update_contact",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/contact",
+            },
+            {
+                "tool": "adjust_stock",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/stock",
+            },
+            {
+                "tool": "create_support_ticket",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/tickets",
+            },
         ],
     )
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     cell = deals["d1"][0]
 
@@ -756,13 +935,19 @@ def test_invented_record_id_gate_allows_non_key_fields_non_id_columns_and_create
     assert not r4.get("is_error"), _text(r4)
 
 
-def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_lookup(tmp_path, monkeypatch):
+def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_lookup(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
 
     class Shop(GeneratedWorld):
         name = "shop"
-        tools = [{"name": "create_order"}, {"name": "add_item"}, {"name": "get_order_post"}]
+        tools = [
+            {"name": "create_order"},
+            {"name": "add_item"},
+            {"name": "get_order_post"},
+        ]
         handlers = {
             "create_order": (
                 "def handle(args, db):\n"
@@ -786,16 +971,37 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
     contract = AgentContract(
         agent="shop",
         real_use_cases=["manage orders"],
-        tools=[ToolSpec(name="create_order"), ToolSpec(name="add_item"), ToolSpec(name="get_order_post")],
+        tools=[
+            ToolSpec(name="create_order"),
+            ToolSpec(name="add_item"),
+            ToolSpec(name="get_order_post"),
+        ],
         tool_entrypoints=[
-            {"tool": "create_order", "method": "POST", "effect": "write", "endpoint": "/orders"},
-            {"tool": "add_item", "method": "POST", "effect": "write", "endpoint": "/orders/items"},
-            {"tool": "get_order_post", "method": "POST", "effect": "", "endpoint": "/orders/lookup"},
+            {
+                "tool": "create_order",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/orders",
+            },
+            {
+                "tool": "add_item",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/orders/items",
+            },
+            {
+                "tool": "get_order_post",
+                "method": "POST",
+                "effect": "",
+                "endpoint": "/orders/lookup",
+            },
         ],
     )
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     cell = deals["d1"][0]
 
@@ -805,8 +1011,16 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
             {
                 **_case("b1-create-then-act", cell, "d1"),
                 "solution": [
-                    {"tool": "create_order", "arguments": {"order_id": "O-NEW"}, "fixed": {"order_id": "O-NEW"}},
-                    {"tool": "add_item", "arguments": {"order_id": "O-NEW"}, "fixed": {"order_id": "O-NEW"}},
+                    {
+                        "tool": "create_order",
+                        "arguments": {"order_id": "O-NEW"},
+                        "fixed": {"order_id": "O-NEW"},
+                    },
+                    {
+                        "tool": "add_item",
+                        "arguments": {"order_id": "O-NEW"},
+                        "fixed": {"order_id": "O-NEW"},
+                    },
                 ],
             }
         )
@@ -819,7 +1033,11 @@ def test_invented_record_id_gate_allows_create_then_act_and_undeclared_post_look
             {
                 **_case("c1-post-lookup", cell, "d1"),
                 "solution": [
-                    {"tool": "get_order_post", "arguments": {"order_id": "ORD-404"}, "fixed": {"order_id": "ORD-404"}},
+                    {
+                        "tool": "get_order_post",
+                        "arguments": {"order_id": "ORD-404"},
+                        "fixed": {"order_id": "ORD-404"},
+                    },
                 ],
             }
         )
@@ -842,11 +1060,17 @@ def test_deal_briefs_pin_agent_tables_over_alphabetical_filler(tmp_path, monkeyp
 
     world = AlphaWorld(":memory:")
     stmts = [
-        *[f"CREATE TABLE a{i:02d}(id TEXT); INSERT INTO a{i:02d}(id) VALUES ('A-{i}');" for i in range(12)],
+        *[
+            f"CREATE TABLE a{i:02d}(id TEXT); INSERT INTO a{i:02d}(id) VALUES ('A-{i}');"
+            for i in range(12)
+        ],
         "CREATE TABLE customers(customer_id TEXT);",
         "INSERT INTO customers(customer_id) VALUES ('C-1');",
         "CREATE TABLE orders(order_id TEXT);",
-        *[f"INSERT INTO orders(order_id) VALUES ('ORD-{i:03d}');" for i in range(1, 101)],
+        *[
+            f"INSERT INTO orders(order_id) VALUES ('ORD-{i:03d}');"
+            for i in range(1, 101)
+        ],
     ]
     world.connection.executescript("\n".join(stmts))
     save(world, tmp_path, notes="test", sequences=[])
@@ -862,7 +1086,9 @@ def test_deal_briefs_pin_agent_tables_over_alphabetical_filler(tmp_path, monkeyp
 
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=200, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get(
+        "is_error"
+    )
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = said.split("\n\nDeal ")[1:]
@@ -934,17 +1160,26 @@ def test_deal_briefs_pin_shapes_p1_to_p5_and_cap_four(
     class ShapeWorld(GeneratedWorld):
         name = "shape"
         tools = [{"name": f"op_{i}"} for i in range(len(arg_list))]
-        handlers = {f"op_{i}": "def handle(args, db):\n    return {}\n" for i in range(len(arg_list))}
+        handlers = {
+            f"op_{i}": "def handle(args, db):\n    return {}\n"
+            for i in range(len(arg_list))
+        }
 
     cust_col = "id" if use_pk_id else "customer_id"
     ord_col = "id" if use_pk_id else "order_id"
     world = ShapeWorld(":memory:")
     stmts = [
-        *[f"CREATE TABLE a{i:02d}(id TEXT); INSERT INTO a{i:02d}(id) VALUES ('A-{i}');" for i in range(12)],
+        *[
+            f"CREATE TABLE a{i:02d}(id TEXT); INSERT INTO a{i:02d}(id) VALUES ('A-{i}');"
+            for i in range(12)
+        ],
         "CREATE TABLE categories(id TEXT); INSERT INTO categories(id) VALUES ('CAT-1');",
         f"CREATE TABLE customers({cust_col} TEXT); INSERT INTO customers({cust_col}) VALUES ('C-1');",
         f"CREATE TABLE orders({ord_col} TEXT);",
-        *[f"INSERT INTO orders({ord_col}) VALUES ('ORD-{i:03d}');" for i in range(1, 25)],
+        *[
+            f"INSERT INTO orders({ord_col}) VALUES ('ORD-{i:03d}');"
+            for i in range(1, 25)
+        ],
     ]
     world.connection.executescript("\n".join(stmts))
     save(world, tmp_path, notes="test", sequences=[])
@@ -957,7 +1192,9 @@ def test_deal_briefs_pin_shapes_p1_to_p5_and_cap_four(
 
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=200, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get("is_error"), shape
+    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get(
+        "is_error"
+    ), shape
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = said.split("\n\nDeal ")[1:]
@@ -969,7 +1206,9 @@ def test_deal_briefs_pin_shapes_p1_to_p5_and_cap_four(
         assert 1 <= hits < 13, (shape, needle, hits)
 
 
-def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(tmp_path, monkeypatch):
+def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(
+    tmp_path, monkeypatch
+):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
     monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 13)
@@ -984,17 +1223,27 @@ def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(
         "CREATE TABLE customers(customer_id TEXT);",
         "INSERT INTO customers(customer_id) VALUES ('C-1');",
         "CREATE TABLE orders(order_id TEXT);",
-        *[f"INSERT INTO orders(order_id) VALUES ('ORD-{i:03d}');" for i in range(1, 36)],
-        *[f"CREATE TABLE x{i:02d}(id TEXT); INSERT INTO x{i:02d}(id) VALUES ('X-{i}');" for i in range(12)],
+        *[
+            f"INSERT INTO orders(order_id) VALUES ('ORD-{i:03d}');"
+            for i in range(1, 36)
+        ],
+        *[
+            f"CREATE TABLE x{i:02d}(id TEXT); INSERT INTO x{i:02d}(id) VALUES ('X-{i}');"
+            for i in range(12)
+        ],
     ]
     world.connection.executescript("\n".join(stmts))
     save(world, tmp_path, notes="test", sequences=[])
     save_catalogue(Catalogue(sub_goals=[]), tmp_path)
-    contract = AgentContract(agent="big", real_use_cases=["big"], tools=[ToolSpec(name="noop")])
+    contract = AgentContract(
+        agent="big", real_use_cases=["big"], tools=[ToolSpec(name="noop")]
+    )
 
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=200, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 200, "axes": _grid()})).get(
+        "is_error"
+    )
 
     said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
     sections = said.split("\n\nDeal ")[1:]
@@ -1050,25 +1299,46 @@ def test_deal_briefs_preserve_core_tables_and_rotate_overflow_across_many_deals(
     ],
 )
 def test_submit_scenario_record_id_check_and_native_runtime(
-    tmp_path, monkeypatch, native, dealt, tool, arg_name, oid, setup_code, extra_tables, strip_entrypoints, want_error
+    tmp_path,
+    monkeypatch,
+    native,
+    dealt,
+    tool,
+    arg_name,
+    oid,
+    setup_code,
+    extra_tables,
+    strip_entrypoints,
+    want_error,
 ):
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"], native=native, extra_tables=extra_tables)
+    contract = _seeded_environment(
+        tmp_path, ["ORD-101", "ORD-102"], native=native, extra_tables=extra_tables
+    )
     if strip_entrypoints:
         contract.tool_entrypoints = []
     elif tool == "check_out_order":
         contract.tool_entrypoints = [
             *contract.tool_entrypoints,
-            {"tool": "check_out_order", "method": "POST", "effect": "write", "endpoint": "/orders/checkout"},
+            {
+                "tool": "check_out_order",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/orders/checkout",
+            },
         ]
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
 
     deal_name = None
     if dealt and not native:
-        deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+        deals = _deals_in(
+            _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+        )
         deal_name = "d1"
         cell = deals["d1"][0]
     else:
@@ -1077,29 +1347,55 @@ def test_submit_scenario_record_id_check_and_native_runtime(
     case = {
         **_case("c1", cell, deal_name),
         "setup_code": setup_code,
-        "solution": [{"tool": tool, "arguments": {arg_name: oid}, "fixed": {arg_name: "test"}}],
+        "solution": [
+            {"tool": tool, "arguments": {arg_name: oid}, "fixed": {arg_name: "test"}}
+        ],
     }
     reply = asyncio.run(handlers["submit_scenario"](case))
     assert bool(reply.get("is_error")) is want_error
     if want_error:
-        assert oid in _text(reply) and "ORD-101" in _text(reply) and "ORD-102" in _text(reply)
+        assert (
+            oid in _text(reply)
+            and "ORD-101" in _text(reply)
+            and "ORD-102" in _text(reply)
+        )
 
 
-def test_invented_record_id_gate_allows_undeclared_effect_write_tool(tmp_path, monkeypatch):
+def test_invented_record_id_gate_allows_undeclared_effect_write_tool(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
     contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
     contract.tool_entrypoints = [
-        {"tool": "start_return", "method": "POST", "effect": "write", "endpoint": "/returns"},
-        {"tool": "cancel_order", "method": "POST", "effect": "", "endpoint": "/orders/cancel"},
+        {
+            "tool": "start_return",
+            "method": "POST",
+            "effect": "write",
+            "endpoint": "/returns",
+        },
+        {
+            "tool": "cancel_order",
+            "method": "POST",
+            "effect": "",
+            "endpoint": "/orders/cancel",
+        },
     ]
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     case = {
         **_case("g16-undeclared-write", deals["d1"][0], "d1"),
-        "solution": [{"tool": "cancel_order", "arguments": {"order_id": "ORD-999"}, "fixed": {"order_id": "test"}}],
+        "solution": [
+            {
+                "tool": "cancel_order",
+                "arguments": {"order_id": "ORD-999"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
     }
     reply = asyncio.run(handlers["submit_scenario"](case))
     assert not reply.get("is_error"), _text(reply)
@@ -1123,11 +1419,19 @@ def test_invented_record_id_gate_off_and_world_read_once(tmp_path, monkeypatch):
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
     assert restore_calls == 1
     handlers = {one.name: one.handler for one in server.tools}
-    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
     case = {
         **_case("c1", deals["d1"][0], "d1"),
-        "solution": [{"tool": "start_return", "arguments": {"order_id": "ORD-999"}, "fixed": {"order_id": "test"}}],
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "ORD-999"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
     }
     reply = asyncio.run(handlers["submit_scenario"](case))
     assert not reply.get("is_error")
@@ -1137,15 +1441,25 @@ def test_invented_record_id_gate_off_and_world_read_once(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_INVENTED_RECORD_ID_GATE", "1")
     valid_case = {
         **_case("c2", deals["d1"][0], "d1"),
-        "solution": [{"tool": "start_return", "arguments": {"order_id": "ORD-101"}, "fixed": {"order_id": "test"}}],
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "ORD-101"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
     }
     valid_reply = asyncio.run(handlers["submit_scenario"](valid_case))
     assert not valid_reply.get("is_error")
     assert restore_calls == 1
 
 
-@pytest.mark.parametrize("remaining,expected_writers", [(10, 2), (15, 3), (20, 3), (21, 3), (32, 3), (50, 4)])
-def test_dealing_starts_at_ten_and_scales_above(tmp_path, monkeypatch, remaining, expected_writers):
+@pytest.mark.parametrize(
+    "remaining,expected_writers", [(10, 2), (15, 3), (20, 3), (21, 3), (32, 3), (50, 4)]
+)
+def test_dealing_starts_at_ten_and_scales_above(
+    tmp_path, monkeypatch, remaining, expected_writers
+):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.delenv("ALK_HARNESS_CASES_PER_WRITER", raising=False)
     shares = deal_cells(_grid(), [], remaining, writers_at_once=8)
@@ -1155,19 +1469,43 @@ def test_dealing_starts_at_ten_and_scales_above(tmp_path, monkeypatch, remaining
 def test_dealing_threshold_and_native_runtime_single_session(tmp_path, monkeypatch):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
-    small, ten, empty_dir, native_dir = tmp_path / "small", tmp_path / "ten", tmp_path / "empty", tmp_path / "native"
+    small, ten, empty_dir, native_dir = (
+        tmp_path / "small",
+        tmp_path / "ten",
+        tmp_path / "empty",
+        tmp_path / "native",
+    )
     for d in (small, ten, empty_dir, native_dir):
         d.mkdir()
-    assert not _deals_in(_text(asyncio.run(_server(small, monkeypatch, 9, _grid(), can_grow=True)[0]["suite_progress"]({}))))
+    assert not _deals_in(
+        _text(
+            asyncio.run(
+                _server(small, monkeypatch, 9, _grid(), can_grow=True)[0][
+                    "suite_progress"
+                ]({})
+            )
+        )
+    )
     ten_handlers = _server(ten, monkeypatch, 10, _grid(), can_grow=True)[0]
     assert not _deals_in(_text(asyncio.run(ten_handlers["suite_progress"]({}))))
-    assert len(_deals_in(_text(asyncio.run(ten_handlers["suite_progress"]({"deal": True}))))) == 2
+    assert (
+        len(
+            _deals_in(
+                _text(asyncio.run(ten_handlers["suite_progress"]({"deal": True})))
+            )
+        )
+        == 2
+    )
 
     for d, native in ((empty_dir, False), (native_dir, True)):
-        contract = _seeded_environment(d, [] if not native else ["ORD-101"], native=native)
+        contract = _seeded_environment(
+            d, [] if not native else ["ORD-101"], native=native
+        )
         server, _ = scenario_tools(contract, d, d, wanted=50, can_grow=True)
         handlers = {one.name: one.handler for one in server.tools}
-        assert not asyncio.run(handlers["aim_for"]({"count": 50, "axes": _grid()})).get("is_error")
+        assert not asyncio.run(handlers["aim_for"]({"count": 50, "axes": _grid()})).get(
+            "is_error"
+        )
         assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
         explicit = asyncio.run(handlers["suite_progress"]({"deal": True}))
         assert explicit.get("is_error") and "no readable record ids" in _text(explicit)
@@ -1180,8 +1518,174 @@ def test_suite_progress_hides_deal_tip_when_variations_enabled(tmp_path, monkeyp
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=20, can_grow=True)
     handlers = {one.name: one.handler for one in server.tools}
 
-    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": _grid()})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": _grid()})).get(
+        "is_error"
+    )
     assert "Tip: deal from 10" in _text(asyncio.run(handlers["suite_progress"]({})))
 
-    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": _grid(), "variations": True})).get("is_error")
+    assert not asyncio.run(
+        handlers["aim_for"]({"count": 20, "axes": _grid(), "variations": True})
+    ).get("is_error")
     assert "Tip: deal from 10" not in _text(asyncio.run(handlers["suite_progress"]({})))
+
+
+def test_every_deal_brief_carries_the_table_the_tools_name_their_id_after(
+    tmp_path, monkeypatch
+):
+    from fi.alk import environments
+
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    env_root = Path(environments.__file__).parent
+
+    for env_name, expected_columns in (
+        ("retail", ("orders.order_id:", "customers.customer_id:")),
+        ("hospitality", ("guests.guest_id:", "reservations.reservation_id:")),
+    ):
+        work_dir = tmp_path / env_name
+        work_dir.mkdir()
+        raw_tools = json.loads(
+            (env_root / env_name / "tools.json").read_text(encoding="utf-8")
+        )
+        sql = (env_root / env_name / "world.sql").read_text(encoding="utf-8")
+
+        class EnvWorld(GeneratedWorld):
+            name = env_name
+            tools = [{"name": one["name"]} for one in raw_tools]
+            handlers = {
+                one["name"]: "def handle(args, db):\n    return {}\n"
+                for one in raw_tools
+            }
+
+        world = EnvWorld(":memory:")
+        world.connection.executescript(sql)
+        save(world, work_dir, notes="test", sequences=[])
+        save_catalogue(Catalogue(sub_goals=[]), work_dir)
+        contract = AgentContract(
+            agent=env_name,
+            real_use_cases=[env_name],
+            tools=[
+                ToolSpec(
+                    name=one["name"],
+                    args=list(
+                        ((one.get("parameters") or {}).get("properties") or {}).keys()
+                    ),
+                )
+                for one in raw_tools
+            ],
+        )
+
+        server, _ = scenario_tools(
+            contract, work_dir, work_dir, wanted=30, can_grow=True
+        )
+        handlers = {one.name: one.handler for one in server.tools}
+        assert not asyncio.run(handlers["aim_for"]({"count": 30, "axes": _grid()})).get(
+            "is_error"
+        )
+        said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
+        sections = said.split("\n\nDeal ")[1:]
+        assert len(sections) >= 2
+        for col in expected_columns:
+            assert all(col in section for section in sections), (env_name, col)
+
+
+def test_refusal_offers_ids_for_the_argument_that_was_invented(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+
+    class RetailLike(GeneratedWorld):
+        name = "retail_like"
+        tools = [{"name": "start_return"}]
+        handlers = {"start_return": "def handle(args, db):\n    return {}\n"}
+
+    world = RetailLike(":memory:")
+    stmts = [
+        "CREATE TABLE current_actor(actor_id TEXT);",
+        "INSERT INTO current_actor(actor_id) VALUES ('default'), ('u_returns_desk');",
+        "CREATE TABLE customers(customer_id TEXT);",
+        *[
+            f"INSERT INTO customers(customer_id) VALUES ('C{i:02d}');"
+            for i in range(1, 26)
+        ],
+        "CREATE TABLE orders(order_id TEXT);",
+        *[f"INSERT INTO orders(order_id) VALUES ('O{i:02d}');" for i in range(1, 6)],
+    ]
+    world.connection.executescript("\n".join(stmts))
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(Catalogue(sub_goals=[]), tmp_path)
+    contract = AgentContract(
+        agent="retail_like",
+        real_use_cases=["returns"],
+        tools=[ToolSpec(name="start_return", args=["order_id"])],
+        tool_entrypoints=[
+            {
+                "tool": "start_return",
+                "method": "POST",
+                "effect": "write",
+                "endpoint": "/returns",
+            }
+        ],
+    )
+
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    case = {
+        **_case("c1", deals["d1"][0], "d1"),
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "O99"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
+    }
+    reply = asyncio.run(handlers["submit_scenario"](case))
+    assert reply.get("is_error")
+    said = _text(reply)
+    assert "O99" in said
+    for oid in ("O01", "O02", "O03", "O04", "O05"):
+        assert oid in said
+
+
+def test_a_setup_that_fails_tells_the_writer_about_the_setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "3")
+
+    def accept_reporting_setup(candidate, world_root, *_args, **_kwargs):
+        scenario = Scenario.model_validate(candidate)
+        trial, applied, _ready = tools_module.prepared(scenario, world_root)
+        trial.close()
+        if not applied.ok:
+            return {
+                "is_error": True,
+                "content": [{"type": "text", "text": f"setup failed: {applied.said}"}],
+            }
+        return _kept_as_given(candidate, world_root, *_args, **_kwargs)
+
+    monkeypatch.setattr(tools_module, "accept_scenario", accept_reporting_setup)
+    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    assert not asyncio.run(handlers["aim_for"]({"count": 40, "axes": _grid()})).get(
+        "is_error"
+    )
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    case = {
+        **_case("c1", deals["d1"][0], "d1"),
+        "setup_code": "def setup(world):\n    raise RuntimeError('boom')\n",
+        "solution": [
+            {
+                "tool": "start_return",
+                "arguments": {"order_id": "ORD-999"},
+                "fixed": {"order_id": "test"},
+            }
+        ],
+    }
+    reply = asyncio.run(handlers["submit_scenario"](case))
+    assert reply.get("is_error")
+    said = _text(reply)
+    assert "setup failed" in said and "boom" in said
+    assert "not in the world's readable records" not in said

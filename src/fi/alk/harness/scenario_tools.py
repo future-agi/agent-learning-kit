@@ -1366,29 +1366,72 @@ def _singular_nouns(word: str) -> set[str]:
     return forms
 
 
+_AUXILIARY_TABLE_PREFIXES = ("drive_", "gmail_", "calendar_")
+_AUXILIARY_TABLES = frozenset({"current_actor", "session_caller"})
+
+
+def _is_auxiliary_table(table: str) -> bool:
+    lower = str(table).strip().lower()
+    return lower.startswith(_AUXILIARY_TABLE_PREFIXES) or lower in _AUXILIARY_TABLES
+
+
+def _table_own_key_match(table: str, col_lower: str, argument_names: set[str]) -> bool:
+    """Whether `col_lower` is `table`'s own key and matches an argument in `argument_names`."""
+    nouns = _singular_nouns(table)
+    if col_lower == "id":
+        return any(
+            same_id(f"{noun}_id", arg) for noun in nouns for arg in argument_names
+        )
+    if any(same_id(f"{noun}_id", col_lower) for noun in nouns):
+        return _id_column(col_lower, argument_names)
+    return False
+
+
 def _table_pin_rank(
     table: str,
     columns: Mapping[str, Any],
     argument_names: set[str],
-) -> int | None:
-    """0 for a specific id/table-pk match, 1 for a generic `id` match, None otherwise."""
+) -> tuple[int, int, int] | None:
+    """Rank table for deal-brief pinning: domain tables before aux, own-key first, then distinct arg matches."""
     if not argument_names:
         return None
+    own_key_match = False
+    specific_match = False
     generic_match = False
+    matched_args: set[str] = set()
     for col in columns:
         col_lower = str(col).strip().lower()
         if col_lower != "id" and _id_column(col, argument_names):
-            return 0
-        if col_lower == "id":
-            if any(
-                same_id(f"{noun}_id", arg)
-                for noun in _singular_nouns(table)
+            specific_match = True
+            if _table_own_key_match(table, col_lower, argument_names):
+                own_key_match = True
+            matched_args.update(
+                re.sub(r"[^a-z0-9]", "", arg.lower())
                 for arg in argument_names
-            ):
-                return 0
-            if _id_column(col, argument_names):
+                if same_id(col_lower, arg)
+            )
+        elif col_lower == "id":
+            if _table_own_key_match(table, col_lower, argument_names):
+                own_key_match = True
+                specific_match = True
+                matched_args.update(
+                    re.sub(r"[^a-z0-9]", "", arg.lower())
+                    for noun in _singular_nouns(table)
+                    for arg in argument_names
+                    if same_id(f"{noun}_id", arg)
+                )
+            elif _id_column(col, argument_names):
                 generic_match = True
-    return 1 if generic_match else None
+                matched_args.update(
+                    re.sub(r"[^a-z0-9]", "", arg.lower())
+                    for arg in argument_names
+                    if same_id("id", arg)
+                )
+    if not (specific_match or generic_match):
+        return None
+    aux_tier = 1 if _is_auxiliary_table(table) else 0
+    key_tier = 0 if own_key_match else (1 if specific_match else 2)
+    return (aux_tier, key_tier, -len(matched_args))
 
 
 def _slice_records_for_deal(
@@ -6581,7 +6624,7 @@ def scenario_tools(
             "removed only under the deal that wrote it; `end_round` closes the round once every writer has reported, "
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
             f"({deal_above()}), pass `deal: true` to deal the next round for speed; "
-            "below it one session may write the suite, or deal a round with `deal: true`. "
+            "below it one session writes the suite. "
             "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
             "deal=<its name> on each submit_scenario. Suites of any size may also be written in one session "
             "without dealing (`deal: false` or omitting `deal`), until `deal: true` deals a round."
@@ -8114,16 +8157,28 @@ def _step_creates_value(
 ) -> bool:
     """Whether running `candidate.solution[:step_index + 1]` in `prepared` creates a row holding `value`."""
     try:
-        trial, _applied, _ready = prepared(candidate, world_root)
+        trial, applied, _ready = prepared(candidate, world_root)
     except Exception:  # noqa: BLE001
+        logger.warning(
+            "prepared() failed in _step_creates_value for step %d",
+            step_index,
+            exc_info=True,
+        )
         return False
     try:
+        if not getattr(applied, "ok", True):
+            return False
         before = _world_scalar_values(trial.state())
         for step in candidate.solution[: step_index + 1]:
             trial.call(str(step.tool or ""), dict(step.arguments or {}))
         after = _world_scalar_values(trial.state())
         return any(same_id(one, value) for one in (after - before))
     except Exception:  # noqa: BLE001
+        logger.warning(
+            "step replay failed in _step_creates_value for step %d",
+            step_index,
+            exc_info=True,
+        )
         return False
     finally:
         trial.close()
@@ -8182,8 +8237,10 @@ def _invented_record_id(
         return ""
     if candidate.setup_code:
         try:
-            trial, _applied, _ready = prepared(candidate, world_root)
+            trial, applied, _ready = prepared(candidate, world_root)
             try:
+                if not getattr(applied, "ok", True):
+                    return ""
                 post_state = trial.state()
                 by_table = _record_ids_from_state(
                     post_state,
@@ -8195,7 +8252,10 @@ def _invented_record_id(
             finally:
                 trial.close()
         except Exception:  # noqa: BLE001 - broken setup is reported by accept_scenario
-            pass
+            logger.warning(
+                "setup_code failed during _invented_record_id check", exc_info=True
+            )
+            return ""
     if not known_values:
         return ""
     all_ids = [
@@ -8206,7 +8266,25 @@ def _invented_record_id(
             continue
         if _step_creates_value(candidate, world_root, step_index, value):
             continue
-        shown = ", ".join(list(dict.fromkeys(all_ids or sorted(known_values)))[:20])
+        matching_ids = [
+            oid
+            for table, cols in by_table.items()
+            for col, ids in cols.items()
+            if same_id(col, argument)
+            or (
+                str(col).strip().lower() == "id"
+                and any(
+                    same_id(f"{noun}_id", argument) for noun in _singular_nouns(table)
+                )
+            )
+            for oid in ids
+        ]
+        candidates = (
+            matching_ids + all_ids
+            if matching_ids
+            else (all_ids or sorted(known_values))
+        )
+        shown = ", ".join(list(dict.fromkeys(candidates))[:20])
         return (
             f"Reference step uses {argument}={value!r}, which is not in the world's readable records. "
             f"Use one of the readable ids: {shown}"
