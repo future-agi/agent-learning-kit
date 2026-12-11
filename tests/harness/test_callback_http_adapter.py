@@ -379,7 +379,7 @@ def _state(*messages, **fields):
                 {"role": "assistant", "content": "Let me check."},
                 {"role": "user", "content": "CALLER-WORDS"},
             ),
-            "Let me check.",
+            "",
         ),
         (
             _state(
@@ -808,3 +808,23 @@ def test_nested_data_holding_a_message_or_a_block_is_not_dumped(adapter_module, 
 )
 def test_bytes_that_are_not_text_send_nothing(adapter_module, reply):
     assert adapter_module._json_body(reply)["content"] == ""
+
+
+def test_plain_data_holding_a_tool_call_is_not_dumped(adapter_module):
+    reply = {
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "pay", "arguments": '{"card": "4111"}'},
+            }
+        ]
+    }
+    assert adapter_module._json_body(reply)["content"] == ""
+
+
+def test_a_record_whose_text_is_read_keeps_its_other_fields(adapter_module):
+    body = adapter_module._json_body(
+        {"source": "kb", "content": "Hi", "tool_calls": [{"id": "c1"}]}
+    )
+    assert body == {"source": "kb", "content": "Hi", "tool_calls": [{"id": "c1"}]}

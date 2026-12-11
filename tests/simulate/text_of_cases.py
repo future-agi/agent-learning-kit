@@ -161,7 +161,7 @@ CASES = [
                 NS(type="human", content="where is my order"),
             ]
         },
-        "Let me check.",
+        "",
     ),
     ("state-with-no-agent-turn", {"messages": [{"role": "user", "content": "hi"}]}, ""),
     ("number-falls-back-to-str", 42, "42"),
@@ -237,12 +237,12 @@ CASES += [
         "a b",
     ),
     (
-        "history-ending-in-a-user-message-gives-the-last-assistant-reply",
+        "history-ending-in-a-user-message-gives-nothing",
         [
             {"role": "assistant", "content": "A"},
             {"role": "user", "content": "q"},
         ],
-        "A",
+        "",
     ),
 ]
 

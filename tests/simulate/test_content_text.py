@@ -1707,12 +1707,6 @@ def test_a_history_with_no_assistant_message_gives_no_user_words_on_every_route(
     [
         {
             "messages": [
-                {"role": "assistant", "content": "Shipped."},
-                {"role": "user", "content": "thanks"},
-            ]
-        },
-        {
-            "messages": [
                 {"role": "user", "content": "q"},
                 {"role": "assistant", "content": "Shipped."},
                 {"role": "tool", "content": "T"},
@@ -1725,10 +1719,38 @@ def test_a_history_with_no_assistant_message_gives_no_user_words_on_every_route(
             ]
         },
     ],
-    ids=["assistant-then-user", "assistant-then-tool", "gemini-model-turn"],
+    ids=["assistant-then-tool", "gemini-model-turn"],
 )
 def test_a_state_history_gives_its_last_agent_turn(reply):
     assert _generic_response(reply).content == "Shipped."
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {
+            "messages": [
+                {"role": "assistant", "content": "Shipped."},
+                {"role": "user", "content": "thanks"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": "A1-OLD-REPLY"},
+                {"role": "user", "content": "Q2"},
+            ]
+        },
+        [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1-OLD-REPLY"},
+            {"role": "user", "content": "Q2"},
+        ],
+    ],
+    ids=["assistant-then-user", "stopped-before-answering", "message-list"],
+)
+def test_a_history_ending_on_the_callers_message_has_no_reply_this_turn(reply):
+    assert _generic_response(reply).content == ""
 
 
 # --- A stream chunk of a message kind that is not the agent's gives nothing. ---
