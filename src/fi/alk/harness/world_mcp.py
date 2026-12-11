@@ -53,32 +53,29 @@ class _Endpoint:
 def _through_door(world: WorldTools) -> Any:
     """`world.call` with the world's door in front of it, for a world whose call log only the door may write
     (`world_roles.DOOR_TABLE_RIGHTS`): the door is asked before each call and told what came of it, so its rules
-    and this trial's faults apply and it records the call, exactly as for a tool the agent runs in its own
-    process (`in_process_door_bootstrap.door`). The address is `ALK_WORLD_DOOR_URL`."""
+    and this trial's faults apply and it records the call, as for a tool the agent runs in its own process
+    (`in_process_door_bootstrap`, whose two requests these are). Unlike there, a door out of reach stops the call:
+    nothing else here would record it. The address is `ALK_WORLD_DOOR_URL`."""
+    from fi.alk.harness import in_process_door_bootstrap as door
     from fi.alk.harness.bindings import BoundResult
-    from fi.alk.harness.in_process_door_bootstrap import door
 
-    class Answered(Exception):
-        """The world's own answer, an error: told to the door as the call's failure."""
+    def held(why: str) -> BoundResult:
+        return BoundResult(status="fault", content="", result=None, error=why, operations=[])
 
     def call(name: str, arguments: dict[str, Any]) -> Any:
-        outcome = None
-
-        def run(**_: Any) -> Any:
-            nonlocal outcome
-            outcome = world.call(name, arguments)
-            if outcome.status != "ok":
-                raise Answered(outcome.error or outcome.status)
-            return outcome.result
-
-        try:
-            door(name)(run)(**arguments)
-        except Answered:
-            pass
-        except Exception as exc:  # noqa: BLE001 - the door's refusal or fault is the agent's answer
-            return BoundResult(
-                status="fault", content="", result=None, error=str(exc), operations=[]
-            )
+        decision = door._post("/begin", {"name": name, "arguments": arguments})
+        if decision is None:
+            # This process writes no trace row of its own here, so a call the door can't record is not run.
+            return held("the world's door is out of reach, so the call was not run")
+        if decision.get("run") is False:
+            return held(str(door._held(decision)))
+        outcome = world.call(name, arguments)
+        ok = outcome.status == "ok"
+        if call_id := str(decision.get("id") or ""):
+            told = {"result": outcome.result} if ok else {"error": outcome.error or outcome.status}
+            answer = door._post("/end", {"id": call_id, "ok": ok, **told})
+            if answer is not None and answer.get("lost"):
+                return held("the request timed out")
         return outcome
 
     return call

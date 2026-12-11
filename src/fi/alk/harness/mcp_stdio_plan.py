@@ -457,11 +457,13 @@ def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
 
 
 def mcp_dependency_tools(dependencies: Iterable[Any]) -> set[str]:
-    """The tools the contract says the agent reaches through an MCP server: `used_by` of its `mcp` dependencies."""
+    """The tools the contract says the agent reaches through an MCP server: `used_by` of its dependencies whose
+    engine is `mcp`. The planner needs it for one case: a tool the reading also bound to a function no server runs
+    is otherwise taken for one the agent runs itself, and is never given to the server the sandbox can't start."""
     return {
         str(tool)
         for dependency in dependencies or ()
-        if isinstance(dependency, Mapping) and "mcp" in str(dependency.get("engine") or "").lower()
+        if isinstance(dependency, Mapping) and str(dependency.get("engine") or "").strip().lower() == "mcp"
         for tool in dependency.get("used_by") or ()
     }
 

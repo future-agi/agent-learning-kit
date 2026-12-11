@@ -1544,11 +1544,12 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
     the sandbox can't start that the agent's own code does not serve. They are not runtime-owned, so prove replays
     them. Every other server's tools, and a stood-in tool a function of the agent's serves, stay the agent's own."""
     root = Path(source_root) if source_root else None
-    if root is None or not root.is_dir():
+    runtime = contract.runtime
+    # No source folder, or a contract that names no runtime: nothing starts a stdio server.
+    if root is None or not root.is_dir() or runtime is None:
         return set()
     from ..bundle_author_v2 import unstartable_stdio_servers
 
-    runtime = contract.runtime
     _, servers, bound = unstartable_stdio_servers(
         root,
         list(runtime.command or ()),

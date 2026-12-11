@@ -4397,7 +4397,9 @@ WORLD_DOOR_PROCESS = "world-door"
 
 
 def in_process_door_bindings(
-    tool_entrypoints: list[dict[str, Any]] | None, language: str = "python"
+    tool_entrypoints: list[dict[str, Any]] | None,
+    language: str = "python",
+    modes: Iterable[str] = ("import", "construct"),
 ) -> list[dict[str, str]]:
     """The contract tools a Python agent runs in its own process that the world's door can stand in front of: a
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
@@ -4412,7 +4414,7 @@ def in_process_door_bindings(
             entry = ToolEntry.model_validate(raw)
         except ValueError:
             continue
-        if entry.mode in {"import", "construct"} and entry.module and entry.callable:
+        if entry.mode in set(modes) and entry.module and entry.callable:
             bound.append(
                 {"name": entry.tool, "module": entry.module, "callable": entry.callable}
             )
@@ -5344,16 +5346,12 @@ def with_stdio_mcp(
     declared = {
         str(tool.get("name")): tool for tool in contract.get("tools") or [] if isinstance(tool, Mapping)
     }
-    imported = {
-        str(entry.get("tool"))
-        for entry in contract.get("tool_entrypoints") or []
-        if isinstance(entry, Mapping) and entry.get("mode") == "import"
-    }
-    # Only behind the door: a call of the agent's own function that nothing records is not served.
+    # A module-level function of the agent's (`import`), and only behind the door: a call of it that nothing
+    # records is not served.
     functions = {
         item["name"]: _stood_in_tool(declared.get(item["name"], {}), item)
-        for item in bound
-        if beside_door and item["name"] in imported
+        for item in in_process_door_bindings(contract.get("tool_entrypoints"), language, modes=("import",))
+        if beside_door
     }
     swapped_servers: dict[str, dict[str, str]] = {}
     served_locally: dict[str, dict[str, dict[str, Any]]] = {}

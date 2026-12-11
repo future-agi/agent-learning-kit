@@ -3457,3 +3457,39 @@ def test_a_tool_the_world_serves_without_a_door_is_logged_by_world_mcp_itself(do
         _stopped(world_mcp)
     assert json.loads(added[1])["riders"] == ["ana"]
     assert ("add_rider", True) in _logged(superuser)
+
+
+def test_a_contract_that_names_no_runtime_keeps_every_tool_the_runtimes_own(tmp_path: Path) -> None:
+    """A source folder with an `.mcp.json`, and a contract whose reading found no runtime: nothing starts a stdio
+    server, so the world takes no tool over, as on dev (and nothing is read off a runtime that is not there)."""
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools
+
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"notes": _NPX}}), encoding="utf-8")
+    contract = AgentContract.model_validate({"tools": [{"name": "send_note"}]})
+    assert contract.runtime is None
+    assert _stdio_mcp_tools(contract, str(tmp_path)) == set()
+
+
+@real_postgres
+def test_world_mcp_beside_a_door_it_cant_reach_runs_no_call(door_worlds, tmp_path: Path) -> None:  # noqa: F811
+    """Beside a door world-mcp writes no trace row itself, so with the door out of reach a call is not run at all:
+    no row of the world's changes, and the agent is told so."""
+    import psycopg
+
+    superuser, world_url, _door_url, _reset = door_worlds(True)
+    world_mcp, address = _started(
+        "fi.alk.harness.world_mcp",
+        "/healthz",
+        PWD=str(_tool_server(tmp_path)),
+        DATABASE_URL=world_url,
+        ALK_WORLD_DOOR_URL=f"http://127.0.0.1:{_free_port()}",
+    )
+    try:
+        added, _ = _through_the_stand_in(tmp_path, address)
+    finally:
+        _stopped(world_mcp)
+    assert added[0] is True
+    assert "door is out of reach" in added[1]
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        assert connection.execute("SELECT count(*) FROM riders").fetchone() == (0,)
