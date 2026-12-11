@@ -19,7 +19,11 @@ from fi.simulate.agent.wrappers.http import (
 )
 
 from .chat_transport import create_chat_wrapper
-from .diagnostics import HarnessDiagnostic
+from .diagnostics import (
+    PROVIDER_CREDENTIALS_MISSING,
+    PROVIDER_UNCONFIGURED,
+    HarnessDiagnostic,
+)
 from .job import FailureCause, HarnessStage
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
@@ -64,6 +68,14 @@ def _failure_code(trace):
         return "chat_ingress_configuration_invalid"
     if status in {401, 403}:
         return "credential_missing"
+    body = f"{trace.get('error') or ''}\n{trace.get('response_excerpt') or ''}"
+    if (
+        status in {502, 503, 504}
+        and stage != "tool_events"
+        and not trace.get("network_error")
+        and (PROVIDER_CREDENTIALS_MISSING.search(body) or PROVIDER_UNCONFIGURED.search(body))
+    ):
+        return "chat_ingress_failed"
     if (
         stage != "tool_events"
         and not trace.get("network_error")
@@ -369,7 +381,7 @@ async def probe_chat_workflow(
         "artifacts": artifacts.paths,
     }
 
-    def failure(code, message, cause=None):
+    def failure(code, message, cause=None, *, retryable_probe_candidate=False):
         detail = sanitize_diagnostic(str(message), redactions)[:4000]
         if artifacts.transcript:
             detail += "\n<untrusted_transcript>\n" + artifacts.transcript[:6000] + "\n</untrusted_transcript>"
@@ -385,6 +397,7 @@ async def probe_chat_workflow(
             diagnostic.redacted_message,
             diagnostics=(diagnostic,),
             cause=cause,
+            retryable_probe_candidate=retryable_probe_candidate,
         )
 
     async def retain_interrupted_conversation(exc):
@@ -444,6 +457,7 @@ async def probe_chat_workflow(
                 "Required tool evidence was not captured. Inspect source-supported "
                 "observation mapping. This may be target noncompliance; do not "
                 "fabricate evidence or change business logic.",
+                retryable_probe_candidate=True,
             )
         if not graded:
             receipt["tool_evidence_status"] = "not_observed"

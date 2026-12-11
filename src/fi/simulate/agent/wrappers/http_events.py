@@ -59,7 +59,10 @@ class CompletedToolEvents(BaseModel):
         default_factory=list, max_length=8,
         description="Source-declared failure terminal kinds, paired by the same action identifier as observations. Each emits ok=false and requires a non-null error result.",
     )
-    error_path: str = Field(default="", max_length=256)
+    error_path: str = Field(
+        default="", max_length=256,
+        description="Source-declared nullable boolean/string error field relative to each observation event (whereas result_error_path is relative to result_path; do not copy result_error_path here when the error field lives inside result). Optional when ok: missing, null, false or empty string means no reported error; true or nonempty string means failure. Other values or invalid traversal reject the evidence.",
+    )
     result_error_path: ResultErrorPath = Field(
         default="", max_length=256,
         description="Source-declared nullable boolean/string error field relative to the tool result, decoded once if JSON text. Use dot-separated keys or array indices, optionally prefixed with $. Missing, null, false or empty string means no reported error; true or nonempty string means failure. Other values or invalid traversal reject the evidence. The original result is preserved.",
@@ -157,7 +160,10 @@ class CompletedToolRows(BaseModel):
     arguments_path: str = Field(min_length=1, max_length=256)
     result_path: str = Field(min_length=1, max_length=256)
     id_path: str = Field(default="", max_length=256)
-    error_path: str = Field(default="", max_length=256)
+    error_path: str = Field(
+        default="", max_length=256,
+        description="Source-declared nullable boolean/string error field relative to each completed tool row (whereas result_error_path is relative to result_path; do not copy result_error_path here when the error field lives inside result). Optional when ok: missing, null, false or empty string means no reported error; true or nonempty string means failure. Other values or invalid traversal reject the evidence.",
+    )
     result_error_path: ResultErrorPath = Field(
         default="", max_length=256,
         description="Source-declared nullable boolean/string error field relative to the tool result, decoded once if JSON text. Use dot-separated keys or array indices, optionally prefixed with $. Missing, null, false or empty string means no reported error; true or nonempty string means failure. Other values or invalid traversal reject the evidence. The original result is preserved.",

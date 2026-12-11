@@ -471,8 +471,8 @@ def source_state(state: Mapping[str, Any]) -> dict[str, Any]:
 
 def world_state_digest(world, *, source_only: bool = False) -> str:
     """Return a value-level baseline fingerprint without persisting world contents. ``source_only`` leaves out the
-    harness's own tables (`source_state`), for asking whether something changed the world rather than whether it was
-    restored exactly."""
+    harness's own tables (`source_state`), both for asking whether something changed the world and for reset checks
+    after restarting an agent that writes harness trace rows on startup."""
 
     state = world.read_only().state()
     if source_only:

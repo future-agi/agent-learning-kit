@@ -7,9 +7,10 @@ external packages and non-Python implementations still require runtime proof.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import tokenize
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from .contract import AgentContract, ToolEntry
@@ -25,7 +26,8 @@ from .runtime_selection import charged_path
 from .source_folder import SubfolderNotFound, agent_folder, is_within
 
 _NOT_AGENT_CODE = {"tests", "test", "node_modules", "site-packages", "venv", "__pycache__"}
-# Certification runs in the job, not while a conversation waits, so it reads what bundling reads.
+# Runs at contract save (under the save's path-lookup budget) and during certification; uses
+# the same module size cap as bundling.
 _LARGEST_TOOL_MODULE = 1024 * 1024
 
 
@@ -188,13 +190,24 @@ _EXPLICIT_NAME = re.compile(r"""\bname\s*=\s*(['"])([^'"\\\n]+)\1""")
 
 def _agent_code(root: Path) -> Iterator[Path]:
     """Python files belonging to the agent itself, skipping hidden/test/venv directories and external symlinks."""
-    for path in root.rglob("*.py"):
-        parts = path.relative_to(root).parts[:-1]
-        if any(part.startswith(".") or part in _NOT_AGENT_CODE for part in parts):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if not name.startswith(".") and name not in _NOT_AGENT_CODE
+        ]
+        current = Path(dirpath)
+        try:
+            charged_path(current)
+        except (OSError, RuntimeError, ValueError):
             continue
-        if not _file_in(path, root):
-            continue
-        yield path
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
+                continue
+            path = current / filename
+            if not _file_in(path, root):
+                continue
+            yield path
 
 
 def defined_tool_names(source: Path) -> set[str]:
@@ -536,3 +549,290 @@ def exposes_adk_agent_tool(source: Path, tool: str) -> bool:
     if not tool.isidentifier():
         return False
     return tool in adk_agent_tool_names(source)
+
+
+_SCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+_TS_SIBLING = {".js": ".ts", ".mjs": ".mts", ".cjs": ".cts"}
+_JS_IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_JS_MODULE_PART = re.compile(r"^[\w$@-]+$")
+
+
+_REGEX_PREDECESSORS = frozenset("=([{,:!&|?;}\n")
+_EXPR_KEYWORDS = frozenset(
+    {
+        "return",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "throw",
+        "case",
+        "do",
+        "else",
+        "yield",
+        "await",
+    }
+)
+
+
+def _prev_non_ws_index(text: str, pos: int) -> int:
+    k = pos - 1
+    while k >= 0 and text[k] in " \t":
+        k -= 1
+    return k
+
+
+def _ident_ending_at(text: str, end: int) -> str:
+    """Return the JS identifier ending right before ``end`` (exclusive), or ``""`` when property-accessed."""
+    start = end
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_$"):
+        start -= 1
+    before = start - 1
+    while before >= 0 and text[before] in " \t\n":
+        before -= 1
+    if before >= 0 and text[before] == ".":
+        return ""
+    return text[start:end]
+
+
+def _scan_regex_literal(text: str, start: int) -> int | None:
+    """If ``text[start]`` begins a single-line JS regex literal ``/.../``, return index past closing ``/``."""
+    n = len(text)
+    j = start + 1
+    in_class = False
+    while j < n:
+        cur = text[j]
+        if cur == "\n":
+            return None
+        if cur == "\\" and j + 1 < n:
+            if text[j + 1] == "\n":
+                return None
+            j += 2
+            continue
+        if cur == "[":
+            in_class = True
+        elif cur == "]":
+            in_class = False
+        elif cur == "/" and not in_class:
+            return j + 1
+        j += 1
+    return None
+
+
+def _strip_js_comments(text: str) -> str:
+    """Remove // and /* */ comments while preserving string literals and newlines.
+
+    Line endings are normalized to LF first so CRLF continuations cannot split across lines.
+    Regex literals (``/.../``) after punctuation or expression-introducing keywords are skipped
+    so quotes inside them never open strings; quotes immediately following a non-keyword
+    identifier character (e.g. JSX apostrophes like ``Don't``) are treated as plain text; and
+    unclosed single/double-quoted strings rewind so stray quotes never swallow same-line ``/*``
+    or ``//`` comments. Multiline template-literal and escaped-continuation lines are indented
+    after newlines so embedded text cannot forge column-0 declarations.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            if (
+                i > 0
+                and (text[i - 1].isalnum() or text[i - 1] in "_$")
+                and _ident_ending_at(text, i) not in _EXPR_KEYWORDS
+            ):
+                out.append(ch)
+                i += 1
+                continue
+            quote = ch
+            buf = [ch]
+            j = i + 1
+            closed = False
+            while j < n:
+                cur = text[j]
+                if cur == "\n":
+                    break
+                buf.append(cur)
+                j += 1
+                if cur == "\\" and j < n:
+                    escaped = text[j]
+                    buf.append(escaped)
+                    if escaped == "\n":
+                        buf.append(" ")
+                    j += 1
+                elif cur == quote:
+                    closed = True
+                    break
+            if closed:
+                out.extend(buf)
+                i = j
+            else:
+                out.append(quote)
+                i += 1
+            continue
+        if ch == "`":
+            out.append(ch)
+            i += 1
+            while i < n:
+                cur = text[i]
+                out.append(cur)
+                i += 1
+                if cur == "\\" and i < n:
+                    escaped = text[i]
+                    out.append(escaped)
+                    if escaped == "\n":
+                        out.append(" ")
+                    i += 1
+                elif cur == "\n":
+                    out.append(" ")
+                elif cur == "`":
+                    break
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "/":
+            prev_idx = _prev_non_ws_index(text, i)
+            if (
+                prev_idx < 0
+                or text[prev_idx] in _REGEX_PREDECESSORS
+                or _ident_ending_at(text, prev_idx + 1) in _EXPR_KEYWORDS
+            ):
+                end = _scan_regex_literal(text, i)
+                if end is not None:
+                    out.append(text[i:end])
+                    i = end
+                    continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            out.append("\\\n ")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _script_relative_paths(module: str) -> list[Path]:
+    raw = module.strip()
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        return []
+    if raw.startswith("./"):
+        raw = raw[2:]
+    lower = raw.lower()
+    if "/" in raw or lower.endswith(_SCRIPT_SUFFIXES):
+        parts = raw.split("/")
+        if any(
+            not part or part in {".", "..", "node_modules"} or part.startswith(".")
+            for part in parts
+        ):
+            return []
+        return [Path(*parts)]
+    parts = raw.split(".")
+    if any(
+        not part
+        or part in {"node_modules"}
+        or part.startswith(".")
+        or not _JS_MODULE_PART.fullmatch(part)
+        for part in parts
+    ):
+        return []
+    paths = [Path(*parts)]
+    if len(parts) > 1:
+        # Also allow bare dotted file stems like ``weather.tool`` -> ``weather.tool.ts``.
+        paths.append(Path(raw))
+    return paths
+
+
+def _script_file_in(candidate: Path, root: Path) -> bool:
+    if candidate.name.lower().endswith(_DECLARATION_SUFFIXES):
+        return False
+    if not _file_in(candidate, root):
+        return False
+    try:
+        rel = candidate.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return False
+    if rel.name.lower().endswith(_DECLARATION_SUFFIXES):
+        return False
+    return not any(
+        part == "node_modules" or part.startswith(".") for part in rel.parts
+    )
+
+
+def _script_candidates(base: Path, relative: Path) -> list[Path]:
+    suffix = relative.suffix.lower()
+    if suffix in _SCRIPT_SUFFIXES:
+        candidates = [base / relative]
+        sibling = _TS_SIBLING.get(suffix)
+        if sibling is not None:
+            candidates.append((base / relative).with_suffix(sibling))
+        return candidates
+    candidates = [
+        base / relative.parent / f"{relative.name}{ext}" for ext in _SCRIPT_SUFFIXES
+    ]
+    candidates.extend(base / relative / f"index{ext}" for ext in _SCRIPT_SUFFIXES)
+    return candidates
+
+
+def _declares_top_level_js_callable(stripped: str, name: str) -> bool:
+    escaped = re.escape(name)
+    patterns = (
+        rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function(?:[ \t]*\*)?[ \t]+{escaped}\b",
+        rf"^(?:export[ \t]+)?(?:const|let|var)[ \t]+{escaped}(?:[ \t]*:[^=\n]+)?[ \t]*=",
+        rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:abstract[ \t]+)?class[ \t]+{escaped}\b",
+        rf"^export[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+        rf"^(?:module\.)?exports\.{escaped}[ \t]*=",
+        rf"^module\.exports[ \t]*=[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+    )
+    return any(re.search(pat, stripped, re.MULTILINE) for pat in patterns)
+
+
+def script_module_defines(
+    root: Path, bases: Sequence[Path], module: str, name: str, tool: str
+) -> bool:
+    """Whether the JS/TS ``module`` under ``bases`` (within ``root``) defines ``name`` at
+    column 0 outside comments and references ``tool`` outside comments."""
+    callable_name = name.strip()
+    tool_name = tool.strip()
+    if not _JS_IDENT.fullmatch(callable_name) or not tool_name:
+        return False
+    relatives = _script_relative_paths(module)
+    if not relatives:
+        return False
+    resolved_root = root.resolve()
+    for base in bases:
+        for relative in relatives:
+            for candidate in _script_candidates(base, relative):
+                if not _script_file_in(candidate, resolved_root):
+                    continue
+                text = read_module(candidate, _LARGEST_TOOL_MODULE)
+                if text is None:
+                    return False
+                stripped = _strip_js_comments(text)
+                if not _declares_top_level_js_callable(stripped, callable_name):
+                    return False
+                if tool_name == callable_name:
+                    return True
+                return (
+                    re.search(rf"(?<![\w$]){re.escape(tool_name)}(?![\w$])", stripped)
+                    is not None
+                )
+    return False
