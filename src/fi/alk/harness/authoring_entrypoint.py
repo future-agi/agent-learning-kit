@@ -1573,21 +1573,48 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 early.set()
                 if reviewer is not None:
                     reviewer.join()
-            if status == 0 and validate_runtime and reviewed is None:
+            if status == 0 and validate_runtime:
                 from .authoring_runtime_validation import (
                     RuntimeValidationError,
                     validate_and_repair,
                 )
                 from .understand import load as load_contract
 
-                _persist_authored_scenario_count(args.job, job, args.output.resolve())
+                if reviewed is None:
+                    _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
                 if profile is not None:
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
+                validation_options = {}
+                if reviewed is not None:
+                    from .authoring_runtime_validation import validate_once
+                    from .repair_controller import RepairBudgets, RepairController
+
+                    async def refuse_reviewed_repair(phase, guidance):
+                        raise RuntimeValidationError(
+                            phase, "Reviewed-source certification cannot repair approved content. " + guidance
+                        )
+
+                    # Review approval freezes the authored inputs, not the obligation to certify
+                    # them. Author missing invariant evidence here; readiness may only reuse it.
+                    validation_options = {
+                        "validate": partial(validate_once, preserve_authored=True),
+                        "repair": refuse_reviewed_repair,
+                        "controller": RepairController(
+                            RepairBudgets(
+                                compiler_candidates=0,
+                                runtime_patches=0,
+                                environment_patches=0,
+                                scenario_patches=0,
+                                held_case_rounds=0,
+                            )
+                        ),
+                    }
                 if (
-                    args.await_harness
+                    reviewed is None
+                    and args.await_harness
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
                 ):
@@ -1613,6 +1640,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             args.source.resolve(),
                             args.output.resolve(),
                             deadline_at=build_deadline(args, started),
+                            **validation_options,
                         )
                     )
                 except RuntimeValidationError as exc:

@@ -2045,6 +2045,9 @@ def test_auto_cli_traces_only_when_enabled(tmp_path, monkeypatch, telemetry, wor
     monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
     monkeypatch.setenv("ALK_TELEMETRY", telemetry)
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
+    # This is the local CLI: an ambient controller marker would keep .env values
+    # in the runtime namespace instead of loading the local connection credential.
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     args = cli.build_parser().parse_args([
         "auto", "--path", str(source), "--out", str(tmp_path / "out"),
     ])
