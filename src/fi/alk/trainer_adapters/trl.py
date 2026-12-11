@@ -63,7 +63,7 @@ from ._core import (
     speech_tool_from_listing,
 )
 from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
-from .policy_capture import make_path_b_rollout_func
+from .policy_capture import PathBRolloutFunc, make_path_b_rollout_func
 from .trl_callbacks import (
     DEFAULT_WEIGHT_SYNC_PROMPT as DEFAULT_WEIGHT_SYNC_PROMPT,
 )
@@ -1586,7 +1586,7 @@ def path_b_rollout_func(
     transport: Any = None,
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
-) -> Callable[..., dict[str, list[Any]]]:
+) -> PathBRolloutFunc:
     """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``."""
     return make_path_b_rollout_func(
         environment,
