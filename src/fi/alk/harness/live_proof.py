@@ -283,17 +283,12 @@ async def fresh_world(
     )
     await provider.reset(lane, work_directory=work)
     world = await factory.create(lane, rng=random.Random(seed))
-    bind_kwargs: dict[str, Any] = {
-        "mcp_toolbox": _address(lane.endpoints.get(MCP_TOOLBOX, "")),
-    }
-    world_mcp_addr = _address(lane.endpoints.get(WORLD_MCP, ""))
-    if world_mcp_addr:
-        bind_kwargs["world_mcp"] = world_mcp_addr
     world.bind_tools(
         _address(lane.endpoints.get(TOOL_PROXY, "")),
         endpoints,
         contract.tool_names(),
-        **bind_kwargs,
+        mcp_toolbox=_address(lane.endpoints.get(MCP_TOOLBOX, "")),
+        world_mcp=_address(lane.endpoints.get(WORLD_MCP, "")),
     )
     return world
 

@@ -22,8 +22,8 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Iterator, Sequence
-from contextlib import AsyncExitStack, contextmanager
+from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from datetime import timedelta
 from pathlib import Path
 from types import CodeType
@@ -313,14 +313,13 @@ class WorldTools:
         *,
         binding: Any = None,
         attached: AttachedServers | None = None,
-        records_url: str | None = None,
+        traced: bool = True,
     ) -> None:
         self.handlers = handlers
         self.environment_tools = list(environment_tools)
         self.database_url = database_url
-        # Beside a world's door the two roles are apart, as in the door itself: a call's rows are written with
-        # the world's own role (`records_url`), its line in the call log with `database_url`, the door's.
-        self.records_url = records_url
+        # False beside a world's door, which alone may write the call log there and records each call itself.
+        self.traced = traced
         self.binding = binding
         self.attached = attached
 
@@ -361,18 +360,10 @@ class WorldTools:
         runs in a savepoint rolled back on its own. With ``remember`` (a provider's operation id
         in ``tool_call_id``) the outcome is stored in that transaction too, and a repeat delivery
         of the operation gets the stored outcome without running or tracing it again."""
-        if not self.database_url:
-            return run_bound_call(
-                self.binding,
-                agent_tool,
-                arguments,
-                run_operation=lambda tool, values: self._run(None, tool, values),
-                environment_tools=self._tools_for(agent_tool),
-            )
         try:
             with (
                 psycopg.connect(
-                    self.records_url or self.database_url,
+                    self.database_url,
                     options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
                 ) as connection,
                 connection.transaction(),
@@ -406,9 +397,9 @@ class WorldTools:
                         operation.keep_writes for operation in outcome.operations
                     ):
                         raise psycopg.Rollback(effect)
-                with self._log(connection) as log:
+                if self.traced:
                     self._trace(
-                        log,
+                        connection,
                         outcome,
                         agent_tool,
                         arguments,
@@ -468,7 +459,7 @@ class WorldTools:
         return {agent_tool}
 
     def _run(
-        self, connection: psycopg.Connection | None, tool: str, arguments: dict[str, Any]
+        self, connection: psycopg.Connection, tool: str, arguments: dict[str, Any]
     ) -> Any:
         if self.attached is not None and tool in self.attached.names:
             return self.attached.call(tool, arguments)
@@ -499,17 +490,6 @@ class WorldTools:
                 if getattr(tool, "name", None) == tool_name:
                     return bool(getattr(tool, "mutates_state", True))
         return True
-
-    @contextmanager
-    def _log(self, connection: psycopg.Connection) -> Iterator[psycopg.Connection]:
-        """The connection a call's line in the call log is written on: the call's own, so both commit together, or
-        one of the log's role when the call's rows are written with another (`records_url`). That line is then
-        written just before the call's rows commit, so rows the world keeps still always have their record."""
-        if not self.records_url:
-            yield connection
-            return
-        with psycopg.connect(self.database_url, autocommit=True) as log:
-            yield log
 
     def _trace(
         self,
@@ -565,6 +545,8 @@ class WorldTools:
         """Record a call whose transaction failed. Its rows failing too would leave a trace that
         reads as complete without it, so a durable mark (`TRACE_FAILURES_TABLE`) says the trace
         is not the whole record; the agent's answer never changes for it."""
+        if not self.traced:
+            return
         try:
             with psycopg.connect(self.database_url, autocommit=True) as connection:
                 self._trace(

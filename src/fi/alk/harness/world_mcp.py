@@ -13,8 +13,8 @@ carry state into the next scenario.
 
     PORT=8090 DATABASE_URL=postgresql://... python -m fi.alk.harness.world_mcp
 
-Beside a world's door it takes the door's two addresses: `DATABASE_URL` is the door's role, which alone may write
-the call log, and `WORLD_RECORDS_DATABASE_URL` the world's own, which each call's rows are written with.
+Beside a world's door (`ALK_WORLD_DOOR_URL`) only the door's role may write the call log, so each call goes through
+the door, which records it, and this process writes no trace row of its own.
 """
 
 from __future__ import annotations
@@ -50,16 +50,41 @@ class _Endpoint:
         await self._manager.handle_request(scope, receive, send)
 
 
-def _public_tool_error(error: str) -> str:
-    """Strip sibling tool inventories from binding errors so MCP callers never learn other tool names."""
-    for marker in ("; this environment has ", "; this agent has "):
-        if marker in error:
-            return error.split(marker, 1)[0]
-    return error
+def _through_door(world: WorldTools) -> Any:
+    """`world.call` with the world's door in front of it, for a world whose call log only the door may write
+    (`world_roles.DOOR_TABLE_RIGHTS`): the door is asked before each call and told what came of it, so its rules
+    and this trial's faults apply and it records the call, exactly as for a tool the agent runs in its own
+    process (`in_process_door_bootstrap.door`). The address is `ALK_WORLD_DOOR_URL`."""
+    from fi.alk.harness.bindings import BoundResult
+    from fi.alk.harness.in_process_door_bootstrap import door
+
+    class Answered(Exception):
+        """The world's own answer, an error: told to the door as the call's failure."""
+
+    def call(name: str, arguments: dict[str, Any]) -> Any:
+        outcome = None
+
+        def run(**_: Any) -> Any:
+            nonlocal outcome
+            outcome = world.call(name, arguments)
+            if outcome.status != "ok":
+                raise Answered(outcome.error or outcome.status)
+            return outcome.result
+
+        try:
+            door(name)(run)(**arguments)
+        except Answered:
+            pass
+        except Exception as exc:  # noqa: BLE001 - the door's refusal or fault is the agent's answer
+            return BoundResult(status="fault", content="", result=None, error=str(exc), operations=[])
+        return outcome
+
+    return call
 
 
-def build_app(world: WorldTools) -> Starlette:
+def build_app(world: WorldTools, *, through_door: bool = False) -> Starlette:
     server: Server[Any, Any] = Server("world")
+    call = _through_door(world) if through_door else world.call
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
@@ -76,14 +101,13 @@ def build_app(world: WorldTools) -> Starlette:
     # the refusal is answered by the environment and recorded like any other call.
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        outcome = await anyio.to_thread.run_sync(lambda: world.call(name, arguments))
+        outcome = await anyio.to_thread.run_sync(lambda: call(name, arguments))
         ok = outcome.status == "ok"
-        error_text = "" if ok else _public_tool_error(outcome.error or outcome.status)
         return types.CallToolResult(
             content=[
                 types.TextContent(
                     type="text",
-                    text=outcome.content if ok else error_text,
+                    text=outcome.content if ok else (outcome.error or outcome.status),
                 )
             ],
             isError=not ok,
@@ -107,7 +131,6 @@ def build_app(world: WorldTools) -> Starlette:
     return Starlette(
         routes=[
             Route(MCP_PATH, endpoint=_Endpoint(manager)),
-            Route(f"{MCP_PATH}/", endpoint=_Endpoint(manager)),
             Route(HEALTH_PATH, endpoint=health),
         ],
         lifespan=lifespan,
@@ -121,7 +144,8 @@ def main() -> None:
 
     here = Path.cwd()
     binding_file = here / BINDING_FILE
-    database_url = os.environ.get("DATABASE_URL", "")
+    database_url = os.environ["DATABASE_URL"]
+    through_door = bool(os.environ.get("ALK_WORLD_DOOR_URL"))
     world = WorldTools(
         load_handlers(here / "tools.json", here / "handlers"),
         load_tools(here),
@@ -130,10 +154,10 @@ def main() -> None:
         attached=attach_servers(
             load_servers(here), os.environ.get("WORLD_READER_DATABASE_URL"), cwd=here
         ),
-        records_url=os.environ.get("WORLD_RECORDS_DATABASE_URL") or None,
+        traced=not through_door,
     )
     uvicorn.run(
-        build_app(world),
+        build_app(world, through_door=through_door),
         host="0.0.0.0",  # the world's own port, reached from inside the sandbox
         port=int(os.environ["PORT"]),
         log_level="warning",

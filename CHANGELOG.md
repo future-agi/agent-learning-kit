@@ -10,8 +10,8 @@ All notable release changes for Agent Learning Kit are tracked here.
     for user-built Bundle V2 runs with authored world handlers, and bound `world_mcp` endpoints during live proving.
   - A stdio server the sandbox can't start (a Node launcher) is always swapped for the stand-in. A tool of it the
     contract binds to a function of the agent's own code is served by that function, in the stand-in the agent
-    starts and behind the world's door; one the world has a handler for is served by `world-mcp`. Beside a world's door, `world-mcp` runs as the door's user and writes the call log with the
-    door's role and each call's rows with the world's own (`WORLD_RECORDS_DATABASE_URL`).
+    starts and behind the world's door; one the world has a handler for is served by `world-mcp`, which beside a
+    door has the door record its calls; a tool nothing serves is named in a warning at the seal.
 - RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
   `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
   - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,

@@ -17,8 +17,10 @@ process: the door applies the world's rules and records the call. It is then sta
     ALK_MCP_STDIO_TOOLS     JSON map (`shown -> world`), or `*` for single-server passthrough
     ALK_MCP_STDIO_VALIDATION  set to `1` during validation without a world URL (`tools/list` -> `[]`,
                               `tools/call` -> tool error)
-    ALK_MCP_STDIO_LOCAL     JSON map (`shown -> {"module", "callable", "tool"}`) of the tools the agent's own
-                            functions serve, each with the name the world knows it by
+    ALK_MCP_STDIO_LOCAL     JSON map (`shown -> {"module", "callable", "tool", "description", "parameters"}`) of the
+                            tools the agent's own functions serve: where each function is, the name the world
+                            knows the tool by, and what the contract declares of it
+    ALK_WORLD_DOOR_URL      the door those calls go through; without it none of them is served
     ALK_MCP_STDIO_ROOT      the agent's folder, which those modules are imported from
 
 It exits when its input closes, because the MCP client starts it in a session of its own, out of reach of the
@@ -34,7 +36,6 @@ import os
 import sys
 import threading
 import time
-import typing
 from typing import Any, TextIO
 from urllib import request
 
@@ -58,39 +59,13 @@ def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
     return json.loads(raw)
 
 
-_JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array", dict: "object"}
-
-
-def _input_schema(function: Any) -> dict[str, Any]:
-    """The arguments a function takes, as an MCP tool's input schema: each named parameter, its JSON type where its
-    annotation names one, and required when it has no default."""
-    try:
-        hints = typing.get_type_hints(function)
-    except Exception:  # noqa: BLE001 - an annotation that can't be resolved just leaves the type open
-        hints = {}
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    for name, parameter in inspect.signature(function).parameters.items():
-        if name in {"self", "cls"} or parameter.kind in {parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD}:
-            continue
-        hint = hints.get(name)
-        # `X | None` is an X the caller may leave out.
-        options = [one for one in typing.get_args(hint) if one is not type(None)]
-        if len(options) == 1 and type(None) in typing.get_args(hint):
-            hint = options[0]
-        kind = _JSON_TYPES.get(typing.get_origin(hint) or hint)
-        properties[name] = {"type": kind} if kind else {}
-        if parameter.default is parameter.empty:
-            required.append(name)
-    return {"type": "object", "properties": properties, **({"required": required} if required else {})}
-
-
 class LocalTools:
     """The tools of this server that functions of the agent's own code serve. Each is imported from the agent's
-    folder on first use and called behind the world's door, one call at a time."""
+    folder on first use and called behind the world's door (`door`), one call at a time."""
 
-    def __init__(self, bindings: dict[str, dict[str, str]], root: str = "") -> None:
+    def __init__(self, bindings: dict[str, dict[str, Any]], door: Any, root: str = "") -> None:
         self.bindings = bindings
+        self._door = door
         self._functions: dict[str, Any] = {}
         self._lock = threading.Lock()
         for folder in (os.path.join(root, "src"), root) if root else ():
@@ -102,28 +77,31 @@ class LocalTools:
 
     def _function(self, shown: str) -> Any:
         if shown not in self._functions:
-            # Beside this file in the world's folder; without it the call would run unrecorded, so it does not run.
-            from in_process_door_bootstrap import door  # type: ignore[import-not-found]
-
             binding = self.bindings[shown]
-            function = getattr(importlib.import_module(binding["module"]), binding["callable"])
-            self._functions[shown] = door(binding.get("tool") or shown)(function)
+            held = self._door(binding["tool"])(getattr(importlib.import_module(binding["module"]), binding["callable"]))
+            if not getattr(held, "__alk_world_door__", False):
+                # The door leaves a class or a streaming function as it is: a call of it would go unrecorded.
+                raise TypeError(f"{binding['module']}.{binding['callable']} is not a function the door can hold")
+            self._functions[shown] = held
         return self._functions[shown]
 
     def listed(self) -> list[dict[str, Any]]:
+        """The tools that load, as the contract declares them. One that does not is said in the agent's log and not
+        offered."""
         tools = []
         with self._lock:
             for shown in sorted(self.bindings):
                 try:
-                    function = self._function(shown)
+                    self._function(shown)
                 except Exception as exc:  # noqa: BLE001 - said in the agent's log; the tool is not offered
                     sys.stderr.write(f"world_mcp_stdio: {shown} can't be served: {type(exc).__name__}: {exc}\n")
                     continue
+                binding = self.bindings[shown]
                 tools.append(
                     {
                         "name": shown,
-                        "description": inspect.getdoc(function) or "",
-                        "inputSchema": _input_schema(function),
+                        "description": binding.get("description") or "",
+                        "inputSchema": binding.get("parameters") or {"type": "object", "properties": {}},
                     }
                 )
         return tools
@@ -143,6 +121,41 @@ class LocalTools:
 
 async def _awaited(result: Any) -> Any:
     return await result
+
+
+def _agent_environment() -> dict[str, str]:
+    """The environment of the process that started this one, the agent. An MCP client passes a server it starts
+    almost none of it, and the agent's own function needs the settings the agent runs with (its backend's address,
+    its keys). Read from the kernel, so none of it is written anywhere; empty where that can't be read."""
+    try:
+        with open(f"/proc/{os.getppid()}/environ", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return {}
+    pairs = (item.split(b"=", 1) for item in raw.split(b"\0") if b"=" in item)
+    return {name.decode("utf-8", "replace"): value.decode("utf-8", "replace") for name, value in pairs}
+
+
+def _local_tools() -> LocalTools | None:
+    """The agent's own functions this server's tools are served from, ready to call; None when there are none, or
+    when there is no door to hold and record their calls."""
+    try:
+        bindings = json.loads(os.environ.get("ALK_MCP_STDIO_LOCAL") or "{}")
+    except ValueError:
+        bindings = {}
+    if not bindings or not os.environ.get("ALK_WORLD_DOOR_URL"):
+        return None
+    # The door's hook sits beside this file. It is imported before anything of the agent's can be found.
+    from in_process_door_bootstrap import door  # type: ignore[import-not-found]
+
+    for name, value in _agent_environment().items():
+        # The agent's own settings; never the harness's, and never over what this server was given.
+        if not name.startswith("ALK_"):
+            os.environ.setdefault(name, value)
+    # The agent's modules may print as they load or run; only MCP messages go to the client.
+    sys.stdout = sys.stderr
+    sys.argv = sys.argv[:1]
+    return LocalTools(bindings, door, os.environ.get("ALK_MCP_STDIO_ROOT", ""))
 
 
 class StandIn:
@@ -333,22 +346,13 @@ def main() -> int:
             )
             return 2
         tools = {str(k): str(v) for k, v in parsed.items()}
-    try:
-        bindings = json.loads(os.environ.get("ALK_MCP_STDIO_LOCAL") or "{}")
-    except ValueError:
-        bindings = {}
-    local = LocalTools(bindings, os.environ.get("ALK_MCP_STDIO_ROOT", "")) if bindings else None
     # Without an endpoint only the agent's own functions can answer; a tool of the world's needs one.
-    if not url and not validation and (local is None or tools is None or tools):
+    if not url and not validation and (tools is None or tools):
         sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL is required\n")
         return 2
     server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
     out = sys.stdout
-    if local is not None:
-        # The agent's modules may print as they load or run; only MCP messages go to the client.
-        sys.stdout = sys.stderr
-        sys.argv = sys.argv[:1]
-    StandIn(url, server, tools, out, validation=validation, local=local).serve(sys.stdin)
+    StandIn(url, server, tools, out, validation=validation, local=_local_tools()).serve(sys.stdin)
     return 0
 
 

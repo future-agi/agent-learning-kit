@@ -3075,8 +3075,6 @@ def _code_agent_stdio_plan(
     agent_tools: Sequence[str],
     bound: list[dict[str, str]],
     language: str,
-    *,
-    browser_only: bool = False,
 ) -> StdioPlan | None:
     """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
     its tools each serves; None when it has none."""
@@ -3087,12 +3085,7 @@ def _code_agent_stdio_plan(
         agent_tools=agent_tools,
         in_process=bound,
         language=language,
-        browser_only=browser_only,
     ).plan
-
-
-def _is_python(language: str) -> bool:
-    return is_python_language(language)
 
 
 def _code_agent_start(source: Path, control: Any) -> Path | None:
@@ -3111,7 +3104,7 @@ def _stdio_server_settings(
     """The required settings that only some stdio server in the source reads (`server_only_environment`). The
     plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
     reading each one is in the `.mcp.json` the world swaps."""
-    if not _is_python(language):
+    if not is_python_language(language):
         return set()
     required = runtime.get("required_environment") or {}
     names = {
@@ -3237,9 +3230,7 @@ def _code_agent_process(
         bound = in_process_door_bindings(entrypoints, language)
         # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
         # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
-        stdio = _code_agent_stdio_plan(
-            source, control, agent_tools, bound, language, browser_only=browser_only
-        )
+        stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
         if stdio is not None and stdio.unreadable:
             # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
             # would start them for real.

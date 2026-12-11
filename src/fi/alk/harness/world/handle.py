@@ -680,15 +680,15 @@ class HostedWorld(HttpObservationHandle):
         tool: str,
         arguments: Mapping[str, Any] | None,
         *,
-        address: str = "",
+        address: str,
         record_as: str,
         record: bool,
     ) -> Call:
-        """Call `tool` on the bound MCP server (MCP Toolbox or world MCP)."""
-        target = address or self._mcp_toolbox
+        """Call `tool` on the MCP server at `address` (the bundle's MCP Toolbox, or the world's MCP endpoint)."""
+        target = address
         if not target:
             raise WorldUnavailable(
-                f"no MCP server is bound to this world, so {tool} cannot be played"
+                f"no MCP server is bound to this world for it, so {tool} cannot be played"
             )
         args = dict(arguments or {})
         at = time.time()

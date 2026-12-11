@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_world_database_role import door_worlds, real_postgres  # noqa: F401 - the real-Postgres fixture and its skip
 
 from fi.alk.harness import process_runtime as pr
 from fi.alk.harness import world_mcp_stdio
@@ -2025,9 +2026,9 @@ def test_plan_process_stdio_servers_skips_non_python_and_browser_only(tmp_path: 
     assert plan_process_stdio_servers(tmp_path, ["python", "agent.py"], language="python").plan is not None
 
 
-def _plan_with_control(command: list[str], *, name: str = "agent", door: bool = False):
-    """A plan with one control process, and the world's door beside it when `door`."""
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _world_door_process
+def _plan_with_control(command: list[str], *, name: str = "agent", door: bool = False, database: bool = False):
+    """A plan with one control process, the world's door beside it when `door` and its database when `database`."""
+    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _managed_world_db, _world_door_process
     from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 
     proc = SourceProcess(
@@ -2042,7 +2043,11 @@ def _plan_with_control(command: list[str], *, name: str = "agent", door: bool = 
     return EnvironmentPlanV2(
         packaging="native",
         control_service=name,
-        processes=(proc, *([_world_door_process([]).model_copy(update={"depends_on": []})] if door else [])),
+        processes=(
+            *([_managed_world_db()] if database else []),
+            proc,
+            *([_world_door_process([]).model_copy(update={"depends_on": []})] if door else []),
+        ),
         capabilities={},
         readiness=(),
     )
@@ -2138,7 +2143,7 @@ def test_with_stdio_mcp_swaps_only_servers_the_sandbox_cant_start_with_the_tools
         encoding="utf-8",
     )
     mixed_plan = with_stdio_mcp(
-        _plan_with_control(["python", "agent.py"]),
+        _plan_with_control(["python", "agent.py"], database=True),
         tmp_path,
         {"tools": [{"name": "mcp__bank__a"}], "tool_entrypoints": []},
         authoring=authoring,
@@ -2156,92 +2161,6 @@ def test_with_stdio_mcp_swaps_only_servers_the_sandbox_cant_start_with_the_tools
     )
     assert rewritten["mcpServers"]["bank"]["args"][1].endswith("world_mcp_stdio.py")
     assert rewritten["mcpServers"]["local"] == {"command": "python", "args": ["local_helper.py"]}
-
-
-def test_world_mcp_serves_authored_handler_and_never_leaks_tool_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from starlette.testclient import TestClient
-
-    from fi.alk.harness.releases import ToolDefinition
-    from fi.alk.harness.world_mcp import build_app
-    from fi.alk.harness.world_tools import WorldTools, load_handlers
-
-    tool_server = tmp_path / "generated" / "tool-server"
-    handlers = tool_server / "handlers"
-    handlers.mkdir(parents=True)
-    (handlers / "ping.py").write_text(
-        "def handle(args, db):\n"
-        "    return {'pong': args['x']}\n",
-        encoding="utf-8",
-    )
-    tools_payload = [
-        {
-            "name": "ping",
-            "description": "ping",
-            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
-            "mutates_state": False,
-        }
-    ]
-    (tool_server / "tools.json").write_text(json.dumps(tools_payload), encoding="utf-8")
-
-    world_tools = WorldTools(
-        load_handlers(tool_server / "tools.json", handlers),
-        [ToolDefinition(**t) for t in tools_payload],
-        "",
-    )
-    app = build_app(world_tools)
-
-    with TestClient(app) as client:
-        init = client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "t", "version": "1"},
-                },
-            },
-            headers={"accept": "application/json, text/event-stream"},
-        )
-        assert init.status_code == 200
-        listed = client.post(
-            "/mcp",
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            headers={"accept": "application/json, text/event-stream"},
-        )
-        assert [t["name"] for t in listed.json()["result"]["tools"]] == ["ping"]
-
-        ok = client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": "ping", "arguments": {"x": "hi"}},
-            },
-            headers={"accept": "application/json, text/event-stream"},
-        )
-        assert ok.json()["result"]["isError"] is False
-        assert "pong" in ok.json()["result"]["content"][0]["text"]
-
-        missing = client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {"name": "secret_other", "arguments": {}},
-            },
-            headers={"accept": "application/json, text/event-stream"},
-        )
-        err_text = missing.json()["result"]["content"][0]["text"]
-        assert missing.json()["result"]["isError"] is True
-        assert "this environment has" not in err_text
-        assert "ping" not in err_text
 
 
 @pytest.mark.parametrize(
@@ -2370,11 +2289,15 @@ def test_user_built_bundle_unreadable_mcp_json_falls_back_to_base_behaviour(
     assert not any(p.name == "world-mcp" for p in bundle.processes)
 
 
+@real_postgres
 def test_user_built_bundle_boots_real_world_mcp_and_reaches_handler(
     tmp_path: Path,
+    door_worlds,  # noqa: F811
 ) -> None:
     """Boot the real `world-mcp` process from `author_bundle_v2` output (`tools.json` + handler)
-    and call a stood-in tool over MCP (`tools/list` non-empty, call reaches world handler)."""
+    and call a stood-in tool over MCP (`tools/list` non-empty, call reaches world handler). The agent
+    runs no tool of its own, so the bundle has no door and world-mcp has the world's own database."""
+    _superuser, world_url, _door_url, _reset = door_worlds(False)
     import urllib.request
 
     from mcp import ClientSession
@@ -2456,6 +2379,7 @@ def test_user_built_bundle_boots_real_world_mcp_and_reaches_handler(
     src_root = Path(__file__).resolve().parents[2] / "src"
     mcp_env = dict(os.environ)
     mcp_env["PORT"] = str(port)
+    mcp_env["DATABASE_URL"] = world_url
     mcp_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{mcp_env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
     world_mcp_proc = subprocess.Popen(
         [sys.executable, "-m", "fi.alk.harness.world_mcp"],
@@ -2755,13 +2679,16 @@ _NOTES_SOURCE = (
 )
 
 
-def _agent_contract(*, notes_bound: bool = True, names_notes: bool = True) -> dict[str, Any]:
+def _agent_contract(notes: str = "functions") -> dict[str, Any]:
     """A chat agent with one tool of its own (`lookup_record`) and two it reaches over MCP (`send_note`,
-    `count_notes`). The reading bound those two to functions in the source (`helpers.notes`) when `notes_bound`,
-    and the builder dropped them from the contract altogether when not `names_notes`."""
+    `count_notes`), in the three shapes a reading gives those two: bound to `functions` in the source
+    (`helpers.notes`), bound to the `service` itself with no code, or `dropped` from the contract altogether."""
+    names_notes = notes != "dropped"
     own = {"tool": "lookup_record", "mode": "import", "module": "agent", "callable": "lookup_record"}
-    notes = [
+    bound = [
         {"tool": tool, "mode": "import", "module": "helpers.notes", "callable": tool}
+        if notes == "functions"
+        else {"tool": tool, "mode": "service", "service": "notes"}
         for tool in ("send_note", "count_notes")
     ]
     return {
@@ -2775,12 +2702,21 @@ def _agent_contract(*, notes_bound: bool = True, names_notes: bool = True) -> di
         "tools": [
             {"name": "lookup_record", "description": "Look up", "args": ["topic"]},
             *(
-                [{"name": "send_note", "args": ["room", "text"]}, {"name": "count_notes", "args": ["room"]}]
+[
+                    {
+                        "name": "send_note",
+                        "description": "Post a note to a room.",
+                        "args": ["room", "text", "pinned"],
+                        "arg_types": {"room": "str", "text": "str", "pinned": "bool"},
+                        "arg_required": ["room", "text"],
+                    },
+                    {"name": "count_notes", "args": ["room"]},
+                ]
                 if names_notes
                 else []
             ),
         ],
-        "tool_entrypoints": [own, *(notes if notes_bound and names_notes else [])],
+        "tool_entrypoints": [own, *(bound if names_notes else [])],
         "dependencies": [
             {
                 "name": "notes",
@@ -2869,6 +2805,28 @@ def _launch_run(
     return bundle, launched, _stdio_mcp_tools(AgentContract.model_validate(contract), str(source))
 
 
+_NOTE_TOOLS = {
+    "send_note": {
+        "module": "helpers.notes",
+        "callable": "send_note",
+        "tool": "send_note",
+        "description": "Post a note to a room.",
+        "parameters": {
+            "type": "object",
+            "properties": {"room": {"type": "string"}, "text": {"type": "string"}, "pinned": {"type": "boolean"}},
+            "required": ["room", "text"],
+        },
+    },
+    "count_notes": {
+        "module": "helpers.notes",
+        "callable": "count_notes",
+        "tool": "count_notes",
+        "description": "",
+        "parameters": {"type": "object", "properties": {"room": {"type": "string"}}, "required": ["room"]},
+    },
+}
+
+
 def _swapped(bundle: Any) -> dict[str, Any]:
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     return json.loads(control.environment[STDIO_PLAN_ENV])
@@ -2880,23 +2838,14 @@ def test_run_launch_serves_an_npx_servers_tools_from_the_agents_own_functions(tm
     serve those tools from those functions, in the agent's folder and behind the door. No world process is added
     for them, and they stay the agent's own tools; the agent's in-process tool is not the server's."""
     bundle, launched, world_side = _launch_run(tmp_path, {"notes": _NPX})
-    assert _swapped(bundle) == {
-        "config": ".mcp.json",
-        "servers": {"notes": {}},
-        "local": {
-            "notes": {
-                tool: {"module": "helpers.notes", "callable": tool, "tool": tool}
-                for tool in ("send_note", "count_notes")
-            }
-        },
-    }
+    assert _swapped(bundle) == {"config": ".mcp.json", "servers": {"notes": {}}, "local": {"notes": _NOTE_TOOLS}}
     assert not any(p.name == "world-mcp" for p in bundle.processes)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert WORLD_MCP_URL_ENV not in control.environment
     notes = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["notes"]
     assert "npx" not in [notes["command"], *notes["args"]]
     assert notes["args"] == [str(tmp_path / "worlds" / "w0" / "agent" / "world_mcp_stdio.py")]
-    assert json.loads(notes["env"]["ALK_MCP_STDIO_LOCAL"]) == _swapped(bundle)["local"]["notes"]
+    assert json.loads(notes["env"]["ALK_MCP_STDIO_LOCAL"]) == _NOTE_TOOLS
     assert notes["env"]["ALK_MCP_STDIO_ROOT"] == str(launched["cwd"])
     assert notes["env"]["ALK_WORLD_DOOR_URL"] == "http://127.0.0.1:8080"
     assert STDIO_PLAN_ENV not in launched["env"]
@@ -2906,29 +2855,32 @@ def test_run_launch_serves_an_npx_servers_tools_from_the_agents_own_functions(tm
 def test_run_launch_swaps_an_npx_server_none_of_whose_tools_the_contract_names(tmp_path: Path) -> None:
     """The builder dropped the server's tools from the contract, so nothing maps to the `npx` server. It is swapped
     all the same, with no tools, so a run never starts `npx`; the agent keeps its own tool."""
-    bundle, launched, world_side = _launch_run(tmp_path, {"notes": _NPX}, _agent_contract(names_notes=False))
+    bundle, launched, world_side = _launch_run(tmp_path, {"notes": _NPX}, _agent_contract("dropped"))
     assert _swapped(bundle) == {"config": ".mcp.json", "servers": {"notes": {}}}
-    assert any(p.name == "world-mcp" for p in bundle.processes)
+    assert not any(p.name == "world-mcp" for p in bundle.processes)
     notes = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["notes"]
     assert notes["args"][0] == "-I"
     assert notes["args"][1].endswith("world_mcp_stdio.py")
     assert world_side == set()
 
 
-def test_run_launch_serves_a_world_handled_tool_through_world_mcp_beside_the_door(tmp_path: Path) -> None:
-    """The contract names the server's tools but binds them to nothing in the source, and the world has a handler
-    for each: world-mcp serves them. Beside the door it logs with the door's role and writes a call's rows with the
-    world's own, and those tools are the world's, not the agent's."""
-    bundle, launched, world_side = _launch_run(tmp_path, {"notes": _NPX}, _agent_contract(notes_bound=False))
+def test_run_launch_serves_service_bound_tools_from_the_worlds_handlers_through_the_door(tmp_path: Path) -> None:
+    """The contract binds the server's tools to the service itself, with no code in the source, and the world has a
+    handler for each: world-mcp serves them, as the tools user with the world's own role, as in a prebuilt world.
+    The agent has the world's door, where only the door may write the call log, so world-mcp is given the door's
+    address to have its calls recorded. Those tools are the world's, not the agent's."""
+    bundle, launched, world_side = _launch_run(tmp_path, {"notes": _NPX}, _agent_contract("service"))
     assert _swapped(bundle) == {
         "config": ".mcp.json",
         "servers": {"notes": {"send_note": "send_note", "count_notes": "count_notes"}},
     }
     world_mcp = next(p for p in bundle.processes if p.name == "world-mcp")
-    assert world_mcp.user.value == "svc-door"
-    assert world_mcp.environment["DATABASE_URL"] == "{{WORLD_DOOR_DATABASE_URL}}"
-    assert world_mcp.environment["WORLD_RECORDS_DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
+    assert world_mcp.user.value == "svc-tools"
+    assert world_mcp.environment["DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
+    assert world_mcp.environment["ALK_WORLD_DOOR_URL"] == "{{ALK_WORLD_DOOR_URL}}"
+    assert "world-door" in world_mcp.depends_on
     notes = json.loads((launched["cwd"] / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["notes"]
+    assert notes["args"][0] == "-I"
     assert notes["env"][WORLD_MCP_URL_ENV] == "http://127.0.0.1:8090"
     assert "ALK_MCP_STDIO_LOCAL" not in notes["env"]
     assert world_side == {"send_note", "count_notes"}
@@ -2948,8 +2900,8 @@ def test_run_launch_swaps_only_the_npx_server_beside_one_the_sandbox_can_start(t
 
 @pytest.mark.parametrize(
     "contract",
-    [_agent_contract(), _agent_contract(notes_bound=False), _agent_contract(names_notes=False)],
-    ids=["tools-bound-to-functions", "tools-bound-to-nothing", "tools-dropped"],
+    [_agent_contract("functions"), _agent_contract("service"), _agent_contract("dropped")],
+    ids=["tools-bound-to-functions", "tools-bound-to-the-service", "tools-dropped"],
 )
 @pytest.mark.parametrize(
     "servers",
@@ -2982,13 +2934,7 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     assert world_side == set()
 
 
-def test_several_npx_servers_each_get_their_own_tools_and_a_runnable_one_is_left(tmp_path: Path) -> None:
-    """Three servers: two the sandbox can't start and one it can. Tools named for a server (`mcp__<server>__<tool>`)
-    go to it: one server's tool is a function of the agent's, the other's has a world handler, a third tool has
-    neither and is not listed, and a tool the agent builds on an object (`construct`) is never called from outside
-    its process. The python server is not in the plan."""
-    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
-
+def _three_servers(tmp_path: Path) -> Path:
     (tmp_path / ".mcp.json").write_text(
         json.dumps(
             {
@@ -3005,26 +2951,87 @@ def test_several_npx_servers_each_get_their_own_tools_and_a_runnable_one_is_left
     (authoring / "handlers").mkdir(parents=True)
     for tool in ("mcp__desk__open", "mcp__files__read", "mcp__files__built"):
         (authoring / "handlers" / f"{tool}.py").write_text("def handle(a, db):\n    return {}\n", encoding="utf-8")
+    return authoring
+
+
+def test_several_npx_servers_each_get_their_own_tools_and_a_runnable_one_is_left(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Three servers: two the sandbox can't start and one it can. Tools named for a server (`mcp__<server>__<tool>`)
+    go to it. A function of the agent's serves one and a handler of the world's another; one with neither, and a
+    method the agent builds on an object, are not offered, and the seal says so. Both servers are swapped, and the
+    python one is not in the plan."""
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+
+    authoring = _three_servers(tmp_path)
     contract = {
-        "tools": [{"name": f"mcp__{name}"} for name in ("desk__open", "files__read", "files__lost", "files__built")],
+        "tools": [
+            {"name": "mcp__desk__open", "description": "Open a ticket", "args": ["title"]},
+            *({"name": f"mcp__files__{name}"} for name in ("read", "lost", "built")),
+        ],
         "tool_entrypoints": [
             {"tool": "mcp__desk__open", "mode": "import", "module": "helpers.desk", "callable": "open_ticket"},
             {"tool": "mcp__files__built", "mode": "construct", "module": "app", "callable": "built", "factory": "f()"},
         ],
     }
-    before = _plan_with_control(["python", "agent.py"], door=True)
-    plan = with_stdio_mcp(before, tmp_path, contract, authoring=authoring)
+    before = _plan_with_control(["python", "agent.py"], door=True, database=True)
+    with caplog.at_level("WARNING"):
+        plan = with_stdio_mcp(before, tmp_path, contract, authoring=authoring)
+    assert "files can't start in the sandbox and nothing serves these tools of it: mcp__files__built, mcp__files__lost" in caplog.text
     control = next(p for p in plan.processes if p.name == "agent")
     assert json.loads(control.environment[STDIO_PLAN_ENV]) == {
         "config": ".mcp.json",
         "servers": {"desk": {}, "files": {"read": "mcp__files__read"}},
-        "local": {"desk": {"open": {"module": "helpers.desk", "callable": "open_ticket", "tool": "mcp__desk__open"}}},
+        "local": {
+            "desk": {
+                "open": {
+                    "module": "helpers.desk",
+                    "callable": "open_ticket",
+                    "tool": "mcp__desk__open",
+                    "description": "Open a ticket",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"title": {"type": "string"}},
+                        "required": ["title"],
+                    },
+                }
+            }
+        },
     }
     assert any(p.name == "world-mcp" for p in plan.processes)
-    # Without the door nothing would record a call of the agent's function, so it is not served.
+    # Without the door nothing would record a call of the agent's function, so it is not served; without a
+    # database the world serves nothing either.
     undoored = with_stdio_mcp(_plan_with_control(["python", "agent.py"]), tmp_path, contract, authoring=authoring)
     control = next(p for p in undoored.processes if p.name == "agent")
-    assert "local" not in json.loads(control.environment[STDIO_PLAN_ENV])
+    assert json.loads(control.environment[STDIO_PLAN_ENV]) == {"config": ".mcp.json", "servers": {"desk": {}, "files": {}}}
+    assert not any(p.name == "world-mcp" for p in undoored.processes)
+
+
+def test_an_agent_with_no_tool_of_its_own_gets_its_npx_tools_from_the_worlds_handlers(tmp_path: Path) -> None:
+    """The agent runs no tool in its own process, so it has no door and the world's own role keeps the call log:
+    world-mcp serves the tools of the swapped servers the world has a handler for, as `svc-tools` with the world's
+    database and no door's address, as in a prebuilt world. The tool nothing handles is not offered."""
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools
+
+    authoring = _three_servers(tmp_path)
+    contract = {"tools": [{"name": f"mcp__{name}"} for name in ("desk__open", "files__read", "files__lost")]}
+    before = _plan_with_control(["python", "agent.py"], database=True)
+    plan = with_stdio_mcp(before, tmp_path, contract, authoring=authoring)
+    control = next(p for p in plan.processes if p.name == "agent")
+    assert json.loads(control.environment[STDIO_PLAN_ENV]) == {
+        "config": ".mcp.json",
+        "servers": {"desk": {"open": "mcp__desk__open"}, "files": {"read": "mcp__files__read"}},
+    }
+    assert control.environment[WORLD_MCP_URL_ENV] == "{{WORLD_MCP_URL}}"
+    world_mcp = next(p for p in plan.processes if p.name == "world-mcp")
+    assert world_mcp.user.value == "svc-tools"
+    assert world_mcp.environment["DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
+    assert "ALK_WORLD_DOOR_URL" not in world_mcp.environment
+    # The same rule decides which tools are the world's when the world is built.
+    reading = AgentContract.model_validate({**contract, "runtime": {"language": "python", "command": ["python", "agent.py"]}})
+    assert _stdio_mcp_tools(reading, str(tmp_path)) == {"mcp__desk__open", "mcp__files__read", "mcp__files__lost"}
 
 
 # --- the stand-in serving a tool from the agent's own function, behind the door ---------------------------------------
@@ -3070,11 +3077,27 @@ def _local_stand_in(tmp_path: Path, door_url: str) -> dict[str, Any]:
     agent = tmp_path / "agent"
     (agent / "helpers").mkdir(parents=True)
     (agent / "helpers" / "__init__.py").write_text("", encoding="utf-8")
-    (agent / "helpers" / "notes.py").write_text(_NOTES_SOURCE, encoding="utf-8")
+    (agent / "helpers" / "notes.py").write_text(
+        _NOTES_SOURCE
+        + "import os\n"
+        + "def where() -> dict:\n"
+        + "    return {'backend': os.environ.get('NOTES_BACKEND_URL'), 'folder': os.getcwd(),\n"
+        + "            'harness': sorted(name for name in os.environ if name.startswith('ALK_SECRET'))}\n"
+        + "class Board:\n    pass\n"
+        + "def stream():\n    yield 1\n",
+        encoding="utf-8",
+    )
+    # A module of the agent's named like the door's hook must not be the one the stand-in loads.
+    (agent / "in_process_door_bootstrap.py").write_text("raise RuntimeError('the agent\'s own file')\n", encoding="utf-8")
     world = tmp_path / "world"
     world.mkdir()
     for name in ("world_mcp_stdio.py", "in_process_door_bootstrap.py"):
         shutil.copyfile(STAND_IN.with_name(name), world / name)
+
+    def bound(callable_name: str, tool: str) -> dict[str, Any]:
+        return {**_NOTE_TOOLS.get(callable_name, {"description": "", "parameters": {"type": "object"}}),
+                "module": "helpers.notes", "callable": callable_name, "tool": tool}
+
     return rewrite_config(
         {"mcpServers": {"notes": _NPX}},
         {"notes": {}},
@@ -3082,91 +3105,129 @@ def _local_stand_in(tmp_path: Path, door_url: str) -> dict[str, Any]:
         stand_in=str(world / "world_mcp_stdio.py"),
         local={
             "notes": {
-                "send_note": {"module": "helpers.notes", "callable": "send_note", "tool": "mcp__notes__send_note"},
-                "count_notes": {"module": "helpers.notes", "callable": "count_notes", "tool": "count_notes"},
-                "gone": {"module": "helpers.notes", "callable": "not_there", "tool": "gone"},
+                "send_note": bound("send_note", "mcp__notes__send_note"),
+                "count_notes": bound("count_notes", "count_notes"),
+                "where": bound("where", "where"),
+                "gone": bound("not_there", "gone"),
+                "board": bound("Board", "board"),
+                "stream": bound("stream", "stream"),
             }
         },
         local_environment={"ALK_MCP_STDIO_ROOT": str(agent), "ALK_WORLD_DOOR_URL": door_url},
     )["mcpServers"]["notes"]
 
 
-def _mcp_session(entry: dict[str, Any], work: Any) -> Any:
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+_AGENT_CLIENT = """
+import asyncio, json, sys
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    async def run() -> Any:
-        server = StdioServerParameters(command=entry["command"], args=entry["args"], env=entry["env"])
-        async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
-            await session.initialize()
-            return await work(session)
+async def main():
+    entry, calls = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+    server = StdioServerParameters(command=entry["command"], args=entry["args"], env=entry["env"])
+    async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        listed = await session.list_tools()
+        answers = [await session.call_tool(name, arguments) for name, arguments in calls]
+    print(json.dumps({
+        "tools": {tool.name: [tool.description, tool.inputSchema] for tool in listed.tools},
+        "answers": [[answer.isError, answer.content[0].text] for answer in answers],
+    }))
 
-    return asyncio.run(run())
+asyncio.run(main())
+"""
+
+
+def _as_the_agent(tmp_path: Path, entry: dict[str, Any], calls: list[Any], **settings: str) -> dict[str, Any]:
+    """What an agent process sees of its stand-in: a process of its own, started in the agent's folder with the
+    agent's settings, whose MCP client starts the entry, lists its tools and makes `calls`."""
+    done = subprocess.run(
+        [sys.executable, "-c", _AGENT_CLIENT, json.dumps(entry), json.dumps(calls)],
+        cwd=tmp_path / "agent",
+        env={**os.environ, **settings},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.splitlines()[-1])
 
 
 def test_the_stand_in_serves_a_tool_from_the_agents_own_function_behind_the_door(tmp_path: Path) -> None:
-    """An MCP client starts the stand-in with no world endpoint at all. It lists the agent's functions as the
-    server's tools, with the arguments each takes; a call runs the function in the agent's folder and answers with
-    what it returned, state kept between calls; and the door is asked before each call and told its result, under
-    the name the world knows the tool by. A function that can't be loaded is not offered."""
+    """The agent's MCP client starts the stand-in with no world endpoint at all. It lists the agent's functions as
+    the server's tools, as the contract declares them; a call runs the function with the agent's own settings and
+    folder, which the client did not pass on, and answers with what it returned, state kept between calls; and the
+    door is asked before each call and told its result, under the name the world knows the tool by. A function that
+    can't be loaded, a class and a streaming function are not offered: the door could not hold their calls."""
     door = _Door()
     try:
-        entry = _local_stand_in(tmp_path, door.url)
-
-        async def work(session: Any) -> tuple[Any, Any, Any, Any]:
-            return (
-                await session.list_tools(),
-                await session.call_tool("send_note", {"room": "ops", "text": "hello"}),
-                await session.call_tool("send_note", {"room": "ops", "text": "again", "pinned": True}),
-                await session.call_tool("count_notes", {"room": "ops"}),
-            )
-
-        listed, first, second, counted = _mcp_session(entry, work)
+        seen = _as_the_agent(
+            tmp_path,
+            _local_stand_in(tmp_path, door.url),
+            [
+                ["send_note", {"room": "ops", "text": "hello"}],
+                ["send_note", {"room": "ops", "text": "again", "pinned": True}],
+                ["count_notes", {"room": "ops"}],
+                ["where", {}],
+                ["board", {}],
+            ],
+            NOTES_BACKEND_URL="https://notes.example.test",
+            ALK_SECRET_OF_THE_HARNESS="x",
+        )
     finally:
         door.close()
-    tools = {tool.name: tool for tool in listed.tools}
-    assert set(tools) == {"send_note", "count_notes"}
-    assert tools["send_note"].description == "Post a note to a room."
-    assert tools["send_note"].inputSchema == {
-        "type": "object",
-        "properties": {"room": {"type": "string"}, "text": {"type": "string"}, "pinned": {"type": "boolean"}},
-        "required": ["room", "text"],
-    }
-    assert tools["count_notes"].inputSchema["properties"] == {"room": {"type": "string"}}
-    assert first.isError is False
-    assert json.loads(second.content[0].text)["notes"] == [
+    assert set(seen["tools"]) == {"send_note", "count_notes", "where"}
+    assert seen["tools"]["send_note"] == [_NOTE_TOOLS["send_note"]["description"], _NOTE_TOOLS["send_note"]["parameters"]]
+    sent, again, counted, where, board = seen["answers"]
+    assert sent[0] is False
+    assert json.loads(again[1])["notes"] == [
         {"room": "ops", "text": "hello", "pinned": False},
         {"room": "ops", "text": "again", "pinned": True},
     ]
-    assert counted.content[0].text == "2"
+    assert counted == [False, "2"]
+    assert json.loads(where[1]) == {
+        "backend": "https://notes.example.test",
+        "folder": str((tmp_path / "agent").resolve()),
+        "harness": [],
+    }
+    assert board[0] is True
     begun = [body for path, body in door.told if path == "/begin"]
     assert [(body["name"], body["arguments"]) for body in begun] == [
         ("mcp__notes__send_note", {"room": "ops", "text": "hello"}),
         ("mcp__notes__send_note", {"room": "ops", "text": "again", "pinned": True}),
         ("count_notes", {"room": "ops"}),
+        ("where", {}),
     ]
     ended = [body for path, body in door.told if path == "/end"]
-    assert [body["ok"] for body in ended] == [True, True, True]
-    assert ended[-1]["result"] == 2
+    assert [body["ok"] for body in ended] == [True, True, True, True]
+    assert ended[2]["result"] == 2
 
 
 def test_a_call_the_door_refuses_never_runs_the_agents_function(tmp_path: Path) -> None:
     """The door's refusal reaches the agent as the tool's own failure, and the function did not run."""
     door = _Door(lambda body: {"run": False, "outcome": "refused", "status": 403, "detail": "not yours to post"})
     try:
-        entry = _local_stand_in(tmp_path, door.url)
-
-        async def work(session: Any) -> tuple[Any, Any]:
-            refused = await session.call_tool("send_note", {"room": "ops", "text": "hello"})
-            return refused, await session.call_tool("unknown_tool", {})
-
-        refused, unknown = _mcp_session(entry, work)
+        seen = _as_the_agent(
+            tmp_path,
+            _local_stand_in(tmp_path, door.url),
+            [["send_note", {"room": "ops", "text": "hello"}], ["unknown_tool", {}]],
+        )
     finally:
         door.close()
-    assert refused.isError is True
-    assert "not yours to post" in refused.content[0].text
-    assert unknown.isError is True
+    refused, unknown = seen["answers"]
+    assert refused[0] is True
+    assert "not yours to post" in refused[1]
+    assert unknown[0] is True
     assert not [path for path, _ in door.told if path == "/end"]
+
+
+def test_without_a_door_the_stand_in_serves_none_of_the_agents_functions(tmp_path: Path) -> None:
+    """No door's address, so nothing would hold or record a call: the tools are not offered and a call of one does
+    not run the function."""
+    seen = _as_the_agent(tmp_path, _local_stand_in(tmp_path, ""), [["send_note", {"room": "ops", "text": "hello"}]])
+    assert seen["tools"] == {}
+    assert seen["answers"] == [[True, "send_note is not available"]]
 
 
 # --- contract shapes two real builds produced for one agent, names made neutral (fixtures/stdio_mcp_contracts) ------
@@ -3202,15 +3263,11 @@ def test_a_recorded_shape_with_tools_bound_to_functions_is_served_by_them(tmp_pa
         tmp_path, "mcp_tools_bound_to_test_fake.json", {"command": "npx", "args": ["-y", "chat-mcp-server"]}
     )
     control = next(p for p in plan.processes if p.name == "agent")
-    assert json.loads(control.environment[STDIO_PLAN_ENV]) == {
-        "config": ".mcp.json",
-        "servers": {"chat": {}},
-        "local": {
-            "chat": {
-                tool: {"module": "tests.fake_chat_server", "callable": tool, "tool": tool} for tool in _CHAT_TOOLS
-            }
-        },
-    }
+    planned = json.loads(control.environment[STDIO_PLAN_ENV])
+    assert planned["servers"] == {"chat": {}}
+    assert {
+        shown: (one["module"], one["callable"], one["tool"]) for shown, one in planned["local"]["chat"].items()
+    } == {tool: ("tests.fake_chat_server", tool, tool) for tool in _CHAT_TOOLS}
     assert WORLD_MCP_URL_ENV not in control.environment
     assert not any(p.name == "world-mcp" for p in plan.processes)
 
@@ -3223,7 +3280,7 @@ def test_a_recorded_shape_with_the_tools_dropped_still_swaps_the_npx_server(tmp_
     )
     control = next(p for p in plan.processes if p.name == "agent")
     assert json.loads(control.environment[STDIO_PLAN_ENV]) == {"config": ".mcp.json", "servers": {"chat": {}}}
-    assert "world-mcp" in control.depends_on
+    assert not any(p.name == "world-mcp" for p in plan.processes)
 
 
 @pytest.mark.parametrize("shape", ["mcp_tools_bound_to_test_fake.json", "mcp_tools_dropped.json"])
@@ -3243,9 +3300,7 @@ def test_recorded_contract_shapes_leave_a_server_the_sandbox_can_start(
     assert plan == before
 
 
-# --- world-mcp beside a world's door, on the roles the runtime makes (a real Postgres) ------------------------------
-
-from test_world_database_role import door_worlds, real_postgres  # noqa: E402, F401 - the fixture and its skip
+# --- on the roles the runtime makes (a real Postgres), with the real door --------------------------------------------
 
 _RIDER_HANDLER = (
     "def handle(arguments, db):\n"
@@ -3265,19 +3320,68 @@ def _logged(superuser: str) -> list[tuple[str, bool]]:
         return connection.execute("SELECT name, ok FROM _alk_tool_trace ORDER BY id").fetchall()
 
 
-@real_postgres
-def test_a_stand_in_call_beside_a_door_returns_the_worlds_rows_and_is_logged(door_worlds, tmp_path: Path) -> None:  # noqa: F811
-    """The whole path a run takes for a stood-in tool: the agent's MCP client starts the stand-in from the rewritten
-    `.mcp.json`, the stand-in calls the real `world-mcp` process, and that runs the handler on a world whose call
-    log only the door's role may write. The call answers with the world's rows, written as the world's own role,
-    and leaves its line in the log; a handler still can't read the log."""
+def _started(module: str, health: str, **environment: str) -> tuple[Any, str]:
+    """A harness process (`python -m <module>`) on a free local port, once its health path answers."""
     import urllib.request
 
-    import psycopg
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+    port = _free_port()
+    process = subprocess.Popen(
+        [sys.executable, "-m", module],
+        env={
+            **os.environ,
+            "PORT": str(port),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+            **environment,
+        },
+        cwd=environment.get("PWD") or None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 30
+    while True:
+        assert process.poll() is None, process.communicate(timeout=2)
+        try:
+            with urllib.request.urlopen(url + health, timeout=1):
+                return process, url
+        except OSError:
+            assert time.monotonic() < deadline, f"{module} did not start"
+            time.sleep(0.1)
 
+
+def _stopped(*processes: Any) -> None:
+    for process in processes:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+@real_postgres
+def test_a_tool_the_agents_function_serves_is_logged_by_the_real_door_with_its_own_role(door_worlds, tmp_path: Path) -> None:  # noqa: F811
+    """The agent's function answers the stood-in call with its own data, and the real door, the only role that may
+    write the call log, records it."""
     superuser, world_url, door_url, _reset = door_worlds(True)
+    door, address = _started(
+        "fi.alk.harness.in_process_door",
+        "/health",
+        DATABASE_URL=door_url,
+        WORLD_RECORDS_DATABASE_URL=world_url,
+        READ_ACTIONS="count_notes",
+    )
+    try:
+        seen = _as_the_agent(
+            tmp_path,
+            _local_stand_in(tmp_path, address),
+            [["send_note", {"room": "ops", "text": "hello"}], ["count_notes", {"room": "ops"}]],
+        )
+    finally:
+        _stopped(door)
+    sent, counted = seen["answers"]
+    assert json.loads(sent[1])["notes"] == [{"room": "ops", "text": "hello", "pinned": False}]
+    assert counted == [False, "1"]
+    assert _logged(superuser) == [("mcp__notes__send_note", True), ("count_notes", True)]
+
+
+def _tool_server(tmp_path: Path) -> Path:
     tool_server = tmp_path / "tool-server"
     (tool_server / "handlers").mkdir(parents=True)
     (tool_server / "handlers" / "add_rider.py").write_text(_RIDER_HANDLER, encoding="utf-8")
@@ -3291,84 +3395,65 @@ def test_a_stand_in_call_beside_a_door_returns_the_worlds_rows_and_is_logged(doo
         ),
         encoding="utf-8",
     )
-    port = _free_port()
-    url = f"http://127.0.0.1:{port}"
-    source_root = Path(__file__).resolve().parents[2] / "src"
-    served = subprocess.Popen(
-        [sys.executable, "-m", "fi.alk.harness.world_mcp"],
-        cwd=tool_server,
-        # What `with_stdio_mcp` gives world-mcp beside a door: the door's role, and the world's own for the rows.
-        env={
-            **os.environ,
-            "PORT": str(port),
-            "PYTHONPATH": str(source_root),
-            "DATABASE_URL": door_url,
-            "WORLD_RECORDS_DATABASE_URL": world_url,
-        },
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    return tool_server
+
+
+def _through_the_stand_in(tmp_path: Path, world_mcp_url: str) -> list[list[Any]]:
+    """The answers an agent's MCP client gets from the stand-in for `add_rider` then `read_log`."""
+    (tmp_path / "agent").mkdir(exist_ok=True)
+    entry = rewrite_config(
+        {"mcpServers": {"notes": _NPX}},
+        {"notes": {"add_rider": "add_rider", "read_log": "read_log"}},
+        interpreter=sys.executable,
+        stand_in=str(STAND_IN),
+        world_url=world_mcp_url,
+    )["mcpServers"]["notes"]
+    return _as_the_agent(tmp_path, entry, [["add_rider", {"name": "ana"}], ["read_log", {}]])["answers"]
+
+
+@real_postgres
+def test_a_tool_the_world_serves_beside_a_door_returns_its_rows_and_the_door_records_it(door_worlds, tmp_path: Path) -> None:  # noqa: F811
+    """The whole path for a tool the world's handler serves, beside a door: the agent's MCP client starts the
+    stand-in, the stand-in calls the real `world-mcp` process, and that runs the handler with the world's own role
+    and has the real door record the call, since only the door's role may write the call log. The call answers
+    with the world's rows; a handler still can't read the log; both calls are in the log."""
+    import psycopg
+
+    superuser, world_url, door_url, _reset = door_worlds(True)
+    door, door_address = _started(
+        "fi.alk.harness.in_process_door", "/health", DATABASE_URL=door_url, WORLD_RECORDS_DATABASE_URL=world_url
+    )
+    world_mcp, address = _started(
+        "fi.alk.harness.world_mcp",
+        "/healthz",
+        PWD=str(_tool_server(tmp_path)),
+        DATABASE_URL=world_url,
+        ALK_WORLD_DOOR_URL=door_address,
     )
     try:
-        deadline = time.monotonic() + 20
-        while True:
-            assert served.poll() is None, served.communicate(timeout=2)
-            try:
-                with urllib.request.urlopen(f"{url}/healthz", timeout=1):
-                    break
-            except OSError:
-                assert time.monotonic() < deadline, "world-mcp did not start"
-                time.sleep(0.1)
-        slack = rewrite_config(
-            {"mcpServers": _EXACT_SLACK},
-            {"slack": {"add_rider": "add_rider", "read_log": "read_log"}},
-            interpreter=sys.executable,
-            stand_in=str(STAND_IN),
-            world_url=url,
-        )["mcpServers"]["slack"]
-
-        async def calls() -> tuple[Any, Any]:
-            server = StdioServerParameters(command=slack["command"], args=slack["args"], env=slack["env"])
-            async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
-                await session.initialize()
-                return (
-                    await session.call_tool("add_rider", {"name": "ana"}),
-                    await session.call_tool("read_log", {}),
-                )
-
-        added, read_log = asyncio.run(calls())
+        added, read_log = _through_the_stand_in(tmp_path, address)
     finally:
-        served.terminate()
-        served.wait(timeout=10)
-    assert added.isError is False
-    world_role = psycopg.conninfo.conninfo_to_dict(world_url)["user"]
-    assert json.loads(added.content[0].text) == {"riders": ["ana"], "as": world_role}
+        _stopped(world_mcp, door)
+    assert added[0] is False
+    assert json.loads(added[1]) == {"riders": ["ana"], "as": psycopg.conninfo.conninfo_to_dict(world_url)["user"]}
     with psycopg.connect(superuser, autocommit=True) as connection:
         assert connection.execute("SELECT name FROM riders").fetchall() == [("ana",)]
-    assert read_log.isError is True
-    assert "permission denied" in read_log.content[0].text
+    assert read_log[0] is True
+    assert "permission denied" in read_log[1]
     assert _logged(superuser) == [("add_rider", True), ("read_log", False)]
 
 
 @real_postgres
-def test_world_mcp_given_only_the_worlds_own_role_beside_a_door_can_log_nothing(door_worlds) -> None:  # noqa: F811
-    """Why world-mcp takes the door's role beside a door: with the world's own role alone its call can't write the
-    log, so the whole call is undone and the agent is answered with the fault."""
-    import psycopg
-
-    from fi.alk.harness.releases import ToolDefinition
-    from fi.alk.harness.world_tools import WorldTools
-
-    superuser, world_url, door_url, _reset = door_worlds(True)
-    tool = ToolDefinition(name="add_rider", description="add", mutates_state=True, parameters={"type": "object"})
-    handlers = {"add_rider": (_RIDER_HANDLER, compile(_RIDER_HANDLER, "<handler:add_rider>", "exec"))}
-
-    alone = WorldTools(handlers, [tool], world_url).call("add_rider", {"name": "ana"})
-    assert alone.status == "fault"
-    assert "_alk_tool_trace" in alone.error
-    assert _logged(superuser) == []
-    with psycopg.connect(superuser, autocommit=True) as connection:
-        assert connection.execute("SELECT count(*) FROM riders").fetchone() == (0,)
-
-    both = WorldTools(handlers, [tool], door_url, records_url=world_url).call("add_rider", {"name": "ana"})
-    assert both.status == "ok"
-    assert _logged(superuser) == [("add_rider", True)]
+def test_a_tool_the_world_serves_without_a_door_is_logged_by_world_mcp_itself(door_worlds, tmp_path: Path) -> None:  # noqa: F811
+    """With no door in the bundle the world's own role keeps the call log, and world-mcp writes it as in a prebuilt
+    world."""
+    superuser, world_url, _door_url, _reset = door_worlds(False)
+    world_mcp, address = _started(
+        "fi.alk.harness.world_mcp", "/healthz", PWD=str(_tool_server(tmp_path)), DATABASE_URL=world_url
+    )
+    try:
+        added, _ = _through_the_stand_in(tmp_path, address)
+    finally:
+        _stopped(world_mcp)
+    assert json.loads(added[1])["riders"] == ["ana"]
+    assert ("add_rider", True) in _logged(superuser)

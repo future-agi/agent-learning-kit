@@ -120,9 +120,6 @@ class ProcessUser(str, Enum):
 # The processes the bundle author adds as the world's door, run as `svc-door`; a bundle sealed before it ran them as
 # `svc-tools`.
 DOOR_PROCESSES = frozenset({"tool-proxy", "world-door", "mcp-toolbox"})
-# Not part of the door, but run as its user in a bundle that has one: only the door's role may write the call log
-# there, and `world-mcp` logs every call it serves.
-LOGS_AS_DOOR = frozenset({"world-mcp"})
 
 
 class SecretPurpose(str, Enum):
@@ -625,7 +622,7 @@ class EnvironmentBundleV2(BaseModel):
                 if (
                     process.user is ProcessUser.SVC_DOOR
                     and getattr(process, "source_origin", None) == "bundle"
-                    and process.name in DOOR_PROCESSES | LOGS_AS_DOOR
+                    and process.name in DOOR_PROCESSES
                 ):
                     continue
                 if process.user is not expected_user:
