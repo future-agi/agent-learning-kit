@@ -25,9 +25,10 @@ import mimetypes
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import anyio
 import psycopg
@@ -37,8 +38,18 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from fi.alk.harness.releases import SITE_KEY_HEADER
+from fi.alk.harness.releases import ORIGINAL_HOST_HEADER, REPLAY, SITE_KEY_HEADER
+from fi.alk.harness.url_gym.route_aliases import (
+    RouteAlias,
+    RouteAliasError,
+    RouteAliasTable,
+    extract_args,
+    parse_route_aliases,
+)
 from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
+
+if TYPE_CHECKING:
+    from fi.alk.harness.url_gym.replay_archive import ReplayArchive
 
 logger = logging.getLogger(__name__)
 
@@ -128,8 +139,9 @@ def record_direct_access(
 class _SecurityHeadersMiddleware:
     """Attach strict CSP and no-store caching headers to every HTTP response."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, csp_header: str = CSP_HEADER) -> None:
         self._app = app
+        self._csp_bytes = csp_header.encode("ascii")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -148,7 +160,7 @@ class _SecurityHeadersMiddleware:
                         b"x-content-type-options",
                     )
                 ]
-                headers.append((b"content-security-policy", CSP_HEADER.encode("ascii")))
+                headers.append((b"content-security-policy", self._csp_bytes))
                 headers.append((b"cache-control", CACHE_CONTROL_HEADER.encode("ascii")))
                 headers.append(
                     (b"x-content-type-options", NOSNIFF_HEADER.encode("ascii"))
@@ -333,14 +345,80 @@ def _coerce_form_arguments(
     return coerced
 
 
+def _known_world_tools(world: WorldTools) -> set[str]:
+    names: set[str] = set()
+    handlers = getattr(world, "handlers", None)
+    if isinstance(handlers, Mapping):
+        names.update(str(k) for k in handlers)
+    candidates: list[Any] = list(getattr(world, "environment_tools", ()) or ())
+    if not candidates and hasattr(world, "tools") and callable(world.tools):
+        try:
+            candidates = list(world.tools() or ())
+        except Exception:  # noqa: BLE001
+            candidates = []
+    for tool_def in candidates:
+        name = (
+            tool_def.get("name")
+            if isinstance(tool_def, Mapping)
+            else getattr(tool_def, "name", None)
+        )
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def _normalize_request_origin(raw: str | None) -> str | None:
+    """Normalize ``X-ALK-Original-Host`` to lowercase host[:non-default-port]."""
+    if not raw:
+        return None
+    text = raw.strip().lower()
+    if not text:
+        return None
+    scheme = ""
+    if "://" in text:
+        parsed = urlsplit(text)
+        if (
+            parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return text
+        scheme = parsed.scheme
+        host_port = parsed.netloc
+    else:
+        host_port = text
+
+    if ":" in host_port and not host_port.endswith("]"):
+        host, port_str = host_port.rsplit(":", 1)
+        host = host.rstrip(".")
+        if port_str.isdigit():
+            port = int(port_str)
+            if (
+                (scheme == "http" and port == 80)
+                or (scheme == "https" and port == 443)
+                or (not scheme and port in (80, 443))
+            ):
+                return host or None
+            return f"{host}:{port}" if host else None
+        return f"{host}:{port_str}" if host else None
+    host = host_port.rstrip(".")
+    return host or None
+
+
 def build_app(
     world: WorldTools,
     *,
     site_dir: Path,
     site_key: str,
     on_direct_access: DirectAccessRecorder | None = None,
+    replay: ReplayArchive | None = None,
+    aliases: RouteAliasTable | None = None,
+    replay_cursors: MutableMapping[str, int] | None = None,
+    on_replay_miss: Callable[[dict[str, Any]], None] | None = None,
 ) -> ASGIApp:
-    """Build the Starlette app serving `site_dir` and `/api/<tool>` backed by `world`."""
+    """Build the Starlette app serving simulated sites, route aliases, `/api/<tool>`, and replay."""
     if not site_key:
         raise ValueError("site_key must be non-empty")
     site_root = Path(site_dir).resolve()
@@ -350,6 +428,34 @@ def build_app(
         )
     )
 
+    if replay is not None:
+        from fi.alk.harness.replay_server import (
+            ReplayRuntimeState,
+            build_csp,
+            handle_replay_request,
+        )
+
+        csp_header = build_csp(replay.manifest)
+        replay_state: ReplayRuntimeState | None = ReplayRuntimeState(
+            getattr(world, "database_url", None),
+            cursors=replay_cursors,
+            on_miss=on_replay_miss,
+        )
+    else:
+        csp_header = CSP_HEADER
+        replay_state = None
+
+    known_world_tools = _known_world_tools(world)
+    resolved_aliases = aliases
+    if (
+        replay is not None
+        and resolved_aliases is None
+        and replay.manifest.get("write_overlay")
+    ):
+        resolved_aliases = parse_route_aliases(
+            replay.manifest["write_overlay"],
+            known_tools=known_world_tools,
+        )
     expected_key_bytes = site_key.encode("utf-8")
 
     async def _check_site_key(request: Request) -> JSONResponse | None:
@@ -367,14 +473,141 @@ def build_app(
             status_code=403,
         )
 
+    async def _dispatch_route_alias(
+        request: Request,
+        alias: RouteAlias,
+        path_params: Mapping[str, str],
+    ) -> Response:
+        response = await _dispatch_route_alias_inner(request, alias, path_params)
+        if replay is not None:
+            response.headers["cache-control"] = CACHE_CONTROL_HEADER
+        return response
+
+    async def _dispatch_route_alias_inner(
+        request: Request,
+        alias: RouteAlias,
+        path_params: Mapping[str, str],
+    ) -> Response:
+        raw = await _read_bounded_body(request, MAX_API_BODY_BYTES)
+        if raw is None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Request body exceeds the maximum allowed size.",
+                },
+                status_code=413,
+            )
+
+        if alias.graphql:
+            try:
+                doc = json.loads(raw.decode("utf-8")) if raw and raw.strip() else {}
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                return JSONResponse(
+                    {"errors": [{"message": "Request body must be valid JSON."}]},
+                    status_code=400,
+                )
+            if not isinstance(doc, Mapping):
+                return JSONResponse(
+                    {"errors": [{"message": "Request body must be a JSON object."}]},
+                    status_code=400,
+                )
+            op_name = doc.get("operationName")
+            if not isinstance(op_name, str) or op_name not in alias.graphql_ops:
+                return JSONResponse(
+                    {"errors": [{"message": f"Unknown GraphQL operation: {op_name!r}"}]},
+                    status_code=400,
+                )
+            tool_name = alias.graphql_ops[op_name]
+            raw_vars = doc.get("variables")
+            if raw_vars is None:
+                arguments: dict[str, Any] = {}
+            elif isinstance(raw_vars, Mapping):
+                arguments = dict(raw_vars)
+            else:
+                return JSONResponse(
+                    {"errors": [{"message": "GraphQL variables must be a JSON object."}]},
+                    status_code=400,
+                )
+            coerced = _coerce_form_arguments(world, tool_name, arguments)
+            outcome = await anyio.to_thread.run_sync(
+                lambda: world.call(tool_name, coerced)
+            )
+            if outcome.status == "ok":
+                return JSONResponse(
+                    {"data": outcome.result}, status_code=alias.status_ok
+                )
+            if outcome.status == "refused":
+                return JSONResponse(
+                    {"errors": [{"message": outcome.error or "refused"}]},
+                    status_code=200,
+                )
+            status_code = _ERROR_STATUS.get(outcome.status, 500)
+            return JSONResponse(
+                {"errors": [{"message": outcome.error or outcome.status}]},
+                status_code=status_code,
+            )
+
+        assert alias.tool is not None
+        try:
+            extracted = extract_args(alias, path_params, request.url.query, raw)
+        except RouteAliasError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        coerced = _coerce_form_arguments(world, alias.tool, extracted)
+        outcome = await anyio.to_thread.run_sync(
+            lambda: world.call(alias.tool, coerced)
+        )
+        if outcome.status == "ok":
+            if alias.status_ok == 204:
+                return Response(content=b"", status_code=204)
+            if alias.response == "envelope":
+                return JSONResponse(
+                    {"ok": True, "result": outcome.result},
+                    status_code=alias.status_ok,
+                )
+            return JSONResponse(outcome.result, status_code=alias.status_ok)
+        if outcome.status == "refused":
+            if isinstance(outcome.result, Mapping) and outcome.result:
+                return JSONResponse(dict(outcome.result), status_code=422)
+            return JSONResponse(
+                {"ok": False, "error": outcome.error or "refused"},
+                status_code=422,
+            )
+        status_code = _ERROR_STATUS.get(outcome.status, 500)
+        return JSONResponse(
+            {"ok": False, "error": outcome.error or outcome.status},
+            status_code=status_code,
+        )
+
+    def _match_alias(request: Request) -> tuple[RouteAlias, dict[str, str]] | None:
+        if resolved_aliases is None:
+            return None
+        origin = _normalize_request_origin(request.headers.get(ORIGINAL_HOST_HEADER))
+        return resolved_aliases.match(request.method, origin, request.url.path)
+
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse({"ok": True})
 
-    async def api_tool(request: Request) -> JSONResponse:
+    async def api_tool(request: Request) -> Response:
         denied = await _check_site_key(request)
         if denied is not None:
             return denied
+        matched = _match_alias(request)
+        if matched is not None:
+            alias, path_params = matched
+            return await _dispatch_route_alias(request, alias, path_params)
         tool = str(request.path_params.get("tool") or "").strip()
+        if (
+            replay is not None
+            and replay_state is not None
+            and tool not in known_world_tools
+        ):
+            return await handle_replay_request(
+                request,
+                archive=replay,
+                csp_header=csp_header,
+                state=replay_state,
+                on_direct_access=recorder,
+            )
         raw = await _read_bounded_body(request, MAX_API_BODY_BYTES)
         if raw is None:
             return JSONResponse(
@@ -411,10 +644,22 @@ def build_app(
             status_code=status_code,
         )
 
-    async def static_or_page(request: Request) -> Response:
+    async def catch_all(request: Request) -> Response:
         denied = await _check_site_key(request)
         if denied is not None:
             return denied
+        matched = _match_alias(request)
+        if matched is not None:
+            alias, path_params = matched
+            return await _dispatch_route_alias(request, alias, path_params)
+        if replay is not None and replay_state is not None:
+            return await handle_replay_request(
+                request,
+                archive=replay,
+                csp_header=csp_header,
+                state=replay_state,
+                on_direct_access=recorder,
+            )
         rel = str(request.path_params.get("path") or "")
         if rel == "api" or rel.startswith("api/"):
             return JSONResponse(
@@ -442,32 +687,30 @@ def build_app(
         try:
             yield
         finally:
-            await anyio.to_thread.run_sync(world.close)
+            try:
+                if replay_state is not None:
+                    await anyio.to_thread.run_sync(replay_state.close)
+            finally:
+                await anyio.to_thread.run_sync(world.close)
 
+    catch_all_methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     app = Starlette(
         routes=[
             Route(HEALTH_PATH, endpoint=health, methods=["GET"]),
             Route("/api/{tool:str}", endpoint=api_tool, methods=["POST"]),
-            Route(
-                "/",
-                endpoint=static_or_page,
-                methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
-            ),
-            Route(
-                "/{path:path}",
-                endpoint=static_or_page,
-                methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
-            ),
+            Route("/", endpoint=catch_all, methods=catch_all_methods),
+            Route("/{path:path}", endpoint=catch_all, methods=catch_all_methods),
         ],
         lifespan=lifespan,
     )
-    return _SecurityHeadersMiddleware(app)
+    return _SecurityHeadersMiddleware(app, csp_header=csp_header)
 
 
 def main() -> None:
     import uvicorn
 
     from fi.alk.harness.releases import load_servers, load_tools
+    from fi.alk.harness.url_gym.replay_archive import ReplayArchive
 
     here = Path.cwd()
     database_url = os.environ["DATABASE_URL"]
@@ -475,21 +718,45 @@ def main() -> None:
     if not site_key:
         raise RuntimeError("SITE_KEY environment variable is required")
     site_dir = Path(os.environ.get("SITE_DIR") or (here / SITE_DIRECTORY))
+    tools = load_tools(here)
+    known_tools = {tool.name for tool in tools}
     world = WorldTools(
         load_handlers(here / "tools.json", here / "handlers"),
-        load_tools(here),
+        tools,
         database_url,
         binding=None,
         attached=attach_servers(
             load_servers(here), os.environ.get("WORLD_READER_DATABASE_URL"), cwd=here
         ),
     )
-    uvicorn.run(
-        build_app(world, site_dir=site_dir, site_key=site_key),
-        host="0.0.0.0",  # the world's own port, reached from inside the sandbox
-        port=int(os.environ["PORT"]),
-        log_level="warning",
-    )
+
+    replay: ReplayArchive | None = None
+    replay_dir = here / REPLAY
+    if (replay_dir / "manifest.json").is_file():
+        replay = ReplayArchive.open(replay_dir)
+
+    aliases: RouteAliasTable | None = None
+    routes_path = here / "site_routes.json"
+    if routes_path.is_file():
+        raw_routes = json.loads(routes_path.read_text(encoding="utf-8"))
+        aliases = parse_route_aliases(raw_routes, known_tools=known_tools)
+
+    try:
+        uvicorn.run(
+            build_app(
+                world,
+                site_dir=site_dir,
+                site_key=site_key,
+                replay=replay,
+                aliases=aliases,
+            ),
+            host="0.0.0.0",  # the world's own port, reached from inside the sandbox
+            port=int(os.environ["PORT"]),
+            log_level="warning",
+        )
+    finally:
+        if replay is not None:
+            replay.close()
 
 
 if __name__ == "__main__":

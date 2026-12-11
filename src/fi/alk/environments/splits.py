@@ -186,9 +186,18 @@ def check_base(
         preserve(before, json.loads(file.read_text()), f"{world}_base")
 
 
-def prepare(suite: Path, name: str, previous: dict | None = None) -> dict:
+def prepare(
+    suite: Path,
+    name: str,
+    previous: dict | None = None,
+    *,
+    tasks: list[Task] | None = None,
+) -> dict:
     history = assignments(previous, name) if previous is not None else {}
-    plan = plan_splits(task_list(suite), history, seed=name)
+    resolved = task_list(suite) if tasks is None else tasks
+    if tasks is not None and (not resolved or len({t.key for t in resolved}) != len(resolved)):
+        raise ValueError("A ready suite needs distinct, nonempty scenario keys")
+    plan = plan_splits(resolved, history, seed=name)
     if plan.counts["test"] < 4 or plan.counts["train"] < 1:
         raise ValueError(
             "A ready release needs at least four Test tasks and one Train task"

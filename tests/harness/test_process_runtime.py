@@ -5436,6 +5436,7 @@ def test_world_clone_template_database_issues_terminate_drop_create_template(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
         "WHERE datname = 'w0' AND pid <> pg_backend_pid()",
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "alk_baseline_postgres"',
     ]
 
@@ -6841,6 +6842,41 @@ def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
 
     assert captured_envs[0]["OPENAI_API_KEY"] == "sk-real-openai-key"
     assert "OPENAI_BASE_URL" not in captured_envs[0]
+
+
+def test_lifecycle_target_secret_values_excludes_harness_secrets_and_preserves_missing_keys(
+    tmp_path: Path,
+) -> None:
+    provider, _, _, _ = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-key",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "BROWSERBASE_API_KEY": "browser_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    provider._context = types.SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-key")
+    )
+    filtered = provider._lifecycle_target_secret_values(
+        {
+            "OPENAI_API_KEY": "proxy-policy-key",
+            "VAPI_API_KEY": "",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        ("OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"),
+    )
+    assert filtered == {
+        "OPENAI_API_KEY": "proxy-policy-key",
+        "VAPI_API_KEY": "",
+        "BROWSERBASE_API_KEY": "",
+    }
 
 
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
@@ -12432,6 +12468,7 @@ def test_clone_world_database_points_a_copy_at_a_fresh_baseline_clone():
     assert runtime.endpoints["db"].address.endswith("/w0")
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "lane3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "lane3" TEMPLATE "baseline_t"',
     ]
 
@@ -12449,6 +12486,24 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
     assert asyncio.run(provider.clone_world_database(runtime, "lane0")) is None
     assert statements == []
+
+
+def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
+    assert provider.can_snapshot_world_database(runtime) is True
+    # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
+    provider._context.require_declared_user = True
+    assert provider.can_snapshot_world_database(runtime) is True
+
+    for strategies, shared in (
+        ([pr.BaselineStrategy.DATADIR_COPY], True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE] * 2, True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE], False),
+    ):
+        other_provider, other_runtime, _ = _clone_provider(strategies, shared=shared)
+        assert other_provider.can_snapshot_world_database(other_runtime) is False
+
+
 def test_build_failure_retains_redacted_output_and_late_error(tmp_path: Path) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     retained = []
@@ -13224,6 +13279,55 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
     assert not stale.exists()
 
 
+@pytest.mark.parametrize("engine,binary,package", [
+    ("postgres", "postgres", "postgresql"),
+    ("postgres", "initdb", "postgresql"),
+    ("redis", "redis-server", "redis"),
+    ("rabbitmq", "rabbitmq-server", "rabbitmq"),
+])
+def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypatch, engine, binary, package):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
+    # A host PostgreSQL install outside PATH would otherwise satisfy the check.
+    monkeypatch.setattr(pr, "_resolve_postgres_binary", lambda name: name)
+    process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    with pytest.raises(pr.ProcessRuntimeError) as caught:
+        _provision_one(provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path)
+    error = caught.value
+    assert error.code == "host_engine_binary_missing"
+    assert binary in str(error)
+    assert "brew install " + package in str(error)
+    assert "PATH" in str(error)
+    diagnostic, = error.diagnostics
+    assert diagnostic.code == error.code
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert not diagnostic.retryable
+
+
+def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_missing(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    from fi.alk.harness import process_runtime as runtime
+
+    command = [runtime.HARNESS_PYTHON, "server.py"]
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(tmp_path / "missing" / "python"))
+    assert runtime.harness_interpreter([runtime.HARNESS_PYTHON, "server.py"]) == [
+        sys.executable,
+        "server.py",
+    ]
+    present = tmp_path / "python"
+    present.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(present))
+    assert runtime.harness_interpreter([str(present), "server.py"]) == [str(present), "server.py"]
+    # Any other command is left exactly as sealed.
+    assert runtime.harness_interpreter(command[1:]) == ["server.py"]
+    assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
+
+
 def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(
     tmp_path: Path,
 ) -> None:
@@ -13470,3 +13574,207 @@ def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     assert captured["env"]["ALK_WORLD_DOOR_MARK"] == metadata["world_door_mark"]
     assert metadata["world_door_mark"] == str(stale)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("content", [b"fixture-file-token\n", b"", b"\x00\xffbinary"])
+def test_spawn_source_process_rematerializes_generic_credential_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    from types import SimpleNamespace
+
+    mounted = tmp_path / "controller-only-token"
+    mounted.write_bytes(content)
+    mounted.chmod(0o600)
+    original_open = os.open
+
+    def open_mounted(path, *args, **kwargs):
+        if str(path) == "/run/futureagi/credential-TOKEN_FILE":
+            path = mounted
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_mounted)
+    user = SimpleNamespace(pw_uid=12345, pw_gid=12346)
+    owners = []
+    world = tmp_path / "world"
+    world.mkdir()
+    process = _source_process(secret_purposes=["target_provider"])
+    for _ in range(2):  # Reset rematerializes, including empty and binary files.
+        result = pr._materialize_process_secret_files(
+            process, injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
+            world_dir=world, resolved_user=user,
+            chown=lambda path, uid, gid: owners.append((Path(path), uid, gid)),
+        )
+        copied = Path(result["TOKEN_FILE"])
+        assert copied.is_relative_to(world)
+        assert copied.read_bytes() == content
+        assert copied.stat().st_mode & 0o777 == 0o600
+        assert copied.parent.stat().st_mode & 0o777 == 0o700
+        assert (copied, 12345, 12346) in owners
+        assert (copied.parent, 12345, 12346) in owners
+
+
+def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path: Path) -> None:
+    process = _source_process(secret_purposes=["target_provider"])
+    values = {"TOKEN_FILE": "/run/futureagi/simulator-secrets.json"}
+    assert pr._materialize_process_secret_files(
+        process, injected=values, world_dir=tmp_path, resolved_user=None,
+        chown=lambda *args: None,
+    ) == values
+
+
+def test_provision_reset_and_close_expose_and_clear_private_agent_log_path(
+    tmp_path: Path,
+) -> None:
+    def add_dispatch_env(body: dict[str, Any]) -> dict[str, Any]:
+        for process in body["processes"]:
+            if process["name"] == "agent":
+                process["environment"]["LIVEKIT_AGENT_NAME"] = "agent-w{{WORLD_INDEX}}"
+        return body
+
+    manifest = _manifest(add_dispatch_env)
+    source, bundle_dir = _provision_dirs(tmp_path)
+    seen_log_paths: list[Path] = []
+
+    class _RecordingHandle(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    def recording_runner(argv, *, cwd, env, log_path, **kwargs):
+        seen_log_paths.append(log_path)
+        return _RecordingHandle(log_path)
+
+    provider = _sql_spy_provider(
+        secrets_path=tmp_path / "secrets.json",
+        runner=recording_runner,
+    )
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=2,
+            require_declared_user=False,
+        )
+    )
+
+    # Public metadata stays clean while private _agent_log_path carries the exact spawner log_path.
+    assert [runtime.metadata for runtime in runtimes] == [
+        {"livekit_agent_name": "agent-w0"},
+        {"livekit_agent_name": "agent-w1"},
+    ]
+    assert runtimes[0]._agent_log_path in seen_log_paths
+    assert runtimes[1]._agent_log_path in seen_log_paths
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+    assert runtimes[1]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 1, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.reset(runtimes[0], work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path is None
+    assert runtimes[1]._agent_log_path is None
+
+
+def test_agent_log_path_for_prefers_unique_dispatch_handle_then_control_service(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest()
+    provider = pr.ProcessRuntimeProvider()
+    provider._manifest = manifest
+
+    class _WithLog(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    voice_log = tmp_path / "voice.log"
+    control_log = tmp_path / "agent.log"
+    handles = {
+        "agent": pr.SpawnedWorldProcess(
+            process_name="agent",
+            handle=_WithLog(control_log),
+            port=8001,
+            world_index=0,
+            dispatch_agent_name=None,
+        ),
+        "voice-worker": pr.SpawnedWorldProcess(
+            process_name="voice-worker",
+            handle=_WithLog(voice_log),
+            port=8002,
+            world_index=0,
+            dispatch_agent_name="voice-w0",
+        ),
+    }
+
+    assert provider._agent_log_path_for(0, handles) == voice_log
+
+    # Without a dispatched worker, falls back to control_service.
+    handles["voice-worker"].dispatch_agent_name = None
+    assert provider._agent_log_path_for(0, handles) == control_log
+
+
+def test_customer_subprocess_gets_customer_fi_secrets_and_never_controller_harness_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", "https://platform-obs.example")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-run-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-run-secret")
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform-run.example")
+    monkeypatch.setenv("FI_API_KEY", "ambient-controller-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "ambient-controller-fi-secret")
+    monkeypatch.setenv("FI_BASE_URL", "https://ambient-controller.invalid")
+
+    without_customer = _spawn(tmp_path / "no-customer-fi", _source_process(name="agent"))
+    for name in (
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_URL",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+    ):
+        assert name not in without_customer["env"]
+
+    selected = pr.select_process_secrets(
+        _source_process(name="agent", secret_purposes=[SecretPurpose.TARGET_PROVIDER]),
+        secret_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+            "HARNESS_OBSERVABILITY_API_KEY": "platform-obs-key",
+        },
+        secret_purposes={
+            "FI_API_KEY": "target_provider",
+            "FI_SECRET_KEY": "target_provider",
+            "FI_BASE_URL": "target_provider",
+            "HARNESS_OBSERVABILITY_API_KEY": "simulator_provider",
+        },
+    )
+    assert selected == {
+        "FI_API_KEY": "customer-fi-key",
+        "FI_SECRET_KEY": "customer-fi-secret",
+        "FI_BASE_URL": "https://customer-fi.example",
+    }
+
+    with_customer = _spawn(
+        tmp_path / "with-customer-fi",
+        _source_process(name="agent", environment=selected),
+    )
+    assert with_customer["env"]["FI_API_KEY"] == "customer-fi-key"
+    assert with_customer["env"]["FI_SECRET_KEY"] == "customer-fi-secret"
+    assert with_customer["env"]["FI_BASE_URL"] == "https://customer-fi.example"
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in with_customer["env"]
+    assert "HARNESS_PLATFORM_API_KEY" not in with_customer["env"]

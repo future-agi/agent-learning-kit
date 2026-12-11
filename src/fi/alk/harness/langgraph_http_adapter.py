@@ -2,6 +2,9 @@
 
 The graph remains submitted source code. This adapter only translates the harness chat
 request into LangGraph's standard messages state; it never edits or substitutes the graph.
+For a compiled graph declaring a dataclass or Pydantic context, an empty context lets LangGraph
+initialize the source's defaults on each invocation. A context explicitly bound by the source is kept.
+If the schema cannot be constructed without inputs, keep the graph's missing-context behavior.
 
 Every request runs on one event loop, on a daemon thread that lives as long as the process,
 so a model client built when the graph's module is imported keeps a live loop across turns.
@@ -111,6 +114,24 @@ def _is_set(checkpointer: Any) -> bool:
     return checkpointer is not None and checkpointer is not False
 
 
+def _default_context_available(graph: Any) -> bool:
+    """Whether an empty context can stand in for the source's own: not when the source binds one,
+    and not when the schema can't be built without inputs. Checked once at load."""
+    from langchain_core.runnables.base import RunnableBindingBase
+
+    while isinstance(graph, RunnableBindingBase):
+        if "context" in (getattr(graph, "kwargs", None) or {}):
+            return False
+        graph = graph.bound
+    try:
+        _compiled_graph(graph).context_schema()
+    except Exception:  # noqa: BLE001 - any failure means no stand-in context
+        # Required inputs or source validation can prevent construction. These graphs
+        # previously received no context; let their nodes decide how to handle that.
+        return False
+    return True
+
+
 GRAPH = _load_graph()
 
 
@@ -209,7 +230,7 @@ def _takes_context(graph: Any) -> bool:
 _THREADED = _takes_config(GRAPH) and not _is_set(getattr(GRAPH, "checkpointer", None))
 # LangGraph leaves runtime.context None unless context= is given; from {} it builds the
 # graph's dataclass or Pydantic context_schema with its defaults, on every run.
-_CONTEXTUAL = _takes_context(GRAPH)
+_CONTEXTUAL = _takes_context(GRAPH) and _default_context_available(GRAPH)
 
 
 async def _run_graph(

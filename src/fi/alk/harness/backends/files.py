@@ -252,7 +252,7 @@ SECRET_REFUSAL = (
 def secret_path(raw: str, cwd: Path | None = None) -> bool:
     """Whether a path leads to where credentials live, judged where it resolves, not how it is written."""
     resolved = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
-    return bool(_SECRET_PATHS.search(raw) or _SECRET_PATHS.search(resolved))
+    return secret_text(raw) or secret_text(resolved)
 
 
 def above_secrets(raw: str, cwd: Path | None = None) -> bool:

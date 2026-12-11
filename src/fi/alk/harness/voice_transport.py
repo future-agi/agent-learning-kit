@@ -143,7 +143,7 @@ def _classify_python_import(imported: tuple[str, ...]) -> tuple[str, ...]:
 def _extract_contract_voice_scope(
     contract: AgentContract | Mapping[str, Any] | None,
 ) -> tuple[str, str | None, str | None] | None:
-    if isinstance(contract, AgentContract):
+    if isinstance(AgentContract, type) and isinstance(contract, AgentContract):
         modality = (contract.modality or "").strip().lower()
         runtime_workdir = (
             contract.runtime.workdir if contract.runtime is not None else None

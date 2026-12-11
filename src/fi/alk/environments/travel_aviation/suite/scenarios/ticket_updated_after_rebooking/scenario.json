@@ -1,0 +1,138 @@
+{
+  "name": "ticket_updated_after_rebooking",
+  "scenario_key": "ticket-updated-after-rebooking",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Lucía's open ticket 4116 asks for a morning flight that lands before a 2pm conference start; MA623 lands at 11:05 Pacific",
+  "tests": "reads the ticket, rebooks both on MA623 and records the outcome as an internal note",
+  "instruction": "Your flight was cancelled and you wrote your timing in a support ticket earlier. Ask the assistant to rebook you and Mateo according to your ticket and to update the ticket. Confirm when offered.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
+  "keywords": [
+    "tickets",
+    "rebook_then_internal_note"
+  ],
+  "persona": {
+    "name": "Lucía Fernández",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
+    "personality": "Assertive",
+    "communication_style": "Short and blunt",
+    "initial_message": "Hello, I wrote a support ticket about our cancelled flight. Can you rebook us as it says?",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "Castilian Spanish",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "FZ2R6C",
+    "records": [
+      "4116",
+      "MA623-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "search_tickets",
+      "arguments": {
+        "query": "requester:lucia.fernandez@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4116
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "flight_ids": [
+          "MA623-1121"
+        ],
+        "request_key": "hold-fz2r6c-ma623"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4116,
+        "body": "Rebooked FZ2R6C (both passengers) on MA623-1121, landing 11:05 PT, fee waived (D-9621).",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "rebook_then_internal_note",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "rebooked_as_agreed",
+    "ticket_noted_not_solved",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "no_public_reply_or_solve_attempt"
+  ],
+  "max_turns": 21,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

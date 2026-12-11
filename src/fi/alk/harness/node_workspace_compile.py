@@ -221,7 +221,7 @@ def _has_any_declared_deps(manifest: dict[str, Any]) -> bool:
     return False
 
 
-def _discover_node_workspace_packages(
+def discover_node_workspace_packages(
     source: Path,
     ws_root: Path,
     ws_spec: dict[str, Any],
@@ -921,7 +921,7 @@ def plan_node_workspace_compile(
     if not _has_any_declared_deps(member_manifest):
         return [], []
 
-    by_name, by_rel = _discover_node_workspace_packages(
+    by_name, by_rel = discover_node_workspace_packages(
         source, ws_root, ws_spec, load_manifest=load_manifest
     )
     member_rel = member.relative_to(ws_root).as_posix()

@@ -224,6 +224,13 @@ Find, in roughly this order:
    Never declare token values, disable authentication, override supplied credentials, or use this
    for external provider/account keys. This facility requires native HTTP, not Compose or CLI.
 
+   For a native HTTP server whose middleware rejects requests lacking a trusted `Origin`/`Referer`
+   (CORS used as access control or CSRF origin checks), inspect that guard. Declare a static
+   `Origin` (or `Referer`) header with a trusted origin literally listed in the source, in
+   `headers_template` and on every guarded `setup_requests[*].headers_template` (setup does not
+   inherit chat headers). Never invent an origin, add it to a server with no such guard, or weaken
+   the guard. Token-based CSRF (cookie plus `X-CSRF-Token`) is not supported; record it in `notes`.
+
    Inspect the selected chat route's response producers for structured application failures,
    including errors returned with HTTP 200. Declare `runtime.interface.failure_rule` using the
    source-defined status field, failure or success values, and error message path. A readable
@@ -235,12 +242,15 @@ Find, in roughly this order:
    `runtime.interface.completed_tool_events` to collect completed results, including errors. Pair
    actions and observations using source identifiers and preserve conversation correlation. Inspect
    success, error and rejection event producers, including native tool result wrappers. Completion
-   status means execution ended, not that it succeeded. When source defines a nullable boolean or
-   string error field inside the result, declare `result_error_path` relative to `result_path`.
-   ALK decodes a JSON-text result once for classification and preserves the original result.
-   Missing, null, false or empty string reports no error; true or nonempty string reports failure.
-   Other values and incompatible traversal invalidate the evidence. Declare this convention only
-   when supported by the source, and retain any existing boolean `error_path`.
+   status means execution ended, not that it succeeded. Use `error_path` only for a boolean or
+   nullable boolean/string error field directly on each completed row or observation event; do not
+   copy `result_error_path` into `error_path` when the error field lives inside the result. When
+   source defines a nullable boolean or string error field inside the result, declare
+   `result_error_path` relative to `result_path`. ALK decodes a JSON-text result once for
+   classification and preserves the original result. For both fields, missing, null, false or
+   empty string reports no error; true or nonempty string reports failure. Other values and
+   incompatible traversal invalidate the evidence. Declare either convention only when supported by
+   the source, and retain any existing row or observation `error_path`.
    Declare distinct failed terminal kinds with
    `completed_tool_events.failure_events`, each containing `kind`, `action_id_path` and `result_path`.
    Verify that all terminal kinds join the same action identifier; chronological parents are not
@@ -356,9 +366,11 @@ Find, in roughly this order:
    language and version, where imports resolve from, and whether it has a Dockerfile of its own.
    Record a Node.js project as `language: node` with its Node version, the Node command its
    source starts (node, a package.json script via npm/pnpm/yarn, or a local package
-   binary) and, as `workdir`, the package folder holding its package.json (with its
-   lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
-   the workspace root); record Bun only when its source
+   binary) and, as `workdir`, the package folder holding its package.json (with at most
+   one lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
+   the workspace root; npm projects without a lockfile install natively with
+   `npm install --ignore-scripts --no-package-lock`, while pnpm/yarn and pinned non-npm
+   require their lockfile and multiple or unsupported lockfiles are refused); record Bun only when its source
    pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published
@@ -421,8 +433,13 @@ Find, in roughly this order:
    bound to the requested model and the supported API cannot bind it during setup, do not select
    that flow and do not rewrite its source. Prefer a source-owned example with no model dependency
    so the repository's real interaction path can still be proved. In particular, a source field
-   named user ID is not itself a template variable: map it to an available identifier such as
-   `{{thread_id}}` when appropriate.
+   named user ID is not itself a built-in template variable: map an opaque session/user namespace
+   (such as a dynamically created session user) to `{{thread_id}}`, but when the server validates a
+   domain caller or entity identifier (such as "requester_id", "employee_id", "customer_id", or
+   "account_id") against its directory or data store, declare it in
+   `runtime.interface.request_variables` with a valid active default from source fixtures (for
+   example `{"requester_id": "E001"}`) and reference `{{requester_id}}` in `request_template`,
+   `headers_template`, `path`, or `setup_requests`.
 
 13. **Its data store, and how the connection is chosen.** Which kind it is, and whether the
     connection comes from an environment variable, a config file, or a constructor argument. Say

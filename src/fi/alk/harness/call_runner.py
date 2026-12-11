@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
 from fi import agentcc, simulate
+from fi._diagnostics import sanitize_diagnostic
 from fi.simulate.agent.definition import retell_web_call_url as _retell_web_call_url
 from fi.simulate.runtime import (
     SimulationSpec,
@@ -84,6 +85,16 @@ from fi.simulate.simulation.call_actors import (
 
 from .actor_dispatch import ActorDispatcher, DoorActs, build_dispatcher, with_acts, world_summary
 from .actor_meter import ActorMeter
+from .egress_failure import (
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    call_error_texts,
+    clear_runtime_proxy_blocked_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_message,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+)
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -139,7 +150,8 @@ from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCance
 from .hosted_scheduler import Scenario as HostedScenario
 from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
 from .isolated_process import run_json_worker
-from .outbound import ArtifactKind, format_rfc3339_millis
+from . import user_files
+from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
 from .usage import (
     UsageDenied,
@@ -318,6 +330,303 @@ def _attributed_stall(case: Any) -> tuple[str, str] | None:
     if case.result is None or not case.result.messages:
         return None
     return _stall_attribution(case.result.messages)
+
+
+# Engine failure/stop codes where the target agent may have died silently on join or mid-call.
+_AGENT_FATAL_LOG_FAILURE_CODES = (
+    _SILENT_AGENT_FAILURE_CODES
+    | _CONVERSATION_STALL_FAILURE_CODES
+    | frozenset({"target_disconnected"})
+)
+_AGENT_LOG_MAX_READ_BYTES = 256 * 1024
+_AGENT_FATAL_ERROR_LIMIT = 500
+_TRACEBACK_LOOKAHEAD_LINES = 400
+
+_LOG_NON_ERROR_LEVEL_RE = re.compile(
+    r"(?i)^\s*(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*(?:[-|]\s*)?)?"
+    r"(?:\[\s*)?(?:TRACE|DEBUG|INFO)(?:\s*\])?(?:\s*[:\-|]|\s)"
+)
+_LIVEKIT_UNRECOVERABLE_RE = re.compile(
+    r"AgentSession is closing due to unrecoverable error(?:\s*:\s*(.*))?"
+)
+_API_STATUS_MESSAGE_RE = re.compile(
+    r"""(?:^|[,(\s])message=(?P<lit>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
+)
+_API_STATUS_CODE_RE = re.compile(r"(?:^|[,(\s])status_code=(\d{1,6})(?=,|\s|\)|$)")
+_RETRYABLE_TRUE_RE = re.compile(r"(?:^|[,(\s])retryable=True(?=,|\s|\)|$)")
+_PERMANENT_AUTH_OR_BILLING_RE = re.compile(
+    r"(?i)insufficient_quota|credit\s+quota|credits?\s+exhausted"
+    r"|out\s+of\s+credits?"
+    r"|billing[_\s]+hard[_\s]+limit|billing\s+limit\s+reached"
+    r"|insufficient\s+(?:balance|credits?|funds)|MaxGatewayCredit"
+    r"|402\s+Payment\s+Required|status_code=402\b"
+    r"|AuthenticationError|PermissionDeniedError|invalid_api_key"
+    r"|invalid\s+api\s+key|incorrect\s+api\s+key"
+    r"|status_code=401\b|401\s+Unauthorized"
+    r"|status_code=403\b|403\s+Forbidden"
+)
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"(?i)quota\s+exhausted|exceeded\s+your\s+current\s+quota"
+)
+_TRANSIENT_RATE_LIMIT_RE = re.compile(
+    r"(?i)RESOURCE_EXHAUSTED|retryDelay|retry[_\s-]?after|PerMinute|PerSecond"
+    r"|requests\s+per\s+minute|tokens\s+per\s+minute|rate[_\s-]?limit"
+)
+_TRACEBACK_EXC_LINE_RE = re.compile(
+    r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception|Failure)\s*:\s*.+$"
+)
+_NEW_LOG_RECORD_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"|(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)\s*[:\-|]"
+    r"|(?i:\[\s*(?:trace|debug|info|warning|warn|error|critical|fatal)\s*\]))"
+)
+
+
+@dataclass(frozen=True)
+class _AgentSessionError:
+    """An unrecoverable session-death error extracted from the target agent's call-scoped log.
+
+    ``permanent`` is True only for deterministic non-retryable causes (quota/credit/billing
+    exhaustion or auth/permission rejection); transient outages keep retryability while still
+    surfacing ``detail``.
+    """
+
+    detail: str
+    permanent: bool
+
+
+def _agent_log_file(runtime: EnvironmentRuntime) -> Path | None:
+    raw = getattr(runtime, "_agent_log_path", None)
+    return raw if isinstance(raw, Path) else None
+
+
+def _confined_agent_log(
+    runtime: EnvironmentRuntime, *, work_directory: Path
+) -> Path | None:
+    path = _agent_log_file(runtime)
+    if path is None or not path.is_relative_to(work_directory):
+        return None
+    return path
+
+
+def _mark_agent_log(
+    runtime: EnvironmentRuntime, *, work_directory: Path
+) -> user_files.FileMark | None:
+    """Capture the target agent log boundary before a call so only lines written during that call are inspected."""
+    path = _confined_agent_log(runtime, work_directory=work_directory)
+    if path is None:
+        return None
+    try:
+        return user_files.mark_file(path, beneath=work_directory)
+    except Exception as exc:  # noqa: BLE001 - pre-call log mark must fail open
+        logger.debug(
+            "target agent log could not be marked before call: %s", type(exc).__name__
+        )
+        return None
+
+
+def _read_call_agent_log(
+    runtime: EnvironmentRuntime,
+    mark: user_files.FileMark | None,
+    *,
+    work_directory: Path,
+) -> str:
+    if mark is None:
+        return ""
+    path = _confined_agent_log(runtime, work_directory=work_directory)
+    if path is None:
+        return ""
+    try:
+        return user_files.read_appended_text(
+            path,
+            mark,
+            max_bytes=_AGENT_LOG_MAX_READ_BYTES,
+            beneath=work_directory,
+        )
+    except OSError as exc:
+        logger.debug(
+            "target agent log could not be read after call: %s", type(exc).__name__
+        )
+        return ""
+
+
+def _parse_log_record(raw_line: str) -> tuple[str | None, str, str]:
+    """Return ``(level, text, exc_text)`` for a plain or JSON-formatted log line."""
+    stripped = raw_line.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            raw_msg = parsed.get("message") or parsed.get("msg") or parsed.get("event")
+            if isinstance(raw_msg, str) and raw_msg.strip():
+                raw_level = parsed.get("level")
+                if raw_level is None:
+                    raw_level = parsed.get("levelname")
+                level: str | None = None
+                if isinstance(raw_level, bool):
+                    level = None
+                elif isinstance(raw_level, (int, float)):
+                    # Pino / JS structured loggers: 10=trace, 20=debug, 30=info, 40=warn, 50=error.
+                    level = "INFO" if raw_level <= 30 else ("WARNING" if raw_level < 50 else "ERROR")
+                elif isinstance(raw_level, str) and raw_level.strip():
+                    level = raw_level.strip().upper()
+                raw_exc = (
+                    parsed.get("exc_info")
+                    or parsed.get("exception")
+                    or parsed.get("error")
+                    or ""
+                )
+                exc_text = raw_exc if isinstance(raw_exc, str) else ""
+                return level, raw_msg.strip(), exc_text.strip()
+    return None, stripped, ""
+
+
+def _is_non_error_line(level: str | None, line: str) -> bool:
+    if level in {"TRACE", "DEBUG", "INFO"}:
+        return True
+    return level is None and _LOG_NON_ERROR_LEVEL_RE.match(line) is not None
+
+
+def _format_livekit_error_detail(detail: str) -> str:
+    """Condense LiveKit `APIStatusError` stringification to its human-readable message and HTTP status."""
+    cleaned = detail.strip()
+    match = _API_STATUS_MESSAGE_RE.search(cleaned)
+    if match is not None:
+        try:
+            extracted = ast.literal_eval(match.group("lit"))
+        except (ValueError, SyntaxError):
+            extracted = None
+        if isinstance(extracted, str) and extracted.strip():
+            message = (
+                extracted.strip().encode("utf-8", errors="replace").decode("utf-8")
+            )
+            status_match = _API_STATUS_CODE_RE.search(cleaned)
+            if status_match is not None:
+                status = int(status_match.group(1))
+                if 400 <= status <= 599 and str(status) not in message:
+                    return f"{message} (HTTP {status})"
+            return message
+    return cleaned
+
+
+def _extract_traceback_exception(lines: Sequence[str]) -> str | None:
+    """Return the final outer exception line from a Python traceback block, including chained tracebacks."""
+    terminal: str | None = None
+    for raw in lines[:_TRACEBACK_LOOKAHEAD_LINES]:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not raw.startswith((" ", "\t")):
+            if _NEW_LOG_RECORD_RE.match(stripped):
+                break
+            if stripped.startswith("{") and stripped.endswith("}"):
+                break
+            if _TRACEBACK_EXC_LINE_RE.match(stripped):
+                terminal = stripped
+    return terminal
+
+
+def _is_permanent_agent_error(raw_detail: str) -> bool:
+    """Whether a session-death error is deterministic across retries (billing/auth/non-transient 4xx)."""
+    status_match = _API_STATUS_CODE_RE.search(raw_detail)
+    if status_match is not None:
+        status = int(status_match.group(1))
+        if 400 <= status < 500 and status not in (408, 429, 499):
+            return True
+    if _RETRYABLE_TRUE_RE.search(raw_detail):
+        return False
+    if _PERMANENT_AUTH_OR_BILLING_RE.search(raw_detail):
+        return True
+    if _QUOTA_EXHAUSTED_RE.search(raw_detail) and not _TRANSIENT_RATE_LIMIT_RE.search(
+        raw_detail
+    ):
+        return True
+    return False
+
+
+def _extract_fatal_agent_error(log_text: str) -> _AgentSessionError | None:
+    """Extract the first proven LiveKit AgentSession death error from call-scoped log text."""
+    if not log_text or not log_text.strip():
+        return None
+    raw_lines = log_text.splitlines()
+    parsed_lines = [_parse_log_record(line) for line in raw_lines]
+
+    for index, (level, text, exc_text) in enumerate(parsed_lines):
+        if not text or _is_non_error_line(level, text):
+            continue
+        match = _LIVEKIT_UNRECOVERABLE_RE.search(text)
+        if match is None:
+            continue
+        detail = (match.group(1) or "").strip()
+        if detail:
+            return _AgentSessionError(
+                detail=_format_livekit_error_detail(detail),
+                permanent=_is_permanent_agent_error(detail),
+            )
+        if exc_text:
+            exc_lines = exc_text.splitlines()
+            exc_line = _extract_traceback_exception(exc_lines) or (
+                exc_lines[-1].strip() if exc_lines else ""
+            )
+            if exc_line:
+                return _AgentSessionError(
+                    detail=_format_livekit_error_detail(exc_line),
+                    permanent=_is_permanent_agent_error(exc_line),
+                )
+        following_exc = _extract_traceback_exception(raw_lines[index + 1 :])
+        if following_exc:
+            return _AgentSessionError(
+                detail=_format_livekit_error_detail(following_exc),
+                permanent=_is_permanent_agent_error(following_exc),
+            )
+        return _AgentSessionError(
+            detail="AgentSession closed due to unrecoverable error",
+            permanent=False,
+        )
+
+    return None
+
+
+def _sanitize_agent_fatal_error(
+    raw: str, secret_values: Mapping[str, str]
+) -> str | None:
+    safe_raw = raw.encode("utf-8", errors="replace").decode("utf-8")
+    cleaned = sanitize_diagnostic(
+        safe_raw, secret_values, limit=max(4096, len(safe_raw))
+    )
+    cleaned = redact_outbound_text(cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _AGENT_FATAL_ERROR_LIMIT:
+        cleaned = cleaned[: _AGENT_FATAL_ERROR_LIMIT - 3].rstrip() + "..."
+    return cleaned
+
+
+def _extract_call_fatal_agent_error(
+    runtime: EnvironmentRuntime,
+    mark: user_files.FileMark | None,
+    *,
+    work_directory: Path,
+    secret_values: Mapping[str, str],
+) -> _AgentSessionError | None:
+    try:
+        log_text = _read_call_agent_log(runtime, mark, work_directory=work_directory)
+        extracted = _extract_fatal_agent_error(log_text)
+        if extracted is None:
+            return None
+        sanitized = _sanitize_agent_fatal_error(extracted.detail, secret_values)
+        if sanitized is None:
+            return None
+        return _AgentSessionError(detail=sanitized, permanent=extracted.permanent)
+    except Exception as exc:  # noqa: BLE001 - diagnostic log extraction must fail open
+        logger.warning(
+            "target agent log inspection failed; continuing without log attribution: %s",
+            type(exc).__name__,
+        )
+        return None
 
 
 def _call_ending_facts(case: Any) -> list[str]:
@@ -5899,6 +6208,10 @@ class CallRunnerImpl:
 
         # Every route reads the agent's trace (`collect_seam_calls`), so every trial starts its own part of it.
         _clear_file_tool_calls(runtime)
+        clear_runtime_proxy_blocked_hosts(runtime)
+        agent_log_mark = await asyncio.to_thread(
+            _mark_agent_log, runtime, work_directory=self._context.work_directory
+        )
         if self._context.evidence_seam is EvidenceSeam.TOOL_TRACE:
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:
@@ -6050,6 +6363,7 @@ class CallRunnerImpl:
                 notices=deadline_notices,
                 solution=list(doc.get("solution") or []),
                 document=doc,
+                agent_log_mark=agent_log_mark,
             )
         except (CallAborted, WorldUnavailable):
             # `_translate_report`'s own typed control-flow (non-completed status, no test case,
@@ -6129,6 +6443,7 @@ class CallRunnerImpl:
         notices: Sequence[dict[str, Any]] = (),
         solution: Sequence[Any] = (),
         document: Mapping[str, Any] | None = None,
+        agent_log_mark: user_files.FileMark | None = None,
     ) -> CallOutcome:
         case = report.test_cases[0] if report.test_cases else None
         took_part = (
@@ -6512,17 +6827,64 @@ class CallRunnerImpl:
         # alternation, so the engine cannot produce that shape). Scoped to zero turns only: a
         # short-but-nonzero conversation on either code still failed the completion bar for a real
         # reason and must stay a CallAborted below.
+        # An intake agent may ask thirty to fifty questions, so a deadline is an ordinary outcome.
+        ran_out_of_time = (
+            case.status is TestCaseStatus.TIMED_OUT
+            and turns >= _GRADEABLE_AFTER_TIMEOUT_TURNS
+        )
+
+        case_stop_reason = (
+            str(case.result.metadata.get("stop_reason") or "")
+            if case.result is not None and case.result.metadata
+            else ""
+        )
+        should_inspect_agent_log = (
+            case.status is not TestCaseStatus.COMPLETED
+            and not ran_out_of_time
+            and case.failure is not None
+            and case.failure.code
+            not in (
+                _VOICE_DISPATCH_UNACKNOWLEDGED,
+                "target_agent_tool_failed",
+                *TEXT_REHEARSAL_ENDINGS,
+            )
+            and (
+                case.failure.code in _AGENT_FATAL_LOG_FAILURE_CODES
+                or case_stop_reason in _AGENT_FATAL_LOG_FAILURE_CODES
+            )
+        )
+        agent_session_error: _AgentSessionError | None = None
+        if should_inspect_agent_log:
+            # Prefix keys by source so overlapping env names across target, simulator, and local
+            # auth maps never overwrite one another before redaction.
+            secret_values = {
+                **{
+                    f"target:{key}": value
+                    for key, value in self._context.target_provider_secret_values.items()
+                },
+                **{
+                    f"simulator:{key}": value
+                    for key, value in self._context.simulator_provider_secret_values.items()
+                },
+                **{
+                    f"local:{key}": value
+                    for key, value in getattr(runtime, "_local_auth_values", {}).items()
+                },
+            }
+            agent_session_error = await asyncio.to_thread(
+                _extract_call_fatal_agent_error,
+                runtime,
+                agent_log_mark,
+                work_directory=self._context.work_directory,
+                secret_values=secret_values,
+            )
+
         is_silent_agent = (
             case.status is TestCaseStatus.FAILED
             and turns == 0
             and case.failure is not None
             and case.failure.code in _SILENT_AGENT_FAILURE_CODES
-        )
-
-        # An intake agent may ask thirty to fifty questions, so a deadline is an ordinary outcome.
-        ran_out_of_time = (
-            case.status is TestCaseStatus.TIMED_OUT
-            and turns >= _GRADEABLE_AFTER_TIMEOUT_TURNS
+            and agent_session_error is None
         )
 
         if (
@@ -6574,7 +6936,115 @@ class CallRunnerImpl:
             if facts:
                 # Both facts reach the receipt; the precedence that chose the code is unchanged.
                 reason = f"{reason}; " + "; ".join(facts)
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=action_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(
+                    reason,
+                    case.failure.message if case.failure is not None else None,
+                    agent_session_error.detail if agent_session_error is not None else None,
+                    *call_error_texts(base.calls),
+                ),
+            )
+            if detection.confirmed_hosts:
+                from .job import HarnessStage
+
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(EGRESS_BLOCKED),
+                )
+                raise CallAborted(
+                    egress_blocked_message(
+                        detection.confirmed_hosts, stage=HarnessStage.RUNNING
+                    ),
+                    partial=base,
+                    code=EGRESS_BLOCKED,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+
+            def _with_egress_note(message: str) -> str:
+                if not detection.note_hosts:
+                    return message
+                from .job import HarnessStage
+
+                return append_egress_blocked_note(
+                    message,
+                    detection.note_hosts,
+                    stage=HarnessStage.RUNNING,
+                    max_length=2000,
+                )
+
             attributed = _attributed_stall(case)
+            # Never override a stall attributed to the simulator (e.g. caller stopped answering
+            # after the target agent spoke), including when a stall sits under a transcript error.
+            stall_blame = (
+                attributed
+                if attributed is not None
+                else (
+                    _stall_attribution(case.result.messages)
+                    if case.result is not None
+                    and case.result.messages
+                    and case_stop_reason in _CONVERSATION_STALL_FAILURE_CODES
+                    else None
+                )
+            )
+            simulator_blamed = (
+                stall_blame is not None and stall_blame[0] == "simulator_stalled"
+            )
+            direct_agent_stall_code = (
+                case.failure is not None
+                and case.failure.code in _AGENT_FATAL_LOG_FAILURE_CODES
+            )
+            if agent_session_error is not None and not simulator_blamed:
+                if agent_session_error.permanent:
+                    fatal_reason = (
+                        "Target agent failed with unrecoverable error: "
+                        f"{agent_session_error.detail}"
+                    )
+                    if facts:
+                        fatal_reason = f"{fatal_reason}; " + "; ".join(facts)
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code("target_agent_failed"),
+                    )
+                    raise CallAborted(
+                        _with_egress_note(fatal_reason),
+                        partial=base,
+                        code="target_agent_failed",
+                        blocked_egress_notes=detection.note_hosts,
+                    )
+                if direct_agent_stall_code:
+                    transient_reason = (
+                        "Target agent session closed with error: "
+                        f"{agent_session_error.detail}"
+                    )
+                    if facts:
+                        transient_reason = f"{transient_reason}; " + "; ".join(facts)
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code("target_agent_stalled"),
+                    )
+                    raise CallAborted(
+                        _with_egress_note(transient_reason),
+                        partial=base,
+                        code="target_agent_stalled",
+                        blocked_egress_notes=detection.note_hosts,
+                    )
+                # Non-permanent session error under a higher-precedence failure (e.g. transcript
+                # finalization): keep that retryable failure code and attach the session detail.
+                reason = (
+                    f"{reason}; target agent session closed with error: "
+                    f"{agent_session_error.detail}"
+                )
+
+            if agent_session_error is not None and simulator_blamed:
+                facts.append(
+                    "target agent session also closed with error: "
+                    f"{agent_session_error.detail}"
+                )
+
             if attributed is not None:
                 code, reason = attributed
                 if facts:
@@ -6583,7 +7053,12 @@ class CallRunnerImpl:
                     outcome="failed",
                     failure_domain=failure_domain_for_code(code),
                 )
-                raise CallAborted(reason, partial=base, code=code)
+                raise CallAborted(
+                    _with_egress_note(reason),
+                    partial=base,
+                    code=code,
+                    blocked_egress_notes=detection.note_hosts,
+                )
             if (
                 case.failure is not None
                 and case.failure.code == "target_agent_tool_failed"
@@ -6593,9 +7068,10 @@ class CallRunnerImpl:
                     failure_domain=failure_domain_for_code("target_agent_tool_failed"),
                 )
                 raise CallAborted(
-                    case.failure.message,
+                    _with_egress_note(case.failure.message),
                     partial=base,
                     code="target_agent_tool_failed",
+                    blocked_egress_notes=detection.note_hosts,
                 )
             if case.failure is not None and case.failure.code in TEXT_REHEARSAL_ENDINGS:
                 # Text rehearsal's own endings keep their code; one refused before any dial placed no call.
@@ -6606,19 +7082,52 @@ class CallRunnerImpl:
                         failure_domain=failure_domain_for_code(case.failure.code),
                     )
                 raise CallAborted(
-                    case.failure.message,
+                    _with_egress_note(case.failure.message),
                     partial=None if refused else base,
                     code=case.failure.code,
+                    blocked_egress_notes=detection.note_hosts,
                 )
             await record_voice_usage(
                 outcome="failed",
                 failure_domain=failure_domain_for_code("voice_call_not_completed"),
             )
             raise CallAborted(
-                f"voice_call_not_completed: {case.status.value}: {reason}",
+                _with_egress_note(
+                    f"voice_call_not_completed: {case.status.value}: {reason}"
+                ),
                 partial=base,
                 marker=marker,
+                blocked_egress_notes=detection.note_hosts,
             )
+
+        blocked_egress_notes: tuple[str, ...] = ()
+        if (
+            not self._context.readiness_probe
+            and (bool(base.unmeasured) or bool(base.missing_evidence))
+        ):
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=action_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=call_error_texts(base.calls),
+            )
+            if detection.confirmed_hosts:
+                from .job import HarnessStage
+
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(EGRESS_BLOCKED),
+                )
+                raise CallAborted(
+                    egress_blocked_message(
+                        detection.confirmed_hosts, stage=HarnessStage.RUNNING
+                    ),
+                    partial=base,
+                    code=EGRESS_BLOCKED,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+            blocked_egress_notes = detection.note_hosts
 
         await record_voice_usage(
             outcome="failed" if is_silent_agent else "completed",
@@ -6638,6 +7147,7 @@ class CallRunnerImpl:
             base,
             calls=calls,
             evidence_collected=base.evidence_collected and not is_silent_agent,
+            blocked_egress_notes=blocked_egress_notes,
         )
 
     def _collect_calls(

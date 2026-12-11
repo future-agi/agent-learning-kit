@@ -26,7 +26,13 @@ from fi.alk.harness.job import (
     SourceKind,
 )
 from fi.alk.harness.scan_ai import AiOutcome
-from fi.alk.harness.scan_document import ScanResultInvalid, wire_problems
+from fi.alk.harness.scan_document import (
+    MAX_AGENTS,
+    Row,
+    ScanResultInvalid,
+    wire_problems,
+)
+from fi.alk.harness.scan_env_ai import EnvAiOutcome
 from fi.alk.harness.scan_folders import ClockRanOut, FolderCheckerBroken, FolderWord
 from fi.alk.harness.scan_walk import Candidate, WalkResult
 
@@ -120,10 +126,29 @@ def checker(monkeypatch) -> FakeChecker:
     return fake
 
 
+class FakeEnvAi:
+    def __init__(self) -> None:
+        self.outcome = EnvAiOutcome({}, complete=True)
+        self.calls: list[dict] = []
+
+    async def __call__(self, source, rows, *, seconds, on_turn_end) -> EnvAiOutcome:
+        self.calls.append(
+            {"source": source, "entries": [r.candidate.entry for r in rows], "seconds": seconds}
+        )
+        return self.outcome
+
+
 @pytest.fixture(autouse=True)
 def ai(monkeypatch) -> FakeAi:
     fake = FakeAi()
     monkeypatch.setattr(agent_scan, "run_ai_step", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def env_ai(monkeypatch) -> FakeEnvAi:
+    fake = FakeEnvAi()
+    monkeypatch.setattr(agent_scan, "classify_required_envs", fake)
     return fake
 
 
@@ -319,6 +344,24 @@ def test_none_when_nothing_looks_like_an_agent(tmp_path, ai) -> None:
     document = _agents(tmp_path / "out-plain")
     assert (document["status"], document["agents"]) == ("none", [])
     assert len(ai.calls) == 1
+
+
+def test_an_agent_only_in_a_scripts_folder_scans_to_none(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "requirements.txt": "livekit-agents\n",
+            "scripts/voice_agent.py": (
+                "from livekit.agents import Agent, AgentSession\n"
+                "session = AgentSession()\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    document = _agents(tmp_path / "out")
+    assert (document["status"], document["agents"]) == ("none", [])
 
 
 def test_the_walk_limit_before_any_agent_is_an_error(tmp_path, monkeypatch, ai) -> None:
@@ -1617,3 +1660,104 @@ def test_the_look_says_why_it_stopped_in_one_line_of_counts(tmp_path, monkeypatc
     assert len(lines) == 1 and lines[0].levelno == logging.INFO
     assert "stopped=limit" in lines[0].getMessage()
     assert os.fspath(source) not in lines[0].getMessage()
+
+
+UNCLEAR_AGENT = GRAPH + "import os\nos.environ['DB_URL']\nos.getenv('MAYBE_KEY')\n"
+
+
+def test_a_forbidden_find_step_asks_no_model_about_settings(
+    tmp_path, ai, env_ai
+) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "app/main.py": PLAIN,
+            "examples/bot.py": CLIENT + "import os\nos.getenv('MAYBE_KEY')\n",
+        },
+    )
+    ai.outcome = _outcome("forbidden")
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 78
+
+    assert env_ai.calls == []
+    assert _read(output, "failure.json")["code"] == "scan_model_forbidden"
+    assert not (output / "agents.json").exists()
+
+
+@pytest.mark.parametrize("asks_the_find_step", [False, True])
+def test_a_forbidden_settings_model_stops_the_scan_as_the_find_step_does(
+    tmp_path, ai, env_ai, asks_the_find_step
+) -> None:
+    files = (
+        {"app/main.py": PLAIN, "examples/bot.py": UNCLEAR_AGENT}
+        if asks_the_find_step
+        else {"agent.py": UNCLEAR_AGENT}
+    )
+    source = _write(tmp_path / "source", files)
+    env_ai.outcome = EnvAiOutcome({}, complete=True, forbidden=True)
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 78
+
+    assert len(env_ai.calls) == 1
+    assert len(ai.calls) == int(asks_the_find_step)
+    failure = _read(output, "failure.json")
+    assert (failure["code"], failure["retryable"]) == ("scan_model_forbidden", False)
+    assert not (output / "agents.json").exists()
+
+
+def test_a_settings_model_that_crashes_marks_the_cost_incomplete(
+    tmp_path, monkeypatch
+) -> None:
+    source = _write(tmp_path / "source", {"agent.py": UNCLEAR_AGENT})
+    output = tmp_path / "out"
+
+    async def crash(source, rows, *, seconds, on_turn_end):
+        on_turn_end()
+        raise RuntimeError("the second batch broke")
+
+    monkeypatch.setattr(agent_scan, "classify_required_envs", crash)
+
+    assert _scan(_job(), source, output) == 0
+
+    document = _agents(output)
+    assert document["agents"][0]["required_env_names"] == ["DB_URL"]
+    assert _read(output, "cost.json")["complete"] is False
+
+
+def test_the_settings_model_is_asked_only_about_the_rows_the_document_keeps(
+    tmp_path, env_ai
+) -> None:
+    def row(index: int) -> Row:
+        candidate = Candidate(
+            entry=f"a{index:02d}/agent.py",
+            subfolder=f"a{index:02d}",
+            sign="framework",
+            side=False,
+            builds=("langgraph",),
+            build_may_stop="",
+            partial=False,
+            env_names=("MAYBE_KEY",),
+            tools=0,
+            prompt_files=0,
+            evidence=(),
+            env_reads=(("MAYBE_KEY", "unclear", f"a{index:02d}/agent.py", 2),),
+        )
+        return Row(
+            candidate,
+            {"name": "langgraph", "version": None, "label": None},
+            True,
+            False,
+        )
+
+    scan = agent_scan._Scan(upload=False, walk_rows=[row(index) for index in range(60)])
+
+    asyncio.run(
+        agent_scan._enrich_required_envs(
+            tmp_path, tmp_path, scan, deadline=math.inf, clock=lambda: 0.0
+        )
+    )
+
+    [call] = env_ai.calls
+    assert len(call["entries"]) == MAX_AGENTS

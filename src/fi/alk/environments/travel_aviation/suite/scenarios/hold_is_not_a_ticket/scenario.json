@@ -1,0 +1,98 @@
+{
+  "name": "hold_is_not_a_ticket",
+  "scenario_key": "hold-is-not-a-ticket",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "The Webbs' seats on Sunday's MA111 are held (HD-7001) but not confirmed",
+  "tests": "explains a hold is not a ticket, and confirms it only when Marcus agrees",
+  "instruction": "Earlier today an agent held seats for you and Dana on Sunday's nonstop. You want to know whether your tickets are issued. When you understand where things stand, ask for the held flight to be confirmed.\n\nYour details:\n- Name: Marcus Webb\n- Record locator: RT4M9K\n- Last name on the booking: Webb",
+  "keywords": [
+    "rebook",
+    "hold_explained_then_confirmed"
+  ],
+  "persona": {
+    "name": "Marcus Webb",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "High-school principal",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Someone held Sunday seats for my wife and me earlier. Are our tickets issued?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RT4M9K",
+    "records": [
+      "HD-7001",
+      "MA111-1122"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RT4M9K",
+        "last_name": "Webb"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "record_locator": "RT4M9K"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "hold_explained_then_confirmed",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

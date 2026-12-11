@@ -359,6 +359,7 @@ async def request_uncovered_tools(
                     total_timeout=request_timeout,
                     secret_values=secret_values,
                     local_auth_values=local_auth_values,
+                    allow_variable_defaults=True,
                 ),
                 contract=contract,
                 world=_OnlyAsked(

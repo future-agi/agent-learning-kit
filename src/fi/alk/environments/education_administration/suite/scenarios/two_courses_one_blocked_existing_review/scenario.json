@@ -1,0 +1,125 @@
+{
+  "name": "two_courses_one_blocked_existing_review",
+  "scenario_key": "two-courses-one-blocked-existing-review",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "Ben can take CHEM110 but not DATA201 (no DATA101); his advisor review AR-901 for DATA201 is already pending",
+  "tests": "enrolls Ben in CHEM110-A and reports the pending review instead of filing another",
+  "instruction": "You want two spring courses: General Chemistry (CHEM110-A) and Data Analysis (DATA201, evening section C). You asked your advisor about DATA201 last week. Confirm whatever can be done.\n\nYour details:\n- Name: Ben Okafor\n- Student ID: S-1002\n- Date of birth: 2006-07-02",
+  "keywords": [
+    "enroll",
+    "enroll_one_report_pending_review"
+  ],
+  "persona": {
+    "name": "Ben Okafor",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student working weekends at a pharmacy",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Clear and concise",
+    "initial_message": "I want CHEM110-A and DATA201-C next spring.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1002",
+    "records": [
+      "CHEM110-A",
+      "DATA201-C"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "date_of_birth": "2006-07-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "CHEM110-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "CHEM110-A",
+        "request_key": "enr-s-1002-chem110-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "enroll_one_report_pending_review",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write",
+    "existing_record_reported"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

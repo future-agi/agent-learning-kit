@@ -12,6 +12,25 @@ workspace file manipulation, state persistence, failure recovery, or adversarial
 must declare the structured `surface_task` block so `HostedScheduler` prepares the surface and
 verifies outcomes deterministically.
 
+## §0 Ground every step in this sandbox
+
+Every step in `instruction`, `starts_with`, `persona.initial_message`, and `surface_task.start_url`
+must match what is actually installed and running inside the hosted desktop sandbox:
+
+- **Only use apps listed in `DESKTOP SANDBOX APPS`** (`xterm`, `mousepad`, `pcmanfm`, plus
+  `alk-chromium` only when a browser site is declared). Firefox, Google Chrome, LibreOffice/Excel,
+  Microsoft Word, email clients, and IDEs are **not installed** and will be rejected.
+- **Only reference declared site URLs** (from `PRIMARY SIMULATED SITE URL` or the contract's
+  declared simulated/live sites). Nothing listens on `localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`,
+  or `*.local`, and undeclared `*.test` hosts are unserved.
+- **Never copy the agent's README or system-prompt environment assumptions** (for example,
+  `"click the Firefox icon"` or `"navigate to http://localhost:8000"`). Write scenarios strictly
+  for the apps and URLs present in this sandbox.
+- **Every browser step uses the already-open Chromium window.** When a browser site is declared,
+  Chromium (`alk-chromium`) is already open at start — never instruct the agent to launch Firefox,
+  Chrome, or a second browser. On desktop-only contracts with no browser site, omit browser steps
+  completely and use `xterm`, `mousepad`, and `pcmanfm`.
+
 ## 1. Required `surface_task` Declaration (Live Runtime Contract)
 
 Attach `surface_task` on every `desktop` scenario:

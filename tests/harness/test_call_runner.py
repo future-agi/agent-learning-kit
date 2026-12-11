@@ -7070,3 +7070,709 @@ def test_a_caller_line_that_was_not_sent_is_our_call_failure(tmp_path: Path) -> 
 
     assert aborted.code == "call_failed"
     assert "caller_line:RuntimeError" in str(aborted)
+
+
+def test_voice_stall_with_livekit_unrecoverable_stt_quota_surfaces_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("INFO:livekit.agents:registered worker\n", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted. Wait for the next billing cycle or "
+                "upgrade your plan. (429 Too Many Requests)', status_code=429, "
+                "retryable=False, request_id=req_123, body={'category': 'MaxGatewayCredit'}\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi, I would like to book a demo.\n",
+            messages=[{"role": "user", "content": "Hi, I would like to book a demo."}],
+            result_metadata={
+                "stop_reason": "conversation_stalled",
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert (
+        "STT credit quota exhausted. Wait for the next billing cycle or upgrade your plan. "
+        "(429 Too Many Requests)" in str(aborted)
+    )
+    assert "call teardown failed at background_audio_close:TimeoutError" in str(aborted)
+    assert aborted.partial is not None
+    assert aborted.partial.turns == 1
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.AGENT]
+
+
+def test_reused_world_does_not_contaminate_next_call_with_prior_fatal_log(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    _write_scenario_doc(context.bundle_dir, scenario_key="k2")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    call_number = 0
+
+    async def place_call(spec):
+        nonlocal call_number
+        call_number += 1
+        with agent_log.open("a", encoding="utf-8") as handle:
+            if call_number == 1:
+                handle.write(
+                    "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                    "message='STT credit quota exhausted (429 Too Many Requests)', "
+                    "status_code=429, retryable=False\n"
+                )
+            else:
+                handle.write("INFO:livekit.agents:new call joined cleanly\n")
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hello?\n",
+            messages=[{"role": "user", "content": "Hello?"}],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+
+    first = _run_expect_abort(runner, _FakeScenario("k1"), runtime)
+    second = _run_expect_abort(runner, _FakeScenario("k2"), runtime)
+
+    assert first.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(first)
+    assert second.code == "target_agent_stalled"
+    assert "STT credit quota exhausted" not in str(second)
+
+
+def test_zero_turn_no_conversation_with_fatal_agent_error_is_not_silent_outcome(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='TTS credit quota exhausted', status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="no_conversation",
+                message="No conversation turns were committed before the inactivity deadline",
+                retryable=True,
+            ),
+            transcript="",
+            messages=[],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert "TTS credit quota exhausted (HTTP 429)" in str(aborted)
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.AGENT]
+
+
+def test_transient_agent_session_close_surfaces_detail_but_stays_retryable(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    for line, expected in (
+        (
+            "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+            "message='Upstream 503 Service Unavailable', status_code=503, retryable=True\n",
+            "Upstream 503 Service Unavailable",
+        ),
+        (
+            "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+            "message='Rate limit reached, slow down', status_code=429, retryable=False\n",
+            "Rate limit reached, slow down (HTTP 429)",
+        ),
+        (
+            "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error\n"
+            "Traceback (most recent call last):\n"
+            "  File \"/app/agent.py\", line 19, in entrypoint\n"
+            "    raise RuntimeError(\"Temporary upstream disconnect\")\n"
+            "RuntimeError: Temporary upstream disconnect\n",
+            "RuntimeError: Temporary upstream disconnect",
+        ),
+    ):
+        async def place_call(spec, payload=line):
+            with agent_log.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
+            return _report(
+                case_status=CaseStatus.FAILED,
+                failure=SimulationFailure(
+                    stage=FailureStage.RUNNING,
+                    code="conversation_stalled",
+                    message="Conversation produced no new speech for the stall deadline",
+                    retryable=True,
+                ),
+                transcript="user: Hello\n",
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+
+        runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+        runtime._agent_log_path = agent_log
+        aborted = _run_expect_abort(
+            cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+            _FakeScenario("k1"),
+            runtime,
+        )
+        assert aborted.code == "target_agent_stalled"
+        assert expected in str(aborted)
+
+
+def test_simulator_attributed_stall_is_never_overridden_by_agent_log(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi.\nassistant: How can I help you today?\n",
+            messages=[
+                {"role": "user", "content": "Hi."},
+                {"role": "assistant", "content": "How can I help you today?"},
+            ],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "simulator_stalled"
+    assert "STT credit quota exhausted" in str(aborted)
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.SIMULATOR]
+
+
+def test_permanent_agent_error_under_transcript_finalization_failure_surfaces_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.FINALIZING,
+                code="transcript_finalization_failed",
+                message="The final call transcript could not be completely captured",
+                retryable=True,
+            ),
+            transcript="user: Hello?\n",
+            messages=[{"role": "user", "content": "Hello?"}],
+            result_metadata={
+                "stop_reason": "conversation_stalled",
+                "cleanup_status": "failed",
+                "cleanup_errors": ["delete_room:TimeoutError"],
+            },
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(aborted)
+    assert "delete_room:TimeoutError" in str(aborted)
+
+
+def test_target_disconnected_with_permanent_auth_error_surfaces_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error\n"
+                "Traceback (most recent call last):\n"
+                "  File \"/app/vendor.py\", line 10, in connect\n"
+                "    raise ConnectionError(\"401\")\n"
+                "ConnectionError: 401\n"
+                "\n"
+                "The above exception was the direct cause of the following exception:\n"
+                "\n"
+                "Traceback (most recent call last):\n"
+                + "".join(f"  File \"/app/frame_{i}.py\", line {i}, in step\n    await f()\n" for i in range(60))
+                + "AuthenticationError: Invalid API key provided (401 Unauthorized)\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="target_disconnected",
+                message="Conversation ended before the required alternating turns completed",
+                retryable=True,
+            ),
+            transcript="user: Hello\n",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert "AuthenticationError: Invalid API key provided (401 Unauthorized)" in str(aborted)
+
+
+def test_confirmed_egress_blocked_still_outranks_fatal_agent_log_and_notes_preserved(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    class _FakeProxy:
+        def __init__(self, hosts: tuple[str, ...]) -> None:
+            self._hosts = hosts
+            self._active: tuple[str, ...] = ()
+
+        def clear_blocked(self) -> None:
+            self._active = ()
+
+        def trigger(self) -> None:
+            self._active = self._hosts
+
+        def blocked_hosts(self) -> tuple[str, ...]:
+            return self._active
+
+    confirmed_proxy = _FakeProxy(("api.blocked-stt.example",))
+
+    async def place_confirmed(spec):
+        confirmed_proxy.trigger()
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "Failed to connect to https://api.blocked-stt.example/v1/stt\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi\n",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+
+    runtime_confirmed = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime_confirmed._agent_log_path = agent_log
+    runtime_confirmed._egress_proxy = confirmed_proxy
+    aborted_egress = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_confirmed),
+        _FakeScenario("k1"),
+        runtime_confirmed,
+    )
+    assert aborted_egress.code == "egress_blocked"
+    assert aborted_egress.blocked_hosts == ("api.blocked-stt.example",)
+
+    note_proxy = _FakeProxy(("telemetry.unrelated.example",))
+
+    async def place_with_note(spec):
+        note_proxy.trigger()
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi\n",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+
+    runtime_note = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime_note._agent_log_path = agent_log
+    runtime_note._egress_proxy = note_proxy
+    aborted_note = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_with_note),
+        _FakeScenario("k1"),
+        runtime_note,
+    )
+    assert aborted_note.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(aborted_note)
+    assert aborted_note.blocked_egress_notes == ("telemetry.unrelated.example",)
+    assert "telemetry.unrelated.example" in str(aborted_note)
+
+
+def test_fatal_agent_error_redacts_overlapping_secret_keys_and_urls(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        secrets={**_ALL_SECRETS, "OPENAI_API_KEY": "target-openai-secret-111"},
+        simulator_secrets={
+            "SIMULATOR_LIVEKIT_URL": "wss://platform-livekit.example",
+            "SIMULATOR_LIVEKIT_API_KEY": "platform-livekit-key",
+            "SIMULATOR_LIVEKIT_API_SECRET": "platform-livekit-secret",
+            "SIMULATOR_DEEPGRAM_API_KEY": _ALL_SECRETS[DEEPGRAM_API_KEY],
+            "SIMULATOR_GEMINI_API_KEY": _ALL_SECRETS[GEMINI_API_KEY],
+            "OPENAI_API_KEY": "simulator-openai-secret-222",
+        },
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "level": 50,
+                        "message": (
+                            "AgentSession is closing due to unrecoverable error: "
+                            "message='Auth failed with target-openai-secret-111, "
+                            "simulator-openai-secret-222, local-secret-value-999, "
+                            "https://user:superpw@api.vendor.example/v1?api_key=secret123456 "
+                            "using sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJ', "
+                            "status_code=401, retryable=False"
+                        ),
+                    }
+                )
+                + "\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hello\n",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    runtime._local_auth_values = {"OPENAI_API_KEY": "local-secret-value-999"}
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    msg = str(aborted)
+    assert "HTTP 401" in msg
+    assert "target-openai-secret-111" not in msg
+    assert "simulator-openai-secret-222" not in msg
+    assert "local-secret-value-999" not in msg
+    assert "superpw" not in msg
+    assert "secret123456" not in msg
+    assert "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJ" not in msg
+
+
+@pytest.mark.parametrize(
+    "log_text",
+    [
+        "WARNING:livekit.agents:FallbackAdapter switching to next STT after 402 Payment Required\n",
+        "ERROR:world_tool:downstream API returned 401 Unauthorized\n",
+        "INFO:agent:User asked about credit quota exhausted and billing cycle\n",
+        "INFO:agent:logging exception example\nTraceback (most recent call last):\n  File \"a.py\", line 1\nAuthenticationError: 401 Unauthorized\n",
+        "[info     ] AgentSession is closing due to unrecoverable error: message='echo', status_code=401\n",
+        json.dumps(
+            {
+                "level": 30,
+                "message": "AgentSession is closing due to unrecoverable error: message='info level', status_code=401",
+            }
+        )
+        + "\n",
+        "ERROR:agent:transient timeout calling downstream calendar tool\n",
+    ],
+)
+def test_extract_fatal_agent_error_ignores_non_session_death_and_info_lines(
+    log_text: str,
+) -> None:
+    assert cr._extract_fatal_agent_error(log_text) is None
+
+
+def test_voice_stall_fails_open_when_agent_log_is_missing_symlinked_or_outside_work_dir(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    outside = tmp_path / "outside.log"
+    outside.write_text("", encoding="utf-8")
+    symlink_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    symlink_log.parent.mkdir(parents=True)
+    symlink_log.symlink_to(outside)
+
+    async def place_call(spec):
+        # Write DURING the call so the test genuinely fails if containment or symlink checks regress.
+        with outside.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='leaked-outside', status_code=401, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hello\n",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+    for candidate in (
+        context.work_directory / "worlds" / "w0" / "agent" / "does-not-exist.log",
+        symlink_log,
+        outside,
+    ):
+        runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+        runtime._agent_log_path = candidate
+        aborted = _run_expect_abort(
+            cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+            _FakeScenario("k1"),
+            runtime,
+        )
+        assert aborted.code == "target_agent_stalled"
+        assert "leaked-outside" not in str(aborted)
+
+
+def test_real_livekit_api_status_error_contract_and_gemini_rate_limit_classification() -> None:
+    APIStatusError = pytest.importorskip("livekit.agents").APIStatusError
+
+    stt_quota = APIStatusError(
+        "STT credit quota exhausted. Wait for the next billing cycle or upgrade your plan. (429 Too Many Requests)",
+        status_code=429,
+        retryable=False,
+        request_id="req_abc",
+        body={"category": "MaxGatewayCreditExceeded"},
+    )
+    gemini_rpm = APIStatusError(
+        "gemini llm: client error",
+        status_code=429,
+        retryable=False,
+        body={
+            "error": {
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "You exceeded your current quota, please check your plan and billing details.",
+                "details": [
+                    {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel"},
+                    {"retryDelay": "12s"},
+                ],
+            }
+        },
+    )
+    openai_quota = APIStatusError(
+        "You exceeded your current quota, please check your plan and billing details.",
+        status_code=429,
+        retryable=False,
+        body={"error": {"type": "insufficient_quota"}},
+    )
+    bad_model_400 = APIStatusError(
+        "Model not found",
+        status_code=404,
+        retryable=False,
+    )
+    transient_503 = APIStatusError(
+        "Service Unavailable",
+        status_code=503,
+        retryable=True,
+    )
+
+    parsed_stt = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {stt_quota}\n"
+    )
+    assert parsed_stt is not None
+    assert parsed_stt.permanent is True
+    assert "STT credit quota exhausted" in parsed_stt.detail
+
+    parsed_gemini = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {gemini_rpm}\n"
+    )
+    assert parsed_gemini is not None
+    assert parsed_gemini.permanent is False
+    assert "gemini llm: client error (HTTP 429)" == parsed_gemini.detail
+
+    parsed_openai = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {openai_quota}\n"
+    )
+    assert parsed_openai is not None
+    assert parsed_openai.permanent is True
+
+    parsed_404 = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {bad_model_400}\n"
+    )
+    assert parsed_404 is not None
+    assert parsed_404.permanent is True
+    assert parsed_404.detail == "Model not found (HTTP 404)"
+
+    parsed_503 = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {transient_503}\n"
+    )
+    assert parsed_503 is not None
+    assert parsed_503.permanent is False
+
+
+def test_transient_agent_error_under_transcript_finalization_failure_keeps_retryable_code(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='Upstream 503 Service Unavailable', status_code=503, retryable=True\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.FINALIZING,
+                code="transcript_finalization_failed",
+                message="The final call transcript could not be completely captured",
+                retryable=True,
+            ),
+            transcript="user: Hello?\n",
+            messages=[{"role": "user", "content": "Hello?"}],
+            result_metadata={"stop_reason": "conversation_stalled"},
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "call_failed"
+    assert "transcript could not be completely captured" in str(aborted)
+    assert "Upstream 503 Service Unavailable" in str(aborted)
+
+
+def test_extract_traceback_keeps_mixed_case_bare_error_line() -> None:
+    log_text = (
+        "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error\n"
+        "Traceback (most recent call last):\n"
+        "  File \"/app/agent.py\", line 12, in run\n"
+        "    raise Error(\"bad voice settings\")\n"
+        "Error: bad voice settings\n"
+        "INFO:livekit.agents:next record\n"
+    )
+    parsed = cr._extract_fatal_agent_error(log_text)
+    assert parsed is not None
+    assert parsed.detail == "Error: bad voice settings"
+    assert parsed.permanent is False

@@ -1,9 +1,11 @@
-"""Emit a hosted harness run to Observe: one session per job, a span per stage and per scenario,
+"""Emit a harness run to Observe: one session per job, a span per stage and per scenario,
 with the model and tool calls each stage made nested inside it.
 
-Every job reports into the platform's own account, so tenancy travels as attributes. Identifiers
-only. Configured by HARNESS_OBSERVABILITY, FI_API_KEY, FI_SECRET_KEY, FI_BASE_URL and
-FI_HARNESS_PROJECT; absent credentials mean untraced, and every failure here is swallowed.
+Hosted jobs report into the platform's account via HARNESS_OBSERVABILITY_*; local runs report
+into the user's own account with bare-CLI fallback to FI_*. Tenancy travels as identifier
+attributes only. Configured by HARNESS_OBSERVABILITY, HARNESS_OBSERVABILITY_API_KEY,
+HARNESS_OBSERVABILITY_SECRET_KEY, HARNESS_OBSERVABILITY_URL and HARNESS_OBSERVABILITY_PROJECT;
+absent credentials mean untraced, and every failure here is swallowed.
 """
 
 from __future__ import annotations
@@ -15,12 +17,28 @@ import os
 import re
 import signal
 from typing import Any, Iterator, Mapping
+from urllib.parse import urlparse
 
 from opentelemetry.sdk.trace.export import SpanExporter
+
+from .secrets import is_hosted_or_sandbox_process
 
 logger = logging.getLogger(__name__)
 
 _OFF = {"0", "off", "false", "no"}
+_DEFAULT_OBSERVABILITY_URL = "https://api.futureagi.com"
+_OBS_URL = "HARNESS_OBSERVABILITY_URL"
+_OBS_API_KEY = "HARNESS_OBSERVABILITY_API_KEY"
+_OBS_SECRET_KEY = "HARNESS_OBSERVABILITY_SECRET_KEY"
+_OBS_PROJECT = "HARNESS_OBSERVABILITY_PROJECT"
+_LEGACY_FI_ENV = ("FI_BASE_URL", "FI_API_KEY", "FI_SECRET_KEY")
+
+LEGACY_OBSERVABILITY_ALIASES: Mapping[str, str] = {
+    "FI_API_KEY": _OBS_API_KEY,
+    "FI_SECRET_KEY": _OBS_SECRET_KEY,
+    "FI_BASE_URL": _OBS_URL,
+    "FI_HARNESS_PROJECT": _OBS_PROJECT,
+}
 
 _provider: Any = None
 _tracer: Any = None
@@ -30,10 +48,82 @@ _stage_token: Any = None
 _context: dict[str, Any] = {}
 
 
+def normalize_platform_observability_aliases(
+    values: Mapping[str, str],
+) -> dict[str, str]:
+    """Translate legacy FI_* names on the platform simulator channel onto HARNESS_OBSERVABILITY_*."""
+    normalized: dict[str, str] = {}
+    for key, value in values.items():
+        if key in LEGACY_OBSERVABILITY_ALIASES:
+            continue
+        normalized[key] = value
+    for legacy, canonical in LEGACY_OBSERVABILITY_ALIASES.items():
+        if not normalized.get(canonical) and values.get(legacy):
+            normalized[canonical] = values[legacy]
+    return normalized
+
+
+def _credentials() -> tuple[str, str, str]:
+    obs_api = os.getenv(_OBS_API_KEY, "").strip()
+    obs_secret = os.getenv(_OBS_SECRET_KEY, "").strip()
+    obs_url = os.getenv(_OBS_URL, "").strip()
+    # Atomic triple: any HARNESS_OBSERVABILITY_* setting or hosted execution disables FI_* fallback.
+    if obs_api or obs_secret or obs_url or is_hosted_or_sandbox_process():
+        return obs_api, obs_secret, obs_url
+    return (
+        os.getenv("FI_API_KEY", "").strip(),
+        os.getenv("FI_SECRET_KEY", "").strip(),
+        os.getenv("FI_BASE_URL", "").strip(),
+    )
+
+
+def _project_name(*, local: bool = False) -> str:
+    explicit = os.getenv(_OBS_PROJECT, "").strip()
+    if explicit:
+        return explicit
+    if not is_hosted_or_sandbox_process():
+        legacy = os.getenv("FI_HARNESS_PROJECT", "").strip()
+        if legacy:
+            return legacy
+    return "alk-local" if local else "hosted-harness"
+
+
+def _traces_endpoint(base_url: str) -> str:
+    target = (base_url or "").strip() or _DEFAULT_OBSERVABILITY_URL
+    parsed = urlparse(target)
+    _ = parsed.port
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("invalid observability url")
+    return parsed._replace(
+        path="/tracer/v1/traces", params="", query="", fragment=""
+    ).geturl()
+
+
 def enabled() -> bool:
+    from fi.alk import _mode
+
     if os.getenv("HARNESS_OBSERVABILITY", "").strip().lower() in _OFF:
         return False
-    return bool(os.getenv("FI_API_KEY") and os.getenv("FI_SECRET_KEY"))
+    mode = _mode.current()
+    if mode.telemetry in (_mode.Telemetry.OFF, _mode.Telemetry.OFFLINE):
+        return False
+    api_key, secret_key, _base_url = _credentials()
+    if not (api_key and secret_key):
+        return False
+    # Bare-CLI fallback to FI_* still obeys repo-.env opt-in blocking, while dedicated
+    # HARNESS_OBSERVABILITY_* credentials do not depend on HARNESS_PLATFORM_* presence.
+    if not (
+        os.getenv(_OBS_API_KEY, "").strip()
+        or os.getenv(_OBS_SECRET_KEY, "").strip()
+        or os.getenv(_OBS_URL, "").strip()
+    ) and _mode.reporting_blocked():
+        return False
+    return True
 
 
 def begin(
@@ -41,6 +131,8 @@ def begin(
     run_id: str,
     context: Mapping[str, Any] | None = None,
     secret_values: tuple[str, ...] = (),
+    *,
+    local: bool = False,
 ) -> None:
     """Open the job's session, once, as early as the job id is known."""
     global _provider, _tracer, _context
@@ -61,17 +153,23 @@ def begin(
         from fi_instrumentation.fi_types import ProjectType
         from fi_instrumentation.otel import BatchSpanProcessor
 
-        # `register` replaces SIGTERM, the platform's Stop that seals calls in flight: keep the handlers it had.
+        _api_key, _secret_key, base_url = _credentials()
+        _traces_endpoint(base_url)
+
+        # `register` replaces SIGTERM and reads ambient FI_* for its temporary default exporter:
+        # preserve signal handlers and isolate FI_* across the synchronous register() call.
         handlers = {one: signal.getsignal(one) for one in (signal.SIGTERM, signal.SIGINT)}
+        masked_fi = {name: os.environ.pop(name) for name in _LEGACY_FI_ENV if name in os.environ}
         try:
             _provider = register(
-                project_name=os.getenv("FI_HARNESS_PROJECT") or "hosted-harness",
+                project_name=_project_name(local=local),
                 project_type=ProjectType.OBSERVE,
                 # The platform binds the global provider to its own infrastructure tracing.
                 set_global_tracer_provider=False,
                 verbose=False,
             )
         finally:
+            os.environ.update(masked_fi)
             for one, handler in handlers.items():
                 # Off the main thread neither side can set a handler.
                 if handler is not None:
@@ -90,7 +188,7 @@ def begin(
         if organization:
             _session.enter_context(using_user(organization))
         _session.enter_context(using_metadata(dict(_context)))
-        _session.enter_context(using_tags(_tags()))
+        _session.enter_context(using_tags(_tags(local=local)))
     except Exception as error:
         # Untraced must mean nothing can still export. On fi 1.0.0 the provider's shutdown leaves
         # a SimpleSpanProcessor holding fi's HTTPSpanExporter posting, so every processor is
@@ -113,10 +211,14 @@ def begin(
 
 
 def _exporter() -> Any:
-    from fi_instrumentation.otel import HTTPSpanExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-    # Endpoint from FI_BASE_URL, headers from FI_API_KEY and FI_SECRET_KEY, as register() does.
-    return HTTPSpanExporter()
+    # Build OTLPSpanExporter directly so fi's HTTPSpanExporter cannot overwrite auth from ambient FI_*.
+    api_key, secret_key, base_url = _credentials()
+    return OTLPSpanExporter(
+        endpoint=_traces_endpoint(base_url),
+        headers={"X-Api-Key": api_key, "X-Secret-Key": secret_key},
+    )
 
 
 def _swap(provider: Any, processor: Any) -> None:
@@ -323,14 +425,14 @@ NON_SECRET_SETTINGS = frozenset(
         "ALK_JUDGE_MODE",
         "ALK_VERTEX_LOCATION",
         "ALK_VOICEMAIL_SCENARIOS",
-        "FI_BASE_URL",
-        "FI_HARNESS_PROJECT",
         "GOOGLE_CLOUD_LOCATION",
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_GENAI_USE_VERTEXAI",
         "HARNESS_BACKGROUND_NOISE_VOLUME",
         "HARNESS_CALLER_BARGE_IN_RATE",
         "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_URL",
         "LIVEKIT_URL",
         "SIMULATOR_LLM_FALLBACK_MODELS",
         "SIMULATOR_LLM_MODEL",
@@ -961,8 +1063,8 @@ def _end_stage() -> None:
         _stage_span = None
 
 
-def _tags() -> list[str]:
-    tags = ["hosted-harness"]
+def _tags(*, local: bool = False) -> list[str]:
+    tags = ["alk-local" if local else "hosted-harness"]
     for key in ("connector", "deployment"):
         value = str(_context.get(key) or "")
         if value:

@@ -2848,3 +2848,71 @@ def test_on_the_python310_branch_a_missing_toml_reader_is_named(tmp_path: Path, 
         generated_runtime._pyproject_document(path)
     with pytest.raises(GeneratedRuntimeError, match="Install tomli on Python 3.10"):
         generated_runtime._pyproject_scripts(path)
+
+
+def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_insensitively(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _shell(
+        monkeypatch,
+        {
+            "PATH": "/usr/bin",
+            "FI_API_KEY": "controller-fi-canary",
+            "FI_SECRET_KEY": "controller-fi-secret-canary",
+            "HARNESS_OBSERVABILITY_API_KEY": "platform-obs-canary",
+            "HARNESS_PLATFORM_API_KEY": "platform-api-canary",
+        },
+        "FI_API_KEY,FI_SECRET_KEY,FI_BASE_URL,HARNESS_OBSERVABILITY_API_KEY,"
+        "harness_observability_secret_key,HARNESS_PLATFORM_API_KEY,alk_injected",
+    )
+    monkeypatch.setenv("ALK_RUNTIME_VALUE_FI_API_KEY", "customer-fi-key")
+    monkeypatch.setenv("ALK_RUNTIME_VALUE_FI_SECRET_KEY", "customer-fi-secret")
+    monkeypatch.setenv("ALK_RUNTIME_VALUE_FI_BASE_URL", "https://customer-fi.example")
+
+    contract_names = provisioning._contract_runtime_configuration_names(None)
+    assert contract_names == ["FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY"]
+
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "agent": {
+                    "secret_refs": {
+                        "FI_API_KEY": {"manager": "platform-vault", "key": "k1"},
+                        "FI_SECRET_KEY": {"manager": "platform-vault", "key": "k2"},
+                        "HARNESS_OBSERVABILITY_URL": {"manager": "platform-vault", "key": "k3"},
+                        "harness_platform_secret_key": {"manager": "platform-vault", "key": "k4"},
+                        "alk_override": {"manager": "platform-vault", "key": "k5"},
+                    }
+                },
+                "metadata": {
+                    "environment_value_names": [
+                        "FI_BASE_URL",
+                        "harness_observability_project",
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    saved_names = provisioning._saved_runtime_configuration_names(tmp_path)
+    assert saved_names == ["FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY"]
+
+    calls = _record_compose(monkeypatch)
+    environment = _compose_environment(tmp_path, runtime_configuration_names=contract_names)
+    provisioning._run(environment, "config")
+    seen = _seen(calls[0])
+    assert seen["FI_API_KEY"] == "customer-fi-key"
+    assert seen["FI_SECRET_KEY"] == "customer-fi-secret"
+    assert seen["FI_BASE_URL"] == "https://customer-fi.example"
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in seen
+    assert "HARNESS_PLATFORM_API_KEY" not in seen
+
+    monkeypatch.delenv("ALK_RUNTIME_VALUE_FI_API_KEY")
+    monkeypatch.delenv("ALK_RUNTIME_VALUE_FI_SECRET_KEY")
+    monkeypatch.delenv("ALK_RUNTIME_VALUE_FI_BASE_URL")
+    calls.clear()
+    provisioning._run(environment, "config")
+    seen_without_customer = _seen(calls[0])
+    assert "FI_API_KEY" not in seen_without_customer
+    assert "FI_SECRET_KEY" not in seen_without_customer
+    assert "FI_BASE_URL" not in seen_without_customer
