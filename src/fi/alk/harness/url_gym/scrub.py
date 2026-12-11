@@ -671,36 +671,58 @@ class ScrubContext:
         # Short (< 8 char) generic route words (e.g. "admin") are skipped for inline substring
         # replacement so unrelated paths such as "/admin/panel" are never corrupted; non-generic
         # secrets of length >= MIN_SCAN_SECRET_LEN (e.g. "rhada77") are scrubbed inline everywhere.
-        self._secret_replacements: list[tuple[str, str]] = []
-        self._binary_secret_replacements: list[tuple[bytes, bytes]] = []
+        # Store needles and integer placeholder IDs in separate parallel lists so raw secrets
+        # never share a container with their replacement tokens.
+        raw_text_needles: list[str] = []
+        raw_text_token_nums: list[int] = []
+        raw_binary_needles: list[bytes] = []
+        raw_binary_token_nums: list[int] = []
         for secret in self._secret_values:
             if _is_generic_short_word(secret):
                 continue
-            already = _ALREADY_SCRUBBED_SECRET_RE.fullmatch(secret)
-            if already is not None:
-                token_num = int(already.group(1))
-            else:
-                token_num = len(self._secret_map) + 1
-                self._secret_map[secret] = f"alk_sim_secret_{token_num}"
-            placeholder = f"alk_sim_secret_{token_num}"
-            placeholder_bytes = f"alk_sim_secret_{token_num}".encode("ascii")
+            if _ALREADY_SCRUBBED_SECRET_RE.fullmatch(secret) is not None:
+                continue
+            token_num = len(self._secret_map) + 1
+            self._secret_map[secret] = f"alk_sim_secret_{token_num}"
             for form in _secret_encoded_forms(secret):
-                self._secret_replacements.append((form, placeholder))
-                self._binary_secret_replacements.append(
-                    (form.encode("utf-8"), placeholder_bytes)
-                )
+                raw_text_needles.append(form)
+                raw_text_token_nums.append(token_num)
+                raw_binary_needles.append(form.encode("utf-8"))
+                raw_binary_token_nums.append(token_num)
         # Longest first so encoded/longer forms match before shorter substrings.
-        self._secret_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
-        self._binary_secret_replacements.sort(
-            key=lambda pair: len(pair[0]), reverse=True
+        text_order = sorted(
+            range(len(raw_text_needles)),
+            key=lambda i: len(raw_text_needles[i]),
+            reverse=True,
         )
+        self._secret_needles: list[str] = [raw_text_needles[i] for i in text_order]
+        self._secret_token_nums: list[int] = [raw_text_token_nums[i] for i in text_order]
+        binary_order = sorted(
+            range(len(raw_binary_needles)),
+            key=lambda i: len(raw_binary_needles[i]),
+            reverse=True,
+        )
+        self._binary_secret_needles: list[bytes] = [
+            raw_binary_needles[i] for i in binary_order
+        ]
+        self._binary_secret_token_nums: list[int] = [
+            raw_binary_token_nums[i] for i in binary_order
+        ]
 
     @property
     def secret_values(self) -> tuple[str, ...]:
         return self._secret_values
 
-    def binary_secret_replacements(self) -> tuple[tuple[bytes, bytes], ...]:
-        return tuple(self._binary_secret_replacements)
+    def scrub_binary_secrets(self, data: bytes) -> bytes:
+        """Replace literal/encoded vault secrets inside binary payloads without touching unrelated bytes."""
+        if not self._binary_secret_needles or not data:
+            return data
+        out = data
+        for idx, needle in enumerate(self._binary_secret_needles):
+            if needle in out:
+                token_num = self._binary_secret_token_nums[idx]
+                out = out.replace(needle, f"alk_sim_secret_{token_num}".encode("ascii"))
+        return out
 
     def _secret_placeholder_unlocked(self, value: str) -> str:
         already = _ALREADY_SCRUBBED_SECRET_RE.fullmatch(value)
@@ -823,12 +845,13 @@ class ScrubContext:
             return self._jwt_placeholder_unlocked(token)
 
     def _replace_declared_secrets_unlocked(self, text: str) -> str:
-        if not self._secret_replacements or not text:
+        if not self._secret_needles or not text:
             return text
         out = text
-        for needle, placeholder in self._secret_replacements:
+        for idx, needle in enumerate(self._secret_needles):
             if needle in out:
-                out = out.replace(needle, placeholder)
+                token_num = self._secret_token_nums[idx]
+                out = out.replace(needle, f"alk_sim_secret_{token_num}")
         return out
 
     def _mask_non_url_key_shapes(
@@ -1343,14 +1366,7 @@ def scrub_body_bytes(
 
 def _scrub_binary_secrets(data: bytes, ctx: ScrubContext) -> bytes:
     """Replace literal/encoded vault secrets inside binary payloads without touching unrelated bytes."""
-    replacements = ctx.binary_secret_replacements()
-    if not replacements or not data:
-        return data
-    out = data
-    for needle, placeholder in replacements:
-        if needle in out:
-            out = out.replace(needle, placeholder)
-    return out
+    return ctx.scrub_binary_secrets(data)
 
 
 def _b64_alignment_needles(raw_bytes: bytes) -> list[bytes]:

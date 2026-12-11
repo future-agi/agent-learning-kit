@@ -136,7 +136,7 @@ _CAPTCHA_DETECT_JS = """(() => {
   return { detected: matched.length > 0, selectors: matched };
 })()"""
 
-_MFA_DETECT_JS = """(() => {
+_CHALLENGE_PROBE_JS = """(() => {
   const selectors = [
     'input[autocomplete="one-time-code"]',
     'input[name*="otp" i]',
@@ -1368,7 +1368,7 @@ class Explorer:
 
     def _detect_mfa_prompt(self, snap: Mapping[str, Any]) -> bool:
         try:
-            probe = self._session.evaluate(_MFA_DETECT_JS, internal=True)
+            probe = self._session.evaluate(_CHALLENGE_PROBE_JS, internal=True)
         except Exception as exc:  # noqa: BLE001
             logger.debug("MFA probe skipped: %s", exc)
             probe = None

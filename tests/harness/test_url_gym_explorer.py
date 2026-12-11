@@ -15,6 +15,7 @@ import time
 import urllib.request
 import zlib
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1807,10 +1808,24 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
             session.close()
 
         # 2. All 3 failure codes in real Chromium.
-        failure_cases: list[tuple[str, dict[str, Any] | None, CaptureFailureCode]] = [
-            (f"http://fixture.example.com:{port}/bot-wall", None, CaptureFailureCode.BOT_WALL),
-            (f"http://fixture.example.com:{port}/basic-auth", None, CaptureFailureCode.UNSUPPORTED_AUTH),
-            (
+        @dataclass(frozen=True)
+        class _ExplorerFailureCase:
+            url: str
+            cred: dict[str, Any] | None
+            expected_code: CaptureFailureCode
+
+        failure_cases: list[_ExplorerFailureCase] = [
+            _ExplorerFailureCase(
+                f"http://fixture.example.com:{port}/bot-wall",
+                None,
+                CaptureFailureCode.BOT_WALL,
+            ),
+            _ExplorerFailureCase(
+                f"http://fixture.example.com:{port}/basic-auth",
+                None,
+                CaptureFailureCode.UNSUPPORTED_AUTH,
+            ),
+            _ExplorerFailureCase(
                 f"http://fixture.example.com:{port}/",
                 {
                     "username": "alice@acme.com",
@@ -1819,7 +1834,7 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
                 },
                 CaptureFailureCode.MFA_REQUIRED,
             ),
-            (
+            _ExplorerFailureCase(
                 f"http://fixture.example.com:{port}/",
                 {
                     "username": "alice@acme.com",
@@ -1828,7 +1843,7 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
                 },
                 CaptureFailureCode.UNSUPPORTED_AUTH,
             ),
-            (
+            _ExplorerFailureCase(
                 f"http://fixture.example.com:{port}/",
                 {
                     "username": "alice@acme.com",
@@ -1838,7 +1853,7 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
                 CaptureFailureCode.UNSUPPORTED_AUTH,
             ),
         ]
-        for idx, (url, cred, expected_code) in enumerate(failure_cases):
+        for idx, case in enumerate(failure_cases):
             s = BrowserSession(
                 tmp_path / f"sess-fail-{idx}",
                 transport_factory=lambda: CdpWebSocketTransport(ws_url),
@@ -1849,15 +1864,15 @@ def test_explorer_real_chromium_remote_cdp_end_to_end(tmp_path: Path) -> None:
                     s,
                     tmp_path / f"bp-fail-{idx}",
                     budget=ExplorerBudget(per_host_rps=50.0),
-                    auth_credential=cred,
+                    auth_credential=case.cred,
                     robots_fetcher=_local_robots,
                     reload_delay_seconds=0.0,
                     nav_wait_seconds=0.25,
                     check_dns=False,
                 )
                 with pytest.raises(CaptureFailureError) as exc_info:
-                    exp.explore(url)
-                assert exc_info.value.code == expected_code
+                    exp.explore(case.url)
+                assert exc_info.value.code == case.expected_code
             finally:
                 s.close()
     finally:
