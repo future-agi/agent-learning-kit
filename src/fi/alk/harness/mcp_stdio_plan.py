@@ -411,6 +411,7 @@ class ProcessStdioPlanResult:
 
 
 def is_python_language(language: str) -> bool:
+    """Whether `language` names a Python agent (or is unset, which defaults to Python)."""
     return str(language or "python").strip().lower() in {"", "python", "py"}
 
 
@@ -484,6 +485,8 @@ def rewrite_config(
     rewritten = dict(servers)
     for name, entry in servers.items():
         if not is_stdio(entry):
+            continue
+        if name not in plan_servers and name not in passthrough_set:
             continue
         tools_value = (
             "*"

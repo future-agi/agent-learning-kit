@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,39 @@ class _Endpoint:
         await self._manager.handle_request(scope, receive, send)
 
 
+def _public_tool_error(error: str) -> str:
+    """Strip sibling tool inventories from binding errors so MCP callers never learn other tool names."""
+    for marker in ("; this environment has ", "; this agent has "):
+        if marker in error:
+            return error.split(marker, 1)[0]
+    return error
+
+
+def _configure_source_paths(here: Path) -> None:
+    """Add bundle source directories to `sys.path` so compiled handlers (`from agent import ...`) load."""
+    bundle_root = (
+        here.parent.parent
+        if here.name == "tool-server" and here.parent.name == "generated"
+        else here
+    ).resolve()
+    candidates: list[Path] = []
+    raw_dirs = os.environ.get("ALK_WORLD_MCP_SOURCE_DIRS", "")
+    for entry in raw_dirs.split(":"):
+        rel = entry.strip()
+        if not rel:
+            continue
+        candidate = (bundle_root / rel).resolve()
+        if candidate.is_relative_to(bundle_root):
+            candidates.append(candidate)
+            candidates.append(candidate / "src")
+    candidates.extend([bundle_root, bundle_root / "src"])
+    for path in reversed(candidates):
+        if path.is_dir():
+            text = str(path)
+            if text not in sys.path:
+                sys.path.insert(0, text)
+
+
 def build_app(world: WorldTools) -> Starlette:
     server: Server[Any, Any] = Server("world")
 
@@ -67,11 +101,12 @@ def build_app(world: WorldTools) -> Starlette:
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         outcome = await anyio.to_thread.run_sync(lambda: world.call(name, arguments))
         ok = outcome.status == "ok"
+        error_text = "" if ok else _public_tool_error(outcome.error or outcome.status)
         return types.CallToolResult(
             content=[
                 types.TextContent(
                     type="text",
-                    text=outcome.content if ok else (outcome.error or outcome.status),
+                    text=outcome.content if ok else error_text,
                 )
             ],
             isError=not ok,
@@ -108,6 +143,7 @@ def main() -> None:
     from fi.alk.harness.releases import load_agent_binding, load_servers, load_tools
 
     here = Path.cwd()
+    _configure_source_paths(here)
     binding_file = here / BINDING_FILE
     database_url = os.environ.get("DATABASE_URL", "")
     world = WorldTools(

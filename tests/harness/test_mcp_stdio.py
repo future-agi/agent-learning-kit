@@ -1145,6 +1145,10 @@ def test_stdio_mcp_standin_and_runtime_validation(
             ),
             encoding="utf-8",
         )
+        (authoring / "handlers").mkdir(exist_ok=True)
+        (authoring / "handlers" / "verify_caller.py").write_text(
+            "def handle(args, db): return {'ok': True}\n", encoding="utf-8"
+        )
         job = HarnessJob(
             job_id="j",
             run_id="r",
@@ -1607,6 +1611,10 @@ def test_validate_once_passes_runtime_validation_to_provider_and_leaves_bundle_c
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "handlers").mkdir()
+    (authoring / "handlers" / "verify_caller.py").write_text(
+        "def handle(args, db): return {'ok': True}\n", encoding="utf-8"
+    )
     (authoring / "contract.json").write_text(
         json.dumps(
             {
@@ -1698,6 +1706,10 @@ def test_user_built_bundle_rewrites_npx_stdio_server_and_reaches_world(
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "handlers").mkdir()
+    (authoring / "handlers" / "verify_caller.py").write_text(
+        "def handle(args, db): return {'ok': True}\n", encoding="utf-8"
+    )
     (authoring / "contract.json").write_text(
         json.dumps(
             {
@@ -1819,6 +1831,10 @@ def _spawn_world_two_source_processes(
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "handlers").mkdir()
+    (authoring / "handlers" / "verify_caller.py").write_text(
+        "def handle(args, db): return {'ok': True}\n", encoding="utf-8"
+    )
     (authoring / "contract.json").write_text(
         json.dumps(
             {
@@ -1965,3 +1981,233 @@ def test_spawn_world_runtime_validation_stubs_only_control_service(
         (spawned_cmds["helper"]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
     )
     assert helper_cfg["mcpServers"]["slack"]["command"] == "npx"
+
+
+# --- Group B (B5 + B2): language/browser-only gates, local-script preservation, handler imports, no leaks -----
+
+
+def test_plan_process_stdio_servers_skips_non_python_and_browser_only(tmp_path: Path) -> None:
+    from fi.alk.harness.mcp_stdio_plan import plan_process_stdio_servers
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"bank": {"command": "python", "args": ["server.py"]}}}),
+        encoding="utf-8",
+    )
+    assert plan_process_stdio_servers(tmp_path, ["node", "index.js"], language="node").plan is None
+    assert (
+        plan_process_stdio_servers(
+            tmp_path, ["python", "agent.py"], language="python", browser_only=True
+        ).plan
+        is None
+    )
+    assert plan_process_stdio_servers(tmp_path, ["python", "agent.py"], language="python").plan is not None
+
+
+def _plan_with_control(command: list[str], *, name: str = "agent"):
+    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    proc = SourceProcess(
+        name=name,
+        working_directory=".",
+        source_origin="repository",
+        run_command=command,
+        environment={},
+        user=ProcessUser.SVC_AGENT,
+        depends_on=[],
+    )
+    return EnvironmentPlanV2(
+        packaging="native",
+        control_service=name,
+        processes=(proc,),
+        capabilities={},
+        readiness=(),
+    )
+
+
+def test_with_stdio_mcp_skips_node_and_browser_only_agents(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-slack"]}}}),
+        encoding="utf-8",
+    )
+    contract = {
+        "tools": [{"name": "verify_caller", "description": "verify", "args": []}],
+        "tool_entrypoints": [
+            {"tool": "verify_caller", "mode": "import", "module": "agent", "callable": "verify_caller"}
+        ],
+    }
+    node_plan = with_stdio_mcp(_plan_with_control(["node", "index.js"]), tmp_path, contract, language="node")
+    assert all(p.name != "world-mcp" for p in node_plan.processes)
+    assert STDIO_PLAN_ENV not in node_plan.processes[0].environment
+
+    browser_plan = with_stdio_mcp(
+        _plan_with_control(["python", "agent.py"]),
+        tmp_path,
+        {"environment_needs": ["browser"], "tools": [], "tool_entrypoints": []},
+        language="python",
+    )
+    assert all(p.name != "world-mcp" for p in browser_plan.processes)
+    assert STDIO_PLAN_ENV not in browser_plan.processes[0].environment
+
+
+def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_tools(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bank": {"command": "python", "args": ["bank.py"]},
+                    "local": {"command": "python", "args": ["local_helper.py"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Empty world: neither server is swapped.
+    empty_plan = with_stdio_mcp(
+        _plan_with_control(["python", "agent.py"]),
+        tmp_path,
+        {"tools": [], "tool_entrypoints": []},
+    )
+    assert all(p.name != "world-mcp" for p in empty_plan.processes)
+    assert STDIO_PLAN_ENV not in empty_plan.processes[0].environment
+
+    # Partial world: `bank` exposes `mcp__bank__a` and `mcp__bank__b`, world only serves `mcp__bank__a`.
+    partial_plan = with_stdio_mcp(
+        _plan_with_control(["python", "agent.py"]),
+        tmp_path,
+        {
+            "tools": [{"name": "mcp__bank__a"}, {"name": "mcp__bank__b"}],
+            "tool_entrypoints": [
+                {"tool": "mcp__bank__a", "mode": "import", "module": "agent", "callable": "a"}
+            ],
+        },
+    )
+    assert all(p.name != "world-mcp" for p in partial_plan.processes)
+
+    # Full coverage for `bank`, none for `local`: only `bank` is in STDIO_PLAN_ENV, `local` stays untouched.
+    mixed_plan = with_stdio_mcp(
+        _plan_with_control(["python", "agent.py"]),
+        tmp_path,
+        {
+            "tools": [{"name": "mcp__bank__a"}],
+            "tool_entrypoints": [
+                {"tool": "mcp__bank__a", "mode": "import", "module": "agent", "callable": "a"}
+            ],
+        },
+    )
+    assert any(p.name == "world-mcp" for p in mixed_plan.processes)
+    control = next(p for p in mixed_plan.processes if p.name == "agent")
+    planned = json.loads(control.environment[STDIO_PLAN_ENV])
+    assert list(planned["servers"]) == ["bank"]
+    rewritten = rewrite_config(
+        json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8")),
+        planned["servers"],
+        interpreter=sys.executable,
+        stand_in=str(STAND_IN),
+        world_url="http://127.0.0.1:8090",
+    )
+    assert rewritten["mcpServers"]["bank"]["args"][1].endswith("world_mcp_stdio.py")
+    assert rewritten["mcpServers"]["local"] == {"command": "python", "args": ["local_helper.py"]}
+
+
+def test_world_mcp_imports_construct_handler_from_tool_server_dir_and_never_leaks_tool_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.testclient import TestClient
+
+    from fi.alk.harness.releases import ToolDefinition
+    from fi.alk.harness.world_mcp import _configure_source_paths, build_app
+    from fi.alk.harness.world_tools import WorldTools, load_handlers
+
+    (tmp_path / "agent.py").write_text(
+        "class BankTool:\n"
+        "    def ping(self, x: str) -> dict:\n"
+        "        return {'pong': x}\n",
+        encoding="utf-8",
+    )
+    tool_server = tmp_path / "generated" / "tool-server"
+    handlers = tool_server / "handlers"
+    handlers.mkdir(parents=True)
+    (handlers / "ping.py").write_text(
+        "from agent import BankTool\n"
+        "def handle(args, db):\n"
+        "    return BankTool().ping(args['x'])\n",
+        encoding="utf-8",
+    )
+    tools_payload = [
+        {
+            "name": "ping",
+            "description": "ping",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+            "mutates_state": False,
+        }
+    ]
+    (tool_server / "tools.json").write_text(json.dumps(tools_payload), encoding="utf-8")
+
+    monkeypatch.setenv("ALK_WORLD_MCP_SOURCE_DIRS", ".")
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != str(tmp_path)])
+    _configure_source_paths(tool_server)
+
+    world_tools = WorldTools(
+        load_handlers(tool_server / "tools.json", handlers),
+        [ToolDefinition(**t) for t in tools_payload],
+        "",
+    )
+    app = build_app(world_tools)
+
+    with TestClient(app) as client:
+        init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            },
+            headers={"accept": "application/json, text/event-stream"},
+        )
+        assert init.status_code == 200
+        listed = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers={"accept": "application/json, text/event-stream"},
+        )
+        assert [t["name"] for t in listed.json()["result"]["tools"]] == ["ping"]
+
+        ok = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "ping", "arguments": {"x": "hi"}},
+            },
+            headers={"accept": "application/json, text/event-stream"},
+        )
+        assert ok.json()["result"]["isError"] is False
+        assert "pong" in ok.json()["result"]["content"][0]["text"]
+
+        missing = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "secret_other", "arguments": {}},
+            },
+            headers={"accept": "application/json, text/event-stream"},
+        )
+        err_text = missing.json()["result"]["content"][0]["text"]
+        assert missing.json()["result"]["isError"] is True
+        assert "this environment has" not in err_text
+        assert "ping" not in err_text
