@@ -33,6 +33,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
   (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
   `process.env.KEY`.
+- Agent scan and framework detection (`fi.alk.harness.scan_walk`, `fi.alk.harness.framework_detection`):
+  JavaScript and TypeScript agents built with `@openai/agents`, `@langchain/langgraph`, the Claude Agent SDK,
+  the Vercel AI SDK (only with `tools`, `maxSteps`, `stopWhen` or an SDK agent class) and other listed SDKs are
+  now found as entry points, and zod schemas parsed against `process.env` or built with `createEnv` are read as
+  settings. Pydantic `BaseSettings` fields (v2 aliases, v1 `Field(env=...)`, an inherited `env_prefix`) are read
+  as settings, `browser_use` and `mcp_agent` are named, and settings read by config modules an entry imports are
+  listed. A local `agents` package shadows `openai-agents` only when it holds the imported submodule or name, a
+  `workflows` import counts as LlamaIndex only when the repo declares or imports LlamaIndex, and a
+  `package.json` moves only a script agent's folder. Each model client the code builds still requires its own key.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.
