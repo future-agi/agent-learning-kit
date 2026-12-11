@@ -945,7 +945,7 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": tiny_grid})).get("is_error")
 
     deal_refusal = asyncio.run(handlers["submit_scenario"](_case_payload(0, "none")))
-    assert deal_refusal.get("is_error") and "written in deals" in deal_refusal["content"][0]["text"]
+    assert deal_refusal.get("is_error") and "written in deals" not in deal_refusal["content"][0]["text"]
 
     # Control without rounds: plain_var still hits record-share / actor / cell / crowded gates.
     no_deal_server, _ = scenario_tools(

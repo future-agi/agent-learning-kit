@@ -1090,6 +1090,7 @@ def test_invented_record_id_gate_allows_undeclared_effect_write_tool(tmp_path, m
     monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
     contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
     contract.tool_entrypoints = [
+        {"tool": "start_return", "method": "POST", "effect": "write", "endpoint": "/returns"},
         {"tool": "cancel_order", "method": "POST", "effect": "", "endpoint": "/orders/cancel"},
     ]
     server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=40, can_grow=True)
@@ -1170,3 +1171,17 @@ def test_dealing_threshold_and_native_runtime_single_session(tmp_path, monkeypat
         assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
         explicit = asyncio.run(handlers["suite_progress"]({"deal": True}))
         assert explicit.get("is_error") and "no readable record ids" in _text(explicit)
+
+
+def test_suite_progress_hides_deal_tip_when_variations_enabled(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, ["ORD-101", "ORD-102"])
+    server, _ = scenario_tools(contract, tmp_path, tmp_path, wanted=20, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+
+    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": _grid()})).get("is_error")
+    assert "Tip: deal from 10" in _text(asyncio.run(handlers["suite_progress"]({})))
+
+    assert not asyncio.run(handlers["aim_for"]({"count": 20, "axes": _grid(), "variations": True})).get("is_error")
+    assert "Tip: deal from 10" not in _text(asyncio.run(handlers["suite_progress"]({})))

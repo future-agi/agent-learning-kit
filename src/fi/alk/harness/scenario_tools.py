@@ -6665,7 +6665,12 @@ def scenario_tools(
                 + "\n\n"
                 + "\n\n".join(briefs)
             )
-        if not dealing and cap() - len(kept) > deal_above() and world_records:
+        if (
+            not dealing
+            and not target.get("variations")
+            and cap() - len(kept) > deal_above()
+            and world_records
+        ):
             lines.append(
                 f"Tip: deal from {deal_above() + 1} scenarios with suite_progress(deal=true) for speed."
             )
