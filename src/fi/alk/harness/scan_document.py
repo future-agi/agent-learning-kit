@@ -22,12 +22,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .scan_walk import (
-    ENV_NAMES_KEPT as ENV_NAMES_KEPT,
+    _GOOGLE_KEYS,
+    _VERTEX_FLAGS,
     _kept_by_rank,
     _read_rank,
     fits_path_rule,
     sanitize_required_env_names,
 )
+from .scan_walk import ENV_NAMES_KEPT as ENV_NAMES_KEPT
 
 if TYPE_CHECKING:
     from .job import HarnessJob
@@ -84,7 +86,22 @@ _AGENT_KEYS = (
     "env_names",
     "estimates",
 )
-_OPTIONAL_AGENT_KEYS = ("required_env_names",)
+_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices")
+MODEL_PROVIDER_KEYS = frozenset(
+    {
+        "AGENTCC_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "CO_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+        "OPENAI_API_KEY",
+    }
+)
+_KEYLESS_GOOGLE = _VERTEX_FLAGS | {"GOOGLE_APPLICATION_CREDENTIALS"}
+MAX_ENV_CHOICES = 8
 _FRAMEWORK_KEYS = ("name", "version", "label")
 _ESTIMATE_KEYS = ("tools", "prompt_files")
 _ERROR_KEYS = ("code", "message")
@@ -377,6 +394,13 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
     )
     kept_env = set(merged_env)
     required = tuple(name for name in required if name in kept_env)
+    model_keys = _model_keys_read(candidate, kept_env)
+    choices: list[list[str]] = []
+    if model_keys and not set(model_keys) & set(required):
+        if len(model_keys) == 1:
+            required = (*required, *model_keys)
+        else:
+            choices.append(list(model_keys))
     return {
         "name": name,
         "subfolder": candidate.subfolder,
@@ -386,8 +410,21 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "evidence": _evidence(row, shares),
         "env_names": merged_env,
         "required_env_names": list(required),
+        **({"required_env_choices": choices} if choices else {}),
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
     }
+
+
+def _model_keys_read(candidate: Candidate, kept_env: set[str]) -> tuple[str, ...]:
+    code_reads = {name for name, kind, _, line in candidate.env_reads if line > 0 or kind == "required"}
+    read = {
+        name
+        for name in (*candidate.required_env, *candidate.unclear_env, *code_reads)
+        if name in MODEL_PROVIDER_KEYS and name in kept_env
+    }
+    if _KEYLESS_GOOGLE & set(candidate.env_names):
+        read -= _GOOGLE_KEYS
+    return tuple(sorted(read))
 
 
 def _document(
@@ -639,6 +676,8 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             and any(name not in env_names for name in required)
         ):
             problems.append(f"{where}.required_env_names.not_in_env_names")
+    if "required_env_choices" in agent:
+        problems += _choices_problems(agent, where)
     if "estimates" in agent:
         estimates = agent["estimates"]
         problems += _keys_problems(estimates, f"{where}.estimates", _ESTIMATE_KEYS)
@@ -646,6 +685,29 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             for key in _ESTIMATE_KEYS:
                 if key in estimates:
                     problems += _count_problems(estimates[key], f"{where}.estimates.{key}")
+    return problems
+
+
+def _choices_problems(agent: dict[str, Any], where: str) -> list[str]:
+    choices = agent["required_env_choices"]
+    where = f"{where}.required_env_choices"
+    if not isinstance(choices, list):
+        return [f"{where}.not_a_list"]
+    problems = [f"{where}.too_many"] if len(choices) > MAX_ENV_CHOICES else []
+    env_names = agent.get("env_names")
+    required = agent.get("required_env_names") or []
+    for index, choice in enumerate(choices):
+        at = f"{where}[{index}]"
+        found = _texts_problems(choice, at, most=20, longest=128, pattern=_ENV_NAME_PATTERN)
+        if not found and len(choice) < 2:
+            found.append(f"{at}.too_few")
+        if not found and isinstance(env_names, list) and any(
+            name not in env_names for name in choice
+        ):
+            found.append(f"{at}.not_in_env_names")
+        if not found and isinstance(required, list) and set(choice) & set(required):
+            found.append(f"{at}.also_required")
+        problems += found
     return problems
 
 

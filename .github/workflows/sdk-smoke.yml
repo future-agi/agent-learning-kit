@@ -88,6 +88,12 @@ jobs:
           python -m pytest -q -rs tests/harness/test_langgraph_reference.py \
             -k pinned_libraries | tee pytest.out
           ! grep -q "skipped" pytest.out
+      - name: Declared LangGraph runtime context
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_langgraph_http_adapter.py \
+            -k context | tee pytest.out
+          ! grep -q "skipped" pytest.out
 
   tool-trace-other-pythons:
     # The tool tracer's own subprocesses on another Python, which reads frames differently from

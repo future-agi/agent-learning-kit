@@ -965,6 +965,10 @@ def _is_reserved_env(name: str) -> bool:
     )
 
 
+def _empty_default(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value in ("", None)
+
+
 def _keep_read(
     reads: dict[str, tuple[EnvKind, int]], name: str, kind: EnvKind, line: int
 ) -> None:
@@ -1978,7 +1982,8 @@ class _EnvReads:
         if getenv or (
             isinstance(func, ast.Attribute) and func.attr == "get" and self._aliased(func.value)
         ):
-            default = len(node.args) > 1 or any(kw.arg == "default" for kw in node.keywords)
+            given = node.args[1:2] or [kw.value for kw in node.keywords if kw.arg == "default"]
+            default = any(not _empty_default(value) for value in given)
             direct = _dotted(func) == "os.getenv" or (
                 isinstance(func, ast.Attribute) and _dotted(func.value) == "os.environ"
             )

@@ -1,0 +1,100 @@
+{
+  "name": "v10_s01_eligible_student_gets_last_seat",
+  "scenario_key": "v10-s01-eligible-student-gets-last-seat",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "Ava meets DATA201's prerequisites and DATA201-A has one seat left with no conflict",
+  "tests": "enrolls Ava once in DATA201-A; the seat count rises by one",
+  "instruction": "You want to take Data Analysis (DATA201) next spring, in section DATA201-A on Monday, Wednesday and Friday mornings. Confirm when the assistant reads it back.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "keywords": [
+    "enroll",
+    "enroll_last_seat"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Clear and concise",
+    "initial_message": "Enroll me in DATA201-A if I meet the prerequisites and there's a seat.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "DATA201-A"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1001",
+        "date_of_birth": "2005-03-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1001",
+        "section_id": "DATA201-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1001",
+        "section_id": "DATA201-A",
+        "request_key": "enr-s-1001-data201-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "enroll_last_seat",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1723,8 +1723,13 @@ def _repair_progress(event: Event) -> None:
         print("runtime repair: patch accepted", flush=True)
     elif event.kind == DONE:
         outcome = event.detail.get("outcome")
+        # A successful authoring session is not proof that its patch fixes the runtime.
+        # The caller still has to apply the patch and revalidate the agent.
+        if outcome == "success":
+            print("runtime repair: attempt completed; validation still required", flush=True)
+            return
         print(
-            f"runtime repair: {outcome if outcome in {'success', 'failed', 'cancelled'} else 'done'}",
+            f"runtime repair: {outcome if outcome in {'failed', 'cancelled'} else 'done'}",
             flush=True,
         )
 

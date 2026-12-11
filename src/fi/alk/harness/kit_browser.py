@@ -57,6 +57,7 @@ from .adopted_browser_shim import (
     AdoptedBrowserShim,
     shim_enabled_by_env,
 )
+from .browser_environment import DeterminismConfig
 from .egress_proxy import (
     _CLIENT_SECONDS,
     _PIECE,
@@ -68,7 +69,11 @@ from .egress_proxy import (
     entry_admits,
     is_forbidden_ip,
 )
-from .releases import SITE_KEY_HEADER, ReleaseError, validate_site_host
+from .releases import (
+    ORIGINAL_HOST_HEADER,
+    ORIGINAL_SCHEME_HEADER,
+    SITE_KEY_HEADER,
+)
 from .site_tls import SiteTls
 from .world_door import ActionLog
 
@@ -701,44 +706,6 @@ def _housekeeping(host: str) -> bool:
     return name == HOUSEKEEPING_HOST or name.endswith("." + HOUSEKEEPING_HOST)
 
 
-def _validate_routes(
-    routes: Mapping[str, tuple[int, str]] | None,
-) -> dict[str, tuple[int, str]]:
-    """Validate simulated-site proxy routes: reserved-TLD host -> (loopback port, ASCII site key)."""
-    if not routes:
-        return {}
-    validated: dict[str, tuple[int, str]] = {}
-    for raw_host, target in routes.items():
-        try:
-            host = validate_site_host(raw_host)
-        except ReleaseError as exc:
-            raise ValueError(str(exc)) from exc
-        if not isinstance(target, tuple) or len(target) != 2:
-            raise ValueError(
-                f"simulated site route for {host!r} must be a (port, site_key) tuple"
-            )
-        port, site_key = target
-        if (
-            not isinstance(port, int)
-            or isinstance(port, bool)
-            or not 1 <= port <= 65535
-        ):
-            raise ValueError(
-                f"simulated site route for {host!r} has invalid port {port!r}"
-            )
-        if (
-            not isinstance(site_key, str)
-            or not site_key
-            or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in site_key)
-        ):
-            raise ValueError(f"simulated site route for {host!r} has invalid site key")
-        existing = validated.get(host)
-        if existing is not None and existing != (port, site_key):
-            raise ValueError(f"conflicting simulated site routes for {host!r}")
-        validated[host] = (port, site_key)
-    return validated
-
-
 def _leads_back(address: str) -> bool:
     """True for any loopback, private/RFC1918, CGNAT, link-local/IMDS, unspecified, or IPv4-mapped IPv6 address."""
     return is_forbidden_ip(address, allow_loopback=False)
@@ -766,6 +733,7 @@ class BrowserProxy(EgressProxy):
         host_overrides: Mapping[str, str] | None = None,
         host_aliases: Mapping[str, str] | str | None = None,
         read_only_writes: bool = False,
+        fetch_guard_active: bool = False,
         allow_local_world_ports: Iterable[int] | None = None,
         agent_uid: int | None = None,
         harness_uid: int | None = None,
@@ -776,8 +744,6 @@ class BrowserProxy(EgressProxy):
         connect: Callable[[str, int], socket.socket] | None = None,
         resolve: Callable[[str], list[str]] = _resolve,
     ) -> None:
-        self._routes_lock = threading.RLock()
-        self._routes: dict[str, tuple[int, str]] = _validate_routes(routes)
         self._local_world_ports: frozenset[int] = frozenset(
             int(p)
             for p in (allow_local_world_ports or ())
@@ -798,25 +764,14 @@ class BrowserProxy(EgressProxy):
         super().__init__(
             sites,
             log,
+            routes=routes,
             host_overrides=host_overrides,
             host_aliases=host_aliases,
             read_only_writes=read_only_writes,
+            fetch_guard_active=fetch_guard_active,
             resolve=resolve,
             site_tls=site_tls,
         )
-
-    def set_routes(
-        self,
-        routes: Mapping[str, tuple[int, str]] | None,
-        *,
-        host_aliases: Mapping[str, str] | str | None = None,
-    ) -> None:
-        """Atomically validate and replace simulated-site routes (and optional host aliases)."""
-        validated = _validate_routes(routes)
-        with self._routes_lock:
-            self._routes = validated
-        if host_aliases is not None:
-            self.set_host_aliases(host_aliases)
 
     def _route_for(self, host: str) -> tuple[int, str] | None:
         normalized = _normalize_host(host)
@@ -883,8 +838,9 @@ class BrowserProxy(EgressProxy):
         return self.allows(host)
 
     def stripped_request_headers(self) -> tuple[str, ...]:
-        # Strip any client-supplied site key on every host so it can never spoof or leak externally.
-        return (SITE_KEY_HEADER,)
+        # Strip any client-supplied site key or original-origin headers on every host
+        # so they can never spoof or leak externally.
+        return (SITE_KEY_HEADER, ORIGINAL_HOST_HEADER, ORIGINAL_SCHEME_HEADER)
 
     def request_headers(self, host: str) -> dict[str, str]:
         route = self._route_for(host)
@@ -1213,6 +1169,120 @@ class _BrowserStateTracker:
             )
 
 
+def _start_playwright_mcp_sidecar(
+    directory: Path,
+    cdp_url: str,
+    *,
+    tmp_dir: Path | None = None,
+) -> tuple[subprocess.Popen[Any], str, str] | None:
+    """Start a local ``@playwright/mcp`` sidecar pointed at ``cdp_url``.
+
+    Returns ``(proc, mcp_url, target_cdp_url)`` once the sidecar binds its loopback port, or
+    ``None`` when disabled, unavailable, or unable to start.
+    """
+    if not _playwright_mcp_enabled_by_env():
+        return None
+    cmd = _resolve_playwright_mcp_command()
+    if not cmd:
+        return None
+    port = _pick_playwright_mcp_port()
+    target_cdp_url = cdp_url
+    argv = [
+        *cmd,
+        "--port",
+        str(port),
+        "--host",
+        "127.0.0.1",
+        "--cdp-endpoint",
+        target_cdp_url,
+    ]
+    sidecar_home = directory / "playwright-mcp-home"
+    try:
+        sidecar_home.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    sidecar_tmp = tmp_dir if tmp_dir is not None else sidecar_home
+    sidecar_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(sidecar_home),
+        "TMPDIR": str(sidecar_tmp),
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+        PLAYWRIGHT_MCP_OWNER_PID_ENV: str(os.getpid()),
+    }
+    log_path = directory / "playwright-mcp.log"
+    preexec_fn = _linux_pdeathsig_preexec()
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT,
+        "env": sidecar_env,
+        "start_new_session": True,
+    }
+    if preexec_fn is not None:
+        popen_kwargs["preexec_fn"] = preexec_fn
+    proc: subprocess.Popen[Any] | None = None
+    try:
+        with open(log_path, "wb") as log_fh:
+            popen_kwargs["stdout"] = log_fh
+            proc = _SIDECAR_SPAWNER.call(lambda: subprocess.Popen(argv, **popen_kwargs))
+    except OSError as exc:
+        logger.warning(
+            "browser: playwright-mcp sidecar could not be started (%s): %s",
+            argv[0],
+            exc,
+        )
+        return None
+
+    deadline = time.monotonic() + _PLAYWRIGHT_MCP_START_SECONDS
+    bound = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                bound = True
+                break
+        except OSError:
+            time.sleep(0.05)
+
+    if bound and proc.poll() is None:
+        return proc, f"http://127.0.0.1:{port}/mcp", target_cdp_url
+
+    logger.warning(
+        "browser: playwright-mcp sidecar did not bind 127.0.0.1:%s (exit=%s); continuing without it",
+        port,
+        proc.poll(),
+    )
+    _terminate_sidecar_process(proc)
+    return None
+
+
+def _cdp_environment(
+    cdp_proxy: Any,
+    first_page: str | None = None,
+    mcp_url: str | None = None,
+    *,
+    downloads_dir: Path | str | None = None,
+    adopted_shim: Any | None = None,
+) -> dict[str, str]:
+    """Build the agent environment exposing an authenticated loopback ``CdpProxy``."""
+    cdp_url = cdp_proxy.authed_http_url
+    env: dict[str, str] = {
+        BROWSER_CDP_URL_ENV: cdp_url,
+        "BROWSER_USE_CDP_URL": cdp_url,
+        "CDP_URL": cdp_url,
+    }
+    if downloads_dir is not None:
+        env["ALK_BROWSER_DOWNLOADS"] = str(downloads_dir)
+    if first_page:
+        env["BROWSER_FIRST_PAGE"] = first_page
+    if mcp_url:
+        env[PLAYWRIGHT_MCP_URL_ENV] = mcp_url
+    if adopted_shim is not None:
+        env.update(adopted_shim.environment())
+    return env
+
+
 class KitBrowser:
     """One world's browser, its ``BrowserProxy`` and its authenticated ``CdpProxy`` over
     ``--remote-debugging-pipe``. ``start`` runs a new browser on an empty profile; ``ALK_BROWSER_CDP_URL``
@@ -1232,6 +1302,7 @@ class KitBrowser:
         host_overrides: Mapping[str, str] | None = None,
         host_aliases: Mapping[str, str] | str | None = None,
         read_only_writes: bool = False,
+        fetch_guard_active: bool = False,
         allow_local_world_ports: Iterable[int] | None = None,
         width: int = 1280,
         height: int = 800,
@@ -1245,6 +1316,7 @@ class KitBrowser:
         enable_adopted_shim: bool | None = None,
         site_tls: SiteTls | None = None,
         listener_uid: Callable[[int], int | None] | None = _DEFAULT_LISTENER_UID,
+        determinism: DeterminismConfig | None = None,
     ) -> None:
         from .browser_door import CdpProxy
 
@@ -1258,6 +1330,9 @@ class KitBrowser:
         self._first_page = first_page
         self._uid = uid
         self._gid = gid
+        self._determinism: DeterminismConfig | None = determinism
+        self._live_web_policy: Any = None
+        self._fetch_guard_active: bool = bool(fetch_guard_active)
         self._site_tls: SiteTls = site_tls if site_tls is not None else SiteTls.create()
         self._tracker = _BrowserStateTracker(state_path)
         self.cdp_proxy = CdpProxy(
@@ -1275,6 +1350,7 @@ class KitBrowser:
                 host_overrides=self._host_overrides,
                 host_aliases=host_aliases,
                 read_only_writes=read_only_writes,
+                fetch_guard_active=self._fetch_guard_active,
                 allow_local_world_ports=allow_local_world_ports,
                 agent_uid=uid,
                 listener_uid=listener_uid,
@@ -1316,6 +1392,41 @@ class KitBrowser:
     @property
     def browser_session(self) -> Any:
         return self._session
+
+    @property
+    def determinism(self) -> DeterminismConfig | None:
+        return self._determinism
+
+    @property
+    def fetch_guard_active(self) -> bool:
+        return bool(self.proxy.fetch_guard_active)
+
+    @fetch_guard_active.setter
+    def fetch_guard_active(self, value: bool) -> None:
+        self.set_fetch_guard_active(value)
+
+    def set_fetch_guard_active(self, active: bool) -> None:
+        """Update whether the browser-side CDP Fetch guard is actively enforcing read-only writes."""
+        flag = bool(active)
+        self._fetch_guard_active = flag
+        self.proxy.fetch_guard_active = flag
+
+    def arm_live_web_guard(self, policy: Any) -> None:
+        """Arm the live-web CDP Fetch guard on the running browser session and mark the proxy."""
+        self._live_web_policy = policy
+        if self._session is not None:
+            self._session.arm_live_web_guard(policy)
+        self.set_fetch_guard_active(True)
+
+    def _sync_fetch_guard_state(self, session: Any | None) -> None:
+        session_guarded = (
+            session is not None
+            and getattr(session, "_live_web_policy", None) is not None
+        )
+        if session_guarded:
+            self.set_fetch_guard_active(True)
+        else:
+            self.proxy.fetch_guard_active = self._fetch_guard_active
 
     @property
     def adopted_shim(self) -> AdoptedBrowserShim | None:
@@ -1373,85 +1484,19 @@ class KitBrowser:
     def _start_playwright_mcp_sidecar(self) -> None:
         if self._session is None or not _playwright_mcp_enabled_by_env():
             return
-        cmd = _resolve_playwright_mcp_command()
-        if not cmd:
-            return
         if self._playwright_mcp_proc is not None:
             self._stop_playwright_mcp_sidecar()
-        port = _pick_playwright_mcp_port()
-        target_cdp_url = self.cdp_url
-        argv = [
-            *cmd,
-            "--port",
-            str(port),
-            "--host",
-            "127.0.0.1",
-            "--cdp-endpoint",
-            target_cdp_url,
-        ]
-        sidecar_home = self.directory / "playwright-mcp-home"
-        try:
-            sidecar_home.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        sidecar_tmp = self._temporary if self._temporary is not None else sidecar_home
-        sidecar_env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": str(sidecar_home),
-            "TMPDIR": str(sidecar_tmp),
-            "NO_PROXY": "127.0.0.1,localhost",
-            "no_proxy": "127.0.0.1,localhost",
-            PLAYWRIGHT_MCP_OWNER_PID_ENV: str(os.getpid()),
-        }
-        log_path = self.directory / "playwright-mcp.log"
-        preexec_fn = _linux_pdeathsig_preexec()
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stderr": subprocess.STDOUT,
-            "env": sidecar_env,
-            "start_new_session": True,
-        }
-        if preexec_fn is not None:
-            popen_kwargs["preexec_fn"] = preexec_fn
-        proc: subprocess.Popen[Any] | None = None
-        try:
-            with open(log_path, "wb") as log_fh:
-                popen_kwargs["stdout"] = log_fh
-                proc = _SIDECAR_SPAWNER.call(
-                    lambda: subprocess.Popen(argv, **popen_kwargs)
-                )
-        except OSError as exc:
-            logger.warning(
-                "browser: playwright-mcp sidecar could not be started (%s): %s",
-                argv[0],
-                exc,
-            )
-            return
-
-        deadline = time.monotonic() + _PLAYWRIGHT_MCP_START_SECONDS
-        bound = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    bound = True
-                    break
-            except OSError:
-                time.sleep(0.05)
-
-        if bound and proc.poll() is None:
-            self._playwright_mcp_proc = proc
-            self._playwright_mcp_url = f"http://127.0.0.1:{port}/mcp"
-            self._playwright_mcp_cdp_url = target_cdp_url
-            return
-
-        logger.warning(
-            "browser: playwright-mcp sidecar did not bind 127.0.0.1:%s (exit=%s); continuing without it",
-            port,
-            proc.poll(),
+        started = _start_playwright_mcp_sidecar(
+            self.directory,
+            self.cdp_url,
+            tmp_dir=self._temporary,
         )
-        _terminate_sidecar_process(proc)
+        if started is not None:
+            (
+                self._playwright_mcp_proc,
+                self._playwright_mcp_url,
+                self._playwright_mcp_cdp_url,
+            ) = started
 
     def ensure_playwright_mcp_sidecar(self) -> None:
         """Ensure ``playwright-mcp`` is running and pointed at the current ``self.cdp_url``,
@@ -1476,21 +1521,15 @@ class KitBrowser:
         _terminate_sidecar_process(proc)
 
     def environment(self) -> dict[str, str]:
-        cdp_url = self.cdp_proxy.authed_http_url
-        env = {
-            BROWSER_CDP_URL_ENV: cdp_url,
-            "BROWSER_USE_CDP_URL": cdp_url,
-            "CDP_URL": cdp_url,
-        }
-        if self._session is not None:
-            env["ALK_BROWSER_DOWNLOADS"] = str(self._session.downloads_dir)
-        if self._first_page:
-            env["BROWSER_FIRST_PAGE"] = self._first_page
-        if self._playwright_mcp_url:
-            env[PLAYWRIGHT_MCP_URL_ENV] = self._playwright_mcp_url
-        if self._adopted_shim is not None:
-            env.update(self._adopted_shim.environment())
-        return env
+        return _cdp_environment(
+            self.cdp_proxy,
+            self._first_page,
+            self._playwright_mcp_url,
+            downloads_dir=(
+                self._session.downloads_dir if self._session is not None else None
+            ),
+            adopted_shim=self._adopted_shim,
+        )
 
     def set_routes(
         self,
@@ -1585,6 +1624,11 @@ class KitBrowser:
         session = BrowserSession(self.directory, **session_kwargs)
         try:
             session.start()
+            if self._live_web_policy is not None:
+                session.arm_live_web_guard(self._live_web_policy)
+            if self._determinism is not None:
+                session.arm_determinism(self._determinism)
+            self._sync_fetch_guard_state(session)
         except BaseException as exc:
             session.close()
             self.stop()
@@ -1611,6 +1655,11 @@ class KitBrowser:
         """Reset live browser surface and clear browser proxy logs between scenarios."""
         if self._session is not None:
             self._session.reset()
+            if self._live_web_policy is not None:
+                self._session.arm_live_web_guard(self._live_web_policy)
+            if self._determinism is not None:
+                self._session.arm_determinism(self._determinism)
+            self._sync_fetch_guard_state(self._session)
         if self._adopted_shim is not None:
             self._adopted_shim.clear_status()
         self.proxy.clear_requests_log()

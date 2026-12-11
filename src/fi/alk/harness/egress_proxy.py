@@ -20,6 +20,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from .web_hosts import (
+    BROWSER_INTERNAL_TELEMETRY_HOSTS,
+)
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
 if TYPE_CHECKING:
@@ -36,6 +39,10 @@ _CLIENT_SECONDS = 30.0
 # Connections served at once for each CPU the sandbox has, unless `ALK_EGRESS_MAX_CLIENTS` says otherwise.
 _CLIENTS_PER_CPU = 32
 _PIECE = 65536
+# Bounded HTTP/1.1 keep-alive limits inside TLS-terminated simulated-site tunnels.
+KEEPALIVE_IDLE_TIMEOUT_S = 15.0
+KEEPALIVE_MAX_REQUESTS = 100
+_MAX_HEADER_BYTES = 65536
 # Request headers that describe the client's hop to this proxy, never forwarded to the host. `host` is rewritten
 # from the request URL, so the host that was checked is the host that is asked.
 _HOP_BY_HOP = frozenset(
@@ -51,6 +58,7 @@ _HOP_BY_HOP = frozenset(
         "host",
     }
 )
+_RESPONSE_HOP_BY_HOP = _HOP_BY_HOP - {"host"}
 # What marks where a request body ends: a `connection` header cannot list these away.
 _FRAMING = frozenset({"content-length", "transfer-encoding"})
 
@@ -224,19 +232,90 @@ _FORBIDDEN_IPV4_NETS = (
     ipaddress.ip_network("100.64.0.0/10"),  # CGNAT (RFC6598)
     ipaddress.ip_network("169.254.0.0/16"),  # link-local & cloud IMDS (169.254.169.254)
     ipaddress.ip_network("172.16.0.0/12"),  # RFC1918
+    ipaddress.ip_network("192.0.0.0/24"),  # IETF protocol assignments (RFC6890)
     ipaddress.ip_network("192.168.0.0/16"),  # RFC1918
+    ipaddress.ip_network("198.18.0.0/15"),  # benchmarking (RFC2544)
     ipaddress.ip_network("224.0.0.0/4"),  # multicast
     ipaddress.ip_network("240.0.0.0/4"),  # reserved / broadcast
 )
 _FORBIDDEN_IPV6_NETS = (
-    ipaddress.ip_network("::/128"),  # unspecified
+    ipaddress.ip_network("::/96"),  # unspecified & deprecated IPv4-compatible (::127.0.0.1, ::a9fe:a9fe)
     ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix (RFC6052)
+    ipaddress.ip_network("64:ff9b:1::/48"),  # local-use NAT64 prefix (RFC8215)
+    ipaddress.ip_network("100::/64"),  # discard-only (RFC6666)
+    ipaddress.ip_network("2001::/32"),  # Teredo tunneling (RFC4380)
     ipaddress.ip_network("2002::/16"),  # 6to4 (can embed RFC1918/loopback IPv4)
     ipaddress.ip_network("fc00::/7"),  # ULA private
     ipaddress.ip_network("fe80::/10"),  # link-local
+    ipaddress.ip_network("fec0::/10"),  # deprecated site-local
     ipaddress.ip_network("ff00::/8"),  # multicast
 )
+FORBIDDEN_SSRF_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "localhost6",
+        "localhost.localdomain",
+        "localhost6.localdomain6",
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "metadata.azure.internal",
+        "metadata.aws.internal",
+        "metadata.tencentyun.com",
+        "metadata.packet.net",
+        "metadata.platformequinix.com",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+NON_PUBLIC_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+)
+# Per WHATWG URL Standard §3.5: a host whose last label is a decimal, octal, or 0x-hex
+# number is parsed as an IPv4 address (never resolved as a DNS name).
+_NUMERIC_IPV4_LABEL_RE = re.compile(
+    r"^(?:[0-9]+|0x[0-9a-f]*)$", re.IGNORECASE | re.ASCII
+)
 _CONNECT_SECONDS = 30.0
+
+
+def is_numeric_ipv4_host(host: str) -> bool:
+    """True when ``host`` ends with a decimal, octal, or ``0x``-hex label (WHATWG URL §3.5)."""
+    norm = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not norm or ":" in norm:
+        return False
+    last_label = norm.rsplit(".", 1)[-1]
+    return bool(last_label and _NUMERIC_IPV4_LABEL_RE.fullmatch(last_label) is not None)
+
+
+def is_forbidden_host_name(
+    host: str, *, include_non_public_suffixes: bool = True
+) -> bool:
+    """True when ``host`` is a reserved loopback, internal, or cloud-metadata hostname."""
+    norm = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not norm:
+        return True
+    if norm in FORBIDDEN_SSRF_HOSTS:
+        return True
+    if norm.startswith("metadata."):
+        return True
+    if include_non_public_suffixes and any(
+        norm.endswith(suffix) for suffix in NON_PUBLIC_HOST_SUFFIXES
+    ):
+        return True
+    if norm.endswith(".internal"):
+        return True
+    dot = norm.find(".")
+    while dot != -1:
+        if norm[dot + 1 :] in FORBIDDEN_SSRF_HOSTS:
+            return True
+        dot = norm.find(".", dot + 1)
+    return False
 
 
 def resolve_addresses(host: str) -> list[str]:
@@ -251,14 +330,20 @@ def resolve_addresses(host: str) -> list[str]:
 
 def is_forbidden_ip(address: str, *, allow_loopback: bool = False) -> bool:
     """True when `address` targets loopback (unless allowed), RFC1918/private, CGNAT, link-local/IMDS,
-    ULA, unspecified, multicast, reserved, or any IPv4-mapped IPv6 (`::ffff:`) equivalent."""
+    ULA, unspecified, multicast, reserved, benchmarking, Teredo/6to4, or any IPv4-mapped/compatible IPv6."""
     raw = address.strip().strip("[]").split("%", 1)[0]
     found = ipaddress.ip_address(raw)
-    mapped = getattr(found, "ipv4_mapped", None)
-    if mapped is not None:
-        found = mapped
     if found.is_loopback:
         return not allow_loopback
+    mapped = getattr(found, "ipv4_mapped", None)
+    if mapped is not None:
+        return is_forbidden_ip(str(mapped), allow_loopback=allow_loopback)
+    sixtofour = getattr(found, "sixtofour", None)
+    if sixtofour is not None:
+        return True
+    teredo = getattr(found, "teredo", None)
+    if teredo is not None:
+        return True
     if isinstance(found, ipaddress.IPv4Address):
         return any(found in net for net in _FORBIDDEN_IPV4_NETS)
     return any(found in net for net in _FORBIDDEN_IPV6_NETS)
@@ -300,6 +385,24 @@ class RefusedAddress(OSError):
 
 class _BadBody(Exception):
     """The client's request body does not follow its own framing."""
+
+
+class _SocketAllWriter:
+    """Unbuffered writable stream backed by ``socket.sendall`` (safe for ``SSLSocket``)."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        view = memoryview(data)
+        self._sock.sendall(view)
+        return len(view)
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
 
 
 class _Server(ThreadingHTTPServer):
@@ -369,6 +472,7 @@ class EgressProxy:
         host_aliases: Mapping[str, str] | str | None = None,
         routes: Mapping[str, tuple[int, str]] | None = None,
         read_only_writes: bool = False,
+        fetch_guard_active: bool = False,
         resolve: Callable[[str], list[str]] = resolve_addresses,
         site_tls: SiteTls | None = None,
     ) -> None:
@@ -407,6 +511,13 @@ class EgressProxy:
         # overriding example.com never admits *.example.com to the public internet.
         self.allowed = tuple(allowed)
         self.read_only_writes = bool(read_only_writes)
+        if fetch_guard_active and self.via != "browser":
+            raise ValueError(
+                "fetch_guard_active cannot be enabled on a non-browser EgressProxy"
+            )
+        self._fetch_guard_active: bool = (
+            bool(fetch_guard_active) if self.via == "browser" else False
+        )
         self._log_lock = threading.Lock()
         self._requests: list[dict[str, Any]] = []
         self._fault_rules: list[HttpFaultRule] = []
@@ -644,7 +755,8 @@ class EgressProxy:
         norm = host.strip().lower().rstrip(".")
         if norm in self.host_overrides:
             return True
-        aliased = self.host_aliases.get(norm)
+        with self._routes_lock:
+            aliased = self.host_aliases.get(norm)
         return bool(aliased and aliased in self.host_overrides)
 
     def is_host_permitted(self, host: str) -> bool:
@@ -655,7 +767,9 @@ class EgressProxy:
         override = self.host_overrides.get(norm)
         if override is not None:
             return override[0], override[1], f"{override[0]}:{override[1]}"
-        aliased = self.host_aliases.get(norm)
+        with self._routes_lock:
+            aliased = self.host_aliases.get(norm)
+            route = self._routes.get(aliased) if aliased is not None else None
         if aliased is not None:
             aliased_override = self.host_overrides.get(aliased)
             if aliased_override is not None:
@@ -664,7 +778,6 @@ class EgressProxy:
                     aliased_override[1],
                     f"{aliased}->{aliased_override[0]}:{aliased_override[1]}",
                 )
-            route = self._routes.get(aliased)
             if route is not None:
                 return "127.0.0.1", route[0], f"{aliased}->127.0.0.1:{route[0]}"
             return aliased, default_port, aliased
@@ -715,18 +828,7 @@ class EgressProxy:
 
     # Hardcoded Chromium internal updater/telemetry endpoints: always still refused (HTTP 403)
     # so zero traffic leaves the sandbox, without attributing browser background pings to the agent.
-    _BROWSER_INTERNAL_TELEMETRY_HOSTS = frozenset(
-        {
-            "kit-browser.invalid",
-            "clients2.google.com",
-            "redirector.gvt1.com",
-            "update.googleapis.com",
-            "safebrowsing.googleapis.com",
-            "optimizationguide-pa.googleapis.com",
-            "content-autofill.googleapis.com",
-            "edgedl.me.gvt1.com",
-        }
-    )
+    BROWSER_INTERNAL_TELEMETRY_HOSTS = BROWSER_INTERNAL_TELEMETRY_HOSTS
 
     def allows(self, host: str) -> bool:
         if self._route_for(host) is not None or self.is_overridden(host):
@@ -746,13 +848,48 @@ class EgressProxy:
             return False
         return self.allows(host)
 
+    @property
+    def fetch_guard_active(self) -> bool:
+        """Whether a browser-side CDP Fetch write guard is actively enforcing read-only writes.
+
+        Always ``False`` on raw non-browser ``EgressProxy`` instances so non-browser HTTP clients
+        never bypass the fail-closed ``read_only_writes`` CONNECT refusal.
+        """
+        if self.via != "browser":
+            return False
+        return self._fetch_guard_active
+
+    @fetch_guard_active.setter
+    def fetch_guard_active(self, value: bool) -> None:
+        if value and self.via != "browser":
+            raise ValueError(
+                "fetch_guard_active cannot be enabled on a non-browser EgressProxy"
+            )
+        self._fetch_guard_active = bool(value)
+
+    def allows_read_only_connect(self, host: str) -> bool:
+        """Whether HTTPS ``CONNECT`` to ``host`` may proceed under ``read_only_writes``.
+
+        Only a browser proxy (``via == "browser"``) with ``fetch_guard_active=True`` and an
+        allowed ``CONNECT`` target may tunnel HTTPS when ``read_only_writes`` is active.
+        """
+        return (
+            self.via == "browser"
+            and self.fetch_guard_active
+            and self.allows_connect(host)
+        )
+
     def stripped_request_headers(self) -> Iterable[str]:
         """Header names always stripped from client requests before forwarding upstream."""
-        if self._routes:
-            from .releases import SITE_KEY_HEADER
+        from .releases import (
+            ORIGINAL_HOST_HEADER,
+            ORIGINAL_SCHEME_HEADER,
+            SITE_KEY_HEADER,
+        )
 
-            return (SITE_KEY_HEADER,)
-        return ()
+        if self._routes:
+            return (SITE_KEY_HEADER, ORIGINAL_HOST_HEADER, ORIGINAL_SCHEME_HEADER)
+        return (ORIGINAL_HOST_HEADER, ORIGINAL_SCHEME_HEADER)
 
     def request_headers(self, host: str) -> Mapping[str, str]:
         """Extra request headers injected by this proxy for a plain-HTTP request to `host`."""
@@ -804,7 +941,7 @@ class EgressProxy:
 
     def refuse(self, host: str, method: str) -> None:
         normalized = host.strip().strip("[]").lower().rstrip(".")
-        if normalized in self._BROWSER_INTERNAL_TELEMETRY_HOSTS:
+        if normalized in self.BROWSER_INTERNAL_TELEMETRY_HOSTS:
             self.record_request(
                 method=method,
                 host=host,
@@ -881,14 +1018,25 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 self._terminate_tls_connect(host, port)
                 return
             if not proxy.allows_connect(host):
+                if port != 443 or proxy.site_tls is not None:
+                    proxy.refuse(host, "CONNECT")
+                else:
+                    proxy.record_request(
+                        method="CONNECT",
+                        host=host,
+                        status=403,
+                        blocked="http_only",
+                    )
                 self._refuse(host, f"{host} is reached over http only")
                 return
             # Fail-closed HTTPS write guard: CONNECT tunnels opaque TLS so HTTP methods cannot be
-            # inspected; refuse non-loopback, non-overridden HTTPS tunnels when read_only_writes is on.
+            # inspected; refuse non-loopback, non-overridden HTTPS tunnels when read_only_writes is on,
+            # unless a browser proxy has an active CDP Fetch write guard and permits CONNECT to host.
             if (
                 proxy.read_only_writes
                 and host.lower() not in LOOPBACK
                 and not proxy.is_overridden(host)
+                and not proxy.allows_read_only_connect(host)
             ):
                 proxy.refuse_write(host, "CONNECT", "")
                 self.send_error(
@@ -989,11 +1137,13 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             return finalized, extra_headers
 
         def _terminate_tls_connect(self, host: str, port: int) -> None:
-            """Terminate TLS for a simulated or aliased host on port 443 and forward the inner
-            HTTP request through ``_forward`` (preserving ``X-ALK-Site-Key`` injection and
+            """Terminate TLS for a simulated or aliased host on port 443 and serve a bounded
+            HTTP/1.1 keep-alive loop through ``_forward(framed=True)`` (preserving
+            ``X-ALK-Site-Key``, ``X-ALK-Original-Host``, ``X-ALK-Original-Scheme``, and
             ``Host`` rewriting)."""
             site_tls = proxy.site_tls
             if site_tls is None:
+                proxy.refuse(host, "CONNECT")
                 self._refuse(host, f"{host} is reached over http only")
                 return
             proxy.on_tls_connect(host)
@@ -1018,45 +1168,80 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             orig_rfile = self.rfile
             orig_wfile = self.wfile
             tls_rfile = None
-            tls_wfile = None
+            tls_wfile: _SocketAllWriter | None = None
+            norm_connect_host = host.strip().strip("[]").lower().rstrip(".")
+            host_authority = (
+                f"[{norm_connect_host}]"
+                if ":" in norm_connect_host
+                else norm_connect_host
+            )
+            max_requests = max(1, int(KEEPALIVE_MAX_REQUESTS))
+            idle_timeout = float(KEEPALIVE_IDLE_TIMEOUT_S)
             try:
                 tls_rfile = tls_sock.makefile("rb", 0)
-                tls_wfile = tls_sock.makefile("wb", 0)
+                tls_wfile = _SocketAllWriter(tls_sock)
                 self.connection = tls_sock
                 self.rfile = tls_rfile
-                self.wfile = tls_wfile
-                self.raw_requestline = self.rfile.readline(65537)
-                if len(self.raw_requestline) > 65536:
-                    self.send_error(414, "Request-URI Too Long")
-                    return
-                if not self.raw_requestline or not self.parse_request():
-                    return
-                if self.command.upper() == "CONNECT":
-                    self.send_error(400, "Nested CONNECT is not supported")
-                    return
-                norm_connect_host = host.strip().strip("[]").lower().rstrip(".")
-                if self.path.startswith(("http://", "https://")):
-                    inner_target = urlsplit(self.path)
-                    inner_host = (
-                        (inner_target.hostname or "").strip().strip("[]").lower().rstrip(".")
-                    )
-                    if inner_host != norm_connect_host:
-                        self.send_error(
-                            421,
-                            "Inner request host does not match CONNECT host",
+                self.wfile = tls_wfile  # type: ignore[assignment]
+                served = 0
+                while served < max_requests:
+                    tls_sock.settimeout(idle_timeout if served > 0 else self.timeout)
+                    try:
+                        self.raw_requestline = self.rfile.readline(
+                            _MAX_HEADER_BYTES + 1
                         )
-                        return
-                    origin_path = inner_target.path or "/"
-                    if inner_target.query:
-                        origin_path += "?" + inner_target.query
-                elif self.path.startswith("/"):
-                    origin_path = self.path
-                else:
-                    self.send_error(400, "Invalid inner HTTPS request target")
-                    return
-                host_authority = f"[{host}]" if ":" in host else host
-                self.path = f"http://{host_authority}{origin_path}"
-                self._forward()
+                    except TimeoutError:
+                        break
+                    if not self.raw_requestline:
+                        break
+                    tls_sock.settimeout(self.timeout)
+                    if len(self.raw_requestline) > _MAX_HEADER_BYTES:
+                        self.send_error(414, "Request-URI Too Long")
+                        break
+                    self.close_connection = True
+                    if not self.parse_request():
+                        break
+                    header_bytes = len(self.raw_requestline) + sum(
+                        len(k) + len(v) + 4 for k, v in self.headers.items()
+                    )
+                    if header_bytes > _MAX_HEADER_BYTES:
+                        self.send_error(431, "Request Header Fields Too Large")
+                        break
+                    if self.command.upper() == "CONNECT":
+                        self.send_error(400, "Nested CONNECT is not supported")
+                        break
+                    if self.path.startswith(("http://", "https://")):
+                        inner_target = urlsplit(self.path)
+                        inner_host = (
+                            (inner_target.hostname or "")
+                            .strip()
+                            .strip("[]")
+                            .lower()
+                            .rstrip(".")
+                        )
+                        if inner_host != norm_connect_host:
+                            self.send_error(
+                                421,
+                                "Inner request host does not match CONNECT host",
+                            )
+                            break
+                        origin_path = inner_target.path or "/"
+                        if inner_target.query:
+                            origin_path += "?" + inner_target.query
+                    elif self.path.startswith("/"):
+                        origin_path = self.path
+                    else:
+                        self.send_error(400, "Invalid inner HTTPS request target")
+                        break
+                    self.path = f"http://{host_authority}{origin_path}"
+                    keep = self._forward(
+                        framed=True,
+                        original_scheme="https",
+                        final_request=(served + 1 >= max_requests),
+                    )
+                    served += 1
+                    if not keep:
+                        break
             except (OSError, ssl.SSLError):
                 return
             finally:
@@ -1074,6 +1259,204 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 self.rfile = orig_rfile
                 self.wfile = orig_wfile
                 self.close_connection = True
+
+        def _client_wants_keepalive(self) -> bool:
+            tokens = {
+                one.strip().lower()
+                for value in self.headers.get_all("connection") or []
+                for one in value.split(",")
+                if one.strip()
+            }
+            return self.request_version == "HTTP/1.1" and "close" not in tokens
+
+        def _relay_framed_response(
+            self,
+            upstream: socket.socket,
+            *,
+            allow_keepalive: bool,
+        ) -> bool:
+            """Relay one HTTP response from ``upstream`` with accurate HTTP/1.1 framing.
+
+            Returns True iff the client TLS tunnel remains cleanly synchronized and may be reused
+            for another keep-alive request. Always closes ``upstream``.
+            """
+            upstream_file = upstream.makefile("rb", _PIECE)
+            try:
+                while True:
+                    status_line = upstream_file.readline(_MAX_HEADER_BYTES + 1)
+                    if (
+                        not status_line
+                        or len(status_line) > _MAX_HEADER_BYTES
+                        or not status_line.endswith(b"\n")
+                    ):
+                        return False
+                    header_bytes = len(status_line)
+                    parts = status_line.decode("latin-1").strip().split(None, 2)
+                    if len(parts) < 2 or not parts[0].startswith("HTTP/"):
+                        return False
+                    try:
+                        status = int(parts[1])
+                    except ValueError:
+                        return False
+                    reason = parts[2] if len(parts) > 2 else ""
+
+                    raw_headers: list[tuple[str, str]] = []
+                    while True:
+                        line = upstream_file.readline(_MAX_HEADER_BYTES + 1)
+                        if not line:
+                            return False
+                        header_bytes += len(line)
+                        if header_bytes > _MAX_HEADER_BYTES:
+                            return False
+                        if line in (b"\r\n", b"\n"):
+                            break
+                        decoded = line.decode("latin-1").rstrip("\r\n")
+                        if ":" not in decoded:
+                            return False
+                        key, val = decoded.split(":", 1)
+                        raw_headers.append((key.strip(), val.strip()))
+
+                    if 100 <= status < 200 and status != 101:
+                        out_status = f"HTTP/1.1 {status} {reason}".rstrip()
+                        interim = [out_status, *(f"{k}: {v}" for k, v in raw_headers)]
+                        self.wfile.write(
+                            ("\r\n".join(interim) + "\r\n\r\n").encode("latin-1")
+                        )
+                        continue
+                    break
+
+                no_body = self.command.upper() == "HEAD" or status in (204, 304)
+                te_codings = [
+                    one.strip().lower()
+                    for key, val in raw_headers
+                    if key.lower() == "transfer-encoding"
+                    for one in val.split(",")
+                    if one.strip()
+                ]
+                cl_values = [
+                    val.strip()
+                    for key, val in raw_headers
+                    if key.lower() == "content-length"
+                ]
+
+                framing_mode: str
+                content_length = 0
+                if no_body:
+                    framing_mode = "none"
+                elif status == 101:
+                    framing_mode = "eof"
+                elif te_codings:
+                    if te_codings[-1] == "chunked" and not cl_values:
+                        framing_mode = "chunked"
+                    else:
+                        framing_mode = "eof"
+                elif cl_values:
+                    unique_cl = set(cl_values)
+                    if len(unique_cl) == 1 and re.fullmatch(r"[0-9]+", cl_values[0]):
+                        framing_mode = "length"
+                        content_length = int(cl_values[0])
+                    else:
+                        framing_mode = "eof"
+                else:
+                    framing_mode = "eof"
+
+                keep_alive = allow_keepalive and framing_mode != "eof"
+
+                conn_named = {
+                    one.strip().lower()
+                    for key, val in raw_headers
+                    if key.lower() == "connection"
+                    for one in val.split(",")
+                    if one.strip()
+                }
+                dropped = _RESPONSE_HOP_BY_HOP | (conn_named - _FRAMING)
+
+                out_version = (
+                    "HTTP/1.1" if self.request_version == "HTTP/1.1" else parts[0]
+                )
+                out_status = f"{out_version} {status} {reason}".rstrip()
+                out_headers = [
+                    f"{k}: {v}" for k, v in raw_headers if k.lower() not in dropped
+                ]
+                out_headers.append(
+                    "connection: keep-alive" if keep_alive else "connection: close"
+                )
+                self.wfile.write(
+                    ("\r\n".join([out_status, *out_headers]) + "\r\n\r\n").encode(
+                        "latin-1"
+                    )
+                )
+
+                if framing_mode == "none":
+                    return keep_alive
+
+                if framing_mode == "length":
+                    remaining = content_length
+                    while remaining > 0:
+                        piece = upstream_file.read(min(remaining, _PIECE))
+                        if not piece:
+                            return False
+                        self.wfile.write(piece)
+                        remaining -= len(piece)
+                    return keep_alive
+
+                if framing_mode == "chunked":
+                    while True:
+                        chunk_line = upstream_file.readline(_MAX_HEADER_BYTES + 1)
+                        if (
+                            not chunk_line
+                            or len(chunk_line) > _MAX_HEADER_BYTES
+                            or not chunk_line.endswith(b"\n")
+                        ):
+                            return False
+                        size_token = chunk_line.split(b";", 1)[0].strip()
+                        if not re.fullmatch(rb"[0-9A-Fa-f]+", size_token):
+                            return False
+                        chunk_size = int(size_token, 16)
+                        self.wfile.write(chunk_line)
+                        if chunk_size == 0:
+                            break
+                        to_read = chunk_size
+                        while to_read > 0:
+                            piece = upstream_file.read(min(to_read, _PIECE))
+                            if not piece:
+                                return False
+                            self.wfile.write(piece)
+                            to_read -= len(piece)
+                        crlf = upstream_file.readline(3)
+                        if crlf not in (b"\r\n", b"\n"):
+                            return False
+                        self.wfile.write(crlf)
+                    trailer_bytes = 0
+                    while True:
+                        tline = upstream_file.readline(_MAX_HEADER_BYTES + 1)
+                        if not tline or not tline.endswith(b"\n"):
+                            return False
+                        trailer_bytes += len(tline)
+                        if trailer_bytes > _MAX_HEADER_BYTES:
+                            return False
+                        self.wfile.write(tline)
+                        if tline in (b"\r\n", b"\n"):
+                            break
+                    return keep_alive
+
+                while True:
+                    piece = upstream_file.read(_PIECE)
+                    if not piece:
+                        break
+                    self.wfile.write(piece)
+                return False
+            except (OSError, ssl.SSLError):
+                return False
+            finally:
+                try:
+                    upstream_file.close()
+                except OSError:
+                    pass
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
 
         def _pipe(self, upstream: socket.socket) -> None:
             sockets = [self.connection, upstream]
@@ -1100,7 +1483,13 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             finally:
                 upstream.close()
 
-        def _forward(self) -> None:
+        def _forward(
+            self,
+            *,
+            framed: bool = False,
+            original_scheme: str = "http",
+            final_request: bool = False,
+        ) -> bool:
             target = urlsplit(self.path)
             host = target.hostname or ""
             try:
@@ -1110,11 +1499,11 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             if target.scheme.lower() != "http" or not host or not port:
                 # Not a proxy request (`GET /x` names no host): nothing was asked of the world, so nothing is logged.
                 self.send_error(400, "A proxy request names an absolute http:// URL")
-                return
+                return False
             if not proxy.allows(host):
                 proxy.refuse(host, self.command)
                 self._refuse(host)
-                return
+                return False
             if (
                 proxy.read_only_writes
                 and self.command.upper() not in _SAFE_METHODS
@@ -1126,7 +1515,25 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 self.send_error(
                     403, f"{self.command.upper()} to {host} blocked by read_only_writes"
                 )
-                return
+                return False
+            upgrade_tokens = {
+                tok.strip().lower()
+                for val in (self.headers.get_all("upgrade") or ())
+                for tok in val.split(",")
+                if tok.strip()
+            }
+            if (
+                proxy.read_only_writes
+                and "websocket" in upgrade_tokens
+                and host.lower() not in LOOPBACK
+                and not proxy.is_overridden(host)
+                and proxy._route_for(host) is None
+            ):
+                proxy.refuse_write(host, "WEBSOCKET", target.path or "/")
+                self.send_error(
+                    403, f"WebSocket upgrade to {host} blocked by read_only_writes"
+                )
+                return False
             path = target.path or "/"
             if target.query:
                 path += "?" + target.query
@@ -1159,15 +1566,16 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 self.wfile.write(payload)
                 self.close_connection = True
-                return
+                return False
             framing = self._framing()
             if framing is None:
                 self.send_error(400, "The request body's length cannot be told")
-                return
+                return False
+            routed = proxy._route_for(host) is not None
             effective_host = (
                 proxy.resolve_alias(host) if proxy.is_aliased(host) else host
             )
-            if proxy._route_for(host) is not None:
+            if routed:
                 authority = (
                     f"[{effective_host}]" if ":" in effective_host else effective_host
                 )
@@ -1184,8 +1592,20 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 override_label=override_label,
             )
             if opened is None:
-                return
-            upstream, extra_headers = opened
+                return False
+            upstream, raw_extra_headers = opened
+            extra_headers = dict(raw_extra_headers)
+            if routed:
+                from .releases import ORIGINAL_HOST_HEADER, ORIGINAL_SCHEME_HEADER
+
+                orig_host = host.strip().strip("[]").lower().rstrip(".")
+                orig_scheme = original_scheme.strip().lower()
+                if any("\r" in v or "\n" in v for v in (orig_host, orig_scheme)):
+                    upstream.close()
+                    self.send_error(500)
+                    return False
+                extra_headers[ORIGINAL_HOST_HEADER] = orig_host
+                extra_headers[ORIGINAL_SCHEME_HEADER] = orig_scheme
             proxy.record_request(
                 method=self.command.upper(),
                 host=host,
@@ -1229,11 +1649,17 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             except _BadBody:
                 upstream.close()
                 self.send_error(400, "The request body does not match its framing")
-                return
+                return False
             except OSError:
                 upstream.close()
-                return
+                return False
+            if framed:
+                allow_keepalive = not final_request and self._client_wants_keepalive()
+                return self._relay_framed_response(
+                    upstream, allow_keepalive=allow_keepalive
+                )
             self._pipe(upstream)
+            return False
 
         def _framing(self) -> int | str | None:
             """Where the request body ends: `"chunked"`, its length in bytes, or None when that cannot be told."""

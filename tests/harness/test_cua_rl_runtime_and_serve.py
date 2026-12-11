@@ -897,6 +897,7 @@ def test_served_cua_lane_releases_db_reward_checkpoint_fork_busy_and_rlds(
 ) -> None:
     bundle_root = _write_sealed_cua_bundle(
         tmp_path,
+        metadata={"rl_eligible": True},
         scenarios=[
             {
                 "scenario_key": "approve_po_1",
@@ -1242,6 +1243,7 @@ def test_p0_regressions_ungradable_episode_batch_call_and_network_method_join(
     # P0 #1: episode with zero measurable checks must NOT award reward 1.0 (returns None / not_gradable).
     bundle_root = _write_sealed_cua_bundle(
         tmp_path,
+        metadata={"rl_eligible": True},
         scenarios=[
             {
                 "scenario_key": "no_checks",

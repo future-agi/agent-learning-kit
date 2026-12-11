@@ -7,6 +7,7 @@ implementation with a Kubernetes or microVM service without changing platform jo
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 import uuid
 
 from contextlib import asynccontextmanager
@@ -78,6 +80,7 @@ from .job import (
     RepositorySource,
     SourceKind,
     SourceVisibility,
+    WebsiteSource,
     is_commit_sha,
 )
 from .refusals import (
@@ -120,6 +123,7 @@ class LocalSandboxRequest(BaseModel):
     source_path: str | None = None
     source_id: str | None = None
     provider_only: bool = False
+    website: WebsiteSource | dict[str, Any] | None = None
     github_repository: str | None = None
     github_ref: str | None = None
     github_commit_sha: str | None = None
@@ -147,6 +151,7 @@ class LocalSandboxRequest(BaseModel):
                     self.source_id,
                     self.github_repository,
                     self.provider_only,
+                    self.website,
                 )
             )
             != 1
@@ -197,6 +202,7 @@ class SandboxPreflightRequest(BaseModel):
 
     source_path: str | None = None
     source_id: str | None = None
+    website: WebsiteSource | dict[str, Any] | None = None
     github_repository: str | None = None
     github_visibility: SourceVisibility = SourceVisibility.PUBLIC
     github_installation_id: str | None = None
@@ -210,7 +216,12 @@ class SandboxPreflightRequest(BaseModel):
         if (
             sum(
                 bool(value)
-                for value in (self.source_path, self.source_id, self.github_repository)
+                for value in (
+                    self.source_path,
+                    self.source_id,
+                    self.github_repository,
+                    self.website,
+                )
             )
             != 1
         ):
@@ -695,6 +706,13 @@ class LocalSandbox:
             for alias, reference in request.secret_refs.items()
             if not reference.key.startswith((_SANDBOX_JOB_PREFIX, _SANDBOX_FILE_PREFIX))
         }
+        website_auth_alias: str | None = None
+        if isinstance(request.website, WebsiteSource):
+            website_auth_alias = request.website.auth_secret_alias
+        elif isinstance(request.website, Mapping):
+            raw_alias = request.website.get("auth_secret_alias")
+            if isinstance(raw_alias, str) and raw_alias.strip():
+                website_auth_alias = raw_alias.strip()
         values: dict[str, str] = {}
         job_prefix = f"{_SANDBOX_JOB_PREFIX}{identifier.replace('-', '').upper()}_"
         for index, (name, value) in enumerate(request.environment_values.items()):
@@ -705,7 +723,11 @@ class LocalSandbox:
                 # Values entered for a run configure the submitted target runtime. Bundle V2
                 # admits secrets by purpose, so a descriptive free-form purpose causes the
                 # certified process provider to drop an otherwise valid value.
-                purpose="target_provider",
+                purpose=(
+                    SecretPurpose.TARGET_SITE_LOGIN.value
+                    if website_auth_alias and name == website_auth_alias
+                    else "target_provider"
+                ),
             )
             values[internal_key] = value.get_secret_value()
         # Only an upload the claim bound to this alias is minted. The claim's digest check already
@@ -734,6 +756,8 @@ class LocalSandbox:
         identifier = str(uuid.uuid4())
         if request.provider_only:
             source = self.jobs_root / identifier / "provider-source"
+        elif request.website:
+            source = self.jobs_root / identifier / "website-source"
         run_id = f"harness-{identifier}"
         github_location = (
             _github_location(request.github_repository)
@@ -741,7 +765,7 @@ class LocalSandbox:
             else None
         )
         github_repository = github_location.repository if github_location else None
-        hosted = bool(request.source_id or request.github_repository)
+        hosted = bool(request.source_id or request.github_repository or request.website)
         try:
             # Inside the try so a refusal or raise after the claim still deletes the claim.
             job_refs, mounted_values, secret_file_names = self._job_secret_refs(
@@ -758,6 +782,11 @@ class LocalSandbox:
                 source_spec = (
                     RepositorySource(kind=SourceKind.PROVIDER)
                     if request.provider_only
+                    else RepositorySource(
+                        kind=SourceKind.WEBSITE,
+                        website=request.website,  # type: ignore[arg-type]
+                    )
+                    if request.website
                     else RepositorySource(
                         kind=SourceKind.ARCHIVE,
                         archive_artifact_id=request.source_id,
@@ -821,6 +850,10 @@ class LocalSandbox:
                         or (
                             _uploaded_source_name(source)
                             if request.source_id and source
+                            else (
+                                urlsplit(source_spec.website.url).hostname or "website"
+                            )
+                            if source_spec.website is not None
                             else source.name
                             if source
                             else str(github_repository).split("/")[-1]
@@ -838,7 +871,7 @@ class LocalSandbox:
                 raise JobRefused([(exc, in_job)], job_id=identifier) from None
             directory = self.jobs_root / identifier
             directory.mkdir()
-            if request.provider_only:
+            if request.provider_only or request.website:
                 assert source is not None
                 source.mkdir()
             _write_json(directory / "job.json", job.model_dump(mode="json"))
@@ -1301,6 +1334,67 @@ class LocalSandbox:
                 ],
                 credentials=manifest,
                 packaging=packaging,
+            )
+        if request.website:
+            try:
+                website_spec = (
+                    request.website
+                    if isinstance(request.website, WebsiteSource)
+                    else WebsiteSource.model_validate(request.website)
+                )
+            except ValidationError as exc:
+                safe_detail = [
+                    {
+                        "type": entry["type"],
+                        "loc": ["body", "website", *entry["loc"]],
+                        "msg": entry["msg"],
+                    }
+                    for entry in exc.errors(
+                        include_url=False,
+                        include_input=False,
+                        include_context=False,
+                    )
+                ]
+                raise HTTPException(status_code=422, detail=safe_detail) from None
+            requirements: list[CredentialRequirement] = []
+            if website_spec.auth_secret_alias:
+                alias = website_spec.auth_secret_alias
+                configured = (
+                    alias in request.secret_refs
+                    or alias in request.environment_values
+                    or alias in request.connector_config
+                )
+                requirements.append(
+                    CredentialRequirement(
+                        id="website_auth",
+                        environment_name=alias,
+                        provider="website",
+                        purpose="authenticate to target website during capture",
+                        kind=RequirementKind.SECRET,
+                        required=True,
+                        status=(
+                            RequirementStatus.CONFIGURED
+                            if configured
+                            else RequirementStatus.MISSING
+                        ),
+                    )
+                )
+            manifest = CredentialManifest(
+                source_digest="0" * 64,
+                detected_connectors=[],
+                requirements=requirements,
+                scanned_files=0,
+            )
+            return SandboxPreflightResponse(
+                source_kind=SourceKind.WEBSITE,
+                source_label=website_spec.url,
+                ready_to_submit=manifest.ready,
+                can_submit_for_authoring=manifest.ready,
+                checkout_required=False,
+                credentials=manifest,
+                notes=[
+                    "Website capture runs inside the sandbox without a source repository checkout."
+                ],
             )
         location = _github_location(request.github_repository or "")
         repository = location.repository
@@ -2902,6 +2996,22 @@ class ServeRequest(BaseModel):
     desktop_environment: dict[str, Any] | bool | None = None
 
 
+_CUA_ENVIRONMENT_NEEDS = frozenset({"browser", "desktop"})
+
+
+def _is_cua_bundle(meta: Mapping[str, Any] | None) -> bool:
+    """Return True when bundle metadata declares a CUA (browser/desktop) surface."""
+    if not isinstance(meta, Mapping):
+        return False
+    needs = meta.get("environment_needs")
+    if isinstance(needs, (str, bytes)) or not isinstance(needs, Iterable):
+        return False
+    return any(
+        isinstance(item, str) and item.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        for item in needs
+    )
+
+
 def _lock_owner_only(path: Path, *, skip_names: frozenset[str] = frozenset()) -> None:
     """Force a staged bundle tree to owner-only modes (0o700 dirs, 0o600 files) without following symlinks."""
     if path.is_symlink() or not path.exists():
@@ -2988,7 +3098,9 @@ class _ServedReleases:
                 status_code=400,
                 detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/",
             )
-        if ineligible_reason := self._rl_ineligible_reason(bundle):
+        if ineligible_reason := self._rl_ineligible_reason(
+            bundle, surface=getattr(request, "surface", None)
+        ):
             raise HTTPException(
                 status_code=409,
                 detail=f"environment_rl_ineligible: {ineligible_reason}",
@@ -3038,8 +3150,15 @@ class _ServedReleases:
         return served
 
     @staticmethod
-    def _rl_ineligible_reason(bundle: Path) -> str | None:
-        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible."""
+    def _rl_ineligible_reason(
+        bundle: Path, *, surface: str | None = None
+    ) -> str | None:
+        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible.
+
+        CUA (browser/desktop) bundles fail closed: unless metadata explicitly attests
+        ``rl_eligible: True``, serving is refused with ``cua_certification_missing``.
+        Non-CUA bundles without an ``rl_eligible`` stamp remain unaffected.
+        """
         from .bundle_v2 import BUNDLE_V2_MANIFEST
         from .lane_releases import BUNDLE
 
@@ -3050,15 +3169,22 @@ class _ServedReleases:
             bundle / "environment" / BUNDLE_V2_MANIFEST,
             bundle / BUNDLE_V2_MANIFEST,
         )
+        cua_requested = isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        cua_cert_missing = False
+        cua_attested = False
+        parsed_any = False
+        found_any = False
         for manifest_path in candidates:
             if not manifest_path.is_file():
                 continue
+            found_any = True
             try:
                 doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if not isinstance(doc, dict):
                 continue
+            parsed_any = True
             meta = doc.get("metadata")
             if not isinstance(meta, dict):
                 continue
@@ -3070,6 +3196,14 @@ class _ServedReleases:
             raw_reason = meta.get("rl_blocked_reason")
             if isinstance(raw_reason, str) and raw_reason.strip():
                 return raw_reason.strip()
+            if meta.get("rl_eligible") is True:
+                cua_attested = True
+            if _is_cua_bundle(meta) and meta.get("rl_eligible") is not True:
+                cua_cert_missing = True
+        if found_any and not parsed_any:
+            return "cua_certification_missing"
+        if (cua_cert_missing or cua_requested) and not cua_attested:
+            return "cua_certification_missing"
         return None
 
     @staticmethod

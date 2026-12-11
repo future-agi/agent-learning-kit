@@ -171,7 +171,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "estimates",
     )
-    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names",)
+    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names", "required_env_choices")
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
@@ -689,3 +689,109 @@ def test_past_the_name_cap_required_then_unclear_then_read_names_are_kept() -> N
     assert "STRIPE_API_KEY" in kept["env_names"]
     assert "APP_OPT_49" not in kept["env_names"]
     assert order["env_names"] == [*templates[:-1], "CODE_OPT", "MAYBE"]
+
+
+def test_a_lone_model_key_the_code_reads_is_required() -> None:
+    row = _row(
+        "agent/graph.py",
+        env_names=("ANALYST_MODEL", "ANTHROPIC_API_KEY", "ROW_LIMIT"),
+        env_reads=(
+            ("ANALYST_MODEL", "optional", "agent/config.py", 40),
+            ("ANTHROPIC_API_KEY", "optional", "agent/config.py", 39),
+            ("ROW_LIMIT", "optional", "agent/config.py", 41),
+        ),
+    )
+
+    agent = sd._wire_row(row, name="analyst", shares=False)
+
+    assert agent["required_env_names"] == ["ANTHROPIC_API_KEY"]
+    assert "required_env_choices" not in agent
+    assert wire_problems(_finish([row])[0]) == []
+
+
+def test_several_model_keys_the_code_reads_become_one_choice() -> None:
+    row = _row(
+        "support_desk/run.py",
+        env_names=("AGENTCC_API_KEY", "AGENTCC_MODEL", "MODEL", "OPENAI_API_KEY"),
+        env_reads=(
+            ("AGENTCC_API_KEY", "optional", "support_desk/run.py", 60),
+            ("AGENTCC_MODEL", "optional", "support_desk/run.py", 59),
+            ("MODEL", "optional", "support_desk/run.py", 66),
+            ("OPENAI_API_KEY", "unclear", "support_desk/run.py", 72),
+        ),
+        unclear_env=("OPENAI_API_KEY",),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["required_env_names"] == []
+    assert agent["required_env_choices"] == [["AGENTCC_API_KEY", "OPENAI_API_KEY"]]
+    assert wire_problems(document) == []
+
+
+def test_a_model_key_the_code_requires_leaves_the_others_optional() -> None:
+    row = _row(
+        "main.py",
+        env_names=("ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        required_env=("OPENAI_API_KEY",),
+        env_reads=(
+            ("ANTHROPIC_API_KEY", "optional", "main.py", 3),
+            ("OPENAI_API_KEY", "required", "main.py", 2),
+        ),
+    )
+
+    agent = sd._wire_row(row, name="shop", shares=False)
+
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
+    assert "required_env_choices" not in agent
+
+
+def test_a_model_key_only_a_template_lists_is_not_required() -> None:
+    row = _row(
+        "main.py",
+        env_names=("OPENAI_API_KEY",),
+        env_reads=(("OPENAI_API_KEY", "optional", ".env.example", 0),),
+    )
+
+    agent = sd._wire_row(row, name="shop", shares=False)
+
+    assert agent["required_env_names"] == []
+    assert "required_env_choices" not in agent
+
+
+def test_google_keys_are_left_out_when_the_agent_can_use_vertex() -> None:
+    row = _row(
+        "main.py",
+        env_names=("GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "OPENAI_API_KEY"),
+        env_reads=(
+            ("GEMINI_API_KEY", "optional", "main.py", 4),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "optional", "main.py", 3),
+            ("OPENAI_API_KEY", "optional", "main.py", 5),
+        ),
+    )
+
+    agent = sd._wire_row(row, name="shop", shares=False)
+
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
+    assert "required_env_choices" not in agent
+
+
+@pytest.mark.parametrize(
+    ("choices", "problem"),
+    [
+        ("A_KEY", "agents[0].required_env_choices.not_a_list"),
+        ([["A_KEY"]], "agents[0].required_env_choices[0].too_few"),
+        ([["A_KEY", "OTHER_KEY"]], "agents[0].required_env_choices[0].not_in_env_names"),
+        ([["A_KEY", "B_KEY"]], "agents[0].required_env_choices[0].also_required"),
+        ([["A_KEY", "B_KEY"]] * 9, "agents[0].required_env_choices.too_many"),
+    ],
+)
+def test_bad_required_env_choices_are_refused(choices: Any, problem: str) -> None:
+    document, _, _ = _finish([_row("main.py")])
+    required = ["B_KEY"] if problem.endswith("also_required") else []
+    document["agents"][0].update(
+        env_names=["A_KEY", "B_KEY"], required_env_names=required, required_env_choices=choices
+    )
+
+    assert problem in wire_problems(document)
