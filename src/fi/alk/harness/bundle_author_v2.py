@@ -5101,12 +5101,9 @@ def with_in_process_workers(
     return replace(plan, processes=processes)
 
 
-def _world_served_tools(
-    bound: Sequence[Mapping[str, str]],
-    authoring: Path | None,
-) -> set[str]:
-    """Tool names that `world-mcp` will serve for this bundle."""
-    served = {str(item["name"]) for item in bound if item.get("name")}
+def _world_served_tools(authoring: Path | None) -> set[str]:
+    """Tool names that `world-mcp` will serve for this bundle: the world's authored tools and handlers."""
+    served: set[str] = set()
     if authoring is None:
         return served
     from .releases import TOOLS as RELEASE_TOOLS_FILE
@@ -5172,8 +5169,6 @@ def with_stdio_mcp(
         WORLD_MCP_URL_ENV,
         is_browser_only,
         plan_process_stdio_servers,
-        read_config,
-        server_modules,
     )
     from .releases import TOOL_SERVER_DIRECTORY, WORLD_MCP, WORLD_MCP_CAPABILITY
 
@@ -5210,28 +5205,18 @@ def with_stdio_mcp(
     )
     if result.plan is None or result.plan.unreadable:
         return plan
-    authored_tools = _world_served_tools((), authoring)
-    world_tools = _world_served_tools(bound, authoring)
-    config_entries: dict[str, Any] = {}
-    if result.config_file is not None and result.config_file.is_file():
-        try:
-            config_entries = read_config(result.config_file)
-        except ValueError:
-            config_entries = {}
+    # Exactly what world-mcp will serve: the world's authored tools. In-process (door-bound) tools run
+    # inside the agent and are not staged for world-mcp, so they never justify a swap.
+    world_tools = _world_served_tools(authoring)
     swapped_servers: dict[str, dict[str, str]] = {}
     swapped_passthrough: set[str] = set()
-    if world_tools:
-        for server_name, mapped in result.plan.servers.items():
-            if server_name in result.plan.passthrough:
-                entry = config_entries.get(server_name)
-                is_local_script = isinstance(entry, Mapping) and bool(
-                    server_modules(entry)
-                )
-                if authored_tools and not is_local_script:
-                    swapped_passthrough.add(server_name)
-                    swapped_servers[server_name] = dict(mapped)
-            elif mapped and set(mapped.values()) <= world_tools:
-                swapped_servers[server_name] = dict(mapped)
+    # A server is swapped for world-mcp only when world-mcp serves every tool it maps. A passthrough
+    # server (its tools are unknown) is never swapped: the agent keeps running its own server, as on dev.
+    for server_name, mapped in result.plan.servers.items():
+        if server_name in result.plan.passthrough:
+            continue
+        if mapped and set(mapped.values()) <= world_tools:
+            swapped_servers[server_name] = dict(mapped)
     if not swapped_servers and not swapped_passthrough:
         return plan
     filtered_plan = replace(

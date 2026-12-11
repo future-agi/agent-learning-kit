@@ -2090,8 +2090,9 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
     )
     assert all(p.name != "world-mcp" for p in partial_plan.processes)
 
-    # Full coverage for `bank`, none for `local`: only `bank` is in STDIO_PLAN_ENV, `local` stays untouched.
-    mixed_plan = with_stdio_mcp(
+    # A door-bound (in-process) tool is not served by world-mcp, so it never justifies a swap: the
+    # agent keeps its own working server.
+    door_only_plan = with_stdio_mcp(
         _plan_with_control(["python", "agent.py"]),
         tmp_path,
         {
@@ -2100,6 +2101,23 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
                 {"tool": "mcp__bank__a", "mode": "import", "module": "agent", "callable": "a"}
             ],
         },
+    )
+    assert all(p.name != "world-mcp" for p in door_only_plan.processes)
+    assert STDIO_PLAN_ENV not in door_only_plan.processes[0].environment
+
+    # Full coverage for `bank` by the world's authored tools, none for `local`: only `bank` is in
+    # STDIO_PLAN_ENV, `local` stays untouched.
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "tools.json").write_text(
+        json.dumps([{"name": "mcp__bank__a", "description": "a", "parameters": {}}]),
+        encoding="utf-8",
+    )
+    mixed_plan = with_stdio_mcp(
+        _plan_with_control(["python", "agent.py"]),
+        tmp_path,
+        {"tools": [{"name": "mcp__bank__a"}], "tool_entrypoints": []},
+        authoring=authoring,
     )
     assert any(p.name == "world-mcp" for p in mixed_plan.processes)
     control = next(p for p in mixed_plan.processes if p.name == "agent")
