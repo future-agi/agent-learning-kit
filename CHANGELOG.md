@@ -15,6 +15,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
     returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
     `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+- Path B policy capture proxy (`fi.alk.trainer_adapters.policy_capture.PolicyCaptureProxy`) now requires the
+  bearer token on every method (`GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` answer 401 without it and 405
+  with it), refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace, and exposes the token
+  as `auth_token`; `examples/path_b_grpo.py` passes it as `policy_api_key`.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
   clipped at `max_completion_length` or producing no action never re-run their last turn.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,
