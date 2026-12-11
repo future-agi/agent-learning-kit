@@ -187,6 +187,7 @@ def _write_runtime_evidence(
     world_isolation,
     chat_ingress,
     native_observation: bool = False,
+    invariants_skipped: bool = False,
     source_invariants_warnings: tuple[str, ...] = (),
     source_invariants_skipped: bool = False,
 ) -> None:
@@ -259,6 +260,12 @@ def _write_runtime_evidence(
             limitations.append(
                 "No saved source-data invariants applied to this candidate agent version; "
                 "source invariants were not re-authored during certify-only"
+            )
+        if invariants_skipped:
+            source_invariants = CheckStatus.NOT_APPLICABLE
+            limitations.append(
+                "source invariants were not re-checked for an uploaded bundle; "
+                "its seed is digest-verified"
             )
     one_world_at_a_time = (
         world_isolation is CheckStatus.NOT_APPLICABLE
@@ -843,6 +850,7 @@ class RuntimeValidationError(RuntimeError):
         cause: FailureCause | None = None,
         severity: Literal["hard", "soft"] = "hard",
         soft_problems: Sequence[RepairProblem] = (),
+        retryable_probe_candidate: bool = False,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -850,6 +858,7 @@ class RuntimeValidationError(RuntimeError):
         self.cause = cause
         self.severity: Literal["hard", "soft"] = severity
         self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
+        self.retryable_probe_candidate = retryable_probe_candidate
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -2290,6 +2299,7 @@ def _runtime_provider(
     capabilities = None if local_runtime else outbound.load_capabilities(unlink=False)
     transport = outbound.RequestsTransport()
     return process_runtime.ProcessRuntimeProvider(
+        check_host_engine_binaries=local_runtime,
         secrets_path=secrets,
         secret_purpose_map=hosted_entrypoint.job_secret_purposes(job),
         # A local parity run shares the host/container process namespace and must resolve
@@ -2342,6 +2352,7 @@ async def validate_once(
     secrets_path=Path("/run/futureagi/secrets.json"),
     local_runtime: bool = False,
     reuse_invariants_only: bool = False,
+    skip_invariants: bool = False,
     warn_on_source_invariants: bool = False,
     invariant_warnings: list[str] | None = None,
     review=None,
@@ -2664,7 +2675,8 @@ async def validate_once(
                 return 0
             lanes = len(runtimes) or 1
             phase = "scenarios"
-            scenarios = await asyncio.to_thread(load_scenarios, bundle)
+            # Loading must not run uploaded module bodies in this credential-bearing controller.
+            scenarios = await asyncio.to_thread(load_scenarios, bundle, defer_execution=True)
             if len(scenarios) != job.scenario_count:
                 raise RuntimeValidationError(
                     phase, "Runtime scenario count differs from the requested count"
@@ -2746,7 +2758,14 @@ async def validate_once(
                 authoring / "generic-harness" / "phase-observations"
             )
 
-            async def check_setup_once(scenario, invariants, against, keep_processes):
+            async def check_setup_once(
+                scenario,
+                invariants,
+                against,
+                keep_processes,
+                *,
+                require_ready: bool = False,
+            ):
                 nonlocal baseline_state_digest, input_files_updated
                 if isinstance(against, str):
                     against = await provider.clone_world_database(runtime, against)
@@ -2755,6 +2774,32 @@ async def validate_once(
                     await provider.reset(
                         against, work_directory=work, keep_processes=keep_processes
                     )
+                    if require_ready:
+                        runtime_state = getattr(against, "state", None)
+                        if (
+                            runtime_state is not None
+                            and runtime_state != process_runtime.RuntimeState.READY
+                        ):
+                            from .diagnostics import HarnessDiagnostic
+                            from .job import HarnessStage
+
+                            state_label = getattr(runtime_state, "value", runtime_state)
+                            detail = (
+                                f"{scenario.scenario_key}: agent did not become healthy "
+                                f"after restart (state={state_label})"
+                            )
+                            raise RuntimeValidationError(
+                                "runtime",
+                                detail,
+                                diagnostics=(
+                                    HarnessDiagnostic.create(
+                                        stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                        component="runtime_validation",
+                                        code="process_dependency_timeout",
+                                        message=detail,
+                                    ),
+                                ),
+                            )
                 world = await factory.create(against, rng=random.Random(job.seed or 0))
                 if generic and not external_provider:
                     current_digest = _baseline_world_digest(world)
@@ -2833,6 +2878,11 @@ async def validate_once(
                                 phase,
                                 f"{scenario.scenario_key}: ready precondition did not hold",
                             )
+
+            async def restart_for_agent_call(scenario) -> None:
+                # The agent is called next: use a full restart so its DB pool never holds
+                # terminated backends, and fail fast if the restarted runtime stays unhealthy.
+                await check_setup_once(scenario, [], None, False, require_ready=True)
 
             print(
                 f"runtime validation: {len(scenarios)} scenarios across {lanes} lane"
@@ -2920,7 +2970,7 @@ async def validate_once(
                         last_workflow_exc: Exception | None = None
                         for candidate in probe_order:
                             representative = candidate
-                            await check_setup(representative, [])
+                            await restart_for_agent_call(representative)
                             try:
                                 await probe_chat_workflow(
                                     job=job,
@@ -2946,25 +2996,32 @@ async def validate_once(
                                     getattr(d, "code", "")
                                     for d in (exc.diagnostics or ())
                                 }
-                                if not (
+                                # One prompt answered without tools is the agent's
+                                # choice; every candidate doing so is the failure.
+                                # Binding and tool_events errors share the code and
+                                # fail fast instead of masking their diagnostic.
+                                retryable_candidate = bool(
                                     diag_codes
                                     & {
                                         "chat_ingress_timeout",
                                         "chat_ingress_failed",
                                         "chat_target_failed",
                                     }
-                                ) or candidate is probe_order[-1]:
+                                ) or exc.retryable_probe_candidate
+                                if (
+                                    not retryable_candidate
+                                    or candidate is probe_order[-1]
+                                ):
                                     raise
                                 logger.warning(
                                     "seal chat workflow probe failed on %s (%s); trying next representative scenario",
                                     representative.scenario_key,
                                     ", ".join(sorted(diag_codes)) or type(exc).__name__,
                                 )
-                                await provider.reset(runtime, work_directory=work)
                         if last_workflow_exc is not None:
                             raise last_workflow_exc
                     else:
-                        await check_setup(representative, [])
+                        await restart_for_agent_call(representative)
                         source_key = (
                             getattr(representative, "source_scenario_key", None)
                             or representative.scenario_key
@@ -3034,18 +3091,26 @@ async def validate_once(
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
-            print("runtime validation: reviewing source data invariants", flush=True)
-            invariants[:] = await author_invariants(
-                source,
-                authoring,
-                baseline.read_only(),
-                endpoints=runtime.endpoints,
-                reuse_only=reuse_invariants_only,
-                allow_empty_on_reuse=warn_on_source_invariants,
-            )
-            # Review probes may have effects; none belongs in the test baseline.
-            await provider.reset(runtime, work_directory=work)
-            baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
+            if skip_invariants:
+                print(
+                    "source-data invariants: skipped for an uploaded bundle "
+                    "(seed is digest-verified)",
+                    flush=True,
+                )
+                invariants[:] = []
+            else:
+                print("runtime validation: reviewing source data invariants", flush=True)
+                invariants[:] = await author_invariants(
+                    source,
+                    authoring,
+                    baseline.read_only(),
+                    endpoints=runtime.endpoints,
+                    reuse_only=reuse_invariants_only,
+                    allow_empty_on_reuse=warn_on_source_invariants,
+                )
+                # Review probes may have effects; none belongs in the test baseline.
+                await provider.reset(runtime, work_directory=work)
+                baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
             try:
                 await check_invariants(baseline.read_only(), invariants)
             except ValueError as exc:
@@ -3235,6 +3300,7 @@ async def validate_once(
                     reset_equivalence=CheckStatus.PASSED,
                     world_isolation=world_isolation,
                     chat_ingress=chat_ingress,
+                    invariants_skipped=skip_invariants,
                     source_invariants_warnings=tuple(collected_invariant_warnings),
                     source_invariants_skipped=bool(
                         warn_on_source_invariants and not invariants

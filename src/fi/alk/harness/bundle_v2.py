@@ -197,6 +197,9 @@ class SourceProcess(BaseModel):
     source_component: str = Field(default=".", exclude=True)
     # Compiler-only workspace-root-relative files required by admitted build steps (e.g. TS compile configs).
     workspace_required_files: tuple[str, ...] = Field(default=(), exclude=True)
+    # Compiler-only marker when the build root widened for subfolder requirements.txt ancestor paths,
+    # keeping context_excludes subfolder-first without changing existing workspace precedence.
+    requirements_widened: bool = Field(default=False, exclude=True)
     build_commands: list[list[str]] = Field(default_factory=list)
     run_command: list[str] = Field(min_length=1)
     workspaces: dict[str, str] = Field(default_factory=dict)
