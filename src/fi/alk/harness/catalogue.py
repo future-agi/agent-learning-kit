@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from typing import Any
 from pathlib import Path
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from .json_file import write_json_atomic
 
@@ -149,9 +149,20 @@ class Catalogue(BaseModel):
     # Deliberately separate from sub-goals: these assess every scenario, while a sub-goal only
     # applies where a scenario names it.
     suite_evals: list[SuiteEval] = Field(default_factory=default_suite_evals)
+    _by_name: dict[str, SubGoal] | None = PrivateAttr(default=None)
+    _by_name_len: int = PrivateAttr(default=-1)
 
     def named(self, name: str) -> SubGoal | None:
-        return next((one for one in self.sub_goals if one.name == name), None)
+        if self._by_name is None or self._by_name_len != len(self.sub_goals):
+            index: dict[str, SubGoal] = {}
+            for one in self.sub_goals:
+                index.setdefault(one.name, one)
+            self._by_name = index
+            self._by_name_len = len(self.sub_goals)
+        found = self._by_name.get(name)
+        if found is not None and found.name == name:
+            return found
+        return None
 
     def names(self) -> set[str]:
         return {one.name for one in self.sub_goals}

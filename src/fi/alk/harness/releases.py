@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import errno
 import hashlib
 import html
@@ -1685,12 +1686,16 @@ def _check_profile(profile: PolicyProfile, policy: Policy) -> None:
 
 
 def _check_rule_coverage(
-    root: Path, profile: PolicyProfile, loaded: Sequence[tuple[SuiteScenario, Any]]
+    root: Path,
+    profile: PolicyProfile,
+    loaded: Sequence[tuple[SuiteScenario, Any]],
+    *,
+    catalogue: Any = None,
 ) -> None:
     """Every scored rule is graded by a catalogue sub-goal that a scenario in this suite names."""
     from .catalogue import load_catalogue
 
-    catalogue = load_catalogue(root)
+    catalogue = load_catalogue(root) if catalogue is None else catalogue
     named = {name for _entry, scenario in loaded for name in scenario.sub_goals}
     problems: list[str] = []
     for rule, sub_goals in profile.scored_agent_rules.items():
@@ -1756,6 +1761,7 @@ def _check_suite_contents(
     scenarios: Sequence[SuiteScenario],
     *,
     parent: tuple[Path, SuiteReleaseV1] | None,
+    preloaded: Mapping[str, Any] | None = None,
 ) -> list[Any]:
     from .folder import read_folder
 
@@ -1776,7 +1782,11 @@ def _check_suite_contents(
     )
     for entry in scenarios:
         folder = Path(entry.path).name
-        scenario = read_folder(root, folder)
+        scenario = (
+            preloaded.get(folder)
+            if preloaded is not None and folder in preloaded
+            else read_folder(root, folder)
+        )
         if scenario is None:
             problems.append(f"{entry.key}: {entry.path}/scenario.json missing")
             continue
@@ -1813,11 +1823,13 @@ def _prove_all(
     profile: PolicyProfile,
     loaded: Sequence[tuple[SuiteScenario, Any]],
     on_progress: Callable[[str, int, int], None] | None = None,
+    *,
+    catalogue: Any = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
-    from .prove import prove
+    from .prove import _WorldProofCache, prove
 
-    catalogue = load_catalogue(root)
+    catalogue = load_catalogue(root) if catalogue is None else catalogue
     attached = frozenset(attached_tool_names(environment_root))
     state_changing = frozenset(
         tool.name for tool in load_tools(environment_root) if tool.mutates_state
@@ -1828,36 +1840,40 @@ def _prove_all(
         world_root = Path(scratch) / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
         apply_policy_profile(world_root, policy, profile)
-        for index, (entry, scenario) in enumerate(loaded):
-            if on_progress:
-                on_progress("sqlite", index, len(loaded))
-            proof = prove(
-                scenario,
-                catalogue,
-                world_root,
-                postgres_only=attached,
-                state_changing=state_changing,
-                # Sealing rests on what code proves, so no judge is asked about a cited rule.
-                conflict_judge=lambda _expected, _rule: (None, ""),
-            )
-            results[entry.key] = {
-                "holds": proof.holds,
-                "gates": proof.gates(),
-                "weak": proof.weak,
-                "assumed": proof.assumed,
-                "refused": proof.refused,
-                "broken": proof.broken,
-                "judged_only": proof.judged_only,
-                # Only when true, so releases without attached servers keep their digests.
-                **({"postgres_only": True} if proof.postgres_only else {}),
-            }
-            if not proof.holds or proof.assumed:
-                reason = (
-                    f"steps assumed, not executed: {proof.assumed}"
-                    if proof.holds
-                    else proof.why()
+        with (
+            _WorldProofCache.open(world_root) or contextlib.nullcontext()
+        ) as world_cache:
+            for index, (entry, scenario) in enumerate(loaded):
+                if on_progress:
+                    on_progress("sqlite", index, len(loaded))
+                proof = prove(
+                    scenario,
+                    catalogue,
+                    world_root,
+                    postgres_only=attached,
+                    state_changing=state_changing,
+                    # Sealing rests on what code proves, so no judge is asked about a cited rule.
+                    conflict_judge=lambda _expected, _rule: (None, ""),
+                    _world_cache=world_cache,
                 )
-                failures.append(f"{entry.key}: {reason}")
+                results[entry.key] = {
+                    "holds": proof.holds,
+                    "gates": proof.gates(),
+                    "weak": proof.weak,
+                    "assumed": proof.assumed,
+                    "refused": proof.refused,
+                    "broken": proof.broken,
+                    "judged_only": proof.judged_only,
+                    # Only when true, so releases without attached servers keep their digests.
+                    **({"postgres_only": True} if proof.postgres_only else {}),
+                }
+                if not proof.holds or proof.assumed:
+                    reason = (
+                        f"steps assumed, not executed: {proof.assumed}"
+                        if proof.holds
+                        else proof.why()
+                    )
+                    failures.append(f"{entry.key}: {reason}")
     if on_progress:
         on_progress("sqlite", len(loaded), len(loaded))
     if failures:
@@ -1914,6 +1930,8 @@ class PostgresProof:
         environment_root: Path,
         profile: PolicyProfile,
         admin_dsn: str,
+        *,
+        catalogue: Any = None,
     ) -> None:
         import secrets
 
@@ -1923,7 +1941,9 @@ class PostgresProof:
         self._environment_root = environment_root
         self._profile = profile
         self._admin_dsn = admin_dsn
-        self._catalogue = load_catalogue(suite_root)
+        self._catalogue = (
+            load_catalogue(suite_root) if catalogue is None else catalogue
+        )
         self._handlers = load_handlers(
             environment_root / TOOLS, environment_root / WORLD / "handlers"
         )
@@ -1934,6 +1954,10 @@ class PostgresProof:
         self._login = f"{self._base}_login"
         self._password = secrets.token_urlsafe(24)
         self.server_version = ""
+        self._target_ready = False
+        self._snapshot: Any = None
+        self._baseline_counts: dict[str, int] | None = None
+        self._reader_url: str | None = None
 
     def _dsn(self, database: str) -> str:
         from psycopg import conninfo
@@ -1952,16 +1976,42 @@ class PostgresProof:
 
         reader_url = None
         if reads_database(self._servers):
-            reader_url = ensure_reader_login(
-                self._dsn(self._target), f"{self._target}_reader"
-            )
+            if self._reader_url is None:
+                self._reader_url = ensure_reader_login(
+                    self._dsn(self._target), f"{self._target}_reader"
+                )
+            reader_url = self._reader_url
         return attach_servers(self._servers, reader_url, cwd=self._environment_root)
 
-    def _fresh_world(self) -> None:
+    def _fresh_world_from_template(self) -> None:
         self._admin(
             f'DROP DATABASE IF EXISTS "{self._target}" WITH (FORCE)',
             f'CREATE DATABASE "{self._target}" TEMPLATE "{self._base}"',
         )
+        self._target_ready = True
+
+    def _fresh_world(self) -> None:
+        from .world.stores import StoreError, WorldResetRefused
+        from .world.stores.postgres import AttachedPostgresStore
+
+        if self._target_ready and self._snapshot is not None:
+            admin_store = AttachedPostgresStore(
+                self._world_dsn(), admin_dsn=self._dsn(self._target)
+            )
+            try:
+                admin_store.restore(self._snapshot)
+                return
+            except (StoreError, WorldResetRefused):
+                pass
+        self._fresh_world_from_template()
+        if self._snapshot is None:
+            admin_store = AttachedPostgresStore(
+                self._world_dsn(), admin_dsn=self._dsn(self._target)
+            )
+            self._snapshot = admin_store.freeze()
+            self._baseline_counts = {
+                table: len(rows) for table, rows in admin_store.state().items()
+            }
 
     def _admin(self, *statements: str) -> None:
         import psycopg
@@ -2008,6 +2058,10 @@ class PostgresProof:
             f'DROP ROLE IF EXISTS "{self._target}_reader"',
             f'DROP ROLE IF EXISTS "{self._login}"',
         )
+        self._target_ready = False
+        self._snapshot = None
+        self._baseline_counts = None
+        self._reader_url = None
 
     def checks(self, scenario: Any, catalogue: Any = None) -> list[tuple[str, str]]:
         return [
@@ -2035,6 +2089,28 @@ class PostgresProof:
         finally:
             attached.close()
 
+    def _prepare(self, scenario: Any) -> tuple[str, Any, Any]:
+        """Reset the proof database, apply scenario setup, and run readiness checks."""
+        import random
+
+        from .folder import apply_setup, check_ready
+        from .world.handle import HostedWorld
+        from .world.stores.postgres import AttachedPostgresStore
+
+        self._fresh_world()
+        dsn = self._world_dsn()
+        store = AttachedPostgresStore(dsn)
+        counts = (
+            dict(self._baseline_counts)
+            if self._baseline_counts is not None
+            else {table: len(rows) for table, rows in store.state().items()}
+        )
+        world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
+        ready = apply_setup(scenario, world)
+        if ready.ok:
+            ready = check_ready(scenario, world)
+        return dsn, world, ready
+
     def attempt(
         self,
         scenario: Any,
@@ -2047,65 +2123,54 @@ class PostgresProof:
         """`calls` are `(tool, arguments)` in `binding`'s vocabulary, played in order. With
         `observed`, nothing is played: the checks see an untouched world and those calls.
         `catalogue` grades with sub-goals not yet written to the suite."""
-        import random
-
         from .checks import reference_of, run_check
-        from .folder import apply_setup, check_ready
-        from .world.handle import HostedWorld
         from .world.runtime import Call
-        from .world.stores.postgres import AttachedPostgresStore
         from .world_tools import WorldTools
 
-        self._fresh_world()
-        dsn = self._world_dsn()
-        store = AttachedPostgresStore(dsn)
-        tools = WorldTools(
-            self._handlers,
-            self.environment_tools,
-            dsn,
-            binding=binding,
-            attached=self._attach(),
-        )
-        counts = {table: len(rows) for table, rows in store.state().items()}
-        world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
-        ready = apply_setup(scenario, world)
-        if ready.ok:
-            ready = check_ready(scenario, world)
+        dsn, world, ready = self._prepare(scenario)
         played: list[Any] = []
         faults: list[str] = []
         outcomes: list[Any] = []
-        try:
-            for tool, arguments in calls if ready.ok and observed is None else ():
-                outcome = tools.call(tool, arguments)
-                outcomes.append(outcome)
-                if outcome.status == "fault":
-                    faults.append(f"{tool}: {outcome.error}")
-                ok, refused = outcome.status == "ok", outcome.status == "refused"
-                # The calls a run's checks read are the trace rows: environment operations, all
-                # failed when the agent call was not ok, or one row named by the agent tool.
-                played.extend(
-                    Call(
-                        name=operation.tool,
-                        arguments=dict(operation.arguments),
-                        result=operation.result if ok else None,
-                        ok=ok,
-                        refused=refused,
-                        error=outcome.error,
-                    )
-                    for operation in outcome.operations
-                )
-                if not outcome.operations:
-                    played.append(
+        if ready.ok and observed is None and calls:
+            tools = WorldTools(
+                self._handlers,
+                self.environment_tools,
+                dsn,
+                binding=binding,
+                attached=self._attach(),
+            )
+            try:
+                for tool, arguments in calls:
+                    outcome = tools.call(tool, arguments)
+                    outcomes.append(outcome)
+                    if outcome.status == "fault":
+                        faults.append(f"{tool}: {outcome.error}")
+                    ok, refused = outcome.status == "ok", outcome.status == "refused"
+                    # The calls a run's checks read are the trace rows: environment operations, all
+                    # failed when the agent call was not ok, or one row named by the agent tool.
+                    played.extend(
                         Call(
-                            name=tool,
-                            arguments=arguments if isinstance(arguments, dict) else {},
-                            ok=False,
+                            name=operation.tool,
+                            arguments=dict(operation.arguments),
+                            result=operation.result if ok else None,
+                            ok=ok,
                             refused=refused,
                             error=outcome.error,
                         )
+                        for operation in outcome.operations
                     )
-        finally:
-            tools.close()
+                    if not outcome.operations:
+                        played.append(
+                            Call(
+                                name=tool,
+                                arguments=arguments if isinstance(arguments, dict) else {},
+                                ok=False,
+                                refused=refused,
+                                error=outcome.error,
+                            )
+                        )
+            finally:
+                tools.close()
         if ready.ok and observed is not None:
             played = list(observed)
         # The checks see the scenario's reference (the values its solution marks fixed), as they do
@@ -2125,6 +2190,48 @@ class PostgresProof:
             played,
         )
 
+    def grade_observed(
+        self,
+        scenario: Any,
+        traces: Sequence[Sequence[Any]],
+        *,
+        catalogue: Any = None,
+    ) -> list[Attempt]:
+        """Grade several pre-recorded call traces on one untouched PostgreSQL world."""
+        from .checks import reference_of, run_check
+
+        _, world, ready = self._prepare(scenario)
+        if not ready.ok:
+            return [Attempt(ready, [], [], [], list(trace)) for trace in traces]
+        reference = reference_of(getattr(scenario, "solution", None) or [])
+        check_sources = self.checks(scenario, catalogue)
+        ro_world = world.read_only()
+        results: list[Attempt] = []
+        for trace in traces:
+            played_list = list(trace)
+            results.append(
+                Attempt(
+                    ready,
+                    [],
+                    [
+                        (
+                            name,
+                            run_check(
+                                source,
+                                ro_world,
+                                played_list,
+                                name=name,
+                                reference=reference,
+                            ),
+                        )
+                        for name, source in check_sources
+                    ],
+                    [],
+                    played_list,
+                )
+            )
+        return results
+
 
 def postgres_verdict(
     proof: PostgresProof, scenario: Any, *, catalogue: Any = None
@@ -2142,34 +2249,53 @@ def postgres_verdict(
         [(step.tool, dict(step.arguments)) for step in scenario.solution],
         catalogue=catalogue,
     )
-    untouched = proof.attempt(scenario, [], catalogue=catalogue)
-    weak = [name for name, outcome in untouched.checks if outcome.held]
-    # As on SQLite: a check that credits an attempted call without its effect, whether the call
-    # crashed or succeeded.
-    credited = [
-        name
-        for name, outcome in (
+    need_crashed = bool(solved.played)
+    need_without_effect = solved.holds and any(
+        call.ok and call.name in state_changing for call in solved.played
+    )
+    if (
+        type(proof).attempt is PostgresProof.attempt
+        and hasattr(proof, "grade_observed")
+    ):
+        traces: list[Sequence[Any]] = [[]]
+        if need_crashed:
+            traces.append(crashed(solved.played))
+        if need_without_effect:
+            traces.append(without_effect(solved.played, state_changing))
+        graded = proof.grade_observed(scenario, traces, catalogue=catalogue)
+        untouched = graded[0]
+        credited_checks = graded[1].checks if need_crashed else []
+        trusted_checks = (
+            graded[1 + int(need_crashed)].checks if need_without_effect else []
+        )
+    else:
+        untouched = proof.attempt(scenario, [], catalogue=catalogue)
+        credited_checks = (
             proof.attempt(
                 scenario, [], observed=crashed(solved.played), catalogue=catalogue
             ).checks
-            if solved.played
+            if need_crashed
             else []
         )
-        if outcome.held and name not in weak
-    ]
-    trusted = [
-        name
-        for name, outcome in (
+        trusted_checks = (
             proof.attempt(
                 scenario,
                 [],
                 observed=without_effect(solved.played, state_changing),
                 catalogue=catalogue,
             ).checks
-            if solved.holds
-            and any(call.ok and call.name in state_changing for call in solved.played)
+            if need_without_effect
             else []
         )
+    weak = [name for name, outcome in untouched.checks if outcome.held]
+    # As on SQLite: a check that credits an attempted call without its effect, whether the call
+    # crashed or succeeded.
+    credited = [
+        name for name, outcome in credited_checks if outcome.held and name not in weak
+    ]
+    trusted = [
+        name
+        for name, outcome in trusted_checks
         if outcome.held and name not in weak and name not in credited
     ]
     holds = solved.holds and not weak and not credited and not trusted
@@ -2208,15 +2334,21 @@ def _prove_on_postgres(
     loaded: Sequence[tuple[SuiteScenario, Any]],
     admin_dsn: str,
     on_progress: Callable[[str, int, int], None] | None = None,
+    *,
+    catalogue: Any = None,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
     results: dict[str, Any] = {}
     failures: list[str] = []
-    with PostgresProof(root, environment_root, profile, admin_dsn) as proof:
+    with PostgresProof(
+        root, environment_root, profile, admin_dsn, catalogue=catalogue
+    ) as proof:
         for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
                 on_progress("postgres", index, len(loaded))
-            results[entry.key], reason = postgres_verdict(proof, scenario)
+            results[entry.key], reason = postgres_verdict(
+                proof, scenario, catalogue=proof._catalogue
+            )
             if reason:
                 failures.append(f"{entry.key}: {reason}")
     if on_progress:
@@ -2270,10 +2402,12 @@ def seal_suite_release(
         "suite_policy_profile_invalid",
     )
     _check_profile(profile, policy)
+    preloaded_scenarios: dict[str, Any] | None = None
     if scenarios is None:
         if not (root / SCENARIOS).is_dir():
             raise ReleaseError("suite_release_invalid", f"{SCENARIOS}/ is missing")
         entries: list[SuiteScenario] = []
+        preloaded_scenarios = {}
         for folder in sorted(
             path for path in (root / SCENARIOS).iterdir() if path.is_dir()
         ):
@@ -2282,6 +2416,7 @@ def seal_suite_release(
                 raise ReleaseError(
                     "suite_scenario_invalid", f"{folder.name}: scenario.json missing"
                 )
+            preloaded_scenarios[folder.name] = scenario
             entries.append(
                 SuiteScenario(
                     key=scenario.scenario_key,
@@ -2306,16 +2441,30 @@ def seal_suite_release(
             "scenarios": [entry.model_dump(mode="json") for entry in entries],
         },
     )
-    loaded = _check_suite_contents(root, entries, parent=parent)
-    if drift := check_file_drift(root, load_catalogue(root)):
+    loaded = _check_suite_contents(
+        root, entries, parent=parent, preloaded=preloaded_scenarios
+    )
+    catalogue = load_catalogue(root)
+    scenario_map = {Path(entry.path).name: scenario for entry, scenario in loaded}
+    if drift := check_file_drift(root, catalogue, scenarios=scenario_map):
         raise ReleaseError("suite_check_files_invalid", "; ".join(drift))
-    _check_rule_coverage(root, profile, loaded)
+    _check_rule_coverage(root, profile, loaded, catalogue=catalogue)
     _check_simulator_prompt(root)
     from .suite_splits import sealed_splits
 
-    splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
+    splits = sealed_splits(
+        root, name, loaded, parent[0] if parent else None, catalogue=catalogue
+    )
     (root / PROOFS).unlink(missing_ok=True)
-    proofs = _prove_all(root, environment_root, policy, profile, loaded, on_progress=on_progress)
+    proofs = _prove_all(
+        root,
+        environment_root,
+        policy,
+        profile,
+        loaded,
+        on_progress=on_progress,
+        catalogue=catalogue,
+    )
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
     ):
@@ -2326,7 +2475,13 @@ def seal_suite_release(
         )
     runtime = (
         _prove_on_postgres(
-            root, environment_root, profile, loaded, postgres_dsn, on_progress=on_progress
+            root,
+            environment_root,
+            profile,
+            loaded,
+            postgres_dsn,
+            on_progress=on_progress,
+            catalogue=catalogue,
         )
         if postgres_dsn
         else None
@@ -3093,7 +3248,11 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
-        if not bound and not stdio_tools:
+        if (
+            not bound
+            and not stdio_tools
+            and not (stdio is not None and stdio.passthrough)
+        ):
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "none of the agent's tools runs in its own process, so none can be routed to the world",
@@ -3146,8 +3305,9 @@ def _code_agent_process(
             framework = str(code_agent.get("framework") or "").strip()
             if framework:
                 environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
-        # Every stdio server in the file is swapped, including one none of the declared tools is
-        # on (a third-party server, say): it lists nothing and answers every call as not served,
+        # Every stdio server in the file is swapped: one with named tools lists only those; a
+        # passthrough (`*`) server for a zero-tool dynamic-discovery agent forwards the world's
+        # tools; any other third-party server lists nothing and answers every call as not served,
         # so the agent never starts a real server in the world.
         if stdio is not None:
             environment[STDIO_PLAN_ENV] = stdio.as_environment()

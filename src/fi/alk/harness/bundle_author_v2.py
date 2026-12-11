@@ -72,6 +72,7 @@ from .bundle_v2 import (
     StoreEntry,
     compute_inputs_digest,
     load_bundle_v2,
+    readiness_probe_path,
     seal_bundle_v2,
 )
 from .contract import (
@@ -1837,6 +1838,27 @@ _COREPACK_ENV = (
 # Pinned npm keeps the byte-identical v1 argv so already-sealed bundles stay recognized.
 _NPM_INSTALL = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
 _NPM_INSTALL_UNPINNED = [*_COREPACK_ENV, "corepack", "npm", "ci", "--ignore-scripts"]
+_NPM_INSTALL_UNLOCKED = [
+    *_COREPACK_ENV,
+    "corepack",
+    "npm",
+    "install",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--no-package-lock",
+]
+_NPM_INSTALL_PINNED_UNLOCKED = [
+    "env",
+    "COREPACK_ENV_FILE=0",
+    "corepack",
+    "npm",
+    "install",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--no-package-lock",
+]
 # Unpinned pnpm installs use the image's bundled Corepack pnpm version; repos with older lockfile
 # formats (e.g. pnpm 8 lockfile v6) should pin an exact packageManager in package.json.
 _PNPM_INSTALL = [
@@ -1873,6 +1895,8 @@ _YARN_BERRY_INSTALL = [
 _NODE_INSTALLS: dict[tuple[str, ...], str] = {
     tuple(_NPM_INSTALL): "package-lock.json",
     tuple(_NPM_INSTALL_UNPINNED): "package-lock.json",
+    tuple(_NPM_INSTALL_UNLOCKED): "package.json",
+    tuple(_NPM_INSTALL_PINNED_UNLOCKED): "package.json",
     tuple(_PNPM_INSTALL): "pnpm-lock.yaml",
     tuple(_YARN1_INSTALL): "yarn.lock",
     tuple(_YARN_BERRY_INSTALL): "yarn.lock",
@@ -1880,6 +1904,8 @@ _NODE_INSTALLS: dict[tuple[str, ...], str] = {
 _NODE_INSTALL_COMMANDS = (
     _NPM_INSTALL,
     _NPM_INSTALL_UNPINNED,
+    _NPM_INSTALL_UNLOCKED,
+    _NPM_INSTALL_PINNED_UNLOCKED,
     _PNPM_INSTALL,
     _YARN1_INSTALL,
     _YARN_BERRY_INSTALL,
@@ -2701,7 +2727,7 @@ def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
 
 
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
-    """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile."""
+    """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile or unlocked npm manifest."""
     from .instrumentation_evidence import names_workspace_member
     command = list(kwargs.get("run_override") or [])
     if (
@@ -2748,14 +2774,31 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         )
 
     locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
-    if len(locks) != 1 or locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS:
+    if len(locks) > 1 or (
+        len(locks) == 1 and locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS
+    ):
         raise BundleAuthorError(
             "runtime_node_lock_required: expected exactly one lockfile "
             "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
         )
-    lock_name = locks[0]
-    lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
-    lock_path = ws_root / lock_name
+
+    pnpm_ws = ws_root / "pnpm-workspace.yaml"
+    lock_name: str | None = locks[0] if locks else None
+    if lock_name is not None:
+        lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
+        lock_path: Path | None = ws_root / lock_name
+    else:
+        if any((ws_root / name).is_symlink() for name in _NODE_ALL_LOCKS):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        if pinned and pinned_manager != "npm":
+            raise BundleAuthorError(
+                f"runtime_node_lock_required: packageManager pins {pinned_manager}, "
+                "which requires a lockfile"
+            )
+        if pnpm_ws.exists() or pnpm_ws.is_symlink():
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        lock_manager = "npm"
+        lock_path = None
 
     yarn_berry = False
     if pinned:
@@ -2765,7 +2808,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
                 f"which does not match {lock_name}"
             )
         yarn_berry = pinned_manager == "yarn" and pinned_major >= 2
-    elif lock_manager == "yarn":
+    elif lock_manager == "yarn" and lock_path is not None:
         if lock_path.is_symlink() or not lock_path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
         if _yarn_lock_is_berry(lock_path):
@@ -2775,7 +2818,6 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         yarn_berry = False
 
     # Validate pnpm-workspace.yaml and ensure workspace declaration matches the active package manager.
-    pnpm_ws = ws_root / "pnpm-workspace.yaml"
     if pnpm_ws.exists() or pnpm_ws.is_symlink():
         if lock_manager != "pnpm":
             raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
@@ -2809,7 +2851,10 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     elif lock_manager == "pnpm":
         _check_pnpm_node_version(member, source, ws_manifest, member_manifest, ws_doc)
 
-    for path in (ws_manifest_path, member_manifest_path, lock_path):
+    manifest_paths = [ws_manifest_path, member_manifest_path]
+    if lock_path is not None:
+        manifest_paths.append(lock_path)
+    for path in manifest_paths:
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
@@ -2827,7 +2872,12 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         ]
 
     if lock_manager == "npm":
-        install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
+        if lock_path is not None:
+            install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
+        else:
+            install_cmd = list(
+                _NPM_INSTALL_PINNED_UNLOCKED if pinned else _NPM_INSTALL_UNLOCKED
+            )
     elif lock_manager == "pnpm":
         install_cmd = list(_PNPM_INSTALL)
     else:
@@ -5784,7 +5834,7 @@ def resolve_environment_plan(
         else ""
     )
     interface_port = interface.get("port")
-    interface_health_path = str(interface.get("health_path") or "/health")
+    interface_health_path = readiness_probe_path(interface.get("health_path"))
 
     # A connect-only provider target is hosted by Vapi/Retell and is addressed by the
     # provider ID in the job.  When no repository was submitted there is deliberately no
@@ -6124,7 +6174,11 @@ def resolve_environment_plan(
                 readiness.append(
                     ReadinessProbeV2(
                         capability=slug,
-                        path=interface_health_path if declared_runtime else "/health",
+                        path=(
+                            interface_health_path
+                            if slug == "target_http" and declared_runtime and interface
+                            else "/health"
+                        ),
                         timeout_seconds=180,
                     )
                 )
@@ -6671,9 +6725,10 @@ def resolve_environment_plan(
                         "/health"
                         if is_command_adapter
                         or is_callback
+                        or is_graph
                         or is_mcp_adapter
                         or is_streamlit_adapter
-                        else interface_health_path
+                        else (interface_health_path if interface else "/health")
                     ),
                     timeout_seconds=server_start_seconds(runtime_command, 180),
                 )
@@ -7251,7 +7306,9 @@ def _package_process_sources(
                 return (node_prefix / rel_name).as_posix()
 
             required = ["package.json", *startup_files]
-            root_required = [_at_node_root(node_lockfile), _at_node_root("package.json")]
+            root_required = list(
+                dict.fromkeys([_at_node_root(node_lockfile), _at_node_root("package.json")])
+            )
             pnpm_ws_path = node_root / "pnpm-workspace.yaml"
             if pnpm_ws_path.exists():
                 root_required.append(_at_node_root("pnpm-workspace.yaml"))

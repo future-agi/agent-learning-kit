@@ -235,12 +235,15 @@ Find, in roughly this order:
    `runtime.interface.completed_tool_events` to collect completed results, including errors. Pair
    actions and observations using source identifiers and preserve conversation correlation. Inspect
    success, error and rejection event producers, including native tool result wrappers. Completion
-   status means execution ended, not that it succeeded. When source defines a nullable boolean or
-   string error field inside the result, declare `result_error_path` relative to `result_path`.
-   ALK decodes a JSON-text result once for classification and preserves the original result.
-   Missing, null, false or empty string reports no error; true or nonempty string reports failure.
-   Other values and incompatible traversal invalidate the evidence. Declare this convention only
-   when supported by the source, and retain any existing boolean `error_path`.
+   status means execution ended, not that it succeeded. Use `error_path` only for a boolean or
+   nullable boolean/string error field directly on each completed row or observation event; do not
+   copy `result_error_path` into `error_path` when the error field lives inside the result. When
+   source defines a nullable boolean or string error field inside the result, declare
+   `result_error_path` relative to `result_path`. ALK decodes a JSON-text result once for
+   classification and preserves the original result. For both fields, missing, null, false or
+   empty string reports no error; true or nonempty string reports failure. Other values and
+   incompatible traversal invalidate the evidence. Declare either convention only when supported by
+   the source, and retain any existing row or observation `error_path`.
    Declare distinct failed terminal kinds with
    `completed_tool_events.failure_events`, each containing `kind`, `action_id_path` and `result_path`.
    Verify that all terminal kinds join the same action identifier; chronological parents are not
@@ -356,9 +359,11 @@ Find, in roughly this order:
    language and version, where imports resolve from, and whether it has a Dockerfile of its own.
    Record a Node.js project as `language: node` with its Node version, the Node command its
    source starts (node, a package.json script via npm/pnpm/yarn, or a local package
-   binary) and, as `workdir`, the package folder holding its package.json (with its
-   lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
-   the workspace root); record Bun only when its source
+   binary) and, as `workdir`, the package folder holding its package.json (with at most
+   one lockfile — package-lock.json, pnpm-lock.yaml, or yarn.lock — in that folder or at
+   the workspace root; npm projects without a lockfile install natively with
+   `npm install --ignore-scripts --no-package-lock`, while pnpm/yarn and pinned non-npm
+   require their lockfile and multiple or unsupported lockfiles are refused); record Bun only when its source
    pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published

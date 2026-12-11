@@ -418,6 +418,13 @@ class ReadinessProbeV2(BaseModel):
     interval_seconds: float = Field(default=1.0, gt=0, le=60)
 
 
+def readiness_probe_path(health_path: object) -> str | None:
+    raw = str(health_path or "").strip()
+    if not raw:
+        return None
+    return raw if raw.startswith("/") else "/" + raw
+
+
 class BundleFileV2(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

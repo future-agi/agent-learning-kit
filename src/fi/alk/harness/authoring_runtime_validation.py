@@ -46,6 +46,7 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+from .voice_transport import detect_unsupported_voice_transport
 
 if TYPE_CHECKING:
     from .diagnostics import UnsupportedTargetRefusal
@@ -176,6 +177,8 @@ def _write_runtime_evidence(
     job,
     authoring: Path,
     manifest,
+    source: Path | None = None,
+    stubbed_stdio_mcp: bool = False,
     count: int,
     external_provider: bool,
     tool_report,
@@ -301,6 +304,42 @@ def _write_runtime_evidence(
                 "declared tables were not compared for proof runs no one tool wrote in: "
                 + "; ".join(skipped)
             )
+    from .mcp_stdio_plan import (
+        MCP_CONFIG_FILE,
+        STDIO_PLAN_ENV,
+        STDIO_VALIDATION_ENV,
+        plan_stdio_servers,
+    )
+
+    if stubbed_stdio_mcp or any(
+        getattr(process, "environment", {}).get(STDIO_VALIDATION_ENV) == "1"
+        for process in (getattr(manifest, "processes", ()) or ())
+    ):
+        limitations.append(
+            "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
+        )
+    elif source is not None:
+        from .bundle_author_v2 import _unwrapped_start
+
+        control_service = getattr(getattr(manifest, "runtime", None), "control_service", None)
+        for process in getattr(manifest, "processes", ()) or ():
+            if (
+                getattr(process, "name", None) == control_service
+                and STDIO_PLAN_ENV not in getattr(process, "environment", {})
+            ):
+                root = (source / process.working_directory).resolve()
+                _, folder = _unwrapped_start(list(process.run_command))
+                config_file = root / folder / MCP_CONFIG_FILE
+                if config_file.exists() or config_file.is_symlink():
+                    start = (root / folder).resolve()
+                    if (
+                        not start.is_relative_to(root)
+                        and plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
+                        is not None
+                    ):
+                        limitations.append(
+                            "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
+                        )
     scenarios = authoring / "scenarios"
     if not scenarios.exists():
         scenarios = authoring / "scenario"
@@ -1979,8 +2018,6 @@ def check_unsupported_voice_transport(
     job: Any,
 ) -> RuntimeValidationError | None:
     """Return a non-retryable refusal error when an auto-voice repo uses a non-LiveKit transport."""
-    from .voice_transport import detect_unsupported_voice_transport
-
     agent_conn = getattr(job, "agent", None)
     job_source = getattr(job, "source", None)
     refusal = detect_unsupported_voice_transport(
@@ -2280,6 +2317,7 @@ def _runtime_provider(
             capabilities.expires_at if capabilities is not None else None
         ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
+        runtime_validation=True,
     )
 
 
@@ -2830,6 +2868,7 @@ async def validate_once(
                         job=job,
                         authoring=authoring,
                         manifest=manifest,
+                        source=source,
                         count=len(scenarios),
                         external_provider=True,
                         tool_report=tool_report,
@@ -3187,6 +3226,8 @@ async def validate_once(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
+                    source=source,
+                    stubbed_stdio_mcp=getattr(provider, "stubbed_stdio_mcp", False),
                     count=len(scenarios),
                     external_provider=False,
                     tool_report=tool_report,

@@ -1345,6 +1345,10 @@ def suite_summary(kept: list[Scenario], grid: dict[str, list[str]] | None) -> st
     return "\n".join(lines)
 
 
+def _norm_prompt_text(value: Any) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
 def _already_in_the_suite(
     args: dict[str, Any],
     kept: list[Scenario],
@@ -1352,11 +1356,14 @@ def _already_in_the_suite(
     *,
     wanted: int = 0,
     grid: dict[str, list[str]] | None = None,
+    allow_same_cell: bool = False,
 ) -> str:
     """Why this scenario is one the suite already has, or "" when it is new. The limits scale with the suite asked
     for (`wanted`) and the plan's variety (`grid`): a cell may hold one scenario per the suite's share of each cell
-    before another asserting the same sub-goals adds nothing. Only a full name is held unique; names are the
-    writer's to vary."""
+    before another asserting the same sub-goals adds nothing. When `allow_same_cell` is True (targeted variations),
+    cell collisions are allowed while duplicate normalized `(instruction, initial_message)` prompts and duplicate
+    non-empty `initial_message` openings are refused (casefold and collapsed whitespace); full caller names remain
+    strictly unique."""
     per_cell = max(1, -(-wanted // _cells_in(grid))) if wanted and grid else 1
     alike = 0
     name = str(args.get("name") or "").strip()
@@ -1370,7 +1377,10 @@ def _already_in_the_suite(
         for one in (args.get("sub_goals") or [])
     }
     persona = args.get("persona") or {}
-    first = " ".join(str(persona.get("name") or "").lower().split())
+    persona_map = persona if isinstance(persona, dict) else {}
+    first = " ".join(str(persona_map.get("name") or "").lower().split())
+    my_instruction = _norm_prompt_text(args.get("instruction"))
+    my_opening = _norm_prompt_text(persona_map.get("initial_message"))
     # Parallel writers start empty, so only the saved suite shows names a sibling already used.
     if first and first in (elsewhere or set()):
         return (
@@ -1381,7 +1391,7 @@ def _already_in_the_suite(
     for one in kept:
         if one.name == name:
             continue
-        if coverage and goals:
+        if not allow_same_cell and coverage and goals:
             theirs = {
                 str(axis): str(level)
                 for axis, level in (one.coverage or {}).items()
@@ -1408,6 +1418,26 @@ def _already_in_the_suite(
                         "cell that holds fewer, or give it a different thing to find out: the variation "
                         "that counts is what the caller withholds, not their name or address"
                     )
+        if allow_same_cell:
+            their_opening = _norm_prompt_text(
+                one.persona.initial_message if one.persona is not None else ""
+            )
+            if (
+                (my_instruction or my_opening)
+                and _norm_prompt_text(one.instruction) == my_instruction
+                and their_opening == my_opening
+            ):
+                return (
+                    f"{one.name!r} already has the same instruction and initial_message. "
+                    "Write a variation with fresh wording and caller details instead of "
+                    "repeating the same prompt"
+                )
+            if my_opening and their_opening == my_opening:
+                return (
+                    f"{one.name!r} already has the same initial_message. "
+                    "Write a variation with a fresh caller opening instead of "
+                    "repeating the same initial_message"
+                )
         if first and one.persona is not None:
             if " ".join(str(one.persona.name or "").lower().split()) == first:
                 return (
@@ -4617,7 +4647,7 @@ def scenario_tools(
         """What the suite is written to: what was asked for, or fewer when the plan supports only that many."""
         return (
             min(asked_count(), int(target["supports"]))
-            if target.get("supports")
+            if target.get("supports") and not target.get("variations")
             else asked_count()
         )
 
@@ -5504,7 +5534,8 @@ def scenario_tools(
     def needs_a_round() -> bool:
         """Whether what is left to write is more than one writer's share, with a grid to deal and no round out."""
         return (
-            bool(target.get("axes"))
+            not target.get("variations")
+            and bool(target.get("axes"))
             and not target.get("no_rounds")
             and cap() - len(kept) > max(cases_per_writer(), deal_above())
             and not _round_out()
@@ -5613,14 +5644,19 @@ def scenario_tools(
         )
         if strayed:
             return _refuse(strayed)
+        variations = bool(target.get("variations"))
         keys_before = {one.scenario_key for one in kept}
-        crowded_level = _over_its_share(
-            args.get("coverage"),
-            target.get("axes"),
-            kept,
-            cap(),
-            same,
-            target.get("asked"),
+        crowded_level = (
+            ""
+            if variations
+            else _over_its_share(
+                args.get("coverage"),
+                target.get("axes"),
+                kept,
+                cap(),
+                same,
+                target.get("asked"),
+            )
         )
         if crowded_level:
             return _refuse(crowded_level)
@@ -5655,7 +5691,7 @@ def scenario_tools(
                             world_root, argument, value
                         ),
                     )
-                    if gate_on(RECORD_SHARE_GATE)
+                    if not variations and gate_on(RECORD_SHARE_GATE)
                     else ""
                 )
                 or (
@@ -5678,7 +5714,7 @@ def scenario_tools(
         # Editing a scenario already in the suite never changes what it tests, so it is never refused for its kind.
         crowded_kind = (
             ""
-            if any(one.name == same for one in kept)
+            if variations or any(one.name == same for one in kept)
             else _one_kind_crowds(
                 {**args, "name": same},
                 kept,
@@ -5697,10 +5733,11 @@ def scenario_tools(
             _first_names_on_disk(destination, same),
             wanted=cap(),
             grid=target.get("axes"),
+            allow_same_cell=variations,
         )
         if twin:
             return _refuse(twin)
-        if cap() and target.get("people") != "alike":
+        if cap() and target.get("people") != "alike" and not variations:
             # A replacement does not count against itself.
             crowded = (
                 crowded_field(
@@ -5824,7 +5861,7 @@ def scenario_tools(
             name = str(args.get("name") or "")
             for key in [key for key in refused if key[0] == name]:
                 refused.pop(key, None)
-            full = _full_levels(target.get("axes"), kept, cap())
+            full = [] if variations else _full_levels(target.get("axes"), kept, cap())
             if full:
                 result["content"][0]["text"] += (
                     "\nAt their share of the suite now, so place the next scenarios elsewhere: "
@@ -6033,10 +6070,23 @@ def scenario_tools(
         "from this agent: whatever states you found are levels of `disposition`, not axes of "
         "their own, and the interface and interaction levels come from the kind file you were "
         "given. Declare all eight even where one has a single level, so two suites for one agent "
-        "can be compared.",
+        "can be compared.\n\n"
+        "`variations` is only for writing targeted variations of existing failing cases (such as "
+        "Epoch variation runs) in a growable suite session. Pass `variations=true` on each `aim_for` "
+        "call in a variation batch to relax grid-cell uniqueness and suite-share bounds on a narrow "
+        "grid while duplicate caller names, duplicate scenario keys, and verbatim duplicate "
+        "prompts or openings remain blocked. Leaving it false or omitted restores ordinary gates.",
         schema(
             {
                 "count": int,
+                "variations": {
+                    "type": "boolean",
+                    "description": "True only when writing targeted variations of existing failing "
+                    "cases in a growable session. Must be passed on each aim_for call in the batch; "
+                    "false or omitted restores ordinary grid-cell uniqueness and suite-share bounds. "
+                    "Duplicate caller names, duplicate scenario keys, and verbatim duplicate prompts "
+                    "or openings remain blocked.",
+                },
                 "people": {"type": "string", "enum": ["varied", "alike"]},
                 "asked_for": {
                     "type": "object",
@@ -6130,6 +6180,12 @@ def scenario_tools(
         count = int(args.get("count") or 0)
         if count < 1:
             return _err("that is not a number of scenarios worth writing")
+        want_variations = args.get("variations") is True
+        if want_variations and not can_grow:
+            return _err(
+                "variations is not taken: this session has a fixed target and cannot switch to "
+                "targeted variations mode."
+            )
         target["count"] = count
         said = f"aiming for {count}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
@@ -6356,9 +6412,24 @@ def scenario_tools(
                         "scenario carrying one would assert only the plain task. Add a sub-goal "
                         "for each with add_sub_goal before you hand any of them out"
                     )
+        was_variations = bool(target.get("variations"))
+        target["variations"] = want_variations
+        variations = want_variations
+        if want_variations:
+            said += (
+                ". Targeted variations mode on: grid-cell uniqueness and suite-share bounds "
+                "are relaxed while duplicate caller names, duplicate scenario keys, and verbatim "
+                "duplicate prompts or openings remain blocked; still vary caller names, locations, "
+                "and accents where the agent allows"
+            )
+        elif was_variations or args.get("variations") is False:
+            said += (
+                ". Targeted variations mode off; grid-cell uniqueness and suite-share "
+                "bounds apply"
+            )
         supports = suite_capacity(target.get("axes"))
         why = " ".join(str(args.get("cannot_widen") or "").split())
-        thin = bool(supports) and asked_count() > supports
+        thin = not variations and bool(supports) and asked_count() > supports
         holds = (
             f"the plan's {_cells_in(target.get('axes'))} cells hold about {cases_per_cell()} distinct cases each, "
             f"about {supports} of the {asked_count()} asked for"
@@ -6842,13 +6913,17 @@ def scenario_tools(
                 noted = noted + remark()
             except Exception as unreadable:  # noqa: BLE001 - advisory only, never fatal
                 logger.warning("suite remark skipped: %s", unreadable)
-        diversity = (
-            controls_off_their_case(written, kept, world_root)
-            + suite_diversity_problems(kept)
+        suite_diversity = (
+            suite_diversity_problems(kept)
             + keyword_problems(kept)
             + safety_allowance_problems(kept)
             + duplicated_branches(kept)
         )
+        if target.get("variations"):
+            noted.extend(suite_diversity)
+            diversity = controls_off_their_case(written, kept, world_root)
+        else:
+            diversity = controls_off_their_case(written, kept, world_root) + suite_diversity
         if settled:
             noted.append(
                 f"{settled} scenarios had a keyword rewritten: one spelling per word across the "
