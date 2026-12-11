@@ -907,6 +907,22 @@ class BuilderConversation:
             self.stage = None
 
 
+# Exceptions whose own text is the SDK's wire detail, not a reason anyone can act on. The
+# traceback (printed where the turn fails) keeps that detail in the sandbox log.
+_READABLE_TURN_EXCEPTIONS = {
+    # claude-agent-sdk: a line of the Claude CLI's output that could not be parsed, or that
+    # exceeded the SDK's message buffer.
+    "CLIJSONDecodeError": "the builder's reply couldn't be read.",
+}
+
+
+def _turn_exception_reason(exc: BaseException) -> str:
+    readable = _READABLE_TURN_EXCEPTIONS.get(type(exc).__name__)
+    if readable is not None:
+        return readable
+    return f"{type(exc).__name__}: {_redact(str(exc))[:400]}"
+
+
 class HostedChatRuntime:
     reviewed: ReviewedBuild | None = None
     # Whether this process's first opening has decided on the seed, and what it decided.
@@ -3498,7 +3514,7 @@ class HostedChatRuntime:
                 message_id,
                 assistant_message_id,
                 invocation_id,
-                f"I couldn't complete that turn: {type(exc).__name__}: {_redact(str(exc))[:400]}",
+                f"I couldn't complete that turn: {_turn_exception_reason(exc)}",
                 type(exc).__name__,
                 progressed=(
                     progress_before is not None

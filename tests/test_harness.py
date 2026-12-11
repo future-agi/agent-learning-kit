@@ -5712,6 +5712,8 @@ def test_hosted_claude_session_uses_durable_resume_and_restricted_tools(
     assert options.resume == "provider-session-id"
     assert options.session_store is transcript_store
     assert options.session_store_flush == "eager"
+    # One large CLI message must not fail the turn at the SDK's 1 MiB default (TH-14896).
+    assert options.max_buffer_size == 32 * 1024 * 1024
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert options.env["CLAUDE_CODE_PROJECT_DIR_NAME"] == "conversation-stage"
     assert options.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".claude")
