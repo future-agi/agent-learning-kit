@@ -76,7 +76,9 @@ def _through_door(world: WorldTools) -> Any:
         except Answered:
             pass
         except Exception as exc:  # noqa: BLE001 - the door's refusal or fault is the agent's answer
-            return BoundResult(status="fault", content="", result=None, error=str(exc), operations=[])
+            return BoundResult(
+                status="fault", content="", result=None, error=str(exc), operations=[]
+            )
         return outcome
 
     return call
