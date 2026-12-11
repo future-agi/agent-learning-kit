@@ -290,6 +290,7 @@ class EnvironmentRuntime(BaseModel):
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
     _egress_proxy: EgressProxy | None = PrivateAttr(default=None)
     _site_key: str | None = PrivateAttr(default=None)
+    _agent_log_path: Path | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -11622,6 +11623,49 @@ class ProcessRuntimeProvider:
             world_index
         )
         self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
+        self._runtimes[world_index]._agent_log_path = self._agent_log_path_for(
+            world_index, result.handles
+        )
+
+    def _agent_log_path_for(
+        self,
+        world_index: int,
+        handles: Mapping[str, SpawnedWorldProcess],
+    ) -> Path | None:
+        """Path to this world's target agent process log, or None when no single agent handle is known."""
+        target: SpawnedWorldProcess | None = None
+        dispatch_name = _dispatch_metadata(handles).get("livekit_agent_name")
+        if isinstance(dispatch_name, str) and dispatch_name:
+            matched = [
+                handle
+                for handle in handles.values()
+                if (handle.dispatch_agent_name or "").strip() == dispatch_name
+            ]
+            if len(matched) == 1:
+                target = matched[0]
+        if (
+            target is None
+            and self._manifest is not None
+            and self._manifest.runtime.control_service is not None
+        ):
+            target = handles.get(self._manifest.runtime.control_service)
+        if target is None or target.world_index is None:
+            return None
+        raw_log_path = getattr(target.handle, "log_path", None)
+        if isinstance(raw_log_path, Path):
+            return raw_log_path
+        if isinstance(raw_log_path, str) and raw_log_path.strip():
+            return Path(raw_log_path)
+        if self._context is not None:
+            return (
+                world_scratch_dir(
+                    self._context.work_directory,
+                    world_index,
+                    target.process_name,
+                )
+                / "process.log"
+            )
+        return None
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -12038,6 +12082,7 @@ class ProcessRuntimeProvider:
             self._runtimes[world_index] = current
         current._egress_proxy = self._context.egress_proxies.get(world_index)
         current._site_key = self._context.site_keys.get(world_index)
+        current._agent_log_path = self._agent_log_path_for(world_index, handles)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -12318,6 +12363,7 @@ class ProcessRuntimeProvider:
             runtime._local_auth_values.clear()
             runtime._egress_proxy = None
             runtime._site_key = None
+            runtime._agent_log_path = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}
