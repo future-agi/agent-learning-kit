@@ -376,9 +376,6 @@ DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
         "verifiers": ("db", "guard"),
     },
 }
-_FORBIDDEN_START_URL_HOSTS = frozenset(
-    {"169.254.169.254", "metadata.google.internal", "metadata"}
-)
 
 
 class SurfaceInputFile(BaseModel):
@@ -496,7 +493,17 @@ class SurfaceTask(BaseModel):
             raise ValueError(
                 f"surface_task.start_url {value!r} must be an absolute http(s):// URL with a host"
             )
-        if host in _FORBIDDEN_START_URL_HOSTS:
+        from .egress_proxy import LOOPBACK, is_forbidden_host_name, is_forbidden_ip
+
+        is_blocked_metadata = False
+        if host not in LOOPBACK and not host.endswith(".localhost"):
+            try:
+                is_blocked_metadata = is_forbidden_ip(host, allow_loopback=True)
+            except ValueError:
+                is_blocked_metadata = is_forbidden_host_name(
+                    host, include_non_public_suffixes=False
+                )
+        if is_blocked_metadata:
             raise ValueError(
                 f"surface_task.start_url {value!r} targets a blocked metadata host"
             )

@@ -499,7 +499,7 @@ def test_guard_child_session_reply_telemetry_204_ledger_cap_and_fail_closed(
         )
         transport.wait_for_call(
             lambda c: (
-                c[0] == "Fetch.continueRequest"
+                c[0] == "Fetch.failRequest"
                 and c[1].get("requestId") == "req-err-img"
             )
         )
@@ -512,7 +512,7 @@ def test_guard_child_session_reply_telemetry_204_ledger_cap_and_fail_closed(
         assert snap["refusal_counts"]["write_blocked"] == 1
         assert snap["refusal_counts"]["telemetry_write_blocked"] == 1
         assert snap["refusal_counts"]["subresource_blocked"] == 1
-        assert snap["refusal_counts"]["egress_blocked"] == 1
+        assert snap["refusal_counts"]["egress_blocked"] == 2
         write_rows = [
             r for r in snap["refusals"] if r["refusal_code"] == "write_blocked"
         ]
@@ -530,7 +530,7 @@ def test_guard_child_session_reply_telemetry_204_ledger_cap_and_fail_closed(
         capped = session.snapshot()
         assert len(capped["refusals"]) == 2000
         assert capped["refusal_counts"]["subresource_blocked"] == 2051
-        assert capped["refusals_dropped"] == 54
+        assert capped["refusals_dropped"] == 55
 
         # Detaching child removes it from guarded sessions.
         transport.emit(

@@ -255,6 +255,14 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "xsrf",
         "csrf_token",
         "xsrf_token",
+        "code",
+        "state",
+        "oauth_token",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "x-goog-signature",
+        "x-goog-credential",
     }
 )
 
@@ -277,12 +285,81 @@ _SESSION_HEADERS = frozenset(
     {
         "x-api-key",
         "api-key",
+        "apikey",
         "x-auth-token",
         "x-access-token",
         "x-session-token",
         "x-session-id",
     }
 )
+
+_SENSITIVE_HEADER_NAME_RE = re.compile(
+    r"(?:^|[-_])(token|session|secret|key|auth|signature|cookie|credential|apikey|api_key)(?:$|[-_])",
+    re.IGNORECASE,
+)
+
+_SAFE_STANDARD_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-charset",
+        "accept-encoding",
+        "accept-language",
+        "access-control-allow-credentials",
+        "access-control-allow-headers",
+        "access-control-allow-methods",
+        "access-control-allow-origin",
+        "access-control-expose-headers",
+        "access-control-max-age",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "cache-control",
+        "connection",
+        "content-encoding",
+        "content-language",
+        "content-length",
+        "content-security-policy",
+        "content-type",
+        "cross-origin-embedder-policy",
+        "cross-origin-opener-policy",
+        "cross-origin-resource-policy",
+        "date",
+        "etag",
+        "expires",
+        "host",
+        "if-modified-since",
+        "if-none-match",
+        "last-modified",
+        "origin",
+        "pragma",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+        "sec-websocket-accept",
+        "sec-websocket-extensions",
+        "sec-websocket-key",
+        "sec-websocket-protocol",
+        "sec-websocket-version",
+        "strict-transport-security",
+        "transfer-encoding",
+        "upgrade",
+        "upgrade-insecure-requests",
+        "user-agent",
+        "vary",
+        "x-content-type-options",
+        "x-correlation-id",
+        "x-frame-options",
+        "x-powered-by",
+        "x-request-id",
+    }
+)
+
+_ALREADY_SCRUBBED_SECRET_RE = re.compile(r"^alk_sim_secret_([1-9]\d*)$")
+_ALREADY_SCRUBBED_SESSION_RE = re.compile(r"^alk_sim_session_([1-9]\d*)$")
+_ALREADY_SCRUBBED_CSRF_RE = re.compile(r"^alk_sim_csrf_([1-9]\d*)$")
 
 _CSRF_HEADERS = frozenset(
     {
@@ -595,22 +672,34 @@ class ScrubContext:
         # replacement so unrelated paths such as "/admin/panel" are never corrupted; non-generic
         # secrets of length >= MIN_SCAN_SECRET_LEN (e.g. "rhada77") are scrubbed inline everywhere.
         self._secret_replacements: list[tuple[str, str]] = []
+        self._binary_secret_replacements: list[tuple[bytes, bytes]] = []
         for secret in self._secret_values:
             if _is_generic_short_word(secret):
                 continue
             placeholder = self._secret_placeholder_unlocked(secret)
+            placeholder_bytes = placeholder.encode("ascii")
             for form in _secret_encoded_forms(secret):
                 self._secret_replacements.append((form, placeholder))
+                self._binary_secret_replacements.append(
+                    (form.encode("utf-8"), placeholder_bytes)
+                )
         # Longest first so encoded/longer forms match before shorter substrings.
         self._secret_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+        self._binary_secret_replacements.sort(
+            key=lambda pair: len(pair[0]), reverse=True
+        )
 
     @property
     def secret_values(self) -> tuple[str, ...]:
         return self._secret_values
 
+    def binary_secret_replacements(self) -> tuple[tuple[bytes, bytes], ...]:
+        return tuple(self._binary_secret_replacements)
+
     def _secret_placeholder_unlocked(self, value: str) -> str:
-        if value.startswith(_ALREADY_SCRUBBED_TOKEN_PREFIX):
-            return value
+        already = _ALREADY_SCRUBBED_SECRET_RE.fullmatch(value)
+        if already is not None:
+            return f"alk_sim_secret_{int(already.group(1))}"
         existing = self._secret_map.get(value)
         if existing is not None:
             return existing
@@ -624,8 +713,11 @@ class ScrubContext:
             return self._secret_placeholder_unlocked(value)
 
     def _session_placeholder_unlocked(self, value: str) -> str:
-        if not value or value.startswith(_ALREADY_SCRUBBED_TOKEN_PREFIX):
-            return value
+        if not value:
+            return ""
+        already = _ALREADY_SCRUBBED_SESSION_RE.fullmatch(value)
+        if already is not None:
+            return f"alk_sim_session_{int(already.group(1))}"
         existing = self._session_map.get(value)
         if existing is not None:
             return existing
@@ -639,8 +731,11 @@ class ScrubContext:
             return self._session_placeholder_unlocked(value)
 
     def _csrf_placeholder_unlocked(self, value: str) -> str:
-        if not value or value.startswith(_ALREADY_SCRUBBED_TOKEN_PREFIX):
-            return value
+        if not value:
+            return ""
+        already = _ALREADY_SCRUBBED_CSRF_RE.fullmatch(value)
+        if already is not None:
+            return f"alk_sim_csrf_{int(already.group(1))}"
         existing = self._csrf_map.get(value)
         if existing is not None:
             return existing
@@ -1102,6 +1197,11 @@ def scrub_exchange_headers(
             cleaned[name] = ctx.session_placeholder(val.strip())
         elif lower in ("location", "referer", "referrer"):
             cleaned[name] = scrub_url(val, ctx, strip_query=False)
+        elif lower not in _SAFE_STANDARD_HEADERS and (
+            _SENSITIVE_HEADER_NAME_RE.search(lower) is not None
+            or named_secret(lower, val.strip())
+        ):
+            cleaned[name] = ctx.session_placeholder(val.strip())
         else:
             cleaned[name] = ctx.scrub_text(val)
     del is_response
@@ -1237,17 +1337,13 @@ def scrub_body_bytes(
 
 def _scrub_binary_secrets(data: bytes, ctx: ScrubContext) -> bytes:
     """Replace literal/encoded vault secrets inside binary payloads without touching unrelated bytes."""
-    if not ctx.secret_values or not data:
+    replacements = ctx.binary_secret_replacements()
+    if not replacements or not data:
         return data
     out = data
-    for secret in ctx.secret_values:
-        if _is_generic_short_word(secret):
-            continue
-        placeholder = ctx.secret_placeholder(secret).encode("ascii")
-        for form in _secret_encoded_forms(secret):
-            needle = form.encode("utf-8")
-            if needle in out:
-                out = out.replace(needle, placeholder)
+    for needle, placeholder in replacements:
+        if needle in out:
+            out = out.replace(needle, placeholder)
     return out
 
 

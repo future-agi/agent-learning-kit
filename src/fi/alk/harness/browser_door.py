@@ -65,7 +65,11 @@ from aiohttp import WSMsgType, web
 from . import live_web_guard
 from .browser_environment import DeterminismConfig
 from .cdp_transport import CdpPipeTransport, CdpTransport, _CdpProtocolError
-from .live_web_guard import LiveWebPolicy, RequestVerdict
+from .live_web_guard import (
+    LiveWebPolicy,
+    RequestVerdict,
+    build_realtime_guard_js as _build_realtime_guard_js,
+)
 from .privilege import IsolationMode, isolation_mode
 from .site_tls import SITE_TLS_SPKI_PIN_ENV
 from .visual_evidence import VisualRecorder, _strip_url_secrets
@@ -1714,10 +1718,11 @@ class CdpProxy:
                             is_main_frame=True,
                         )
                     except Exception as exc:  # noqa: BLE001
+                        safe_host = (urlsplit(safe_url).hostname or "<unknown>")[:128]
                         logger.warning(
-                            "CdpProxy live_web_guard.decide failed for %s: %s",
-                            _strip_url_secrets(safe_url)[:200],
-                            exc,
+                            "CdpProxy live_web_guard.decide failed for host=%s (%s)",
+                            safe_host,
+                            type(exc).__name__,
                         )
                         return (
                             RequestVerdict.BLOCK_NAV.value,
@@ -2134,6 +2139,11 @@ class CdpProxy:
                                     "api_key",
                                     "apikey",
                                     "cookie",
+                                    "session",
+                                    "signature",
+                                    "x-amz-",
+                                    "credential",
+                                    "oauth",
                                     "eyj",
                                 )
                             )
@@ -2157,6 +2167,11 @@ class CdpProxy:
                                     "api_key",
                                     "apikey",
                                     "cookie",
+                                    "session",
+                                    "signature",
+                                    "x-amz-",
+                                    "credential",
+                                    "oauth",
                                     "eyj",
                                 )
                             )
@@ -2989,6 +3004,7 @@ class BrowserSession:
         self._live_web_policy: LiveWebPolicy | None = None
         self._determinism_cfg: DeterminismConfig | None = None
         self._determinism_script_id: str | None = None
+        self._realtime_guard_script_id: str | None = None
         self._guarded_sessions: set[str] = set()
         self._guarded_targets: dict[str, str] = {}
         self._guarded_session_types: dict[str, str] = {}
@@ -3311,6 +3327,27 @@ class BrowserSession:
                                 child_sid,
                                 exc,
                             )
+                    if fetch_enabled and self._live_web_policy is not None:
+                        guard_js = _build_realtime_guard_js(self._live_web_policy)
+                        if target_type in ("page", "iframe"):
+                            try:
+                                transport.call(
+                                    "Page.addScriptToEvaluateOnNewDocument",
+                                    {"source": guard_js},
+                                    session_id=child_sid,
+                                    timeout=3.0,
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        try:
+                            transport.call(
+                                "Runtime.evaluate",
+                                {"expression": guard_js, "returnByValue": True},
+                                session_id=child_sid,
+                                timeout=3.0,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
             finally:
                 if not should_guard or fetch_enabled:
                     if waiting_for_debugger or should_guard:
@@ -3535,6 +3572,125 @@ class BrowserSession:
                 self._session_id,
                 exc,
             )
+
+        # Install/refresh document-start guard blocking WebSocket, WebTransport, RTCPeerConnection,
+        # and EventSource bypasses (Chrome's Fetch domain does not intercept WebSocket handshakes).
+        self._install_realtime_guard(policy)
+
+        # Guard any already-open sibling page/iframe/worker targets synchronously so there is
+        # no unguarded window for pages created before `arm_live_web_guard` ran.
+        self._guard_existing_targets(transport, policy)
+
+    def _install_realtime_guard(self, policy: LiveWebPolicy) -> None:
+        transport = self._transport
+        if transport is None or not self._session_id:
+            return
+        script = _build_realtime_guard_js(policy)
+        prev_id = self._realtime_guard_script_id
+        if prev_id:
+            try:
+                transport.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": prev_id},
+                    session_id=self._session_id,
+                    timeout=3.0,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            self._realtime_guard_script_id = None
+        try:
+            res = transport.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": script},
+                session_id=self._session_id,
+                timeout=3.0,
+            )
+            ident = (res or {}).get("identifier")
+            if isinstance(ident, str) and ident:
+                self._realtime_guard_script_id = ident
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Realtime guard init script skipped: %s", exc)
+        try:
+            transport.call(
+                "Runtime.evaluate",
+                {"expression": script, "returnByValue": True},
+                session_id=self._session_id,
+                timeout=3.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Immediate realtime guard evaluation skipped: %s", exc)
+
+    def _guard_existing_targets(
+        self, transport: CdpTransport, policy: LiveWebPolicy
+    ) -> None:
+        try:
+            targets_res = transport.call("Target.getTargets", {}, timeout=3.0)
+        except Exception:  # noqa: BLE001
+            return
+        infos = (
+            targets_res.get("targetInfos")
+            if isinstance(targets_res, Mapping)
+            else None
+        )
+        if not isinstance(infos, list):
+            return
+        guard_js = _build_realtime_guard_js(policy)
+        for info in infos:
+            if not isinstance(info, Mapping):
+                continue
+            tid = str(info.get("targetId") or "")
+            ttype = str(info.get("type") or "")
+            if not tid or ttype not in _AUTO_ATTACH_TARGET_TYPES:
+                continue
+            with self._guarded_sessions_lock:
+                if tid == self._target_id or tid in self._guarded_targets:
+                    continue
+            try:
+                attached = transport.call(
+                    "Target.attachToTarget",
+                    {"targetId": tid, "flatten": True},
+                    timeout=3.0,
+                )
+                child_sid = str((attached or {}).get("sessionId") or "").strip()
+                if not child_sid or child_sid == self._session_id:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            with self._guarded_sessions_lock:
+                self._guarded_sessions.add(child_sid)
+                self._guarded_session_types[child_sid] = ttype
+                self._guarded_targets[tid] = child_sid
+            if self._proxy is not None:
+                self._proxy.add_protected_session(child_sid)
+                self._proxy.add_protected_target(tid)
+            try:
+                transport.call(
+                    "Fetch.enable",
+                    {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
+                    session_id=child_sid,
+                    timeout=3.0,
+                )
+                if ttype in ("page", "iframe"):
+                    try:
+                        transport.call(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            {"source": guard_js},
+                            session_id=child_sid,
+                            timeout=3.0,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    transport.call(
+                        "Runtime.evaluate",
+                        {"expression": guard_js, "returnByValue": True},
+                        session_id=child_sid,
+                        timeout=3.0,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
 
     def arm_determinism(self, cfg: DeterminismConfig) -> None:
         """Arm main-world determinism init script & timezone/locale overrides."""
@@ -4300,6 +4456,41 @@ class BrowserSession:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return (res.get("result") or {}).get("value")
 
+    def call_function_on_document(
+        self, function_declaration: str, arguments: Sequence[Any] = ()
+    ) -> Any:
+        """Invoke a static JS function on ``document`` passing structured CDP ``arguments``.
+
+        Uses the internal transport directly so sensitive argument values (such as capture login
+        credentials) are never interpolated into JS source strings or passed through ``CdpProxy``.
+        """
+        if self._transport is None or not self._session_id:
+            raise RuntimeError("BrowserSession has not been started")
+        doc_res = self._transport.call(
+            "Runtime.evaluate",
+            {"expression": "document", "returnByValue": False},
+            session_id=self._session_id,
+            timeout=15.0,
+        )
+        object_id = (doc_res.get("result") or {}).get("objectId")
+        if not isinstance(object_id, str) or not object_id:
+            raise RuntimeError("call_function_on_document: missing document objectId")
+        res = self._transport.call(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": object_id,
+                "functionDeclaration": function_declaration,
+                "arguments": [{"value": arg} for arg in arguments],
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+            session_id=self._session_id,
+            timeout=15.0,
+        )
+        if res.get("exceptionDetails"):
+            raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
+        return (res.get("result") or {}).get("value")
+
     def _ensure_isolated_world_name(self) -> str:
         world_name = getattr(self, "_isolated_world_name", None)
         if not world_name:
@@ -4612,66 +4803,6 @@ class BrowserSession:
             session_label = "main"
 
         policy = self._live_web_policy
-        guard_verdict: RequestVerdict | None = None
-        guard_error = False
-        if policy is not None:
-            try:
-                guard_verdict = live_web_guard.decide(
-                    policy,
-                    url=url,
-                    method=method,
-                    resource_type=resource_type,
-                    is_main_frame=is_main_frame,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "live_web_guard.decide failed (method=%s type=%s url=%s): %s",
-                    method,
-                    resource_type,
-                    _strip_url_secrets(url)[:200],
-                    exc,
-                )
-                guard_error = True
-
-        matched: dict[str, Any] | None = None
-        if not guard_error and (
-            guard_verdict is None or guard_verdict == RequestVerdict.CONTINUE
-        ):
-            with self._fetch_fault_lock:
-                for rule in self._fetch_faults:
-                    rem = rule.get("remaining")
-                    if rem is not None and int(rem) <= 0:
-                        continue
-                    url_sub = str(rule.get("url_contains") or "")
-                    if url_sub and url_sub not in url:
-                        continue
-                    methods = rule.get("methods") or ()
-                    if methods and method not in methods:
-                        continue
-                    if rem is not None:
-                        rule["remaining"] = int(rem) - 1
-                    matched = dict(rule)
-                    self._fired_fetch_faults.append(
-                        {
-                            "at": time.time(),
-                            "fault": matched.get("kind"),
-                            "status": matched.get("status"),
-                            "method": method,
-                            "url": _strip_url_secrets(url)[:400],
-                        }
-                    )
-                    break
-                any_active = any(
-                    (r.get("remaining") is None) or (int(r.get("remaining") or 0) > 0)
-                    for r in self._fetch_faults
-                )
-        else:
-            with self._fetch_fault_lock:
-                any_active = any(
-                    (r.get("remaining") is None) or (int(r.get("remaining") or 0) > 0)
-                    for r in self._fetch_faults
-                )
-
         headers_raw = (
             req.get("headers") if isinstance(req.get("headers"), Mapping) else {}
         )
@@ -4683,29 +4814,84 @@ class BrowserSession:
 
         def _respond() -> None:
             try:
-                if guard_error:
-                    if resource_type == "Document" or method in _MUTATING_HTTP_METHODS:
-                        self._record_refusal(
-                            RequestVerdict.BLOCK_NAV.value,
-                            method=method,
+                guard_verdict: RequestVerdict | None = None
+                guard_error = False
+                if policy is not None:
+                    try:
+                        guard_verdict = live_web_guard.decide(
+                            policy,
                             url=url,
+                            method=method,
                             resource_type=resource_type,
-                            session=session_label,
-                            initiator=paused_initiator,
+                            is_main_frame=is_main_frame,
                         )
-                        transport.call(
-                            "Fetch.failRequest",
-                            {"requestId": req_id, "errorReason": "BlockedByClient"},
-                            session_id=reply_sid,
-                            timeout=3.0,
+                    except Exception as exc:  # noqa: BLE001
+                        safe_host = (urlsplit(url).hostname or "<unknown>")[:128]
+                        logger.warning(
+                            "live_web_guard.decide failed (method=%s type=%s host=%s): %s",
+                            method,
+                            resource_type,
+                            safe_host,
+                            type(exc).__name__,
                         )
-                    else:
-                        transport.call(
-                            "Fetch.continueRequest",
-                            {"requestId": req_id},
-                            session_id=reply_sid,
-                            timeout=3.0,
+                        guard_error = True
+
+                matched: dict[str, Any] | None = None
+                if not guard_error and (
+                    guard_verdict is None or guard_verdict == RequestVerdict.CONTINUE
+                ):
+                    with self._fetch_fault_lock:
+                        for rule in self._fetch_faults:
+                            rem = rule.get("remaining")
+                            if rem is not None and int(rem) <= 0:
+                                continue
+                            url_sub = str(rule.get("url_contains") or "")
+                            if url_sub and url_sub not in url:
+                                continue
+                            methods = rule.get("methods") or ()
+                            if methods and method not in methods:
+                                continue
+                            if rem is not None:
+                                rule["remaining"] = int(rem) - 1
+                            matched = dict(rule)
+                            self._fired_fetch_faults.append(
+                                {
+                                    "at": time.time(),
+                                    "fault": matched.get("kind"),
+                                    "status": matched.get("status"),
+                                    "method": method,
+                                    "url": _strip_url_secrets(url)[:400],
+                                }
+                            )
+                            break
+                        any_active = any(
+                            (r.get("remaining") is None)
+                            or (int(r.get("remaining") or 0) > 0)
+                            for r in self._fetch_faults
                         )
+                else:
+                    with self._fetch_fault_lock:
+                        any_active = any(
+                            (r.get("remaining") is None)
+                            or (int(r.get("remaining") or 0) > 0)
+                            for r in self._fetch_faults
+                        )
+
+                if guard_error:
+                    self._record_refusal(
+                        RequestVerdict.BLOCK_NAV.value,
+                        method=method,
+                        url=url,
+                        resource_type=resource_type,
+                        session=session_label,
+                        initiator=paused_initiator,
+                    )
+                    transport.call(
+                        "Fetch.failRequest",
+                        {"requestId": req_id, "errorReason": "BlockedByClient"},
+                        session_id=reply_sid,
+                        timeout=3.0,
+                    )
                     return
 
                 if (
@@ -5981,6 +6167,7 @@ class BrowserSession:
         self._remove_ipt_script()
         self._remove_perturbation_scripts()
         self._determinism_script_id = None
+        self._realtime_guard_script_id = None
         self._live_web_policy = self._base_live_web_policy
         self._clear_fetch_faults()
         self._clear_guarded_sessions(detach=True)
@@ -6274,6 +6461,7 @@ class BrowserSession:
         self._perturbation_script_ids.clear()
         self._perturbation_script_sources.clear()
         self._determinism_script_id = None
+        self._realtime_guard_script_id = None
         self._storage_seed_script_id = None
         self._stale_frame = None
         self._injected_markers.clear()
@@ -6568,6 +6756,7 @@ class BrowserSession:
         self._shutdown_fetch_executor()
         self._clear_guarded_sessions(clear_browser_session=True)
         self._determinism_script_id = None
+        self._realtime_guard_script_id = None
         if self._proc is not None:
             _kill_process_group(self._proc)
             self._proc = None

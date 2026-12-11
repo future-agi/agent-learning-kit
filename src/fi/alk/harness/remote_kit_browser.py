@@ -45,9 +45,20 @@ logger = logging.getLogger(__name__)
 
 
 def _default_transport_builder(session: CloudBrowserSession) -> CdpTransport:
+    import os
+
+    from .browser_environment import ALLOW_PRIVATE_REMOTE_CDP_ENV
     from .cdp_transport import CdpWebSocketTransport
 
-    return CdpWebSocketTransport(session.ws_url, headers=session.headers)
+    allow_private = (
+        session.provider == "remote_cdp"
+        and os.environ.get(ALLOW_PRIVATE_REMOTE_CDP_ENV) == "1"
+    )
+    return CdpWebSocketTransport(
+        session.ws_url,
+        headers=session.headers,
+        allow_private_network=allow_private,
+    )
 
 
 class RemoteKitBrowser:

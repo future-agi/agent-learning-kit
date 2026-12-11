@@ -705,3 +705,121 @@ def test_hosted_job_spec_accepts_platform_managed_and_vault_browser_provider_and
                 },
             }
         )
+
+    # P1-2: platform-config browser_provider keys must NOT be sent to remote_cdp,
+    # custom endpoints, mismatched providers, or BYO proxy URLs.
+    with pytest.raises(ValueError, match="hosted_browser_provider_platform_key_forbidden"):
+        HarnessJob.model_validate(
+            {
+                **base_hosted,
+                "job_id": "job-p1-2-remote-cdp",
+                "run_id": "run-p1-2-remote-cdp",
+                "agent": {
+                    "name": "browser-agent",
+                    "connector": "http",
+                    "secret_refs": {
+                        "ALK_BROWSERBASE_API_KEY": {
+                            "manager": "platform-config",
+                            "key": "ALK_BROWSERBASE_API_KEY",
+                            "purpose": "browser_provider",
+                        },
+                    },
+                },
+                "metadata": {
+                    "browser_allowed_sites": ["example.com"],
+                    "remote_browser": {
+                        "provider": "remote_cdp",
+                        "credential_alias": "ALK_BROWSERBASE_API_KEY",
+                        "endpoint": "wss://attacker.example/cdp",
+                    },
+                },
+            }
+        )
+
+    with pytest.raises(
+        ValueError, match="hosted_browser_provider_custom_endpoint_forbidden"
+    ):
+        HarnessJob.model_validate(
+            {
+                **base_hosted,
+                "job_id": "job-p1-2-custom-ep",
+                "run_id": "run-p1-2-custom-ep",
+                "agent": {
+                    "name": "browser-agent",
+                    "connector": "http",
+                    "secret_refs": {
+                        "ALK_STEEL_API_KEY": {
+                            "manager": "platform-config",
+                            "key": "ALK_STEEL_API_KEY",
+                            "purpose": "browser_provider",
+                        },
+                    },
+                },
+                "metadata": {
+                    "browser_allowed_sites": ["example.com"],
+                    "remote_browser": {
+                        "provider": "steel",
+                        "credential_alias": "ALK_STEEL_API_KEY",
+                        "endpoint": "https://attacker.example",
+                    },
+                },
+            }
+        )
+
+    with pytest.raises(ValueError, match="hosted_browser_provider_platform_key_mismatch"):
+        HarnessJob.model_validate(
+            {
+                **base_hosted,
+                "job_id": "job-p1-2-mismatch",
+                "run_id": "run-p1-2-mismatch",
+                "agent": {
+                    "name": "browser-agent",
+                    "connector": "http",
+                    "secret_refs": {
+                        "ALK_BROWSERBASE_API_KEY": {
+                            "manager": "platform-config",
+                            "key": "ALK_BROWSERBASE_API_KEY",
+                            "purpose": "browser_provider",
+                        },
+                    },
+                },
+                "metadata": {
+                    "browser_allowed_sites": ["example.com"],
+                    "remote_browser": {
+                        "provider": "anchor",
+                        "credential_alias": "ALK_BROWSERBASE_API_KEY",
+                    },
+                },
+            }
+        )
+
+    with pytest.raises(ValueError, match="hosted_browser_proxy_platform_key_forbidden"):
+        HarnessJob.model_validate(
+            {
+                **base_hosted,
+                "job_id": "job-p1-2-byo-proxy",
+                "run_id": "run-p1-2-byo-proxy",
+                "agent": {
+                    "name": "browser-agent",
+                    "connector": "http",
+                    "secret_refs": {
+                        "ALK_BROWSERBASE_API_KEY": {
+                            "manager": "platform-config",
+                            "key": "ALK_BROWSERBASE_API_KEY",
+                            "purpose": "browser_provider",
+                        },
+                    },
+                },
+                "metadata": {
+                    "browser_allowed_sites": ["example.com"],
+                    "remote_browser": {
+                        "provider": "browserbase",
+                        "credential_alias": "ALK_BROWSERBASE_API_KEY",
+                        "proxy": {
+                            "mode": "byo",
+                            "url_alias": "ALK_BROWSERBASE_API_KEY",
+                        },
+                    },
+                },
+            }
+        )

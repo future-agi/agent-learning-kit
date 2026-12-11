@@ -1212,3 +1212,23 @@ def test_production_certify_surface_forwards_bundle_root_and_discovers_write_ove
     assert captured_probe_e.get("fetch_ok") is True
     assert captured_probe_e.get("api_bypass_detected") is True
     assert captured_probe_e.get("passed") is True
+
+
+def test_probe_e_fails_closed_when_route_missing_and_expected(tmp_path: Path) -> None:
+    """P2: Probe E must fail with probe_e_route_missing when expects_db + enable_probe_e=True but no route exists."""
+    world = _FakeWorld(tmp_path / "downloads_no_route")
+    world.handlers = {}
+    executor = SurfaceExecutor(browser=world.browser_session, world=world)
+    cheat = asyncio.run(
+        cua_certification._check_cheat_spoof_probe(
+            _make_db_scenario(solution=[]),
+            world=world,
+            executor=executor,
+            reset=world.reset,
+            enable_probe_e=True,
+        )
+    )
+    assert cheat.status is CheckStatus.FAILED
+    assert cheat.evidence["probe_e_api_bypass"]["passed"] is False
+    assert cheat.evidence["probe_e_api_bypass"]["reason"] == "probe_e_route_missing"
+    assert "probe_e_route_missing" in cheat.evidence["failures"]

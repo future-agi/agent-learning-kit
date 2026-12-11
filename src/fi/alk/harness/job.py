@@ -43,12 +43,15 @@ MAX_WEBSITE_MAX_STATES = 50
 MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
 _E164_PHONE = re.compile(r"^\+[1-9]\d{1,14}$")
 _WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
-_WEBSITE_NUMERIC_LABEL = re.compile(
-    r"^(?:[0-9]+|0x[0-9a-f]*)$", re.IGNORECASE | re.ASCII
-)
-_WEBSITE_NON_PUBLIC_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
-_WEBSITE_FORBIDDEN_HOSTS = frozenset(
-    {"localhost", "metadata.google.internal", "metadata.azure.internal"}
+_PLATFORM_BROWSER_PROVIDER_KEYS: dict[str, frozenset[str]] = {
+    "browserbase": frozenset({"ALK_BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"}),
+    "steel": frozenset({"ALK_STEEL_API_KEY", "STEEL_API_KEY"}),
+    "anchor": frozenset(
+        {"ALK_ANCHOR_API_KEY", "ANCHOR_API_KEY", "ANCHOR_BROWSER_API_KEY"}
+    ),
+}
+_ALL_PLATFORM_BROWSER_PROVIDER_KEYS: frozenset[str] = frozenset().union(
+    *_PLATFORM_BROWSER_PROVIDER_KEYS.values()
 )
 
 
@@ -56,41 +59,43 @@ def _has_whitespace_or_control(value: str) -> bool:
     return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
-def _validate_public_website_host(raw_host: str, *, error_prefix: str) -> str:
+def _check_public_website_host(raw_host: str) -> Literal["ok", "host_invalid", "host_not_public"]:
     if (
         not isinstance(raw_host, str)
         or not raw_host
         or _has_whitespace_or_control(raw_host)
         or any(ch in raw_host for ch in ("/", "@", "*", "?"))
     ):
-        raise ValueError(f"{error_prefix}_host_invalid")
+        return "host_invalid"
     host = raw_host.strip("[]").lower().rstrip(".")
     if not host or len(host) > 253:
-        raise ValueError(f"{error_prefix}_host_invalid")
+        return "host_invalid"
+    from .egress_proxy import (
+        is_forbidden_host_name,
+        is_forbidden_ip,
+        is_numeric_ipv4_host,
+    )
+
     try:
         ipaddress.ip_address(host)
     except ValueError:
         pass
     else:
-        from .egress_proxy import is_forbidden_ip
-
         if is_forbidden_ip(host):
-            raise ValueError(f"{error_prefix}_host_not_public")
-        return host
+            return "host_not_public"
+        return "ok"
     if ":" in host:
-        raise ValueError(f"{error_prefix}_host_invalid")
-    if host in _WEBSITE_FORBIDDEN_HOSTS or any(
-        host.endswith(suffix) for suffix in _WEBSITE_NON_PUBLIC_SUFFIXES
-    ):
-        raise ValueError(f"{error_prefix}_host_not_public")
+        return "host_invalid"
+    if is_forbidden_host_name(host, include_non_public_suffixes=True):
+        return "host_not_public"
     labels = host.split(".")
     if len(labels) < 2:
-        raise ValueError(f"{error_prefix}_host_not_public")
-    if _WEBSITE_NUMERIC_LABEL.fullmatch(labels[-1]):
-        raise ValueError(f"{error_prefix}_host_invalid")
+        return "host_not_public"
+    if is_numeric_ipv4_host(host):
+        return "host_invalid"
     if not all(_WEBSITE_DNS_LABEL.fullmatch(label) is not None for label in labels):
-        raise ValueError(f"{error_prefix}_host_invalid")
-    return host
+        return "host_invalid"
+    return "ok"
 
 
 class ExecutionMode(str, Enum):
@@ -156,7 +161,11 @@ class WebsiteSource(BaseModel):
             raise ValueError("website_url_port_invalid")
         if not parsed.hostname:
             raise ValueError("website_url_host_missing")
-        _validate_public_website_host(parsed.hostname, error_prefix="website_url")
+        host_status = _check_public_website_host(parsed.hostname)
+        if host_status == "host_invalid":
+            raise ValueError("website_url_host_invalid")
+        if host_status == "host_not_public":
+            raise ValueError("website_url_host_not_public")
         return value
 
     @field_validator("extra_origins")
@@ -193,9 +202,11 @@ class WebsiteSource(BaseModel):
                 raise ValueError("website_extra_origin_port_invalid")
             if not parsed.hostname:
                 raise ValueError("website_extra_origin_host_missing")
-            _validate_public_website_host(
-                parsed.hostname, error_prefix="website_extra_origin"
-            )
+            host_status = _check_public_website_host(parsed.hostname)
+            if host_status == "host_invalid":
+                raise ValueError("website_extra_origin_host_invalid")
+            if host_status == "host_not_public":
+                raise ValueError("website_extra_origin_host_not_public")
         return value
 
     @field_validator("openapi_spec")
@@ -957,6 +968,59 @@ class HarnessJob(BaseModel):
                 )
                 if reference.manager not in allowed_managers:
                     raise ValueError(f"hosted_secret_manager_unsupported: {alias}")
+                if (
+                    reference.purpose == "browser_provider"
+                    and reference.manager == "platform-config"
+                    and reference.key not in _ALL_PLATFORM_BROWSER_PROVIDER_KEYS
+                ):
+                    raise ValueError(
+                        f"hosted_browser_provider_platform_key_mismatch: {alias}"
+                    )
+            raw_rb = (
+                self.metadata.get("remote_browser")
+                if isinstance(self.metadata, dict)
+                else getattr(self.metadata, "remote_browser", None)
+            )
+            if raw_rb is not None:
+                rb = (
+                    raw_rb
+                    if isinstance(raw_rb, RemoteBrowserMetadata)
+                    else RemoteBrowserMetadata.model_validate(raw_rb)
+                    if isinstance(raw_rb, dict)
+                    else None
+                )
+                if rb is not None:
+                    rb_provider = rb.provider.strip().lower()
+                    if rb.credential_alias:
+                        cred_ref = self.agent.secret_refs.get(rb.credential_alias)
+                        if (
+                            cred_ref is not None
+                            and cred_ref.manager == "platform-config"
+                        ):
+                            allowed_keys = _PLATFORM_BROWSER_PROVIDER_KEYS.get(
+                                rb_provider
+                            )
+                            if allowed_keys is None:
+                                raise ValueError(
+                                    f"hosted_browser_provider_platform_key_forbidden: {rb_provider}"
+                                )
+                            if rb.endpoint is not None:
+                                raise ValueError(
+                                    f"hosted_browser_provider_custom_endpoint_forbidden: {rb_provider}"
+                                )
+                            if cred_ref.key not in allowed_keys:
+                                raise ValueError(
+                                    f"hosted_browser_provider_platform_key_mismatch: {rb.credential_alias}"
+                                )
+                    if rb.proxy is not None and rb.proxy.url_alias:
+                        proxy_ref = self.agent.secret_refs.get(rb.proxy.url_alias)
+                        if (
+                            proxy_ref is not None
+                            and proxy_ref.manager == "platform-config"
+                        ):
+                            raise ValueError(
+                                f"hosted_browser_proxy_platform_key_forbidden: {rb.proxy.url_alias}"
+                            )
             if (
                 self.source.kind is SourceKind.WEBSITE
                 and self.source.website is not None

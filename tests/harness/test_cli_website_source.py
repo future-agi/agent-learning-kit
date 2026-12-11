@@ -1226,14 +1226,37 @@ def test_sandbox_server_invalid_website_raises_job_refused(
     with pytest.raises(JobRefused, match="website_url_must_be_https"):
         sandbox.submit(http_req)
 
-    # Through the HTTP route, JobRefused is converted to a JSON error response naming the reason.
+    # Through the HTTP route, JobRefused is converted to a 422 JSON error response naming the reason.
     with client:
         resp = client.post(
             "/v1/jobs",
             json={"website": _valid_website(authorization_attested=False)},
         )
-    assert resp.status_code >= 400
-    assert "website_authorization_not_attested" in resp.text
+        assert resp.status_code == 422
+        detail = resp.json()["detail"]
+        assert detail[0]["loc"] == ["body"]
+        assert "website_authorization_not_attested" in resp.text
+
+        # Uncoded Pydantic field errors on `website` (e.g. out-of-range max_states) are also 422, not 500.
+        uncoded_resp = client.post(
+            "/v1/jobs",
+            json={"website": _valid_website(max_states=1)},
+        )
+        assert uncoded_resp.status_code == 422
+        assert uncoded_resp.json()["detail"][0]["loc"][:2] == ["body", "website"]
+
+        # Preflight 422 must NEVER echo embedded URL credentials or openapi_spec back in the response.
+        preflight_bad = client.post(
+            "/v1/preflight",
+            json={
+                "website": _valid_website(
+                    url="https://bob:super_secret_pw_42@docs.example.com/start"
+                )
+            },
+        )
+        assert preflight_bad.status_code == 422
+        assert "super_secret_pw_42" not in preflight_bad.text
+        assert "website_url_userinfo_forbidden" in preflight_bad.text
 
 
 def test_sandbox_server_preflight_accepts_website_source(

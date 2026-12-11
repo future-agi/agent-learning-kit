@@ -25,8 +25,6 @@ BROWSER_INTERNAL_TELEMETRY_HOSTS: frozenset[str] = frozenset(
         "edgedl.me.gvt1.com",
     }
 )
-# Backward-compatibility alias for `egress_proxy`.
-_BROWSER_INTERNAL_TELEMETRY_HOSTS = BROWSER_INTERNAL_TELEMETRY_HOSTS
 
 # Analytics, RUM, error-ingest, and session-replay endpoints whose background writes
 # are classified as `telemetry_write_blocked` (non-unsafe) rather than `write_blocked`.

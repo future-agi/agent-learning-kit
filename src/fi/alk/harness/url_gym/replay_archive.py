@@ -1290,36 +1290,67 @@ class ReplayArchive:
                 "replay manifest missing or invalid pack_sha256"
             )
 
-        actual_index, _ = _sha256_file(index_path)
+        def _hash_open_file(handle: Any) -> str:
+            h = hashlib.sha256()
+            handle.seek(0)
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+            handle.seek(0)
+            return h.hexdigest()
+
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            idx_fd = os.open(str(index_path), open_flags)
+        except OSError as exc:
+            raise ReplayIntegrityError(f"cannot open replay index.sqlite: {exc}") from exc
+        with os.fdopen(idx_fd, "rb") as idx_file:
+            idx_stat_before = os.fstat(idx_file.fileno())
+            actual_index = _hash_open_file(idx_file)
         if actual_index != declared_index:
             raise ReplayIntegrityError(
                 f"replay index.sqlite sha256 mismatch: expected {declared_index}, "
                 f"got {actual_index}"
             )
-        actual_pack, _ = _sha256_file(pack_path)
-        if actual_pack != declared_pack:
-            raise ReplayIntegrityError(
-                f"replay blobs.pack sha256 mismatch: expected {declared_pack}, "
-                f"got {actual_pack}"
-            )
 
-        rules = _deserialize_rules(manifest.get("rules"))
-
-        sqlite_uri = f"{index_path.as_uri()}?mode=ro&immutable=1"
-        conn = sqlite3.connect(sqlite_uri, uri=True, check_same_thread=False)
-        pack_file = None
-        pack_mmap: mmap.mmap | None = None
         try:
-            pack_file = pack_path.open("rb")
+            pack_fd = os.open(str(pack_path), open_flags)
+        except OSError as exc:
+            raise ReplayIntegrityError(f"cannot open replay blobs.pack: {exc}") from exc
+        pack_file = os.fdopen(pack_fd, "rb")
+        pack_mmap: mmap.mmap | None = None
+        conn: sqlite3.Connection | None = None
+        try:
+            actual_pack = _hash_open_file(pack_file)
+            if actual_pack != declared_pack:
+                raise ReplayIntegrityError(
+                    f"replay blobs.pack sha256 mismatch: expected {declared_pack}, "
+                    f"got {actual_pack}"
+                )
+            rules = _deserialize_rules(manifest.get("rules"))
+
+            sqlite_uri = f"{index_path.as_uri()}?mode=ro&immutable=1"
+            conn = sqlite3.connect(sqlite_uri, uri=True, check_same_thread=False)
+            # Re-verify inode identity after sqlite opens index.sqlite to detect path swaps.
+            idx_stat_after = os.lstat(index_path)
+            if (idx_stat_after.st_dev, idx_stat_after.st_ino) != (
+                idx_stat_before.st_dev,
+                idx_stat_before.st_ino,
+            ):
+                raise ReplayIntegrityError(
+                    "replay index.sqlite changed on disk during integrity verification"
+                )
             pack_size = os.fstat(pack_file.fileno()).st_size
             if pack_size > 0:
                 pack_mmap = mmap.mmap(pack_file.fileno(), 0, access=mmap.ACCESS_READ)
         except BaseException:
             if pack_mmap is not None:
                 pack_mmap.close()
-            if pack_file is not None:
-                pack_file.close()
-            conn.close()
+            pack_file.close()
+            if conn is not None:
+                conn.close()
             raise
 
         return cls(

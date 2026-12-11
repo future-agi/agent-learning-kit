@@ -273,3 +273,22 @@ def test_fast_navigation_without_challenge_stays_measured() -> None:
         steps,
     )
     assert health.status == "measured"
+
+
+def test_ambiguous_prose_without_network_signal_stays_measured() -> None:
+    """P1-5: 'Just a moment...' / 'Verify you are human' on a 200 OK SPA must not fail-open grading."""
+    for dom_text, title in (
+        ("Loading your dashboard — just a moment...", "Just a moment..."),
+        ("Help article: how to verify you are human in forms.", "Docs"),
+    ):
+        snap = {
+            "url": "https://app.example.com/dashboard",
+            "title": title,
+            "dom_text": dom_text,
+            "document_responses": [
+                {"url": "https://app.example.com/dashboard", "status": 200, "bot_headers": {}}
+            ],
+        }
+        health = classify_live_web_health(snap)
+        assert health.status == "measured"
+        assert health.signals == ()

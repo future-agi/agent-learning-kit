@@ -335,12 +335,14 @@ class CdpWebSocketTransport:
         headers: Mapping[str, str] | None = None,
         connect_timeout: float = 15.0,
         max_msg_size: int = 64 * 1024 * 1024,
+        allow_private_network: bool = True,
     ) -> None:
         self._ws_url = str(ws_url)
         self._safe_url = _strip_url_secrets(self._ws_url)
         self._headers = dict(headers) if headers is not None else {}
         self._connect_timeout = float(connect_timeout)
         self._max_msg_size = int(max_msg_size)
+        self._allow_private_network = bool(allow_private_network)
 
         self._state_lock = threading.Lock()
         self._next_id = 1
@@ -457,13 +459,85 @@ class CdpWebSocketTransport:
 
     async def _async_main(self) -> None:
         import aiohttp
+        import aiohttp.abc
+        import socket as _socket
 
         self._send_lock = asyncio.Lock()
+        connector: aiohttp.TCPConnector | None = None
+        if not self._allow_private_network:
+            from .egress_proxy import (
+                is_forbidden_host_name,
+                is_forbidden_ip,
+                is_numeric_ipv4_host,
+            )
+
+            class _SsrfValidatingResolver(aiohttp.abc.AbstractResolver):
+                def __init__(self, inner: aiohttp.abc.AbstractResolver) -> None:
+                    self._inner = inner
+
+                async def resolve(
+                    self,
+                    host: str,
+                    port: int = 0,
+                    family: int = _socket.AF_UNSPEC,
+                ) -> list[aiohttp.abc.ResolveResult]:
+                    norm = (host or "").strip().strip("[]").lower().rstrip(".")
+                    if not norm or is_forbidden_host_name(
+                        norm, include_non_public_suffixes=True
+                    ):
+                        raise ConnectionError(
+                            f"SSRF blocked: forbidden WebSocket host {norm!r}"
+                        )
+                    import ipaddress
+
+                    try:
+                        ipaddress.ip_address(norm)
+                    except ValueError:
+                        if is_numeric_ipv4_host(norm):
+                            raise ConnectionError(
+                                f"SSRF blocked: numeric IPv4 WebSocket host {norm!r}"
+                            ) from None
+                    results = await self._inner.resolve(host, port, family=family)
+                    if not results:
+                        raise ConnectionError(
+                            f"DNS returned no addresses for WebSocket host {norm!r}"
+                        )
+                    for item in results:
+                        ip_str = str(item.get("host") or "")
+                        if not ip_str or is_forbidden_ip(
+                            ip_str, allow_loopback=False
+                        ):
+                            raise ConnectionError(
+                                f"SSRF blocked: WebSocket host {norm!r} resolved to forbidden IP {ip_str}"
+                            )
+                    return results
+
+                async def close(self) -> None:
+                    await self._inner.close()
+
+            connector = aiohttp.TCPConnector(
+                resolver=_SsrfValidatingResolver(aiohttp.DefaultResolver())
+            )
+        trace_config = aiohttp.TraceConfig()
+
+        async def _forbid_redirect(
+            _session: Any,
+            _ctx: Any,
+            params: Any,
+        ) -> None:
+            raise ConnectionError(
+                f"WebSocket handshake redirect refused (status={getattr(getattr(params, 'response', None), 'status', '?')})"
+            )
+
+        trace_config.on_request_redirect.append(_forbid_redirect)
+
         session = aiohttp.ClientSession(
+            connector=connector,
+            trace_configs=[trace_config],
             timeout=aiohttp.ClientTimeout(
                 total=None,
                 sock_connect=self._connect_timeout,
-            )
+            ),
         )
         self._session = session
         ws: aiohttp.ClientWebSocketResponse | None = None

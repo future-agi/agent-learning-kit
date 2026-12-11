@@ -286,7 +286,12 @@ class _FakeCaptureTransport:
             return {"postData": self.post_data_by_req.get(rid, "")}
         if method == "Runtime.evaluate":
             expr = str(p.get("expression") or "")
+            if expr.strip() == "document" and p.get("returnByValue") is False:
+                return {"result": {"type": "object", "objectId": "doc-obj-1"}}
             return {"result": {"type": "object", "value": self._eval_expr(expr)}}
+        if method == "Runtime.callFunctionOn":
+            fn_decl = str(p.get("functionDeclaration") or "")
+            return {"result": {"type": "object", "value": self._eval_expr(fn_decl)}}
         return {}
 
     def _eval_expr(self, expr: str) -> Any:
@@ -1007,8 +1012,10 @@ def test_explorer_fetch_robots_blocks_ssrf_redirects_and_caps_body(
         requested_urls.clear()
         monkeypatch.setattr(explorer_mod.httpx, "Client", _make_redirect_client(bad_target))
         rp, disallowed = explorer._fetch_robots("https://public.example.com/")
-        assert rp is None
-        assert disallowed == ()
+        # RFC 9309 fail-closed: SSRF-blocked robots.txt disallows all paths.
+        assert rp is not None
+        assert disallowed == ("/",)
+        assert not rp.can_fetch("*", "https://public.example.com/catalog")
         assert requested_urls == ["https://public.example.com/robots.txt"]
 
     # (b) >256 KiB robots.txt stops streaming at the 256 KiB cap (does NOT read unbounded bytes).

@@ -19,6 +19,7 @@ from fi.alk.harness.browser_environment import (
     remote_browser_config,
 )
 from fi.alk.harness.bundle_v2 import SecretPurpose
+from fi.alk.harness.contract import AgentContract, write_contract
 from fi.alk.harness.failure_file import write_failure_file
 from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
 from fi.alk.harness.json_file import write_json_atomic
@@ -544,7 +545,7 @@ async def run_website_capture_pipeline(
     emit: Callable[..., None],
     explorer: Callable[..., Any] | None = None,
     classifier: Callable[..., Any] | None = None,
-    contract_synthesizer: Callable[..., Any] | None = None,
+    contract_synthesizer: Callable[..., AgentContract] | None = None,
     replay_compiler: Callable[..., Any] | None = None,
     session_factory: Callable[..., Any] | None = None,
     secrets_path: Path | None = None,
@@ -643,12 +644,11 @@ async def run_website_capture_pipeline(
         else:
             contract = synthesize_contract(blueprint, decision)
 
-        contract_payload = (
-            contract.model_dump(mode="json")
-            if hasattr(contract, "model_dump")
-            else dict(contract)
-        )
-        write_json_atomic(destination / "contract.json", contract_payload)
+        if not isinstance(contract, AgentContract):
+            raise TypeError(
+                f"contract_synthesizer must return an AgentContract, got {type(contract).__name__}"
+            )
+        contract = write_contract(contract, destination)
     except Exception as exc:
         _emit_stage_failure(
             emit,

@@ -1963,6 +1963,19 @@ async def _check_cheat_spoof_probe(
                         )
                     if not bypass_detected:
                         failures.append("api_bypass_probe_not_detected")
+        elif (
+            enable_probe_e is not False
+            and expects_db
+            and browser_can_eval
+            and (enable_probe_e is True or has_url_gym_meta)
+        ):
+            probe_e_summary = {
+                "passed": False,
+                "reason": "probe_e_route_missing",
+                "detail": "probe_e_route_missing",
+            }
+            probe_results["probe_e_api_bypass"] = dict(probe_e_summary)
+            failures.append("probe_e_route_missing")
         else:
             probe_e_summary = {
                 "status": CheckStatus.NOT_RUN.value,

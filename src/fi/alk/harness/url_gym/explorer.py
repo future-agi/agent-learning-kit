@@ -27,7 +27,7 @@ import urllib.robotparser
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -976,15 +976,50 @@ class _PinnedIPTransport(httpx.HTTPTransport):
         return super().handle_request(request)
 
 
-def _ssrf_safe_fetch_text(
+_LOGIN_SUBMIT_FN_JS = """function(uSel, uVal, pVal) {
+  const setVal = (el, val) => {
+    if (!el) return;
+    el.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (setter) setter.call(el, val); else el.value = val;
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+  };
+  const pw = this.querySelector('input[type="password"]');
+  if (!pw) return {submitted: false};
+  const form = pw.closest('form');
+  const scope = form || this;
+  const uEl = uSel ? scope.querySelector(uSel) : null;
+  if (uEl) setVal(uEl, uVal);
+  setVal(pw, pVal);
+  const btn = scope.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+  if (btn) { btn.click(); return {submitted: true, via: 'button'}; }
+  if (form) { if (form.requestSubmit) form.requestSubmit(); else form.submit(); return {submitted: true, via: 'form'}; }
+  return {submitted: false};
+}"""
+
+
+def _disallow_all_robots(robots_url: str) -> tuple[urllib.robotparser.RobotFileParser, tuple[str, ...]]:
+    """Return an RFC 9309 fail-closed parser disallowing all paths when robots.txt is unavailable."""
+    rp = urllib.robotparser.RobotFileParser()
+    rp.set_url(robots_url)
+    rp.parse(["User-agent: *", "Disallow: /"])
+    return rp, ("/",)
+
+
+def _ssrf_safe_fetch_robots(
     url: str,
     *,
     check_dns: bool = True,
     max_bytes: int = _MAX_ROBOTS_BYTES,
     max_redirects: int = _MAX_ROBOTS_REDIRECTS,
     timeout: float = 5.0,
-) -> str | None:
-    """Fetch a small text resource with per-hop SSRF/DNS pinning and a strict byte cap."""
+) -> tuple[Literal["ok", "not_found", "unavailable"], str | None]:
+    """Fetch robots.txt with per-hop SSRF/DNS pinning and RFC 9309 status classification.
+
+    Returns ``("ok", text)`` for 2xx, ``("not_found", None)`` for 4xx (allow per RFC 9309),
+    and ``("unavailable", None)`` for 5xx, SSRF blocks, redirect exhaustion, or unexpected encoding.
+    """
     current_url = url
     pinned_ips: dict[tuple[str, int], str] = {}
     with _PinnedIPTransport(pinned_ips, check_dns=check_dns) as transport:
@@ -994,13 +1029,16 @@ def _ssrf_safe_fetch_text(
             transport=transport,
         ) as client:
             for hop in range(max_redirects + 1):
-                validated_ip = _validate_robots_hop(current_url, check_dns=check_dns)
-                if validated_ip is None:
-                    logger.debug("SSRF check blocked robots.txt hop: %s", current_url)
-                    return None
                 parsed_hop = urlsplit(current_url)
                 hop_scheme = (parsed_hop.scheme or "").lower()
                 hop_host = _normalize_robots_host(parsed_hop.hostname or "")
+                validated_ip = _validate_robots_hop(current_url, check_dns=check_dns)
+                if validated_ip is None:
+                    logger.debug(
+                        "SSRF check blocked robots.txt hop for host=%s",
+                        hop_host or "<invalid>",
+                    )
+                    return "unavailable", None
                 hop_port = parsed_hop.port or (443 if hop_scheme == "https" else 80)
                 pinned_ips[(hop_host, hop_port)] = validated_ip
                 with client.stream(
@@ -1015,10 +1053,10 @@ def _ssrf_safe_fetch_text(
                 ) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         if hop >= max_redirects:
-                            return None
+                            return "unavailable", None
                         location = (resp.headers.get("location") or "").strip()
                         if not location:
-                            return None
+                            return "unavailable", None
                         current_url = urljoin(current_url, location)
                         continue
                     if 200 <= resp.status_code < 300:
@@ -1027,11 +1065,11 @@ def _ssrf_safe_fetch_text(
                         ).strip().lower()
                         if content_encoding not in ("", "identity"):
                             logger.debug(
-                                "Rejecting unexpected compressed robots.txt (%s): %s",
+                                "Rejecting unexpected compressed robots.txt (%s) for host=%s",
                                 content_encoding,
-                                current_url,
+                                hop_host or "<invalid>",
                             )
-                            return None
+                            return "unavailable", None
                         buf = bytearray()
                         for chunk in resp.iter_bytes(chunk_size=_ROBOTS_STREAM_CHUNK_BYTES):
                             if not chunk:
@@ -1043,9 +1081,30 @@ def _ssrf_safe_fetch_text(
                                 buf.extend(chunk[:remaining])
                                 break
                             buf.extend(chunk)
-                        return bytes(buf).decode("utf-8", errors="replace")
-                    return None
-    return None
+                        return "ok", bytes(buf).decode("utf-8", errors="replace")
+                    if 400 <= resp.status_code < 500:
+                        return "not_found", None
+                    return "unavailable", None
+    return "unavailable", None
+
+
+def _ssrf_safe_fetch_text(
+    url: str,
+    *,
+    check_dns: bool = True,
+    max_bytes: int = _MAX_ROBOTS_BYTES,
+    max_redirects: int = _MAX_ROBOTS_REDIRECTS,
+    timeout: float = 5.0,
+) -> str | None:
+    """Fetch a small text resource with per-hop SSRF/DNS pinning and a strict byte cap."""
+    status, text = _ssrf_safe_fetch_robots(
+        url,
+        check_dns=check_dns,
+        max_bytes=max_bytes,
+        max_redirects=max_redirects,
+        timeout=timeout,
+    )
+    return text if status == "ok" else None
 
 
 class Explorer:
@@ -1161,17 +1220,38 @@ class Explorer:
         self, target_url: str
     ) -> tuple[urllib.robotparser.RobotFileParser | None, tuple[str, ...]]:
         parsed = urlsplit(target_url)
-        robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        robots_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if (
+            not robots_host
+            or parsed.scheme.lower() not in ("http", "https")
+            or parsed.username is not None
+            or parsed.password is not None
+            or "@" in (parsed.netloc or "")
+        ):
+            return _disallow_all_robots("https://invalid.invalid/robots.txt")
+        host_part = f"[{robots_host}]" if ":" in robots_host else robots_host
+        try:
+            port = parsed.port
+        except ValueError:
+            return _disallow_all_robots("https://invalid.invalid/robots.txt")
+        authority = f"{host_part}:{port}" if port is not None else host_part
+        robots_url = f"{parsed.scheme.lower()}://{authority}/robots.txt"
         robots_text: str | None = None
+        fetch_status: Literal["ok", "not_found", "unavailable"] = "not_found"
         if self._robots_fetcher is not None:
             try:
                 robots_text = self._robots_fetcher(robots_url)
+                fetch_status = "ok"
             except Exception as exc:  # noqa: BLE001
-                logger.debug("robots_fetcher failed for %s: %s", robots_url, exc)
-                robots_text = None
+                logger.debug(
+                    "robots_fetcher failed for host=%s (%s)",
+                    robots_host,
+                    type(exc).__name__,
+                )
+                return _disallow_all_robots(robots_url)
         else:
             try:
-                robots_text = _ssrf_safe_fetch_text(
+                fetch_status, robots_text = _ssrf_safe_fetch_robots(
                     robots_url,
                     check_dns=self._check_dns,
                     max_bytes=_MAX_ROBOTS_BYTES,
@@ -1179,10 +1259,16 @@ class Explorer:
                     timeout=5.0,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("robots.txt fetch skipped for %s: %s", robots_url, exc)
-                robots_text = None
+                logger.debug(
+                    "robots.txt fetch unavailable for host=%s (%s)",
+                    robots_host,
+                    type(exc).__name__,
+                )
+                return _disallow_all_robots(robots_url)
 
-        if not robots_text or not robots_text.strip():
+        if fetch_status == "unavailable":
+            return _disallow_all_robots(robots_url)
+        if fetch_status == "not_found" or not robots_text or not robots_text.strip():
             return None, ()
         rp = urllib.robotparser.RobotFileParser()
         rp.set_url(robots_url)
@@ -1367,7 +1453,18 @@ class Explorer:
             return
 
         # Credential (username + password) login.
-        login_url = str(self._auth_credential.get("login_url") or target_url).strip()
+        raw_login_url = str(self._auth_credential.get("login_url") or target_url).strip()
+        parsed_login = urlsplit(raw_login_url)
+        if (
+            parsed_login.username is not None
+            or parsed_login.password is not None
+            or "@" in (parsed_login.netloc or "")
+        ):
+            raise CaptureFailureError(
+                CaptureFailureCode.UNSUPPORTED_AUTH,
+                "login_url must not contain embedded userinfo credentials",
+            )
+        login_url = raw_login_url
         login_host = _normalize_origin_host(login_url)
         if not _host_is_allowed(login_host, allowed_sites):
             raise CaptureFailureError(
@@ -1417,7 +1514,7 @@ class Explorer:
             )
 
         username = str(self._auth_credential["username"])
-        password = str(self._auth_credential["password"])
+        credential_value = str(self._auth_credential["password"])
         user_sel = str(form_info.get("user_selector") or "")
 
         # Temporarily permit the login POST while submitting credentials, then restore immediately.
@@ -1444,32 +1541,10 @@ class Explorer:
         post_submit_prior_redirects = len(recorder.redirects())
         post_submit_prior_refusals = len(self._session.snapshot().get("refusals") or ())
         try:
-            submit_js = (
-                "(() => {"
-                "  const setVal = (el, val) => {"
-                "    if (!el) return;"
-                "    el.focus();"
-                "    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;"
-                "    if (setter) setter.call(el, val); else el.value = val;"
-                "    el.dispatchEvent(new Event('input', {bubbles: true}));"
-                "    el.dispatchEvent(new Event('change', {bubbles: true}));"
-                "  };"
-                "  const pw = document.querySelector('input[type=\"password\"]');"
-                "  if (!pw) return {submitted: false};"
-                "  const form = pw.closest('form');"
-                "  const scope = form || document;"
-                f"  const uSel = {json.dumps(user_sel)};"
-                "  const uEl = uSel ? scope.querySelector(uSel) : null;"
-                f"  if (uEl) setVal(uEl, {json.dumps(username)});"
-                f"  setVal(pw, {json.dumps(password)});"
-                "  const btn = scope.querySelector('button[type=\"submit\"], input[type=\"submit\"], button:not([type])');"
-                "  if (btn) { btn.click(); return {submitted: true, via: 'button'}; }"
-                "  if (form) { if (form.requestSubmit) form.requestSubmit(); else form.submit(); return {submitted: true, via: 'form'}; }"
-                "  return {submitted: false};"
-                "})()"
-            )
             self._rate_limiter.wait(action_host or login_host)
-            self._session.evaluate(submit_js, internal=True)
+            self._session.call_function_on_document(
+                _LOGIN_SUBMIT_FN_JS, [user_sel, username, credential_value]
+            )
             if self._nav_wait_seconds > 0:
                 time.sleep(self._nav_wait_seconds)
             recorder.flush(timeout=3.0)

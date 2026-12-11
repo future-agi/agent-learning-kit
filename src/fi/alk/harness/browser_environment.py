@@ -35,7 +35,13 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .contract import AgentContract, how_it_runs
-from .egress_proxy import LOOPBACK, entry_admits, is_forbidden_ip
+from .egress_proxy import (
+    LOOPBACK,
+    entry_admits,
+    is_forbidden_host_name,
+    is_forbidden_ip,
+    is_numeric_ipv4_host,
+)
 from .job import FailureDomain, HarnessFailure, HarnessStage
 from .releases import ReleaseError, validate_site_host
 from .url_gym.determinism import (
@@ -92,9 +98,6 @@ _REMOTE_PROXY_KEYS = frozenset({"mode", "country", "url_alias"})
 _DETERMINISM_KEYS = frozenset(
     {"capture_epoch_ms", "seed", "timezone", "locale", "freeze_clock"}
 )
-_FORBIDDEN_ENDPOINT_HOSTS = frozenset(
-    {"localhost", "metadata.google.internal", "metadata.azure.internal"}
-)
 _ISO_COUNTRY = re.compile(r"^[A-Za-z]{2}$")
 
 DEFAULT_VIEWPORT_WIDTH = 1280
@@ -107,9 +110,6 @@ _MAX_DIM = 3840
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 # ASCII only: with IGNORECASE alone, [a-z] also takes letters a browser reads as others ("ſ" as "s").
 _HOST = re.compile(rf"(?:\*\.)?{_LABEL}(?:\.{_LABEL})*", re.IGNORECASE | re.ASCII)
-# A browser reads a host as an IPv4 address when its last label is a number (decimal, octal or
-# `0x` hex), as the URL standard does: `0x7f000001` is 127.0.0.1. Such a host is never a site.
-_NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE | re.ASCII)
 
 
 class BrowserEgressPolicy(str, Enum):
@@ -397,10 +397,8 @@ def _validate_remote_endpoint(endpoint: Any, *, provider: str) -> str | None:
             )
         )
     if not allow_private:
-        if (
-            host in LOOPBACK
-            or host in _FORBIDDEN_ENDPOINT_HOSTS
-            or host.endswith(".localhost")
+        if host in LOOPBACK or is_forbidden_host_name(
+            host, include_non_public_suffixes=True
         ):
             raise SitesProblem(
                 _failure(
@@ -414,7 +412,7 @@ def _validate_remote_endpoint(endpoint: Any, *, provider: str) -> str | None:
             forbidden = is_forbidden_ip(host, allow_loopback=False)
         except ValueError:
             forbidden = False
-            if _NUMBER_LABEL.fullmatch(host.rsplit(".", 1)[-1]) is not None:
+            if is_numeric_ipv4_host(host):
                 raise SitesProblem(
                     _failure(
                         BROWSER_REMOTE_INVALID,
@@ -685,7 +683,7 @@ def _is_host(site: str) -> bool:
         len(site) <= 253
         and _HOST.fullmatch(site) is not None
         # An address is not a site, and loopback holds the world itself.
-        and _NUMBER_LABEL.fullmatch(name.rsplit(".", 1)[-1]) is None
+        and not is_numeric_ipv4_host(name)
         and name not in LOOPBACK
         and not name.endswith(".localhost")
     )

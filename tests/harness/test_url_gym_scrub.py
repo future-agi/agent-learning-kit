@@ -742,3 +742,40 @@ def test_scrub_json_otp_pin_2fa_camel_case_and_float_values() -> None:
     assert scrubbed["price"] == 19.99 and type(scrubbed["price"]) is float
     assert scrubbed["status_code"] == 200 and type(scrubbed["status_code"]) is int
     assert scrubbed["zip_code"] == 94107 and type(scrubbed["zip_code"]) is int
+
+
+def test_scrub_custom_auth_headers_oauth_query_params_and_alk_sim_prefixed_secret() -> None:
+    """P1-4 & CodeQL: custom auth headers, signed/OAuth query params, and alk_sim_-prefixed secrets are scrubbed."""
+    ctx = ScrubContext(secret_values=("alk_sim_my_real_secret_pw",))
+    headers = scrub_exchange_headers(
+        {
+            "X-Shop-Session": "sess_live_987654",
+            "apikey": "sb_secret_abcdef12345",
+            "X-Goog-Api-Key": "AIzaSyFakeKey1234567890",
+            "Content-Type": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+        ctx,
+    )
+    assert headers["X-Shop-Session"].startswith("alk_sim_session_")
+    assert headers["apikey"].startswith("alk_sim_session_")
+    assert headers["X-Goog-Api-Key"].startswith("alk_sim_session_")
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept-Encoding"] == "gzip"
+
+    cleaned_url = scrub_url(
+        "https://shop.example.com/callback?code=oauth_code_123&state=csrf_state_9&X-Amz-Signature=deadbeef&page=2",
+        ctx,
+        strip_query=False,
+    )
+    assert "oauth_code_123" not in cleaned_url
+    assert "csrf_state_9" not in cleaned_url
+    assert "deadbeef" not in cleaned_url
+    assert "page=2" in cleaned_url
+
+    # A real secret that happens to start with "alk_sim_" must still be replaced (never returned verbatim).
+    placeholder = ctx.secret_placeholder("alk_sim_my_real_secret_pw")
+    assert placeholder != "alk_sim_my_real_secret_pw"
+    assert placeholder == "alk_sim_secret_1"
+    # Genuine placeholder stays idempotent.
+    assert ctx.secret_placeholder("alk_sim_secret_1") == "alk_sim_secret_1"

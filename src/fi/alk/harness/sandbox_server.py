@@ -784,11 +784,7 @@ class LocalSandbox:
                     if request.provider_only
                     else RepositorySource(
                         kind=SourceKind.WEBSITE,
-                        website=(
-                            request.website
-                            if isinstance(request.website, WebsiteSource)
-                            else WebsiteSource.model_validate(request.website)
-                        ),
+                        website=request.website,  # type: ignore[arg-type]
                     )
                     if request.website
                     else RepositorySource(
@@ -1347,7 +1343,19 @@ class LocalSandbox:
                     else WebsiteSource.model_validate(request.website)
                 )
             except ValidationError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from None
+                safe_detail = [
+                    {
+                        "type": entry["type"],
+                        "loc": ["body", "website", *entry["loc"]],
+                        "msg": entry["msg"],
+                    }
+                    for entry in exc.errors(
+                        include_url=False,
+                        include_input=False,
+                        include_context=False,
+                    )
+                ]
+                raise HTTPException(status_code=422, detail=safe_detail) from None
             requirements: list[CredentialRequirement] = []
             if website_spec.auth_secret_alias:
                 alias = website_spec.auth_secret_alias

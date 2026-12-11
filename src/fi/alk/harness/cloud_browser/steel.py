@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 from typing import Any, ClassVar
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from fi.alk.harness.browser_environment import ProxyMode
 from fi.alk.harness.job import FailureDomain
@@ -144,7 +144,7 @@ class SteelProvider(CloudBrowserProvider):
         )
 
     def _release(self, session_id: str) -> None:
-        url = f"{self._base_url}/v1/sessions/{session_id}/release"
+        url = f"{self._base_url}/v1/sessions/{quote(session_id, safe='')}/release"
         response = self._http.post(url, headers=self._headers())
         if response.status_code in (404, 410):
             return

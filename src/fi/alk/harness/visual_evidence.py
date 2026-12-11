@@ -31,8 +31,15 @@ logger = logging.getLogger(__name__)
 
 def _strip_url_secrets(url: str) -> str:
     """Strip userinfo, query string, and fragment from HTTP(S) URLs before storing in evidence."""
-    if not url or url.startswith("about:"):
-        return url
+    if not url:
+        return ""
+    if url == "about:blank":
+        return "about:blank"
+    if url.startswith("about:"):
+        safe_suffix = "".join(
+            ch for ch in url[6:38] if ch.isalnum() or ch in ("_", "-")
+        )
+        return f"about:{safe_suffix}" if safe_suffix else "about:blank"
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""

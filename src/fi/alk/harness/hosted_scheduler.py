@@ -3684,7 +3684,6 @@ class HostedScheduler:
             )
         # Attach VisualRecorder when the world carries a live browser or desktop (non-blocking via to_thread - N1/N2/N8).
         visual_recorder = None
-        scenario_task: str | None = None
         pre_dom_snap: dict[str, Any] | None = None
         surface_browser = getattr(world, "browser_session", None)
         surface_desktop = getattr(world, "desktop_session", None)
@@ -4576,6 +4575,22 @@ class HostedScheduler:
                 and hasattr(surface_browser, "is_alive")
                 and not surface_browser.is_alive()
             )
+            presented = getattr(scenario, "presented", None)
+            presented_fields = getattr(scenario, "presented_fields", None)
+            scenario_task = ""
+            for candidate in (
+                presented.get("situation") if isinstance(presented, Mapping) else None,
+                presented_fields.get("instruction")
+                if isinstance(presented_fields, Mapping)
+                else None,
+                getattr(scenario, "instruction", None),
+                getattr(scenario, "situation", None),
+                getattr(scenario, "goal", None),
+                getattr(scenario, "task", None),
+            ):
+                if isinstance(candidate, str) and candidate.strip():
+                    scenario_task = candidate.strip()
+                    break
             surface_grade = await asyncio.to_thread(
                 grade_surface,
                 surface_task_obj,

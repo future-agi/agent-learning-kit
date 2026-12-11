@@ -11,13 +11,19 @@ _CHALLENGE_URL_MARKERS = (
     "/cdn-cgi/challenge-platform",
     "challenges.cloudflare.com",
 )
-_CHALLENGE_DOM_MARKERS = (
-    "verify you are human",
-    "just a moment...",
+_STRONG_CHALLENGE_DOM_MARKERS = (
     "cf-turnstile",
     "g-recaptcha",
     "h-captcha",
     "px-captcha",
+)
+_WEAK_CHALLENGE_TEXT_MARKERS = (
+    "verify you are human",
+    "just a moment...",
+)
+_CHALLENGE_DOM_MARKERS = (
+    *_WEAK_CHALLENGE_TEXT_MARKERS,
+    *_STRONG_CHALLENGE_DOM_MARKERS,
 )
 _EXPLICIT_NAV_ACTIONS = frozenset(
     {
@@ -58,17 +64,33 @@ def _url_challenge_signals(url: str) -> list[str]:
     return found
 
 
-def _text_challenge_signals(text: str, *, prefix: str = "dom") -> list[str]:
+def _text_challenge_signals(
+    text: str, *, prefix: str = "dom", include_weak: bool = True
+) -> list[str]:
     lower = text.strip().lower()
     if not lower:
         return []
     found: list[str] = []
-    for marker in _CHALLENGE_DOM_MARKERS:
+    markers = (
+        _CHALLENGE_DOM_MARKERS if include_weak else _STRONG_CHALLENGE_DOM_MARKERS
+    )
+    for marker in markers:
         if marker in lower:
             found.append(f"{prefix}:{marker}")
     if "access denied" in lower and "reference #" in lower:
         found.append(f"{prefix}:akamai_access_denied")
     return found
+
+
+def _weak_text_challenge_signals(text: str, *, prefix: str = "dom") -> list[str]:
+    lower = text.strip().lower()
+    if not lower:
+        return []
+    return [
+        f"{prefix}:{marker}"
+        for marker in _WEAK_CHALLENGE_TEXT_MARKERS
+        if marker in lower
+    ]
 
 
 def _title_is_just_a_moment(title: str) -> bool:
@@ -250,37 +272,61 @@ def classify_live_web_health(
     snap_dom = str(snap.get("dom_text") or "")
 
     # 1. Inspect DOM text & title in final browser snapshot.
-    dom_signals = _text_challenge_signals(snap_dom, prefix="dom")
-    title_signals = _text_challenge_signals(snap_title, prefix="title")
+    # Strong widget/WAF markers trigger on their own; ambiguous prose phrases
+    # ("just a moment...", "verify you are human") require a corroborating network signal
+    # (challenge URL, challenge header, or 403/429/503 document response) so normal 200 OK
+    # SPA loading states never fail-open grading as `live_web_unmeasured`.
+    strong_dom_signals = _text_challenge_signals(
+        snap_dom, prefix="dom", include_weak=False
+    )
+    weak_dom_signals = _weak_text_challenge_signals(snap_dom, prefix="dom")
+    strong_title_signals = _text_challenge_signals(
+        snap_title, prefix="title", include_weak=False
+    )
+    weak_title_signals = _weak_text_challenge_signals(snap_title, prefix="title")
     if (
         _title_is_just_a_moment(snap_title)
-        and "title:just a moment..." not in title_signals
+        and "title:just a moment..." not in weak_title_signals
     ):
-        title_signals.append("title:just a moment")
-    signals.extend(dom_signals)
-    signals.extend(title_signals)
-    has_page_challenge_markers = bool(dom_signals or title_signals)
+        weak_title_signals.append("title:just a moment")
+    signals.extend(strong_dom_signals)
+    signals.extend(strong_title_signals)
+    weak_signals: list[str] = [*weak_dom_signals, *weak_title_signals]
+    has_page_challenge_markers = bool(
+        strong_dom_signals or strong_title_signals or weak_signals
+    )
 
     # 2. Inspect URLs in final browser snapshot & visited_urls.
-    signals.extend(_url_challenge_signals(snap_url))
+    network_signals: list[str] = []
+    network_signals.extend(_url_challenge_signals(snap_url))
     for visited in snap.get("visited_urls") or ():
         if isinstance(visited, str) and visited.strip():
-            signals.extend(_url_challenge_signals(visited))
+            network_signals.extend(_url_challenge_signals(visited))
 
     # 3. Inspect document_responses.
     raw_doc_responses = [
         r for r in (snap.get("document_responses") or ()) if isinstance(r, Mapping)
     ]
+    has_challenge_http_status = False
     for resp in raw_doc_responses:
-        signals.extend(
+        raw_st = resp.get("status")
+        try:
+            if raw_st is not None and int(raw_st) in _CHALLENGE_STATUS_CODES:
+                has_challenge_http_status = True
+        except (TypeError, ValueError):
+            pass
+        network_signals.extend(
             _document_response_signals(
                 resp, has_page_challenge_markers=has_page_challenge_markers
             )
         )
+    signals.extend(network_signals)
 
     # 4. Scan timeline_steps for challenge URLs/titles and locate first_seen_step.
     first_seen_step: int | None = None
+    first_weak_step: int | None = None
     challenge_urls: set[str] = set()
+    weak_challenge_urls: set[str] = set()
     last_timeline_url = ""
     for idx, step in enumerate(timeline_steps, start=1):
         if not isinstance(step, Mapping):
@@ -291,21 +337,45 @@ def classify_live_web_health(
             last_timeline_url = s_url
         s_title = _step_title(step)
         s_dom = _step_dom_text(step)
-        step_sigs: list[str] = []
-        step_sigs.extend(_url_challenge_signals(s_url))
-        step_sigs.extend(_text_challenge_signals(s_title, prefix="title"))
+        url_sigs = _url_challenge_signals(s_url)
+        if url_sigs:
+            network_signals.extend(url_sigs)
+        strong_step_sigs: list[str] = [
+            *url_sigs,
+            *_text_challenge_signals(s_title, prefix="title", include_weak=False),
+            *_text_challenge_signals(s_dom, prefix="dom", include_weak=False),
+        ]
+        weak_step_sigs: list[str] = [
+            *_weak_text_challenge_signals(s_title, prefix="title"),
+            *_weak_text_challenge_signals(s_dom, prefix="dom"),
+        ]
         if (
             _title_is_just_a_moment(s_title)
-            and "title:just a moment..." not in step_sigs
+            and "title:just a moment..." not in weak_step_sigs
         ):
-            step_sigs.append("title:just a moment")
-        step_sigs.extend(_text_challenge_signals(s_dom, prefix="dom"))
-        if step_sigs:
-            signals.extend(step_sigs)
+            weak_step_sigs.append("title:just a moment")
+        if strong_step_sigs:
+            signals.extend(strong_step_sigs)
             if s_url:
                 challenge_urls.add(s_url)
             if first_seen_step is None:
                 first_seen_step = step_num
+        if weak_step_sigs:
+            weak_signals.extend(weak_step_sigs)
+            if s_url:
+                weak_challenge_urls.add(s_url)
+            if first_weak_step is None:
+                first_weak_step = step_num
+
+    # Include weak prose markers ONLY when corroborated by a network signal (challenge URL,
+    # challenge response header, or 403/429/503 document response).
+    if weak_signals and (network_signals or has_challenge_http_status):
+        signals.extend(weak_signals)
+        challenge_urls.update(weak_challenge_urls)
+        if first_weak_step is not None and (
+            first_seen_step is None or first_weak_step < first_seen_step
+        ):
+            first_seen_step = first_weak_step
 
     # Deduplicate signals while preserving deterministic order.
     signals = list(dict.fromkeys(signals))
@@ -383,7 +453,14 @@ def classify_live_web_health(
         )
         final_url = snap_url or final_doc_url or last_timeline_url
         final_url_is_challenge = bool(_url_challenge_signals(final_url))
-        final_dom_is_challenge = bool(dom_signals or title_signals)
+        final_dom_is_challenge = bool(
+            strong_dom_signals
+            or strong_title_signals
+            or (
+                (weak_dom_signals or weak_title_signals)
+                and (network_signals or has_challenge_http_status)
+            )
+        )
         has_final_page = bool(final_url or snap_dom.strip())
 
         if raw_doc_responses:

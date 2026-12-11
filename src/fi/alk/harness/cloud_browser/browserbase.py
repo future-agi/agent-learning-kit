@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 from typing import Any, ClassVar
+from urllib.parse import quote
 
 from fi.alk.harness.browser_environment import ProxyMode
 from fi.alk.harness.job import FailureDomain
@@ -118,12 +119,15 @@ class BrowserbaseProvider(CloudBrowserProvider):
 
         session_id = data.get("id")
         connect_url = data.get("connectUrl")
-        if (
-            not isinstance(session_id, str)
-            or not session_id.strip()
-            or not isinstance(connect_url, str)
-            or not connect_url.strip()
-        ):
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise _browser_error(
+                "provider_session_create_failed",
+                f"browserbase response missing id or connectUrl on {safe_url}",
+                domain=FailureDomain.INFRASTRUCTURE,
+            )
+        clean_session_id = session_id.strip()
+        if not isinstance(connect_url, str) or not connect_url.strip():
+            self._release_with_retries(clean_session_id)
             raise _browser_error(
                 "provider_session_create_failed",
                 f"browserbase response missing id or connectUrl on {safe_url}",
@@ -138,15 +142,15 @@ class BrowserbaseProvider(CloudBrowserProvider):
         )
         return CloudBrowserSession(
             provider=self.name,
-            session_id=session_id.strip(),
+            session_id=clean_session_id,
             ws_url=connect_url.strip(),
-            replay_ref=session_id.strip(),
+            replay_ref=clean_session_id,
             region=region,
             created_at=time.time(),
         )
 
     def _release(self, session_id: str) -> None:
-        url = f"{self._base_url}/v1/sessions/{session_id}"
+        url = f"{self._base_url}/v1/sessions/{quote(session_id, safe='')}"
         payload: dict[str, Any] = {"status": "REQUEST_RELEASE"}
         if self._cfg.project_id:
             payload["projectId"] = self._cfg.project_id

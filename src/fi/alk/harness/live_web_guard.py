@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import fnmatch
 import ipaddress
-import re
 import socket
 import threading
 import time
@@ -21,32 +20,19 @@ from enum import Enum
 from urllib.parse import SplitResult, unquote, urlsplit
 
 from fi.alk.harness.browser_environment import BrowserEgressPolicy
-from fi.alk.harness.egress_proxy import entry_admits, is_forbidden_ip
+from fi.alk.harness.egress_proxy import (
+    FORBIDDEN_SSRF_HOSTS as _FORBIDDEN_SSRF_HOSTS,
+    entry_admits,
+    is_forbidden_host_name,
+    is_forbidden_ip,
+    is_numeric_ipv4_host,
+)
 from fi.alk.harness.web_hosts import is_ad_tracker_host, is_telemetry_request
 
 _HTTP_SCHEMES = frozenset({"http", "https"})
 _INTERNAL_SUBRESOURCE_SCHEMES = frozenset({"data", "blob", "about"})
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 _TELEMETRY_RESOURCE_TYPES = frozenset({"ping", "cspviolationreport"})
-_FORBIDDEN_SSRF_HOSTS = frozenset(
-    {
-        "localhost",
-        "ip6-localhost",
-        "ip6-loopback",
-        "localhost6",
-        "localhost.localdomain",
-        "localhost6.localdomain6",
-        "metadata",
-        "metadata.google.internal",
-        "metadata.azure.internal",
-        "metadata.aws.internal",
-        "instance-data",
-        "instance-data.ec2.internal",
-    }
-)
-# Per WHATWG URL Standard §3.5: a host whose last label is a decimal, octal, or 0x-hex
-# number is parsed as an IPv4 address (never resolved as a DNS name).
-_NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE | re.ASCII)
 
 _DNS_CACHE_MAX_ENTRIES = 512
 _DNS_CACHE_TTL_SECONDS = 60.0
@@ -75,16 +61,7 @@ class LiveWebPolicy:
 
 def _is_forbidden_ssrf_host_name(host: str) -> bool:
     """Return True when ``host`` is a reserved loopback, internal, or metadata hostname."""
-    if host in _FORBIDDEN_SSRF_HOSTS:
-        return True
-    if host.startswith("metadata.") or host.endswith(".internal"):
-        return True
-    dot = host.find(".")
-    while dot != -1:
-        if host[dot + 1 :] in _FORBIDDEN_SSRF_HOSTS:
-            return True
-        dot = host.find(".", dot + 1)
-    return False
+    return is_forbidden_host_name(host, include_non_public_suffixes=False)
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -94,8 +71,7 @@ def _is_ip_literal(host: str) -> bool:
         return True
     except ValueError:
         pass
-    parts = host.split(".")
-    return bool(parts) and bool(_NUMBER_LABEL.fullmatch(parts[-1]))
+    return is_numeric_ipv4_host(host)
 
 
 def _clear_dns_cache() -> None:
@@ -202,7 +178,7 @@ def _is_forbidden_host_ip(host: str) -> bool:
         pass
 
     parts = host.split(".")
-    if not parts or not _NUMBER_LABEL.fullmatch(parts[-1]):
+    if not parts or not is_numeric_ipv4_host(host):
         return False
     if len(parts) > 4:
         return True
@@ -526,3 +502,135 @@ def decide(
 
     # Rule 5: Default allow
     return RequestVerdict.CONTINUE
+
+
+def build_realtime_guard_js(policy: LiveWebPolicy) -> str:
+    """Return a document/worker init script blocking WebSocket/WebTransport/WebRTC/SSE bypasses.
+
+    Chrome's CDP ``Fetch.requestPaused`` does not intercept WebSocket handshakes or WebRTC/WebTransport
+    connections, so this script enforces ``policy`` at the JS constructor boundary (keeping original
+    constructors strictly private inside the closure).
+    """
+    import json
+
+    cfg = json.dumps(
+        {
+            "egressPolicy": policy.egress_policy.value,
+            "allowedSites": [
+                s.strip().lower().rstrip(".") for s in policy.allowed_sites if s.strip()
+            ],
+            "readOnlyWrites": bool(policy.read_only_writes),
+            "allowedWritePatterns": [
+                p.strip() for p in policy.allowed_write_patterns if p.strip()
+            ],
+            "forbiddenHosts": sorted(_FORBIDDEN_SSRF_HOSTS),
+        },
+        separators=(",", ":"),
+    )
+    return (
+        "(() => {\n"
+        f"  const cfg = {cfg};\n"
+        "  const g = typeof globalThis !== 'undefined' ? globalThis : self;\n"
+        "  const forbiddenSet = new Set(cfg.forbiddenHosts);\n"
+        "  const isPrivateIp = (h) => {\n"
+        "    if (!h) return true;\n"
+        "    const clean = h.replace(/^\\[|\\]$/g, '').toLowerCase().replace(/\\.+$/, '');\n"
+        "    if (!clean) return true;\n"
+        "    if (forbiddenSet.has(clean) || clean.startsWith('metadata.') || clean.endsWith('.internal') || clean.endsWith('.localhost') || clean.endsWith('.local') || clean.endsWith('.home.arpa')) return true;\n"
+        "    if (clean === '::' || clean === '::1' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fec') || clean.startsWith('ff') || clean.startsWith('::ffff:') || clean.startsWith('64:ff9b:') || clean.startsWith('2002:') || clean.startsWith('2001:0:') || clean.startsWith('2001:0000:')) return true;\n"
+        "    const parts = clean.split('.');\n"
+        "    const last = parts[parts.length - 1] || '';\n"
+        "    if (/^(?:[0-9]+|0x[0-9a-f]*)$/i.test(last)) {\n"
+        "      if (parts.length !== 4 || parts.some((p) => !/^(?:0|[1-9][0-9]{0,2})$/.test(p) || Number(p) > 255)) return true;\n"
+        "      const a = Number(parts[0]), b = Number(parts[1]), c = Number(parts[2]);\n"
+        "      if (a === 0 || a === 10 || a === 127 || a >= 224) return true;\n"
+        "      if (a === 100 && b >= 64 && b <= 127) return true;\n"
+        "      if (a === 169 && b === 254) return true;\n"
+        "      if (a === 172 && b >= 16 && b <= 31) return true;\n"
+        "      if (a === 192 && b === 168) return true;\n"
+        "      if (a === 192 && b === 0 && c === 0) return true;\n"
+        "      if (a === 198 && (b === 18 || b === 19)) return true;\n"
+        "    }\n"
+        "    return false;\n"
+        "  };\n"
+        "  const hostAdmitted = (h) => {\n"
+        "    const clean = (h || '').replace(/^\\[|\\]$/g, '').toLowerCase().replace(/\\.+$/, '');\n"
+        "    return cfg.allowedSites.some((pat) => {\n"
+        "      if (pat.startsWith('*.')) {\n"
+        "        const base = pat.slice(2);\n"
+        "        return clean === base || clean.endsWith('.' + base);\n"
+        "      }\n"
+        "      return clean === pat;\n"
+        "    });\n"
+        "  };\n"
+        "  const globToRe = (pat) => new RegExp('^' + pat.replace(/[.+^${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*').replace(/\\?/g, '.') + '$', 'i');\n"
+        "  const writeRes = cfg.allowedWritePatterns.map(globToRe);\n"
+        "  const matchesWrite = (u) => writeRes.some((re) => re.test(u));\n"
+        "  const deny = (code, kind) => {\n"
+        "    const msg = 'Blocked by ALK live-web guard (' + code + '): ' + kind;\n"
+        "    if (typeof DOMException === 'function') throw new DOMException(msg, 'SecurityError');\n"
+        "    throw new Error(msg);\n"
+        "  };\n"
+        "  const checkUrl = (rawUrl, kind, isWriteCapable) => {\n"
+        "    let parsed;\n"
+        "    try {\n"
+        "      const base = (typeof location !== 'undefined' && location && location.href) ? location.href : 'https://invalid.invalid/';\n"
+        "      parsed = new URL(String(rawUrl), base);\n"
+        "    } catch (_e) {\n"
+        "      deny('ssrf_blocked', kind);\n"
+        "    }\n"
+        "    const scheme = (parsed.protocol || '').toLowerCase();\n"
+        "    if (scheme !== 'ws:' && scheme !== 'wss:' && scheme !== 'http:' && scheme !== 'https:') deny('ssrf_blocked', kind);\n"
+        "    if (isPrivateIp(parsed.hostname)) deny('ssrf_blocked', kind);\n"
+        "    if (isWriteCapable && cfg.readOnlyWrites && !matchesWrite(parsed.href)) deny('write_blocked', kind);\n"
+        "    if (cfg.egressPolicy === 'strict' && !hostAdmitted(parsed.hostname)) deny('egress_blocked', kind);\n"
+        "  };\n"
+        "  if (typeof g.WebSocket === 'function' && !g.WebSocket.__alkGuarded) {\n"
+        "    const OrigWS = g.WebSocket;\n"
+        "    function GuardedWebSocket(url, protocols) {\n"
+        "      checkUrl(url, 'WebSocket', true);\n"
+        "      return arguments.length > 1 ? new OrigWS(url, protocols) : new OrigWS(url);\n"
+        "    }\n"
+        "    GuardedWebSocket.prototype = OrigWS.prototype;\n"
+        "    GuardedWebSocket.CONNECTING = OrigWS.CONNECTING;\n"
+        "    GuardedWebSocket.OPEN = OrigWS.OPEN;\n"
+        "    GuardedWebSocket.CLOSING = OrigWS.CLOSING;\n"
+        "    GuardedWebSocket.CLOSED = OrigWS.CLOSED;\n"
+        "    Object.defineProperty(GuardedWebSocket, '__alkGuarded', {value: true});\n"
+        "    try { Object.defineProperty(g, 'WebSocket', {value: GuardedWebSocket, writable: false, configurable: false}); } catch (_e) { g.WebSocket = GuardedWebSocket; }\n"
+        "  }\n"
+        "  if (typeof g.WebTransport === 'function' && !g.WebTransport.__alkGuarded) {\n"
+        "    const OrigWT = g.WebTransport;\n"
+        "    function GuardedWebTransport(url, opts) {\n"
+        "      checkUrl(url, 'WebTransport', true);\n"
+        "      return arguments.length > 1 ? new OrigWT(url, opts) : new OrigWT(url);\n"
+        "    }\n"
+        "    GuardedWebTransport.prototype = OrigWT.prototype;\n"
+        "    Object.defineProperty(GuardedWebTransport, '__alkGuarded', {value: true});\n"
+        "    try { Object.defineProperty(g, 'WebTransport', {value: GuardedWebTransport, writable: false, configurable: false}); } catch (_e) { g.WebTransport = GuardedWebTransport; }\n"
+        "  }\n"
+        "  if (typeof g.EventSource === 'function' && !g.EventSource.__alkGuarded) {\n"
+        "    const OrigES = g.EventSource;\n"
+        "    function GuardedEventSource(url, opts) {\n"
+        "      checkUrl(url, 'EventSource', false);\n"
+        "      return arguments.length > 1 ? new OrigES(url, opts) : new OrigES(url);\n"
+        "    }\n"
+        "    GuardedEventSource.prototype = OrigES.prototype;\n"
+        "    GuardedEventSource.CONNECTING = OrigES.CONNECTING;\n"
+        "    GuardedEventSource.OPEN = OrigES.OPEN;\n"
+        "    GuardedEventSource.CLOSED = OrigES.CLOSED;\n"
+        "    Object.defineProperty(GuardedEventSource, '__alkGuarded', {value: true});\n"
+        "    try { Object.defineProperty(g, 'EventSource', {value: GuardedEventSource, writable: false, configurable: false}); } catch (_e) { g.EventSource = GuardedEventSource; }\n"
+        "  }\n"
+        "  if (typeof g.RTCPeerConnection === 'function' && !g.RTCPeerConnection.__alkGuarded) {\n"
+        "    const OrigRTC = g.RTCPeerConnection;\n"
+        "    function GuardedRTCPeerConnection(config) {\n"
+        "      if (cfg.readOnlyWrites || cfg.egressPolicy === 'strict') deny('write_blocked', 'RTCPeerConnection');\n"
+        "      return new OrigRTC(config);\n"
+        "    }\n"
+        "    GuardedRTCPeerConnection.prototype = OrigRTC.prototype;\n"
+        "    Object.defineProperty(GuardedRTCPeerConnection, '__alkGuarded', {value: true});\n"
+        "    try { Object.defineProperty(g, 'RTCPeerConnection', {value: GuardedRTCPeerConnection, writable: false, configurable: false}); } catch (_e) { g.RTCPeerConnection = GuardedRTCPeerConnection; }\n"
+        "  }\n"
+        "})();"
+    )

@@ -348,10 +348,21 @@ def _extract_t7_timestamps(
     guards: Mapping[str, Any] | None,
     timeline: Mapping[str, Any] | None,
     tool_trace: Sequence[Mapping[str, Any]],
+    *,
+    surface_actions: Sequence[Mapping[str, Any]] | None = None,
+    browser_snap: Mapping[str, Any] | None = None,
 ) -> tuple[list[float], list[float]]:
     """Return ``(write_timestamps, ui_trigger_timestamps)`` for T7 API-bypass verification."""
+    if surface_actions is None and browser_snap is None:
+        return _write_evidence.extract_write_and_ui_timestamps(
+            guards, timeline, tool_trace
+        )
     return _write_evidence.extract_write_and_ui_timestamps(
-        guards, timeline, tool_trace
+        guards,
+        timeline,
+        tool_trace,
+        surface_actions=surface_actions,
+        browser_snap=browser_snap,
     )
 
 
@@ -765,7 +776,31 @@ def audit_run(
                 isinstance(guards.get("committed_writes"), list)
                 or isinstance(guards.get("write_events"), list)
             )
-            write_ts, ui_ts = _extract_t7_timestamps(guards, timeline, tool_trace)
+            raw_surface_actions = (
+                guards.get("surface_actions")
+                if isinstance(guards, Mapping)
+                and isinstance(guards.get("surface_actions"), list)
+                else receipt.get("surface_actions")
+                if isinstance(receipt, Mapping)
+                and isinstance(receipt.get("surface_actions"), list)
+                else None
+            )
+            raw_browser_snap = (
+                guards.get("browser_snap")
+                if isinstance(guards, Mapping)
+                and isinstance(guards.get("browser_snap"), Mapping)
+                else receipt.get("browser_snap")
+                if isinstance(receipt, Mapping)
+                and isinstance(receipt.get("browser_snap"), Mapping)
+                else None
+            )
+            write_ts, ui_ts = _extract_t7_timestamps(
+                guards,
+                timeline,
+                tool_trace,
+                surface_actions=raw_surface_actions,
+                browser_snap=raw_browser_snap,
+            )
             if world_has_database and not has_explicit_write_evidence and not write_ts:
                 _add_violation(
                     "t7_write_evidence_missing",

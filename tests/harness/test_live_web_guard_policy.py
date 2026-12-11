@@ -44,16 +44,12 @@ def _policy(
 
 def test_egress_proxy_browser_telemetry_hosts_is_single_source_of_truth() -> None:
     assert (
-        egress_proxy._BROWSER_INTERNAL_TELEMETRY_HOSTS
-        is web_hosts._BROWSER_INTERNAL_TELEMETRY_HOSTS
-    )
-    assert (
-        egress_proxy._BROWSER_INTERNAL_TELEMETRY_HOSTS
+        egress_proxy.BROWSER_INTERNAL_TELEMETRY_HOSTS
         is web_hosts.BROWSER_INTERNAL_TELEMETRY_HOSTS
     )
     assert (
-        egress_proxy.EgressProxy._BROWSER_INTERNAL_TELEMETRY_HOSTS
-        is web_hosts._BROWSER_INTERNAL_TELEMETRY_HOSTS
+        egress_proxy.EgressProxy.BROWSER_INTERNAL_TELEMETRY_HOSTS
+        is web_hosts.BROWSER_INTERNAL_TELEMETRY_HOSTS
     )
     assert {
         "kit-browser.invalid",
@@ -1301,3 +1297,38 @@ def test_strict_subresource_reads_drop_while_main_frame_and_writes_block() -> No
         )
         is RequestVerdict.BLOCK_NAV
     )
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "::a9fe:a9fe",
+        "::127.0.0.1",
+        "64:ff9b:1::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "198.18.0.1",
+        "192.0.0.1",
+        "fec0::1",
+    ],
+)
+def test_is_forbidden_ip_blocks_ipv6_compat_nat64_teredo_and_special_ranges(
+    ip: str,
+) -> None:
+    assert egress_proxy.is_forbidden_ip(ip, allow_loopback=False) is True
+
+
+def test_realtime_guard_script_blocks_websocket_webrtc_and_private_hosts() -> None:
+    from fi.alk.harness.live_web_guard import build_realtime_guard_js
+
+    policy = LiveWebPolicy(
+        egress_policy=BrowserEgressPolicy.STRICT,
+        allowed_sites=("app.example.com",),
+        read_only_writes=True,
+    )
+    js = build_realtime_guard_js(policy)
+    assert "GuardedWebSocket" in js
+    assert "GuardedWebTransport" in js
+    assert "GuardedRTCPeerConnection" in js
+    assert "GuardedEventSource" in js
+    assert "write_blocked" in js
+    assert "ssrf_blocked" in js

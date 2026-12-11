@@ -338,6 +338,83 @@ def _write_ledger_unlocked(ledger_path: Path, entries: list[dict[str, Any]]) -> 
         raise
 
 
+class _SsrfValidatingHttpTransport(httpx.HTTPTransport):
+    """HTTP transport that resolves the host once, blocks forbidden IPs, and pins the connection IP."""
+
+    def __init__(self, *, allow_private: bool = False) -> None:
+        super().__init__()
+        self._allow_private = allow_private
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._allow_private:
+            return super().handle_request(request)
+        from fi.alk.harness.egress_proxy import (
+            is_forbidden_host_name,
+            is_forbidden_ip,
+            is_numeric_ipv4_host,
+            resolve_addresses,
+        )
+
+        host = (request.url.host or "").strip().strip("[]").lower().rstrip(".")
+        if not host or is_forbidden_host_name(host, include_non_public_suffixes=True):
+            raise httpx.ConnectError(
+                f"SSRF blocked: forbidden provider host {host!r}", request=request
+            )
+        try:
+            addresses = [host] if not is_numeric_ipv4_host(host) and ":" in host else []
+            if not addresses:
+                import ipaddress
+
+                try:
+                    ipaddress.ip_address(host)
+                    addresses = [host]
+                except ValueError:
+                    if is_numeric_ipv4_host(host):
+                        raise httpx.ConnectError(
+                            f"SSRF blocked: numeric IPv4 host {host!r}",
+                            request=request,
+                        ) from None
+                    addresses = resolve_addresses(host)
+        except httpx.ConnectError:
+            raise
+        except OSError as exc:
+            raise httpx.ConnectError(
+                f"DNS resolution failed for {host!r}: {exc}", request=request
+            ) from exc
+
+        if not addresses:
+            raise httpx.ConnectError(
+                f"DNS returned no addresses for {host!r}", request=request
+            )
+        for ip_str in addresses:
+            if is_forbidden_ip(ip_str, allow_loopback=False):
+                raise httpx.ConnectError(
+                    f"SSRF blocked: {host!r} resolved to forbidden IP {ip_str}",
+                    request=request,
+                )
+        pinned_ip = addresses[0]
+        pinned_url = request.url.copy_with(host=pinned_ip)
+        headers = request.headers.copy()
+        if "host" not in headers:
+            port = request.url.port
+            default_port = 443 if request.url.scheme == "https" else 80
+            host_hdr = (
+                f"[{host}]" if ":" in host else host
+            ) + (f":{port}" if port and port != default_port else "")
+            headers["host"] = host_hdr
+        extensions = dict(request.extensions)
+        if request.url.scheme == "https":
+            extensions["sni_hostname"] = host.encode("ascii")
+        pinned_request = httpx.Request(
+            method=request.method,
+            url=pinned_url,
+            headers=headers,
+            stream=request.stream,
+            extensions=extensions,
+        )
+        return super().handle_request(pinned_request)
+
+
 class CloudBrowserProvider(ABC):
     """Template-method base class for cloud browser providers."""
 
@@ -358,7 +435,15 @@ class CloudBrowserProvider(ABC):
         self._cfg = cfg
         self._api_key = api_key
         self._owns_http = http is None
-        self._http = http if http is not None else httpx.Client(timeout=30.0)
+        self._http = (
+            http
+            if http is not None
+            else httpx.Client(
+                timeout=30.0,
+                follow_redirects=False,
+                transport=_SsrfValidatingHttpTransport(allow_private=False),
+            )
+        )
         self._limiter = (
             limiter
             if limiter is not None
@@ -554,7 +639,12 @@ class CloudBrowserProvider(ABC):
         from urllib.parse import urlsplit
 
         from fi.alk.harness.browser_environment import ALLOW_PRIVATE_REMOTE_CDP_ENV
-        from fi.alk.harness.egress_proxy import LOOPBACK, is_forbidden_ip
+        from fi.alk.harness.egress_proxy import (
+            LOOPBACK,
+            is_forbidden_host_name,
+            is_forbidden_ip,
+            is_numeric_ipv4_host,
+        )
 
         raw = (session.ws_url or "").strip()
         parsed = urlsplit(raw)
@@ -577,11 +667,10 @@ class CloudBrowserProvider(ABC):
                 ipaddress.ip_address(host)
                 is_bad_ip = is_forbidden_ip(host, allow_loopback=False)
             except ValueError:
-                is_bad_ip = False
+                is_bad_ip = is_numeric_ipv4_host(host)
             if (
                 host in LOOPBACK
-                or host.endswith(".localhost")
-                or host in {"metadata.google.internal", "metadata.azure.internal"}
+                or is_forbidden_host_name(host, include_non_public_suffixes=True)
                 or is_bad_ip
             ):
                 raise _browser_error(

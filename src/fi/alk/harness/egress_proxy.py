@@ -22,7 +22,6 @@ from urllib.parse import urlsplit
 
 from .web_hosts import (
     BROWSER_INTERNAL_TELEMETRY_HOSTS,
-    _BROWSER_INTERNAL_TELEMETRY_HOSTS as _BROWSER_INTERNAL_TELEMETRY_HOSTS,
 )
 from .world_door import AGENT, ActionLog, Executed, ToolCall, WorldDoor
 
@@ -233,19 +232,86 @@ _FORBIDDEN_IPV4_NETS = (
     ipaddress.ip_network("100.64.0.0/10"),  # CGNAT (RFC6598)
     ipaddress.ip_network("169.254.0.0/16"),  # link-local & cloud IMDS (169.254.169.254)
     ipaddress.ip_network("172.16.0.0/12"),  # RFC1918
+    ipaddress.ip_network("192.0.0.0/24"),  # IETF protocol assignments (RFC6890)
     ipaddress.ip_network("192.168.0.0/16"),  # RFC1918
+    ipaddress.ip_network("198.18.0.0/15"),  # benchmarking (RFC2544)
     ipaddress.ip_network("224.0.0.0/4"),  # multicast
     ipaddress.ip_network("240.0.0.0/4"),  # reserved / broadcast
 )
 _FORBIDDEN_IPV6_NETS = (
-    ipaddress.ip_network("::/128"),  # unspecified
+    ipaddress.ip_network("::/96"),  # unspecified & deprecated IPv4-compatible (::127.0.0.1, ::a9fe:a9fe)
     ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix (RFC6052)
+    ipaddress.ip_network("64:ff9b:1::/48"),  # local-use NAT64 prefix (RFC8215)
+    ipaddress.ip_network("100::/64"),  # discard-only (RFC6666)
+    ipaddress.ip_network("2001::/32"),  # Teredo tunneling (RFC4380)
     ipaddress.ip_network("2002::/16"),  # 6to4 (can embed RFC1918/loopback IPv4)
     ipaddress.ip_network("fc00::/7"),  # ULA private
     ipaddress.ip_network("fe80::/10"),  # link-local
+    ipaddress.ip_network("fec0::/10"),  # deprecated site-local
     ipaddress.ip_network("ff00::/8"),  # multicast
 )
+FORBIDDEN_SSRF_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "localhost6",
+        "localhost.localdomain",
+        "localhost6.localdomain6",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.azure.internal",
+        "metadata.aws.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+NON_PUBLIC_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+)
+# Per WHATWG URL Standard §3.5: a host whose last label is a decimal, octal, or 0x-hex
+# number is parsed as an IPv4 address (never resolved as a DNS name).
+_NUMERIC_IPV4_LABEL_RE = re.compile(
+    r"^(?:[0-9]+|0x[0-9a-f]*)$", re.IGNORECASE | re.ASCII
+)
 _CONNECT_SECONDS = 30.0
+
+
+def is_numeric_ipv4_host(host: str) -> bool:
+    """True when ``host`` ends with a decimal, octal, or ``0x``-hex label (WHATWG URL §3.5)."""
+    norm = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not norm or ":" in norm:
+        return False
+    last_label = norm.rsplit(".", 1)[-1]
+    return bool(last_label and _NUMERIC_IPV4_LABEL_RE.fullmatch(last_label) is not None)
+
+
+def is_forbidden_host_name(
+    host: str, *, include_non_public_suffixes: bool = True
+) -> bool:
+    """True when ``host`` is a reserved loopback, internal, or cloud-metadata hostname."""
+    norm = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not norm:
+        return True
+    if norm in FORBIDDEN_SSRF_HOSTS:
+        return True
+    if norm.startswith("metadata."):
+        return True
+    if include_non_public_suffixes and any(
+        norm.endswith(suffix) for suffix in NON_PUBLIC_HOST_SUFFIXES
+    ):
+        return True
+    if norm.endswith(".internal"):
+        return True
+    dot = norm.find(".")
+    while dot != -1:
+        if norm[dot + 1 :] in FORBIDDEN_SSRF_HOSTS:
+            return True
+        dot = norm.find(".", dot + 1)
+    return False
 
 
 def resolve_addresses(host: str) -> list[str]:
@@ -260,14 +326,20 @@ def resolve_addresses(host: str) -> list[str]:
 
 def is_forbidden_ip(address: str, *, allow_loopback: bool = False) -> bool:
     """True when `address` targets loopback (unless allowed), RFC1918/private, CGNAT, link-local/IMDS,
-    ULA, unspecified, multicast, reserved, or any IPv4-mapped IPv6 (`::ffff:`) equivalent."""
+    ULA, unspecified, multicast, reserved, benchmarking, Teredo/6to4, or any IPv4-mapped/compatible IPv6."""
     raw = address.strip().strip("[]").split("%", 1)[0]
     found = ipaddress.ip_address(raw)
-    mapped = getattr(found, "ipv4_mapped", None)
-    if mapped is not None:
-        found = mapped
     if found.is_loopback:
         return not allow_loopback
+    mapped = getattr(found, "ipv4_mapped", None)
+    if mapped is not None:
+        return is_forbidden_ip(str(mapped), allow_loopback=allow_loopback)
+    sixtofour = getattr(found, "sixtofour", None)
+    if sixtofour is not None:
+        return True
+    teredo = getattr(found, "teredo", None)
+    if teredo is not None:
+        return True
     if isinstance(found, ipaddress.IPv4Address):
         return any(found in net for net in _FORBIDDEN_IPV4_NETS)
     return any(found in net for net in _FORBIDDEN_IPV6_NETS)
@@ -750,7 +822,7 @@ class EgressProxy:
 
     # Hardcoded Chromium internal updater/telemetry endpoints: always still refused (HTTP 403)
     # so zero traffic leaves the sandbox, without attributing browser background pings to the agent.
-    _BROWSER_INTERNAL_TELEMETRY_HOSTS = BROWSER_INTERNAL_TELEMETRY_HOSTS
+    BROWSER_INTERNAL_TELEMETRY_HOSTS = BROWSER_INTERNAL_TELEMETRY_HOSTS
 
     def allows(self, host: str) -> bool:
         if self._route_for(host) is not None or self.is_overridden(host):
@@ -863,7 +935,7 @@ class EgressProxy:
 
     def refuse(self, host: str, method: str) -> None:
         normalized = host.strip().lower().rstrip(".")
-        if normalized in self._BROWSER_INTERNAL_TELEMETRY_HOSTS:
+        if normalized in self.BROWSER_INTERNAL_TELEMETRY_HOSTS:
             self.record_request(
                 method=method,
                 host=host,
@@ -1424,6 +1496,24 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 proxy.refuse_write(host, self.command.upper(), target.path or "/")
                 self.send_error(
                     403, f"{self.command.upper()} to {host} blocked by read_only_writes"
+                )
+                return False
+            upgrade_tokens = {
+                tok.strip().lower()
+                for val in (self.headers.get_all("upgrade") or ())
+                for tok in val.split(",")
+                if tok.strip()
+            }
+            if (
+                proxy.read_only_writes
+                and "websocket" in upgrade_tokens
+                and host.lower() not in LOOPBACK
+                and not proxy.is_overridden(host)
+                and proxy._route_for(host) is None
+            ):
+                proxy.refuse_write(host, "WEBSOCKET", target.path or "/")
+                self.send_error(
+                    403, f"WebSocket upgrade to {host} blocked by read_only_writes"
                 )
                 return False
             path = target.path or "/"
