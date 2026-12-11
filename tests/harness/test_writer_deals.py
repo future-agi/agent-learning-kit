@@ -199,6 +199,284 @@ def test_writers_submitting_at_once_neither_lose_nor_duplicate_and_keep_to_their
         )
 
 
+def test_proofs_run_side_by_side_and_the_suite_gates_still_hold_when_each_place_is_taken(
+    tmp_path, monkeypatch
+):
+    """Many writers submit at once. Each proof is made outside the admission lock, so they overlap; the keep is
+    still one at a time, so no case is lost or kept twice, every deal holds exactly its cells, and no caller name
+    is kept twice."""
+    import threading
+    import time
+
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "1")
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 12)
+    # Fewer proofs at once than writers, as on a build's sandbox.
+    monkeypatch.setattr(tools_module, "_proofs_at_once", lambda: 3)
+    handlers, kept = _server(tmp_path, monkeypatch, 48, _grid(), can_grow=True)
+    proving = {"now": 0, "most": 0, "made": 0, "kept_unproved": 0}
+    count = threading.Lock()
+
+    def proved_then_kept(
+        args: dict[str, Any],
+        *,
+        kept: list[Scenario],
+        prove_only: bool = False,
+        proved: Any = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        if prove_only:
+            with count:
+                proving["now"] += 1
+                proving["made"] += 1
+                proving["most"] = max(proving["most"], proving["now"])
+            time.sleep(0.05)
+            with count:
+                proving["now"] -= 1
+            return {"proved": ("basis", args["name"])}
+        if proved is None or proved[1] != args["name"]:
+            proving["kept_unproved"] += 1
+        return _kept_as_given(args, kept=kept)
+
+    monkeypatch.setattr(tools_module, "accept_scenario", proved_then_kept)
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+    assert len(deals) == 12
+
+    def case(deal: str, label: str, cell: tuple[str, str], caller: str) -> dict[str, Any]:
+        return {
+            "name": f"{deal}-{label}",
+            "instruction": "Keep a note.",
+            "coverage": {
+                **{axis: "plain" for axis in CANONICAL_AXES},
+                "task": cell[0],
+                "disposition": cell[1],
+            },
+            "persona": {"name": caller},
+            "deal": deal,
+        }
+
+    submissions = []
+    for deal, cells in deals.items():
+        for index, cell in enumerate(cells):
+            submissions.append(case(deal, str(index), cell, f"Caller {deal} {index}"))
+        # One more than the deal holds, and a second case under the first one's caller name.
+        submissions.append(case(deal, "extra", cells[0], f"Caller {deal} extra"))
+        submissions.append(case(deal, "twin", cells[0], f"Caller {deal} 0"))
+
+    async def all_at_once() -> list[dict[str, Any]]:
+        return await asyncio.gather(
+            *(handlers["submit_scenario"](dict(one)) for one in submissions)
+        )
+
+    asyncio.run(all_at_once())
+
+    assert 1 < proving["most"] <= 3, "proofs ran one at a time, or more at once than allowed"
+    assert proving["kept_unproved"] == 0, "a case was kept without the proof made for it"
+    assert len(kept) == 48 and len({one.name for one in kept}) == 48
+    callers = [one.persona.name for one in kept]
+    assert len(set(callers)) == len(callers)
+    for deal, cells in deals.items():
+        mine = [one for one in kept if one.name.startswith(f"{deal}-")]
+        assert Counter(
+            (one.coverage["task"], one.coverage["disposition"]) for one in mine
+        ) == Counter(cells)
+
+
+_NOTE_CHECK = """def check(world, calls, reference):
+    wanted = None
+    for step in reference:
+        if step["tool"] == "put":
+            wanted = step["arguments"].get("id")
+    if wanted is None:
+        return "not checked: the reference puts no note"
+    made = [c for c in calls if c.name == "put" and c.ok]
+    if not made:
+        return "not done: no note was put"
+    if not any(str(c.arguments.get("id")) == str(wanted) for c in made):
+        return f"done wrong: expected {wanted!r}"
+    rows = [r for r in world.state().get("note", []) if str(r.get("id")) == str(wanted)]
+    return None if rows else "not done: the note is not in the world"
+"""
+
+
+def _proved_for_real(tmp_path: Path, wanted: int):
+    """A world, a catalogue and a suite whose cases pass the real proof, with nothing standing in for it."""
+    from fi.alk.harness.catalogue import SubGoal
+
+    class Notes(GeneratedWorld):
+        name = "notes"
+        tools = [{"name": "put"}, {"name": "find"}]
+        handlers = {
+            "put": "def handle(args, db):\n    db.execute('INSERT INTO note(id) VALUES (?)', (str(args['id']),))\n"
+            "    return {'ok': 1, 'id': str(args['id'])}\n",
+            "find": "def handle(args, db):\n    rows = db.execute('SELECT id FROM note WHERE id = ?', "
+            "(str(args['id']),)).fetchall()\n    return {'found': len(rows)}\n",
+        }
+
+    world = Notes(":memory:")
+    world.connection.executescript("CREATE TABLE note(id TEXT);")
+    save(world, tmp_path, notes="test", sequences=[])
+    save_catalogue(
+        Catalogue(
+            sub_goals=[
+                SubGoal(
+                    name="stored_under_given_id",
+                    what="What the person asked for is stored under the reference they gave.",
+                    check=_NOTE_CHECK,
+                    reference="caller: the reference the person gives",
+                )
+            ]
+        ),
+        tmp_path,
+    )
+    contract = AgentContract(
+        agent="notes",
+        real_use_cases=["keep a note"],
+        tools=[ToolSpec(name="put", args=["id"]), ToolSpec(name="find", args=["id"])],
+    )
+    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=wanted, can_save=False)
+    handlers = {one.name: one.handler for one in server.tools}
+    plain = {axis: ["plain"] for axis in CANONICAL_AXES}
+    assert not asyncio.run(handlers["aim_for"]({"count": wanted, "axes": plain})).get("is_error")
+    asyncio.run(handlers["suite_progress"]({"deal": False}))
+    return handlers, kept
+
+
+def _real_case(writer: int, index: int) -> dict[str, Any]:
+    ident = f"N{writer:02d}{index:02d}7"
+    return {
+        "name": f"keep_note_{writer}_{index}",
+        "use_case": "keep a note",
+        "branch": f"the person gives the id {ident} once and wants it kept",
+        "tests": "the note is kept under the id the person gave",
+        "instruction": "You jotted something down this morning and want it filed under your own reference."
+        f"\n\nYour details:\n- reference: {ident}",
+        "coverage": {axis: "plain" for axis in CANONICAL_AXES},
+        "fixture": {"origin": "seed"},
+        "persona": {
+            "name": f"Given{writer}x{index} Family{writer}x{index}",
+            "personality": "Friendly and cooperative",
+            "communication_style": "Direct and concise",
+            "initial_message": "Hello, I would like some help with a note please.",
+            "languages": ["English"],
+        },
+        "sub_goals": ["stored_under_given_id"],
+        "solution": [
+            {"tool": "find", "arguments": {"id": ident}, "fixed": {"id": f"caller: reference: {ident}"}},
+            {"tool": "put", "arguments": {"id": ident}, "fixed": {"id": f"caller: reference: {ident}"}},
+        ],
+        "negative_controls": [
+            {
+                "name": "wrong_id",
+                "why": "keeps the note under another id",
+                "steps": [{"tool": "put", "arguments": {"id": ident + "9"}}],
+                "must_fail": ["stored_under_given_id"],
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def _one_cell_holds_the_count(monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "100000")
+
+
+def _slow_proofs(monkeypatch, seconds: float) -> dict[str, int]:
+    """The real proof, slowed, counting how many were made and how many ran at once."""
+    import threading
+    import time
+
+    seen = {"made": 0, "now": 0, "most": 0}
+    count = threading.Lock()
+    real = tools_module.prove
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        with count:
+            seen["made"] += 1
+            seen["now"] += 1
+            seen["most"] = max(seen["most"], seen["now"])
+        try:
+            time.sleep(seconds)
+            return real(*args, **kwargs)
+        finally:
+            with count:
+                seen["now"] -= 1
+
+    monkeypatch.setattr(tools_module, "prove", slow)
+    return seen
+
+
+def test_with_more_writers_than_proofs_at_once_every_case_is_proved_once_and_kept_once(
+    tmp_path, monkeypatch, _one_cell_holds_the_count
+):
+    """Through the real proof: ten writers, two proofs at once. Each case is proved once, ahead of the lock, and the
+    keep reuses that proof instead of proving again while it holds the lock."""
+    monkeypatch.setattr(tools_module, "_proofs_at_once", lambda: 2)
+    handlers, kept = _proved_for_real(tmp_path, 30)
+    seen = _slow_proofs(monkeypatch, 0.1)
+
+    async def writer(n: int) -> list[str]:
+        return [_text(await handlers["submit_scenario"](_real_case(n, index))) for index in range(2)]
+
+    async def all_at_once() -> list[list[str]]:
+        return await asyncio.gather(*(writer(n) for n in range(10)))
+
+    replies = [one for said in asyncio.run(all_at_once()) for one in said]
+
+    assert all(" kept. " in one for one in replies), [one[:200] for one in replies if " kept. " not in one][:2]
+    assert len(kept) == 20 and len({one.name for one in kept}) == 20
+    assert len({one.persona.name for one in kept}) == 20
+    assert seen["made"] == 20, "a case was proved again under the lock"
+    assert seen["most"] == 2
+
+
+def test_a_proof_made_on_another_basis_is_made_again_before_the_case_is_kept(
+    tmp_path, monkeypatch, _one_cell_holds_the_count
+):
+    """When the case, the catalogue or what sets the case apart changed after its proof was made, that proof is not
+    used: the case is proved again as its place is taken, and kept once."""
+    handlers, kept = _proved_for_real(tmp_path, 5)
+    seen = _slow_proofs(monkeypatch, 0.0)
+    bases = iter(range(100))
+    monkeypatch.setattr(tools_module, "_proof_basis", lambda *_: f"basis {next(bases)}")
+
+    said = _text(asyncio.run(handlers["submit_scenario"](_real_case(0, 0))))
+
+    assert " kept. " in said, said[:300]
+    assert seen["made"] == 2 and [one.name for one in kept] == ["keep_note_0_0"]
+
+
+def test_a_proof_that_runs_out_of_time_keeps_nothing_and_leaves_the_next_writer_free(
+    tmp_path, monkeypatch, _one_cell_holds_the_count
+):
+    handlers, kept = _proved_for_real(tmp_path, 5)
+    real = tools_module.run_blocking_with_progress
+    late = {"left": 1}
+
+    async def once_too_slow(func: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("prove_only") and late["left"]:
+            late["left"] -= 1
+            raise TimeoutError("proving scenario exceeded its 600.0s budget")
+        return await real(func, *args, **kwargs)
+
+    monkeypatch.setattr(tools_module, "run_blocking_with_progress", once_too_slow)
+
+    async def both() -> list[dict[str, Any]]:
+        return await asyncio.gather(
+            handlers["submit_scenario"](_real_case(0, 0)),
+            handlers["submit_scenario"](_real_case(1, 0)),
+        )
+
+    first, second = asyncio.run(both())
+
+    # The timeout is worded for the writer as it always was.
+    assert first.get("is_error") and "timed out" in _text(first)
+    assert " kept. " in _text(second) and [one.name for one in kept] == ["keep_note_1_0"]
+    again = _text(asyncio.run(handlers["submit_scenario"](_real_case(0, 0))))
+    assert " kept. " in again and len(kept) == 2
+
+
 def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
     """Each deal's cells, one entry per case, read from the deal lines the planner is handed."""
     deals: dict[str, list[tuple[str, str]]] = {}

@@ -3760,6 +3760,33 @@ def _contract_surface_args(contract: AgentContract) -> dict[str, Any]:
     }
 
 
+def _proof_basis(scenario: Scenario, catalogue: Catalogue, goals: Sequence[str]) -> str:
+    """What a proof was made of: the case, the catalogue, and the sub-goals that set the case apart in its suite."""
+    return json.dumps(
+        [scenario.model_dump(mode="json"), catalogue.model_dump(mode="json"), list(goals)],
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _proves_on_its_own_copy(world_root: Path) -> bool:
+    """Whether a proof here runs on a private copy of the world (`restore` in memory), so two can run at once: a
+    SQLite world that is not provisioned into a service every proof would share."""
+    try:
+        return (
+            not (Path(world_root) / "environment.json").exists()
+            and str(read_manifest(Path(world_root)).get("store") or "sqlite") == "sqlite"
+        )
+    except Exception:  # noqa: BLE001 - a world that cannot be read is proved one at a time, as before
+        return False
+
+
+def _proofs_at_once() -> int:
+    """How many proofs run side by side: one a CPU, which leaves the shared worker pool (CPUs + 4) room for the
+    keep that follows a proof, so the step holding the admission lock never waits behind proofs."""
+    return max(1, os.cpu_count() or 1)
+
+
 def accept_scenario(
     payload: dict[str, Any],
     *,
@@ -3786,8 +3813,14 @@ def accept_scenario(
     site_hosts: frozenset[str] = frozenset(),
     live_hosts: frozenset[str] = frozenset(),
     restoring_as_saved: bool = False,
+    proved: tuple[str, Any] | None = None,
+    prove_only: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
+
+    ``prove_only`` validates and proves, then returns ``{"proved": (basis, proof)}`` without keeping or writing
+    anything, so a caller can prove outside its lock. ``proved`` hands that pair back: the proof is used only while
+    its basis (`_proof_basis`) still reads the same, else the case is proved again here.
 
     ``renaming`` keeps a proved scenario under a new name without proving it again: what it tests
     is unchanged. ``used`` is every key the environment has given a scenario, so a new one never
@@ -3978,13 +4011,21 @@ def accept_scenario(
             if not (named_key and one.scenario_key == named_key)
             and one.name != scenario.name
         ] + [scenario]
-        proof = prove(
-            scenario,
-            catalogue,
-            world_root,
-            postgres_only=attached,
-            case_goals=distinctive_goals(scenario, suite),
+        goals = distinctive_goals(scenario, suite)
+        basis = _proof_basis(scenario, catalogue, goals)
+        proof = (
+            proved[1]
+            if proved is not None and proved[0] == basis
+            else prove(
+                scenario,
+                catalogue,
+                world_root,
+                postgres_only=attached,
+                case_goals=goals,
+            )
         )
+        if prove_only:
+            return {"proved": (basis, proof)}
         if single_call and not _a_read_that_declines(scenario, proof, world_root):
             return _err(
                 "Not kept. Fix these and submit again:\n  - "
@@ -4656,6 +4697,10 @@ def scenario_tools(
     deals: dict[str, dict[str, Any]] = {}
     # One submission is checked and kept at a time, so writers submitting side by side never both take the last place.
     admitting = asyncio.Lock()
+    # Proofs made ahead of the keep, outside `admitting`, wait here for their turn, never in the worker pool.
+    proving = asyncio.Semaphore(_proofs_at_once())
+    # Proofs that ran out of time while their thread was still running: no case is proved or kept past one.
+    stuck: list[StepGuard] = []
     accept_guard = StepGuard("scenario admission")
 
     def call_actor_share() -> float:
@@ -5512,6 +5557,53 @@ def scenario_tools(
                 return _refuse("Not kept. " + " ".join(unwritable))
             # The actors write their pre-run conversations now, once, so every trial replays the same thread.
             args = await written(dict(args), world_root)
+        ahead = None
+        if reviewed is None and _proves_on_its_own_copy(world_root):
+            # The proof is the slow part, so it runs outside `admitting`: the gates are read first so a case with no
+            # place is not proved, and read again below when the place is taken.
+            async with admitting:
+                early = await admit(
+                    args, _refuse, restoring_as_saved=restoring_as_saved, gates_only=True
+                )
+            if early:
+                return early
+            try:
+                for one in list(stuck):
+                    if one.is_running():
+                        one.try_acquire()  # raises what a stuck admission raises
+                    stuck.remove(one)
+            except StepAbandonedError as exc:
+                write_retryable_timeout_failure(
+                    destination,
+                    code="step_abandoned",
+                    message=str(exc),
+                    stage=HarnessStage.GENERATING_SCENARIOS,
+                )
+                return tool_error_result(str(exc))
+            proof_guard = StepGuard("scenario admission")
+            try:
+                async with proving:
+                    ahead = (
+                        await run_blocking_with_progress(
+                            accept_scenario,
+                            args,
+                            **_accepting(args, restoring_as_saved),
+                            kept=list(kept),
+                            persist=False,
+                            used=set(used),
+                            prove_only=True,
+                            guard=proof_guard,
+                            max_duration_seconds=600.0,
+                            progress_factory=progress_factory,
+                            keepalive_message="proving scenario",
+                        )
+                    ).get("proved")
+            except TimeoutError:
+                # Its thread may still be running: nothing is kept, and it is never proved again under the lock.
+                stuck.append(proof_guard)
+                raise
+            except Exception:  # noqa: BLE001 - proved under the lock below instead, as it always was
+                ahead = None
         async with admitting:
             if reviewed is not None:
                 try:
@@ -5526,7 +5618,9 @@ def scenario_tools(
                     )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
-            return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
+            return await admit(
+                args, _refuse, restoring_as_saved=restoring_as_saved, proved=ahead
+            )
 
     def _round_out() -> list[str]:
         """The deals still being written: open, with cases left to write."""
@@ -5616,13 +5710,49 @@ def scenario_tools(
             + ("; ".join(free) or "none is left")
         )
 
+    def _accepting(args: dict[str, Any], restoring_as_saved: bool) -> dict[str, Any]:
+        """What `accept_scenario` is told about this agent and suite, the same for a proof made ahead and the keep."""
+        return dict(
+            world_root=world_root,
+            catalogue=catalogue,
+            simulator_prompt=simulator_prompt,
+            hard_constraints=contract.hard_constraints,
+            allow_empty_solution=tool_free_target or (
+                reviewed is not None
+                and SOURCE_FIXTURE in (args.get("fixture") or {})
+                and bool(args.get("sub_goals"))
+                and all(
+                    (goal := catalogue.named(name)) and goal.conversation_only()
+                    for name in args["sub_goals"]
+                )
+            ),
+            rename_on_collision=rename_on_collision,
+            vocabulary=target.get("keywords"),
+            spoken=_is_spoken(contract),
+            instructions="\n".join(
+                [contract.system_prompt_excerpt, *contract.hard_constraints]
+            ),
+            call_actor_list=load_call_actors(destination),
+            tools=set(contract.tool_names()),
+            attached=attached,
+            service_tools=_service_tools(contract),
+            read_tools=_read_tools(contract),
+            case_key=reviewed is not None,
+            restoring_as_saved=restoring_as_saved,
+            **_contract_surface_args(contract),
+        )
+
     async def admit(
         args: dict[str, Any],
         _refuse: Callable[..., dict[str, Any]],
         *,
         restoring_as_saved: bool = False,
+        proved: tuple[str, Any] | None = None,
+        gates_only: bool = False,
     ) -> dict[str, Any]:
-        """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
+        """Everything after the slow preparation, checked and kept as one step while `admitting` is held. With
+        `gates_only`, only the suite's gates: a refusal, or {} when the case has a place. `proved` is a proof made
+        ahead of this call, outside the lock."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
         key = str(args.get("scenario_key") or "").strip()
@@ -5779,6 +5909,8 @@ def scenario_tools(
                     "for in output tokens. Submitting again under "
                     "an existing name is the only submission left to you, for fixing one of yours."
                 )
+        if gates_only:
+            return {}
         if said := await _attached_unproved(
             args, attached, catalogue, postgres_proof, progress_factory=progress_factory
         ):
@@ -5787,37 +5919,12 @@ def scenario_tools(
             result = await run_blocking_with_progress(
                 accept_scenario,
                 args,
-                world_root=world_root,
-                catalogue=catalogue,
+                **_accepting(args, restoring_as_saved),
                 kept=kept,
-                simulator_prompt=simulator_prompt,
-                hard_constraints=contract.hard_constraints,
-                allow_empty_solution=tool_free_target or (
-                    reviewed is not None
-                    and SOURCE_FIXTURE in (args.get("fixture") or {})
-                    and bool(args.get("sub_goals"))
-                    and all(
-                        (goal := catalogue.named(name)) and goal.conversation_only()
-                        for name in args["sub_goals"]
-                    )
-                ),
                 persist=can_save,
-                rename_on_collision=rename_on_collision,
-                vocabulary=target.get("keywords"),
-                spoken=_is_spoken(contract),
-                instructions="\n".join(
-                    [contract.system_prompt_excerpt, *contract.hard_constraints]
-                ),
-                call_actor_list=load_call_actors(destination),
-                tools=set(contract.tool_names()),
                 used=used,
-                attached=attached,
-                service_tools=_service_tools(contract),
+                proved=proved,
                 guard=accept_guard,
-                read_tools=_read_tools(contract),
-                case_key=reviewed is not None,
-                restoring_as_saved=restoring_as_saved,
-                **_contract_surface_args(contract),
                 max_duration_seconds=600.0,
                 progress_factory=progress_factory,
                 keepalive_message="proving scenario",
