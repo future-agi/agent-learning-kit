@@ -4021,8 +4021,8 @@ def test_validated_keys_read_with_a_fallback_and_a_branch_are_not_required(
 
     assert agent.required_env == ()
     assert _kinds(agent) == {
-        "ANTHROPIC_API_KEY": "optional",
-        "OPENAI_API_KEY": "optional",
+        "ANTHROPIC_API_KEY": "unclear",
+        "OPENAI_API_KEY": "unclear",
     }
 
 
