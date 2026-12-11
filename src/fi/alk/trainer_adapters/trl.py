@@ -589,7 +589,12 @@ def _schema_to_annotation(pdef: Mapping[str, Any]) -> Any:
         and all(v is None or isinstance(v, (str, int, float, bool)) for v in enum_vals)
     ):
         return Literal[tuple(enum_vals)]  # type: ignore[valid-type]
-    raw_type = str(pdef.get("type") or "")
+    declared = pdef.get("type")
+    if isinstance(declared, list):
+        # A union such as ["number", "string"] (a number that may also arrive as text) keeps its non-text type.
+        typed = [t for t in declared if t not in ("string", "null")]
+        declared = typed[0] if len(typed) == 1 else "string"
+    raw_type = str(declared or "")
     if raw_type == "array":
         items = pdef.get("items")
         if isinstance(items, Mapping):

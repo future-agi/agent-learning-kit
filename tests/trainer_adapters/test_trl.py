@@ -2365,6 +2365,20 @@ def test_trl_tool_without_enum_or_items_renders_as_on_dev() -> None:
     assert not Plain._listed_tool_schemas
 
 
+def test_trl_scalar_and_text_union_types_keep_the_scalar_type() -> None:
+    """A number, integer or flag published as "that type or a string" renders as that type, not as text."""
+    from fi.alk.trainer_adapters.trl import _schema_to_annotation
+
+    assert _schema_to_annotation({"type": ["number", "string"]}) is float
+    assert _schema_to_annotation({"type": ["integer", "string"]}) is int
+    assert _schema_to_annotation({"type": ["boolean", "string"]}) is bool
+    assert _schema_to_annotation({"type": ["number", "null"]}) is float
+    assert _schema_to_annotation({"type": "number"}) is float
+    assert _schema_to_annotation({"type": "string"}) is str
+    assert _schema_to_annotation({"type": ["string"]}) is str
+    assert _schema_to_annotation({"type": ["integer", "number", "string"]}) is str
+
+
 def test_trl_enum_of_objects_or_arrays_keeps_the_plain_type() -> None:
     """An enum typing.Literal cannot hold falls back to the declared type, so the typed method still renders."""
     pytest.importorskip("transformers")
