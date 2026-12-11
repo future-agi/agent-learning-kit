@@ -581,10 +581,10 @@ def test_no_batch_starts_once_the_whole_budget_is_spent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(scan_env_ai, "OPEN_SECONDS", 0.3)
-    monkeypatch.setattr(scan_env_ai, "INTERRUPT_SECONDS", 0.1)
-    monkeypatch.setattr(scan_env_ai, "SPEND_WAIT_SECONDS", 0.6)
-    monkeypatch.setattr(scan_env_ai, "CANCEL_SECONDS", 0.05)
-    monkeypatch.setattr(scan_env_ai, "EXIT_SECONDS", 0.1)
+    monkeypatch.setattr(scan_ai, "INTERRUPT_SECONDS", 0.1)
+    monkeypatch.setattr(scan_ai, "SPEND_WAIT_SECONDS", 0.6)
+    monkeypatch.setattr(scan_ai, "CANCEL_SECONDS", 0.05)
+    monkeypatch.setattr(scan_ai, "EXIT_SECONDS", 0.1)
     monkeypatch.setattr(_HungStage, "opened", 0)
     monkeypatch.setattr(scan_env_ai, "_EnvStage", _HungStage)
     _write(tmp_path, {"a.py": "x = 1\n"})
