@@ -29,6 +29,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `None` now counts as having no default. A lone model-provider key the agent's code reads is listed in
   `required_env_names`; two or more become one group in the new optional `required_env_choices` field of each
   agent row.
+- Agent scan (`fi.alk.harness.scan_walk`): a JavaScript or TypeScript file that binds a name to `process.env`
+  (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
+  (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
+  `process.env.KEY`.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.
