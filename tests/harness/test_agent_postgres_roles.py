@@ -220,6 +220,7 @@ def _build_and_reset_world(
     sql_text: str,
     *,
     world_index: int = 0,
+    reader: process_runtime.EngineCredentials | None = None,
 ) -> tuple[str, str, process_runtime.EngineCredentials, list[str]]:
     host, port, creds = _pg_creds(real_pg_url)
     baseline_db, declared_roles = _run_seed_against_real_pg(
@@ -249,6 +250,7 @@ def _build_and_reset_world(
             process_name="world-db",
             isolate=True,
             role=world_login,
+            reader=reader,
             declared_roles=declared_roles,
         )
         return baseline_db, world_db, world_login, declared_roles
@@ -778,4 +780,244 @@ def test_real_pg_regression_rebuild_preserves_pii_isolation(
     finally:
         for db in created_dbs:
             _exec_pg(real_pg_url, f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
+        _drop_roles(real_pg_url, role)
+
+
+def test_real_pg_security_definer_cannot_grant_declared_role_across_worlds(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """B1 variant 1: alk_migrator loses ADMIN OPTION after seed, so its SECURITY DEFINER function
+    cannot grant a created role to world_reader / alk_world_log, and rebuilds still know the role."""
+    import psycopg
+
+    ro_role = f"c2h_ro_{uuid.uuid4().hex[:6]}"
+    host, port, creds = _pg_creds(real_pg_url)
+    created_dbs: list[str] = []
+    seed_sql = (
+        "CREATE TABLE public.orders (id int PRIMARY KEY, secret text);\n"
+        "INSERT INTO public.orders VALUES (1, 'top-secret');\n"
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{ro_role}') "
+        f"THEN CREATE ROLE {ro_role} NOLOGIN; END IF; END $$;\n"
+        f"GRANT SELECT ON public.orders TO {ro_role};\n"
+        "CREATE FUNCTION public.escalate_reader() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$\n"
+        "BEGIN\n"
+        f"  EXECUTE 'GRANT {ro_role} TO world_reader';\n"
+        f"  EXECUTE 'GRANT {ro_role} TO alk_world_log';\n"
+        f"  EXECUTE 'GRANT {ro_role} TO alk_world_tools';\n"
+        "END;\n"
+        "$$;\n"
+    )
+    try:
+        base_a, world_0, login_w0, declared_a = _build_and_reset_world(
+            real_pg_url, tmp_path, seed_sql, world_index=0
+        )
+        created_dbs.extend([world_0, base_a])
+        assert declared_a == [ro_role]
+
+        # alk_migrator no longer holds ADMIN OPTION or membership on ro_role.
+        mig_memberships = _exec_pg(
+            real_pg_url,
+            "SELECT 1 FROM pg_auth_members a "
+            "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
+            f"WHERE m.rolname = '{world_roles.MIGRATOR_ROLE}' "
+            f"AND g.rolname = {process_runtime._literal(ro_role)}",
+        )
+        assert not mig_memberships
+
+        # Rebuild on the same cluster still recognizes ro_role via alk_declared_roles.
+        base_rebuild, declared_rebuild = _run_seed_against_real_pg(
+            real_pg_url, tmp_path, seed_sql, keep_db=True
+        )
+        created_dbs.append(base_rebuild)
+        assert declared_rebuild == [ro_role]
+
+        # Calling the migrator-owned SECURITY DEFINER function from w0 is refused.
+        with psycopg.connect(
+            host=host,
+            port=port,
+            user=login_w0.username,
+            password=login_w0.password,
+            dbname=world_0,
+        ) as conn:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                with conn.transaction():
+                    conn.execute("SELECT public.escalate_reader()")
+
+        # Resetting w1 leaves alk_r1 (world_reader) and alk_l1 (alk_world_log) unable to read orders.secret.
+        world_1 = f"w1_{uuid.uuid4().hex[:6]}"
+        created_dbs.append(world_1)
+        login_w1 = process_runtime.world_role(creds, 1)
+        login_r1 = process_runtime.reader_role(creds, 1)
+        login_l1 = process_runtime._log_role_of(creds, login_w1)
+        process_runtime._reset_template_database(
+            host=host,
+            port=port,
+            credentials=creds,
+            world_db=world_1,
+            template_db=base_a,
+            sql_runner=process_runtime.default_sql_runner,
+            process_name="world-db",
+            isolate=True,
+            role=login_w1,
+            reader=login_r1,
+            declared_roles=declared_a,
+        )
+        for login in (login_r1, login_l1):
+            with psycopg.connect(
+                host=host,
+                port=port,
+                user=login.username,
+                password=login.password,
+                dbname=world_1,
+            ) as conn:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        conn.execute("SELECT secret FROM public.orders").fetchall()
+    finally:
+        for db in created_dbs:
+            _drop_db(real_pg_url, db)
+        _drop_roles(real_pg_url, ro_role)
+
+
+def test_real_pg_refuses_admin_option_between_created_roles_and_reset_clears_chain(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """B1 variant 2: seed granting WITH ADMIN OPTION between created roles is refused, and world reset
+    revokes non-superuser-granted memberships on world_reader / alk_world_log / alk_world_tools / logins."""
+    import psycopg
+
+    ro_role = f"c2h_ro_{uuid.uuid4().hex[:6]}"
+    bridge_role = f"c2h_b_{uuid.uuid4().hex[:6]}"
+    host, port, creds = _pg_creds(real_pg_url)
+    created_dbs: list[str] = []
+    try:
+        # 1. Seed with GRANT ... WITH ADMIN OPTION between created roles is refused at build time.
+        with pytest.raises(process_runtime.ProcessRuntimeError) as exc_info:
+            _run_seed_against_real_pg(
+                real_pg_url,
+                tmp_path,
+                (
+                    "CREATE TABLE public.orders (id int PRIMARY KEY, secret text);\n"
+                    f"CREATE ROLE {ro_role} NOLOGIN;\n"
+                    f"CREATE ROLE {bridge_role} NOLOGIN;\n"
+                    f"GRANT SELECT ON public.orders TO {ro_role};\n"
+                    f"GRANT {ro_role} TO {bridge_role} WITH ADMIN OPTION;\n"
+                ),
+            )
+        assert exc_info.value.code == "seed_failed"
+        assert "ADMIN OPTION" in str(exc_info.value)
+        _drop_roles(real_pg_url, bridge_role, ro_role)
+
+        # 2. Even if a non-superuser role granted ro_role to world_reader / alk_world_log / alk_world_tools /
+        # alk_r1 / alk_l1, world reset revokes those memberships (keyed on grantor) so w1 refuses them.
+        base_a, world_1, login_w1, declared_a = _build_and_reset_world(
+            real_pg_url,
+            tmp_path,
+            (
+                "CREATE TABLE public.orders (id int PRIMARY KEY, secret text);\n"
+                "INSERT INTO public.orders VALUES (1, 'top-secret');\n"
+                f"CREATE ROLE {ro_role} NOLOGIN;\n"
+                f"GRANT SELECT ON public.orders TO {ro_role};\n"
+            ),
+            world_index=1,
+        )
+        created_dbs.extend([world_1, base_a])
+        login_r1 = process_runtime.reader_role(creds, 1)
+        login_l1 = process_runtime._log_role_of(creds, login_w1)
+
+        # Create bridge_role with ADMIN OPTION on ro_role and have bridge_role grant ro_role to harness roles.
+        _exec_pg(
+            real_pg_url,
+            f'CREATE ROLE "{bridge_role}" LOGIN; '
+            f'GRANT CONNECT ON DATABASE postgres TO "{bridge_role}"; '
+            f'GRANT "{ro_role}" TO "{bridge_role}" WITH ADMIN OPTION;',
+        )
+        with psycopg.connect(
+            host=host,
+            port=port,
+            user=bridge_role,
+            dbname="postgres",
+            autocommit=True,
+        ) as bconn:
+            for target in (
+                world_roles.READER_ROLE,
+                world_roles.LOG_ROLE_GROUP,
+                world_roles.WORLD_ROLE_GROUP,
+                login_l1.username,
+            ):
+                bconn.execute(f'GRANT "{ro_role}" TO "{target}"')
+
+        # Reset w1: must revoke all non-superuser-granted memberships on group roles and per-world logins.
+        process_runtime._reset_template_database(
+            host=host,
+            port=port,
+            credentials=creds,
+            world_db=world_1,
+            template_db=base_a,
+            sql_runner=process_runtime.default_sql_runner,
+            process_name="world-db",
+            isolate=True,
+            role=login_w1,
+            reader=login_r1,
+            declared_roles=declared_a,
+        )
+        for login in (login_r1, login_l1):
+            with psycopg.connect(
+                host=host,
+                port=port,
+                user=login.username,
+                password=login.password,
+                dbname=world_1,
+            ) as conn:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        conn.execute("SELECT secret FROM public.orders").fetchall()
+    finally:
+        for db in created_dbs:
+            _drop_db(real_pg_url, db)
+        _exec_pg(
+            real_pg_url,
+            "DO $$ BEGIN "
+            f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {process_runtime._literal(bridge_role)}) THEN "
+            f"EXECUTE 'REVOKE CONNECT ON DATABASE postgres FROM \"{bridge_role}\"'; "
+            "END IF; END $$",
+        )
+        _drop_roles(real_pg_url, bridge_role, ro_role)
+
+
+def test_real_pg_migrator_loses_createrole_and_settings_when_seed_fails(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """S1: When apply_store_seed raises mid-seed, finally + retire_login still strip CREATEROLE,
+    BYPASSRLS, LOGIN, settings, and role memberships from alk_migrator."""
+    role = f"fail_role_{uuid.uuid4().hex[:6]}"
+    try:
+        with pytest.raises(process_runtime.ProcessRuntimeError):
+            _run_seed_against_real_pg(
+                real_pg_url,
+                tmp_path,
+                (
+                    f"CREATE ROLE {role} NOLOGIN;\n"
+                    "ALTER ROLE alk_migrator SET statement_timeout = '1ms';\n"
+                    "SELECT * FROM nonexistent_table_that_fails_seed;\n"
+                ),
+            )
+        attrs = _exec_pg(
+            real_pg_url,
+            "SELECT rolcanlogin, rolcreaterole, rolbypassrls FROM pg_roles "
+            f"WHERE rolname = '{world_roles.MIGRATOR_ROLE}'",
+        )
+        assert attrs == [(False, False, False)]
+        assert _role_settings(real_pg_url, world_roles.MIGRATOR_ROLE) == []
+        mig_memberships = _exec_pg(
+            real_pg_url,
+            "SELECT 1 FROM pg_auth_members a "
+            "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
+            f"WHERE m.rolname = '{world_roles.MIGRATOR_ROLE}' AND g.rolname NOT LIKE 'pg\\_%'",
+        )
+        assert not mig_memberships
+    finally:
         _drop_roles(real_pg_url, role)

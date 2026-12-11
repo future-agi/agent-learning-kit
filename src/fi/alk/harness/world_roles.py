@@ -32,6 +32,9 @@ MIGRATOR_ROLE = "alk_migrator"
 # World N's reader: the login its attached MCP servers read the tables the release lists with (`mcp_servers`), in the
 # reader group and nothing else.
 READER_ROLE_PREFIX = "alk_r"
+# Harness-owned marker role recording migrator-created NOLOGIN roles across builds on the same cluster, so
+# `alk_migrator` keeps no ADMIN OPTION on them after the seed.
+DECLARED_ROLES_MARKER = "alk_declared_roles"
 # The harness's own relations, by name, in SQL over `pg_class c`: its `_alk_*` tables and the seed's marker.
 HARNESS_RELNAME = "(c.relname LIKE '\\_alk\\_%' OR c.relname = 'harness_seed_sentinel')"
 # The door's address, rendered only into the door's own processes.
@@ -196,7 +199,13 @@ def is_harness_role(
     name: str, world_group: str = WORLD_ROLE_GROUP, *, include_migrator: bool = True
 ) -> bool:
     """Whether ``name`` is one of the harness's own PostgreSQL roles."""
-    fixed = (world_group, DOOR_ROLE_GROUP, LOG_ROLE_GROUP, READER_ROLE)
+    fixed = (
+        world_group,
+        DOOR_ROLE_GROUP,
+        LOG_ROLE_GROUP,
+        READER_ROLE,
+        DECLARED_ROLES_MARKER,
+    )
     if name in fixed or (include_migrator and name == MIGRATOR_ROLE):
         return True
     return bool(_HARNESS_NUMBERED_ROLE_RE.match(name))
@@ -209,7 +218,13 @@ def harness_role_sql(
     include_migrator: bool = False,
 ) -> str:
     """SQL predicate matching harness roles on ``<alias>.rolname``."""
-    fixed = [world_group, DOOR_ROLE_GROUP, LOG_ROLE_GROUP, READER_ROLE]
+    fixed = [
+        world_group,
+        DOOR_ROLE_GROUP,
+        LOG_ROLE_GROUP,
+        READER_ROLE,
+        DECLARED_ROLES_MARKER,
+    ]
     if include_migrator:
         fixed.append(MIGRATOR_ROLE)
     fixed_sql = ", ".join(f"'{role}'" for role in fixed)
@@ -238,12 +253,14 @@ def seed_escalation_queries(world_group: str) -> SeedEscalationQueries:
         f"OR (g.rolname = '{READER_ROLE}' AND r.rolname ~ '^{READER_ROLE_PREFIX}[0-9]+$') "
         f"OR (g.rolname = '{LOG_ROLE_GROUP}' AND r.rolname ~ '^{LOG_ROLE_PREFIX}[0-9]+$') "
         f"OR (g.rolname = '{DOOR_ROLE_GROUP}' AND r.rolname ~ '^{DOOR_ROLE_PREFIX}[0-9]+$') "
+        f"OR (r.rolname = '{DECLARED_ROLES_MARKER}' AND g.rolname NOT LIKE 'pg\\_%' AND NOT a.admin_option) "
         f"OR (r.rolname ~ '^{WORLD_ROLE_PREFIX}[0-9]+$' AND EXISTS ("
         "SELECT 1 FROM pg_auth_members am "
         "JOIN pg_roles mg ON mg.oid = am.member "
         "JOIN pg_roles mgr ON mgr.oid = am.grantor "
-        f"WHERE am.roleid = g.oid AND mg.rolname = '{MIGRATOR_ROLE}' "
-        "AND am.admin_option AND mgr.rolname = current_user))))"
+        f"WHERE am.roleid = g.oid AND mgr.rolname = current_user "
+        f"AND (mg.rolname = '{DECLARED_ROLES_MARKER}' "
+        f"OR (mg.rolname = '{MIGRATOR_ROLE}' AND am.admin_option))))))"
     )
     other_roles = (
         "SELECT 'role ' || rolname || ' is a superuser or can create roles', "
