@@ -1419,7 +1419,6 @@ class HostedChatRuntime:
             tab_status=self._tab_status,
             progress_factory=self._make_progress_bridge,
             require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
-            allow_direct_submit=self._nudge is not None,
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
@@ -1482,7 +1481,9 @@ class HostedChatRuntime:
             report_guard=self._step_guard("_nudge_guard", "suite update check"),
         )
         stage.configure(
-            nudge.filtered_spec(replace(stage.spec, servers=servers), allowed)
+            nudge.filtered_spec(
+                replace(stage.spec, servers=servers), allowed, writers=allowed is nudge.SUITE_TOOLS
+            )
         )
 
     def _open_for_building(self, contract: Any) -> Stage:

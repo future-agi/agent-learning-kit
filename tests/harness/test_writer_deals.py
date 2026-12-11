@@ -2448,6 +2448,39 @@ def test_builder_main_session_refuses_dealt_submit_while_writer_allows_it(
     assert not writer_reply.get("is_error"), _text(writer_reply)
 
 
+@pytest.mark.parametrize("count", [1, 10])
+def test_a_suite_nudge_writes_new_cases_through_writers_and_edits_directly(
+    tmp_path, monkeypatch, count
+):
+    from fi.alk.harness import nudge
+    from fi.alk.harness.backends import DELEGATE_TOOL
+    from fi.alk.harness.builder import open_builder
+    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, ["ORD-101"])
+    stage = open_builder(contract, out=tmp_path, source_root=None)
+    suite = nudge.filtered_spec(stage.spec, nudge.SUITE_TOOLS, writers=True)
+    assert WRITER in suite.workers and DELEGATE_TOOL in suite.builtins
+    assert not nudge.filtered_spec(stage.spec, nudge.ENVIRONMENT_TOOLS).workers
+    main = {one.name: one.handler for one in suite.servers[SCENARIO_SERVER].tools}
+    writer = {one.name: one.handler for one in suite.workers[WRITER].servers[SCENARIO_SERVER].tools}
+    assert "suite_progress" in main
+
+    assert not asyncio.run(main["aim_for"]({"count": count, "axes": _grid()})).get("is_error")
+    deals = _deals_in(_text(asyncio.run(main["suite_progress"]({}))))
+    first = next(iter(deals))
+    new_case = _case("nudge_new", deals[first][0], first)
+    refused = asyncio.run(main["submit_scenario"](new_case))
+    assert refused.get("is_error") and "scenario_writer sub-agent" in _text(refused)
+    assert not asyncio.run(writer["submit_scenario"](new_case)).get("is_error")
+
+    edited = {**new_case, "instruction": "Handle nudge_new, edited"}
+    edited.pop("deal", None)
+    reply = asyncio.run(main["submit_scenario"](edited))
+    assert not reply.get("is_error"), _text(reply)
+
+
 def test_hosted_builder_inlines_write_scenarios_skill(tmp_path):
     from fi.alk.harness.builder import open_builder
 

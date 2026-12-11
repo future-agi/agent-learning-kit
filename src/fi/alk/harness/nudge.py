@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from . import dropped as drops
 from .amend import _persist, drop_tool_references
-from .backends import FILE_TOOLS, SessionSpec, ToolServer, ToolSpec, tool, tool_server
+from .backends import DELEGATE_TOOL, FILE_TOOLS, SessionSpec, ToolServer, ToolSpec, tool, tool_server
 from .builder import _err, _ok, scenario_problems
 from .catalogue import (
     Catalogue,
@@ -113,6 +113,7 @@ ENVIRONMENT_TOOLS = frozenset(
 SUITE_TOOLS = frozenset(
     {
         "aim_for",
+        "suite_progress",
         "submit_scenario",
         "drop_scenario",
         "drop_scenarios",
@@ -198,8 +199,9 @@ def _failed(exc: BaseException) -> str:
     return _cut(f"{type(exc).__name__}: {exc}")
 
 
-def filtered_spec(spec: SessionSpec, allowed: frozenset[str]) -> SessionSpec:
-    """The same session with only the tools a nudge stage may use; no workers, no Delegate."""
+def filtered_spec(spec: SessionSpec, allowed: frozenset[str], *, writers: bool = False) -> SessionSpec:
+    """The same session with only the tools a nudge stage may use. With ``writers`` (the suite stage), new
+    scenarios still go to the scenario writers, so the workers and Delegate stay; otherwise neither does."""
     servers = {}
     for name, server in spec.servers.items():
         kept = [one for one in server.tools if one.name in allowed]
@@ -207,8 +209,8 @@ def filtered_spec(spec: SessionSpec, allowed: frozenset[str]) -> SessionSpec:
             servers[name] = tool_server(
                 name=server.name, version=server.version, tools=kept
             )
-    builtins = tuple(one for one in spec.builtins if one in allowed)
-    return replace(spec, servers=servers, builtins=builtins, workers={})
+    builtins = tuple(one for one in spec.builtins if one in allowed or (writers and one == DELEGATE_TOOL))
+    return replace(spec, servers=servers, builtins=builtins, workers=spec.workers if writers else {})
 
 
 def retire_sub_goal(
