@@ -1029,6 +1029,8 @@ def _runtime(workspace: Path, *, state=None, control_only=True) -> HostedChatRun
     runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: (False, False)
     runtime._after_saved = lambda: None
+    runtime._endings, runtime._pending_endings = None, {}
+    runtime._loose_ending_paths, runtime._skipped_endings = set(), set()
     runtime.handled = []
 
     async def handle(command):
