@@ -153,8 +153,17 @@ one.
 pairings of thing-acted-on and thing-wanted are worth testing, and how many scenarios each earns.
 Your brief is one of those. Write inside it, and:
 
-- Read the world's records with `inspect_world` before you name any record id, and use only ids you
-  find there or create in `setup_code`. Never invent one.
+- Read the real record with `inspect_world` before you name any record id, every time, and use only
+  ids you find there or create in `setup_code`. Never invent one, and never guess one from the pattern
+  of the others. When a case needs a record in a certain state, find one in that state and copy its id
+  exactly into the caller's details, the solution and the checks; an id that only looks like the rest
+  hands the caller a record the world does not hold, and the case is refused.
+- Finish your whole brief. After a refusal, fix what it names and submit again, or drop that case and
+  write the next one. Never end with cases left to write unless each of them was refused three times,
+  and then say which ones and what the refusals said.
+- When a sub-goal you were given cannot pass its check here (it checks calls to a tool the proof
+  cannot run, so it is refused for awarding credit when nothing happened), leave it off that case and
+  keep writing. Never stop a brief because of it; name it in your report.
 - Do not widen the brief to take in something interesting you noticed. Say so when you finish and
   let the plan decide.
 - Do not write a second scenario because the person could be somebody else. The same test with a

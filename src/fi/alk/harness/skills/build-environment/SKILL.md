@@ -624,6 +624,11 @@ exact text. A quality of every call (turn length, tone, varied phrasing) is not 
 evals grade it on every call. An agent reached only by conversation has no world and no calls to read:
 then every sub-goal is judged.
 
+**Never write a sub-goal that checks calls to a tool the proof cannot run.** A tool that runs only inside
+the agent and has no endpoint here leaves no call for the proof to play, so a check on it awards credit when
+nothing happened, and every scenario that names it is refused. Judge that behaviour from the conversation
+or the agent's reply instead.
+
 ### A judged sub-goal is an eval: write its criteria
 
 A judged sub-goal is decided the way any eval is: a judge reads its criteria and the evidence and

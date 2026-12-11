@@ -188,7 +188,8 @@ what the gates check. Then:
   sub-agents, even when it is one scenario: brief them as plan-suite section 7 says (one writer below ten,
   one writer per `suite_progress` deal from ten, all in one message). Write a new one in this session only
   where it has no `scenario_writer` to brief; if `submit_scenario` then asks for a deal, call `suite_progress`
-  with `deal: false` first. When the person asks for a level of an axis (no
+  with `deal: false` first. When a writer returns with cases unwritten, hand those to a new writer at once.
+  When the person asks for a level of an axis (no
   background noise, only one kind of caller), pass it in `aim_for`'s `asked_for` so it is not held to
   its usual share.
 - **Delete**: resolve numbers, a range or a description to names with `find_scenarios` (filters find

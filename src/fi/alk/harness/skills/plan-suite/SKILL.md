@@ -950,7 +950,8 @@ brief and save; the writers write, all of them at the same time, so the suite is
   with its deal word for word, the suite summary that comes with the deals, and what section 8 asks. Never
   brief the deals one after another, never merge or split deals, and never write one yourself while writers
   can. A writer passes its deal on every `submit_scenario` and is held to its cells. When the writers report,
-  call `suite_progress` again and hand out whatever is still missing the same way.
+  call `suite_progress` again at once and hand out whatever is still missing the same way: the cells a writer
+  came back without are dealt again to a new writer in that same turn, never left empty.
 
 A brief does not carry the world's records. Tell each writer to read them with `inspect_world` before it names
 any record id, and to use only ids it finds there or creates in `setup_code`, never an invented one.
