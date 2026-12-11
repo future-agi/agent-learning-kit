@@ -123,6 +123,7 @@ from .secrets import (
     controller_name_reserved,
     process_secret_environment_names,
 )
+from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -1113,16 +1114,22 @@ def _source_schema_paths(
             candidates.append(path)
 
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        if isinstance(raw_declared, str) and candidates:
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
+    declared_paths: list[Path] = []
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".sql":
-                candidates.append(path)
+                declared_paths.append(path)
             elif path.is_dir():
-                candidates.extend(
+                declared_paths.extend(
                     candidate
                     for candidate in sorted(path.rglob("*.sql"))
                     if candidate.is_file() and _schema_like(candidate)
@@ -1130,11 +1137,29 @@ def _source_schema_paths(
         elif declared.lower().endswith((".sql", ".py")) and not candidates:
             raise BundleAuthorError(f"source_schema_missing: {declared}")
 
-    unique: dict[str, Path] = {}
+    candidate_map: dict[str, Path] = {}
     for path in candidates:
         relative = path.relative_to(source.resolve()).as_posix()
-        unique.setdefault(relative, path)
-    return [unique[key] for key in sorted(unique)]
+        candidate_map.setdefault(relative, path)
+    is_ordered_multi = isinstance(raw_declared, (list, tuple)) or (
+        isinstance(raw_declared, str) and "\n" in raw_declared.strip()
+    )
+    if is_ordered_multi:
+        declared_map: dict[str, Path] = {}
+        for path in declared_paths:
+            relative = path.relative_to(source.resolve()).as_posix()
+            declared_map.setdefault(relative, path)
+        ordered = [
+            candidate_map[key]
+            for key in sorted(candidate_map)
+            if key not in declared_map
+        ]
+        ordered.extend(declared_map.values())
+        return ordered
+    for path in declared_paths:
+        relative = path.relative_to(source.resolve()).as_posix()
+        candidate_map.setdefault(relative, path)
+    return [candidate_map[key] for key in sorted(candidate_map)]
 
 
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
@@ -1145,10 +1170,15 @@ def _alembic_versions_candidates(
 ) -> list[Path]:
     candidates: list[Path] = []
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        if isinstance(raw_declared, str):
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".py":

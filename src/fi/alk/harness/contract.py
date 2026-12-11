@@ -664,6 +664,15 @@ class DataStore(BaseModel):
     # rather than reading its files and rebuilding the structure itself, which would be a second
     # implementation of the one thing this path exists to stop reimplementing.
     schema_from: str = ""
+
+    @field_validator("schema_from", mode="before")
+    @classmethod
+    def _normalize_schema_from(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item).strip() for item in value if str(item or "").strip())
+        return str(value)
     loaded_by: str = ""
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
@@ -2305,11 +2314,16 @@ class AgentContract(BaseModel):
             )
         if self.data_store:
             store = self.data_store
+            schema_from_display = (
+                ", ".join(line.strip() for line in store.schema_from.splitlines() if line.strip())
+                if "\n" in store.schema_from
+                else store.schema_from
+            )
             parts.append(
                 "ITS DATA STORE:\n"
                 f"  kind: {store.kind or 'unspecified'}\n"
                 f"  connection comes from: {store.configured_by or 'unknown'}\n"
-                f"  schema from: {store.schema_from or 'unknown'}\n"
+                f"  schema from: {schema_from_display or 'unknown'}\n"
                 f"  its own loader: {store.loaded_by or 'none'}"
             )
         if self.runtime:
