@@ -54,7 +54,7 @@ from .prove import JUDGED_CODES
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
-from .generated_runtime import _IGNORED_DIRECTORIES, installed_frameworks
+from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
 from .voice_transport import detect_unsupported_voice_transport
 
@@ -732,11 +732,11 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
     )
 
 
-_SECRET_MATERIAL_FILES_RE = re.compile(
-    r"generated_runtime_secret_material_detected:\s*(\{.*?\})"
+_SECRET_MATERIAL_MARKER = "generated_runtime_secret_material_detected:"
+_EXCLUDABLE_SECRET_SUFFIXES = frozenset(
+    {".env", ".pem", ".key", ".crt", ".p12", ".pfx", ".jks"}
 )
-_IMPORTABLE_SUFFIXES = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
-_MAX_IMPORT_SCAN_BYTES = 1_000_000
+_PRIVATE_KEY_NAME_RE = re.compile(r"id_(?:rsa|dsa|ecdsa|ed25519)")
 _MISSING_MODULE_RE = re.compile(
     r"No module named ['\"]([\w.\-]+)['\"]"
     r"|Cannot find (?:module|package) ['\"]([@\w./\-]+)['\"]"
@@ -755,55 +755,38 @@ def missing_module_names(detail: str) -> set[str]:
     return names
 
 
-def _imports_module(stem: str) -> re.Pattern[str]:
-    name = re.escape(stem)
-    return re.compile(
-        rf"^\s*(?:from\s+(?:[\w.]+\.)?{name}\s+import\b|import\s+(?:[\w.]+\.)?{name}\b)"
-        rf"|(?:require\(|import\(|\bfrom\s)\s*['\"](?:\.{{1,2}}/)(?:[\w.\-]+/)*{name}(?:\.\w+)?['\"]",
-        re.MULTILINE,
+def _excludable_secret_file(relative: str) -> bool:
+    name = Path(relative).name.lower()
+    return (
+        name == ".env"
+        or name.startswith(".env.")
+        or Path(name).suffix in _EXCLUDABLE_SECRET_SUFFIXES
+        or _PRIVATE_KEY_NAME_RE.fullmatch(name) is not None
     )
 
 
-def imported_secret_files(source: Path | None, detail: str) -> list[str]:
-    """Secret-flagged files that other shipped source files import.
-
-    Excluding such a file from the runtime cannot produce a working agent, so a repair that
-    drops it only trades the secret error for an import crash.
-    """
-    match = _SECRET_MATERIAL_FILES_RE.search(detail)
-    if source is None or match is None or not source.is_dir():
+def unexcludable_secret_files(detail: str) -> list[str]:
+    """Secret-flagged files a repair may not drop from the runtime context."""
+    marker = detail.find(_SECRET_MATERIAL_MARKER)
+    if marker < 0:
         return []
+    start = detail.find("{", marker + len(_SECRET_MATERIAL_MARKER))
+    if start < 0:
+        return ["unparsed file list"]
     try:
-        flagged = json.loads(match.group(1)).get("files") or []
-    except (json.JSONDecodeError, AttributeError):
-        return []
-    candidates = [
-        (relative, _imports_module(Path(relative).stem))
-        for relative in map(str, flagged)
-        if Path(relative).suffix in _IMPORTABLE_SUFFIXES
+        payload, _ = json.JSONDecoder().raw_decode(detail, start)
+        flagged = payload["files"]
+        total = int(payload.get("total", len(flagged)))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return ["unparsed file list"]
+    if not isinstance(flagged, list) or not flagged:
+        return ["unparsed file list"]
+    blocked = [
+        str(relative) for relative in flagged if not _excludable_secret_file(str(relative))
     ]
-    if not candidates:
-        return []
-    imported: list[str] = []
-    for path in source.rglob("*"):
-        relative_path = path.relative_to(source)
-        if any(part in _IGNORED_DIRECTORIES for part in relative_path.parts):
-            continue
-        if path.suffix not in _IMPORTABLE_SUFFIXES or path.is_symlink() or not path.is_file():
-            continue
-        if path.stat().st_size > _MAX_IMPORT_SCAN_BYTES:
-            continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        for relative, pattern in candidates:
-            if (
-                relative not in imported
-                and relative_path.as_posix() != relative
-                and pattern.search(text)
-            ):
-                imported.append(relative)
-        if len(imported) == len(candidates):
-            break
-    return imported
+    if total > len(flagged):
+        blocked.append(f"{total - len(flagged)} unlisted")
+    return blocked
 
 
 def _repair_guidance(diagnostics) -> str:
@@ -4783,10 +4766,10 @@ async def _validate_and_repair(
                     flush=True,
                 )
                 failure_record.record(exc.phase, exc)
-                if imported := imported_secret_files(source, str(exc)):
+                if blocked := unexcludable_secret_files(str(exc)):
                     print(
-                        "runtime validation: secret material is in files the agent imports "
-                        f"({', '.join(imported)}); not repairable",
+                        "runtime validation: secret material is in files a repair cannot "
+                        f"exclude ({', '.join(blocked)}); not repairable",
                         flush=True,
                     )
                     raise
