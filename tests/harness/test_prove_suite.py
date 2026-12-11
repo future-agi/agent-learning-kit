@@ -327,3 +327,167 @@ def test_world_mcp_endpoint_binds_for_live_proving_and_marks_suite_proven(monkey
     assert proofs["sql_case"]["proved"] is True
     assert proofs["sql_case"]["live"] is True
     assert proofs["sql_case"]["kept_as_written"] is False
+
+
+def test_prove_live_with_real_world_mcp_and_tool_entrypoints_marks_scenario_proved(
+    monkeypatch, tmp_path
+):
+    """Proving with a real `world-mcp` subprocess and a real `AgentContract.tool_entrypoints`
+    plays the stood-in tool through `prove_live` and marks the scenario `proved=True`."""
+    import asyncio
+    import os
+    import socket
+    import subprocess
+    import sys
+    import urllib.request
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fi.alk.harness import live_proof
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.process_runtime import RuntimeEndpoint
+    from fi.alk.harness.scenario import NegativeControl, Step
+    from fi.alk.harness.world.handle import HostedWorld
+
+    tool_server_dir = tmp_path / "tool-server"
+    (tool_server_dir / "handlers").mkdir(parents=True)
+    (tool_server_dir / "tools.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "refund_order",
+                    "description": "Refund an order",
+                    "mutates_state": True,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}},
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tool_server_dir / "handlers" / "refund_order.py").write_text(
+        "def handle(arguments, db):\n"
+        "    return {'refunded': True, 'order_id': arguments.get('order_id')}\n",
+        encoding="utf-8",
+    )
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    mcp_env = dict(os.environ)
+    mcp_env["PORT"] = str(port)
+    mcp_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{mcp_env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+    world_mcp_proc = subprocess.Popen(
+        [sys.executable, "-m", "fi.alk.harness.world_mcp"],
+        cwd=tool_server_dir,
+        env=mcp_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if world_mcp_proc.poll() is not None:
+                out, err = world_mcp_proc.communicate(timeout=2)
+                raise AssertionError(f"world-mcp exited early: {out!r} {err!r}")
+            try:
+                with urllib.request.urlopen(f"{url}/healthz", timeout=1) as resp:
+                    if resp.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            raise AssertionError("world-mcp /healthz did not become ready in time")
+
+        endpoints = {"world_mcp": RuntimeEndpoint(capability="world_mcp", protocol="http", address=url)}
+        contract = AgentContract.model_validate(
+            {
+                "tools": [{"name": "refund_order"}],
+                "tool_entrypoints": [{"tool": "refund_order", "mode": "unreachable"}],
+            }
+        )
+        case = scenario(
+            [Step(tool="refund_order", arguments={"order_id": "O-10"})],
+            name="mcp_refund",
+            scenario_key="mcp_refund",
+            sub_goals=["refund_once"],
+            negative_controls=[
+                NegativeControl(
+                    name="double_refund",
+                    why="two refunds must fail the single-refund check",
+                    steps=[
+                        Step(tool="refund_order", arguments={"order_id": "O-10"}),
+                        Step(tool="refund_order", arguments={"order_id": "O-10"}),
+                    ],
+                )
+            ],
+        )
+        refund_once_check = (
+            "def check(world, calls):\n"
+            "    ok = [c for c in calls if c.name == 'refund_order' and c.ok]\n"
+            "    return None if len(ok) == 1 else f'{len(ok)} refunds'\n"
+        )
+        cat = catalogue(refund_once=refund_once_check)
+
+        monkeypatch.setattr(live_proof, "load_scenarios", lambda path: [case])
+        monkeypatch.setattr(live_proof, "load_catalogue", lambda path: cat)
+
+        class _Provider:
+            degrade_events: tuple = ()
+
+            async def reset(self, lane, *, work_directory):
+                return None
+
+        class _Factory:
+            async def create(self, lane, *, rng):
+                wh = HostedWorld.__new__(HostedWorld)
+                wh._tool_proxy = ""
+                wh._mcp_toolbox = ""
+                wh._world_mcp = ""
+                wh._site_url = ""
+                wh._site_key = ""
+                wh._site_tools = set()
+                wh.calls = []
+                wh.recorded = []
+                wh.endpoint_for = {}
+                wh.runtime_tools = set()
+                return wh
+
+        authoring = tmp_path / "authoring"
+        authoring.mkdir()
+        live_results = asyncio.run(
+            live_proof.prove_live(
+                authoring=authoring,
+                contract=contract,
+                runtime=SimpleNamespace(endpoints=endpoints),
+                provider=_Provider(),
+                factory=_Factory(),
+                work=tmp_path / "work",
+            )
+        )
+        assert "mcp_refund" in live_results
+        assert live_results["mcp_refund"]["with_solution"][0]["held"] is True
+        assert live_results["mcp_refund"]["with_nothing"][0]["held"] is False
+        assert live_results["mcp_refund"]["controls"][0]["failed"] is True
+
+        install(monkeypatch, runtime_tools={"refund_order"})
+        monkeypatch.setattr(suite_module, "load_scenarios", lambda path: [case])
+        monkeypatch.setattr(suite_module, "load_catalogue", lambda path: cat)
+        monkeypatch.setattr(suite_module, "load_proof_contract", lambda root: contract)
+        monkeypatch.setattr(suite_module, "load_world_actors", lambda root: [])
+
+        proofs = prove_suite(authoring, tmp_path / "proofs.json")
+        assert proofs["mcp_refund"]["proved"] is True
+        assert proofs["mcp_refund"]["live"] is True
+        assert proofs["mcp_refund"]["kept_as_written"] is False
+    finally:
+        world_mcp_proc.terminate()
+        try:
+            world_mcp_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            world_mcp_proc.kill()

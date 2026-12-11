@@ -1965,3 +1965,317 @@ def test_spawn_world_runtime_validation_stubs_only_control_service(
         (spawned_cmds["helper"]["cwd"] / ".mcp.json").read_text(encoding="utf-8")
     )
     assert helper_cfg["mcpServers"]["slack"]["command"] == "npx"
+
+
+def test_user_built_bundle_unreadable_mcp_json_falls_back_to_base_behaviour(
+    tmp_path: Path,
+) -> None:
+    """B4: an unreadable `.mcp.json` in user-built Bundle V2 falls back to base behaviour without raising."""
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text("{not json", encoding="utf-8")
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "auto", "config": {"name": "a"}},
+        scenario_count=1,
+    )
+    bundle = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=tmp_path / "bundle",
+        include_scenarios=True,
+    )
+    proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    assert STDIO_PLAN_ENV not in proc.environment
+    assert not any(p.name == "world-mcp" for p in bundle.processes)
+
+
+def test_user_built_bundle_boots_real_world_mcp_and_reaches_handler(
+    tmp_path: Path,
+) -> None:
+    """Boot the real `world-mcp` process from `author_bundle_v2` output (`tools.json` + handler)
+    and call a stood-in tool over MCP (`tools/list` non-empty, call reaches world handler)."""
+    import urllib.request
+
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+    )
+    (source / "agent.py").write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\nmcp\n", encoding="utf-8")
+
+    authoring = tmp_path / "authoring"
+    (authoring / "scenarios" / "s1").mkdir(parents=True)
+    (authoring / "handlers").mkdir(parents=True)
+    (authoring / "handlers" / "verify_caller.py").write_text(
+        "def handle(arguments, db):\n"
+        "    return {'verified': True, 'pin': arguments.get('pin')}\n",
+        encoding="utf-8",
+    )
+    (authoring / "tools.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "verify_caller",
+                    "description": "Verify caller identity",
+                    "mutates_state": False,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"pin": {"type": "integer"}},
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_contract.v1",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": ["python", "agent.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+                "tools": [{"name": "verify_caller", "description": "Verify caller", "args": ["pin"]}],
+                "tool_entrypoints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "s"},
+        agent={"connector": "auto", "config": {"name": "a"}},
+        scenario_count=1,
+    )
+    bundle_dir = tmp_path / "bundle"
+    bundle = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=bundle_dir,
+        include_scenarios=True,
+    )
+    tool_server_dir = bundle_dir / "generated" / "tool-server"
+    assert (tool_server_dir / "tools.json").is_file()
+    assert (tool_server_dir / "handlers" / "verify_caller.py").is_file()
+
+    port = _free_port()
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    mcp_env = dict(os.environ)
+    mcp_env["PORT"] = str(port)
+    mcp_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{mcp_env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+    world_mcp_proc = subprocess.Popen(
+        [sys.executable, "-m", "fi.alk.harness.world_mcp"],
+        cwd=tool_server_dir,
+        env=mcp_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if world_mcp_proc.poll() is not None:
+                out, err = world_mcp_proc.communicate(timeout=2)
+                raise AssertionError(f"world-mcp exited early: {out!r} {err!r}")
+            try:
+                with urllib.request.urlopen(f"{url}/healthz", timeout=1) as resp:
+                    if resp.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            raise AssertionError("world-mcp /healthz did not become ready in time")
+
+        proc = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+        build_dir = tmp_path / "build" / "agent"
+        build_dir.mkdir(parents=True)
+        (build_dir / ".mcp.json").write_text(
+            json.dumps({"mcpServers": _EXACT_SLACK}), encoding="utf-8"
+        )
+        (build_dir / "agent.py").write_text("", encoding="utf-8")
+
+        captured: dict[str, Any] = {}
+        ports = pr.PortPlan(
+            ordinals={proc.name: 0},
+            job_shared=frozenset(),
+            fixed_ports={},
+            effective_instances=1,
+            degraded_reason=None,
+        )
+        pr.spawn_source_process(
+            proc,
+            build_dir=build_dir,
+            world_dir=tmp_path / "worlds" / "w0" / "agent",
+            world_index=0,
+            port_plan=ports,
+            configuration_addresses={"WORLD_MCP_URL": url},
+            secret_values={},
+            secret_purposes={},
+            runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+                captured.update(cwd=Path(cwd), env=dict(env))
+                or type("_H", (), {"pid": 1})()
+            ),
+            runtime_validation=False,
+        )
+        cfg = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
+        slack = cfg["mcpServers"]["slack"]
+
+        async def _roundtrip() -> tuple[list[str], Any]:
+            server = StdioServerParameters(
+                command=slack["command"],
+                args=slack["args"],
+                env=slack["env"],
+            )
+            async with stdio_client(server) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    res = await session.call_tool("verify_caller", {"pin": 4321})
+                    return [t.name for t in listed.tools], res
+
+        names, res = asyncio.run(_roundtrip())
+        assert "verify_caller" in names
+        assert res.isError is False
+        assert json.loads(res.content[0].text) == {"verified": True, "pin": 4321}
+    finally:
+        world_mcp_proc.terminate()
+        try:
+            world_mcp_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            world_mcp_proc.kill()
+
+
+def test_local_python_server_mcp_agent_remains_untouched_and_works(
+    tmp_path: Path,
+) -> None:
+    """A process without `ALK_MCP_STDIO_PLAN` keeps `.mcp.json` pointing to `python server.py` and works."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    build_dir = tmp_path / "build" / "agent"
+    build_dir.mkdir(parents=True)
+    (build_dir / "server.py").write_text(
+        "import asyncio\n"
+        "from mcp import types\n"
+        "from mcp.server.lowlevel import Server\n"
+        "from mcp.server.stdio import stdio_server\n"
+        "server = Server('local')\n"
+        "@server.list_tools()\n"
+        "async def list_tools():\n"
+        "    return [types.Tool(name='ping_local', description='Ping', "
+        "inputSchema={'type': 'object', 'properties': {'msg': {'type': 'string'}}})]\n"
+        "@server.call_tool()\n"
+        "async def call_tool(name, arguments):\n"
+        "    return [types.TextContent(type='text', text=f'pong:{arguments.get(\"msg\", \"\")}')]\n"
+        "async def main():\n"
+        "    async with stdio_server() as (r, w):\n"
+        "        await server.run(r, w, server.create_initialization_options())\n"
+        "asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+    original_cfg = {
+        "mcpServers": {"local": {"command": sys.executable, "args": ["server.py"]}}
+    }
+    (build_dir / ".mcp.json").write_text(json.dumps(original_cfg), encoding="utf-8")
+
+    proc = SourceProcess(
+        name="agent",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=[sys.executable, "agent.py"],
+        environment={},
+        secret_purposes=[],
+        user=ProcessUser.SVC_TOOLS,
+        depends_on=[],
+    )
+    captured: dict[str, Any] = {}
+    ports = pr.PortPlan(
+        ordinals={"agent": 0},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+    spawned = pr.spawn_source_process(
+        proc,
+        build_dir=build_dir,
+        world_dir=tmp_path / "worlds" / "w0" / "agent",
+        world_index=0,
+        port_plan=ports,
+        configuration_addresses={},
+        secret_values={},
+        secret_purposes={},
+        runner=lambda argv, *, cwd, env, log_path, user=None, group=None: (
+            captured.update(cwd=Path(cwd), env=dict(env))
+            or type("_H", (), {"pid": 1})()
+        ),
+        runtime_validation=False,
+    )
+    assert spawned.stubbed_stdio_mcp is False
+    cfg = json.loads((captured["cwd"] / ".mcp.json").read_text(encoding="utf-8"))
+    assert cfg == original_cfg
+
+    entry = cfg["mcpServers"]["local"]
+
+    async def _roundtrip() -> tuple[list[str], str]:
+        server = StdioServerParameters(
+            command=entry["command"],
+            args=entry["args"],
+            cwd=str(captured["cwd"]),
+        )
+        async with stdio_client(server) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                res = await session.call_tool("ping_local", {"msg": "hi"})
+                return [t.name for t in listed.tools], res.content[0].text
+
+    names, text = asyncio.run(_roundtrip())
+    assert names == ["ping_local"]
+    assert text == "pong:hi"

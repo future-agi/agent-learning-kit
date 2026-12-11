@@ -5142,12 +5142,8 @@ def with_stdio_mcp(
         agent_tools=agent_tools,
         in_process=bound,
     )
-    if result.plan is None:
+    if result.plan is None or result.plan.unreadable:
         return plan
-    if result.plan.unreadable:
-        raise BundleAuthorError(
-            f"compose_agent_tools_unbound: {result.plan.unreadable}"
-        )
     names = {process.name for process in plan.processes}
     processes: list[ManagedProcess | SourceProcess] = []
     for process in plan.processes:
