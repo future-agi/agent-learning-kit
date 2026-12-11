@@ -3873,6 +3873,11 @@ def accept_scenario(
             place_for(scenario.name, scenario.fixture, scenario.instruction) or True
         )
 
+    required_request_vars = (
+        dict(contract.runtime.interface.request_variables)
+        if contract and contract.runtime and contract.runtime.interface
+        else None
+    )
     proof = None
     if not renaming:
         workspace = workspace_fixture(scenario, catalogue)
@@ -3886,6 +3891,7 @@ def accept_scenario(
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
                 require_task_sub_goal=not restoring_as_saved,
+                required_request_variables=required_request_vars,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -3923,6 +3929,7 @@ def accept_scenario(
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
                     require_task_sub_goal=not restoring_as_saved,
+                    required_request_variables=required_request_vars,
                 )
                 problems.extend(
                     contract_sequence_problems(scenario, hard_constraints or [])

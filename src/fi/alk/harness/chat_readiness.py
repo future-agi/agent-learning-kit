@@ -18,7 +18,7 @@ from fi.simulate.agent.wrappers.http import (
     _STRING_TYPE_ERROR_MARKERS,
 )
 
-from .chat_transport import create_chat_wrapper
+from .chat_transport import create_chat_wrapper, filter_request_variables
 from .diagnostics import (
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
@@ -203,7 +203,9 @@ async def probe_chat_ingress(
             secret_values=secret_values,
             local_auth_values=local_auth_values,
             headers=headers,
+            allow_variable_defaults=(document is None),
         )
+        doc_variables = (document or {}).get("variables")
         response = await wrapper.call(
             AgentInput(
                 thread_id=key,
@@ -214,6 +216,9 @@ async def probe_chat_ingress(
                 turn_index=0,
                 messages=[message],
                 new_message=message,
+                variables=filter_request_variables(
+                    interface, doc_variables if isinstance(doc_variables, dict) else {}
+                ),
             )
         )
         trace = (response.metadata or {}).get("external_agent", {})

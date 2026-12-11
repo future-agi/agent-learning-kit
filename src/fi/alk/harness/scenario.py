@@ -1143,6 +1143,7 @@ def validate_scenario(
     allow_empty_solution: bool = False,
     spoken: bool = True,
     require_task_sub_goal: bool = True,
+    required_request_variables: dict[str, str] | None = None,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
@@ -1265,6 +1266,23 @@ def validate_scenario(
             problems.append(
                 f"the simulator prompt asks for {', '.join(unfilled)}, which this scenario does "
                 "not supply. An unfilled slot reaches the caller verbatim"
+            )
+    if required_request_variables:
+        from fi.simulate.agent.wrappers.http import is_valid_request_variable_value
+
+        invalid_request_vars = sorted(
+            name
+            for name in required_request_variables
+            if not is_valid_request_variable_value(scenario.variables.get(name))
+        )
+        if invalid_request_vars:
+            examples = ", ".join(
+                f"{name} (e.g. {required_request_variables[name]!r})"
+                for name in invalid_request_vars
+            )
+            problems.append(
+                f"the agent's HTTP interface requires valid request variable(s) {examples}, "
+                "which this scenario does not supply in variables"
             )
 
     if not scenario.solution and not allow_empty_solution:

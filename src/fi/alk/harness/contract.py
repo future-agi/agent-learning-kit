@@ -35,6 +35,11 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+
+from fi.simulate.agent.wrappers.http import (
+    HTTP_TEMPLATE_BUILTIN_NAMES as _RUNTIME_TEMPLATE_INPUTS,
+    is_valid_request_variable_value,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 from fi.simulate.agent.wrappers.http_events import (
@@ -138,25 +143,6 @@ def known_modalities() -> tuple[str, ...]:
     known = list(MODALITIES)
     known.extend(one for one in declared_modalities() if one not in known)
     return tuple(known)
-
-
-_RUNTIME_TEMPLATE_INPUTS = frozenset(
-    {
-        "thread_id",
-        "execution_id",
-        "turn_index",
-        "scenario_name",
-        "persona",
-        "situation",
-        "expected_outcome",
-        "messages",
-        "new_message",
-        "new_message_content",
-        "user_message",
-        "tools",
-        "metadata",
-    }
-)
 
 
 def _runtime_template_names(value: Any) -> set[str]:
@@ -990,6 +976,15 @@ class RuntimeInterface(BaseModel):
         "provide credential values.",
     )
     setup_secrets: dict[str, str] = Field(default_factory=dict)
+    request_variables: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP only: per-scenario non-secret request variables passed outside the chat "
+        "text (such as an authenticated requester_id, employee_id, customer_id, or account_id "
+        "validated against the agent's directory/store). Each key is an identifier placeholder "
+        "{{key}} used in request_template, headers_template, path, or setup_requests, mapped to "
+        "a valid source-evidenced default from fixtures for pre-scenario probes. Scenarios "
+        "supply per-caller overrides in scenario.variables.",
+    )
     failure_rule: RuntimeHttpFailureRule | None = None
     setup_requests: list[RuntimeHttpSetupRequest] = Field(
         default_factory=list, max_length=8
@@ -1018,6 +1013,22 @@ class RuntimeInterface(BaseModel):
             raise ValueError("runtime_http_setup_secret_invalid")
         if set(values) & _RUNTIME_TEMPLATE_INPUTS:
             raise ValueError("runtime_http_setup_secret_shadows_input")
+        return values
+
+    @field_validator("request_variables")
+    @classmethod
+    def _request_variable_defaults(cls, values):
+        if len(values) > 16:
+            raise ValueError("runtime_http_request_variable_invalid")
+        for key, value in values.items():
+            if (
+                not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                or not is_valid_request_variable_value(value)
+            ):
+                raise ValueError("runtime_http_request_variable_invalid")
+        if set(values) & _RUNTIME_TEMPLATE_INPUTS:
+            raise ValueError("runtime_http_request_variable_shadows_input")
         return values
 
     @field_validator("kind")
@@ -1064,6 +1075,7 @@ class RuntimeInterface(BaseModel):
                 _RUNTIME_TEMPLATE_INPUTS
                 | set(self.setup_secrets)
                 | set(self.setup_secrets.values())
+                | set(self.request_variables)
             )
             forbidden_templates = [self.path, self.request_template]
             forbidden_templates.extend(setup.path for setup in self.setup_requests)
@@ -1108,6 +1120,13 @@ class RuntimeInterface(BaseModel):
             raise ValueError("response tool events require a JSON template interface")
         if self.setup_secrets and self.kind != "http":
             raise ValueError("runtime_http_setup_secrets_require_http")
+        if self.request_variables and self.kind != "http":
+            raise ValueError("runtime_http_request_variables_require_http")
+        if self.request_variables and (
+            set(self.request_variables)
+            & (set(self.setup_secrets) | set(self.setup_secrets.values()))
+        ):
+            raise ValueError("runtime_http_request_variable_collision")
         if self.completed_tool_events is not None and self.kind != "http":
             raise ValueError("completed tool events require an HTTP interface")
         if self.kind == "http":
@@ -1120,7 +1139,7 @@ class RuntimeInterface(BaseModel):
                 raise ValueError("runtime_json_template_requires_request_template")
             if self.sse is not None and self.protocol != "json_template":
                 raise ValueError("runtime_sse_requires_json_template")
-            available = set(_RUNTIME_TEMPLATE_INPUTS)
+            available = set(_RUNTIME_TEMPLATE_INPUTS) | set(self.request_variables)
             if self.local_auth:
                 available.add(self.local_auth.template_variable)
             for setup in self.setup_requests:
@@ -1160,6 +1179,24 @@ class RuntimeInterface(BaseModel):
                     "runtime_http_request_unknown_placeholders: "
                     + ", ".join(sorted(unknown))
                 )
+            if self.request_variables:
+                referenced = _runtime_template_names(self.path) | _runtime_template_names(
+                    self.headers_template
+                )
+                if self.protocol == "json_template":
+                    referenced |= _runtime_template_names(self.request_template)
+                for setup in self.setup_requests:
+                    referenced |= (
+                        _runtime_template_names(setup.path)
+                        | _runtime_template_names(setup.headers_template)
+                        | _runtime_template_names(setup.body_template)
+                    )
+                unused = set(self.request_variables) - referenced
+                if unused:
+                    raise ValueError(
+                        "runtime_http_request_variable_unused: "
+                        + ", ".join(sorted(unused))
+                    )
         if self.kind == "websocket" and self.protocol != "fi.alk":
             raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
         if self.sse is not None and self.kind != "http":
@@ -1192,7 +1229,7 @@ class RuntimeInterface(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_empty_optional_fields(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
-        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name"):
+        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name", "request_variables"):
             if not data.get(field_name):
                 data.pop(field_name, None)
         if data.get("command_input") is None:
@@ -2151,6 +2188,21 @@ class AgentContract(BaseModel):
             parts.append(
                 "WHO THE AGENT IS TALKING TO (how it identifies them, and what it loads from that "
                 "before any tool runs):\n" + self.caller_identity.strip()
+            )
+        request_vars = (
+            self.runtime.interface.request_variables
+            if self.runtime and self.runtime.interface
+            else {}
+        )
+        if request_vars:
+            parts.append(
+                "PER-SCENARIO REQUEST VARIABLES (the agent's HTTP interface sends these outside "
+                "the chat text; every scenario MUST supply each key in `variables` matching that "
+                "scenario's caller/record):\n  - "
+                + "\n  - ".join(
+                    f"{name} (format example only: {default!r}; set this scenario's own caller/record, do not blindly copy)"
+                    for name, default in sorted(request_vars.items())
+                )
             )
         if self.system_prompt_excerpt.strip():
             parts.append(
