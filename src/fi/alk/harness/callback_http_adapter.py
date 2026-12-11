@@ -615,6 +615,15 @@ _REASONING_ITEM_KINDS = frozenset(
     ("thinking", "redacted_thinking", "reasoning", "reasoning_content")
 )
 _EMPTIED = object()
+# Keys whose values are a message's parts, never plain data: a record holding one is not dumped.
+_MESSAGE_KEYS = ("content", "messages", "parts", "choices", "candidates")
+# Keys that carry a tool call: its arguments are never sent, at any level.
+_TOOL_CALL_KEYS = (
+    "tool_calls",
+    "function_call",
+    "tool_call_chunks",
+    "invalid_tool_calls",
+)
 
 
 def _plain_data(node: Any, depth: int = 0) -> Any:
@@ -626,9 +635,9 @@ def _plain_data(node: Any, depth: int = 0) -> Any:
     if depth > _MOST_DEPTH:
         return _MISSING
     if isinstance(node, Mapping):
-        if depth and (
-            _is_block_or_message(node)
-            or any(key in node for key in ("content", "messages", "parts", "choices"))
+        if any(key in node for key in _TOOL_CALL_KEYS) or (
+            depth
+            and (_is_block_or_message(node) or any(key in node for key in _MESSAGE_KEYS))
         ):
             return _MISSING
         kept: dict[str, Any] = {}
@@ -730,9 +739,11 @@ def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
             # A message or a block returned whole is read as one: a message of the
             # caller, the system, a tool or any other speaker, a record of a kind that is
             # not the agent's words (a tool-call summary, a handoff), or a thinking or tool
-            # block, gives nothing. Only an agent's message keeps its other fields.
-            body = dict(value) if _is_agent_turn(value) else {}
-            body["content"] = _reply_text(value)
+            # block, gives nothing. An agent's message, or a record whose text is read,
+            # keeps its other fields.
+            text = _reply_text(value)
+            body = dict(value) if _is_agent_turn(value) or text else {}
+            body["content"] = text
         else:
             body = dict(value)
     elif callable(getattr(value, "final_result", None)):

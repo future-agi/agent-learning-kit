@@ -16,6 +16,7 @@ from fi.simulate.environment import (
     normalize_orchestration_trace_export,
 )
 from fi.simulate.agent.content import (
+    after_the_caller,
     answer_text as _answer_text,
     caller_text as _caller_text,
     choices_content as _choices_content,
@@ -8307,12 +8308,13 @@ def _last_message_content(messages: Any) -> str:
         items = list(messages)
     except TypeError:
         return _message_content(messages)
-    # A history gives its last agent turn; one with chat messages but none from the agent has
-    # no reply, and never gives the caller's or a tool's words back as one.
-    agent_turns = [item for item in items if is_agent_turn(item)]
+    # A history gives the agent's last turn after the caller's last message; one with chat
+    # messages but no such turn has no reply, and never gives the caller's or a tool's words,
+    # or an earlier exchange's reply, back as one.
+    agent_turns = [item for item in after_the_caller(items) if is_agent_turn(item)]
     if agent_turns:
         return _message_content(agent_turns[-1])
-    if any(is_history_item(item) for item in items):
+    if any(is_history_item(item) or is_agent_turn(item) for item in items):
         return ""
     return _message_content(items[-1])
 

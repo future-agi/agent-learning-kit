@@ -331,6 +331,7 @@ field = _field
 stream_event_text = _stream_event_text
 is_agent_message = _is_message
 is_agent_turn = _is_agent_turn
+after_the_caller = _after_the_caller
 is_reply_item = _is_reply_item
 is_history_item = _is_history_item
 is_block_or_message = _is_block_or_message
@@ -474,9 +475,10 @@ def _list_text(items: Any) -> Optional[str]:
     if any(is_agent_message(item) for item in items):
         return _answer_text(items)  # its history rule and depth bound apply
     if any(is_history_item(item) for item in items):
-        # Only the agent's own turn is its reply: a history of the caller's words, or of tool
-        # output, has none, and never gives those words back as the answer.
-        agent_turns = [item for item in items if is_agent_turn(item)]
+        # Only the agent's own turn after the caller's last message is its reply: a history of
+        # the caller's words, or of tool output, has none, and never gives those words, or an
+        # earlier exchange's reply, back as the answer.
+        agent_turns = [item for item in _after_the_caller(items) if is_agent_turn(item)]
         return _message_content(agent_turns[-1]) if agent_turns else ""
     if any(is_block_or_message(item) for item in items):
         return _answer_text(items)
