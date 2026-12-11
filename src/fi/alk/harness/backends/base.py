@@ -345,6 +345,8 @@ class ToolReturned:
 
 # The outcome of an exchange stopped because the session's call budget was spent.
 CALL_BUDGET_SPENT = "call_budget_spent"
+# The outcome of an exchange stopped because an agent looped on redundant Read calls.
+READ_LOOP = "read_loop"
 
 
 @dataclass

@@ -16,6 +16,7 @@ from pathlib import Path
 from . import observability
 from .authoring_entrypoint import main as authoring_main
 from .backends import GOOGLE_ADK_APPROVAL_ENV
+from .failure_file import write_failure_file
 from .privilege import IsolationUnavailable, establish_isolation
 from .secrets import mark_controller_process
 
@@ -166,6 +167,17 @@ def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
     return "", "", {}
 
 
+def _authoring_output_dir(forwarded: list[str]) -> Path | None:
+    for index, token in enumerate(forwarded):
+        if token == "--output" and index + 1 < len(forwarded):
+            return Path(forwarded[index + 1])
+        if token.startswith("--output="):
+            value = token.partition("=")[2]
+            if value:
+                return Path(value)
+    return None
+
+
 def _write_failure_cause(cause: str | None) -> None:
     """Record the closed failure cause for the platform. The agent's processes have stopped by
     now; removing the path first and creating it exclusively means nothing they left there,
@@ -258,6 +270,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return authoring_main(forwarded, validate_runtime=True)
         except RuntimeValidationError as exc:
+            if exc.failure is not None:
+                output_dir = _authoring_output_dir(forwarded)
+                if output_dir is not None:
+                    try:
+                        write_failure_file(exc.failure, output_dir)
+                    except OSError as write_exc:
+                        print(
+                            f"could not record the failure file: {write_exc}",
+                            file=sys.stderr,
+                        )
             print(
                 "RuntimeValidationError: " + redact_outbound_text(str(exc)),
                 file=sys.stderr,

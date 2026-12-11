@@ -454,6 +454,11 @@ judges would reach the same verdict: what the agent says or does, never "handles
   thing; criteria demanding it *explain* why fail it for its wording. Ask for the behaviour.
 - **Applies when is about the conversation, not your intent.** A request that turned out specific
   enough does not make "too vague to act on" apply, whatever the scenario meant to test.
+- **Set the situation up with the request, not with a refusal.** When the agent looks a value up
+  before using it (a team, a record, an id), a request for one that does not exist never reaches the
+  tool's refusal: the agent sees it is missing first. Write Applies when on the request, and write
+  the outcome as the honest behaviour (it says the value does not exist and invents nothing), not
+  one path such as "no ticket is created".
 - **Survive the next version of the agent.** Name the behaviour and where its rule comes from ("what
   its instructions require it to say"), never today's wording, amounts or names copied from the
   prompt, unless the instructions demand that exact text; then judge the words spoken, not how the
