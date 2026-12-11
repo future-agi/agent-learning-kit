@@ -8344,13 +8344,15 @@ def seed_store_safely(
                     f'GRANT SELECT ON public.harness_seed_sentinel TO "{login.username}"; END IF; END $$',
                 )
     except BaseException:
-        # A build that fails anywhere after the login was made leaves it unable to log in, holding nothing.
+        # A build that fails anywhere after the login was made leaves it unable to log in, holding nothing, and
+        # leaves none of the roles that attempt created.
         retire_login(
             login,
             port=port,
             credentials=credentials,
             sql_runner=sql_runner,
             process_name=process_name,
+            failed=True,
         )
         raise
     return login
@@ -8370,6 +8372,9 @@ def _record_declared_roles_plpgsql(login_username: str) -> str:
         f"WHERE m.rolname = {_literal(login_username)} AND a.admin_option "
         f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
         "AND role.rolname NOT LIKE 'pg\\_%' "
+        # Only a role the seed may keep is recorded: NOLOGIN and no privileged attribute.
+        "AND NOT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolcreaterole AND NOT role.rolcreatedb "
+        "AND NOT role.rolreplication AND NOT role.rolbypassrls "
         "AND NOT EXISTS (SELECT FROM pg_auth_members d JOIN pg_roles dm ON dm.oid = d.member "
         f"WHERE d.roleid = role.oid AND dm.rolname = '{DECLARED_ROLES_MARKER}') LOOP "
         f"EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET FALSE', r.grp, '{DECLARED_ROLES_MARKER}'); "
@@ -8384,11 +8389,35 @@ def retire_login(
     credentials: EngineCredentials | None,
     sql_runner: SqlRunner,
     process_name: str,
+    failed: bool = False,
 ) -> None:
     """Once the store's files ran and its sentinel was read: the restricted login can no longer log in, so nothing
-    reaches the tables it owns in the baseline, and every world copied from it, through it."""
+    reaches the tables it owns in the baseline, and every world copied from it, through it. After a `failed` seed,
+    the roles that attempt created are dropped (the next attempt creates them again), so a refused seed leaves no
+    role behind; one that can't be dropped loses LOGIN, its password and every privileged attribute."""
     if login is None or credentials is None:
         return
+    drop_created = (
+        (
+            "FOR r IN SELECT role.rolname AS grp FROM pg_auth_members a "
+            "JOIN pg_authid role ON role.oid = a.roleid "
+            "JOIN pg_roles m ON m.oid = a.member "
+            "JOIN pg_roles gr ON gr.oid = a.grantor "
+            f"WHERE m.rolname = {_literal(login.username)} AND a.admin_option "
+            f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
+            "AND role.rolname NOT LIKE 'pg\\_%' LOOP "
+            "BEGIN "
+            "EXECUTE format('DROP OWNED BY %I', r.grp); "
+            "EXECUTE format('DROP ROLE %I', r.grp); "
+            "EXCEPTION WHEN OTHERS THEN "
+            "EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+            "NOBYPASSRLS PASSWORD NULL', r.grp); "
+            "END; "
+            "END LOOP; "
+        )
+        if failed
+        else ""
+    )
     _call_sql(
         sql_runner,
         stage="baseline",
@@ -8402,6 +8431,7 @@ def retire_login(
             f'ALTER ROLE "{login.username}" NOLOGIN NOCREATEROLE NOBYPASSRLS PASSWORD NULL; '
             f"{_without_settings(login.username)}; "
             "DO $$ DECLARE r record; BEGIN "
+            f"{drop_created}"
             # Record the roles this store's seed created before the revoke below drops the migrator's
             # ADMIN on them, so a corrected seed can build again in the same cluster after a failed one.
             f"{_record_declared_roles_plpgsql(login.username)}"

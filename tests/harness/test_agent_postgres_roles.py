@@ -1032,9 +1032,8 @@ def test_real_pg_failed_seed_then_fixed_seed_builds_in_same_cluster(
     real_pg_url: str,
     tmp_path: Path,
 ) -> None:
-    """B4: a seed that fails after creating its roles (a typo) must not orphan them. The roles are recorded on the
-    marker before the failure path revokes the migrator's ADMIN, so the same seed, fixed, builds again in the same
-    cluster, as on dev."""
+    """B4: a seed that fails after creating its roles (a typo) must not orphan them: the failure path drops the
+    roles that attempt created, so the same seed, fixed, builds again in the same cluster, as on dev."""
     ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
     rw_role = f"analyst_rw_{uuid.uuid4().hex[:6]}"
     seed_sql = _data_analyst_seed_sql(ro_role, rw_role)
@@ -1045,18 +1044,44 @@ def test_real_pg_failed_seed_then_fixed_seed_builds_in_same_cluster(
                 tmp_path,
                 seed_sql + "SELEC 1;\n",
             )
-        recorded = {
-            row[0]
-            for row in _exec_pg(
-                real_pg_url,
-                "SELECT g.rolname FROM pg_auth_members a "
-                "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
-                f"WHERE m.rolname = '{world_roles.DECLARED_ROLES_MARKER}'",
-            )
-        }
-        assert {ro_role, rw_role} <= recorded
+        left = _exec_pg(
+            real_pg_url,
+            f"SELECT rolname FROM pg_roles WHERE rolname IN ('{ro_role}', '{rw_role}')",
+        )
+        assert not left
 
         _dbname, declared = _run_seed_against_real_pg(real_pg_url, tmp_path, seed_sql)
         assert {ro_role, rw_role} <= set(declared)
     finally:
         _drop_roles(real_pg_url, ro_role, rw_role)
+
+
+def test_real_pg_refused_login_seed_leaves_no_role_and_the_fixed_seed_builds(
+    real_pg_url: str,
+    tmp_path: Path,
+) -> None:
+    """B7: a refused seed that created a LOGIN role with a password leaves no such role behind (it is dropped, never
+    recorded on the marker), and a later seed, fixed, builds in the same cluster."""
+    role = f"evil_login_{uuid.uuid4().hex[:6]}"
+    ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
+    rw_role = f"analyst_rw_{uuid.uuid4().hex[:6]}"
+    try:
+        with pytest.raises(process_runtime.ProcessRuntimeError):
+            _run_seed_against_real_pg(
+                real_pg_url,
+                tmp_path,
+                f"CREATE ROLE {role} LOGIN PASSWORD 'known-secret';\n",
+            )
+        assert not _exec_pg(real_pg_url, f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'")
+        assert not _exec_pg(
+            real_pg_url,
+            "SELECT 1 FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member "
+            f"JOIN pg_roles g ON g.oid = a.roleid WHERE m.rolname = '{world_roles.DECLARED_ROLES_MARKER}' "
+            f"AND g.rolname = '{role}'",
+        )
+        _dbname, declared = _run_seed_against_real_pg(
+            real_pg_url, tmp_path, _data_analyst_seed_sql(ro_role, rw_role)
+        )
+        assert {ro_role, rw_role} <= set(declared)
+    finally:
+        _drop_roles(real_pg_url, role, ro_role, rw_role)
