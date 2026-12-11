@@ -108,6 +108,7 @@ from .generated_runtime import (
     uv_run_project,
     _python_language_version,
     select_python_extras,
+    python_requirements_root,
     python_workspace_root,
     _pyproject_document,
     select_python_requirements,
@@ -1556,9 +1557,19 @@ def _plan_python(
         raise BundleAuthorError(f"runtime_entrypoint_missing: {name}:{entry}")
     source, component = source.resolve(), root.resolve()
     root = python_workspace_root(source, component)
+    context = root
+    if (
+        root == component
+        and not (root / "pyproject.toml").is_file()
+        and (root / "requirements.txt").is_file()
+    ):
+        try:
+            context = python_requirements_root(source, component)
+        except GeneratedRuntimeError as exc:
+            raise BundleAuthorError(str(exc)) from exc
     member = component.relative_to(root)
     workspace_excludes = tuple((member / path).as_posix() for path in context_excludes)
-    relative = root.relative_to(source).as_posix() or "."
+    relative = context.relative_to(source).as_posix() or "."
     version_file = root / ".python-version"
     if (
         not version
@@ -1736,10 +1747,21 @@ def _plan_python(
                     (run_component / ".venv").as_posix(),
                 ]
             )
+    if context != root:
+        lift = component.relative_to(context)
+        commands = [
+            [*_SOURCE_PROCESS_WRAPPER, lift.as_posix(), *command]
+            for command in commands
+        ]
+        # The process runtime puts the build directory's .venv/bin on PATH (process_runtime.py),
+        # so expose the subfolder environment at the widened build root.
+        commands.append(["ln", "-s", f"{lift.as_posix()}/.venv", ".venv"])
+        run_component = lift / run_component
     updates: dict[str, Any] = {
         "build_commands": commands,
         "run_command": run,
         "source_component": run_component.as_posix(),
+        "requirements_widened": context != root,
     }
     if env_update is not None:
         updates["environment"] = env_update
@@ -7288,12 +7310,27 @@ def _package_process_sources(
             matches = root.glob(path) if "*" in path else (root / path,)
             return any(match.exists() or match.is_symlink() for match in matches)
 
-        workspace_excludes = tuple(
-            path for path in runtime_excludes if exists_from(component, path)
-        )
-        component_excludes = tuple(
-            path for path in runtime_excludes if path not in workspace_excludes
-        )
+        if process.requirements_widened:
+            # Prefer the declared subfolder for plain colliding names (e.g. `data` or `src`)
+            # when the build root widened for requirements.txt; route glob patterns to both
+            # levels when matched so `*.secret` / `**/*.secret` still filters the widened tree.
+            # Existing uv/Node workspace layouts keep repository-root-first precedence below.
+            component_excludes = tuple(
+                path for path in runtime_excludes if exists_from(declared_component, path)
+            )
+            workspace_excludes = tuple(
+                path
+                for path in runtime_excludes
+                if path not in component_excludes
+                or ("*" in path and exists_from(component, path))
+            )
+        else:
+            workspace_excludes = tuple(
+                path for path in runtime_excludes if exists_from(component, path)
+            )
+            component_excludes = tuple(
+                path for path in runtime_excludes if path not in workspace_excludes
+            )
         workspace_runtime = exclusion_runtime.model_copy(
             update={"context_excludes": list(workspace_excludes)}
         )
