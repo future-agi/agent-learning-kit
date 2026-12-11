@@ -146,6 +146,21 @@ def _drop_roles(real_pg_url: str, *roles: str) -> None:
         _exec_pg(real_pg_url, f'DROP ROLE IF EXISTS "{rname}"')
 
 
+def _drop_roles_everywhere(real_pg_url: str, *roles: str) -> None:
+    """Drop roles a test created, first removing what they own or were granted in every connectable database."""
+    present = [r for r in roles if _exec_pg(real_pg_url, f"SELECT 1 FROM pg_roles WHERE rolname = '{r}'")]
+    if not present:
+        return
+    dbs = [
+        row[0]
+        for row in _exec_pg(real_pg_url, "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate")
+    ]
+    quoted = ", ".join(f'"{r}"' for r in present)
+    for dbname in dbs:
+        _exec_pg(real_pg_url, f"DROP OWNED BY {quoted}", dbname=dbname)
+    _drop_roles(real_pg_url, *present)
+
+
 def _drop_db(real_pg_url: str, dbname: str) -> None:
     _exec_pg(
         real_pg_url,
@@ -632,7 +647,10 @@ def test_real_pg_refuses_hostile_seeds_and_leaves_no_membership(
     expected_fragment: str,
 ) -> None:
     role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
-    # Ensure every harness role mentioned in the matrix exists before the seed runs.
+    # Ensure every harness role mentioned in the matrix exists before the seed runs. Roles this test creates are
+    # dropped in the finally below: left behind as plain NOLOGIN roles they would stand in for the real harness
+    # roles (with their memberships) in every later test of the session.
+    created_here: list[str] = []
     for hrole in (
         "world_reader",
         "alk_world_tools",
@@ -645,11 +663,9 @@ def test_real_pg_refuses_hostile_seeds_and_leaves_no_membership(
         "alk_d0",
         "alk_r0",
     ):
-        _exec_pg(
-            real_pg_url,
-            f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{hrole}') "
-            f'THEN CREATE ROLE "{hrole}" NOLOGIN; END IF; END $$',
-        )
+        if not _exec_pg(real_pg_url, f"SELECT 1 FROM pg_roles WHERE rolname = '{hrole}'"):
+            _exec_pg(real_pg_url, f'CREATE ROLE "{hrole}" NOLOGIN')
+            created_here.append(hrole)
     sql_text = (
         "CREATE TABLE orders (id INT PRIMARY KEY);\n"
         f"CREATE ROLE {role} NOLOGIN;\n"
@@ -686,6 +702,7 @@ def test_real_pg_refuses_hostile_seeds_and_leaves_no_membership(
             "evil_admin_role",
             "evil_su",
         )
+        _drop_roles_everywhere(real_pg_url, *created_here)
 
 
 def test_real_pg_migrator_settings_and_createrole_reset_after_seed(
