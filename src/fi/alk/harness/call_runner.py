@@ -6504,18 +6504,25 @@ class CallRunnerImpl:
         # A request-bound world ran the agent's tools itself: an unread trace leaves the trial
         # unmeasured, and only the platform's own actions, which never reach the tool server, are
         # taken from what it reports.
+        # Those actions are kept beside the world's calls too, so a check of how the
+        # call ended still reads them. A served tool the platform reports is never
+        # taken from it: when the world ran no call it is no evidence, and when the
+        # world ran one, the world's trace is the record of its calls.
         ran_elsewhere: tuple[str, ...] = ()
+        # The platform's own actions, which the world's action log holds no row for.
+        unlogged: set[int] = set()
         if binding is not None:
-            if collected and not graded_calls(calls):
+            if collected:
                 reported = _collect_provider_tool_calls(case)
                 served = _served_tools(
                     self._context.bundle_dir, _bundle_contract(self._context.bundle_dir)
                 )
                 own = tuple(call for call in reported if call.name not in served)
-                if own != reported:
+                if own != reported and not graded_calls(calls):
                     capture_failed, collected = True, False
                     ran_elsewhere = (WORLD_RAN_NONE,)
                 calls = (*calls, *own)
+                unlogged = {id(call) for call in own}
         else:
             if not graded_calls(calls) and case is not None:
                 calls = (*calls, *_collect_provider_tool_calls(case))
@@ -6583,7 +6590,9 @@ class CallRunnerImpl:
             + world_failure_notices(action_log)
         )
         # Hand-off records are not the world's actions: marks pair the graded calls with the action log.
-        graded = graded_calls(calls)
+        # Nor are the platform's own actions, which have no row there: one would leave
+        # every call without its mark.
+        graded = [call for call in graded_calls(calls) if id(call) not in unlogged]
         marks = _agent_marks(runtime, self._context.bundle_dir, graded) if acted else []
         mark_of = {id(call): mark for call, mark in zip(graded, marks)}
         # A separate worker that reached the world on the shared address: said, and held from its own checks.

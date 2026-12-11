@@ -6743,7 +6743,16 @@ def test_a_call_the_world_failed_on_with_no_test_condition_makes_the_trial_ours_
     assert cr.world_failure_notices(None) == []
 
 
-def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",), *, bound=True):
+def _bound_voice_run(
+    tmp_path,
+    monkeypatch,
+    read_trace,
+    reported=("find_orders",),
+    *,
+    bound=True,
+    adapter=None,
+    endpoints=None,
+):
     """One imported Retell voice trial whose provider reports `reported`. The world is
     request-bound and its agent's `find_orders` is mapped onto the environment's
     `search_orders`, unless `bound` is False."""
@@ -6801,10 +6810,12 @@ def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",
         return report
 
     _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    if adapter is None:
+        adapter = FakeAdapter()
     return _run(
-        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
         _FakeScenario("k1"),
-        _runtime(metadata={"provider_target_id": "c"}),
+        _runtime(metadata={"provider_target_id": "c"}, endpoints=endpoints),
     )
 
 
@@ -6836,6 +6847,67 @@ def test_a_bound_voice_call_with_no_world_call_keeps_the_platforms_own_actions(t
     assert outcome.tool_capture_failed is False
     assert outcome.evidence_collected is True
     assert outcome.unmeasured == ()
+
+
+@pytest.mark.parametrize("reported", [("end_call",), ("find_orders", "end_call")])
+def test_a_bound_voice_call_keeps_the_platforms_own_actions_beside_the_worlds_calls(
+    tmp_path, monkeypatch, reported
+) -> None:
+    # The world ran the agent's one call; the platform ended the call itself.
+    ran = (Call(name="search_orders", arguments={"zip": "30301"}, ok=True, at=1.0),)
+
+    outcome = _bound_voice_run(
+        tmp_path, monkeypatch, lambda _r, **_k: ran, reported=reported
+    )
+
+    assert [call.name for call in outcome.calls] == ["search_orders", "end_call"]
+    assert outcome.tool_capture_failed is False
+    assert outcome.evidence_collected is True
+    assert outcome.unmeasured == ()
+
+
+def test_a_bound_voice_call_s_world_calls_keep_their_action_ids_beside_its_end_call(
+    tmp_path, monkeypatch
+) -> None:
+    # An actor acted, so each of the world's calls carries its row's action id.
+    _with_actors(tmp_path / "bundle")
+    columns = [
+        "name",
+        "arguments",
+        "result",
+        "ok",
+        "error",
+        "at",
+        "action_id",
+        "actor_id",
+        "outcome",
+    ]
+    rows = [
+        ("search_orders", {}, None, True, "", 1.0, "a1", "agent", "committed"),
+        ("approve", {}, None, True, "", 2.0, "a2", "reviewer", "committed"),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    ran = (Call(name="search_orders", arguments={}, ok=True, at=1.0),)
+    adapter = FakeAdapter()
+
+    _bound_voice_run(
+        tmp_path,
+        monkeypatch,
+        lambda _r, **_k: ran,
+        reported=("end_call",),
+        adapter=adapter,
+        endpoints={"database": _postgres_endpoint()},
+    )
+
+    sealed = {kind: data for kind, _key, data in adapter.uploads}
+    trace = [
+        json.loads(line)
+        for line in sealed[cr.ArtifactKind.TOOL_TRACE].decode().splitlines()
+    ]
+    assert [(one["name"], one.get("action_id")) for one in trace if "name" in one] == [
+        ("search_orders", "a1"),
+        ("end_call", None),
+    ]
 
 
 def test_a_voice_call_with_no_binding_still_falls_back_to_the_providers_calls(tmp_path, monkeypatch) -> None:
