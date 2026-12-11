@@ -54,6 +54,8 @@ from .world_mcp import MCP_PATH
 # Gateway names: the `vertex_ai/` prefix routes to Vertex; a bare name would go to the Gemini API.
 Model = Literal["vertex_ai/gemini-3.7-flash", "vertex_ai/gemini-3.8-flash"]
 MAX_TOOL_ROUNDS = 12
+# Matches mcp's default 300s SSE stream read timeout so short tool timeouts do not drop idle streams.
+_MCP_MIN_SSE_READ_TIMEOUT_SECONDS = 300.0
 
 
 class AgentSpec(BaseModel):
@@ -175,7 +177,12 @@ def _mcp_http_client(streamable_client: Any, timeout: float) -> Any:
         ),
         None,
     )
-    timeout_arg: Any = timeout_cls(timeout) if timeout_cls is not None else timeout
+    read_timeout = max(timeout, _MCP_MIN_SSE_READ_TIMEOUT_SECONDS)
+    timeout_arg: Any = (
+        timeout_cls(timeout, read=read_timeout)
+        if timeout_cls is not None
+        else timeout
+    )
     if callable(factory):
         return factory(timeout=timeout_arg)
 
@@ -196,7 +203,10 @@ def _mcp_http_client(streamable_client: Any, timeout: float) -> Any:
             mod = importlib.import_module(pkg)
         except ImportError:
             continue
-        return mod.AsyncClient(follow_redirects=True, timeout=mod.Timeout(timeout))
+        return mod.AsyncClient(
+            follow_redirects=True,
+            timeout=mod.Timeout(timeout, read=read_timeout),
+        )
 
     raise ImportError(
         "could not construct an async HTTP client for MCP streamable HTTP tool_timeout"

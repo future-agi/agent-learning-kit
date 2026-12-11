@@ -2390,8 +2390,9 @@ def test_mcp_agent_open_passes_http_client_for_tool_timeout_on_streamable_http_c
     seen_calls: list[tuple[str, Any]] = []
 
     class _FakeTimeout:
-        def __init__(self, value: float) -> None:
+        def __init__(self, value: float, *, read: float | None = None) -> None:
             self.value = value
+            self.read = read
 
     class _FakeHttpClient:
         def __init__(self, *, timeout: Any) -> None:
@@ -2449,6 +2450,7 @@ def test_mcp_agent_open_passes_http_client_for_tool_timeout_on_streamable_http_c
     assert isinstance(passed_client, _FakeHttpClient)
     assert isinstance(passed_client.timeout, _FakeTimeout)
     assert passed_client.timeout.value == 15.0
+    assert passed_client.timeout.read == 300.0
     assert events == [
         "http_enter",
         "transport_enter",
@@ -2473,8 +2475,9 @@ def test_mcp_agent_open_builds_streamable_httpx2_client_when_factory_absent(
     seen_clients: list[Any] = []
 
     class _FakeHttpx2Timeout:
-        def __init__(self, value: float) -> None:
+        def __init__(self, value: float, *, read: float | None = None) -> None:
             self.value = value
+            self.read = read
 
     class _FakeHttpx2Client:
         def __init__(
@@ -2527,6 +2530,7 @@ def test_mcp_agent_open_builds_streamable_httpx2_client_when_factory_absent(
     assert client.follow_redirects is True
     assert isinstance(client.timeout, _FakeHttpx2Timeout)
     assert client.timeout.value == 22.5
+    assert client.timeout.read == 300.0
     assert events == [
         "http_enter",
         "transport_enter",
@@ -2699,7 +2703,7 @@ def test_mcp_agent_open_closes_stack_on_session_failure(
             "create_mcp_http_client": lambda *, timeout=None: _FakeHttpClient(
                 timeout=timeout
             ),
-            "httpx2": SimpleNamespace(Timeout=lambda v: v),
+            "httpx2": SimpleNamespace(Timeout=lambda v, *, read=None: (v, read)),
         },
         v2_models=True,
         on_list_tools=_fail_list_tools,
@@ -2720,3 +2724,32 @@ def test_mcp_agent_open_closes_stack_on_session_failure(
         "transport_exit",
         "http_exit",
     ]
+
+
+@pytest.mark.parametrize(
+    ("tool_timeout", "expected_read"),
+    [
+        (30.0, 300.0),
+        (600.0, 600.0),
+    ],
+)
+def test_mcp_http_client_preserves_sse_read_timeout_floor_with_real_mcp(
+    tool_timeout: float,
+    expected_read: float,
+) -> None:
+    """Real mcp HTTP client keeps the 300s SSE read floor for short tool_timeout and scales up for longer ones."""
+    import asyncio
+
+    from fi.alk.harness.hosted_agent import _mcp_http_client, _streamable_http_client
+
+    streamable_client = _streamable_http_client()
+    client = _mcp_http_client(streamable_client, tool_timeout)
+
+    async def _check() -> None:
+        async with client:
+            assert client.timeout.connect == tool_timeout
+            assert client.timeout.write == tool_timeout
+            assert client.timeout.pool == tool_timeout
+            assert client.timeout.read == expected_read
+
+    asyncio.run(_check())
