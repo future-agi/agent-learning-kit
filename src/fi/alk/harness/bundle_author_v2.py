@@ -99,6 +99,7 @@ from .framework_servers import (
     serves_port_option,
 )
 from .process_runtime import NODE_TOOLCHAIN_PROBE as _NODE_TOOLCHAIN_PROBE
+from .process_runtime import HARNESS_PYTHON
 from .generated_runtime import (
     GeneratedRuntimeError,
     _NATIVE_PYTHONS,
@@ -1277,6 +1278,22 @@ def _adopted_seed_sql(
     return "", []
 
 
+def _source_provenance(job: HarnessJob) -> dict[str, Any]:
+    """Where the source came from; a re-certified upload keeps what its bundle sealed."""
+    sealed = job.metadata.get("sealed_provenance")
+    if job.metadata.get("provided_bundle") is True and isinstance(sealed, dict):
+        return {key: sealed.get(key) for key in ("source_kind", "repository", "commit")}
+    return {
+        "source_kind": job.source.kind.value,
+        "repository": job.source.repository,
+        "commit": job.source.commit_sha,
+    }
+
+
+# Written only when certify-only re-certifies an uploaded bundle (authoring_entrypoint).
+PROVIDED_SOURCE_SCHEMA = "generic-harness/provided-source-schema.sql"
+
+
 def _generic_postgres_seed_artifacts(
     authoring: Path,
     staging: Path,
@@ -1325,8 +1342,12 @@ def _generic_postgres_seed_artifacts(
         )
     seed = staging / "seed"
     schema_path = seed / "source-schema.sql"
+    provided_schema = authoring / PROVIDED_SOURCE_SCHEMA
     if source_schemas:
         schema_sql = _postgres_schema_sql(source_schemas, contract=contract)
+    elif not legacy_world.is_file() and provided_schema.is_file():
+        # Re-certifying an uploaded bundle: its sealed table definitions, already prefixed.
+        schema_sql = None
     else:
         # A data-free/in-process source has no repository-owned database schema to adopt.
         # During the compatibility window SQLite may carry that harness-owned schema. Canonical
@@ -1341,7 +1362,13 @@ def _generic_postgres_seed_artifacts(
             contract_declarations=_contract_column_declarations(contract),
             include_rows=False,
         )
-    schema_path.write_text(prefix + schema_sql + suffix, encoding="utf-8")
+    schema_path.write_text(
+        # An uploaded bundle's sealed schema already carries its prefix and suffix.
+        provided_schema.read_text(encoding="utf-8")
+        if schema_sql is None
+        else prefix + schema_sql + suffix,
+        encoding="utf-8",
+    )
     if canonical_world.is_file() and (
         not legacy_world.is_file() or world_ir_is_imported(authoring)
     ):
@@ -3971,7 +3998,7 @@ def _tool_proxy_process(read_actions: list[str] | None = None) -> SourceProcess:
         source_origin="bundle",
         # The ALK interpreter carries the proxy's dependencies in both local and
         # hosted runtimes; its path is not necessarily /opt/alk-venv.
-        run_command=[sys.executable, "proxy.py"],
+        run_command=[HARNESS_PYTHON, "proxy.py"],
         environment=environment,
         started_check=StartedCheck(port=True, timeout_seconds=180),
         user=ProcessUser.SVC_DOOR,
@@ -4964,7 +4991,7 @@ def _world_door_process(read_tools: list[str]) -> SourceProcess:
         name=WORLD_DOOR_PROCESS,
         working_directory="generated/world-door",
         source_origin="bundle",
-        run_command=[sys.executable, "server.py"],
+        run_command=[HARNESS_PYTHON, "server.py"],
         environment=environment,
         started_check=StartedCheck(port=True, timeout_seconds=180),
         user=ProcessUser.SVC_DOOR,
@@ -5122,7 +5149,7 @@ def _mcp_toolbox_process() -> SourceProcess:
         name="mcp-toolbox",
         working_directory="generated/mcp-toolbox",
         source_origin="bundle",
-        run_command=[sys.executable, "server.py"],
+        run_command=[HARNESS_PYTHON, "server.py"],
         environment={
             "PORT": "{{PORT_mcp-toolbox}}",
             "DATABASE_URL": "{{WORLD_DOOR_DATABASE_URL}}",
@@ -5783,7 +5810,8 @@ def resolve_environment_plan(
                     dependency.get("kind", "").lower()
                     in {"datastore", "database", "file", "queue"}
                     or (dependency.get("reached") or {}).get("database")
-                    for dependency in (runtime_dependencies or [])
+                    for dependency in [*(runtime_dependencies or []), *(dependencies or [])]
+                    if isinstance(dependency, dict)
                 )
             )
         ):
@@ -8468,9 +8496,7 @@ def author_bundle_v2(
             provenance=BundleProvenanceV2(
                 public_material_admissions=[],
                 public_test_fixture_admissions=[],
-                source_kind=job.source.kind.value,
-                repository=job.source.repository,
-                commit=job.source.commit_sha,
+                **_source_provenance(job),
                 source_digest=source_fingerprint(source_root),
                 generator="fi.alk.harness.bundle_author_v2",
                 generator_version="2",

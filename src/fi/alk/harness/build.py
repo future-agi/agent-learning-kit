@@ -94,7 +94,11 @@ def blockers(
             if runtime_owned:
                 continue
             if source_path is not None:
-                from .tool_certification import adk_agent_tool_lookup, framework_coordination
+                from .tool_certification import (
+                    adk_agent_tool_lookup,
+                    framework_coordination,
+                    traced_framework_tool,
+                )
 
                 if adk_tools is None:
                     adk_tools = adk_agent_tool_lookup(source_path)
@@ -103,6 +107,9 @@ def blockers(
                 ):
                     # The framework provides it (injected middleware or ADK AgentTool);
                     # its calls are observed in the run.
+                    continue
+                if entry is not None and traced_framework_tool(entry, source_path):
+                    # The agent runs it; bundle_author_v2's source bindings trace its calls.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "
