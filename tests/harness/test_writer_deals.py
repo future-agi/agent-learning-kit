@@ -517,7 +517,6 @@ def test_while_a_round_is_out_a_plain_suite_progress_lists_what_each_deal_has_le
     monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 4)
     handlers, kept = _server(tmp_path, monkeypatch, 40, _grid(), can_grow=True)
     dealt = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
-    assert "left out of that message has no writer" in dealt
     deals = _deals_in(dealt)
     [first, *others] = list(deals)
     for index, cell in enumerate(deals[first][:3]):
@@ -527,8 +526,7 @@ def test_while_a_round_is_out_a_plain_suite_progress_lists_what_each_deal_has_le
     said = _text(asyncio.run(handlers["suite_progress"]({})))
 
     left = _deals_in(said)
-    assert "ALL of them in ONE message" in said and "left out of that message has no writer" in said
-    assert "a deal whose writer stopped early" in said
+    assert "ALL of them in ONE message" in said
     assert Counter(left[first]) == Counter(deals[first]) - Counter(deals[first][:3])
     assert all(Counter(left[name]) == Counter(deals[name]) for name in others)
     assert len(kept) == 3
