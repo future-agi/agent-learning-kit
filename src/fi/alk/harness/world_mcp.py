@@ -60,7 +60,9 @@ def _through_door(world: WorldTools) -> Any:
     from fi.alk.harness.bindings import BoundResult
 
     def held(why: str) -> BoundResult:
-        return BoundResult(status="fault", content="", result=None, error=why, operations=[])
+        return BoundResult(
+            status="fault", content="", result=None, error=why, operations=[]
+        )
 
     def call(name: str, arguments: dict[str, Any]) -> Any:
         decision = door._post("/begin", {"name": name, "arguments": arguments})
@@ -72,7 +74,11 @@ def _through_door(world: WorldTools) -> Any:
         outcome = world.call(name, arguments)
         ok = outcome.status == "ok"
         if call_id := str(decision.get("id") or ""):
-            told = {"result": outcome.result} if ok else {"error": outcome.error or outcome.status}
+            told = (
+                {"result": outcome.result}
+                if ok
+                else {"error": outcome.error or outcome.status}
+            )
             answer = door._post("/end", {"id": call_id, "ok": ok, **told})
             if answer is not None and answer.get("lost"):
                 return held("the request timed out")
