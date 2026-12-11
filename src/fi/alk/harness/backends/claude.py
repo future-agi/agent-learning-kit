@@ -110,8 +110,9 @@ def _gateway_compatible_schema(value: Any) -> Any:
 
 
 # The SDK refuses any one line of the CLI's stream-json output over its buffer (1 MiB by default)
-# with CLIJSONDecodeError, which fails the whole turn. A line carries a whole message, tool
-# results included, so one large read or tool answer could end the turn.
+# with CLIJSONDecodeError, which fails the whole turn. Eager session storage also mirrors the
+# system prompt in one transcript_mirror frame, before any model/tool output (TH-14896).
+# Adaptation uses a compact prompt; keep headroom for other prompts and large tool replies.
 _CLI_MESSAGE_BUFFER_BYTES = 32 * 1024 * 1024
 
 
