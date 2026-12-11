@@ -391,13 +391,9 @@ async def act(episode: Any, name: str, arguments: Any) -> tuple[str, bool]:
 def resolve_pad_id(tokenizer: Any) -> int:
     """Resolve a scalar pad token ID from a tokenizer-like object."""
     pad_id = getattr(tokenizer, "eos_token_id", None)
-    if isinstance(pad_id, Sequence) and not isinstance(pad_id, (str, bytes)):
-        pad_id = pad_id[0] if pad_id else None
     if pad_id is None:
-        pad_id = getattr(tokenizer, "pad_token_id", None)
-    if isinstance(pad_id, Sequence) and not isinstance(pad_id, (str, bytes)):
-        pad_id = pad_id[0] if pad_id else None
-    return int(pad_id) if pad_id is not None else 0
+        pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+    return int(pad_id)
 
 
 __all__ = [
