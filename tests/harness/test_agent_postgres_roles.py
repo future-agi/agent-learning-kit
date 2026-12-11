@@ -1033,7 +1033,8 @@ def test_real_pg_failed_seed_then_fixed_seed_builds_in_same_cluster(
     tmp_path: Path,
 ) -> None:
     """B4: a seed that fails after creating its roles (a typo) must not orphan them: the failure path drops the
-    roles that attempt created, so the same seed, fixed, builds again in the same cluster, as on dev."""
+    roles that attempt created (or, if the failed baseline still holds their grants, keeps them NOLOGIN and records
+    them), so the same seed, fixed, builds again in the same cluster, as on dev."""
     ro_role = f"analyst_ro_{uuid.uuid4().hex[:6]}"
     rw_role = f"analyst_rw_{uuid.uuid4().hex[:6]}"
     seed_sql = _data_analyst_seed_sql(ro_role, rw_role)
@@ -1044,9 +1045,12 @@ def test_real_pg_failed_seed_then_fixed_seed_builds_in_same_cluster(
                 tmp_path,
                 seed_sql + "SELEC 1;\n",
             )
+        # The attempt's roles are dropped, or, where the failed baseline still holds their grants, left NOLOGIN
+        # and unprivileged and recorded on the marker: never able to log in, and never in the way of a retry.
         left = _exec_pg(
             real_pg_url,
-            f"SELECT rolname FROM pg_roles WHERE rolname IN ('{ro_role}', '{rw_role}')",
+            "SELECT rolname FROM pg_roles WHERE rolname IN "
+            f"('{ro_role}', '{rw_role}') AND (rolcanlogin OR rolsuper OR rolcreaterole OR rolbypassrls)",
         )
         assert not left
 
