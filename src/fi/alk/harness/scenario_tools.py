@@ -6737,7 +6737,9 @@ def scenario_tools(
             return _ok(
                 "\n".join(lines)
                 + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message, each with its own "
-                "deal and this summary, and with what each cell means and the sub-goal that must fail there:\n\n"
+                "deal and this summary, and with what each cell means and the sub-goal that must fail there. A deal "
+                "left out of that message has no writer until every writer in it has returned, so keep what the "
+                "briefs repeat short enough for all of them to fit:\n\n"
                 + suite_summary(kept, target["axes"])
                 + "\n\n"
                 + "\n\n".join(briefs)
@@ -6750,9 +6752,11 @@ def scenario_tools(
                 share = deals[name]["cells"] - Counter(deals[name]["owned"].values())
                 left.append(deal_brief(name, share, deals[name]["axes"]))
             lines.append(
-                f"\nA round is out and {len(out)} of its deals still have cases to write. Brief one scenario_writer "
-                "for each deal no writer is working on now, ALL of them in ONE message, each with its own deal "
-                "below and this summary:\n\n"
+                f"\nA round is out and {len(out)} of its deals still have cases to write, a deal whose writer "
+                "stopped early (its turn limit, a refusal) among them. Brief one new scenario_writer for each deal "
+                "no writer is working on now, ALL of them in ONE message, each with its own deal below and this "
+                "summary. A deal left out of that message has no writer until every writer in it has returned, so "
+                "keep what the briefs repeat short enough for all of them to fit:\n\n"
                 + suite_summary(kept, target["axes"])
                 + "\n\n"
                 + "\n\n".join(left)

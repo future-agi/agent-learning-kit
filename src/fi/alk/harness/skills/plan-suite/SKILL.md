@@ -994,8 +994,11 @@ what the plan holds, and the build reports "this agent supports about X distinct
 
 ## 8. Hand each writer its part
 
-The worker is called `scenario_writer`. **Every brief opens with what every writer needs, the same text in
-each brief:** where the agent keeps its data and whether `setup_code` may write to it; every axis of the grid
+The worker is called `scenario_writer`. The whole round is briefed in one message, and a deal that message
+leaves out has no writer until every writer in it has returned, so keep what the briefs repeat to about twenty
+lines. A writer that stopped early (its turn limit, a refusal) leaves its deal open: the next `suite_progress`
+lists what it has left, and a new writer takes it. **Every brief opens with what every writer needs, the same
+text in each brief:** where the agent keeps its data and whether `setup_code` may write to it; every axis of the grid
 with its levels as `aim_for` took them and a line on what each means, the axes a deal does not name included;
 the suite summary that comes with the deals, word for word; the persona values `offered_values` returns; each
 sub-goal with the cases it applies to; and what the first writer learned. Then its deal, word for word. Never
