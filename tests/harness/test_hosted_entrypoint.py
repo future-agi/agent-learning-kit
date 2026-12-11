@@ -13,7 +13,7 @@ import stat
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -6080,6 +6080,45 @@ def test_the_call_runner_s_hook_tells_the_platform_a_placed_call_under_its_scena
     ] == [{"scenario_key": "voice-0", "provider_call_id": "call-1"}]
 
 
+def test_the_call_runner_s_monitor_hook_emits_call_monitor_after_call_connected() -> None:
+    listen_url = "wss://phone-call-websocket.vapi.ai/call-1/listen"
+
+    class MonitoringCallRunner(FakeCallRunner):
+        def __init__(self, adapter: he.OutboundAdapter, context: he.CallRunnerContext) -> None:
+            super().__init__(adapter)
+            self._context = context
+
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> CallOutcome:
+            assert self._context.call_connected is not None
+            assert self._context.call_monitor is not None
+            await self._context.call_connected(scenario.scenario_key, "call-1")
+            await self._context.call_monitor(scenario.scenario_key, "vapi", listen_url, None)
+            return await super().run(scenario, runtime)
+
+    harness = _build_harness(
+        scenarios=[FakeScenario("voice-0", "platform-voice-0", [FakeSubGoal("holds", True)])]
+    )
+    harness.deps.build_call_runner = MonitoringCallRunner
+    assert _run(harness) == he.EXIT_OK
+    call_events = [
+        (record["type"], record["payload"])
+        for record in harness.transport.event_records
+        if record["type"] in {"call_connected", "call_monitor"}
+    ]
+    assert call_events == [
+        ("call_connected", {"scenario_key": "voice-0", "provider_call_id": "call-1"}),
+        (
+            "call_monitor",
+            {
+                "scenario_key": "voice-0",
+                "provider": "vapi",
+                "listen_url": listen_url,
+                "expires_at": None,
+            },
+        ),
+    ]
+
+
 def test_bad_subfolder_fails_terminal_before_compose(monkeypatch):
     from fi.alk.harness.source_folder import subfolder_not_found
 
@@ -6850,6 +6889,569 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
     assert asyncio.run(sent(2))["call"]["duplicate_commits"] == 2
     assert "duplicate_commits" not in asyncio.run(sent(0))["call"]
 
+
+class _EntrypointVirtualClock:
+    """Deterministic virtual clock for `run_job` heartbeat/flush tests (zero real sleeps)."""
+
+    def __init__(self) -> None:
+        self._now = 0.0
+        self._waiters: list[tuple[float, asyncio.Event]] = []
+        self._waiter_added: asyncio.Event | None = None
+
+    def bind(self) -> None:
+        self._waiter_added = asyncio.Event()
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def utc(self) -> datetime:
+        return datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc) + timedelta(
+            seconds=self._now
+        )
+
+    async def wait_for_tick(
+        self,
+        stop_event: asyncio.Event,
+        delay: float,
+        wake_event: asyncio.Event | None = None,
+    ) -> bool:
+        if stop_event.is_set():
+            return True
+        if wake_event is not None and wake_event.is_set():
+            return False
+        target = self._now + max(0.0, delay)
+        if target <= self._now + 1e-9:
+            return False
+        timer_event = asyncio.Event()
+        self._waiters.append((target, timer_event))
+        if self._waiter_added is not None:
+            self._waiter_added.set()
+        wait_tasks = [
+            asyncio.create_task(stop_event.wait()),
+            asyncio.create_task(timer_event.wait()),
+        ]
+        if wake_event is not None:
+            wait_tasks.append(asyncio.create_task(wake_event.wait()))
+        try:
+            await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in wait_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+            self._waiters = [
+                entry for entry in self._waiters if entry[1] is not timer_event
+            ]
+        return stop_event.is_set()
+
+    async def wait_until_waiter_count(self, expected: int) -> None:
+        assert self._waiter_added is not None
+        while len(self._waiters) < expected:
+            self._waiter_added.clear()
+            await self._waiter_added.wait()
+
+    async def step_to_next_deadline(self) -> float:
+        assert self._waiter_added is not None
+        while not self._waiters:
+            self._waiter_added.clear()
+            await self._waiter_added.wait()
+        next_target = min(target for target, _ in self._waiters)
+        if next_target > self._now:
+            self._now = next_target
+        remaining: list[tuple[float, asyncio.Event]] = []
+        for target, event in self._waiters:
+            if target <= self._now + 1e-9:
+                event.set()
+            else:
+                remaining.append((target, event))
+        self._waiters = remaining
+        await asyncio.sleep(0)
+        return self._now
+
+
+def _bind_transport_event_notify(
+    transport: FakeTransport, loop: asyncio.AbstractEventLoop, notify: asyncio.Event
+) -> None:
+    original_request = transport.request
+
+    def notifying_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        data: bytes | Any | None = None,
+        timeout: float = 30.0,
+    ) -> ob.TransportResponse:
+        response = original_request(
+            method,
+            url,
+            headers=headers,
+            json_body=json_body,
+            data=data,
+            timeout=timeout,
+        )
+        if "/events/" in url and method == "POST":
+            loop.call_soon_threadsafe(notify.set)
+        return response
+
+    transport.request = notifying_request  # type: ignore[method-assign]
+
+
+async def _await_event_condition(
+    predicate: Callable[[], bool], notify: asyncio.Event
+) -> None:
+    for _ in range(100):
+        if predicate():
+            return
+        notify.clear()
+        await asyncio.sleep(0)
+        if predicate():
+            return
+        await asyncio.wait_for(notify.wait(), timeout=2.0)
+    assert predicate(), "event condition not met"
+
+
+def test_run_job_emits_heartbeats_during_provisioning_and_execution_and_flushes_turns_mid_call() -> None:
+    scenarios = [
+        FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)]),
+        FakeScenario("s2", "platform-s2", [FakeSubGoal("holds", True)]),
+        FakeScenario("s3", "platform-s3", [FakeSubGoal("holds", True)]),
+    ]
+    job = _job(parallelism=2).model_copy(
+        update={
+            "scenario_count": 3,
+            "metadata": {
+                "execution_manifest": [
+                    {
+                        "execution_key": scenario.scenario_key,
+                        "scenario_key": scenario.scenario_key,
+                        "scenario_id": scenario.scenario_id,
+                        "trial_index": 1,
+                        "call_execution_id": f"call-exec-{index}",
+                    }
+                    for index, scenario in enumerate(scenarios, start=1)
+                ]
+            },
+        }
+    )
+
+    def write_parallel_bundle(root: Path) -> EnvironmentBundleV2:
+        _write_bundle(root)
+        manifest_path = root / "manifest.json"
+        body = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for process in body["processes"]:
+            if process["name"] == "agent":
+                process["environment"]["LIVEKIT_AGENT_NAME"] = (
+                    "agent-{{JOB_ID}}-w{{WORLD_INDEX}}"
+                )
+        body["digest"] = "sha256:" + "0" * 64
+        body["digest"] = seal_bundle_v2(EnvironmentBundleV2.model_validate(body))
+        manifest_path.write_text(json.dumps(body, indent=2), encoding="utf-8")
+        return EnvironmentBundleV2.model_validate(body)
+
+    clock = _EntrypointVirtualClock()
+    harness = _build_harness(
+        scenarios=scenarios,
+        job=job,
+        instances=2,
+        parallelism=2,
+        bundle_writer=write_parallel_bundle,
+    )
+    harness.deps.clock = clock.utc
+    harness.deps.monotonic_clock = clock.monotonic
+    harness.deps.wait_for_tick = clock.wait_for_tick
+
+    event_notify: asyncio.Event | None = None
+
+    class GatedProvisioner(FakeProvisioner):
+        async def provision(
+            self,
+            bundle: Any,
+            *,
+            source: Path,
+            bundle_dir: Path,
+            work_directory: Path,
+            contract: Any | None = None,
+            instances: int = 1,
+        ) -> list[EnvironmentRuntime]:
+            assert event_notify is not None
+            await clock.wait_until_waiter_count(2)
+            # Advance virtual time to the 5.0 s heartbeat tick during provisioning.
+            while not any(
+                record["type"] == "heartbeat"
+                for record in harness.transport.event_records
+            ):
+                await clock.step_to_next_deadline()
+                if clock.monotonic() >= ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS:
+                    await _await_event_condition(
+                        lambda: any(
+                            record["type"] == "heartbeat"
+                            for record in harness.transport.event_records
+                        ),
+                        event_notify,
+                    )
+            return await super().provision(
+                bundle,
+                source=source,
+                bundle_dir=bundle_dir,
+                work_directory=work_directory,
+                contract=contract,
+                instances=instances,
+            )
+
+    provisioner = GatedProvisioner(instances=2)
+    harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+    started_calls: list[str] = []
+    two_active_observed = asyncio.Event()
+    turn_flushed_mid_call = False
+
+    class GatedCallRunner(FakeCallRunner):
+        def __init__(
+            self, adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> None:
+            del context
+            super().__init__(adapter)
+
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> CallOutcome:
+            nonlocal turn_flushed_mid_call
+            assert event_notify is not None
+            started_calls.append(scenario.scenario_key)
+            if len(started_calls) == 1:
+                await self._adapter.emit_event(
+                    type_=ob.OutboundEventType.SCENARIO_TURN,
+                    stage=HarnessStage.RUNNING,
+                    payload={
+                        "scenario_key": scenario.scenario_key,
+                        "turn": 0,
+                        "role": "agent",
+                        "participant": "agent",
+                        "start_ms": 0,
+                        "end_ms": 200,
+                        "text": "live utterance",
+                        "truncated": False,
+                        "interrupted": False,
+                        "tool_calls": [],
+                        "handoff": None,
+                    },
+                )
+            if len(started_calls) == 2 and not two_active_observed.is_set():
+                expected_active = sorted(started_calls[:2])
+                # Step virtual clock across <= 2 s flush tick and next 5 s heartbeat tick
+                # while both calls remain active.
+                while True:
+                    has_two_active_heartbeat = any(
+                        record["type"] == "heartbeat"
+                        and record["stage"] == HarnessStage.RUNNING.value
+                        and record["payload"]["active"] == expected_active
+                        and record["payload"]["queued"] == 1
+                        for record in harness.transport.event_records
+                    )
+                    has_mid_call_turn = any(
+                        record["type"] == "scenario_turn"
+                        for record in harness.transport.event_records
+                    )
+                    if has_two_active_heartbeat and has_mid_call_turn:
+                        turn_flushed_mid_call = True
+                        two_active_observed.set()
+                        break
+                    await clock.wait_until_waiter_count(2)
+                    before_count = len(harness.transport.event_records)
+                    await clock.step_to_next_deadline()
+                    await _await_event_condition(
+                        lambda count=before_count: len(harness.transport.event_records) > count
+                        or clock.monotonic() < 10.0,
+                        event_notify,
+                    )
+            elif len(started_calls) == 1:
+                await asyncio.wait_for(two_active_observed.wait(), timeout=2.0)
+            return await super().run(scenario, runtime)
+
+    harness.deps.build_call_runner = GatedCallRunner
+
+    async def execute_and_check() -> tuple[int, list[asyncio.Task[Any]]]:
+        nonlocal event_notify
+        loop = asyncio.get_running_loop()
+        clock.bind()
+        event_notify = asyncio.Event()
+        _bind_transport_event_notify(harness.transport, loop, event_notify)
+        exit_code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return exit_code, leaked
+
+    exit_code, leaked_tasks = asyncio.run(execute_and_check())
+    assert exit_code == he.EXIT_OK
+    assert leaked_tasks == []
+    assert turn_flushed_mid_call is True
+
+    provisioning_heartbeats = [
+        record
+        for record in harness.transport.event_records
+        if record["type"] == "heartbeat"
+        and record["stage"] == HarnessStage.VALIDATING_ENVIRONMENT.value
+    ]
+    assert provisioning_heartbeats
+    assert all(
+        record["payload"] == {"active": [], "queued": 3}
+        for record in provisioning_heartbeats
+    )
+
+    running_heartbeats = [
+        record
+        for record in harness.transport.event_records
+        if record["type"] == "heartbeat"
+        and record["stage"] == HarnessStage.RUNNING.value
+    ]
+    assert any(
+        len(record["payload"]["active"]) == 2
+        and record["payload"]["active"] == sorted(record["payload"]["active"])
+        and record["payload"]["queued"] == 1
+        for record in running_heartbeats
+    )
+    assert harness.transport.event_records[-1]["type"] == "terminal"
+
+
+def test_run_job_continues_best_effort_when_platform_rejects_heartbeat_as_unknown() -> None:
+    scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+    clock = _EntrypointVirtualClock()
+    harness = _build_harness(scenarios=scenarios)
+    harness.deps.clock = clock.utc
+    harness.deps.monotonic_clock = clock.monotonic
+    harness.deps.wait_for_tick = clock.wait_for_tick
+    rejected_heartbeats: list[dict[str, Any]] = []
+    event_notify: asyncio.Event | None = None
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    original_request = harness.transport.request
+
+    def rejecting_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        data: bytes | Any | None = None,
+        timeout: float = 30.0,
+    ) -> ob.TransportResponse:
+        if "/events/" in url and method == "POST" and data is not None:
+            parsed = json.loads(bytes(data).decode("utf-8"))
+            events = parsed["events"]
+            rejected: list[dict[str, Any]] = []
+            for record in events:
+                if record["type"] == "heartbeat":
+                    rejected_heartbeats.append(record)
+                    rejected.append(
+                        {
+                            "event_id": record["event_id"],
+                            "sequence": record["sequence"],
+                            "code": "event_type_unknown",
+                            "message": "unknown event type: heartbeat",
+                        }
+                    )
+                else:
+                    harness.transport.event_records.append(record)
+            acked = max(record["sequence"] for record in events)
+            if loop_holder and event_notify is not None:
+                loop_holder[0].call_soon_threadsafe(event_notify.set)
+            return ob.TransportResponse(
+                200,
+                {"acked_through_sequence": acked, "rejected": rejected},
+                {},
+            )
+        return original_request(
+            method,
+            url,
+            headers=headers,
+            json_body=json_body,
+            data=data,
+            timeout=timeout,
+        )
+
+    harness.transport.request = rejecting_request  # type: ignore[method-assign]
+
+    class WaitingCallRunner(FakeCallRunner):
+        def __init__(
+            self, adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> None:
+            del context
+            super().__init__(adapter)
+
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> CallOutcome:
+            assert event_notify is not None
+            while len(rejected_heartbeats) < 2:
+                await clock.wait_until_waiter_count(2)
+                previous = len(rejected_heartbeats)
+                await clock.step_to_next_deadline()
+                if clock.monotonic() >= 5.0 and clock.monotonic() % 5.0 == 0.0:
+                    await _await_event_condition(
+                        lambda count=previous: len(rejected_heartbeats) > count,
+                        event_notify,
+                    )
+            return await super().run(scenario, runtime)
+
+    harness.deps.build_call_runner = WaitingCallRunner
+
+    async def execute_and_check() -> tuple[int, list[asyncio.Task[Any]]]:
+        nonlocal event_notify
+        loop = asyncio.get_running_loop()
+        loop_holder.append(loop)
+        clock.bind()
+        event_notify = asyncio.Event()
+        exit_code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return exit_code, leaked
+
+    exit_code, leaked_tasks = asyncio.run(execute_and_check())
+    assert exit_code == he.EXIT_OK
+    assert leaked_tasks == []
+    assert len(rejected_heartbeats) >= 2
+    assert harness.transport.terminal_events()
+    assert harness.transport.receipts[("job-1", "s1")]["status"] == "passed"
+
+
+def test_run_job_stops_background_loops_on_unhandled_exception() -> None:
+    clock = _EntrypointVirtualClock()
+    harness = _build_harness(scenarios=[])
+    harness.deps.clock = clock.utc
+    harness.deps.monotonic_clock = clock.monotonic
+    harness.deps.wait_for_tick = clock.wait_for_tick
+
+    class ExplodingScenarioSource:
+        async def build(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+            await clock.wait_until_waiter_count(2)
+            raise RuntimeError("boom")
+
+    harness.deps.scenario_source = ExplodingScenarioSource()
+
+    async def execute_and_check() -> list[asyncio.Task[Any]]:
+        clock.bind()
+        with pytest.raises(RuntimeError, match="boom"):
+            await he.run_job(
+                harness.job_path, harness.source, harness.output, deps=harness.deps
+            )
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+
+    assert asyncio.run(execute_and_check()) == []
+
+
+def test_run_job_delivers_terminal_when_older_platform_returns_422_on_heartbeat_batches() -> None:
+    scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+    clock = _EntrypointVirtualClock()
+    harness = _build_harness(scenarios=scenarios)
+    harness.deps.clock = clock.utc
+    harness.deps.monotonic_clock = clock.monotonic
+    harness.deps.wait_for_tick = clock.wait_for_tick
+    rejected_422_batches = 0
+    event_notify: asyncio.Event | None = None
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    original_request = harness.transport.request
+
+    def strict_v13_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        data: bytes | Any | None = None,
+        timeout: float = 30.0,
+    ) -> ob.TransportResponse:
+        nonlocal rejected_422_batches
+        if "/events/" in url and method == "POST" and data is not None:
+            parsed = json.loads(bytes(data).decode("utf-8"))
+            events = parsed["events"]
+            if any(record["type"] == "heartbeat" for record in events):
+                rejected_422_batches += 1
+                if loop_holder and event_notify is not None:
+                    loop_holder[0].call_soon_threadsafe(event_notify.set)
+                return ob.TransportResponse(
+                    422,
+                    {
+                        "error": "event_type_unknown",
+                        "message": "unknown event type: heartbeat",
+                        "retryable": False,
+                    },
+                    {},
+                )
+        response = original_request(
+            method,
+            url,
+            headers=headers,
+            json_body=json_body,
+            data=data,
+            timeout=timeout,
+        )
+        if "/events/" in url and method == "POST" and loop_holder and event_notify is not None:
+            loop_holder[0].call_soon_threadsafe(event_notify.set)
+        return response
+
+    harness.transport.request = strict_v13_request  # type: ignore[method-assign]
+
+    class HeartbeatTriggeringCallRunner(FakeCallRunner):
+        def __init__(
+            self, adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> None:
+            del context
+            super().__init__(adapter)
+
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> CallOutcome:
+            assert event_notify is not None
+            while rejected_422_batches < 1:
+                await clock.wait_until_waiter_count(2)
+                await clock.step_to_next_deadline()
+                if clock.monotonic() >= 5.0:
+                    await _await_event_condition(
+                        lambda: rejected_422_batches >= 1,
+                        event_notify,
+                    )
+            return await super().run(scenario, runtime)
+
+    harness.deps.build_call_runner = HeartbeatTriggeringCallRunner
+
+    async def execute_and_check() -> tuple[int, list[asyncio.Task[Any]]]:
+        nonlocal event_notify
+        loop = asyncio.get_running_loop()
+        loop_holder.append(loop)
+        clock.bind()
+        event_notify = asyncio.Event()
+        exit_code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return exit_code, leaked
+
+    exit_code, leaked_tasks = asyncio.run(execute_and_check())
+    assert exit_code == he.EXIT_OK
+    assert leaked_tasks == []
+    assert rejected_422_batches >= 1
+    assert harness.transport.terminal_events()
+    assert harness.transport.event_records[-1]["type"] == "terminal"
+    assert harness.transport.receipts[("job-1", "s1")]["status"] == "passed"
 
 def test_a_receipt_s_text_rehearsal_mode_reaches_the_platform_and_a_spoken_call_sends_none() -> (
     None

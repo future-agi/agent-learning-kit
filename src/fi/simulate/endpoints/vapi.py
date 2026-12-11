@@ -15,7 +15,7 @@ import os
 import re
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -25,6 +25,12 @@ import httpx
 from fi.simulate.realtime.events import RealtimeEvent
 from fi.simulate.realtime.media import AudioFrame
 from fi.simulate.runtime.capabilities import EndpointCapabilities
+from fi.simulate.runtime.failures import (
+    CALL_MONITOR,
+    notify_provider_throttle,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 
 from .base import (
     AgentEndpointManifest,
@@ -40,10 +46,65 @@ class VapiOriginatorConfigError(ValueError):
     pass
 
 
+class VapiOriginatorStatusError(httpx.HTTPStatusError):
+    provider = "vapi"
+
+    def __init__(self, exc: httpx.HTTPStatusError) -> None:
+        super().__init__(str(exc), request=exc.request, response=exc.response)
+        self.status = exc.response.status_code
+        self.retry_after_s = resolve_provider_retry_after_seconds(
+            status=self.status,
+            retry_after_s=parse_retry_after_seconds(exc.response.headers),
+        )
+
+    @property
+    def retryable(self) -> bool:
+        return self.status == 429 or self.status >= 500
+
+
+async def _raise_vapi_status(response: httpx.Response) -> None:
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        err = VapiOriginatorStatusError(exc)
+        if err.retryable:
+            err._throttle_notified = await notify_provider_throttle(
+                provider=err.provider,
+                status=err.status,
+                retry_after_s=err.retry_after_s,
+            )
+        raise err from exc
+
+
+_MAX_LISTEN_URL_LENGTH = 2048
+
+
+def _valid_listen_url(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if (
+        not candidate
+        or len(candidate) > _MAX_LISTEN_URL_LENGTH
+        or any(char.isspace() for char in candidate)
+    ):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
+        return None
+    return candidate
+
+
 @dataclass(frozen=True)
 class VapiCall:
     call_id: str
     status: str | None
+    listen_url: str | None = field(default=None, repr=False)
 
 
 class VapiCallOriginator:
@@ -110,7 +171,7 @@ class VapiCallOriginator:
             headers=self._headers,
             follow_redirects=False,
         )
-        assistant_response.raise_for_status()
+        await _raise_vapi_status(assistant_response)
         assistant = assistant_response.json()
         if not isinstance(assistant, dict):
             raise VapiOriginatorConfigError("vapi_assistant_response_invalid")
@@ -129,8 +190,14 @@ class VapiCallOriginator:
             headers=self._headers,
             follow_redirects=False,
         )
-        phone_response.raise_for_status()
+        await _raise_vapi_status(phone_response)
         self._creation_attempted = True
+        monitor_plan: dict[str, Any] = {
+            "controlEnabled": True,
+            "controlAuthenticationEnabled": bool(self._public_api_key),
+        }
+        if CALL_MONITOR.get() is not None:
+            monitor_plan["listenEnabled"] = True
         response = await self._client.post(
             "/call",
             headers=self._headers,
@@ -140,23 +207,25 @@ class VapiCallOriginator:
                 "customer": {"number": self._destination},
                 "name": self._call_marker,
                 "assistantOverrides": {
-                    "monitorPlan": {
-                        "controlEnabled": True,
-                        "controlAuthenticationEnabled": bool(self._public_api_key),
-                    }
+                    "monitorPlan": monitor_plan,
                 },
             },
             follow_redirects=False,
         )
-        response.raise_for_status()
+        await _raise_vapi_status(response)
         payload = response.json()
         call_id = payload.get("id") if isinstance(payload, dict) else None
         if not isinstance(call_id, str) or not call_id.strip():
             raise ValueError("vapi_call_response_missing_id")
         status = payload.get("status") if isinstance(payload, dict) else None
+        monitor = payload.get("monitor") if isinstance(payload, dict) else None
+        raw_listen_url = (
+            monitor.get("listenUrl") if isinstance(monitor, dict) else None
+        )
         return VapiCall(
             call_id=call_id,
             status=str(status) if status is not None else None,
+            listen_url=_valid_listen_url(raw_listen_url),
         )
 
     async def stop(self, call_id: str) -> None:

@@ -14,6 +14,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,53 @@ def receive_message(sock: socket.socket, *, limit: int) -> dict[str, Any]:
     if size > limit:
         raise ValueError("channel message exceeds the limit")
     return _decode_message(_receive_exactly(sock, size))
+
+
+class WorkerChannelClient:
+    """Thread-safe child-side client for the parent's `run_json_worker(serve=...)` socket."""
+
+    def __init__(self, fd: int) -> None:
+        self._channel = socket.socket(fileno=fd)
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._channel.close()
+
+    def _ask_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                return {}
+            send_message(self._channel, encode_message(dict(payload)))
+            return receive_message(self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES)
+
+    async def send(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[dict[str, Any]] = loop.create_future()
+
+        def settle(reply: dict[str, Any] | None, error: Exception | None) -> None:
+            if answered.done():
+                return
+            if error is not None:
+                answered.set_exception(error)
+            else:
+                answered.set_result(reply or {})
+
+        def run() -> None:
+            reply: dict[str, Any] | None = None
+            error: Exception | None = None
+            try:
+                reply = self._ask_sync(payload)
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(settle, reply, error)
+
+        threading.Thread(target=run, name="worker-channel", daemon=True).start()
+        return await answered
 
 
 async def _serve(

@@ -145,11 +145,28 @@ from .call_actor import (
     speaking_entries,
     logged_action,
 )
-from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
+from fi.simulate.runtime.failures import (
+    PROVIDER_THROTTLE_STATUS_CODES,
+    SimulationFailure,
+    resolve_provider_retry_after_seconds,
+)
+
+from .hosted_scheduler import (
+    PROVIDER_RATE_LIMITED,
+    WORKER_LIMITS_NOT_ENFORCED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    ProviderRateLimitedError,
+    ProviderThrottleCallback,
+    call_sealed,
+    current_provider_throttle_callback,
+    notify_provider_throttled,
+)
 from .hosted_scheduler import Scenario as HostedScenario
 from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
 from .isolated_process import run_json_worker
-from .outbound import ArtifactKind, format_rfc3339_millis
+from .outbound import ArtifactKind, CallMonitorProvider, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
 from .usage import (
     UsageDenied,
@@ -176,6 +193,7 @@ from .simulator_voice import (
     voice_providers,
 )
 from . import tool_evidence as evidence
+from .tool_trace_stream import CompositeToolTraceTailer, VoiceTurnTraceCoordinator
 from .world.errors import WorldUnavailable
 from . import request_binding
 from .world.runtime import (
@@ -266,6 +284,8 @@ _RUN_SECONDS_PAD_SECONDS = 60.0
 _OUTER_WAIT_FOR_PAD_SECONDS = 60.0
 # How long a placed call waits for the platform to hear its provider id before it goes on anyway.
 _CALL_CONNECTED_SEND_SECONDS = 10.0
+# How long a completed turn waits to be spooled on the parent before the worker continues anyway.
+_SCENARIO_TURN_SEND_SECONDS = 5.0
 
 # Unpinned by any contract and no producer exists yet. Isolated as one
 # constant + two functions (`_clear_tool_trace_calls`, `collect_tool_trace_calls`) so a real
@@ -356,6 +376,64 @@ def _call_ending_facts(case: Any) -> list[str]:
 # string-matched from `failure.message`). Kept as a literal — the engine module that owns it
 # requires the optional `livekit` dependency this runner must import without.
 _VOICE_DISPATCH_UNACKNOWLEDGED = "voice_dispatch_unacknowledged"
+_RATE_LIMITED_PROVIDERS = frozenset({"vapi", "retell"})
+
+
+def _resolve_rate_limit_provider(
+    failure: SimulationFailure,
+    details: Mapping[str, Any],
+    default_provider: str | None,
+) -> str | None:
+    explicit = details.get("provider")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    if (
+        isinstance(failure.provider, str)
+        and failure.provider.strip()
+        and failure.provider.strip().lower() != "livekit"
+    ):
+        return failure.provider.strip().lower()
+    for field_name in ("provider_code", "exception_type", "operation"):
+        raw = str(details.get(field_name) or "").strip().lower()
+        for provider_name in ("vapi", "retell"):
+            if raw.startswith(provider_name):
+                return provider_name
+    code = str(failure.code or "").strip().lower()
+    for provider_name in ("vapi", "retell"):
+        if code.startswith(provider_name):
+            return provider_name
+    if default_provider in _RATE_LIMITED_PROVIDERS:
+        return default_provider
+    return None
+
+
+def _provider_rate_limit_from_failure(
+    failure: SimulationFailure | None,
+    *,
+    default_provider: str | None = None,
+) -> tuple[str, int, int] | None:
+    if failure is None or not failure.retryable:
+        return None
+    details = failure.details if isinstance(failure.details, Mapping) else {}
+    raw_status = details.get("http_status")
+    if isinstance(raw_status, bool) or raw_status is None:
+        return None
+    try:
+        status_code = int(raw_status)
+    except (TypeError, ValueError):
+        return None
+    if status_code not in PROVIDER_THROTTLE_STATUS_CODES:
+        return None
+    provider = _resolve_rate_limit_provider(failure, details, default_provider)
+    if not provider:
+        return None
+    retry_after_s = resolve_provider_retry_after_seconds(
+        status=status_code,
+        retry_after_s=details.get("retry_after_s"),
+    )
+    if retry_after_s is None:
+        return None
+    return provider, status_code, retry_after_s
 
 
 # --- collaborator seams (named, injectable test boundaries) -----------------------------------
@@ -476,21 +554,135 @@ def _call_connected_server(
     call_connected: Callable[[str, str], Awaitable[None]] | None,
     scenario_key: str,
     loop: asyncio.AbstractEventLoop,
+    *,
+    call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None,
+    call_monitor_livekit: Callable[[str, str, str, str | None], Awaitable[None]] | None = None,
+    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+    on_provider_throttled: ProviderThrottleCallback | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Answers the call worker's word that a call was placed by telling the platform, before the call goes on."""
-    if call_connected is None:
+    """Answers the call worker's live announcements (provider call id, call monitor, per-turn updates, and early provider throttle)."""
+    if (
+        call_connected is None
+        and call_monitor is None
+        and call_monitor_livekit is None
+        and scenario_turn is None
+        and on_provider_throttled is None
+    ):
         return None
 
     def serve(request: dict[str, Any]) -> dict[str, Any]:
-        provider_call_id = request.get("provider_call_id")
-        if request.get("op") != "call_connected" or not isinstance(provider_call_id, str) or not provider_call_id:
+        op = request.get("op")
+        if op == "provider_throttled" and on_provider_throttled is not None:
+            provider = request.get("provider")
+            status_code = request.get("status_code")
+            retry_after_s = request.get("retry_after_s")
+            if (
+                not isinstance(provider, str)
+                or not provider.strip()
+                or isinstance(status_code, bool)
+                or status_code not in PROVIDER_THROTTLE_STATUS_CODES
+                or isinstance(retry_after_s, bool)
+                or not isinstance(retry_after_s, int)
+            ):
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(
+                on_provider_throttled(provider.strip().lower(), status_code, retry_after_s),
+                loop,
+            )
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - pause stays armed on parent loop
+                logger.warning(
+                    "provider_throttled_not_sent scenario=%s provider=%s: %s",
+                    scenario_key,
+                    provider,
+                    type(exc).__name__,
+                )
             return {}
-        sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
-        try:
-            sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
-        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
-            sent.cancel()
-            logger.warning("call_connected_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
+        if op == "call_connected":
+            provider_call_id = request.get("provider_call_id")
+            if (
+                call_connected is None
+                or not isinstance(provider_call_id, str)
+                or not provider_call_id
+            ):
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(
+                call_connected(scenario_key, provider_call_id), loop
+            )
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning(
+                    "call_connected_not_sent scenario=%s: %s",
+                    scenario_key,
+                    type(exc).__name__,
+                )
+            return {}
+        if op == "call_monitor":
+            provider = request.get("provider")
+            expires_at = request.get("expires_at")
+            if (
+                not isinstance(provider, str)
+                or not provider
+                or (expires_at is not None and not isinstance(expires_at, str))
+            ):
+                return {}
+            if provider == CallMonitorProvider.LIVEKIT.value:
+                room_name = request.get("room_name")
+                livekit_url = request.get("livekit_url")
+                if (
+                    call_monitor_livekit is None
+                    or not isinstance(room_name, str)
+                    or not room_name
+                    or not isinstance(livekit_url, str)
+                    or not livekit_url
+                ):
+                    return {}
+                monitor_coro = call_monitor_livekit(
+                    scenario_key, room_name, livekit_url, expires_at
+                )
+            else:
+                listen_url = request.get("listen_url")
+                if (
+                    call_monitor is None
+                    or not isinstance(listen_url, str)
+                    or not listen_url
+                ):
+                    return {}
+                monitor_coro = call_monitor(
+                    scenario_key, provider, listen_url, expires_at
+                )
+            sent = asyncio.run_coroutine_threadsafe(monitor_coro, loop)
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning(
+                    "call_monitor_not_sent scenario=%s: %s",
+                    scenario_key,
+                    type(exc).__name__,
+                )
+            return {}
+        if op == "scenario_turn":
+            turn = request.get("turn")
+            if scenario_turn is None or not isinstance(turn, Mapping):
+                return {}
+            turn_payload = {**dict(turn), "scenario_key": scenario_key}
+            sent = asyncio.run_coroutine_threadsafe(
+                scenario_turn(turn_payload), loop
+            )
+            try:
+                sent.result(timeout=_SCENARIO_TURN_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning(
+                    "scenario_turn_not_sent scenario=%s: %s",
+                    scenario_key,
+                    type(exc).__name__,
+                )
+            return {}
         return {}
 
     return serve
@@ -530,9 +722,14 @@ class CallRunnerContext:
     # Tells the platform the provider's id for a call the moment it is placed (scenario key, provider call id), so a
     # stop can check that call by id. None sends nothing.
     call_connected: Callable[[str, str], Awaitable[None]] | None = None
+    call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None
+    call_monitor_livekit: Callable[[str, str, str, str | None], Awaitable[None]] | None = None
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
+    # Best-effort per-turn live telemetry spooled for <= 2 s periodic flush. None sends nothing.
+    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None
+    monotonic_clock: Callable[[], float] = time.monotonic
 
 
 # --- pre-dial validation -----------------------------------------------------------------------
@@ -5537,6 +5734,9 @@ class CallRunnerImpl:
         connector = _resolve_connector(
             context.job, context.target_provider_secret_values
         )
+        self._provider: str | None = (
+            connector if connector in _RATE_LIMITED_PROVIDERS else None
+        )
         target_aliases = [
             VAPI_API_KEY_ALIAS,
             VAPI_PUBLIC_API_KEY_ALIAS,
@@ -5616,6 +5816,10 @@ class CallRunnerImpl:
         )
         self._scenario_room_counts: dict[str, int] = {}
         self._closed = False
+
+    @property
+    def provider(self) -> str | None:
+        return self._provider
 
     async def before_setup(
         self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
@@ -5938,14 +6142,54 @@ class CallRunnerImpl:
         outer_timeout = run_seconds + _OUTER_WAIT_FOR_PAD_SECONDS
         # What the person is told about how this trial's worker deadlines were held, set when the trial starts.
         deadline_notices: list[dict[str, Any]] = []
+        voice_trace_coordinator: VoiceTurnTraceCoordinator | None = None
+        if self._context.scenario_turn is not None:
+            voice_trace_tailer = CompositeToolTraceTailer.from_runtime(
+                runtime,
+                agent_name=agent_name or "agent",
+                worker_names=contract_worker_names(self._context.bundle_dir),
+                enable_db_trace=(
+                    self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
+                    and _find_postgres_endpoint(runtime) is not None
+                ),
+                db_min_at=started_at.timestamp(),
+            )
+            voice_trace_coordinator = VoiceTurnTraceCoordinator(
+                scenario_key=scenario.scenario_key,
+                emit=self._context.scenario_turn,
+                trace_tailer=voice_trace_tailer,
+                secret_values=tuple(self._context.target_provider_secret_values.values()),
+                monotonic_clock=self._context.monotonic_clock,
+            )
+
+        early_throttle_signaled = False
+        on_throttled = current_provider_throttle_callback()
+
+        async def forward_early_throttle(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            nonlocal early_throttle_signaled
+            early_throttle_signaled = True
+            assert on_throttled is not None
+            await on_throttled(provider, status_code, retry_after_s)  # type: ignore[arg-type]
 
         async def place() -> SimulationReport:
             if self._place_call is not None:
-                if self.stops_at_turn_boundary:
-                    return await self._place_call(
-                        spec, stop_when=lambda _messages, _persona: self._context.stop_requested()
-                    )
-                return await self._place_call(spec)
+                livekit_token = None
+                if on_throttled is not None:
+                    with contextlib.suppress(ImportError):
+                        from fi.simulate.simulation.engines.livekit import PROVIDER_THROTTLED
+
+                        livekit_token = PROVIDER_THROTTLED.set(forward_early_throttle)
+                try:
+                    if self.stops_at_turn_boundary:
+                        return await self._place_call(
+                            spec, stop_when=lambda _messages, _persona: self._context.stop_requested()
+                        )
+                    return await self._place_call(spec)
+                finally:
+                    if livekit_token is not None:
+                        livekit_token.var.reset(livekit_token)
             logger.info(
                 "voice worker dispatch scenario=%s voice_run=%s",
                 scenario.scenario_key,
@@ -5961,6 +6205,16 @@ class CallRunnerImpl:
                     self._context.call_connected,
                     scenario.scenario_key,
                     asyncio.get_running_loop(),
+                    call_monitor=self._context.call_monitor,
+                    call_monitor_livekit=self._context.call_monitor_livekit,
+                    scenario_turn=(
+                        voice_trace_coordinator.on_voice_turn
+                        if voice_trace_coordinator is not None
+                        else self._context.scenario_turn
+                    ),
+                    on_provider_throttled=forward_early_throttle
+                    if on_throttled is not None
+                    else None,
                 ),
             )
             return SimulationReport.model_validate(result)
@@ -6019,6 +6273,8 @@ class CallRunnerImpl:
                 if isinstance(actors.read_log, _ActionLog):
                     await asyncio.to_thread(actors.read_log.close)
 
+        if voice_trace_coordinator is not None:
+            voice_trace_coordinator.start_polling()
         try:
             report = await asyncio.wait_for(place_with_actors(), timeout=outer_timeout)
         except asyncio.CancelledError:
@@ -6042,6 +6298,11 @@ class CallRunnerImpl:
                 f"voice_call_runner_crashed: {type(exc).__name__}: {exc}",
                 partial=self._timing_only_outcome(started_at),
             ) from exc
+        finally:
+            if voice_trace_coordinator is not None:
+                await voice_trace_coordinator.stop_and_drain(
+                    skip_final_poll=self._context.stop_requested()
+                )
 
         # The call ended with the engine's report: what follows reads and delivers it, and a stop no longer cuts that.
         call_sealed()
@@ -6061,6 +6322,7 @@ class CallRunnerImpl:
                 notices=deadline_notices,
                 solution=list(doc.get("solution") or []),
                 document=doc,
+                already_throttled=early_throttle_signaled,
             )
         except (CallAborted, WorldUnavailable):
             # `_translate_report`'s own typed control-flow (non-completed status, no test case,
@@ -6140,8 +6402,20 @@ class CallRunnerImpl:
         notices: Sequence[dict[str, Any]] = (),
         solution: Sequence[Any] = (),
         document: Mapping[str, Any] | None = None,
+        already_throttled: bool = False,
     ) -> CallOutcome:
         case = report.test_cases[0] if report.test_cases else None
+        if not already_throttled and case is not None:
+            early_rate_limit = _provider_rate_limit_from_failure(
+                case.failure, default_provider=self._provider
+            )
+            if early_rate_limit is not None:
+                provider_name, status_code, retry_after_s = early_rate_limit
+                await notify_provider_throttled(
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                )
         took_part = (
             case.result.metadata if case is not None and case.result is not None else {}
         )
@@ -6552,8 +6826,10 @@ class CallRunnerImpl:
                     in {
                         "operation",
                         "exception_type",
+                        "provider",
                         "provider_code",
                         "http_status",
+                        "retry_after_s",
                         "sip_status_code",
                         "stop_reason",
                         "turn_count",
@@ -6585,6 +6861,23 @@ class CallRunnerImpl:
             if facts:
                 # Both facts reach the receipt; the precedence that chose the code is unchanged.
                 reason = f"{reason}; " + "; ".join(facts)
+            rate_limited = _provider_rate_limit_from_failure(
+                case.failure, default_provider=self._provider
+            )
+            if rate_limited is not None:
+                provider_name, status_code, retry_after_s = rate_limited
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(PROVIDER_RATE_LIMITED),
+                )
+                raise ProviderRateLimitedError(
+                    f"provider_rate_limited: {provider_name} returned HTTP {status_code} "
+                    f"(retry_after_s={retry_after_s}): {reason}",
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                    partial=base,
+                )
             detection = analyze_blocked_egress(
                 allowed_hosts=effective_egress_allowed_hosts(self._context.job),
                 proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
@@ -6623,7 +6916,6 @@ class CallRunnerImpl:
                     stage=HarnessStage.RUNNING,
                     max_length=2000,
                 )
-
             attributed = _attributed_stall(case)
             if attributed is not None:
                 code, reason = attributed

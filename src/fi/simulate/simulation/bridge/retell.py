@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,6 +23,11 @@ from aiortc.mediastreams import MediaStreamError
 
 from fi.simulate.agent.definition import RetellTargetConfig
 from fi.simulate.agent.definition import RETELL_WEB_CALL_URL
+from fi.simulate.runtime.failures import (
+    notify_provider_throttle,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 from fi.simulate.simulation.bridge.audio import PCMResampler
 from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderConnector
 
@@ -41,12 +46,23 @@ _TIMEOUT_ERRORS = (asyncio.TimeoutError, TimeoutError)
 
 
 class RetellWebCallError(RuntimeError):
+    provider = "retell"
+
     def __init__(
-        self, code: str, status: int | None = None, *, transient: bool = False
+        self,
+        code: str,
+        status: int | None = None,
+        *,
+        retry_after_s: int | None = None,
+        transient: bool = False,
     ) -> None:
         super().__init__(code if status is None else f"{code}:{status}")
         self.code = code
         self.status = status
+        self.retry_after_s = resolve_provider_retry_after_seconds(
+            status=status,
+            retry_after_s=retry_after_s,
+        )
         self.transient = transient
 
     @property
@@ -154,6 +170,7 @@ class RetellWebCallConnector(ProviderConnector):
         self._ice: list[RTCIceServer] = []
         self._connected = False
         self._resamplers: dict[int, PCMResampler] = {}
+        self._on_tool_call: Callable[[dict[str, Any]], None] | None = None
 
     @classmethod
     def from_target(cls, target: RetellTargetConfig) -> "RetellWebCallConnector":
@@ -253,9 +270,20 @@ class RetellWebCallConnector(ProviderConnector):
                 json=create,
             ) as response:
                 if response.status != 201:
-                    raise RetellWebCallError(
-                        "retell_webcall_create_failed", response.status
+                    err = RetellWebCallError(
+                        "retell_webcall_create_failed",
+                        response.status,
+                        retry_after_s=parse_retry_after_seconds(
+                            getattr(response, "headers", None)
+                        ),
                     )
+                    if err.retryable:
+                        err._throttle_notified = await notify_provider_throttle(
+                            provider=err.provider,
+                            status=err.status,
+                            retry_after_s=err.retry_after_s,
+                        )
+                    raise err
                 payload = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_create_timeout") from exc
@@ -322,9 +350,20 @@ class RetellWebCallConnector(ProviderConnector):
                 json={"identity": "client", "sdp": pc.localDescription.sdp},
             ) as response:
                 if response.status not in (200, 201):
-                    raise RetellWebCallError(
-                        "retell_webcall_session_failed", response.status
+                    err = RetellWebCallError(
+                        "retell_webcall_session_failed",
+                        response.status,
+                        retry_after_s=parse_retry_after_seconds(
+                            getattr(response, "headers", None)
+                        ),
                     )
+                    if err.retryable:
+                        err._throttle_notified = await notify_provider_throttle(
+                            provider=err.provider,
+                            status=err.status,
+                            retry_after_s=err.retry_after_s,
+                        )
+                    raise err
                 answer = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_session_timeout") from exc
@@ -351,7 +390,17 @@ class RetellWebCallConnector(ProviderConnector):
             event = json.loads(message)
         except (TypeError, ValueError):
             return
-        if not isinstance(event, dict) or event.get("type") != "status":
+        if not isinstance(event, dict):
+            return
+        if self._on_tool_call is not None:
+            for tool_event in self._extract_tool_events(event):
+                try:
+                    self._on_tool_call(tool_event)
+                except Exception as exc:  # noqa: BLE001 - best-effort telemetry
+                    logger.warning(
+                        "retell_tool_call_listener_failed: %s", type(exc).__name__
+                    )
+        if event.get("type") != "status":
             return
         if event.get("state") in CLOSING_STATES:
             logger.info(
@@ -462,3 +511,38 @@ class RetellWebCallConnector(ProviderConnector):
     @property
     def call_id(self) -> str | None:
         return self._call_id
+
+    def set_tool_call_listener(
+        self, listener: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        self._on_tool_call = listener
+
+    @staticmethod
+    def _extract_tool_events(event: dict[str, Any]) -> list[dict[str, Any]]:
+        event_type = str(event.get("type") or event.get("event_type") or "").lower()
+        if event_type in {"tool_call_invocation", "tool_call", "function_call"}:
+            name = event.get("name") or event.get("tool_name")
+            if not isinstance(name, str) or not name.strip():
+                return []
+            return [
+                {
+                    "id": event.get("tool_call_id") or event.get("id") or "",
+                    "name": name.strip(),
+                    "status": "pending",
+                    "args": event.get("arguments", event.get("parameters")),
+                    "result": None,
+                }
+            ]
+        if event_type == "tool_call_result":
+            error_value = event.get("error")
+            is_error = bool(error_value) or bool(event.get("is_error"))
+            return [
+                {
+                    "id": event.get("tool_call_id") or event.get("id") or "",
+                    "name": str(event.get("name") or event.get("tool_name") or "").strip(),
+                    "status": "error" if is_error else "ok",
+                    "args": None,
+                    "result": error_value if is_error else event.get("content", event.get("result")),
+                }
+            ]
+        return []

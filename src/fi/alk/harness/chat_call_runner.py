@@ -45,6 +45,8 @@ from .call_runner import (
 )
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
+from .bundle_v2 import EvidenceSeam
+from .chat_turns import ChatTurnEmitter, create_chat_turn_emitter
 from .hosted_scheduler import (
     WORKER_LIMITS_NOT_ENFORCED,
     CallAborted,
@@ -56,7 +58,14 @@ from .hosted_scheduler import (
 from .kit_browser import browser_notices
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
-from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
+from .releases import MCP_CLIENT, WORLD_MCP_CAPABILITY
+from .run.conversation import (
+    ChatActors,
+    Exchange,
+    TargetConversationEnded,
+    Transcript,
+    converse,
+)
 from .scenario import Scenario as ConversationScenario
 from .source_folder import contract_folder
 from .usage import (
@@ -1387,6 +1396,7 @@ async def _drive_conversation(
     contract: AgentContract,
     bundle_dir: Path,
     actors: ChatActors | None = None,
+    on_exchange: Callable[[Exchange], Any] | None = None,
 ) -> Transcript:
     return await converse(
         target,
@@ -1394,6 +1404,7 @@ async def _drive_conversation(
         contract,
         world_root=bundle_dir,
         actors=actors,
+        on_exchange=on_exchange,
     )
 
 
@@ -1761,6 +1772,7 @@ class HostedChatCallRunner:
             await asyncio.to_thread(
                 _set_trial_faults, runtime, faults, deadline, deadlines
             )
+        turn_emitter: ChatTurnEmitter | None = None
         target: Any
         if mcp_driver_kind == "reference_host":
             from . import hosted_agent
@@ -1775,6 +1787,12 @@ class HostedChatCallRunner:
                 mcp_url,
                 hosted_agent._client(),
                 tool_timeout=target_timeout,
+                on_tool_call=lambda event: (
+                    turn_emitter.record_mcp_tool_call(event)
+                    if turn_emitter is not None
+                    else None
+                ),
+                monotonic_clock=self._context.monotonic_clock,
             )
             self.received = []
         else:
@@ -1798,6 +1816,30 @@ class HostedChatCallRunner:
                         self._records.rebase, id(runtime), records_dsn
                     )
                 acting = asyncio.create_task(dispatcher.run())
+            job_agent = getattr(self._context.job, "agent", None)
+            enable_db_trace = (
+                not is_benchmark_world
+                and (
+                    getattr(job_agent, "connector", None) == MCP_CLIENT
+                    or WORLD_MCP_CAPABILITY in getattr(runtime, "endpoints", ())
+                    or self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
+                )
+            )
+            turn_emitter = create_chat_turn_emitter(
+                self._context,
+                scenario_key=scenario.scenario_key,
+                agent_name=(self._contract.agent or "").strip() or "agent",
+                world_calls=getattr(target_world, "calls", None),
+                extra_secret_values=tuple(
+                    getattr(runtime, "_local_auth_values", {}).values()
+                ),
+                runtime=runtime,
+                worker_names=contract_worker_names(self._context.bundle_dir),
+                enable_db_trace=enable_db_trace,
+                db_trace_min_at=started.timestamp(),
+            )
+            if turn_emitter is not None:
+                turn_emitter.start_trace_polling()
             direct_benchmark_runtimes = {
                 "verifiable_reasoning_world",
                 "function_calling_world",
@@ -1825,12 +1867,21 @@ class HostedChatCallRunner:
                         f"{tools_json}"
                     )
                 t_user = time.time()
+                if turn_emitter is not None:
+                    turn_emitter.on_exchange(
+                        Exchange(speaker="customer", text=direct_prompt, at=t_user)
+                    )
                 reply_text = await target.say(direct_prompt)
                 t_agent = time.time()
+                agent_reply = str(reply_text or "")
+                if turn_emitter is not None:
+                    turn_emitter.on_exchange(
+                        Exchange(speaker="agent", text=agent_reply, at=t_agent)
+                    )
                 transcript = Transcript(
                     exchanges=[
                         Exchange(speaker="user", text=direct_prompt, at=t_user),
-                        Exchange(speaker="agent", text=str(reply_text or ""), at=t_agent),
+                        Exchange(speaker="agent", text=agent_reply, at=t_agent),
                     ],
                     calls=list(target.received),
                     ended="benchmark_single_turn",
@@ -1842,6 +1893,11 @@ class HostedChatCallRunner:
                     self._contract,
                     self._context.bundle_dir,
                     **({"actors": cast} if cast is not None else {}),
+                    **(
+                        {"on_exchange": turn_emitter.on_exchange}
+                        if turn_emitter is not None
+                        else {}
+                    ),
                 )
         except CallAborted as exc:
             failure = exc
@@ -1888,29 +1944,33 @@ class HostedChatCallRunner:
                 )
         finally:
             sealing.set()
-            if proxied:
-                from .call_runner import _write_trial_state
+            try:
+                if proxied:
+                    from .call_runner import _write_trial_state
 
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(_write_trial_state, runtime, [])
-            if acting is not None:
-                acting.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await acting
-                # An actor the agent's last calls woke still takes its turn, within the settle's bound.
-                with contextlib.suppress(Exception):
-                    await _within_stop_bound(
-                        self._context.stop_requested, dispatcher.settle()
-                    )
-            await _record_text_usage(
-                self._context.usage_reporter,
-                scenario_key=scenario.scenario_key,
-                started=started,
-                funding=funding,
-                transcript=transcript,
-                failure=failure,
-                agent_tokens=int(getattr(target, "tokens", 0) or 0),
-            )
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_write_trial_state, runtime, [])
+                if acting is not None:
+                    acting.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await acting
+                    # An actor the agent's last calls woke still takes its turn, within the settle's bound.
+                    with contextlib.suppress(Exception):
+                        await _within_stop_bound(
+                            self._context.stop_requested, dispatcher.settle()
+                        )
+                if turn_emitter is not None:
+                    await turn_emitter.drain()
+            finally:
+                await _record_text_usage(
+                    self._context.usage_reporter,
+                    scenario_key=scenario.scenario_key,
+                    started=started,
+                    funding=funding,
+                    transcript=transcript,
+                    failure=failure,
+                    agent_tokens=int(getattr(target, "tokens", 0) or 0),
+                )
 
         # Calls the agent made in its own process or against the world's services belong to this attempt: never
         # replayed through the generated world, never inferred from text.

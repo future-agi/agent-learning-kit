@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Annotated, Any, ClassVar, Literal, Protocol
 from urllib.parse import urlparse
 
@@ -64,8 +64,11 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StrictBool,
+    StrictInt,
     ValidationError,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from fi.simulate.results.futureagi import MAX_TARGET_LATENCY_TURNS
@@ -87,6 +90,16 @@ MANIFEST_SCHEMA_VERSION = "futureagi.harness-manifest.v1"
 # size check -- no longer just declared and unused.
 EVENTS_MAX_BATCH = 100
 EVENT_PAYLOAD_MAX_BYTES = 32 * 1024
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 5.0
+DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS = 1.5
+LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS = 10.0
+HEARTBEAT_MAX_ACTIVE_ITEMS = 5000
+SCENARIO_TURN_TEXT_MAX_CHARS = 4000
+SCENARIO_TURN_PARTICIPANT_MAX_CHARS = 120
+SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS = 500
+SCENARIO_TURN_TOOL_ID_MAX_CHARS = 128
+SCENARIO_TURN_TOOL_NAME_MAX_CHARS = 255
+SCENARIO_TURN_MAX_TOOL_CALLS = 100
 # N7: a cumulative-bytes cap on top of EVENTS_MAX_BATCH's event-count cap. 100 events * 32KB could
 # reach ~3.2MB; this keeps a proactively-built batch comfortably under a common ~1MB ingress cap
 # (nginx's default) so 413 is the exception, not the steady state -- EventsClient.flush() still
@@ -747,8 +760,41 @@ class OutboundEventType(str, Enum):
     SCENARIO_STARTED = "scenario_started"
     SCENARIO_RETRIED = "scenario_retried"
     CALL_CONNECTED = "call_connected"
+    HEARTBEAT = "heartbeat"
+    SCENARIO_TURN = "scenario_turn"
+    SCENARIO_GRADING = "scenario_grading"
+    PROVIDER_PAUSED = "provider_paused"
+    PROVIDER_RESUMED = "provider_resumed"
+    CALL_MONITOR = "call_monitor"
     LOG = "log"
     TERMINAL = "terminal"
+
+
+IMMEDIATE_FLUSH_EVENT_TYPES: frozenset[OutboundEventType] = frozenset(
+    {
+        OutboundEventType.SCENARIO_STARTED,
+        OutboundEventType.CALL_CONNECTED,
+        OutboundEventType.HEARTBEAT,
+        OutboundEventType.SCENARIO_GRADING,
+        OutboundEventType.PROVIDER_PAUSED,
+        OutboundEventType.PROVIDER_RESUMED,
+        OutboundEventType.CALL_MONITOR,
+    }
+)
+
+BEST_EFFORT_V14_EVENT_TYPES: frozenset[OutboundEventType] = frozenset(
+    {
+        OutboundEventType.HEARTBEAT,
+        OutboundEventType.SCENARIO_TURN,
+        OutboundEventType.SCENARIO_GRADING,
+        OutboundEventType.PROVIDER_PAUSED,
+        OutboundEventType.PROVIDER_RESUMED,
+        OutboundEventType.CALL_MONITOR,
+    }
+)
+_BEST_EFFORT_V14_TYPE_VALUES: frozenset[str] = frozenset(
+    event_type.value for event_type in BEST_EFFORT_V14_EVENT_TYPES
+)
 
 
 class StageChangedPayload(BaseModel):
@@ -820,6 +866,219 @@ class CallConnectedPayload(BaseModel):
     provider_call_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
 
 
+class ScenarioTurnRole(str, Enum):
+    CALLER = "caller"
+    AGENT = "agent"
+    WORKER = "worker"
+    SYSTEM = "system"
+
+
+class ScenarioTurnToolCallStatus(str, Enum):
+    PENDING = "pending"
+    OK = "ok"
+    ERROR = "error"
+
+
+class HeartbeatPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active: list[str] = Field(max_length=HEARTBEAT_MAX_ACTIVE_ITEMS)
+    queued: StrictInt = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_active(self) -> "HeartbeatPayload":
+        seen: set[str] = set()
+        for scenario_key in self.active:
+            if (
+                not scenario_key
+                or len(scenario_key) > 255
+                or not scenario_key.strip()
+            ):
+                raise ValueError(
+                    "heartbeat_active_scenario_key_invalid: each active scenario_key must be 1..255 non-blank chars"
+                )
+            if scenario_key in seen:
+                raise ValueError(
+                    f"heartbeat_active_duplicate_key: duplicate scenario_key {scenario_key!r}"
+                )
+            seen.add(scenario_key)
+        return self
+
+
+class ScenarioTurnToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=255)
+    status: ScenarioTurnToolCallStatus
+    latency_ms: StrictInt | None = Field(ge=0)
+    args_preview: str = Field(max_length=SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS)
+    result_preview: str = Field(max_length=SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS)
+
+
+class ScenarioTurnHandoff(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_participant: str = Field(
+        alias="from", min_length=1, max_length=SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+    )
+    to: str = Field(min_length=1, max_length=SCENARIO_TURN_PARTICIPANT_MAX_CHARS)
+
+
+class ScenarioTurnPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255)
+    turn: StrictInt = Field(ge=0)
+    role: ScenarioTurnRole
+    participant: str = Field(max_length=SCENARIO_TURN_PARTICIPANT_MAX_CHARS)
+    start_ms: StrictInt = Field(ge=0)
+    end_ms: StrictInt | None = Field(ge=0)
+    text: str = Field(max_length=SCENARIO_TURN_TEXT_MAX_CHARS)
+    truncated: StrictBool
+    interrupted: StrictBool
+    tool_calls: list[ScenarioTurnToolCall] = Field(
+        max_length=SCENARIO_TURN_MAX_TOOL_CALLS
+    )
+    handoff: ScenarioTurnHandoff | None
+
+
+class ScenarioGradingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+
+
+class ProviderPausedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64, pattern=r"\S")
+    status_code: Literal[429, 503]
+    retry_after_s: StrictInt = Field(ge=0, le=3600)
+    queued: StrictInt = Field(ge=0)
+
+
+class ProviderResumedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64, pattern=r"\S")
+
+
+class CallMonitorProvider(str, Enum):
+    VAPI = "vapi"
+    LIVEKIT = "livekit"
+
+
+class CallMonitorPayload(BaseModel):
+    """Ephemeral live audio monitoring descriptor (Vapi listen URL or LiveKit room origin)."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    provider: CallMonitorProvider
+    listen_url: str | None = Field(default=None, repr=False)
+    room_name: str | None = None
+    livekit_url: str | None = None
+    expires_at: str | None
+
+    @field_validator("listen_url")
+    @classmethod
+    def _validate_listen_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value or len(value) > 2048 or any(char.isspace() for char in value):
+            raise ValueError("call_monitor_listen_url_invalid")
+        try:
+            parsed = urlparse(value)
+            hostname = parsed.hostname
+            _ = parsed.port
+        except ValueError:
+            raise ValueError("call_monitor_listen_url_invalid") from None
+        if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
+            raise ValueError("call_monitor_listen_url_invalid")
+        return value
+
+    @field_validator("room_name")
+    @classmethod
+    def _validate_room_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not value
+            or len(value) > 255
+            or value.strip() != value
+            or any(char.isspace() for char in value)
+        ):
+            raise ValueError("call_monitor_room_name_invalid")
+        return value
+
+    @field_validator("livekit_url")
+    @classmethod
+    def _validate_livekit_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not value
+            or len(value) > 2048
+            or any(char.isspace() or ord(char) < 32 for char in value)
+            or any(marker in value for marker in ("?", "#", ";", "\\"))
+        ):
+            raise ValueError("call_monitor_livekit_url_invalid")
+        try:
+            parsed = urlparse(value)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            raise ValueError("call_monitor_livekit_url_invalid") from None
+        if (
+            parsed.scheme not in ("ws", "wss")
+            or not parsed.netloc
+            or not hostname
+            or "@" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.params != ""
+            or parsed.query != ""
+            or parsed.fragment != ""
+            or (port is not None and not (1 <= port <= 65535))
+        ):
+            raise ValueError("call_monitor_livekit_url_invalid")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_provider_fields(self) -> CallMonitorPayload:
+        if self.provider is CallMonitorProvider.VAPI:
+            if self.listen_url is None:
+                raise ValueError("call_monitor_listen_url_required")
+            if self.room_name is not None or self.livekit_url is not None:
+                raise ValueError("call_monitor_vapi_unexpected_livekit_fields")
+        elif self.provider is CallMonitorProvider.LIVEKIT:
+            if self.room_name is None:
+                raise ValueError("call_monitor_room_name_required")
+            if self.livekit_url is None:
+                raise ValueError("call_monitor_livekit_url_required")
+            if self.listen_url is not None:
+                raise ValueError("call_monitor_livekit_unexpected_listen_url")
+        return self
+
+    @field_validator("expires_at")
+    @classmethod
+    def _validate_expires_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or ("T" not in value and "t" not in value):
+            raise ValueError("call_monitor_expires_at_invalid")
+        normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError("call_monitor_expires_at_invalid") from exc
+        if parsed.tzinfo is None:
+            raise ValueError("call_monitor_expires_at_naive")
+        return value
+
+
 class ScenarioRetriedPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -875,6 +1134,265 @@ def truncate_log_message(
         else:
             hi = mid - 1
     return best
+
+
+def truncate_text(
+    value: str, max_chars: int, *, marker: str = _LOG_TRUNCATION_MARKER
+) -> tuple[str, bool]:
+    if len(value) <= max_chars:
+        return value, False
+    if max_chars <= len(marker):
+        return marker[:max_chars], True
+    return value[: max_chars - len(marker)] + marker, True
+
+
+def truncate_heartbeat_payload(
+    payload: Mapping[str, Any],
+    *,
+    max_payload_bytes: int = EVENT_PAYLOAD_MAX_BYTES,
+) -> dict[str, Any]:
+    result = dict(payload)
+    active = result.get("active")
+    if not isinstance(active, list):
+        return result
+    capped_active = list(active[:HEARTBEAT_MAX_ACTIVE_ITEMS])
+    result["active"] = capped_active
+    if len(canonical_bytes(result)) <= max_payload_bytes:
+        return result
+    lo, hi, best = 0, len(capped_active), []
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = capped_active[:mid]
+        if (
+            len(canonical_bytes({**result, "active": candidate}))
+            <= max_payload_bytes
+        ):
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    result["active"] = best
+    return result
+
+
+def _with_preview_limit(
+    tool_calls: list[Any], max_preview_chars: int
+) -> list[Any]:
+    bounded: list[Any] = []
+    for item in tool_calls:
+        if not isinstance(item, dict):
+            bounded.append(item)
+            continue
+        updated = dict(item)
+        for key in ("args_preview", "result_preview"):
+            raw_preview = updated.get(key)
+            if isinstance(raw_preview, str):
+                updated[key], _ = truncate_text(raw_preview, max_preview_chars)
+        bounded.append(updated)
+    return bounded
+
+
+def truncate_scenario_turn_payload(
+    payload: Mapping[str, Any],
+    *,
+    max_payload_bytes: int = EVENT_PAYLOAD_MAX_BYTES,
+) -> dict[str, Any]:
+    """Enforce `scenario_turn` field limits and the 32 KB serialized payload budget,
+    setting `truncated=True` whenever any field or tool list is shortened."""
+    result = dict(payload)
+    has_bool_truncated = isinstance(result.get("truncated"), bool)
+    was_truncated = bool(result["truncated"]) if has_bool_truncated else False
+
+    participant = result.get("participant")
+    if isinstance(participant, str):
+        result["participant"], _ = truncate_text(
+            participant, SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+        )
+
+    turn_text = result.get("text")
+    if isinstance(turn_text, str):
+        result["text"], text_cut = truncate_text(
+            turn_text, SCENARIO_TURN_TEXT_MAX_CHARS
+        )
+        was_truncated = was_truncated or text_cut
+
+    raw_tool_calls = result.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        if len(raw_tool_calls) > SCENARIO_TURN_MAX_TOOL_CALLS:
+            was_truncated = True
+        capped_calls: list[Any] = []
+        for entry in raw_tool_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]:
+            if not isinstance(entry, dict):
+                capped_calls.append(entry)
+                continue
+            updated = dict(entry)
+            raw_id = updated.get("id")
+            if isinstance(raw_id, str) and len(raw_id) > SCENARIO_TURN_TOOL_ID_MAX_CHARS:
+                updated["id"] = raw_id[:SCENARIO_TURN_TOOL_ID_MAX_CHARS]
+                was_truncated = True
+            raw_name = updated.get("name")
+            if isinstance(raw_name, str) and len(raw_name) > SCENARIO_TURN_TOOL_NAME_MAX_CHARS:
+                updated["name"] = raw_name[:SCENARIO_TURN_TOOL_NAME_MAX_CHARS]
+                was_truncated = True
+            for key in ("args_preview", "result_preview"):
+                raw_preview = updated.get(key)
+                if isinstance(raw_preview, str):
+                    updated[key], preview_cut = truncate_text(
+                        raw_preview, SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+                    )
+                    was_truncated = was_truncated or preview_cut
+            capped_calls.append(updated)
+        result["tool_calls"] = capped_calls
+
+    raw_handoff = result.get("handoff")
+    if isinstance(raw_handoff, dict):
+        updated_handoff = dict(raw_handoff)
+        for key in ("from", "to"):
+            raw_participant = updated_handoff.get(key)
+            if (
+                isinstance(raw_participant, str)
+                and len(raw_participant) > SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+            ):
+                updated_handoff[key], participant_cut = truncate_text(
+                    raw_participant, SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+                )
+                was_truncated = was_truncated or participant_cut
+        result["handoff"] = updated_handoff
+
+    if has_bool_truncated and was_truncated:
+        result["truncated"] = True
+
+    if len(canonical_bytes(result)) <= max_payload_bytes:
+        return result
+
+    if has_bool_truncated:
+        result["truncated"] = True
+
+    tool_calls = result.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        zero_preview_calls = _with_preview_limit(tool_calls, 0)
+        if (
+            len(canonical_bytes({**result, "tool_calls": zero_preview_calls}))
+            <= max_payload_bytes
+        ):
+            lo, hi = 0, SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+            best_calls = zero_preview_calls
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate_calls = _with_preview_limit(tool_calls, mid)
+                if (
+                    len(
+                        canonical_bytes(
+                            {**result, "tool_calls": candidate_calls}
+                        )
+                    )
+                    <= max_payload_bytes
+                ):
+                    best_calls = candidate_calls
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            result["tool_calls"] = best_calls
+            return result
+        result["tool_calls"] = zero_preview_calls
+
+        lo, hi = 0, len(zero_preview_calls)
+        best_prefix: list[Any] = []
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate_calls = zero_preview_calls[:mid]
+            if (
+                len(canonical_bytes({**result, "tool_calls": candidate_calls}))
+                <= max_payload_bytes
+            ):
+                best_prefix = candidate_calls
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        result["tool_calls"] = best_prefix
+        if len(canonical_bytes(result)) <= max_payload_bytes:
+            return result
+
+    current_text = result.get("text")
+    if isinstance(current_text, str):
+        base_text = current_text.removesuffix(_LOG_TRUNCATION_MARKER)
+        marker_candidate = {**result, "text": _LOG_TRUNCATION_MARKER}
+        if len(canonical_bytes(marker_candidate)) <= max_payload_bytes:
+            lo, hi, best_text = 0, len(base_text), _LOG_TRUNCATION_MARKER
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate_text = base_text[:mid] + _LOG_TRUNCATION_MARKER
+                if (
+                    len(candidate_text) <= SCENARIO_TURN_TEXT_MAX_CHARS
+                    and len(canonical_bytes({**result, "text": candidate_text}))
+                    <= max_payload_bytes
+                ):
+                    best_text = candidate_text
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            result["text"] = best_text
+        elif len(canonical_bytes({**result, "text": ""})) <= max_payload_bytes:
+            result["text"] = ""
+
+    return result
+
+
+def enforce_event_payload_cap(
+    event_type: OutboundEventType,
+    payload: Mapping[str, Any],
+    *,
+    max_payload_bytes: int = EVENT_PAYLOAD_MAX_BYTES,
+) -> dict[str, Any]:
+    """Apply event-specific truncation rules to keep serialized payloads within
+    `max_payload_bytes`. Non-truncatable event types are returned unchanged so
+    `HostedEventDraft` still hard-rejects oversized payloads."""
+    bounded = dict(payload)
+    if event_type is OutboundEventType.LOG:
+        level, message = bounded.get("level"), bounded.get("message")
+        if isinstance(level, str) and isinstance(message, str):
+            bounded["message"] = truncate_log_message(
+                level, message, max_payload_bytes=max_payload_bytes
+            )
+        return bounded
+    if event_type is OutboundEventType.SCENARIO_TURN:
+        return truncate_scenario_turn_payload(
+            bounded, max_payload_bytes=max_payload_bytes
+        )
+    if event_type is OutboundEventType.HEARTBEAT:
+        return truncate_heartbeat_payload(
+            bounded, max_payload_bytes=max_payload_bytes
+        )
+    return bounded
+
+
+def sanitize_rejected_event_record(body: bytes) -> tuple[bytes, tuple[str, ...]]:
+    """Strip capability URLs from rejected event records before persisting or uploading
+    them as `log` artifacts. Returns `(sanitized_bytes, extracted_secrets)` so callers
+    can also scrub any rejection message that echoed the capability URL."""
+    try:
+        decoded = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return body, ()
+    if not isinstance(decoded, dict):
+        return body, ()
+    if decoded.get("type") != OutboundEventType.CALL_MONITOR.value:
+        return body, ()
+    payload = decoded.get("payload")
+    if not isinstance(payload, dict) or "listen_url" not in payload:
+        return body, ()
+    raw_listen_url = payload.get("listen_url")
+    secrets = (
+        (raw_listen_url,)
+        if isinstance(raw_listen_url, str) and raw_listen_url
+        else ()
+    )
+    redacted_payload = {
+        key: value for key, value in payload.items() if key != "listen_url"
+    }
+    redacted_payload["redacted"] = True
+    sanitized_record = {**decoded, "payload": redacted_payload}
+    return canonical_bytes(sanitized_record), secrets
 
 
 class TerminalFailure(BaseModel):
@@ -941,6 +1459,12 @@ _PAYLOAD_MODELS: dict[OutboundEventType, type[BaseModel]] = {
     OutboundEventType.SCENARIO_STARTED: ScenarioStartedPayload,
     OutboundEventType.SCENARIO_RETRIED: ScenarioRetriedPayload,
     OutboundEventType.CALL_CONNECTED: CallConnectedPayload,
+    OutboundEventType.HEARTBEAT: HeartbeatPayload,
+    OutboundEventType.SCENARIO_TURN: ScenarioTurnPayload,
+    OutboundEventType.SCENARIO_GRADING: ScenarioGradingPayload,
+    OutboundEventType.PROVIDER_PAUSED: ProviderPausedPayload,
+    OutboundEventType.PROVIDER_RESUMED: ProviderResumedPayload,
+    OutboundEventType.CALL_MONITOR: CallMonitorPayload,
     OutboundEventType.LOG: LogPayload,
     OutboundEventType.TERMINAL: TerminalPayload,
 }
@@ -953,7 +1477,7 @@ class HostedEventDraft(BaseModel):
     payload bytes.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     event_id: str = Field(min_length=1, max_length=64)
     job_id: str = Field(min_length=1)
@@ -988,8 +1512,13 @@ class HostedEventDraft(BaseModel):
         try:
             model_cls.model_validate(self.payload)
         except ValidationError as exc:
+            detail = (
+                _redact_validation_error(exc)
+                if self.type is OutboundEventType.CALL_MONITOR
+                else str(exc)
+            )
             raise ValueError(
-                f"event_payload_invalid: {self.type.value}: {exc}"
+                f"event_payload_invalid: {self.type.value}: {detail}"
             ) from exc
 
         if (
@@ -1059,6 +1588,39 @@ def build_event_record(
             if isinstance(level, str):
                 message = truncate_log_message(level, message)
             payload["message"] = message
+    elif type is OutboundEventType.SCENARIO_TURN:
+        turn_text = payload.get("text")
+        if isinstance(turn_text, str):
+            payload["text"] = _masked(turn_text, extra_secret_values)
+        participant = payload.get("participant")
+        if isinstance(participant, str):
+            payload["participant"] = _masked(participant, extra_secret_values)
+        tool_calls = payload.get("tool_calls")
+        if isinstance(tool_calls, list):
+            redacted_calls: list[Any] = []
+            for entry in tool_calls:
+                if not isinstance(entry, dict):
+                    redacted_calls.append(entry)
+                    continue
+                redacted_entry = dict(entry)
+                for key in ("id", "name", "args_preview", "result_preview"):
+                    raw_preview = redacted_entry.get(key)
+                    if isinstance(raw_preview, str):
+                        redacted_entry[key] = _masked(
+                            raw_preview, extra_secret_values
+                        )
+                redacted_calls.append(redacted_entry)
+            payload["tool_calls"] = redacted_calls
+        handoff = payload.get("handoff")
+        if isinstance(handoff, dict):
+            redacted_handoff = dict(handoff)
+            for key in ("from", "to"):
+                raw_participant = redacted_handoff.get(key)
+                if isinstance(raw_participant, str):
+                    redacted_handoff[key] = _masked(
+                        raw_participant, extra_secret_values
+                    )
+            payload["handoff"] = redacted_handoff
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):
@@ -1079,6 +1641,8 @@ def build_event_record(
                 )
             payload["failure"] = redacted_failure
     payload = _storable(payload)
+    if isinstance(type, OutboundEventType):
+        payload = enforce_event_payload_cap(type, payload)
     digest = event_payload_digest(payload)
     draft = HostedEventDraft(
         event_id=event_id,
@@ -1261,6 +1825,7 @@ class OutboundSpool:
                 self._lock = RLock()
                 self._dir_synced = False
                 self._offset_by_sequence: dict[int, int] = {}
+                self._ephemeral_records: dict[int, SpooledRecord] = {}
                 self._next_sequence = 1 if sequenced else None
                 self._poisoned = False  # N12
                 self._corrupt_since_offset: int | None = None  # N8
@@ -1326,6 +1891,9 @@ class OutboundSpool:
                 except OSError:
                     pass
                 self._lock_fd = None
+            ephemeral = getattr(self, "_ephemeral_records", None)
+            if isinstance(ephemeral, dict):
+                ephemeral.clear()
             self._closed = True
 
     def _require_writable(self) -> None:
@@ -1481,7 +2049,114 @@ class OutboundSpool:
                 exc,
             )
 
+    def clear_ephemeral(self) -> None:
+        """Purge all in-memory capability-bearing records (e.g. on fencing).
+
+        Durable URL-free placeholders on disk remain contiguous so sequence numbers are never lost.
+        """
+        with self._lock:
+            self._ephemeral_records.clear()
+
+    def clear_ephemeral_for_scenario(self, scenario_key: str) -> int:
+        """Purge buffered capability-bearing ephemeral records for one completed trial.
+
+        The durable URL-free `heartbeat` placeholder already written at each allocated sequence
+        remains on disk so `acked_through_sequence` never stalls on a sequence hole.
+        """
+        if not scenario_key:
+            return 0
+        with self._lock:
+            matching_sequences: list[int] = []
+            for sequence, record in self._ephemeral_records.items():
+                try:
+                    decoded = record.decode()
+                except ValueError:
+                    continue
+                payload = decoded.get("payload") if isinstance(decoded, dict) else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("scenario_key") == scenario_key
+                ):
+                    matching_sequences.append(sequence)
+            for sequence in matching_sequences:
+                del self._ephemeral_records[sequence]
+            return len(matching_sequences)
+
+    @staticmethod
+    def _build_ephemeral_placeholder(
+        record: Mapping[str, Any], sequence: int
+    ) -> dict[str, Any]:
+        placeholder_payload: dict[str, Any] = {"active": [], "queued": 0}
+        placeholder: dict[str, Any] = {}
+        for key in (
+            "schema_version",
+            "job_id",
+            "attempt_id",
+            "attempt_number",
+            "event_id",
+            "emitted_at",
+            "stage",
+        ):
+            if key in record:
+                placeholder[key] = record[key]
+        placeholder["type"] = OutboundEventType.HEARTBEAT.value
+        placeholder["payload"] = placeholder_payload
+        placeholder["digest"] = whole_object_digest(placeholder_payload)
+        placeholder["sequence"] = sequence
+        return placeholder
+
+    def append_ephemeral(self, record: dict[str, Any]) -> SpooledRecord:
+        """Assign the next monotonic sequence, keep the live capability record strictly in memory,
+        and write a URL-free durable `heartbeat` placeholder at the same sequence on disk.
+
+        Because the on-disk spool stays 100% contiguous without ever persisting `listen_url`,
+        `room_name`, or `livekit_url`, clearing an un-acked ephemeral record on trial completion,
+        crash-restarting, or replaying `events.spool.jsonl` in offline delivery never leaves a
+        sequence hole.
+        """
+        if not self._sequenced:
+            raise OutboundSpoolError("outbound_spool_unsequenced", self._name)
+        with self._lock:
+            self._require_writable()
+            assert self._next_sequence is not None
+            assigned = self._next_sequence
+            sequenced_record = {**record, "sequence": assigned}
+            body = canonical_bytes(sequenced_record)
+            if b"\n" in body:
+                raise OutboundSpoolError(
+                    "outbound_spool_record_unframable",
+                    f"{self._name}: record contains a raw newline",
+                )
+            placeholder = self._build_ephemeral_placeholder(record, assigned)
+            placeholder_body = canonical_bytes(placeholder)
+            if b"\n" in placeholder_body:
+                raise OutboundSpoolError(
+                    "outbound_spool_record_unframable",
+                    f"{self._name}: placeholder record contains a raw newline",
+                )
+            existed_before = self._path.exists()
+            size_before = self._path.stat().st_size if existed_before else 0
+            try:
+                with self._path.open("ab") as stream:
+                    stream.write(placeholder_body)
+                    stream.write(b"\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if not existed_before or not self._dir_synced:
+                    self._fsync_dir()
+                    self._dir_synced = True
+            except BaseException:
+                self._rollback_partial_append(size_before)
+                raise
+            self._offset_by_sequence[assigned] = size_before
+            spooled = SpooledRecord(sequence=assigned, body=body)
+            self._ephemeral_records[assigned] = spooled
+            self._next_sequence = assigned + 1
+            return spooled
+
     def append(self, record: dict[str, Any]) -> SpooledRecord:
+        if self._sequenced and record.get("type") == OutboundEventType.CALL_MONITOR.value:
+            return self.append_ephemeral(record)
         with self._lock:
             self._require_writable()
             if self._sequenced:
@@ -1633,6 +2308,8 @@ class OutboundSpool:
                 os.fsync(stream.fileno())
             os.replace(temporary, self._watermark_path)
             self._fsync_dir()
+            for seq in [key for key in self._ephemeral_records if key <= sequence]:
+                del self._ephemeral_records[seq]
 
     def pending_since_watermark(self) -> list[SpooledRecord]:
         """Convenience for "the guest advances its spool cursor through the watermark": every
@@ -1651,30 +2328,64 @@ class OutboundSpool:
         with self._lock:
             if watermark + 1 == self._next_sequence:
                 return []
+            ephemeral = [
+                record
+                for seq, record in sorted(self._ephemeral_records.items())
+                if seq > watermark
+            ]
             offset = self._offset_by_sequence.get(watermark + 1)
         if offset is None:
-            return self.records_after(watermark)
-        with self._lock:
-            if not self._path.exists():
-                return []
-            size = self._path.stat().st_size
-        if offset >= size:
-            return []
-        with self._path.open("rb") as stream:
-            stream.seek(offset)
-            data = stream.read(size - offset)
-        parsed, _valid_length, corruption_offset = _iter_complete_records(data)
-        if (
-            corruption_offset is not None
-        ):  # N8: absolute offset -- `data` starts at `offset`
-            self._report_corruption(offset + corruption_offset)
-        return [
-            SpooledRecord(
-                sequence=decoded.get("sequence") if isinstance(decoded, dict) else None,
-                body=line,
-            )
-            for _offset, line, decoded in parsed
-        ]
+            disk_records = self.records_after(watermark)
+        else:
+            with self._lock:
+                if not self._path.exists():
+                    disk_records = []
+                else:
+                    size = self._path.stat().st_size
+                    if offset >= size:
+                        disk_records = []
+                    else:
+                        with self._path.open("rb") as stream:
+                            stream.seek(offset)
+                            data = stream.read(size - offset)
+                        parsed, _valid_length, corruption_offset = _iter_complete_records(data)
+                        if (
+                            corruption_offset is not None
+                        ):  # N8: absolute offset -- `data` starts at `offset`
+                            self._report_corruption(offset + corruption_offset)
+                        disk_records = [
+                            SpooledRecord(
+                                sequence=(
+                                    decoded.get("sequence")
+                                    if isinstance(decoded, dict)
+                                    else None
+                                ),
+                                body=line,
+                            )
+                            for _offset, line, decoded in parsed
+                        ]
+        if not ephemeral:
+            return disk_records
+        ephemeral_by_seq = {
+            record.sequence: record
+            for record in ephemeral
+            if record.sequence is not None
+        }
+        merged: list[SpooledRecord] = []
+        seen_sequences: set[int] = set()
+        for record in disk_records:
+            if record.sequence is not None and record.sequence in ephemeral_by_seq:
+                merged.append(ephemeral_by_seq[record.sequence])
+                seen_sequences.add(record.sequence)
+            else:
+                merged.append(record)
+                if record.sequence is not None:
+                    seen_sequences.add(record.sequence)
+        for record in ephemeral:
+            if record.sequence is None or record.sequence not in seen_sequences:
+                merged.append(record)
+        merged.sort(key=lambda record: record.sequence or 0)
+        return merged
 
     def _rewrite_retaining(self, keep: Callable[[Any], bool]) -> None:
         """Shared by `compact_through` and `drop_many`: rewrites the log keeping only records
@@ -1755,6 +2466,9 @@ class OutboundSpool:
         if not self._sequenced:
             raise OutboundSpoolError("outbound_spool_unsequenced", self._name)
         effective = min(sequence, self.watermark())
+        with self._lock:
+            for seq in [key for key in self._ephemeral_records if key <= effective]:
+                del self._ephemeral_records[seq]
         self._rewrite_retaining(
             lambda decoded: (
                 not (
@@ -1792,6 +2506,10 @@ class OutboundSpool:
         sequence_set = set(sequences)
         if not sequence_set:
             return
+        with self._lock:
+            self._require_writable()
+            for seq in sequence_set:
+                self._ephemeral_records.pop(seq, None)
         self._rewrite_retaining(
             lambda decoded: (
                 not (
@@ -2227,6 +2945,7 @@ def _perform_with_retry(
     rng: Callable[[], float] = random.random,
     deadline: float | None = None,
     now: Callable[[], float] = time.monotonic,
+    cancel_event: Event | None = None,
 ) -> tuple[TransportResponse | None, ChannelError | None]:
     """The one retry/backoff engine all three channel clients drive their single HTTP call through.
     `perform(attempt)` makes ONE attempt (1-based); this loops it, classifies each outcome via
@@ -2264,6 +2983,13 @@ def _perform_with_retry(
     not_found_attempts = 0
     while True:
         attempt += 1
+        if cancel_event is not None and cancel_event.is_set():
+            return None, ChannelError(
+                ChannelOutcome.RETRYABLE,
+                FailureDomain.CONNECTIVITY,
+                "cancelled",
+                "operation cancelled before attempt",
+            )
         if deadline is not None and now() >= deadline:
             return None, ChannelError(
                 ChannelOutcome.RETRYABLE,
@@ -2296,6 +3022,8 @@ def _perform_with_retry(
             return response, error
         if attempt >= retry_policy.max_attempts:
             return response, error
+        if cancel_event is not None and cancel_event.is_set():
+            return response, error
         delay = error.retry_after_seconds
         if delay is not None:
             delay = min(
@@ -2313,7 +3041,13 @@ def _perform_with_retry(
             if remaining <= 0:
                 return response, error
             delay = min(delay, remaining)
-        sleep(delay)
+        if cancel_event is not None and sleep is time.sleep:
+            if cancel_event.wait(timeout=delay):
+                return response, error
+        else:
+            sleep(delay)
+            if cancel_event is not None and cancel_event.is_set():
+                return response, error
 
 
 # =================================================================================================
@@ -2365,6 +3099,49 @@ def _encode_events_batch(records: list[SpooledRecord]) -> bytes:
     )
 
 
+def _is_call_monitor_record(record: SpooledRecord) -> bool:
+    try:
+        decoded = record.decode()
+    except ValueError:
+        return False
+    return (
+        isinstance(decoded, dict)
+        and decoded.get("type") == OutboundEventType.CALL_MONITOR.value
+    )
+
+
+def _extract_call_monitor_urls(records: Collection[SpooledRecord]) -> tuple[str, ...]:
+    extracted: list[str] = []
+    for record in records:
+        _, record_secrets = sanitize_rejected_event_record(record.body)
+        for secret in record_secrets:
+            if secret not in extracted:
+                extracted.append(secret)
+    return tuple(extracted)
+
+
+def _scrub_capability_urls(value: str, secrets: tuple[str, ...]) -> str:
+    cleaned = value
+    for secret in secrets:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _scrub_channel_error(
+    error: ChannelError, secrets: tuple[str, ...]
+) -> ChannelError:
+    if not secrets:
+        return error
+    return ChannelError(
+        outcome=error.outcome,
+        domain=error.domain,
+        code=_scrub_capability_urls(error.code, secrets),
+        message=_scrub_capability_urls(error.message, secrets),
+        retry_after_seconds=error.retry_after_seconds,
+        status_code=error.status_code,
+    )
+
+
 class EventsClient:
     """Delivers `OutboundSpool`-backed Channel 1 events to `endpoints.events`. One `flush()` call
     sends one batch (<= `EVENTS_MAX_BATCH` events, <= `EVENTS_MAX_BATCH_BYTES`) of everything
@@ -2398,6 +3175,7 @@ class EventsClient:
         retry_policy: RetryPolicy | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,
+        now: Callable[[], float] = time.monotonic,
         batch_size: int = EVENTS_MAX_BATCH,
         channel_state: ChannelState | None = None,
     ) -> None:
@@ -2407,6 +3185,7 @@ class EventsClient:
         self._retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep
         self._rng = rng
+        self._now = now
         self._batch_size = max(1, min(batch_size, EVENTS_MAX_BATCH))
         self._channel_state = channel_state or ChannelState()
 
@@ -2425,7 +3204,22 @@ class EventsClient:
             total_bytes += len(record.body)
         return limited
 
-    def flush(self, *, deadline: float | None = None) -> EventsFlushResult:
+    @staticmethod
+    def _is_event_type_unknown_error(error: ChannelError) -> bool:
+        code = (error.code or "").strip().lower()
+        message = (error.message or "").strip().lower()
+        return (
+            code == "event_type_unknown"
+            or code.startswith(("event_type_unknown:", "event_type_unknown ", "event_type_unknown("))
+            or "event_type_unknown" in message
+        )
+
+    def flush(
+        self,
+        *,
+        deadline: float | None = None,
+        request_timeout_floor: float | None = None,
+    ) -> EventsFlushResult:
         self._channel_state.check()
         batch = self._cap_batch(self._spool.pending_since_watermark())
         if not batch:
@@ -2438,6 +3232,9 @@ class EventsClient:
 
         response: TransportResponse | None = None
         error: ChannelError | None = None
+        dropped_v14_records: list[SpooledRecord] = []
+        dropped_v14_rejected: list[dict[str, Any]] = []
+        batch_capability_urls = _extract_call_monitor_urls(batch)
         while True:
             body_bytes = _encode_events_batch(batch)
             headers = {
@@ -2446,11 +3243,20 @@ class EventsClient:
             }
 
             def perform(_attempt: int) -> TransportResponse:
+                request_kwargs: dict[str, Any] = {
+                    "headers": headers,
+                    "data": body_bytes,
+                }
+                if deadline is not None:
+                    remaining = deadline - self._now()
+                    timeout = max(0.001, remaining)
+                    if request_timeout_floor is not None:
+                        timeout = max(timeout, request_timeout_floor)
+                    request_kwargs["timeout"] = min(30.0, timeout)
                 return self._transport.request(
                     "POST",
                     self._capabilities.endpoints.events,
-                    headers=headers,
-                    data=body_bytes,
+                    **request_kwargs,
                 )
 
             try:
@@ -2459,11 +3265,21 @@ class EventsClient:
                     retry_policy=self._retry_policy,
                     sleep=self._sleep,
                     rng=self._rng,
+                    now=self._now,
                     deadline=deadline,
                 )
             except (HostedFencedError, HostedChannelFailedError) as exc:
-                self._channel_state.latch(exc)
-                raise
+                if isinstance(exc, HostedFencedError):
+                    self._spool.clear_ephemeral()
+                sanitized_exc = (
+                    type(exc)(_scrub_channel_error(exc.error, batch_capability_urls))
+                    if batch_capability_urls
+                    else exc
+                )
+                self._channel_state.latch(sanitized_exc)
+                if sanitized_exc is exc:
+                    raise
+                raise sanitized_exc from None
             # N7: a 413 on the events channel -- reactively halve the batch and try again rather
             # than returning a permanent, non-progressing error for the whole thing. Stops once a
             # single event alone still 413s (defensive; should not happen under EVENT_PAYLOAD_MAX_BYTES).
@@ -2476,11 +3292,92 @@ class EventsClient:
                 )
                 batch = batch[: len(batch) // 2]
                 continue
+            # Older platforms that validate a whole batch with a strict v1.3 schema return
+            # HTTP 400/422 whenever a v1.4 live-view event is present. Drop only the best-effort
+            # v1.4 records from the batch/spool so critical legacy events (e.g. `terminal`) are
+            # never stranded behind an unsupported v1.4 event.
+            if (
+                error is not None
+                and error.outcome is ChannelOutcome.PERMANENT_ITEM
+                and error.status_code in (400, 422)
+                and self._is_event_type_unknown_error(error)
+            ):
+                v14_records: list[SpooledRecord] = []
+                remaining_records: list[SpooledRecord] = []
+                for record in batch:
+                    decoded_type: Any = None
+                    decoded_event_id: Any = None
+                    try:
+                        decoded = record.decode()
+                        if isinstance(decoded, dict):
+                            decoded_type = decoded.get("type")
+                            decoded_event_id = decoded.get("event_id")
+                    except ValueError:
+                        pass
+                    if decoded_type in _BEST_EFFORT_V14_TYPE_VALUES:
+                        v14_records.append(record)
+                        dropped_v14_rejected.append(
+                            {
+                                "event_id": decoded_event_id if isinstance(decoded_event_id, str) else "",
+                                "sequence": record.sequence,
+                                "code": _scrub_capability_urls(
+                                    error.code, batch_capability_urls
+                                ),
+                                "message": _scrub_capability_urls(
+                                    error.message, batch_capability_urls
+                                ),
+                            }
+                        )
+                    else:
+                        remaining_records.append(record)
+                if v14_records:
+                    v14_sequences = {
+                        record.sequence
+                        for record in v14_records
+                        if record.sequence is not None
+                    }
+                    if v14_sequences and not self._spool.is_corrupt:
+                        self._spool.drop_many(v14_sequences)
+                    dropped_v14_records.extend(v14_records)
+                    logger.warning(
+                        "events flush: HTTP %s (%s) on batch with unsupported best-effort "
+                        "event(s) %s -- dropping those records and retrying %d remaining",
+                        error.status_code,
+                        _scrub_capability_urls(error.code, batch_capability_urls),
+                        [record.sequence for record in v14_records],
+                        len(remaining_records),
+                    )
+                    if remaining_records:
+                        batch = remaining_records
+                        continue
+                    target_watermark = self._spool.watermark()
+                    all_dropped_v14_sequences = {
+                        record.sequence
+                        for record in dropped_v14_records
+                        if record.sequence is not None
+                    }
+                    while (target_watermark + 1) in all_dropped_v14_sequences:
+                        target_watermark += 1
+                    if target_watermark > self._spool.watermark():
+                        self._spool.advance_watermark(target_watermark)
+                    return EventsFlushResult(
+                        delivered_count=0,
+                        acked_through_sequence=self._spool.watermark(),
+                        rejected=dropped_v14_rejected,
+                        error=None,
+                        dropped_records=dropped_v14_records,
+                    )
             break
 
         if error is not None or response is None:
+            if error is not None and batch_capability_urls:
+                error = _scrub_channel_error(error, batch_capability_urls)
             return EventsFlushResult(
-                delivered_count=0, acked_through_sequence=None, rejected=[], error=error
+                delivered_count=0,
+                acked_through_sequence=None,
+                rejected=dropped_v14_rejected,
+                error=error,
+                dropped_records=dropped_v14_records,
             )
 
         # N2/N3: the ack body is untrusted platform input, defensively parsed -- a wrong type or a
@@ -2521,9 +3418,10 @@ class EventsClient:
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=self._spool.watermark(),
-                rejected=[],
+                rejected=dropped_v14_rejected,
                 error=None,
                 ack_missing=True,
+                dropped_records=dropped_v14_records,
             )
 
         # N1: filter rejected[] to sequences the guest ACTUALLY sent in this batch, before doing
@@ -2542,7 +3440,17 @@ class EventsClient:
                 and not isinstance(sequence, bool)
                 and sequence in batch_sequences
             ):
-                valid_rejected.append(entry)
+                if batch_capability_urls:
+                    sanitized_entry = dict(entry)
+                    for field_name in ("code", "message"):
+                        field_value = sanitized_entry.get(field_name)
+                        if isinstance(field_value, str):
+                            sanitized_entry[field_name] = _scrub_capability_urls(
+                                field_value, batch_capability_urls
+                            )
+                    valid_rejected.append(sanitized_entry)
+                else:
+                    valid_rejected.append(entry)
             else:
                 logger.warning(
                     "events flush: rejected entry names sequence=%r, which was not sent in this "
@@ -2578,11 +3486,34 @@ class EventsClient:
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=self._spool.watermark(),
-                rejected=[],
+                rejected=dropped_v14_rejected,
                 error=None,
                 ack_out_of_range=True,
-                dropped_records=dropped_records,
+                dropped_records=[*dropped_v14_records, *dropped_records],
             )
+
+        acked_sensitive_sequences = {
+            record.sequence
+            for record in batch
+            if record.sequence is not None
+            and record.sequence <= acked_through
+            and record.sequence not in rejected_sequences
+            and _is_call_monitor_record(record)
+        }
+        if acked_sensitive_sequences and not self._spool.is_corrupt:
+            self._spool.drop_many(acked_sensitive_sequences)
+
+        final_acked = acked_through
+        if dropped_v14_records:
+            dropped_v14_sequences = {
+                record.sequence
+                for record in dropped_v14_records
+                if record.sequence is not None
+            }
+            while (final_acked + 1) in dropped_v14_sequences:
+                final_acked += 1
+            if final_acked > acked_through:
+                self._spool.advance_watermark(final_acked)
 
         delivered_count = sum(
             1
@@ -2593,10 +3524,10 @@ class EventsClient:
         )
         return EventsFlushResult(
             delivered_count=delivered_count,
-            acked_through_sequence=acked_through,
-            rejected=valid_rejected,
+            acked_through_sequence=final_acked,
+            rejected=[*dropped_v14_rejected, *valid_rejected],
             error=None,
-            dropped_records=dropped_records,
+            dropped_records=[*dropped_v14_records, *dropped_records],
         )
 
 
@@ -3350,6 +4281,7 @@ class ArtifactsClient:
         retry_policy: RetryPolicy | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,
+        now: Callable[[], float] = time.monotonic,
         chunk_threshold_bytes: int = ARTIFACT_CHUNKED_UPLOAD_THRESHOLD_BYTES,
         chunk_size_bytes: int = 8 * 1024 * 1024,
         channel_state: ChannelState | None = None,
@@ -3359,6 +4291,7 @@ class ArtifactsClient:
         self._retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep
         self._rng = rng
+        self._now = now
         self._chunk_threshold_bytes = chunk_threshold_bytes
         self._chunk_size_bytes = chunk_size_bytes
         self._channel_state = channel_state or ChannelState()
@@ -3373,6 +4306,7 @@ class ArtifactsClient:
         scenario_key: str | None = None,
         content_type: str | None = None,
         deadline: float | None = None,
+        cancel_event: Event | None = None,
     ) -> ArtifactUploadResult:
         self._channel_state.check()
         if self._budget_exhausted and not is_reserved_artifact_kind(kind):
@@ -3423,20 +4357,35 @@ class ArtifactsClient:
                 if size > self._chunk_threshold_bytes
                 else data
             )
-            return self._transport.request("PUT", url, headers=headers, data=body)
+            request_kwargs: dict[str, Any] = {"headers": headers, "data": body}
+            if deadline is not None:
+                remaining = deadline - self._now()
+                request_kwargs["timeout"] = min(30.0, max(0.001, remaining))
+            return self._transport.request("PUT", url, **request_kwargs)
 
         response: TransportResponse | None = None
         error: ChannelError | None = None
         for outer_attempt in range(
             2
         ):  # "re-upload once" on a platform-confirmed digest mismatch
+            if cancel_event is not None and cancel_event.is_set():
+                if error is None:
+                    error = ChannelError(
+                        ChannelOutcome.RETRYABLE,
+                        FailureDomain.CONNECTIVITY,
+                        "cancelled",
+                        "operation cancelled before attempt",
+                    )
+                break
             try:
                 response, error = _perform_with_retry(
                     perform,
                     retry_policy=self._retry_policy,
                     sleep=self._sleep,
                     rng=self._rng,
+                    now=self._now,
                     deadline=deadline,
+                    cancel_event=cancel_event,
                 )
             except (HostedFencedError, HostedChannelFailedError) as exc:
                 self._channel_state.latch(exc)
@@ -3482,6 +4431,7 @@ class ArtifactsClient:
                 retry_policy=self._retry_policy,
                 sleep=self._sleep,
                 rng=self._rng,
+                now=self._now,
                 deadline=deadline,
             )
         except (HostedFencedError, HostedChannelFailedError) as exc:
@@ -3505,13 +4455,23 @@ __all__ = [
     "ARTIFACT_CHUNKED_UPLOAD_THRESHOLD_BYTES",
     "CAPABILITIES_PATH",
     "CAPABILITIES_SCHEMA_VERSION",
+    "DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS",
+    "LIVE_FLUSH_HTTP_TIMEOUT_FLOOR_SECONDS",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "EVENTS_MAX_BATCH",
     "EVENTS_MAX_BATCH_BYTES",
     "EVENT_PAYLOAD_MAX_BYTES",
     "EVENT_SCHEMA_VERSION",
     "FLUSH_WINDOW_SECONDS",
+    "HEARTBEAT_MAX_ACTIVE_ITEMS",
+    "BEST_EFFORT_V14_EVENT_TYPES",
+    "IMMEDIATE_FLUSH_EVENT_TYPES",
     "MANIFEST_SCHEMA_VERSION",
     "RESULT_SCHEMA_VERSION",
+    "SCENARIO_TURN_MAX_TOOL_CALLS",
+    "SCENARIO_TURN_PARTICIPANT_MAX_CHARS",
+    "SCENARIO_TURN_TEXT_MAX_CHARS",
+    "SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS",
     "ArtifactBudgetTracker",
     "ArtifactKind",
     "ArtifactManifestDraft",
@@ -3555,7 +4515,18 @@ __all__ = [
     "ScenarioRetriedPayload",
     "ScenarioStartedPayload",
     "CallConnectedPayload",
+    "CallMonitorPayload",
+    "CallMonitorProvider",
+    "HeartbeatPayload",
+    "ProviderPausedPayload",
+    "ProviderResumedPayload",
+    "ScenarioGradingPayload",
     "ScenarioStatus",
+    "ScenarioTurnHandoff",
+    "ScenarioTurnPayload",
+    "ScenarioTurnRole",
+    "ScenarioTurnToolCall",
+    "ScenarioTurnToolCallStatus",
     "SpooledRecord",
     "StageChangedPayload",
     "SubGoalResult",
@@ -3582,7 +4553,12 @@ __all__ = [
     "load_capabilities",
     "priority_class",
     "redact_outbound_text",
+    "sanitize_rejected_event_record",
+    "enforce_event_payload_cap",
     "sha256_digest",
+    "truncate_heartbeat_payload",
     "truncate_log_message",
+    "truncate_scenario_turn_payload",
+    "truncate_text",
     "whole_object_digest",
 ]

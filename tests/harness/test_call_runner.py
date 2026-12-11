@@ -5154,6 +5154,50 @@ def test_a_call_the_voice_worker_places_reaches_the_hook_under_its_scenario(tmp_
     assert told == [("k1", "call-1")]
 
 
+def test_a_call_monitor_from_the_voice_worker_reaches_the_hook_under_its_scenario(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    seen: list[tuple[str, ...]] = []
+    listen_url = "wss://phone-call-websocket.vapi.ai/call-1/listen"
+
+    async def call_connected(scenario_key: str, provider_call_id: str) -> None:
+        seen.append(("call_connected", scenario_key, provider_call_id))
+
+    async def call_monitor(
+        scenario_key: str, provider: str, url: str, expires_at: str | None
+    ) -> None:
+        seen.append(("call_monitor", scenario_key, provider, url, str(expires_at)))
+
+    async def worker(module, payload, *, serve=None, **_kwargs):
+        assert await asyncio.to_thread(serve, {"op": "call_connected", "provider_call_id": "call-1"}) == {}
+        assert (
+            await asyncio.to_thread(
+                serve,
+                {
+                    "op": "call_monitor",
+                    "provider": "vapi",
+                    "listen_url": listen_url,
+                    "expires_at": None,
+                },
+            )
+            == {}
+        )
+        return _report().model_dump(mode="json")
+
+    monkeypatch.setattr(cr, "run_json_worker", worker)
+    runner = cr.CallRunnerImpl(
+        FakeAdapter(),
+        replace(context, call_connected=call_connected, call_monitor=call_monitor),
+    )
+    _run(runner, _FakeScenario("k1"), _runtime(metadata={"livekit_agent_name": "agent-w0"}))
+    assert seen == [
+        ("call_connected", "k1", "call-1"),
+        ("call_monitor", "k1", "vapi", listen_url, "None"),
+    ]
+
+
 def test_a_worker_s_door_row_and_its_span_are_one_call(monkeypatch) -> None:
     """The door names the worker by its contract id, the framework's span by its name: one call, never two."""
     from fi.alk.harness.world.runtime import Call as WorldCall

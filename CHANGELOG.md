@@ -4,6 +4,22 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hosted outbound event reporting now implements vocabulary v1.4 (up from v1.3), adding six best-effort live-view
+  event types (`heartbeat`, `scenario_turn`, `scenario_grading`, `provider_paused`, `provider_resumed`, and
+  `call_monitor`), decoupled 5 s heartbeats and <= 2 s periodic event flushes (with a 10 s live HTTP request
+  timeout floor and single-in-flight tick skipping), and `call_connected` emission across `phone` and `livekit`
+  call paths in addition to Vapi and Retell web calls. `call_monitor` supports both Vapi (`provider="vapi"`,
+  `listen_url`, injecting `monitorPlan.listenEnabled` only when the hosted `CALL_MONITOR` callback is active) and
+  universal LiveKit room listen-in (`provider="livekit"`, `room_name`, `livekit_url`). Provider `429`/`503`
+  throttling now honours `Retry-After` by pausing queued calls and records unrecoverable throttling under the new
+  unbilled `provider_rate_limited` failure code (`connectivity` domain). Against older (v1.3 / pre-G2) platforms
+  that reject unknown v1.4 events via explicit `event_type_unknown` responses, `EventsClient` drops only the
+  unsupported v1.4 records, `OutboundAdapter` logs once per unknown type without uploading `log` artifacts and
+  suppresses further emission of that type for the attempt, and v1.3 events, terminal delivery, and result receipts
+  complete normally. Live `call_monitor` payloads stay strictly in memory while writing URL-free durable
+  `heartbeat` placeholders to `events.spool.jsonl` so offline replay and trial completion never create sequence
+  holes, and capability URLs are stripped from logs and rejected-event diagnostic artifacts (see
+  `docs/reference/hosted-outbound-channels.md`).
 - RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
   `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
   - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,
@@ -131,7 +147,6 @@ All notable release changes for Agent Learning Kit are tracked here.
   are left out of the saved contract. A contract names at most 100 workers and 100 prompt parts, and a worker's
   `instructions` hold at most 64 KiB. The authored agent definition (`fi.alk.providers.agent`) now emits ordered
   `behaviour` units per worker with its tools, transitions and unwrapped Python or YAML prompt text.
-
 - Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
   now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
   agent candidates, drop client-only helpers inside side folders when the same project has a candidate

@@ -162,9 +162,10 @@ def _find_sync_function(tree: ast.AST, name: str) -> ast.FunctionDef:
 
 
 def test_engine_safe_provider_error_details_falls_back_to_status_code() -> None:
-    """retell-sdk's APIStatusError exposes status_code, not status, so
-    without this fallback a Retell start-failure outcome's details never
-    carry an http_status. AST-checked (not imported + called) because
+    """retell-sdk's APIStatusError exposes status_code (and HTTP client
+    exceptions expose response.status_code), not status, so without these
+    fallbacks a provider start-failure outcome's details never carry an
+    http_status. AST-checked (not imported + called) because
     engines/livekit.py requires the livekit optional dependency, which this
     environment does not have."""
     tree = ast.parse(_ENGINE_PATH.read_text())
@@ -185,7 +186,9 @@ def test_engine_safe_provider_error_details_falls_back_to_status_code() -> None:
     # expression rather than hand-writing the expected quote style.
     expected_source = ast.unparse(
         ast.parse(
-            'getattr(exc, "status", None) or getattr(exc, "status_code", None)',
+            'getattr(exc, "status", None) '
+            'or getattr(exc, "status_code", None) '
+            'or getattr(response, "status_code", None)',
             mode="eval",
         ).body
     )

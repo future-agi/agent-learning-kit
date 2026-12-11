@@ -1697,6 +1697,36 @@ def test_voice_call_runner_preserves_unrelated_failure_and_clears_blocked_betwee
         assert str(confirmed.value) == egress_blocked_message(
             ["html.duckduckgo.com"], stage=HarnessStage.RUNNING
         )
+
+        # 4. Retryable provider rate limit (429) wins over egress analysis so the scheduler pauses
+        #    and retries cleanly instead of turning a transient 429 into egress_blocked.
+        from fi.alk.harness.hosted_scheduler import ProviderRateLimitedError
+
+        async def place_rate_limited(_spec):
+            proxy.refuse("html.duckduckgo.com", "CONNECT")
+            report = _failed_report(
+                "vapi_rate_limited",
+                "MaxRetryError: HTTP 429 Too Many Requests from api.vapi.ai",
+            )
+            failure = report.test_cases[0].failure
+            assert failure is not None
+            failure.retryable = True
+            failure.details = {
+                "provider": "vapi",
+                "http_status": 429,
+                "retry_after_s": 5,
+            }
+            return report
+
+        runner_rate_limited = call_runner.CallRunnerImpl(
+            FakeAdapter(), context, place_call=place_rate_limited
+        )
+        with pytest.raises(ProviderRateLimitedError) as rate_limited_exc:
+            asyncio.run(runner_rate_limited.run(scenario, runtime))
+
+        assert rate_limited_exc.value.provider == "vapi"
+        assert rate_limited_exc.value.status_code == 429
+        assert rate_limited_exc.value.retry_after_s == 5
     finally:
         proxy.close()
 
@@ -1717,6 +1747,9 @@ def test_hosted_scheduler_emits_non_retryable_agent_receipt_for_egress_blocked()
 
         async def mark_unhealthy(self, *_args, **_kwargs):
             return None
+
+        def mark_fenced(self, exc: BaseException) -> None:
+            self.fenced = exc
 
     class FakeWorldFactory:
         async def create(self, _runtime, **_kwargs):
@@ -1824,6 +1857,9 @@ def test_hosted_scheduler_retries_unrelated_failure_with_egress_note() -> None:
 
         async def mark_unhealthy(self, *_args, **_kwargs):
             return None
+
+        def mark_fenced(self, exc: BaseException) -> None:
+            self.fenced = exc
 
     class FakeWorldFactory:
         async def create(self, _runtime, **_kwargs):
@@ -1953,6 +1989,15 @@ def test_hosted_entrypoint_confirms_proxy_block_notes_text_only_and_preserves_un
             def configure_artifacts(self, *_args):
                 return None
 
+            def set_queued_scenarios(self, *_args):
+                return None
+
+            def set_planned_scenario_count(self, *_args):
+                return None
+
+            def start_background_loops(self):
+                return None
+
             def set_certification_metadata(self, *_args):
                 return None
 
@@ -1982,6 +2027,9 @@ def test_hosted_entrypoint_confirms_proxy_block_notes_text_only_and_preserves_un
 
             def deadline(self):
                 return 0.0
+
+            async def stop_background_loops(self, **_kwargs):
+                return None
 
             async def drain(self, **_kwargs):
                 return False
