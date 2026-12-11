@@ -334,7 +334,11 @@ def provision_tools(
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
         )
-        + worker_subjects_note(contract),
+        + worker_subjects_note(contract)
+        + (
+            " `suite_wide`: set true for basic checks that apply to every scenario in the suite; "
+            "every scenario attaches them automatically and they stay in the catalogue."
+        ),
         schema(
             {
                 "name": str,
@@ -346,6 +350,7 @@ def provision_tools(
                 "subject": str,
                 "actor": str,
                 "covers_rules": list,
+                "suite_wide": bool,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -369,7 +374,9 @@ def provision_tools(
         if problems:
             return _err(f"{one.name} not added:\n  - " + "\n  - ".join(problems))
         if one.covers_rules:
-            normalized_rules, rules_err = normalize_covers_rules(contract, one.covers_rules)
+            normalized_rules, rules_err = normalize_covers_rules(
+                contract, one.covers_rules
+            )
             if rules_err:
                 return _err(rules_err)
             one.covers_rules = normalized_rules

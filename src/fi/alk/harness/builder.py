@@ -1259,6 +1259,11 @@ def open_builder(
     spec = SessionSpec(
         system_prompt=(
             load_skill(skill)
+            + (
+                f"\n\n{load_skill('write-scenarios', preamble=False)}"
+                if skill != "write-scenarios"
+                else ""
+            )
             + "\n\n## What you know\n\nLoad any of these with `read_skill` before you answer a "
             "question it covers or do work it governs. Answer internals from them, never from "
             "general knowledge.\n\n"

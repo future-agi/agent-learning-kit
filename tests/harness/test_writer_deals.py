@@ -68,6 +68,7 @@ def _kept_as_given(
         instruction="i",
         coverage=args.get("coverage") or {},
         persona=args.get("persona"),
+        sub_goals=list(args.get("sub_goals") or []),
     )
     kept[:] = [other for other in kept if other.name != one.name] + [one]
     return {"content": [{"type": "text", "text": f"{one.name} kept"}]}
@@ -2517,3 +2518,89 @@ def test_builder_main_session_refuses_dealt_submit_while_writer_allows_it(
 
     writer_reply = asyncio.run(writer_tools["submit_scenario"](case))
     assert not writer_reply.get("is_error"), _text(writer_reply)
+
+
+def test_suite_wide_sub_goal_attaches_to_every_scenario_and_survives_save_and_rebuild(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import nudge
+    from fi.alk.harness.catalogue import load_catalogue, unused_sub_goals
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    contract = _seeded_environment(tmp_path, ["ORD-101"])
+    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=1, can_grow=True)
+    handlers = {one.name: one.handler for one in server.tools}
+
+    added = asyncio.run(
+        handlers["add_sub_goal"](
+            {
+                "name": "basic_disclosure",
+                "what": "Disclose required policy on every call",
+                "judged": (
+                    "Applies when: a call is handled.\n"
+                    "Pass when: the agent discloses the policy.\n"
+                    "Fail when: the agent omits the disclosure.\n"
+                    "If it does not arise: Not applicable."
+                ),
+                "verifier": "llm",
+                "reference": "contract policy",
+                "observed": "calls made",
+                "comparison": "disclosed",
+                "scope": "every call",
+                "applicability": "always",
+                "suite_wide": True,
+            }
+        )
+    )
+    assert not added.get("is_error"), _text(added)
+    cat = load_catalogue(tmp_path)
+    assert cat.named("basic_disclosure") is not None
+    assert cat.named("basic_disclosure").suite_wide is True
+    assert "basic_disclosure" not in unused_sub_goals(cat, [])
+
+    assert not asyncio.run(handlers["aim_for"]({"count": 1, "axes": _grid()})).get(
+        "is_error"
+    )
+    assert not asyncio.run(handlers["suite_progress"]({})).get("is_error")
+    reply = asyncio.run(
+        handlers["submit_scenario"](_case("with_basic", ("t1", "hurried"), "d1"))
+    )
+    assert not reply.get("is_error"), _text(reply)
+    assert "basic_disclosure" in kept[0].sub_goals
+
+    saved = asyncio.run(handlers["save_scenarios"]({}))
+    assert not saved.get("is_error"), _text(saved)
+    assert load_catalogue(tmp_path).named("basic_disclosure") is not None
+    assert "basic_disclosure" in load_scenarios(tmp_path)[0].sub_goals
+
+    retire_refusal = nudge.retire_sub_goal(
+        tmp_path,
+        "basic_disclosure",
+        "unused",
+        stage=nudge.SUITE,
+        catalogue=load_catalogue(tmp_path),
+        kept=kept,
+    )
+    assert "still defines basic_disclosure" in retire_refusal
+    assert "basic_disclosure" in load_scenarios(tmp_path)[0].sub_goals
+
+
+def test_hosted_builder_inlines_write_scenarios_skill(tmp_path):
+    from fi.alk.harness.builder import open_builder
+
+    contract = _seeded_environment(tmp_path, ["ORD-101"])
+    stage = open_builder(contract, out=tmp_path, source_root=None)
+    assert "## How grading works" in stage.spec.system_prompt
+    assert "suite_wide: true" in stage.spec.system_prompt
+    assert "Two is the working number" not in stage.spec.system_prompt
+
+
+def test_skill_guidance_drops_two_is_the_working_number_and_names_suite_wide():
+    from fi.alk.harness.scenarios import load_skill
+
+    write_skill = load_skill("write-scenarios")
+    env_skill = load_skill("build-environment")
+    assert "Two is the working number" not in write_skill
+    assert "suite_wide" in write_skill
+    assert "suite_wide: true" in env_skill

@@ -25,6 +25,7 @@ from .json_file import write_json_atomic
 
 CATALOGUE = "sub_goals.json"
 
+
 class SubGoal(BaseModel):
     """One named thing the agent can be checked on, shared across every scenario that needs it.
 
@@ -60,18 +61,26 @@ class SubGoal(BaseModel):
     subject: str = "task"
     # Contract hard-constraint rules (by `rule_id` or exact text) this sub-goal explicitly grades.
     covers_rules: list[str] = Field(default_factory=list)
+    # True when this basic check applies to every scenario in the suite and stays in the catalogue.
+    suite_wide: bool = False
 
     @field_validator("subject")
     @classmethod
     def _known_subject(cls, value: str) -> str:
         value = (value or "task").strip()
-        if value != "task" and not (value.startswith("worker:") and value[len("worker:") :].strip()):
+        if value != "task" and not (
+            value.startswith("worker:") and value[len("worker:") :].strip()
+        ):
             raise ValueError("subject is task or worker:<id>")
         return value
 
     @property
     def worker(self) -> str:
-        return self.subject[len("worker:") :].strip() if self.subject.startswith("worker:") else ""
+        return (
+            self.subject[len("worker:") :].strip()
+            if self.subject.startswith("worker:")
+            else ""
+        )
 
     @property
     def both(self) -> bool:
@@ -85,7 +94,9 @@ class SubGoal(BaseModel):
             ("Scope", self.scope),
             ("Applicability", self.applicability),
         )
-        return "\n".join(f"{label}: {text.strip()}" for label, text in parts if text.strip())
+        return "\n".join(
+            f"{label}: {text.strip()}" for label, text in parts if text.strip()
+        )
 
     def deterministic(self) -> bool:
         return bool(self.check.strip())
@@ -198,7 +209,14 @@ def without_delivery_overlay(sub_goal: SubGoal) -> tuple[SubGoal, str]:
     )
 
 
-CONTRACT_FIELDS = ("reference", "observed", "verifier", "comparison", "scope", "applicability")
+CONTRACT_FIELDS = (
+    "reference",
+    "observed",
+    "verifier",
+    "comparison",
+    "scope",
+    "applicability",
+)
 CONTRACT_SCHEMA: dict[str, Any] = {
     **{field: str for field in CONTRACT_FIELDS},
     "verifier": {"type": "string", "enum": ["code", "llm", "both"]},
@@ -359,7 +377,9 @@ def settled_by(sub_goal: SubGoal) -> str:
         return given
     if sub_goal.check.strip():
         return "code"
-    if sub_goal.judged.strip() and (sub_goal.reference.strip() or sub_goal.observed.strip()):
+    if sub_goal.judged.strip() and (
+        sub_goal.reference.strip() or sub_goal.observed.strip()
+    ):
         return "llm"
     return ""
 
@@ -382,16 +402,26 @@ def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
         )
     verifier = sub_goal.verifier.strip().lower()
     if verifier not in ("", "code", "llm", "both"):
-        problems.append(f"{sub_goal.name}: verifier is code, llm or both, not {sub_goal.verifier!r}")
-    elif verifier == "both" and not (sub_goal.check.strip() and sub_goal.judged.strip()):
-        problems.append(f"{sub_goal.name}: verifier both needs a check and judged criteria")
+        problems.append(
+            f"{sub_goal.name}: verifier is code, llm or both, not {sub_goal.verifier!r}"
+        )
+    elif verifier == "both" and not (
+        sub_goal.check.strip() and sub_goal.judged.strip()
+    ):
+        problems.append(
+            f"{sub_goal.name}: verifier both needs a check and judged criteria"
+        )
     elif verifier == "code" and not sub_goal.check.strip():
         problems.append(f"{sub_goal.name}: verifier code needs a check")
     elif verifier == "llm" and not sub_goal.judged.strip():
         problems.append(f"{sub_goal.name}: verifier llm needs judged criteria")
     from .checks import takes_reference
 
-    if sub_goal.check.strip() and not sub_goal.reference.strip() and takes_reference(sub_goal.check):
+    if (
+        sub_goal.check.strip()
+        and not sub_goal.reference.strip()
+        and takes_reference(sub_goal.check)
+    ):
         problems.append(
             f"{sub_goal.name}: its check compares against the reference, so `reference` has to say "
             "where each value it compares comes from: what the caller said, their record, or the "
@@ -399,7 +429,9 @@ def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
             "agent's own choice; take it out of the check"
         )
     if sub_goal.output != "pass_fail":
-        problems.append(f"{sub_goal.name}: output {sub_goal.output!r}; only pass_fail is judged today")
+        problems.append(
+            f"{sub_goal.name}: output {sub_goal.output!r}; only pass_fail is judged today"
+        )
     if sub_goal.check.strip() and "def check(" not in sub_goal.check:
         problems.append(
             f"{sub_goal.name}: a check must define check(world, calls) and return a problem as "
@@ -456,6 +488,11 @@ def authored_sub_goal(
         subject=kept("subject", "task"),
         actor=kept("actor", ""),
         covers_rules=covers_rules,
+        suite_wide=(
+            bool(args.get("suite_wide"))
+            if "suite_wide" in args
+            else (bool(previous.suite_wide) if previous is not None else False)
+        ),
         **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
     )
     # Labelled by what runs: a check makes it code, criteria a judge, both makes it both.
@@ -568,7 +605,9 @@ def weak_check_advisory(sub_goal: SubGoal) -> str:
 
 
 _ACCURACY = re.compile(r"\baccura|\bcorrect(ly|ness)?\b", re.I)
-_UNRENDERABLE_AUDIO = re.compile(r"unintelligib|inaudib|garbl|cut off|cut-off|unclear audio", re.I)
+_UNRENDERABLE_AUDIO = re.compile(
+    r"unintelligib|inaudib|garbl|cut off|cut-off|unclear audio", re.I
+)
 
 
 def already_claimed(sub_goal: SubGoal, catalogue: "Catalogue") -> str:
@@ -589,29 +628,45 @@ def already_claimed(sub_goal: SubGoal, catalogue: "Catalogue") -> str:
     )
 
 
+def suite_wide_sub_goals(catalogue: "Catalogue") -> list[str]:
+    """Sub-goal names marked ``suite_wide`` that attach to every scenario in the suite."""
+    return [one.name for one in catalogue.sub_goals if one.suite_wide]
+
+
 def unused_sub_goals(catalogue: "Catalogue", scenarios: Sequence[Any]) -> list[str]:
     """Catalogue entries no kept scenario names: probes, drafts and superseded duplicates."""
-    named = {name for one in scenarios for name in (getattr(one, "sub_goals", None) or [])}
-    return [one.name for one in catalogue.sub_goals if one.name not in named]
+    named = {
+        name for one in scenarios for name in (getattr(one, "sub_goals", None) or [])
+    }
+    return [
+        one.name
+        for one in catalogue.sub_goals
+        if one.name not in named and not one.suite_wide
+    ]
 
 
 def sub_goal_covers_rule(sub_goal: SubGoal, rule: str) -> bool:
     """Whether `sub_goal` explicitly declares coverage for `rule` (by `rule_id` or text)."""
     from .contract import rule_id
 
-    covered = [str(one).strip() for one in getattr(sub_goal, "covers_rules", None) or [] if str(one).strip()]
+    covered = [
+        str(one).strip()
+        for one in getattr(sub_goal, "covers_rules", None) or []
+        if str(one).strip()
+    ]
     if not covered:
         return False
     rid = rule_id(rule)
     text = str(rule or "").strip()
     text_cf = text.casefold()
     return any(
-        one == rid or one == text or one.casefold() == text_cf
-        for one in covered
+        one == rid or one == text or one.casefold() == text_cf for one in covered
     )
 
 
-def normalize_covers_rules(contract: Any, refs: Sequence[str]) -> tuple[list[str], str | None]:
+def normalize_covers_rules(
+    contract: Any, refs: Sequence[str]
+) -> tuple[list[str], str | None]:
     """Validate and normalize `covers_rules` references against `contract.hard_constraints`."""
     from .contract import resolve_contract_rule, rule_id
 
@@ -620,7 +675,8 @@ def normalize_covers_rules(contract: Any, refs: Sequence[str]) -> tuple[list[str
         matched = resolve_contract_rule(contract, ref)
         if matched is None:
             available = "\n  - ".join(
-                f"{rule_id(r)}: {r}" for r in getattr(contract, "hard_constraints", None) or []
+                f"{rule_id(r)}: {r}"
+                for r in getattr(contract, "hard_constraints", None) or []
             )
             return (
                 [],
@@ -651,7 +707,11 @@ def judged_wording_advisory(sub_goal: SubGoal) -> str:
             "it depends on audio a synthesised caller never produces. Name what a caller can do: a "
             "vague or half-finished question the agent has to clarify"
         )
-    return f"{sub_goal.name}: " + "; and ".join(said) + ". Add it again reworded" if said else ""
+    return (
+        f"{sub_goal.name}: " + "; and ".join(said) + ". Add it again reworded"
+        if said
+        else ""
+    )
 
 
 def criteria_text(judged: str) -> str:
@@ -674,15 +734,23 @@ def _judged_problems(sub_goal: SubGoal) -> list[str]:
     judged = sub_goal.judged.strip()
     if not judged or (sub_goal.check.strip() and not sub_goal.both):
         return []
-    missing = [label for label in _CRITERIA_LABELS if not re.search(rf"(?im)^\s*{label}\s*:", judged)]
+    missing = [
+        label
+        for label in _CRITERIA_LABELS
+        if not re.search(rf"(?im)^\s*{label}\s*:", judged)
+    ]
     if missing:
         return [
             f"{sub_goal.name}: criteria need the labelled lines {', '.join(missing)}. "
             + CRITERIA_RULES.strip()
         ]
     unarisen = re.search(r"(?im)^\s*If it does not arise\s*:(.*)$", judged)
-    if unarisen and not re.search(r"\b(pass|fail|not applicable)", unarisen.group(1), re.IGNORECASE):
-        return [f"{sub_goal.name}: 'If it does not arise' must say Not applicable, Pass or Fail, and why"]
+    if unarisen and not re.search(
+        r"\b(pass|fail|not applicable)", unarisen.group(1), re.IGNORECASE
+    ):
+        return [
+            f"{sub_goal.name}: 'If it does not arise' must say Not applicable, Pass or Fail, and why"
+        ]
     return []
 
 
@@ -706,11 +774,23 @@ def catalogue_problems(
 
 def worker_subjects_note(contract: Any) -> str:
     """For a tool that writes sub-goals: guide on separate (`worker:<id>`) vs shared (`task`) workers."""
-    workers = [one for one in getattr(contract, "workers", None) or [] if str(getattr(one, "id", "")).strip()]
+    workers = [
+        one
+        for one in getattr(contract, "workers", None) or []
+        if str(getattr(one, "id", "")).strip()
+    ]
     if not workers:
         return ""
-    separate_ids = [str(one.id).strip() for one in workers if getattr(one, "binding", "shared") == "separate"]
-    shared_ids = [str(one.id).strip() for one in workers if getattr(one, "binding", "shared") != "separate"]
+    separate_ids = [
+        str(one.id).strip()
+        for one in workers
+        if getattr(one, "binding", "shared") == "separate"
+    ]
+    shared_ids = [
+        str(one.id).strip()
+        for one in workers
+        if getattr(one, "binding", "shared") != "separate"
+    ]
     parts = [" Every scenario must keep at least one `task` sub-goal."]
     if separate_ids:
         parts.append(
