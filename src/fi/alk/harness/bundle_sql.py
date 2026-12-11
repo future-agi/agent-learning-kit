@@ -4,7 +4,8 @@ restricted login: nothing in them is a client command, so a file can run SQL as 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 # A bundle's own SQL files run as the restricted login in this process (psycopg), never through psql: nothing in them
@@ -178,7 +179,237 @@ class BundleSqlRefused(Exception):
     """What Postgres, or the reader, refused in a bundle's SQL file: the line and what was said."""
 
 
-def run_bundle_sql(file: Path, *, port: int, dbname: str, user: str, password: str) -> None:
+_SAFE_CREATE_ROLE_ATTRS = frozenset(
+    {
+        "nologin",
+        "nosuperuser",
+        "nocreatedb",
+        "nocreaterole",
+        "nobypassrls",
+        "noreplication",
+    }
+)
+_SAFE_ALTER_ROLE_SETTINGS = frozenset(
+    {
+        "search_path",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+        "default_transaction_read_only",
+        "lock_timeout",
+        "work_mem",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RoleStatement:
+    """A single top-level role DDL/grant/setting statement classified from a bundle SQL chunk."""
+
+    kind: str  # "create_role" | "grant_self" | "alter_role"
+    role_name: str
+    setting: str | None = None
+
+
+def _tokenize_role_statement(statement: str) -> list[tuple[str, str]] | None:
+    """Tokenize a single SQL chunk for structural role classification.
+
+    Returns `None` if the chunk contains anything outside simple role DDL/grant/setting syntax
+    (such as `U&"..."`, dollar-quoted bodies, parentheses, or unclosed quotes/comments), so the
+    caller sends the chunk to the restricted login unchanged.
+    """
+    tokens: list[tuple[str, str]] = []
+    i, n = 0, len(statement)
+    while i < n:
+        ch = statement[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if statement.startswith("--", i):
+            end = statement.find("\n", i)
+            i = n if end < 0 else end + 1
+            continue
+        if statement.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if statement.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif statement.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                return None
+            continue
+        if ch == '"':
+            i += 1
+            chars: list[str] = []
+            closed = False
+            while i < n:
+                if statement[i] == '"':
+                    if i + 1 < n and statement[i + 1] == '"':
+                        chars.append('"')
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                else:
+                    chars.append(statement[i])
+                    i += 1
+            if not closed or not chars:
+                return None
+            tokens.append(("ident", "".join(chars)))
+            continue
+        if ch == "'":
+            i += 1
+            chars = []
+            closed = False
+            while i < n:
+                if statement[i] == "'":
+                    if i + 1 < n and statement[i + 1] == "'":
+                        chars.append("'")
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                else:
+                    chars.append(statement[i])
+                    i += 1
+            if not closed:
+                return None
+            tokens.append(("string", "".join(chars)))
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (statement[i].isalnum() or statement[i] in "_$"):
+                i += 1
+            # Reject U&"...", E'...', B'...', X'...', N'...' prefixed literals/identifiers.
+            if i < n and statement[i] in ("&", "'"):
+                return None
+            tokens.append(("word", statement[start:i].lower()))
+            continue
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (statement[i].isalnum() or statement[i] in "_."):
+                i += 1
+            tokens.append(("num", statement[start:i]))
+            continue
+        if ch in (";", "=", ",", "-"):
+            tokens.append(("punct", ch))
+            i += 1
+            continue
+        return None
+    return tokens
+
+
+def _role_ident(token: tuple[str, str]) -> str | None:
+    kind, value = token
+    if kind in ("word", "ident") and value:
+        return value
+    return None
+
+
+def _is_valid_alter_value(tokens: list[tuple[str, str]]) -> bool:
+    if not tokens:
+        return False
+    if len(tokens) == 2 and tokens[0] == ("punct", "-") and tokens[1][0] == "num":
+        return True
+    expect_item = True
+    for kind, _val in tokens:
+        if expect_item:
+            if kind not in ("string", "word", "ident", "num"):
+                return False
+            expect_item = False
+        else:
+            if (kind, _val) != ("punct", ","):
+                return False
+            expect_item = True
+    return not expect_item
+
+
+def classify_role_statement(
+    statement: str,
+    *,
+    declared_roles: Collection[str] = (),
+    is_forbidden_role: Callable[[str], bool] = lambda _name: False,
+) -> RoleStatement | None:
+    """Classify a single SQL statement chunk if its entire token stream is one allowed role statement.
+
+    Any multi-statement chunk, `U&` identifier, unknown option, or non-declared role returns `None`
+    so it runs as the restricted login and Postgres refuses what the login may not do.
+    """
+    tokens = _tokenize_role_statement(statement)
+    if not tokens:
+        return None
+    if any(tok == ("punct", ";") for tok in tokens[:-1]):
+        return None
+    if tokens[-1] == ("punct", ";"):
+        tokens = tokens[:-1]
+    if len(tokens) < 3:
+        return None
+
+    if tokens[0] == ("word", "create") and tokens[1] == ("word", "role"):
+        role_name = _role_ident(tokens[2])
+        if role_name is None or is_forbidden_role(role_name):
+            return None
+        rest = tokens[3:]
+        if rest and rest[0] == ("word", "with"):
+            rest = rest[1:]
+        if any(kind != "word" or val not in _SAFE_CREATE_ROLE_ATTRS for kind, val in rest):
+            return None
+        return RoleStatement("create_role", role_name)
+
+    if tokens[0] == ("word", "grant"):
+        if len(tokens) != 4 or tokens[2] != ("word", "to") or tokens[3] != ("word", "current_user"):
+            return None
+        role_name = _role_ident(tokens[1])
+        if role_name is None or is_forbidden_role(role_name) or role_name not in declared_roles:
+            return None
+        return RoleStatement("grant_self", role_name)
+
+    if tokens[0] == ("word", "alter") and tokens[1] == ("word", "role"):
+        if len(tokens) < 5:
+            return None
+        role_name = _role_ident(tokens[2])
+        if role_name is None or is_forbidden_role(role_name) or role_name not in declared_roles:
+            return None
+        action = tokens[3]
+        setting_kind, setting_name = tokens[4]
+        if setting_kind != "word" or setting_name not in _SAFE_ALTER_ROLE_SETTINGS:
+            return None
+        if action == ("word", "reset"):
+            if len(tokens) != 5:
+                return None
+            return RoleStatement("alter_role", role_name, setting_name)
+        if action == ("word", "set"):
+            rest = tokens[5:]
+            if rest == [("word", "from"), ("word", "current")]:
+                return RoleStatement("alter_role", role_name, setting_name)
+            if rest and (rest[0] == ("punct", "=") or rest[0] == ("word", "to")):
+                if _is_valid_alter_value(rest[1:]):
+                    return RoleStatement("alter_role", role_name, setting_name)
+        return None
+
+    return None
+
+
+def run_bundle_sql(
+    file: Path,
+    *,
+    port: int,
+    dbname: str,
+    user: str,
+    password: str,
+    declared_roles: Collection[str] = (),
+    is_forbidden_role: Callable[[str], bool] = lambda _name: False,
+    on_skipped_role_statement: Callable[[RoleStatement, str, int], None] | None = None,
+) -> None:
     """Run one of a bundle's SQL files as ``user``, statement by statement as psql runs it (autocommit, no
     parameters), each COPY FROM STDIN through the driver. Raises `BundleSqlRefused`."""
     import psycopg
@@ -204,6 +435,19 @@ def run_bundle_sql(file: Path, *, port: int, dbname: str, user: str, password: s
                     with connection.cursor().copy(statement.encode("utf-8")) as copy:
                         copy.write(data.encode("utf-8"))
                 else:
+                    role_stmt = (
+                        classify_role_statement(
+                            statement,
+                            declared_roles=declared_roles,
+                            is_forbidden_role=is_forbidden_role,
+                        )
+                        if declared_roles
+                        else None
+                    )
+                    if role_stmt is not None:
+                        if on_skipped_role_statement is not None:
+                            on_skipped_role_statement(role_stmt, statement, at)
+                        continue
                     connection.execute(statement.encode("utf-8"))
         except ValueError as error:
             raise BundleSqlRefused(str(error)) from error

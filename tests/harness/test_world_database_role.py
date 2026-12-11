@@ -2798,7 +2798,7 @@ def test_seeds_a_superuser_load_took_still_build_as_the_restricted_login(tmp_pat
 @pytest.mark.parametrize(
     ("seed", "said"),
     (
-        ("CREATE ROLE anon NOLOGIN;\n", "Roles are the harness's own"),
+        ("CREATE ROLE anon LOGIN;\n", "Only CREATE ROLE <name> [WITH] NOLOGIN"),
         ("COPY public.items FROM '/etc/hostname';\n", "COPY ... FROM STDIN"),
         ("SELECT 1;\n\\! touch {marker}\n", "line 2: \\! is a psql command, not SQL"),
     ),
