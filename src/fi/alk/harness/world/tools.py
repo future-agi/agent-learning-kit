@@ -1540,7 +1540,11 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
     root = Path(source_root) if source_root else None
     if root is not None and root.is_dir():
         from ..bundle_author_v2 import in_process_door_bindings
-        from ..mcp_stdio_plan import is_browser_only, plan_process_stdio_servers
+        from ..mcp_stdio_plan import (
+            is_browser_only,
+            plan_process_stdio_servers,
+            unstartable_servers,
+        )
 
         entrypoints = [
             entry.model_dump() if hasattr(entry, "model_dump") else entry
@@ -1566,10 +1570,10 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
             ),
         )
         if result.plan is not None and not result.plan.unreadable:
-            names |= result.plan.tools
-    for dep in getattr(contract, "dependencies", ()) or ():
-        if str(getattr(dep, "engine", "") or "") == "mcp":
-            names.update(str(n) for n in (getattr(dep, "used_by", ()) or ()) if n)
+            # Only servers the sandbox can't start are stood in for by the world (`unstartable_servers`); every
+            # other server's tools stay the agent's own, as on dev.
+            for name in unstartable_servers(result):
+                names.update(result.plan.servers.get(name, {}).values())
     return names
 
 

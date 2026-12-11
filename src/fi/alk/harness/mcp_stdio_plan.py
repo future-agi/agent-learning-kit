@@ -415,6 +415,32 @@ def is_python_language(language: str) -> bool:
     return str(language or "python").strip().lower() in {"", "python", "py"}
 
 
+_NODE_LAUNCHERS = frozenset({"npx", "node", "bunx", "bun", "pnpx", "pnpm", "yarn", "deno"})
+
+
+def sandbox_cannot_start(entry: Mapping[str, Any]) -> bool:
+    """Whether a `.mcp.json` stdio server can't start in the sandbox at all: one launched through Node, which the
+    sandbox image does not have. Every other server (a local python script, uvx, a binary) runs as on dev."""
+    command = str(entry.get("command") or "").strip()
+    return bool(command) and Path(command).name.lower() in _NODE_LAUNCHERS
+
+
+def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
+    """The planned stdio servers the sandbox can't start (`sandbox_cannot_start`): the only ones the world stands in
+    for in a user-built run. Empty when nothing was planned or the config can't be read."""
+    if result.plan is None or result.plan.unreadable or result.config_file is None:
+        return set()
+    try:
+        entries = read_config(result.config_file)
+    except ValueError:
+        return set()
+    return {
+        name
+        for name in result.plan.servers
+        if isinstance(entries.get(name), Mapping) and sandbox_cannot_start(entries[name])
+    }
+
+
 def is_browser_only(
     environment_needs: Iterable[str] = (),
     agent_tools: Sequence[str] = (),

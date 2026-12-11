@@ -2061,7 +2061,7 @@ def test_with_stdio_mcp_leaves_local_scripts_untouched_unless_world_serves_all_t
         json.dumps(
             {
                 "mcpServers": {
-                    "bank": {"command": "python", "args": ["bank.py"]},
+                    "bank": {"command": "npx", "args": ["-y", "bank-mcp"]},
                     "local": {"command": "python", "args": ["local_helper.py"]},
                 }
             }
@@ -2218,6 +2218,43 @@ def test_world_mcp_serves_authored_handler_and_never_leaks_tool_names(
         assert missing.json()["result"]["isError"] is True
         assert "this environment has" not in err_text
         assert "ping" not in err_text
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"command": "python", "args": ["server.py"]},
+        {"command": "uvx", "args": ["some-mcp-server"]},
+    ],
+)
+def test_runnable_mapped_server_is_never_swapped_and_keeps_its_tools(tmp_path: Path, server: dict) -> None:
+    """A server the sandbox can start (python, uvx) keeps running as on dev even when the world serves every tool
+    it maps: no world-mcp, and its tools stay runtime-owned."""
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools
+
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"bank": server}}), encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "tools.json").write_text(
+        json.dumps([{"name": "mcp__bank__a", "description": "a", "parameters": {}}]), encoding="utf-8"
+    )
+    plan = with_stdio_mcp(
+        _plan_with_control(["python", "agent.py"]),
+        tmp_path,
+        {"tools": [{"name": "mcp__bank__a"}], "tool_entrypoints": []},
+        authoring=authoring,
+    )
+    assert all(p.name != "world-mcp" for p in plan.processes)
+    assert STDIO_PLAN_ENV not in plan.processes[0].environment
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "mcp__bank__a"}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    assert _stdio_mcp_tools(contract, str(tmp_path)) == set()
 
 
 def test_world_mcp_never_imports_bundle_source(tmp_path: Path) -> None:

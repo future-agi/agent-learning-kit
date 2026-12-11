@@ -5101,15 +5101,6 @@ def with_in_process_workers(
     return replace(plan, processes=processes)
 
 
-_NODE_LAUNCHERS = frozenset({"npx", "node", "bunx", "bun", "pnpx", "pnpm", "yarn", "deno"})
-
-
-def _node_launched(entry: Mapping[str, Any]) -> bool:
-    """Whether a `.mcp.json` server entry starts through a Node launcher, which the sandbox image does not have."""
-    command = str(entry.get("command") or "").strip()
-    return Path(command).name.lower() in _NODE_LAUNCHERS if command else False
-
-
 def _world_served_tools(authoring: Path | None) -> set[str]:
     """Tool names that `world-mcp` will serve for this bundle: the world's authored tools and handlers."""
     served: set[str] = set()
@@ -5155,7 +5146,7 @@ def with_stdio_mcp(
         WORLD_MCP_URL_ENV,
         is_browser_only,
         plan_process_stdio_servers,
-        read_config,
+        unstartable_servers,
     )
     from .releases import TOOL_SERVER_DIRECTORY, WORLD_MCP, WORLD_MCP_CAPABILITY
 
@@ -5197,24 +5188,19 @@ def with_stdio_mcp(
     world_tools = _world_served_tools(authoring)
     swapped_servers: dict[str, dict[str, str]] = {}
     swapped_passthrough: set[str] = set()
-    config_entries: dict[str, Any] = {}
-    if result.config_file is not None and result.config_file.is_file():
-        try:
-            config_entries = read_config(result.config_file)
-        except ValueError:
-            config_entries = {}
-    # A mapped server is swapped for world-mcp only when world-mcp serves every tool it maps. A passthrough
-    # server (the agent declares no tools, so world-mcp forwards the world's) is swapped only when the world
-    # serves tools and the server cannot start in the sandbox at all (a Node launcher such as `npx`). Any
-    # server the sandbox can run (a local python script, uvx, a binary) keeps running as on dev.
+    # The world stands in only for servers the sandbox can't start (`sandbox_cannot_start`: Node launchers). Any
+    # server the sandbox can run (a local python script, uvx, a binary) keeps running as on dev. A mapped server is
+    # swapped only when world-mcp serves every tool it maps; a passthrough one (the agent declares no tools, so
+    # world-mcp forwards the world's) only when the world serves tools at all.
+    unstartable = unstartable_servers(result)
     for server_name, mapped in result.plan.servers.items():
+        if server_name not in unstartable:
+            continue
         if server_name in result.plan.passthrough:
-            entry = config_entries.get(server_name)
-            if world_tools and isinstance(entry, Mapping) and _node_launched(entry):
+            if world_tools:
                 swapped_passthrough.add(server_name)
                 swapped_servers[server_name] = dict(mapped)
-            continue
-        if mapped and set(mapped.values()) <= world_tools:
+        elif mapped and set(mapped.values()) <= world_tools:
             swapped_servers[server_name] = dict(mapped)
     if not swapped_servers and not swapped_passthrough:
         return plan
