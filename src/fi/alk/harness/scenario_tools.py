@@ -1169,16 +1169,17 @@ def cases_per_cell() -> int:
     return _count_setting("ALK_HARNESS_CASES_PER_CELL", 4, 1000)
 
 
-# Higher than any suite a build writes, so no round is dealt unasked by default.
-DEAL_ABOVE_DEFAULT = 100_000
+# Higher than any suite a build writes: a deployment that sets it deals no round.
+DEAL_ABOVE_OFF = 100_000
+# From ten cases left, the suite is dealt to parallel writers.
+DEAL_ABOVE_DEFAULT = 9
 
 
 def deal_above() -> int:
-    """How many cases must be left to write before a round of writers is dealt without being asked: below it one
-    session writes the suite, unless the builder deals one itself."""
-    # Off unless set: a deal's brief does not yet carry the records the agent's tools can read, so dealt writers invent ids.
+    """How many cases must be left to write before a round of writers is dealt: at or below it one writer or one
+    session writes the suite."""
     return _count_setting(
-        "ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_DEFAULT
+        "ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_OFF
     )
 
 
@@ -6556,7 +6557,7 @@ def scenario_tools(
         "the one expensive part of this reply."
         + (
             ""
-            if deal_above() >= DEAL_ABOVE_DEFAULT
+            if deal_above() >= DEAL_ABOVE_OFF
             else "\n\n"
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
             f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
@@ -6596,11 +6597,11 @@ def scenario_tools(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
         if args.get("deal") is True and cap() - len(kept) <= deal_above():
-            # Parallel writers are dealt only above the threshold; below it one session writes the suite.
+            # Parallel writers are dealt only above the threshold; below it one writer takes what is left.
             return _err(
                 "\n".join(lines)
-                + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write "
-                "the suite in this session."
+                + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; brief "
+                "one scenario_writer with all of them."
             )
         if args.get("deal") is not None:
             # An explicit choice for the build: false writes it without rounds, true deals again.

@@ -501,7 +501,7 @@ def test_below_the_deal_threshold_one_session_writes_unless_a_round_is_asked_for
 
 
 @pytest.mark.parametrize(
-    "given,expected", [("", 100_000), ("0", 100_000), ("-1", 100_000), ("many", 100_000), ("50", 50)]
+    "given,expected", [("", 9), ("0", 9), ("-1", 9), ("many", 9), ("50", 50), ("999999", 100_000)]
 )
 def test_the_deal_threshold_is_read_safely(monkeypatch, given, expected):
     from fi.alk.harness.scenario_tools import deal_above
@@ -525,17 +525,75 @@ def test_progress_reports_the_proof_counts_on_record(tmp_path, monkeypatch):
     assert "2 of 12 written. Proofs on record: 1 proved, 0 kept as written, 1 not proved." in said
 
 
-def test_by_default_no_round_is_dealt_unasked_even_for_a_large_suite(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wanted,asked,dealt", [(9, {"deal": True}, 0), (10, {"deal": True}, 1), (50, {}, 4)])
+def test_by_default_a_suite_is_dealt_from_ten_cases_and_unasked_above_one_writer_s_share(
+    tmp_path, monkeypatch, wanted, asked, dealt
+):
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
-    handlers, kept = _server(tmp_path, monkeypatch, 500, _grid(tasks=TASKS * 1), can_grow=True)
+    monkeypatch.delenv("ALK_HARNESS_CASES_PER_WRITER", raising=False)
+    handlers, kept = _server(tmp_path, monkeypatch, wanted, _grid(), can_grow=True)
 
-    assert "Deal d" not in _text(asyncio.run(handlers["suite_progress"]({})))
-    assert "kept" in _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
-    # Dealing is off by default: an explicit deal is refused, and the description does not offer it.
-    said = _text(asyncio.run(handlers["suite_progress"]({"deal": True})))
-    assert "Deal d" not in said and "write the suite in this session" in said
-    from fi.alk.harness.scenario_tools import scenario_tools as _tools
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"](asked))))
+    assert len(deals) == dealt and sum(len(cells) for cells in deals.values()) == (wanted if dealt else 0)
+    said = _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
+    assert ("alone kept" in said) == (not dealt)
 
-    server, _kept = _tools(_environment(tmp_path), tmp_path, tmp_path, wanted=500)
-    progress = next(one for one in server.tools if one.name == "suite_progress")
-    assert "`deal` divides" not in progress.description
+
+@pytest.mark.parametrize("count", [1, 9])
+def test_a_builder_can_brief_a_writer_and_its_undealt_submit_is_kept(tmp_path, monkeypatch, count):
+    """The skills rely on this: through the hosted builder's real spec the main session can brief scenario_writer, the
+    writer may call submit_scenario, and its undealt cases are kept in the builder's own suite, one case or nine."""
+    from fi.alk.harness.backends import DELEGATE_TOOL
+    from fi.alk.harness.builder import open_builder
+    from fi.alk.harness.config import gate_hooks
+    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    spec = open_builder(_environment(tmp_path), out=tmp_path, source_root=None).spec
+    worker = spec.workers[WRITER]
+    assert DELEGATE_TOOL in spec.builtins
+    gate = gate_hooks(spec.granted(), {WRITER: worker.granted(spec)})["PreToolUse"][0].hooks[0]
+    asked = {"tool_name": f"mcp__{SCENARIO_SERVER}__submit_scenario", "agent_id": "a1", "agent_type": WRITER}
+    assert "deny" not in str(asyncio.run(gate(asked, None, None)))
+
+    main = {one.name: one.handler for one in spec.servers[SCENARIO_SERVER].tools}
+    writer = {one.name: one.handler for one in worker.servers[SCENARIO_SERVER].tools}
+    assert not asyncio.run(main["aim_for"]({"count": count, "axes": _grid()})).get("is_error")
+    for cell in [(task, mood) for task in TASKS for mood in MOODS][:count]:
+        said = asyncio.run(writer["submit_scenario"](_case("-".join(cell), cell)))
+        assert not said.get("is_error"), _text(said)
+    assert f"{count} of {count} written" in _text(asyncio.run(main["suite_progress"]({})))
+
+
+def test_a_builder_deals_ten_or_more_cases_to_parallel_writers_and_keeps_their_dealt_submits(tmp_path, monkeypatch):
+    """Through the hosted builder's real spec: suite_progress deals fifteen cases as one round of three writers, no
+    cell of the grid in two deals, and every writer's submit under its own deal is kept in the builder's suite."""
+    from fi.alk.harness.builder import open_builder
+    from fi.alk.harness.scenarios import SCENARIO_SERVER, WRITER
+
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "5")
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    spec = open_builder(_environment(tmp_path), out=tmp_path, source_root=None).spec
+    main = {one.name: one.handler for one in spec.servers[SCENARIO_SERVER].tools}
+    writer = {one.name: one.handler for one in spec.workers[WRITER].servers[SCENARIO_SERVER].tools}
+    assert not asyncio.run(main["aim_for"]({"count": 15, "axes": _grid()})).get("is_error")
+
+    deals = _deals_in(_text(asyncio.run(main["suite_progress"]({}))))
+    assert [len(cells) for cells in deals.values()] == [5, 5, 5]
+    assert len({cell for cells in deals.values() for cell in cells}) == 15
+    for name, cells in deals.items():
+        for index, cell in enumerate(cells):
+            said = asyncio.run(writer["submit_scenario"](_case(f"{name}-{index}", cell, name)))
+            assert not said.get("is_error"), _text(said)
+    assert "15 of 15 written" in _text(asyncio.run(main["suite_progress"]({})))
+
+
+def test_the_assembled_prompts_carry_the_writer_guidance(tmp_path):
+    """The builder's prompt tells it to hand new scenarios to writers even for one, and the writer's prompt tells it to
+    name the basic checks a scenario depends on among its sub-goals."""
+    from fi.alk.harness.builder import open_builder
+    from fi.alk.harness.scenarios import WRITER
+
+    spec = open_builder(_environment(tmp_path), out=tmp_path, source_root=None).spec
+    assert "even when it is one scenario" in spec.system_prompt
+    assert "basic checks it depends on" in spec.workers[WRITER].instructions
