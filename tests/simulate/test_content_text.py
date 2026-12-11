@@ -2543,3 +2543,52 @@ def test_the_agent_is_handed_the_callers_text_as_its_input(mode):
     )
     assert seen and "where is my order" in str(seen[0])
     assert (result.content if isinstance(result, AgentResponse) else result) == ANSWER
+
+
+@pytest.mark.parametrize(
+    "new_message",
+    [
+        {"type": "human", "content": "CALLER_HI"},
+        {"type": "message", "role": "user", "content": "CALLER_HI"},
+        {"role": "user", "content": [{"type": "input_text", "text": "CALLER_HI"}]},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "CALLER_HI"}],
+        },
+    ],
+    ids=["typed-human", "typed-message", "input-text-block", "typed-input-text"],
+)
+def test_a_typed_caller_message_reaches_the_agent_as_its_words(new_message):
+    seen = []
+
+    class Agent:
+        def run(self, text):
+            seen.append(text)
+            return {"content": ANSWER}
+
+    agent_input = AgentInput(
+        thread_id="t",
+        execution_id="t",
+        messages=[new_message],
+        new_message=new_message,
+    )
+    asyncio.run(wrap_agent(Agent(), method="run", input_mode="text").call(agent_input))
+    assert seen == ["CALLER_HI"]
+
+
+@pytest.mark.parametrize("key", ["thinking", "thoughts"])
+def test_a_plain_reply_goes_out_without_its_thinking_keys(key):
+    class Agent:
+        def run(self, text):
+            return {"status": "ok", key: "PRIVATE-THOUGHT"}
+
+    agent_input = AgentInput(
+        thread_id="t",
+        execution_id="t",
+        messages=[{"role": "user", "content": "hi"}],
+        new_message={"role": "user", "content": "hi"},
+    )
+    result = asyncio.run(wrap_agent(Agent(), method="run").call(agent_input))
+    text = result.content if isinstance(result, AgentResponse) else result
+    assert "PRIVATE-THOUGHT" not in text

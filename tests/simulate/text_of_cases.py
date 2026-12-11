@@ -343,3 +343,78 @@ CASES += [
     ("lone-assistant-role", {"role": "assistant", "content": ANSWER}, ANSWER),
     ("lone-ai-message", NS(type="ai", content=ANSWER), ANSWER),
 ]
+
+# A turn is the agent's only when it comes after the caller's last message: a graph that stops
+# before answering has no reply, and the previous exchange's reply is never sent again.
+_CALLER_Q1 = {"role": "user", "content": "Q1"}
+_OLD_REPLY = {"role": "assistant", "content": "A1-OLD-REPLY"}
+_CALLER_Q2 = {"role": "user", "content": "Q2"}
+
+CASES += [
+    (
+        "history-ending-on-the-callers-message",
+        {"messages": [_CALLER_Q1, _OLD_REPLY, _CALLER_Q2]},
+        "",
+    ),
+    (
+        "history-with-an-ai-role-reply",
+        {
+            "messages": [
+                _CALLER_Q1,
+                _OLD_REPLY,
+                _CALLER_Q2,
+                {"role": "ai", "content": ANSWER},
+            ]
+        },
+        ANSWER,
+    ),
+    (
+        "history-of-one-ai-role-reply",
+        {
+            "messages": [
+                {"role": "user", "content": TASK},
+                {"role": "ai", "content": ANSWER},
+            ]
+        },
+        ANSWER,
+    ),
+    (
+        "history-whose-agent-turn-has-no-content",
+        {
+            "messages": [
+                {"role": "user", "content": TASK},
+                {"role": "assistant"},
+                {"role": "tool", "content": "TOOL-OUT"},
+            ]
+        },
+        "",
+    ),
+    (
+        "message-list-ending-on-the-callers-message",
+        [_CALLER_Q1, _OLD_REPLY, _CALLER_Q2],
+        "",
+    ),
+    (
+        "message-list-with-a-model-role-reply",
+        [{"role": "user", "content": TASK}, {"role": "model", "content": ANSWER}],
+        ANSWER,
+    ),
+    (
+        "message-list-with-an-ai-role-reply",
+        [{"role": "user", "content": TASK}, {"role": "ai", "content": ANSWER}],
+        ANSWER,
+    ),
+    ("lone-function-role", {"role": "function", "content": "TOOL-OUT"}, ""),
+    ("lone-ipython-role", NS(role="ipython", content="TOOL-OUT"), ""),
+    ("lone-capitalised-user-role", {"role": "User", "content": "CALLER"}, ""),
+    (
+        "langchain-chat-message",
+        {"type": "chat", "role": "assistant", "content": ANSWER},
+        ANSWER,
+    ),
+    (
+        "langchain-chat-message-of-the-caller",
+        {"type": "chat", "role": "user", "content": TASK},
+        "",
+    ),
+]

@@ -839,7 +839,7 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
                     {"type": "tool", "content": [{"type": "text", "text": "TOOL-OUT"}]},
                 ]
             },
-            "Let me check.",
+            "",
         ),
         (
             {
@@ -885,6 +885,83 @@ SEEN = []
 
 
 @dataclass
+_Q1 = {"role": "user", "content": "Q1"}
+_OLD = {"role": "assistant", "content": "A1-OLD-REPLY"}
+_Q2 = {"role": "user", "content": "Q2"}
+
+
+@pytest.mark.parametrize(
+    "messages, text",
+    [
+        ([_Q1, _OLD, _Q2], ""),
+        ([_Q1, _OLD, _Q2, {"role": "ai", "content": "NEW-REPLY"}], "NEW-REPLY"),
+        ([_Q1, {"role": "ai", "content": "Hello from ai"}], "Hello from ai"),
+        (
+            [
+                _Q1,
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "pay",
+                                "arguments": '{"card": "4111-TOOLARG"}',
+                            },
+                        }
+                    ],
+                },
+            ],
+            "",
+        ),
+        (
+            [
+                _Q1,
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "PRIVATE-THOUGHT", "thought": True},
+                        {"text": "visible"},
+                    ],
+                },
+            ],
+            "",
+        ),
+        (
+            [
+                _Q1,
+                {
+                    "role": "assistant",
+                    "content": {"answer": "A", "reasoning": "PRIVATE-REASONING"},
+                },
+            ],
+            "",
+        ),
+    ],
+    ids=[
+        "stopped-before-answering",
+        "ai-role-reply-after-an-older-one",
+        "ai-role-reply",
+        "tool-call-arguments-only",
+        "gemini-parts-with-a-thought",
+        "content-with-reasoning",
+    ],
+)
+def test_a_graph_state_sends_only_this_turns_readable_reply(
+    load, messages, text
+) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="turn_graph",
+    )
+    reply = adapter._response_text({"messages": messages})
+    assert reply == text
+    for private in ("A1-OLD-REPLY", "4111", "PRIVATE", "{"):
+        if private not in text:
+            assert private not in reply
+
+
 class Context:
     pass
 

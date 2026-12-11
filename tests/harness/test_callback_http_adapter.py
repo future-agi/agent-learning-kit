@@ -683,3 +683,128 @@ def test_a_message_object_with_no_content_is_an_empty_turn_not_an_error(adapter_
         content = None
 
     assert adapter_module._json_body(Message())["content"] == ""
+
+
+# --- A record that names its speaker is read by the shared rule, whatever its kind. ---
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"type": "ToolCallSummaryMessage", "source": "agent", "content": "TOOL-OUTPUT"},
+        {
+            "type": "HandoffMessage",
+            "source": "agent",
+            "target": "billing",
+            "content": "TRANSFER-TOOL-NOTE",
+        },
+        {"role": "function", "name": "lookup", "content": "TOOL-OUTPUT"},
+    ],
+    ids=["tool-call-summary", "handoff", "function-role"],
+)
+def test_a_record_another_speaker_or_a_tool_said_sends_nothing(adapter_module, reply):
+    assert adapter_module._json_body(reply) == {"content": ""}
+
+
+_Q1 = {"role": "user", "content": "Q1"}
+_OLD = {"role": "assistant", "content": "A1-OLD-REPLY"}
+_Q2 = {"role": "user", "content": "Q2"}
+
+
+@pytest.mark.parametrize(
+    "reply, text",
+    [
+        ({"messages": [_Q1, _OLD, _Q2]}, ""),
+        (
+            {"messages": [_Q1, _OLD, _Q2, {"role": "ai", "content": "NEW-REPLY"}]},
+            "NEW-REPLY",
+        ),
+        (
+            {"messages": [_Q1, _OLD, _Q2, {"role": "model", "parts": [{"text": "P"}]}]},
+            "",
+        ),
+        (
+            {
+                "messages": [
+                    _Q1,
+                    {"role": "assistant"},
+                    {"role": "tool", "content": "TOOL-OUTPUT"},
+                ]
+            },
+            "",
+        ),
+        (
+            [{"role": "user", "content": "hi"}, {"role": "model", "content": "Hello"}],
+            "Hello",
+        ),
+        (
+            [{"role": "user", "content": "hi"}, {"role": "ai", "content": "Hello"}],
+            "Hello",
+        ),
+        ([_Q1, _OLD, _Q2], ""),
+    ],
+    ids=[
+        "graph-stopped-before-answering",
+        "ai-role-reply-after-an-older-one",
+        "newest-turn-unreadable",
+        "agent-turn-with-no-content",
+        "message-list-model-role",
+        "message-list-ai-role",
+        "message-list-ending-on-the-callers-message",
+    ],
+)
+def test_only_this_turns_agent_reply_is_sent(adapter_module, reply, text):
+    content = adapter_module._json_body(reply)["content"]
+    assert content == text
+    assert "A1-OLD-REPLY" not in content and "role" not in content
+
+
+@pytest.mark.parametrize(
+    "reply, sent",
+    [
+        (
+            {"order": {"id": 1, "status": "shipped"}},
+            {"order": {"id": 1, "status": "shipped"}},
+        ),
+        (
+            {"order": {"id": 1, "reasoning": "PRIVATE", "lines": [{"sku": "a"}]}},
+            {"order": {"id": 1, "lines": [{"sku": "a"}]}},
+        ),
+        (
+            {"steps": [{"type": "thinking", "thinking": "PRIVATE"}, {"step": 1}]},
+            {"steps": [{"step": 1}]},
+        ),
+        ({"status": "ok", "thoughts": "PRIVATE"}, {"status": "ok"}),
+    ],
+    ids=[
+        "nested-record",
+        "nested-reasoning-key",
+        "reasoning-item-in-a-list",
+        "thoughts-key",
+    ],
+)
+def test_plain_nested_data_goes_out_as_json_without_reasoning(
+    adapter_module, reply, sent
+):
+    assert adapter_module._json_body(reply)["content"] == json.dumps(sent)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"data": {"role": "assistant", "content": "NESTED-MESSAGE"}},
+        {"data": [{"type": "tool_use", "input": {"card": "4111"}}]},
+    ],
+    ids=["a-nested-message", "a-nested-tool-block"],
+)
+def test_nested_data_holding_a_message_or_a_block_is_not_dumped(adapter_module, reply):
+    assert adapter_module._json_body(reply)["content"] == ""
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [b"\xff\xfe\x00binary", b'{"reasoning": "PRIVATE", "answer": "x"}'],
+    ids=["undecodable", "json-bytes"],
+)
+def test_bytes_that_are_not_text_send_nothing(adapter_module, reply):
+    assert adapter_module._json_body(reply)["content"] == ""
