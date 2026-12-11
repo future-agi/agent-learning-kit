@@ -9,7 +9,8 @@ artifact_kinds:
   - agent-learning.run.v1
 commands:
   - python examples/sdk_account_sync.py artifacts/account-sync.json
-  - AGENT_LEARNING_LEDGER_PATH=examples/telemetry_ledger_fixture agent-learn runs sync --queued --dry-run
+  - AGENT_LEARNING_LEDGER_PATH=examples/telemetry_ledger_fixture agent-learn runs list
+  - AGENT_LEARNING_LEDGER_PATH=examples/telemetry_ledger_fixture agent-learn runs sync e77e2995 --dry-run
 postcondition: python -c "import json; p=json.load(open('artifacts/account-sync.json')); assert p['kind']=='agent-learning.account-sync-dryrun.v1', p['kind']; assert p['sent'] is False, p; assert p['destination']['endpoint'].endswith('/tracer/v1/traces'), p['destination']; assert p['identity']['local_run_id']==p['identity']['encoded_run_id'], p['identity']; print('ok')"
 claims: []
 doctor_checks:
@@ -64,15 +65,25 @@ telemetry failure changing a run's verdict.
 
 ## 2. Run it
 
-The dry-run prints the literal JSON a real sync would transmit — destination,
-header names as present/missing (names always, values never), channel, and
-the canonical row — and never opens a socket:
+Write the example artifact, then list the fixture's runs and preview one by ID:
 
 ```bash
 python examples/sdk_account_sync.py artifacts/account-sync.json
 AGENT_LEARNING_LEDGER_PATH=examples/telemetry_ledger_fixture \
-  agent-learn runs sync --queued --dry-run
+  agent-learn runs list
+AGENT_LEARNING_LEDGER_PATH=examples/telemetry_ledger_fixture \
+  agent-learn runs sync e77e2995 --dry-run
 ```
+
+For `agent-learn runs sync <run_id> --dry-run`, choose an ID or prefix that
+matches exactly one row, like `e77e2995` in the fixture. If a prefix is
+ambiguous, use `agent-learn runs list --json` on the same ledger to see the
+full IDs. If a full ID appears more than once, choose an ID that appears once.
+
+The CLI dry-run never sends anything. With both keys present, it prints the
+destination, header names (never values), channel, and encoded metadata row.
+Without keys, it explains why nothing would be sent. The example artifact
+contains its own encoded demo row, not the selected fixture row.
 
 The same flow from the SDK:
 
