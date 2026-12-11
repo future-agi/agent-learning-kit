@@ -443,6 +443,30 @@ def test_without_safe_create_roles_strips_self_grant_and_keeps_onward_grants(
     assert "SET ROLE analyst_ro;" in rendered
 
 
+def test_without_safe_create_roles_strips_allowlisted_alter_role_for_preexisting_agent_role(
+    tmp_path: Path,
+) -> None:
+    sql_path = tmp_path / "rebuild.sql"
+    sql_path.write_text(
+        "CREATE ROLE analyst_ro NOLOGIN;\n"
+        "ALTER ROLE analyst_ro SET statement_timeout = '5s';\n"
+        "ALTER ROLE analyst_ro SET session_replication_role = replica;\n"
+        "ALTER ROLE other_ro SET statement_timeout = '5s';\n",
+        encoding="utf-8",
+    )
+    out_path, skipped = process_runtime._without_safe_create_roles(
+        sql_path,
+        pre_existing_roles={"analyst_ro", "other_ro"},
+        agent_roles={"analyst_ro"},
+    )
+    assert skipped == 1
+    rendered = out_path.read_text(encoding="utf-8")
+    assert "\nCREATE ROLE analyst_ro NOLOGIN;\n" in "\n" + rendered
+    assert "-- left out by the harness (agent role): ALTER ROLE analyst_ro SET statement_timeout = '5s';" in rendered
+    assert "ALTER ROLE analyst_ro SET session_replication_role = replica;" in rendered
+    assert "ALTER ROLE other_ro SET statement_timeout = '5s';" in rendered
+
+
 def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -533,6 +557,30 @@ def _run_seed_against_real_pg(real_pg_url: str, tmp_path: Path, sql_text: str, *
         )
 
 
+def _role_settings(real_pg_url: str, role_name: str) -> list[str]:
+    parts = urlsplit(real_pg_url)
+    rows = process_runtime._call_sql(
+        process_runtime.default_sql_runner,
+        stage="baseline",
+        process_name="world-db",
+        host=parts.hostname or "127.0.0.1",
+        port=parts.port or 5432,
+        user=parts.username or "postgres",
+        password=parts.password or "",
+        dbname="postgres",
+        statement=(
+            "SELECT s.setconfig FROM pg_db_role_setting s "
+            "JOIN pg_roles r ON r.oid = s.setrole "
+            f"WHERE r.rolname = {process_runtime._literal(role_name)} AND s.setdatabase = 0"
+        ),
+    )
+    settings: list[str] = []
+    for row in rows or ():
+        if row and row[0]:
+            settings.extend(str(item) for item in row[0])
+    return settings
+
+
 def test_real_pg_accepts_grant_agent_role_to_current_user_on_first_and_rebuild(
     real_pg_url: str,
     tmp_path: Path,
@@ -547,22 +595,41 @@ def test_real_pg_accepts_grant_agent_role_to_current_user_on_first_and_rebuild(
             (
                 "CREATE TABLE orders (id INT PRIMARY KEY);\n"
                 f"CREATE ROLE {role} NOLOGIN;\n"
+                f"ALTER ROLE {role} SET statement_timeout = '5s';\n"
                 f"GRANT SELECT ON orders TO {role};\n"
+                f"GRANT {role} TO CURRENT_USER;\n"
                 f"GRANT {role} TO CURRENT_USER;\n"
             ),
             role_name=role,
         )
-        # Rebuild in same cluster where role pre-exists: GRANT <role> TO CURRENT_USER still succeeds.
+        assert "statement_timeout=5s" in _role_settings(real_pg_url, role)
+        # Clear before rebuild so we prove the rebuild path re-applies the allowlisted setting.
+        process_runtime._call_sql(
+            process_runtime.default_sql_runner,
+            stage="baseline",
+            process_name="world-db",
+            host=parts.hostname or "127.0.0.1",
+            port=parts.port or 5432,
+            user=creds.username,
+            password=creds.password,
+            dbname="postgres",
+            statement=f'ALTER ROLE "{role}" RESET statement_timeout',
+        )
+        assert "statement_timeout=5s" not in _role_settings(real_pg_url, role)
+        # Rebuild in same cluster where role pre-exists: ALTER ROLE SET + GRANT TO CURRENT_USER still succeed.
         _run_seed_against_real_pg(
             real_pg_url,
             tmp_path,
             (
                 "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+                f"ALTER ROLE {role} SET statement_timeout = '5s';\n"
                 f"GRANT SELECT ON orders TO {role};\n"
+                f"GRANT {role} TO CURRENT_USER;\n"
                 f"GRANT {role} TO CURRENT_USER;\n"
             ),
             role_name=role,
         )
+        assert "statement_timeout=5s" in _role_settings(real_pg_url, role)
     finally:
         process_runtime._call_sql(
             process_runtime.default_sql_runner,

@@ -5828,6 +5828,22 @@ _SAFE_GRANT_TO_CURRENT_USER_RE = re.compile(
 )
 
 
+def _match_safe_alter_role(line: str) -> tuple[str, str] | None:
+    """Return `(role_name, setting)` when `line` is an allowlisted top-level ALTER ROLE SET/RESET."""
+    alter_match = _SAFE_ALTER_ROLE_RE.match(line)
+    if not alter_match:
+        return None
+    role_name = (alter_match.group(1) or alter_match.group(2) or "").strip().lower()
+    setting = (alter_match.group(3) or alter_match.group(4) or "").strip().lower()
+    if (
+        not role_name
+        or _is_reserved_or_harness_pg_role(role_name)
+        or setting not in _SAFE_ALTER_ROLE_SETTINGS
+    ):
+        return None
+    return role_name, setting
+
+
 def _without_safe_create_roles(
     file: Path,
     *,
@@ -5839,11 +5855,11 @@ def _without_safe_create_roles(
 
     Privileged, LOGIN, membership/onward grants (`TO PUBLIC`, `TO <other>`, `WITH ADMIN OPTION`),
     attribute-changing, rename, non-allowlisted settings (e.g. `session_replication_role`, `RESET ALL`),
-    pre-existing roles, and harness/ignored/reserved-role statements stay untouched so Postgres refuses
-    them as intended.
+    pre-existing CREATE ROLE, non-bundle roles, and harness/ignored/reserved-role statements stay untouched
+    so Postgres refuses them as intended.
     """
     pre_existing = {str(role).strip().lower() for role in pre_existing_roles if role}
-    allowed_grant_roles = {str(role).strip().lower() for role in agent_roles if role}
+    allowed_agent_roles = {str(role).strip().lower() for role in agent_roles if role}
 
     def _transform(line: str, state: str | None) -> str | None:
         if state is not None:
@@ -5863,23 +5879,20 @@ def _without_safe_create_roles(
             role_name = (grant_match.group(1) or grant_match.group(2) or "").strip().lower()
             if not role_name or _is_reserved_or_harness_pg_role(role_name):
                 return None
-            if allowed_grant_roles:
-                if role_name not in allowed_grant_roles:
+            if allowed_agent_roles:
+                if role_name not in allowed_agent_roles:
                     return None
             elif role_name in pre_existing:
                 return None
             return "-- left out by the harness (agent role): " + line.strip() + "\n"
-        alter_match = _SAFE_ALTER_ROLE_RE.match(line)
-        if not alter_match:
+        matched = _match_safe_alter_role(line)
+        if not matched:
             return None
-        role_name = (alter_match.group(1) or alter_match.group(2) or "").strip().lower()
-        setting = (alter_match.group(3) or alter_match.group(4) or "").strip().lower()
-        if (
-            not role_name
-            or role_name in pre_existing
-            or _is_reserved_or_harness_pg_role(role_name)
-            or setting not in _SAFE_ALTER_ROLE_SETTINGS
-        ):
+        role_name, _setting = matched
+        if allowed_agent_roles:
+            if role_name not in allowed_agent_roles:
+                return None
+        elif role_name in pre_existing:
             return None
         return "-- left out by the harness (agent role): " + line.strip() + "\n"
 
@@ -8282,6 +8295,34 @@ def _sql_granted_roles(bundle_dir: Path, store: StoreEntry) -> set[str]:
     return granted
 
 
+def _safe_alter_role_statements(
+    bundle_dir: Path,
+    store: StoreEntry,
+    roles: Iterable[str],
+) -> dict[str, list[str]]:
+    """Collect allowlisted top-level ALTER ROLE SET/RESET statements for bundle agent roles."""
+    allowed_roles = {str(role).strip().lower() for role in roles if role}
+    statements: dict[str, list[str]] = {}
+    if not allowed_roles:
+        return statements
+    for rel in (*store.migrations, *store.seed_files):
+        path = bundle_dir / rel
+        if path.suffix.lower() != ".sql" or not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+        except OSError:
+            continue
+        state: str | None = None
+        for line in lines:
+            if state is None:
+                matched = _match_safe_alter_role(line)
+                if matched and matched[0] in allowed_roles:
+                    statements.setdefault(matched[0], []).append(line.strip())
+            state = _sql_state_after(line, state)
+    return statements
+
+
 def _ensure_agent_postgres_roles(
     *,
     port: int,
@@ -8359,6 +8400,7 @@ def _ensure_agent_postgres_roles(
 
     grant_set = {role.lower() for role in grant_roles}
     sql_granted = _sql_granted_roles(bundle_dir, store)
+    safe_alter_statements = _safe_alter_role_statements(bundle_dir, store, roles)
     for role in roles:
         ident = role.replace('"', '""')
         grant_block = (
@@ -8416,6 +8458,18 @@ def _ensure_agent_postgres_roles(
             dbname=baseline_db,
             statement=statement,
         )
+        for alter_stmt in safe_alter_statements.get(role, ()):
+            _call_sql(
+                sql_runner,
+                stage="baseline",
+                process_name=process_name,
+                host="localhost",
+                port=port,
+                user=credentials.username,
+                password=credentials.password,
+                dbname=baseline_db,
+                statement=alter_stmt,
+            )
     return set()
 
 
