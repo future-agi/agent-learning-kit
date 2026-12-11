@@ -227,6 +227,7 @@ def _run_with_tracing(
                 score=result.score if result.score is not None else 0.0,
                 reason=result.reason,
                 latency_ms=result.latency_ms,
+                metadata=result.metadata,
                 span=span if hasattr(span, "set_attribute") else None,
             )
             return result

@@ -12,7 +12,10 @@ from datetime import datetime, timezone
 import threading
 import time
 
-from ..types import FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult
+from ..types import (
+    FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult,
+    _span_error_attributes, _span_result_attributes,
+)
 from ..context import EvalContext
 from ..protocols import BaseEvaluation
 from ..registry import register_current_span
@@ -430,7 +433,7 @@ class NonBlockingEvaluator:
         }
 
         # Add eval-specific attributes
-        for key, value in eval_attrs.items():
+        for key, value in _span_result_attributes(eval_attrs).items():
             if isinstance(value, (str, int, float, bool)):
                 attributes[f"{prefix}.{key}"] = value
 
@@ -449,7 +452,7 @@ class NonBlockingEvaluator:
         attributes = {
             f"{prefix}.status": result.status.value,
             f"{prefix}.latency_ms": result.latency_ms,
-            f"{prefix}.error": result.error or "Unknown error",
+            **_span_error_attributes(result.error or "Unknown error", f"{prefix}.error"),
         }
 
         return carrier.enrich_span(attributes)
