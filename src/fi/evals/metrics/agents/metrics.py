@@ -299,6 +299,20 @@ class ToolSelectionAccuracy(BaseMetric[AgentTrajectoryInput]):
                 all_calls.append(tc)
 
         if not all_calls:
+            missing = sorted(set(inputs.task.required_tools or []))
+            if missing:
+                # Required tools were never called: coverage is 0, so doing
+                # nothing must not outscore a real (even imperfect) attempt.
+                return {
+                    "output": 0.0,
+                    "reason": (
+                        "No tool calls made. Required tools: "
+                        f"0/{len(missing)} used. Missing: {', '.join(missing)}"
+                    ),
+                    "tools_used": [],
+                    "total_calls": 0,
+                    "successful_calls": 0,
+                }
             return {
                 "output": 1.0,
                 "reason": "No tool calls made."

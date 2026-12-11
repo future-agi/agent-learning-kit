@@ -599,6 +599,7 @@ jobs:
           tests/test_evals_openai_instrumentor.py
           tests/test_eval_delegate_fail_closed.py
           tests/test_evaluator_batch_denial.py
+          tests/test_eval_metrics_scoring.py
           tests/test_guardrails_fail_closed.py
           tests/test_scanner_pipeline_fail_closed.py
           tests/test_protect_fail_closed.py
