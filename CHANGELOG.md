@@ -25,6 +25,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   callbacks (`fi.alk.trainer_adapters.trl_callbacks`) and the no-gradient parity check
   (`fi.alk.trainer_adapters.trl_parity`) out of `trl.py` (with `EvalServerSession` and
   `wait_for_evaluation` in `fi.alk.trainer`).
+- Agent scan (`fi.alk.harness.scan_walk`, `fi.alk.harness.scan_document`): a read whose default is `""` or
+  `None` now counts as having no default. A lone model-provider key the agent's code reads is listed in
+  `required_env_names`; two or more become one group in the new optional `required_env_choices` field of each
+  agent row.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

@@ -4025,6 +4025,19 @@ def test_validated_keys_read_with_a_fallback_and_a_branch_are_not_required(
         "OPENAI_API_KEY": "unclear",
     }
 
+    from fi.alk.harness import scan_document
+
+    row = scan_document.Row(
+        candidate=agent,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    wired = scan_document._wire_row(row, name="agent", shares=False)
+
+    assert wired["required_env_names"] == []
+    assert wired["required_env_choices"] == [["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]]
+
 
 def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
     _write(
