@@ -284,7 +284,7 @@ real_postgres = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def _migrator_rights_dropped_before_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+def _migrator_rights_dropped_before_checks():
     """These tests call the seed steps one by one instead of `seed_store_safely`. Apply the same step it runs
     before the checks (the migrator loses CREATEROLE and BYPASSRLS) so the escalation checks test what a build
     really checks, not the migrator's own seed-time rights."""
@@ -307,7 +307,13 @@ def _migrator_rights_dropped_before_checks(monkeypatch: pytest.MonkeyPatch) -> N
             )
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pr, "_refuse_seed_escalation", checked)
+    # Patched by hand, not with `monkeypatch`: requesting `monkeypatch` here would set it up before the tests'
+    # own fixtures and undo it after their teardown, so a test's `psycopg.connect` patch would leak into it.
+    pr._refuse_seed_escalation = checked
+    try:
+        yield
+    finally:
+        pr._refuse_seed_escalation = original
 
 
 @pytest.fixture
@@ -2829,8 +2835,8 @@ def test_seeds_a_superuser_load_took_still_build_as_the_restricted_login(tmp_pat
 @pytest.mark.parametrize(
     ("seed", "said"),
     (
-        # A seed may now create NOLOGIN roles (the CREATEROLE migrator); one that can log in is still refused.
-        ("CREATE ROLE anon LOGIN;\n", "anon"),
+        # A plain `CREATE ROLE anon NOLOGIN;` is now allowed (the CREATEROLE migrator); refused role seeds are
+        # covered in test_agent_postgres_roles.
         ("COPY public.items FROM '/etc/hostname';\n", "COPY ... FROM STDIN"),
         ("SELECT 1;\n\\! touch {marker}\n", "line 2: \\! is a psql command, not SQL"),
     ),
