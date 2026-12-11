@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "source": {
+    "kind": "archive",
+    "archive_artifact_id": "4f6d2b1e-8a3c-4e5f-9b7a-1c2d3e4f5a6b"
+  },
+  "subfolder": "",
+  "evals_sha256": "818fb312658d3520dbc66de99c4a6be42aac4aa978c543b69626424455db8de9",
+  "generic_harness_v1": true
+}
