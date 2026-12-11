@@ -18,7 +18,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -965,17 +965,25 @@ def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
 
 
 def _cua_certification_repair_phase(
-    problems: Sequence[RepairProblem],
+    problems: Sequence[RepairProblem | str] | RepairProblem | str,
 ) -> Literal["scenarios", "environment"]:
     """Route scenario-fixable CUA certification failures away from environment/WorldIR repair."""
-    if not problems:
+    if isinstance(problems, (str, RepairProblem)):
+        items: Sequence[RepairProblem | str] = (problems,)
+    else:
+        items = problems
+    if not items:
         return "environment"
-    for problem in problems:
-        if problem.code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
+    for problem in items:
+        code = problem if isinstance(problem, str) else problem.code
+        detail = "" if isinstance(problem, str) else problem.detail
+        if code == "cua_certification_failed:clone_integrity":
+            return "environment"
+        if code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
             continue
         if (
-            problem.code == "cua_certification_failed:reset_idempotency"
-            and "world state digest did not change" in problem.detail.lower()
+            code == "cua_certification_failed:reset_idempotency"
+            and "world state digest did not change" in detail.lower()
         ):
             continue
         return "environment"
@@ -1079,17 +1087,15 @@ def stamp_certified_bundle_rl_eligibility(
     if not certified_bundle.is_dir():
         return None
     cert_src = artifact_root / "cua-certification.json"
-    copied = False
     if cert_src.is_file():
         shutil.copyfile(cert_src, certified_bundle / "cua-certification.json")
-        copied = True
-    meta_updates: dict[str, Any] = {}
-    if not rl_eligible:
-        meta_updates["rl_eligible"] = False
+    eligible = bool(rl_eligible)
+    meta_updates: dict[str, Any] = {"rl_eligible": eligible}
+    if not eligible:
         if rl_blocked_reason:
             meta_updates["rl_blocked_reason"] = rl_blocked_reason
-    if not copied and not meta_updates:
-        return certified_bundle
+    elif "rl_blocked_reason" in bundle_v2.load_bundle_v2(certified_bundle).metadata:
+        meta_updates["rl_blocked_reason"] = None
     sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
     for record_path in (
         authoring / "runtime-validation.json",
@@ -1184,6 +1190,11 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
         return True
     meta = getattr(job, "metadata", None)
     if isinstance(meta, Mapping):
+        remote_browser = meta.get("remote_browser")
+        if remote_browser is not None and (
+            not isinstance(remote_browser, Mapping) or bool(remote_browser)
+        ):
+            return True
         allowed = meta.get("browser_allowed_sites")
         sim = meta.get("simulated_sites") or []
         sim_hosts = {
@@ -1197,6 +1208,8 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
             if str(host).strip()
         ):
             return True
+    elif getattr(meta, "remote_browser", None) is not None:
+        return True
     return False
 
 
@@ -1248,6 +1261,533 @@ def _bind_certification_world_tools(
                 world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
 
 
+def _is_website_source(job: Any) -> bool:
+    """Whether ``job.source.kind`` is ``SourceKind.WEBSITE`` (or ``"website"``)."""
+    from .job import SourceKind
+
+    kind = getattr(getattr(job, "source", None), "kind", None)
+    if kind is SourceKind.WEBSITE:
+        return True
+    val = getattr(kind, "value", kind)
+    return isinstance(val, str) and val.strip().lower() == SourceKind.WEBSITE.value
+
+
+def _extract_url_gym_metadata(job: Any, manifest: Any) -> Mapping[str, Any] | None:
+    """Return URL-to-Gym metadata dict from ``job`` or ``manifest`` when present."""
+    for holder in (job, manifest):
+        meta = getattr(holder, "metadata", None)
+        raw = (
+            meta.get("url_gym")
+            if isinstance(meta, Mapping)
+            else getattr(meta, "url_gym", None)
+        )
+        if isinstance(raw, Mapping) and raw:
+            return raw
+    return None
+
+
+def _resolve_url_gym_blueprint_root(
+    authoring: Path,
+    bundle: Path,
+    url_gym_meta: Mapping[str, Any],
+) -> Path | None:
+    """Resolve ``blueprint_root`` across explicit metadata and standard output/bundle locations."""
+    candidates: list[Path] = []
+    explicit = url_gym_meta.get("blueprint_root")
+    if isinstance(explicit, (str, Path)) and str(explicit).strip():
+        candidates.append(Path(explicit))
+    candidates.extend(
+        [
+            bundle / "generated" / "tool-server" / "blueprint",
+            bundle / "tool-server" / "blueprint",
+            bundle / "blueprint",
+            bundle.parent / "blueprint",
+            authoring / "blueprint",
+            authoring / "generic-harness" / "blueprint",
+            authoring / "url-gym-capture",
+        ]
+    )
+    first_dir: Path | None = None
+    first_with_bp: Path | None = None
+    first_with_ref: Path | None = None
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if first_dir is None:
+            first_dir = candidate
+        has_bp = (candidate / "blueprint.json").is_file()
+        has_ref = (candidate / "reference").is_dir()
+        if has_bp and has_ref:
+            return candidate
+        if has_bp and first_with_bp is None:
+            first_with_bp = candidate
+        if has_ref and first_with_ref is None:
+            first_with_ref = candidate
+    return first_with_bp or first_with_ref or first_dir
+
+
+def _extract_secret_strings(raw_value: Any) -> list[str]:
+    """Extract raw and structured credential secret strings via the SSOT extractor."""
+    from .url_gym.scrub import extract_credential_secret_values
+
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val and val not in out:
+            out.append(val)
+
+    if isinstance(raw_value, Mapping):
+        for item in extract_credential_secret_values(raw_value):
+            _add(item)
+    elif isinstance(raw_value, str) and raw_value:
+        stripped = raw_value.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                for item in extract_credential_secret_values(parsed):
+                    _add(item)
+                return out
+        _add(raw_value)
+    return out
+
+
+def _secret_ref_key(ref: Any) -> str:
+    if ref is None:
+        return ""
+    raw = ref.get("key") if isinstance(ref, Mapping) else getattr(ref, "key", None)
+    return str(raw or "").strip()
+
+
+def _resolve_url_gym_secret_values(
+    job: Any,
+    *,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+    url_gym_meta: Mapping[str, Any] | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve declared ``TARGET_SITE_LOGIN`` / ``BROWSER_PROVIDER`` secret values for leak scanning.
+
+    Aligns lookup priority with ``url_gym.pipeline._resolve_website_secrets``:
+    checks ``resolved_secrets``, mounted secrets files (``DEFAULT_HOSTED_SECRETS_PATH``
+    overlaid by ``secrets_path``), ``job.secret_resolver``, and ``runtime_configuration_value``
+    by both ``alias`` and ``ref.key`` — while never reading raw host ``os.environ`` in hosted mode.
+    """
+    from .bundle_v2 import SecretPurpose
+    from .secrets import (
+        RUNTIME_CONFIGURATION_NAMES_ENV,
+        runtime_configuration_value,
+    )
+    from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH
+
+    target_purposes = frozenset(
+        {
+            SecretPurpose.TARGET_SITE_LOGIN.value,
+            SecretPurpose.BROWSER_PROVIDER.value,
+        }
+    )
+
+    declared_refs: dict[str, Any] = {}
+    agent = getattr(job, "agent", None)
+    raw_refs = getattr(agent, "secret_refs", None)
+    if isinstance(raw_refs, Mapping):
+        for alias, ref in raw_refs.items():
+            purpose = (
+                ref.get("purpose")
+                if isinstance(ref, Mapping)
+                else getattr(ref, "purpose", None)
+            )
+            purpose_val = str(getattr(purpose, "value", purpose) or "").strip().lower()
+            if purpose_val in target_purposes:
+                declared_refs[str(alias)] = ref
+
+    website = getattr(getattr(job, "source", None), "website", None)
+    auth_alias = getattr(website, "auth_secret_alias", None)
+    if isinstance(auth_alias, str) and auth_alias.strip():
+        cleaned_auth = auth_alias.strip()
+        if cleaned_auth not in declared_refs:
+            declared_refs[cleaned_auth] = (
+                raw_refs.get(cleaned_auth) if isinstance(raw_refs, Mapping) else None
+            )
+
+    file_secrets: dict[str, Any] = {}
+    candidate_paths: list[Path] = [DEFAULT_HOSTED_SECRETS_PATH]
+    if secrets_path is not None:
+        candidate_paths.append(Path(secrets_path))
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    file_secrets.update(loaded)
+            except (OSError, ValueError):
+                continue
+
+    env_source: Mapping[str, str] = (
+        environment if environment is not None else os.environ
+    )
+    exec_mode = getattr(job, "execution", None)
+    exec_val = str(getattr(exec_mode, "value", exec_mode) or "").strip().lower()
+    is_hosted = exec_val == "hosted" or RUNTIME_CONFIGURATION_NAMES_ENV in env_source
+    if is_hosted and RUNTIME_CONFIGURATION_NAMES_ENV not in env_source:
+        runtime_env: Mapping[str, str] = {
+            **env_source,
+            RUNTIME_CONFIGURATION_NAMES_ENV: "",
+        }
+    else:
+        runtime_env = env_source
+
+    resolver = getattr(job, "secret_resolver", None)
+    collected: list[str] = []
+
+    for alias, ref in declared_refs.items():
+        ref_key = _secret_ref_key(ref)
+        val: Any = None
+        if isinstance(resolved_secrets, Mapping):
+            if alias in resolved_secrets and resolved_secrets.get(alias):
+                val = resolved_secrets.get(alias)
+            elif ref_key and ref_key in resolved_secrets and resolved_secrets.get(ref_key):
+                val = resolved_secrets.get(ref_key)
+        if not val:
+            if alias in file_secrets and file_secrets.get(alias):
+                val = file_secrets.get(alias)
+            elif ref_key and ref_key in file_secrets and file_secrets.get(ref_key):
+                val = file_secrets.get(ref_key)
+        if not val and callable(resolver):
+            try:
+                val = resolver(alias)
+            except TypeError:
+                try:
+                    val = resolver(alias, ref)
+                except Exception:  # noqa: BLE001
+                    val = None
+            except Exception:  # noqa: BLE001
+                val = None
+            if not val and ref_key and ref_key != alias:
+                try:
+                    val = resolver(ref_key)
+                except Exception:  # noqa: BLE001
+                    val = None
+        if not val:
+            from_runtime = runtime_configuration_value(alias, environment=runtime_env)
+            if from_runtime:
+                val = from_runtime
+            elif ref_key:
+                from_ref_runtime = runtime_configuration_value(
+                    ref_key, environment=runtime_env
+                )
+                if from_ref_runtime:
+                    val = from_ref_runtime
+        if val is not None:
+            collected.extend(_extract_secret_strings(val))
+
+    if isinstance(url_gym_meta, Mapping):
+        raw_meta_secrets = url_gym_meta.get("secret_values") or ()
+        if isinstance(raw_meta_secrets, str) and raw_meta_secrets:
+            collected.extend(_extract_secret_strings(raw_meta_secrets))
+        elif isinstance(raw_meta_secrets, Sequence) and not isinstance(
+            raw_meta_secrets, (bytes, bytearray)
+        ):
+            for item in raw_meta_secrets:
+                if item:
+                    collected.extend(_extract_secret_strings(str(item)))
+
+    return tuple(dict.fromkeys(s for s in collected if s))
+
+
+def _extract_declared_simulated_sites(
+    job: Any, manifest: Any, contract: AgentContract
+) -> list[Any]:
+    """Collect declared simulated sites from ``job``, ``manifest``, and ``contract``."""
+    sites: list[Any] = []
+    for holder in (job, manifest):
+        meta = getattr(holder, "metadata", None)
+        if isinstance(meta, Mapping):
+            raw_sites = meta.get("simulated_sites")
+            if isinstance(raw_sites, Sequence) and not isinstance(
+                raw_sites, (str, bytes, bytearray)
+            ):
+                sites.extend(item for item in raw_sites if item)
+    surface = getattr(contract, "surface", None)
+    if surface is not None:
+        for site in getattr(surface, "sites", ()) or ():
+            if getattr(site, "mode", "simulated") == "simulated":
+                host = getattr(site, "host", None)
+                if host:
+                    sites.append({"host": host})
+    return sites
+
+
+def _parse_remote_browser_for_readiness(metadata: Any) -> Any:
+    """Parse ``metadata.remote_browser`` for soft readiness probing, returning None if absent/invalid."""
+    from .browser_environment import SitesProblem, remote_browser_config
+
+    if isinstance(metadata, Mapping):
+        raw_meta: Mapping[str, Any] = metadata
+    else:
+        raw_remote = getattr(metadata, "remote_browser", None)
+        if raw_remote is None:
+            return None
+        if hasattr(raw_remote, "model_dump"):
+            raw_meta = {"remote_browser": raw_remote.model_dump()}
+        elif isinstance(raw_remote, Mapping):
+            raw_meta = {"remote_browser": raw_remote}
+        else:
+            return None
+    try:
+        return remote_browser_config(raw_meta)
+    except SitesProblem:
+        return None
+
+
+def _resolve_remote_browser_secret_alias(
+    alias: str,
+    *,
+    job: Any,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+) -> str | None:
+    """Resolve one remote-browser secret alias without reading raw host env in hosted mode."""
+    cleaned = alias.strip()
+    if not cleaned:
+        return None
+    if isinstance(resolved_secrets, Mapping):
+        raw = resolved_secrets.get(cleaned)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+
+    from .secrets import RUNTIME_CONFIGURATION_NAMES_ENV, runtime_configuration_value
+    from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH
+
+    candidate_paths: list[Path] = [DEFAULT_HOSTED_SECRETS_PATH]
+    if secrets_path is not None:
+        candidate_paths.append(Path(secrets_path))
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(loaded, Mapping):
+                val = loaded.get(cleaned)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+
+    resolver = getattr(job, "secret_resolver", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(cleaned)
+        except Exception:  # noqa: BLE001
+            resolved = None
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+
+    exec_mode = getattr(job, "execution", None)
+    exec_val = str(getattr(exec_mode, "value", exec_mode) or "").strip().lower()
+    is_hosted = exec_val == "hosted" or RUNTIME_CONFIGURATION_NAMES_ENV in os.environ
+    runtime_env: Mapping[str, str] = (
+        {**os.environ, RUNTIME_CONFIGURATION_NAMES_ENV: ""}
+        if is_hosted and RUNTIME_CONFIGURATION_NAMES_ENV not in os.environ
+        else os.environ
+    )
+    from_runtime = runtime_configuration_value(cleaned, environment=runtime_env)
+    if isinstance(from_runtime, str) and from_runtime.strip():
+        return from_runtime.strip()
+    return None
+
+
+def _instantiate_readiness_provider(
+    remote_cfg: Any,
+    *,
+    api_key: str,
+    proxy_url: str | None,
+    work_dir: Path | None,
+    provider_factory: Callable[..., Any] | None,
+) -> Any:
+    import inspect
+
+    from . import cloud_browser
+    from .cloud_browser.base import CloudBrowserProvider
+
+    if provider_factory is None:
+        cls = cloud_browser.resolve(remote_cfg.provider)
+        return cls(
+            remote_cfg,
+            api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+        )
+    if isinstance(provider_factory, type) and issubclass(
+        provider_factory, CloudBrowserProvider
+    ):
+        return provider_factory(
+            remote_cfg,
+            api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+        )
+    sig = inspect.signature(provider_factory)
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if len(pos_params) == 0:
+        return provider_factory()
+    if len(pos_params) == 1:
+        return provider_factory(remote_cfg)
+    return provider_factory(remote_cfg, api_key)
+
+
+def _run_live_web_readiness_probe(
+    remote_cfg: Any,
+    *,
+    provider_factory: Callable[..., Any] | None = None,
+    cdp_version_probe: Callable[[Any], Mapping[str, Any]] | None = None,
+    api_key: str = "",
+    proxy_url: str | None = None,
+    work_dir: Path | None = None,
+    timeout_s: float = 15.0,
+) -> Any:
+    """Soft readiness probe for a remote cloud browser: create -> Browser.getVersion -> release.
+
+    Always releases the created session in ``finally`` even when probing fails, redacts URL and
+    credential secrets from diagnostics, and never enables RL eligibility.
+    """
+    from .cua_certification import CertificationCheckResult
+    from .visual_evidence import _strip_url_secrets
+
+    t0 = time.monotonic()
+    provider_obj: Any = None
+    session: Any = None
+    release_error: str | None = None
+    result: CertificationCheckResult | None = None
+
+    def _safe_text(text: str) -> str:
+        cleaned = _strip_url_secrets(text)
+        if api_key and api_key in cleaned:
+            cleaned = cleaned.replace(api_key, "***")
+        return cleaned
+
+    try:
+        provider_obj = _instantiate_readiness_provider(
+            remote_cfg,
+            api_key=api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+            provider_factory=provider_factory,
+        )
+        if hasattr(provider_obj, "open"):
+            session = provider_obj.open()
+        else:
+            session = provider_obj.create_session()
+
+        if cdp_version_probe is not None:
+            version_info = cdp_version_probe(session)
+        else:
+            from .cdp_transport import CdpWebSocketTransport
+
+            transport = CdpWebSocketTransport(
+                session.ws_url,
+                headers=getattr(session, "headers", None) or {},
+                connect_timeout=timeout_s,
+            )
+            try:
+                version_info = transport.call(
+                    "Browser.getVersion", {}, timeout=timeout_s
+                )
+            finally:
+                transport.close()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(version_info, Mapping):
+            result = CertificationCheckResult(
+                name="live_web_readiness",
+                status=CheckStatus.FAILED,
+                duration_ms=duration_ms,
+                detail="live_web_readiness_failed: Browser.getVersion returned non-mapping payload",
+                evidence={
+                    "provider": remote_cfg.provider,
+                    "session_id": str(getattr(session, "session_id", "") or ""),
+                },
+            )
+        else:
+            product = str(version_info.get("product") or "").strip()
+            protocol_version = str(version_info.get("protocolVersion") or "").strip()
+            if not product and not protocol_version:
+                result = CertificationCheckResult(
+                    name="live_web_readiness",
+                    status=CheckStatus.FAILED,
+                    duration_ms=duration_ms,
+                    detail="live_web_readiness_failed: Browser.getVersion returned empty payload",
+                    evidence={
+                        "provider": remote_cfg.provider,
+                        "session_id": str(getattr(session, "session_id", "") or ""),
+                    },
+                )
+            else:
+                result = CertificationCheckResult(
+                    name="live_web_readiness",
+                    status=CheckStatus.PASSED,
+                    duration_ms=duration_ms,
+                    detail="ok",
+                    evidence={
+                        "provider": remote_cfg.provider,
+                        "session_id": str(getattr(session, "session_id", "") or ""),
+                        "product": product,
+                        "protocol_version": protocol_version,
+                    },
+                )
+    except Exception as exc:  # noqa: BLE001
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        evidence: dict[str, Any] = {
+            "provider": remote_cfg.provider,
+            "error_type": type(exc).__name__,
+        }
+        sid = str(getattr(session, "session_id", "") or "")
+        if sid:
+            evidence["session_id"] = sid
+        result = CertificationCheckResult(
+            name="live_web_readiness",
+            status=CheckStatus.FAILED,
+            duration_ms=duration_ms,
+            detail=f"live_web_readiness_failed: {type(exc).__name__}: {_safe_text(str(exc))}",
+            evidence=evidence,
+        )
+    finally:
+        if session is not None and provider_obj is not None:
+            try:
+                if hasattr(provider_obj, "close"):
+                    provider_obj.close(session)
+                elif hasattr(provider_obj, "close_session"):
+                    provider_obj.close_session(session.session_id)
+            except Exception as exc:  # noqa: BLE001
+                release_error = f"{type(exc).__name__}: {_safe_text(str(exc))}"
+                logging.getLogger(__name__).warning(
+                    "live_web_readiness: failed releasing session %s (%s)",
+                    getattr(session, "session_id", "<unknown>"),
+                    release_error,
+                )
+
+    assert result is not None
+    if release_error:
+        result = CertificationCheckResult(
+            name=result.name,
+            status=result.status,
+            duration_ms=result.duration_ms,
+            detail=result.detail,
+            evidence={**result.evidence, "release_error": release_error},
+        )
+    return result
+
+
 async def _certify_surface(
     *,
     job: Any,
@@ -1260,8 +1800,12 @@ async def _certify_surface(
     factory: Any,
     work: Path,
     seed: int,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+    live_web_provider_factory: Callable[..., Any] | None = None,
+    live_web_cdp_version_probe: Callable[[Any], Mapping[str, Any]] | None = None,
 ) -> tuple[bool, str | None, tuple[RepairProblem, ...]]:
-    """Run the 4-check CUA surface certification inside ``validate_once``.
+    """Run the CUA surface certification (with ``clone_integrity`` pre-check for URL-to-Gym) inside ``validate_once``.
 
     Returns ``(rl_eligible, rl_blocked_reason, soft_problems)``.
     No-op for voice/chat bundles (empty ``environment_needs``).
@@ -1279,19 +1823,82 @@ async def _certify_surface(
     if not env_needs:
         return True, None, ()
 
-    from .cua_certification import certify_surface, live_site_certification_report
+    from .cua_certification import (
+        CertificationCheckResult,
+        CuaCertificationReport,
+        certify_surface,
+        live_site_certification_report,
+    )
     from .scenario_tools import load_scenarios as load_authored_scenarios
     from .world_door import SurfaceExecutor
 
     surface_kind = "desktop" if "desktop" in env_needs else "browser"
     cert_output = authoring / "generic-harness" / "cua-certification.json"
     if _is_live_site_environment(contract, job):
-        live_site_certification_report(
+        base_report = live_site_certification_report(
             environment=manifest.name,
             surface=surface_kind,
-            output=cert_output,
+            output=None,
         )
-        return False, "live_site", ()
+        readiness_problems: tuple[RepairProblem, ...] = ()
+        probe_result: CertificationCheckResult | None = None
+        remote_cfg = _parse_remote_browser_for_readiness(getattr(job, "metadata", None))
+        if remote_cfg is not None:
+            api_key = (
+                _resolve_remote_browser_secret_alias(
+                    remote_cfg.credential_alias,
+                    job=job,
+                    resolved_secrets=resolved_secrets,
+                    secrets_path=secrets_path,
+                )
+                if remote_cfg.credential_alias
+                else None
+            )
+            proxy_url = (
+                _resolve_remote_browser_secret_alias(
+                    remote_cfg.proxy_url_alias,
+                    job=job,
+                    resolved_secrets=resolved_secrets,
+                    secrets_path=secrets_path,
+                )
+                if remote_cfg.proxy_url_alias
+                else None
+            )
+            if (
+                live_web_provider_factory is not None
+                or live_web_cdp_version_probe is not None
+                or bool(api_key)
+            ):
+                probe_result = await asyncio.to_thread(
+                    _run_live_web_readiness_probe,
+                    remote_cfg,
+                    provider_factory=live_web_provider_factory,
+                    cdp_version_probe=live_web_cdp_version_probe,
+                    api_key=api_key or "",
+                    proxy_url=proxy_url,
+                    work_dir=work,
+                )
+                if not probe_result.passed:
+                    readiness_problems = (
+                        RepairProblem(
+                            code="live_web_readiness_failed",
+                            detail=probe_result.detail,
+                            severity="soft",
+                        ),
+                    )
+        final_report = (
+            CuaCertificationReport(
+                environment=base_report.environment,
+                surface=base_report.surface,
+                certified=False,
+                checks=(*base_report.checks, probe_result),
+                timestamp=base_report.timestamp,
+            )
+            if probe_result is not None
+            else base_report
+        )
+        final_report.save(cert_output)
+        return False, "live_site", readiness_problems
 
     authored = load_authored_scenarios(authoring)
     try:
@@ -1332,6 +1939,69 @@ async def _certify_surface(
             surface_executor.browser = live_browser
             surface_executor.desktop = live_desktop
 
+    pre_checks: tuple[Callable[..., Any], ...] = ()
+    is_website = _is_website_source(job)
+    url_gym_meta = _extract_url_gym_metadata(job, manifest)
+    if is_website and url_gym_meta is None:
+        # Fail closed: a SourceKind.WEBSITE build MUST NEVER skip clone_integrity
+        # or certify 4/4 when url_gym metadata was dropped or corrupt.
+        def _fail_missing_url_gym_metadata() -> CertificationCheckResult:
+            return CertificationCheckResult(
+                name="clone_integrity",
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail=(
+                    "missing_url_gym_metadata: website source job is missing "
+                    "url_gym metadata required for clone_integrity"
+                ),
+                evidence={
+                    "reason": "missing_url_gym_metadata",
+                    "failed_sub_checks": ["missing_url_gym_metadata"],
+                },
+            )
+
+        pre_checks = (_fail_missing_url_gym_metadata,)
+    elif url_gym_meta is not None:
+        from .url_gym.clone_integrity import (
+            CloneIntegrityContext,
+            check_clone_integrity,
+        )
+
+        track = str(
+            url_gym_meta.get("track")
+            or url_gym_meta.get("resolved_track")
+            or "replay"
+        ).strip().lower()
+        blueprint_root = _resolve_url_gym_blueprint_root(
+            authoring, bundle, url_gym_meta
+        )
+        secret_values = _resolve_url_gym_secret_values(
+            job,
+            resolved_secrets=resolved_secrets,
+            secrets_path=secrets_path,
+            url_gym_meta=url_gym_meta,
+        )
+        clone_ctx = CloneIntegrityContext(
+            bundle_root=bundle,
+            track=track,
+            world=world,
+            executor=surface_executor,
+            scenarios=authored,
+            blueprint_root=blueprint_root,
+            secret_values=secret_values,
+            metadata=dict(url_gym_meta),
+        )
+        pre_checks = (lambda: check_clone_integrity(clone_ctx),)
+
+    declared_simulated_sites = _extract_declared_simulated_sites(
+        job, manifest, contract
+    )
+    probe_url_gym_meta = (
+        url_gym_meta
+        if url_gym_meta is not None
+        else ({"source_kind": "website"} if is_website else None)
+    )
+
     report = await certify_surface(
         authored,
         world=world,
@@ -1340,17 +2010,31 @@ async def _certify_surface(
         output=cert_output,
         environment=manifest.name,
         surface=surface_kind,
+        pre_checks=pre_checks,
+        simulated_sites=declared_simulated_sites,
+        url_gym_metadata=probe_url_gym_meta,
+        bundle_root=bundle,
     )
     if report.certified:
         return True, None, ()
+    failing_checks = [
+        check
+        for check in report.checks
+        if not check.passed
+        and not (
+            check.status is CheckStatus.NOT_RUN
+            and check.detail == "pre_check_failed"
+        )
+    ]
+    if not failing_checks:
+        failing_checks = [check for check in report.checks if not check.passed]
     soft_problems = tuple(
         RepairProblem(
             code=f"cua_certification_failed:{check.name}",
             detail=check.detail,
             severity="soft",
         )
-        for check in report.checks
-        if not check.passed
+        for check in failing_checks
     )
     return False, "cua_certification_failed", soft_problems
 
@@ -2665,12 +3349,24 @@ async def validate_once(
                     factory=factory,
                     work=work,
                     seed=job.seed or 0,
+                    resolved_secrets=redaction_values,
+                    secrets_path=secrets_path,
                 )
                 cert_artifact = authoring / "generic-harness" / "cua-certification.json"
                 meta_updates: dict[str, Any] = {}
                 if cert_artifact.is_file():
                     shutil.copyfile(cert_artifact, bundle / "cua-certification.json")
-                if not rl_eligible:
+                    eligible = bool(rl_eligible)
+                    meta_updates["rl_eligible"] = eligible
+                    if not eligible:
+                        if rl_blocked_reason:
+                            meta_updates["rl_blocked_reason"] = rl_blocked_reason
+                    elif (
+                        isinstance(getattr(manifest, "metadata", None), Mapping)
+                        and "rl_blocked_reason" in manifest.metadata
+                    ):
+                        meta_updates["rl_blocked_reason"] = None
+                elif not rl_eligible:
                     meta_updates["rl_eligible"] = False
                     if rl_blocked_reason:
                         meta_updates["rl_blocked_reason"] = rl_blocked_reason
