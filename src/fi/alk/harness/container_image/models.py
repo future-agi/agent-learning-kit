@@ -157,7 +157,10 @@ def default_not_read_items() -> list[NotReadItem]:
         NotReadItem(
             id="network",
             label="Live external services & network traffic",
-            detail="Inspection runs in a sealed --network=none sandbox; outbound calls are refused.",
+            detail=(
+                "The image is never started; its files are copied out and read "
+                "in a sealed sandbox."
+            ),
         ),
         NotReadItem(
             id="db_internals",
@@ -199,24 +202,46 @@ class ContainerImageError(RuntimeError):
         self.stages = list(stages)
 
 
+AUTO_RUNTIME = "auto"
+
+
 class ContainerRuntime(str, Enum):
     POSTGRES_REST = "postgres_rest"
+    POSTGRES_MCP = "postgres_mcp"
     MYSQL_REST = "mysql_rest"
+    MYSQL_MCP = "mysql_mcp"
+    SQLITE_REST = "sqlite_rest"
     SQLITE_MCP = "sqlite_mcp"
 
     @property
     def source_engine(self) -> str:
-        if self is ContainerRuntime.POSTGRES_REST:
+        if self in (ContainerRuntime.POSTGRES_REST, ContainerRuntime.POSTGRES_MCP):
             return "postgres"
-        if self is ContainerRuntime.MYSQL_REST:
+        if self in (ContainerRuntime.MYSQL_REST, ContainerRuntime.MYSQL_MCP):
             return "mysql"
         return "sqlite"
+
+    @property
+    def surface(self) -> Literal["rest", "mcp"]:
+        if self in (
+            ContainerRuntime.POSTGRES_REST,
+            ContainerRuntime.MYSQL_REST,
+            ContainerRuntime.SQLITE_REST,
+        ):
+            return "rest"
+        return "mcp"
 
 
 SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
 
 ProbeSource = Literal["docker", "fixture"]
+ArtifactOrigin = Literal["image", "supplied"]
+ArtifactSourceKey = Literal["tables", "tools"]
 PersonalDataAction = Literal["replace_with_generated_data", "drop_column"]
+
+
+def default_artifact_sources() -> dict[ArtifactSourceKey, ArtifactOrigin]:
+    return {"tables": "image", "tools": "image"}
 
 ProofCheckName = Literal[
     "starts_from_pinned_image",
@@ -275,7 +300,7 @@ _EXAMPLE_KEYS = frozenset({"example", "examples"})
 
 
 def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
-    """Validate that ``runtime`` is a supported container world runtime."""
+    """Validate that ``runtime`` is a concrete supported container world runtime."""
     if isinstance(runtime, ContainerRuntime):
         return runtime
     if not isinstance(runtime, str):
@@ -302,6 +327,15 @@ def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
         ) from None
 
 
+def validate_inspect_runtime(
+    runtime: str | ContainerRuntime,
+) -> ContainerRuntime | None:
+    """Validate an inspection runtime request, returning ``None`` for ``'auto'``."""
+    if isinstance(runtime, str) and runtime.strip() == AUTO_RUNTIME:
+        return None
+    return validate_runtime(runtime)
+
+
 def validate_release_name(name: str) -> str:
     """Validate that a sealed environment release name matches ``_SLUG_PATTERN``."""
     if not isinstance(name, str) or not _SLUG_RE.fullmatch(name):
@@ -310,6 +344,45 @@ def validate_release_name(name: str) -> str:
             f"release name {name!r} must match {_SLUG_PATTERN}",
         )
     return name
+
+
+def validate_inspect_image_ref(image_ref: str) -> str:
+    """Validate an OCI image reference for inspect, accepting either a pinned digest or a tag."""
+    if not isinstance(image_ref, str) or not image_ref:
+        detail = "image reference must be a non-empty string"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if image_ref.startswith("-") or _SHELL_META_RE.search(image_ref):
+        detail = "image reference contains disallowed whitespace, leading flag, or shell metacharacters"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if ".." in image_ref or "//" in image_ref:
+        detail = "image reference contains disallowed path sequence"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if "@" in image_ref:
+        return validate_pinned_image_ref(image_ref)
+    if not _OCI_NAME_RE.fullmatch(image_ref):
+        detail = f"invalid image reference {image_ref!r}"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    return image_ref
 
 
 def validate_pinned_image_ref(image_ref: str) -> str:
@@ -389,16 +462,23 @@ def validate_pinned_image_ref(image_ref: str) -> str:
     return image_ref
 
 
-def strip_example_values(value: Any) -> Any:
+_MAX_STRIP_DEPTH = 64
+
+
+def strip_example_values(value: Any, *, _depth: int = 0) -> Any:
     """Recursively remove ``example``/``examples`` keys so sample row values never persist."""
+    if _depth > _MAX_STRIP_DEPTH:
+        raise ValueError(
+            f"nested specification exceeds maximum depth of {_MAX_STRIP_DEPTH}"
+        )
     if isinstance(value, dict):
         return {
-            key: strip_example_values(item)
+            key: strip_example_values(item, _depth=_depth + 1)
             for key, item in value.items()
             if key not in _EXAMPLE_KEYS
         }
     if isinstance(value, list):
-        return [strip_example_values(item) for item in value]
+        return [strip_example_values(item, _depth=_depth + 1) for item in value]
     return value
 
 
@@ -423,6 +503,10 @@ class ImageProbeOutput(_Strict):
     openapi_spec: dict[str, Any] | None = None
     mcp_tools: list[dict[str, Any]] | None = None
     declared_runtime: str | None = None
+    detected_engine: Literal["sqlite", "postgres", "mysql", "sql"] | None = None
+    detected_schema_source: str | None = None
+    detected_openapi_source: str | None = None
+    detected_mcp_source: str | None = None
     probe_source: ProbeSource = "fixture"
     resolved_image_digest: str | None = None
     errors: list[str] = Field(default_factory=list)
@@ -456,12 +540,30 @@ class ContainerImageInspection(_Strict):
     schema_sql: str = ""
     stages: list[InspectionStage] = Field(default_factory=build_completed_stages)
     not_read: list[NotReadItem] = Field(default_factory=default_not_read_items)
+    artifact_sources: dict[ArtifactSourceKey, ArtifactOrigin] = Field(
+        default_factory=default_artifact_sources
+    )
     inspected_at: str = Field(default_factory=_utc_now_iso)
 
     # Non-serializable in-process attestation set only by ``inspect_container_image``
     # after a real Docker probe succeeds. Deserialized JSON payloads leave this None so
     # callers cannot spoof ``probe_source="docker"`` without live digest re-verification.
     _verified_docker_digest: str | None = PrivateAttr(default=None)
+
+    @field_validator("artifact_sources")
+    @classmethod
+    def _normalize_artifact_sources(
+        cls, value: Mapping[str, str]
+    ) -> dict[ArtifactSourceKey, ArtifactOrigin]:
+        normalized: dict[ArtifactSourceKey, ArtifactOrigin] = {
+            "tables": "image",
+            "tools": "image",
+        }
+        for key in ("tables", "tools"):
+            raw = value.get(key)
+            if raw in ("image", "supplied"):
+                normalized[key] = raw
+        return normalized
 
     @field_validator("image_ref")
     @classmethod
@@ -523,6 +625,9 @@ class ContainerProofReport(_Strict):
 
 
 __all__ = [
+    "AUTO_RUNTIME",
+    "ArtifactOrigin",
+    "ArtifactSourceKey",
     "CheckConstraint",
     "ContainerImageError",
     "ContainerImageInspection",
@@ -554,8 +659,11 @@ __all__ = [
     "ToolDefinition",
     "build_completed_stages",
     "build_failed_stages",
+    "default_artifact_sources",
     "default_not_read_items",
     "strip_example_values",
+    "validate_inspect_image_ref",
+    "validate_inspect_runtime",
     "validate_pinned_image_ref",
     "validate_release_name",
     "validate_runtime",

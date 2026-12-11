@@ -11,17 +11,23 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
 import shlex
 import shutil
 import stat
 import subprocess
-from collections.abc import Sequence
+import urllib.parse
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+
+if TYPE_CHECKING:
+    from packaging.specifiers import SpecifierSet
 
 from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
 
@@ -398,28 +404,31 @@ def _language_version(value: str, default: str) -> str:
     return match.group(1) if match else default
 
 
-def _python_language_version(
-    root: Path, configured: str, *, interpreter_selector: bool = False
-) -> str:
-    """Choose an image version or a native interpreter constraint.
+# Preinstalled by Dockerfile.hosted; sandbox egress blocks CPython downloads.
+_NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
 
-    ``>=3.10`` is a compatibility floor, not an instruction to use 3.10. Selecting the first
-    number from it makes otherwise reproducible projects fail as transitive dependencies retire
-    old interpreter wheels. Exact patch values remain exact; native minor selectors let uv
-    resolve a compatible patch. Image ranges prefer the harness' stable default.
-    """
-    from packaging.markers import InvalidMarker, Marker
-    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+def _minor_in_specifier(minor: str, specifier: SpecifierSet) -> bool:
+    """Return True if any patch release of ``minor`` satisfies ``specifier``."""
     from packaging.version import Version
 
-    declared = configured.strip()
-    document = _pyproject_document(root / "pyproject.toml")
-    requires = str(document.get("project", {}).get("requires-python", "") or "").strip()
-    environments = document.get("tool", {}).get("uv", {}).get("environments", [])
+    return Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier
+
+
+def _uv_environment_filter(
+    document: dict[str, Any],
+) -> tuple[object, Callable[[str], bool]]:
+    """Return ``(raw_environments, supported)`` from ``[tool.uv].environments``."""
+    from packaging.markers import InvalidMarker, Marker
+
+    tool = document.get("tool")
+    uv_cfg = tool.get("uv") if isinstance(tool, dict) else None
+    environments = uv_cfg.get("environments", []) if isinstance(uv_cfg, dict) else []
     # shortcut: uv validates platform and patch markers until selection models the target environment.
     python_only = isinstance(environments, list) and all(
         isinstance(item, str)
-        and set(re.findall(r"[A-Za-z_]\w*", item)) <= {"python_version", "and", "or", "in", "not"}
+        and set(re.findall(r"[A-Za-z_]\w*", item))
+        <= {"python_version", "and", "or", "in", "not"}
         for item in environments
     )
     try:
@@ -432,8 +441,66 @@ def _python_language_version(
             marker.evaluate({"python_version": ".".join(version.split(".")[:2])})
             for marker in markers
         )
+
+    return environments, supported
+
+
+def _native_python_minor(
+    declared: str,
+    project: SpecifierSet,
+    supported: Callable[[str], bool],
+) -> str:
+    """Substitute an unprovisioned minor with a preinstalled native Python when admitted."""
+    from packaging.version import Version
+
+    if (
+        not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
+        or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
+    ):
+        return declared
+    minor_allowed = (
+        Version(declared) in project
+        if declared.count(".") >= 2
+        else _minor_in_specifier(declared, project)
+    )
+    if not minor_allowed:
+        return declared
+    return next(
+        (
+            v
+            for v in _NATIVE_PYTHONS
+            if _minor_in_specifier(v, project) and supported(v)
+        ),
+        declared,
+    )
+
+
+def _python_language_version(
+    root: Path, configured: str, *, interpreter_selector: bool = False
+) -> str:
+    """Choose an image version or a native interpreter constraint.
+
+    ``>=3.10`` is a compatibility floor, not an instruction to use 3.10. Selecting the first
+    number from it makes otherwise reproducible projects fail as transitive dependencies retire
+    old interpreter wheels. Exact patch values remain exact; native minor selectors let uv
+    resolve a compatible patch. Image ranges prefer the harness' stable default.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.version import Version
+
+    declared = configured.strip()
+    document = _pyproject_document(root / "pyproject.toml")
+    project_table = document.get("project")
+    requires = (
+        str(project_table.get("requires-python", "") or "").strip()
+        if isinstance(project_table, dict)
+        else ""
+    )
+    environments, supported = _uv_environment_filter(document)
     try:
         project = SpecifierSet(requires)
+        if interpreter_selector:
+            declared = _native_python_minor(declared, project, supported)
         if re.fullmatch(r"3\.\d+", declared) and supported(declared):
             if interpreter_selector:
                 return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))
@@ -448,8 +515,17 @@ def _python_language_version(
                 return declared
         else:
             specifier = SpecifierSet(declared)
-            for candidate in ("3.12", "3.13", "3.11", "3.10", "3.14", "3.9"):
-                if Version(candidate) in specifier and Version(candidate) in project and supported(candidate):
+            candidates = (
+                (*_NATIVE_PYTHONS, "3.10", "3.9")
+                if interpreter_selector
+                else ("3.12", "3.13", "3.11", "3.10", "3.14", "3.9")
+            )
+            for candidate in candidates:
+                if (
+                    Version(candidate) in specifier
+                    and Version(candidate) in project
+                    and supported(candidate)
+                ):
                     return candidate
     except (InvalidSpecifier, ValueError):
         pass
@@ -625,6 +701,384 @@ def python_workspace_root(source: Path, component: Path) -> Path:
         if component in python_workspace_members(ancestor):
             return ancestor
     return component
+
+
+_INLINE_REQ_COMMENT = re.compile(r"(?:^|\s)#.*$")
+_REMOTE_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
+_TRAILING_EXTRAS = re.compile(r"\[[^\]]*\]$")
+_TRAILING_REQ_OPTION = re.compile(r"\s+(?:--[A-Za-z]|-C(?:\s|=|$)).*$")
+_MAX_REQUIREMENTS_DEPTH = 16
+_MAX_REQUIREMENTS_FILES = 100
+_MAX_REQUIREMENTS_FILE_BYTES = 1024 * 1024
+_PATH_OPTION_FLAGS: tuple[tuple[str | None, str, str], ...] = (
+    ("-e", "--editable", "requirement"),
+    ("-r", "--requirement", "include"),
+    ("-c", "--constraint", "include"),
+    ("-f", "--find-links", "find_links"),
+    ("-i", "--index-url", "index"),
+    (None, "--pypi-url", "index"),
+    (None, "--extra-index-url", "index"),
+)
+_OTHER_VALUE_OPTIONS = frozenset(
+    {
+        "--no-binary",
+        "--only-binary",
+        "--trusted-host",
+        "--use-feature",
+        "--hash",
+        "-C",
+        "--config-settings",
+        "--global-option",
+        "--install-option",
+    }
+)
+
+
+def _strip_matching_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        return token[1:-1]
+    return token
+
+
+def _requirements_logical_lines(text: str) -> list[str]:
+    """Join backslash line continuations and strip comments as pip/uv do."""
+    joined: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        if raw.lstrip().startswith("#"):
+            if pending:
+                cleaned = _INLINE_REQ_COMMENT.sub("", pending + " " + raw).strip()
+                pending = ""
+                if cleaned:
+                    joined.append(cleaned)
+            continue
+        if raw.endswith("\\"):
+            pending += raw[:-1]
+            continue
+        line = pending + raw
+        pending = ""
+        cleaned = _INLINE_REQ_COMMENT.sub("", line).strip()
+        if cleaned:
+            joined.append(cleaned)
+    if pending:
+        cleaned = _INLINE_REQ_COMMENT.sub("", pending).strip()
+        if cleaned:
+            joined.append(cleaned)
+    return joined
+
+
+def _walk_requirements_graph(
+    roots: Sequence[Path],
+    *,
+    resolve_file: Callable[[Path], tuple[Path, Path] | None],
+    on_line: Callable[[Path, Path, str], list[Path]],
+    allow_cycles: bool = False,
+) -> None:
+    """Walk a requirements.txt include graph with shared limits, cycle handling, and line parsing."""
+    visited: set[Path] = set()
+    active: set[Path] = set()
+
+    def visit(ref: Path, depth: int) -> None:
+        if depth > _MAX_REQUIREMENTS_DEPTH:
+            raise GeneratedRuntimeError("generated_runtime_requirements_limit")
+        resolved = resolve_file(ref)
+        if resolved is None:
+            return
+        key, disk_path = resolved
+        if key in active:
+            if not allow_cycles:
+                raise GeneratedRuntimeError("generated_runtime_requirements_cycle")
+            return
+        if key in visited:
+            return
+        if (
+            len(visited) >= _MAX_REQUIREMENTS_FILES
+            or disk_path.stat().st_size > _MAX_REQUIREMENTS_FILE_BYTES
+        ):
+            raise GeneratedRuntimeError("generated_runtime_requirements_limit")
+        visited.add(key)
+        active.add(key)
+        try:
+            text = disk_path.read_text(encoding="utf-8", errors="replace")
+            for line in _requirements_logical_lines(text):
+                for child in on_line(ref, key, line):
+                    visit(child, depth + 1)
+        finally:
+            active.remove(key)
+
+    for root_ref in roots:
+        visit(root_ref, 0)
+
+
+def _split_requirement_tokens(line: str) -> list[str]:
+    # Normalize Windows path separators (preserving POSIX `\ ` space escapes) so POSIX
+    # shlex keeps `--flag='a b.txt'` intact without stripping Windows backslashes.
+    normalized = re.sub(r"\\(?! )", "/", line)
+    try:
+        return shlex.split(normalized, posix=True)
+    except ValueError:
+        try:
+            return shlex.split(normalized, posix=False)
+        except ValueError:
+            return normalized.split()
+
+
+def _match_path_option_flag(
+    parts: list[str], index: int
+) -> tuple[str, str | None, int] | None:
+    """Match a ``-e``/``-r``/``-c``/``-f``/``-i`` (or long) option at ``parts[index]``."""
+    token = parts[index]
+    for short, long_opt, kind in _PATH_OPTION_FLAGS:
+        if token == long_opt or (short is not None and token == short):
+            value = (
+                _strip_matching_quotes(parts[index + 1])
+                if index + 1 < len(parts)
+                else None
+            )
+            return kind, (value or None), index + 2
+        if token.startswith(f"{long_opt}="):
+            value = _strip_matching_quotes(token.partition("=")[2])
+            return kind, (value or None), index + 1
+        if (
+            short is not None
+            and token.startswith(short)
+            and not token.startswith("--")
+            and len(token) > len(short)
+        ):
+            raw = (
+                token[len(short) + 1 :]
+                if token.startswith(f"{short}=")
+                else token[len(short) :]
+            )
+            value = _strip_matching_quotes(raw)
+            return kind, (value or None), index + 1
+    return None
+
+
+def _requirement_directives(line: str) -> list[tuple[str, str]]:
+    """Extract ``(kind, token)`` path/URL directives from one logical requirements.txt line.
+
+    ``kind`` is one of ``"include"`` (``-r``/``-c``), ``"find_links"`` (``-f``), or
+    ``"requirement"`` (``-e``, bare local path, ``file:`` URI, or PEP 508 direct URL).
+    """
+    parts = _split_requirement_tokens(line)
+    if not parts:
+        return []
+    head = _strip_matching_quotes(parts[0])
+    if parts[0].startswith("-"):
+        directives: list[tuple[str, str]] = []
+        index = 0
+        while index < len(parts):
+            matched = _match_path_option_flag(parts, index)
+            if matched is not None:
+                kind, value, index = matched
+                if value:
+                    directives.append((kind, value))
+                continue
+            if parts[index] in _OTHER_VALUE_OPTIONS:
+                index += 2
+            else:
+                index += 1
+        return directives
+    if head.startswith((".", "/")) or head.lower().startswith("file:"):
+        return [("requirement", head)]
+    cleaned = _TRAILING_REQ_OPTION.sub("", line).strip()
+    try:
+        req = Requirement(cleaned)
+    except InvalidRequirement:
+        if "/" in head or "\\" in head or (len(head) >= 2 and head[1] == ":"):
+            return [("requirement", head)]
+        return []
+    return [("requirement", req.url)] if req.url else []
+
+
+def _single_include_directive(line: str) -> str | None:
+    """Return the path when ``line`` is solely a ``-r``/``-c`` include directive."""
+    parts = _split_requirement_tokens(line)
+    if not parts or not parts[0].startswith("-"):
+        return None
+    matched = _match_path_option_flag(parts, 0)
+    if matched is None:
+        return None
+    kind, value, next_index = matched
+    if kind != "include" or not value or next_index != len(parts):
+        return None
+    return value
+
+
+def python_requirements_root(source: Path, component: Path) -> Path:
+    """Common ancestor inside ``source`` needed when ``component/requirements.txt`` (or its
+    nested ``-r``/``-c`` includes) references parent or sibling paths (e.g. ``-e ../../..``,
+    ``pkg @ file://../../../``, ``-r ../../common.txt``, or ``-f ../../wheels``).
+
+    Supplemental ``runtime.requirements_files`` are validated by ``select_python_requirements``
+    to stay strictly inside ``component`` without URLs or editable installs, so only
+    ``component/requirements.txt`` and its include graph can require widening.
+
+    Rejects absolute local paths, non-relative ``file://`` host authorities, missing nested
+    ``-r``/``-c`` includes, paths escaping ``source``, oversized requirements files, and
+    symlinks resolving outside ``source``; widens to include resolved in-repo symlink targets
+    so staging succeeds. Returns ``component`` unchanged when no requirement points outside
+    ``component``.
+    """
+    # shortcut: widens to the whole common ancestor directory rather than pruning unreferenced
+    # sibling directories; safe because normal staging checks and exclusions still apply.
+    source, component = source.resolve(), component.resolve()
+    if not component.is_relative_to(source):
+        raise GeneratedRuntimeError("generated_runtime_workspace_path_invalid")
+    root_req = component / "requirements.txt"
+    if not root_req.is_file():
+        return component
+
+    root = component
+
+    def _validate_target(base: Path, rel: str) -> tuple[Path, Path]:
+        current = base
+        for part in Path(rel).parts:
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                # Resolve symlinked segments before stepping up, matching OS/pip/uv traversal.
+                try:
+                    current = current.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    ) from exc
+                if not current.is_relative_to(source):
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    )
+                current = current.parent
+                if not current.is_relative_to(source):
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    )
+            else:
+                current = current / part
+        target = Path(os.path.normpath(str(current)))
+        if not target.is_relative_to(source):
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {rel}"
+            )
+        try:
+            resolved = target.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {rel}"
+            ) from exc
+        if not resolved.is_relative_to(source):
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {rel}"
+            )
+        return target, resolved
+
+    def _widen(target: Path, resolved: Path) -> None:
+        nonlocal root
+        if target.is_relative_to(root) and resolved.is_relative_to(root):
+            return
+        root = Path(os.path.commonpath([str(root), str(target), str(resolved)]))
+
+    def _resolve_req_file(req_file: Path) -> tuple[Path, Path] | None:
+        try:
+            resolved_req = req_file.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {req_file.name}"
+            ) from exc
+        if not resolved_req.is_relative_to(source) or not resolved_req.is_file():
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_path_invalid: {req_file.name}"
+            )
+        _widen(req_file, resolved_req)
+        return resolved_req, resolved_req
+
+    def _handle_line(req_file: Path, _key: Path, line: str) -> list[Path]:
+        includes: list[Path] = []
+        for kind, token in _requirement_directives(line):
+            bare = token.split("#", 1)[0].strip()
+            if not bare:
+                continue
+            lower = bare.lower()
+            if lower.startswith("file:"):
+                rest = bare[5:]
+                if rest.startswith("//"):
+                    # Match uv's relative `file://../../../` URIs while rejecting absolute
+                    # paths (`file:///...`) and host authorities (`file://host/...`).
+                    unquoted = urllib.parse.unquote(rest.removeprefix("//"))
+                    if "\x00" in unquoted:
+                        raise GeneratedRuntimeError(
+                            f"generated_runtime_requirements_path_invalid: {token}"
+                        )
+                    first_segment = unquoted.replace("\\", "/").split("/", 1)[0]
+                    if first_segment not in {".", ".."}:
+                        if kind in {"find_links", "index"}:
+                            # Absolute index/find-links paths are never staged and pip
+                            # ignores missing ones; skip without widening or failing.
+                            continue
+                        raise GeneratedRuntimeError(
+                            f"generated_runtime_requirements_path_invalid: {token}"
+                        )
+                    rel = unquoted
+                else:
+                    rel = urllib.parse.unquote(rest)
+            elif _REMOTE_URL_SCHEME.match(bare) or lower.startswith(_VCS_PREFIXES):
+                continue
+            else:
+                rel = _TRAILING_EXTRAS.sub("", bare) if kind == "requirement" else bare
+            rel = rel.replace("\\", "/")
+            if not rel or "\x00" in rel:
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_requirements_path_invalid: {token}"
+                )
+            if (
+                os.path.isabs(rel)
+                or rel.startswith("/")
+                or (len(rel) >= 2 and rel[1] == ":")
+            ):
+                if kind in {"find_links", "index"}:
+                    continue
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_requirements_path_invalid: {token}"
+                )
+            if kind == "include":
+                # pip and uv resolve nested -r/-c paths relative to the including file.
+                target, resolved = _validate_target(req_file.parent, rel)
+                if not resolved.is_file():
+                    raise GeneratedRuntimeError(
+                        f"generated_runtime_requirements_path_invalid: {rel}"
+                    )
+                _widen(target, resolved)
+                includes.append(target)
+            elif kind == "find_links":
+                # pip resolves -f relative to the including file if that path exists, else CWD.
+                if req_file.parent != component:
+                    candidate = Path(
+                        os.path.normpath(os.path.join(str(req_file.parent), rel))
+                    )
+                    if candidate.is_relative_to(source) and (
+                        candidate.exists() or candidate.is_symlink()
+                    ):
+                        target, resolved = _validate_target(req_file.parent, rel)
+                    else:
+                        target, resolved = _validate_target(component, rel)
+                else:
+                    target, resolved = _validate_target(component, rel)
+                _widen(target, resolved)
+            else:
+                # pip and uv resolve requirement and index paths relative to CWD.
+                target, resolved = _validate_target(component, rel)
+                _widen(target, resolved)
+        return includes
+
+    _walk_requirements_graph(
+        [root_req],
+        resolve_file=_resolve_req_file,
+        on_line=_handle_line,
+        allow_cycles=True,
+    )
+    return root
 
 
 def _dependency_groups(document: dict[str, Any]) -> list[str]:
@@ -894,13 +1348,9 @@ def select_python_requirements(
     root: Path, requested: list[str], *, context_excludes: tuple[str, ...] = ()
 ) -> tuple[str, ...]:
     """Validate selected manifests and their local include graph before packaging."""
-    from packaging.requirements import InvalidRequirement, Requirement
-
     root = root.resolve()
-    visited: set[Path] = set()
-    active: set[Path] = set()
 
-    def visit(relative: Path) -> None:
+    def _resolve(relative: Path) -> tuple[Path, Path]:
         target = root / relative
         if (
             relative.is_absolute()
@@ -919,63 +1369,43 @@ def select_python_requirements(
             raise GeneratedRuntimeError(
                 f"generated_runtime_requirements_path_invalid: {relative}"
             )
-        relative = target.resolve().relative_to(root)
-        if _context_path_excluded(relative, context_excludes):
+        canonical = target.resolve().relative_to(root)
+        if _context_path_excluded(canonical, context_excludes):
             raise GeneratedRuntimeError(
-                f"generated_runtime_requirements_path_invalid: {relative}"
+                f"generated_runtime_requirements_path_invalid: {canonical}"
             )
-        if relative in active:
-            raise GeneratedRuntimeError("generated_runtime_requirements_cycle")
-        if relative in visited:
-            return
-        if len(visited) >= 100 or target.stat().st_size > 1024 * 1024:
-            raise GeneratedRuntimeError("generated_runtime_requirements_limit")
-        visited.add(relative)
-        active.add(relative)
-        lines = []
-        pending = ""
-        for line in target.read_text(encoding="utf-8").splitlines():
-            if line.lstrip().startswith("#"):
-                line = " " + line
-            elif line.endswith("\\"):
-                pending += line.rstrip("\\")
-                continue
-            lines.append(pending + line)
-            pending = ""
-        if pending:
-            lines.append(pending)
-        for line in lines:
-            line = re.split(r"\s+#", line, maxsplit=1)[0].strip()
-            if not line or line.startswith("#"):
-                continue
-            include = re.fullmatch(
-                r"(?:-r\s*|--requirement[ =]|-c\s*|--constraint[ =])([^\s]+)", line
+        return canonical, target
+
+    def _handle_line(_ref: Path, canonical: Path, line: str) -> list[Path]:
+        include = _single_include_directive(line)
+        if include is not None:
+            return [canonical.parent / include]
+        hashed = re.fullmatch(
+            r"(.+?)(?:\s+--hash(?:=|\s+)(?:sha256:[a-fA-F0-9]{64}"
+            r"|sha384:[a-fA-F0-9]{96}|sha512:[a-fA-F0-9]{128}))+",
+            line,
+        )
+        if hashed:
+            line = hashed.group(1)
+        try:
+            requirement = Requirement(line)
+        except InvalidRequirement as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_entry_unsupported: {canonical}"
+            ) from exc
+        if requirement.url:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_url_unsupported: {canonical}"
             )
-            if include:
-                visit(relative.parent / include.group(1))
-                continue
-            hashed = re.fullmatch(
-                r"(.+?)(?:\s+--hash(?:=|\s+)(?:sha256:[a-fA-F0-9]{64}"
-                r"|sha384:[a-fA-F0-9]{96}|sha512:[a-fA-F0-9]{128}))+",
-                line,
-            )
-            if hashed:
-                line = hashed.group(1)
-            try:
-                requirement = Requirement(line)
-            except InvalidRequirement as exc:
-                raise GeneratedRuntimeError(
-                    f"generated_runtime_requirements_entry_unsupported: {relative}"
-                ) from exc
-            if requirement.url:
-                raise GeneratedRuntimeError(
-                    f"generated_runtime_requirements_url_unsupported: {relative}"
-                )
-        active.remove(relative)
+        return []
 
     names = tuple(dict.fromkeys(requested))
-    for name in names:
-        visit(Path(name))
+    _walk_requirements_graph(
+        [Path(name) for name in names],
+        resolve_file=_resolve,
+        on_line=_handle_line,
+        allow_cycles=False,
+    )
     return names
 
 
@@ -1301,15 +1731,30 @@ def _context_excludes(
 
 
 def _context_path_excluded(relative: Path, exclusions: tuple[str, ...]) -> bool:
-    def matches(value: str) -> bool:
-        return relative.match(value) or (
-            value.startswith("**/") and relative.match(value.removeprefix("**/"))
-        )
+    def matches(path: Path, value: str) -> bool:
+        if path.match(value):
+            return True
+        if value.startswith("**/"):
+            rest = value.removeprefix("**/")
+            return any(
+                matches(Path(*path.parts[idx:]), rest)
+                for idx in range(len(path.parts))
+            )
+        if "/**/" in value:
+            head, _, tail = value.partition("/**/")
+            head_path = Path(head)
+            if head and path.is_relative_to(head_path):
+                sub = path.relative_to(head_path)
+                return any(
+                    matches(Path(*sub.parts[idx:]), tail)
+                    for idx in range(len(sub.parts))
+                )
+        return False
 
     return any(
         relative == Path(value)
         or Path(value) in relative.parents
-        or ("*" in value and matches(value))
+        or ("*" in value and matches(relative, value))
         for value in exclusions
     )
 

@@ -329,6 +329,7 @@ def publish_e2b_template(
         Template()
         .from_image(image_reference, **image_kwargs)
         .set_envs(_template_envs(image_revision))
+        .run_cmd(_root_lock_and_setuid_strip_command(), user="root")
         .set_user("svc-control")
         .set_workdir("/work")
     )
@@ -380,6 +381,13 @@ BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
 
 # Every binary Dockerfile.hosted strips setuid from; the certification checks each one.
 SETUID_STRIPPED = ("/bin/su", "/usr/bin/newgrp", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd")
+
+
+def _root_lock_and_setuid_strip_command() -> str:
+    # E2B's base provisioning resets root's password state (NP) and reinstalls /bin/su with setuid
+    # after importing the Docker image, so re-apply Dockerfile.hosted's hardening in the builder.
+    paths = " ".join(SETUID_STRIPPED)
+    return f'passwd -l root && for f in {paths}; do if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; done'
 
 
 def _base_check_user(label: str) -> str:

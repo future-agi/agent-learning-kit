@@ -1636,7 +1636,7 @@ def test_openai_agents_missing_distribution_is_silent_and_other_errors_are_not_s
         raise importlib.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(importlib.metadata, "distribution", missing)
-    hook._install_openai_agents_chat_style()
+    hook._install_openai_agents_chat_style({})
     assert capsys.readouterr().err == ""
 
     def broken(name):
@@ -1644,7 +1644,7 @@ def test_openai_agents_missing_distribution_is_silent_and_other_errors_are_not_s
 
     monkeypatch.setattr(importlib.metadata, "distribution", broken)
     with pytest.raises(OSError):
-        hook._install_openai_agents_chat_style()
+        hook._install_openai_agents_chat_style({})
 
 
 def test_openai_agents_setup_failure_is_one_alk_line_and_the_hook_goes_on(
@@ -1692,6 +1692,17 @@ class _RaisingFinder:
         raise RuntimeError("finder broke")
 
 
+def _agents_finder(hook):
+    return hook._LazyImportFinder(
+        {
+            "agents": (
+                hook._set_openai_agents_chat_style,
+                lambda reason: hook._set_openai_agents_chat_style(None, reason),
+            )
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "other", [_OldStyleLoaderFinder, _RaisingFinder], ids=["old_style_loader", "finder_raises"]
 )
@@ -1700,12 +1711,12 @@ def test_where_the_hook_cant_wrap_the_sdk_the_builds_switch_is_left_on(
 ) -> None:
     hook = _load_hook(monkeypatch)
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
-    finder = hook._OpenAIAgentsFinder()
+    finder = _agents_finder(hook)
     monkeypatch.setattr(sys, "meta_path", [finder, other()])
     finder.find_spec("agents")
     assert os.environ.get("OPENAI_AGENTS_DISABLE_TRACING") == "1"
     # A finder that raised may be tried again on a later import: the hook stays armed for it.
-    assert finder.armed is (other is _RaisingFinder)
+    assert ("agents" in finder._hooks) is (other is _RaisingFinder)
 
 
 def test_the_loader_wrapper_copies_without_recursing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1714,7 +1725,7 @@ def test_the_loader_wrapper_copies_without_recursing(monkeypatch: pytest.MonkeyP
 
     hook = _load_hook(monkeypatch)
     real = importlib.machinery.SourceFileLoader("agents", "/nonexistent/agents/__init__.py")
-    wrapper = hook._ChatStyleLoader(hook._OpenAIAgentsFinder(), real)
+    wrapper = hook._PostExecLoader(_agents_finder(hook), real)
     copied = copy.copy(wrapper)
     assert copied.name == "agents"
 
@@ -1727,7 +1738,7 @@ def test_the_loader_wrapper_passes_for_the_sdks_own_loader_class(
 
     hook = _load_hook(monkeypatch)
     real = importlib.machinery.SourceFileLoader("agents", "/nonexistent/agents/__init__.py")
-    wrapper = hook._ChatStyleLoader(hook._OpenAIAgentsFinder(), real)
+    wrapper = hook._PostExecLoader(_agents_finder(hook), real)
     assert isinstance(wrapper, importlib.machinery.SourceFileLoader)
 
 
@@ -1749,8 +1760,8 @@ def test_the_finder_does_not_walk_itself_again_while_it_walks(
                     finder.find_spec(fullname, path, target)
             return None
 
-    first = hook._OpenAIAgentsFinder()
-    monkeypatch.setattr(sys, "meta_path", [first, WalksAgain(), hook._OpenAIAgentsFinder()])
+    first = _agents_finder(hook)
+    monkeypatch.setattr(sys, "meta_path", [first, WalksAgain(), _agents_finder(hook)])
     assert first.find_spec("agents") is None
     assert len(calls) < 5
 
