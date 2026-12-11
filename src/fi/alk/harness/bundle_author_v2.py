@@ -5197,6 +5197,7 @@ def with_stdio_mcp(
         STDIO_PLAN_ENV,
         WORLD_MCP_URL_ENV,
         is_browser_only,
+        local_functions,
         mcp_dependency_tools,
         plan_process_stdio_servers,
         unstartable_servers,
@@ -5237,16 +5238,22 @@ def with_stdio_mcp(
     )
     if result.plan is None or result.plan.unreadable:
         return plan
-    # Exactly what world-mcp will serve: the world's authored tools. In-process (door-bound) tools run
-    # inside the agent and are not staged for world-mcp, so they never justify a swap.
-    world_tools = _world_served_tools(authoring)
+    # What world-mcp can serve: the world's authored tools. A tool the agent runs in its own process (door-bound)
+    # has no handler world-mcp can run: its handler calls the agent's code, which never runs in a world process.
+    own = {item["name"] for item in bound}
+    world_tools = _world_served_tools(authoring) - own
+    names = {process.name for process in plan.processes}
+    # Only behind the door: a call of the agent's own function that nothing records is not served.
+    functions = local_functions(contract.get("tool_entrypoints")) if WORLD_DOOR_PROCESS in names else {}
     swapped_servers: dict[str, dict[str, str]] = {}
     swapped_passthrough: set[str] = set()
+    served_locally: dict[str, dict[str, dict[str, str]]] = {}
     # The world stands in only for servers the sandbox can't start (`sandbox_cannot_start`: Node launchers). Any
     # server the sandbox can run (a local python script, uvx, a binary) keeps running as on dev. One it can't start
-    # is always swapped, so the agent never starts it: with the tools of it world-mcp serves, which may be none
-    # (the contract may name none of them). A passthrough one (the agent declares no tools, so world-mcp forwards
-    # the world's) stays passthrough only when the world serves tools at all.
+    # is always swapped, so the agent never starts it. Each of its tools is then served by a function of the
+    # agent's own where the contract binds it to one (`local_functions`), by world-mcp where the world has a handler
+    # for it, and otherwise not listed (the contract may name none of them). A passthrough one (the agent declares
+    # no tools, so world-mcp forwards the world's) stays passthrough only when the world serves tools at all.
     unstartable = unstartable_servers(result)
     for server_name, mapped in result.plan.servers.items():
         if server_name not in unstartable:
@@ -5256,35 +5263,37 @@ def with_stdio_mcp(
         swapped_servers[server_name] = {
             shown: tool for shown, tool in mapped.items() if tool in world_tools
         }
-    if not swapped_servers and not swapped_passthrough:
+        here = {shown: {**functions[tool], "tool": tool} for shown, tool in mapped.items() if tool in functions}
+        if here:
+            served_locally[server_name] = here
+    if not swapped_servers:
         return plan
     filtered_plan = replace(
         result.plan,
         servers=swapped_servers,
         passthrough=frozenset(swapped_passthrough),
+        local=served_locally,
     )
-    names = {process.name for process in plan.processes}
+    # No world-mcp when the agent's own functions serve every swapped server: nothing would call it.
+    needs_world = (
+        bool(swapped_passthrough)
+        or any(swapped_servers.values())
+        or any(name not in served_locally for name in swapped_servers)
+    )
     processes: list[ManagedProcess | SourceProcess] = []
     for process in plan.processes:
         if isinstance(process, SourceProcess) and process.name == plan.control_service:
-            depends = [
-                *process.depends_on,
-                *([] if WORLD_MCP in process.depends_on else [WORLD_MCP]),
-            ]
-            process = process.model_copy(
-                update={
-                    "environment": {
-                        **process.environment,
-                        STDIO_PLAN_ENV: filtered_plan.as_environment(),
-                        WORLD_MCP_URL_ENV: f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
-                    },
-                    "depends_on": depends,
-                }
-            )
+            environment = {**process.environment, STDIO_PLAN_ENV: filtered_plan.as_environment()}
+            depends = list(process.depends_on)
+            if needs_world:
+                environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
+                if WORLD_MCP not in depends:
+                    depends.append(WORLD_MCP)
+            process = process.model_copy(update={"environment": environment, "depends_on": depends})
         processes.append(process)
     capabilities = dict(plan.capabilities)
     readiness = list(plan.readiness)
-    if WORLD_MCP not in names:
+    if needs_world and WORLD_MCP not in names:
         has_db = "world-db" in names
         # Beside a door only the door's role may write the call log (`DOOR_TABLE_RIGHTS`), so world-mcp, which
         # logs every call it serves, runs there as the door does: the door's role for the log, the world's own

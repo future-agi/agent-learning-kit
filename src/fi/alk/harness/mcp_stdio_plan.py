@@ -37,6 +37,9 @@ MCP_CONFIG_FILE = ".mcp.json"
 STDIO_PLAN_ENV = "ALK_MCP_STDIO_PLAN"
 STDIO_VALIDATION_ENV = "ALK_MCP_STDIO_VALIDATION"
 WORLD_MCP_URL_ENV = "ALK_WORLD_MCP_URL"
+# Given to a stand-in that serves tools from the agent's own functions: those tools, and the agent's folder.
+STDIO_LOCAL_ENV = "ALK_MCP_STDIO_LOCAL"
+STDIO_ROOT_ENV = "ALK_MCP_STDIO_ROOT"
 _PREFIXED = re.compile(r"^mcp__(?P<rest>.+)$")
 
 
@@ -53,6 +56,9 @@ class StdioPlan:
     moved: frozenset[str] = field(default_factory=frozenset)
     # Why the file could not be read, when it could not; nothing is assigned then.
     unreadable: str = ""
+    # Per server, the tools a function of the agent's own serves (the name the agent sees -> its module and
+    # callable): the stand-in calls it in a process the agent starts, behind the world's door (`local_functions`).
+    local: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
 
     @property
     def tools(self) -> set[str]:
@@ -62,6 +68,8 @@ class StdioPlan:
         payload: dict[str, Any] = {"config": self.config, "servers": self.servers}
         if self.passthrough:
             payload["passthrough"] = sorted(self.passthrough)
+        if self.local:
+            payload["local"] = self.local
         return json.dumps(payload, sort_keys=True)
 
 
@@ -447,6 +455,21 @@ def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
     }
 
 
+def local_functions(tool_entrypoints: Iterable[Any]) -> dict[str, dict[str, str]]:
+    """The contract tools a module-level function of the agent's own code serves (`import` entrypoints), by tool
+    name: its module and callable. Where such a tool belongs to a server the sandbox can't start, the stand-in
+    serves it by calling that function, so the agent's code never runs inside the world's processes."""
+    return {
+        str(entry["tool"]): {"module": str(entry["module"]), "callable": str(entry["callable"])}
+        for entry in tool_entrypoints or ()
+        if isinstance(entry, Mapping)
+        and entry.get("mode") == "import"
+        and entry.get("tool")
+        and entry.get("module")
+        and entry.get("callable")
+    }
+
+
 def mcp_dependency_tools(dependencies: Iterable[Any]) -> set[str]:
     """The tools the contract says the agent reaches through an MCP server: `used_by` of its `mcp` dependencies."""
     return {
@@ -536,10 +559,17 @@ def rewrite_config(
     world_url: str = "",
     validation: bool = False,
     passthrough: Iterable[str] = (),
+    local: Mapping[str, Mapping[str, Mapping[str, str]]] | None = None,
+    local_environment: Mapping[str, str] | None = None,
+    local_interpreter: str = "",
 ) -> dict[str, Any]:
     """`.mcp.json`'s content with each stdio server's entry replaced by our stand-in, given the world's address and
     the tools it lists in the entry's own environment (the MCP client passes a stdio server almost none of the
-    agent's). Other entries and every other key stay as they are."""
+    agent's). Other entries and every other key stay as they are.
+
+    A server with `local` tools (`StdioPlan.local`) is also given those and `local_environment` (the agent's folder
+    and the door's address), and its stand-in runs on `local_interpreter` (the agent's own, with its packages) and
+    not isolated: it imports the agent's own modules."""
     servers = data.get("mcpServers")
     if not isinstance(servers, Mapping):
         raise ValueError("no mcpServers object")
@@ -563,9 +593,13 @@ def rewrite_config(
             env[STDIO_VALIDATION_ENV] = "1"
         else:
             env[WORLD_MCP_URL_ENV] = world_url
+        served_here = dict((local or {}).get(name) or {})
+        if served_here:
+            env[STDIO_LOCAL_ENV] = json.dumps(served_here, sort_keys=True)
+            env.update(local_environment or {})
         rewritten[name] = {
-            "command": interpreter,
-            "args": ["-I", stand_in],
+            "command": (local_interpreter or interpreter) if served_here else interpreter,
+            "args": [stand_in] if served_here else ["-I", stand_in],
             "env": env,
         }
     return {**data, "mcpServers": rewritten}

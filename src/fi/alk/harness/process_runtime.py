@@ -145,6 +145,7 @@ from .job import HarnessStage
 from .mcp_servers import READER_ROLE
 from .mcp_stdio_plan import (
     STDIO_PLAN_ENV,
+    STDIO_ROOT_ENV,
     STDIO_VALIDATION_ENV,
     WORLD_MCP_URL_ENV,
     rewrite_config,
@@ -1841,10 +1842,13 @@ def _rewrite_stdio_servers(
     resolved_user: Any,
     chown: Any,
     validation: bool = False,
-) -> None:
+    door_url: str = "",
+) -> bool:
     """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
     (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
-    can't be rewritten the agent is not started either, since it would start them."""
+    can't be rewritten the agent is not started either, since it would start them. A tool the plan says a function
+    of the agent's own serves is given to the stand-in with the agent's folder and the door's address (`door_url`).
+    Returns whether the agent's own functions serve every swapped server, so none needs the world's endpoint."""
 
     def refuse(
         why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE
@@ -1863,9 +1867,11 @@ def _rewrite_stdio_servers(
         config = Path(str(plan["config"]))
         servers = dict(plan["servers"])
         passthrough = list(plan.get("passthrough") or ())
+        local = dict(plan.get("local") or {})
     except (ValueError, KeyError, TypeError) as exc:
         raise refuse(f"the plan is not readable ({exc})") from exc
-    if not world_url and not validation:
+    only_local = bool(local) and not passthrough and not any(servers.values()) and set(servers) <= set(local)
+    if not world_url and not validation and not only_local:
         raise refuse("the world's endpoint has no address")
     if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
         raise refuse(f"{config} is outside this world's copy")
@@ -1874,6 +1880,8 @@ def _rewrite_stdio_servers(
         raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
     stand_in = world_dir / STDIO_STAND_IN
     interpreter = shutil.which("python3", path=search_path) or sys.executable
+    # The agent's own interpreter, where its build made one: a tool its function serves needs its packages.
+    own_interpreter = runtime_dir / ".venv" / "bin" / "python"
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         rewritten = rewrite_config(
@@ -1884,6 +1892,14 @@ def _rewrite_stdio_servers(
             world_url=world_url,
             validation=validation and not world_url,
             passthrough=passthrough,
+            local=local,
+            local_environment={
+                STDIO_ROOT_ENV: str(target.parent),
+                "ALK_WORLD_DOOR_URL": door_url,
+                # The agent's own temporary folder, made again for each world.
+                "TMPDIR": str(world_dir / "tmp"),
+            },
+            local_interpreter=str(own_interpreter) if own_interpreter.is_file() else "",
         )
         if validation and not world_url:
             logger.info(
@@ -1909,6 +1925,7 @@ def _rewrite_stdio_servers(
             chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
     except OSError as exc:
         raise refuse(str(exc)) from exc
+    return only_local
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -3968,7 +3985,7 @@ def spawn_source_process(
     stubbed_stdio_mcp = False
     if stdio_plan:
         world_url = rendered.get(WORLD_MCP_URL_ENV, "")
-        _rewrite_stdio_servers(
+        only_local = _rewrite_stdio_servers(
             process,
             stdio_plan,
             runtime_dir=runtime_dir,
@@ -3978,8 +3995,10 @@ def spawn_source_process(
             resolved_user=resolved_user,
             chown=chown,
             validation=validation,
+            door_url=rendered.get("ALK_WORLD_DOOR_URL", ""),
         )
-        stubbed_stdio_mcp = validation and not world_url
+        # A tool the agent's own function serves runs for real in validation too: nothing is stubbed then.
+        stubbed_stdio_mcp = validation and not world_url and not only_local
     from .runtime_files import prepare_runtime_environment
 
     try:

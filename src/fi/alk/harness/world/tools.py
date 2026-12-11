@@ -1587,9 +1587,11 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
         )
         if result.plan is not None and not result.plan.unreadable:
             # Only servers the sandbox can't start are stood in for by the world (`unstartable_servers`); every
-            # other server's tools stay the agent's own, as on dev.
+            # other server's tools stay the agent's own, as on dev. So does a stood-in tool the agent's own code
+            # serves (door-bound): the stand-in calls that code, not a handler of the world's.
             for name in unstartable_servers(result):
                 names.update(result.plan.servers.get(name, {}).values())
+            names -= {item["name"] for item in bound}
     return names
 
 
