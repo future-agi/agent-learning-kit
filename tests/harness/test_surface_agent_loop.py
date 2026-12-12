@@ -943,6 +943,69 @@ def test_wall_clock_timeouts_endpoint_model_and_episode_deadline() -> None:
     assert hung_policy.closed is True
 
 
+def test_surface_timeout_keeps_started_call_and_agent_usage(tmp_path: Path) -> None:
+    import dataclasses
+
+    from fi.alk.harness.hosted_scheduler import CallOutcome
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.recorded: list[dict[str, Any]] = []
+
+        def record(self, **facts: Any) -> None:
+            self.recorded.append(facts)
+
+    class _Adapter:
+        async def upload_artifact(self, *_a: Any, **_k: Any) -> str:
+            return "sha256:t"
+
+    class _World:
+        def __init__(self) -> None:
+            self.browser_session = _FakeBrowser()
+            self.desktop_session = None
+
+    reporter = _Reporter()
+    ctx = dataclasses.replace(
+        _context(tmp_path, connector="hosted_agent", environment_needs=["browser"]),
+        usage_reporter=reporter,
+    )
+    scenario = SimpleNamespace(
+        scenario_key="sc-timeout",
+        scenario_id="id-timeout",
+        instruction="Click then time out",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:" + "0" * 64,
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+    policy = _ScriptedPolicy(
+        [
+            PolicyTurn(
+                actions=[("browser_click", {"selector": "#ok"})],
+                done=False,
+                tokens=77,
+            ),
+            CallAborted("agent endpoint timed out", code="target_timeout"),
+        ]
+    )
+    runner = SurfaceAgentCallRunner(_Adapter(), ctx, policy_factory=lambda _s: policy)
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(runner.run(scenario, runtime, world=_World()))
+
+    assert caught.value.code == "target_timeout"
+    assert isinstance(caught.value.partial, CallOutcome)
+    assert caught.value.partial.turns == 1
+    (record,) = reporter.recorded
+    assert (record["outcome"], record["amount"], record["failure_domain"]) == (
+        "failed",
+        77,
+        "agent",
+    )
+
+
 def test_tokens_recorded_before_policy_failure_and_evidence_capture_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
