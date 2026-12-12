@@ -4,6 +4,17 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Path B rollout (`fi.alk.trainer_adapters.trl.path_b_rollout_func`, `policy_capture.make_path_b_rollout_func`):
+  a missing, ungraded or uncaptured episode now gives a one-token pad row (`env_mask=[0]`, `reward=None`) instead of
+  an empty `[]` row, so the batch keeps one row per task and trial. A `poll_interval` of zero or below is refused
+  before any run starts unless you pass your own `sleep_fn`.
+- Trainer SDK episodes (`fi.alk.trainer`): the call that ends an episode is retried once, under the same action id,
+  when it fails to connect or gets a retryable 5xx, and each episode the TRL adapter drops now logs one warning,
+  `episode dropped (<reason>): <error>`.
+- `alk rl`: a network error prints one `alk rl: ...` line and exits 1 instead of a traceback, and `start-run` takes
+  `--release-digest` to pin the environment version a run trains on.
+- `PolicyCaptureProxy.auth_token` is removed; use `inbound_api_key`, the same token.
+
 - Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
   - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`
@@ -43,8 +54,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   `alk rl finish` names the missing flag when `--policy-base-url` comes without `--policy-model`.
 - Path B policy capture proxy (`fi.alk.trainer_adapters.policy_capture.PolicyCaptureProxy`) now requires the
   bearer token on every method (`GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` answer 401 without it and 405
-  with it), refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace, and exposes the token
-  as `auth_token`; `examples/path_b_grpo.py` passes it as `policy_api_key`.
+  with it), and refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace;
+  `examples/path_b_grpo.py` passes `proxy.inbound_api_key` as `policy_api_key`.
 - TRL adapter (`fi.alk.trainer_adapters.trl`): a tool whose parameters carry `enum` or `items` is now shown to
   the model as its `/task_tools?format=openai` schema, so the allowed values and the item types reach the prompt
   as they do in verl and in the evaluation. Every other tool renders exactly as before. The typed tool methods
