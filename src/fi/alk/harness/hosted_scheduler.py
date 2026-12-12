@@ -4126,7 +4126,7 @@ class HostedScheduler:
                 sub_goal_results.append(
                     _worker_unmeasured(
                         goal,
-                        f"not graded: {worker} used the app's connection instead of its own",
+                        f"not graded: a call by or through {worker} bypassed the caller's own connection",
                     )
                 )
                 continue

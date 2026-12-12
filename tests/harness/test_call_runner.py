@@ -4837,6 +4837,43 @@ def test_a_call_the_door_refused_on_the_shared_address_is_the_worker_s_bypass(tm
     assert cr.channel_bypass_notices([alone], tmp_path) == []
 
 
+_BILLING_WORKERS = [
+    {"id": "billing", "name": "Billing Agent", "binding": "separate", "address_env": "BILLING_TOOLS_URL"},
+    {"id": "refunds", "name": "Refunds Agent", "binding": "separate", "address_env": "REFUNDS_TOOLS_URL"},
+]
+
+
+def test_a_separate_worker_call_on_another_worker_s_channel_is_a_bypass_of_both(tmp_path) -> None:
+    # TH-12628: the app's shared tool helper sent the Refunds Agent's call out on the billing channel. The door held
+    # it to billing's limits and logged it as billing's; the app's span names the Refunds Agent.
+    door = Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing")
+    span = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent", channel=None)
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": _BILLING_WORKERS}), encoding="utf-8")
+
+    [notice] = cr.channel_bypass_notices([door, span], tmp_path)
+
+    assert notice["code"] == cr.WORKER_CHANNEL_BYPASSED
+    # The caller's limits were never applied, and the channel owner's lane holds a call it did not make.
+    assert set(notice["workers"]) == {"refunds", "billing"}
+    assert "Refunds Agent" in notice["message"] and "Billing Agent" in notice["message"]
+
+
+def test_a_channel_row_with_its_own_worker_s_record_or_none_is_not_a_bypass() -> None:
+    door = Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing")
+    own = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Billing Agent", channel=None)
+    other = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent", channel=None)
+    assert cr.channel_bypasses([door], _BILLING_WORKERS) == []
+    assert cr.channel_bypasses([door, own], _BILLING_WORKERS) == []
+    # Both workers' records sit beside the one row: which one made it, nothing says.
+    assert cr.channel_bypasses([door, own, other], _BILLING_WORKERS) == []
+    # Another call of the tool, with other arguments, is not this row.
+    elsewhere = replace(other, arguments={"order": "1044"})
+    assert cr.channel_bypasses([door, elsewhere], _BILLING_WORKERS) == []
+    # The Refunds Agent's own row of the same call on its own channel explains its record.
+    mine = Call(name="issue_refund", arguments={"order": "1043"}, at=10.1, worker_id="refunds", channel="refunds")
+    assert cr.channel_bypasses([door, mine, other], _BILLING_WORKERS) == []
+
+
 def test_a_shared_tool_call_on_the_shared_address_gives_no_false_bypass() -> None:
     door = [
         _door_call("list_refunds", "", 10.0, order_id="1042"),

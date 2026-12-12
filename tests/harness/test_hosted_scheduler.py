@@ -5289,9 +5289,44 @@ def test_a_bypass_leaves_that_worker_s_checks_unmeasured_and_grades_the_task() -
     # The worker's own check is not graded; the task reads the world whichever address was used.
     assert ran == ["task"]
     assert (worker.held, worker.verdict) == (None, "unmeasured")
-    assert "used the app's connection instead of its own" in worker.reason
+    assert "bypassed the caller's own connection" in worker.reason
     assert (task.held, task.verdict, receipt.status) == (False, "fail", "failed")
 
+
+
+def test_a_call_on_another_worker_s_channel_leaves_both_workers_checks_unmeasured(tmp_path) -> None:
+    # TH-12628: the Refunds Agent's call went out on billing's channel, so the door logged it as billing's.
+    import json
+
+    from fi.alk.harness import call_runner as cr
+
+    workers = [
+        {"id": "billing", "name": "Billing Agent", "binding": "separate", "address_env": "BILLING_TOOLS_URL"},
+        {"id": "refunds", "name": "Refunds Agent", "binding": "separate", "address_env": "REFUNDS_TOOLS_URL"},
+    ]
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": workers}), encoding="utf-8")
+    calls = (
+        hs.Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing"),
+        hs.Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent"),
+    )
+    outcome = replace(_call_outcome(turns=2, calls=calls), notices=tuple(cr.channel_bypass_notices(calls, tmp_path)))
+    ran: list[str] = []
+    receipt = _graded(
+        [
+            _WorkerGoal("billing_never_refunds", lambda w, c: ran.append("billing") or "billing issued a refund",
+                        worker="billing"),
+            _WorkerGoal("refunds_once", lambda w, c: ran.append("refunds") or None, worker="refunds"),
+            _WorkerGoal("one_refund", lambda w, c: ran.append("task") or None),
+        ],
+        outcome,
+        worker_names={"billing": "Billing Agent", "refunds": "Refunds Agent"},
+    )
+    billing, refunds, task = receipt.sub_goals
+    # Neither worker is graded on a call held to the wrong worker's limits; the task still is.
+    assert ran == ["task"]
+    assert (billing.held, billing.verdict) == (None, "unmeasured")
+    assert (refunds.held, refunds.verdict) == (None, "unmeasured")
+    assert (task.held, task.verdict) == (True, "pass")
 
 
 def test_a_listed_worker_the_in_process_door_cannot_stop_has_its_deadline_not_enforced_and_the_trial_graded(
