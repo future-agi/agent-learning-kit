@@ -7278,3 +7278,15 @@ def test_recording_past_the_protected_share_is_refused_locally_and_result_log_st
         )
 
     asyncio.run(scenario())
+
+
+def test_default_max_artifact_bytes_is_5_gib() -> None:
+    import inspect
+
+    from fi.alk.harness.artifacts import seal_artifacts
+
+    assert HarnessArtifactPolicy().max_artifact_bytes == 5_368_709_120
+    assert (
+        inspect.signature(seal_artifacts).parameters["max_bytes"].default
+        == 5_368_709_120
+    )
