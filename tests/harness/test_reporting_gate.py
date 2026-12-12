@@ -94,8 +94,9 @@ def test_repo_loader_does_not_mark_shell_keys(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("name", [
-    "FI_BASE_URL", "HARNESS_PLATFORM_URL", "FUTURE_AGI_API_URL", "AGENT_LEARNING_API_URL",
-    "FI_TRACES_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "FI_BASE_URL", "HARNESS_PLATFORM_URL", "HARNESS_OBSERVABILITY_URL",
+    "FUTURE_AGI_API_URL", "AGENT_LEARNING_API_URL", "FI_TRACES_URL",
+    "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
 ])
 @pytest.mark.parametrize("shell_set", [False, True])
@@ -168,16 +169,22 @@ def test_shell_keys_reach_the_run_exporter(tmp_path, monkeypatch):
 
 def test_a_hosted_worker_is_platform_execution(monkeypatch):
     # The sandbox server sets only ALK_HOSTED_EXECUTION for its workers, never ALK_EXECUTION.
+    # Hosted workers authenticate platform evals via HARNESS_PLATFORM_*, never customer FI_*.
     shell_keys(monkeypatch)
     monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
     assert _mode.current().execution is _mode.Execution.PLATFORM
+    assert platform_evals.configured() is False
+
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-secret")
     assert platform_evals.configured() is True
     monkeypatch.setenv("ALK_HOSTED_EXECUTION", "0")
     assert platform_evals.configured() is False
 
 
 def test_a_hosted_worker_keeps_an_explicit_kill_switch(monkeypatch):
-    shell_keys(monkeypatch)
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-secret")
     monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
     monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
     assert platform_evals.configured() is False

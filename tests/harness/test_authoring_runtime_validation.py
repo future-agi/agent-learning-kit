@@ -1057,6 +1057,268 @@ def test_initial_materialization_does_not_grant_extra_infrastructure_retries(
     ]
 
 
+def _setup_simulator_probe_env(tmp_path: Path):
+    from fi.alk.harness.chat_readiness import probe_chat_workflow
+    from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
+
+    source, authoring, bundle = (
+        tmp_path / "source",
+        tmp_path / "authoring",
+        tmp_path / "bundle",
+    )
+    source.mkdir()
+    authoring.mkdir()
+    bundle.mkdir()
+    (source / "agent.py").write_text("agent", encoding="utf-8")
+    contract = AgentContract(
+        runtime=Runtime(
+            language="python",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                port=8000,
+                method="POST",
+                path="/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="content",
+            ),
+        )
+    )
+    (bundle / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+    scenario_dir = bundle / "scenarios" / "private"
+    scenario_dir.mkdir(parents=True)
+    (scenario_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "private",
+                "name": "private",
+                "instruction": "Look up account",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def validate(job, src, auth):
+        await probe_chat_workflow(
+            job=job,
+            source=src,
+            bundle=bundle,
+            authoring=auth,
+            work_directory=tmp_path,
+            runtime=SimpleNamespace(
+                metadata={"observation_mode": "native"},
+                world_index=0,
+                endpoints={
+                    "target_http": SimpleNamespace(
+                        address="http://127.0.0.1:9", protocol="http"
+                    )
+                },
+            ),
+            scenario=SimpleNamespace(scenario_key="private", scenario_id="private-id"),
+            candidate_hash="candidate",
+            bundle_digest="bundle",
+            secret_values={},
+            redaction_values={},
+            timeout=5,
+        )
+        return 1
+
+    return source, authoring, validate
+
+
+_SIMULATOR_RETRY_BUDGETS = [
+    pytest.param(
+        RepairBudgets(
+            compiler_candidates=0,
+            environment_patches=0,
+            scenario_patches=0,
+            infrastructure_retries_per_candidate=2,
+            infrastructure_initial_backoff_seconds=0,
+            infrastructure_jitter_ratio=0,
+        ),
+        id="certify_only_budgets",
+    ),
+    pytest.param(
+        RepairBudgets(
+            runtime_patches=8,
+            environment_patches=4,
+            infrastructure_retries_per_candidate=2,
+            infrastructure_initial_backoff_seconds=0,
+            infrastructure_jitter_ratio=0,
+        ),
+        id="authoring_budgets",
+    ),
+]
+
+
+@pytest.mark.parametrize("budgets", _SIMULATOR_RETRY_BUDGETS)
+def test_validate_and_repair_retries_transient_simulator_failed_and_passes(
+    tmp_path, monkeypatch, budgets
+) -> None:
+    from fi.alk.harness import chat_call_runner, failure_record
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    source, authoring, validate = _setup_simulator_probe_env(tmp_path)
+    record_path = tmp_path / "failure-record.json"
+    monkeypatch.setattr(failure_record, "FAILURE_RECORD", record_path)
+
+    attempts: list[int] = []
+
+    async def conversation(_target, *_args):
+        attempt = len(attempts) + 1
+        attempts.append(attempt)
+        if attempt == 1:
+            return Transcript(
+                exchanges=[],
+                calls=[],
+                ended=SIMULATOR_FAILED,
+                notices=[
+                    {
+                        "code": "simulator_failed",
+                        "message": (
+                            "The simulated customer's model failed (simulator model did not answer: "
+                            "the model call failed (502): no detail given), so this trial cannot be graded."
+                        ),
+                    }
+                ],
+            )
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Look up account A-1"),
+                Exchange("agent", "Account A-1 is active."),
+            ],
+            calls=[Call(name="lookup_account", arguments={"id": "A-1"}, ok=True)],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    async def repair(*_args):
+        pytest.fail(
+            "transient simulator_failed must retry infrastructure, never invoke model repair"
+        )
+
+    waits: list[float] = []
+
+    async def sleeper(seconds: float) -> None:
+        waits.append(seconds)
+
+    controller = RepairController(budgets)
+    job = SimpleNamespace(
+        metadata={"generic_harness_v1": True},
+        require_tool_workflow=True,
+        scenario_count=1,
+    )
+    asyncio.run(
+        validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=validate,
+            repair=repair,
+            controller=controller,
+            sleeper=sleeper,
+        )
+    )
+
+    assert attempts == [1, 2]
+    assert waits == [0]
+    assert [item.action for item in controller.history.decisions] == [
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.CERTIFY,
+    ]
+    assert not record_path.exists()
+
+
+@pytest.mark.parametrize("budgets", _SIMULATOR_RETRY_BUDGETS)
+def test_validate_and_repair_exhausted_simulator_failed_fails_as_infrastructure_not_agent(
+    tmp_path, monkeypatch, budgets
+) -> None:
+    from platform_failure_rules import assert_platform_reads
+
+    from fi.alk.harness import chat_call_runner, failure_record
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_file import write_failure_file
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Transcript
+
+    source, authoring, validate = _setup_simulator_probe_env(tmp_path)
+    record_path = tmp_path / "failure-record.json"
+    monkeypatch.setattr(failure_record, "FAILURE_RECORD", record_path)
+
+    attempts: list[int] = []
+
+    async def conversation(_target, *_args):
+        attempts.append(len(attempts) + 1)
+        return Transcript(
+            exchanges=[],
+            calls=[],
+            ended=SIMULATOR_FAILED,
+            notices=[
+                {
+                    "code": "simulator_failed",
+                    "message": (
+                        "The simulated customer's model failed (simulator model did not answer: "
+                        "the model call failed (502): no detail given), so this trial cannot be graded."
+                    ),
+                }
+            ],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    async def repair(*_args):
+        pytest.fail(
+            "exhausted simulator_failed must never trigger authoring or runtime repair"
+        )
+
+    async def sleeper(_seconds: float) -> None:
+        return None
+
+    controller = RepairController(budgets)
+    job = SimpleNamespace(
+        metadata={"generic_harness_v1": True},
+        require_tool_workflow=True,
+        scenario_count=1,
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+                controller=controller,
+                sleeper=sleeper,
+            )
+        )
+
+    err = exc_info.value
+    assert attempts == [1, 2, 3]
+    assert [item.action for item in controller.history.decisions] == [
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.REJECT,
+    ]
+    assert err.diagnostics[0].code == "simulator_failed"
+    assert err.diagnostics[0].domain is FailureDomain.INFRASTRUCTURE
+    assert err.diagnostics[0].owner is RepairOwner.INFRASTRUCTURE
+    assert err.diagnostics[0].retryable is True
+    assert err.failure is not None
+    assert err.failure.domain is FailureDomain.INFRASTRUCTURE
+    assert err.failure.code == "simulator_failed"
+    assert err.failure.retryable is True
+    written_path = write_failure_file(err.failure, tmp_path / "failure-out")
+    assert_platform_reads(json.loads(written_path.read_text(encoding="utf-8")))
+    assert "Required tool evidence was not captured" not in str(err)
+    recorded = json.loads(record_path.read_text(encoding="utf-8"))
+    assert recorded["domain"] == "harness"
+    assert recorded["code"] == "simulator_failed"
+
+
 def test_generic_candidate_hash_ignores_repository_metadata_and_own_artifacts(
     tmp_path,
 ) -> None:
@@ -2557,6 +2819,27 @@ def test_certify_only_rejects_a_violated_invariant_with_a_typed_diagnostic(
     assert [item.code for item in raised.value.diagnostics] == (
         ["source_data_invariant_violated"] if certify_only else []
     )
+
+
+@pytest.mark.parametrize("preserve_authored", [False, True])
+def test_reviewed_validation_does_not_rewrite_pre_run_sessions(tmp_path, monkeypatch, preserve_authored):
+    from fi.alk.harness import pre_run
+
+    async def check_invariants(*args, **kwargs):
+        return None
+
+    job, authoring, secrets = _stub_local_validation(tmp_path, monkeypatch, check_invariants)
+    refreshed = []
+
+    async def refresh(root):
+        refreshed.append(root)
+
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    assert asyncio.run(validate_once(
+        job, tmp_path, authoring, secrets_path=secrets,
+        local_runtime=True, preserve_authored=preserve_authored,
+    )) == 1
+    assert refreshed == ([] if preserve_authored else [authoring])
 
 
 def test_connect_only_provider_repair_preserves_external_runtime_mode(

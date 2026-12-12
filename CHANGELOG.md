@@ -4,6 +4,14 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
+  - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`
+    for user-built Bundle V2 runs with authored world handlers, and bound `world_mcp` endpoints during live proving.
+  - A stdio server the sandbox can't start (a Node launcher) is always swapped for the stand-in. A tool of it the
+    contract binds to a function of the agent's own code is served by that function, in the stand-in the agent
+    starts and behind the world's door; one the world has a handler for is served by `world-mcp`, which beside a
+    door has the door record its calls; a tool nothing serves is named in a warning at the seal.
 - RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
   `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
   - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,
@@ -25,6 +33,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   callbacks (`fi.alk.trainer_adapters.trl_callbacks`) and the no-gradient parity check
   (`fi.alk.trainer_adapters.trl_parity`) out of `trl.py` (with `EvalServerSession` and
   `wait_for_evaluation` in `fi.alk.trainer`).
+- Agent scan (`fi.alk.harness.scan_walk`, `fi.alk.harness.scan_document`): a read whose default is `""` or
+  `None` now counts as having no default. A lone model-provider key the agent's code reads is listed in
+  `required_env_names`; two or more become one group in the new optional `required_env_choices` field of each
+  agent row.
+- Agent scan (`fi.alk.harness.scan_walk`): a JavaScript or TypeScript file that binds a name to `process.env`
+  (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
+  (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
+  `process.env.KEY`.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

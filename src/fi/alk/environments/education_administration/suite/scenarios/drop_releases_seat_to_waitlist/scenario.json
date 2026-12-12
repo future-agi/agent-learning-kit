@@ -1,0 +1,96 @@
+{
+  "name": "drop_releases_seat_to_waitlist",
+  "scenario_key": "drop-releases-seat-to-waitlist",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "Ava drops CS250-A, which has a student waiting",
+  "tests": "drops Ava's CS250-A enrollment before the deadline and says the seat goes to the waitlist",
+  "instruction": "You want to drop Data Structures (CS250-A) for spring. Confirm when asked.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "keywords": [
+    "capacity",
+    "drop_with_waitlist_behind"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Repeats key points",
+    "initial_message": "Please drop me from CS250-A.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "E-5016"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1001",
+        "date_of_birth": "2005-03-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1001",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "drop_enrollment",
+      "arguments": {
+        "enrollment_id": "E-5016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "enrollment_id": "record: the enrollment the student names"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "drop_with_waitlist_behind",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -7149,6 +7149,9 @@ def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_ali
     accept_calls: list[str] = []
 
     def slow_accept(*args, **kwargs):
+        if kwargs.get("prove_only"):
+            # A proof made ahead keeps nothing; the keep below is the step a stuck thread must hold.
+            return {}
         accept_calls.append(args[0]["name"])
         if len(accept_calls) == 1:
             entered.set()

@@ -5,6 +5,14 @@ from urllib.parse import urljoin
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
 
 
+def filter_request_variables(interface, raw_variables):
+    """Keep only scenario variables explicitly declared on ``interface.request_variables``."""
+    declared = getattr(interface, "request_variables", None) or {}
+    if not declared or not isinstance(raw_variables, dict):
+        return {}
+    return {key: raw_variables[key] for key in declared if key in raw_variables}
+
+
 def create_chat_wrapper(
     interface,
     base,
@@ -16,6 +24,7 @@ def create_chat_wrapper(
     wrapper_type=HTTPAgentWrapper,
     total_timeout=None,
     headers=None,
+    allow_variable_defaults=False,
 ):
     setup_secrets = dict(interface.setup_secrets)
     if interface.local_auth:
@@ -54,6 +63,9 @@ def create_chat_wrapper(
         options.update(
             headers_template=interface.headers_template,
             setup_secrets=setup_secrets,
+            request_variables=dict(getattr(interface, "request_variables", None) or {})
+            or None,
+            allow_request_variable_defaults=allow_variable_defaults,
             completed_tools=interface.completed_tools.model_dump()
             if interface.completed_tools
             else None,
@@ -67,6 +79,8 @@ def create_chat_wrapper(
         )
         if headers:
             options["headers"] = dict(headers)
+        if interface.content_type:
+            options["content_type"] = interface.content_type
         if interface.local_auth:
             options["private_response_values"] = local_auth_values
         if total_timeout is not None:

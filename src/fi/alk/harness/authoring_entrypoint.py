@@ -59,21 +59,111 @@ from . import authoring_runtime_validation, live_proof, prove_suite
 from .outbound import redact_outbound_text
 
 
+_AUTHORED_METADATA_KEYS: tuple[str, ...] = (
+    "url_gym",
+    "simulated_sites",
+    "site_host_aliases",
+    "browser_determinism",
+    "browser_first_page",
+    "browser_local_world",
+)
+_UNTRUSTED_URL_GYM_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "reference_renders",
+        "total_api_requests",
+        "egress_blocked_rows",
+        "egress_blocked_count",
+        "replay_misses",
+        "overlay_responses",
+        "registered_tools",
+    }
+)
+
+
+def _sanitize_authored_metadata_value(key: str, value: Any) -> Any:
+    """Strip self-reported verification evidence from authored ``url_gym`` metadata."""
+    if key == "url_gym" and isinstance(value, dict):
+        return {
+            k: v
+            for k, v in value.items()
+            if k not in _UNTRUSTED_URL_GYM_EVIDENCE_KEYS
+        }
+    return value
+
+
 def _persist_authored_scenario_count(
     job_path: Path, job: HarnessJob, output: Path
 ) -> None:
-    """Keep the frozen job in sync with adjustments applied during authoring.
+    """Keep the frozen job in sync with adjustments and authored metadata from authoring.
 
     The control plane may increase ``scenario_count`` while this process is already
-    running.  ``_auto`` sees that adjustment and writes the larger validated suite,
-    but the following Bundle V2 process reloads this on-disk job document.  Without
-    reconciling it here the bundler copies the original number of scenarios and the
-    platform correctly rejects preallocation because its expected count is newer.
+    running, and source-less website authoring populates ``url_gym`` plus offline
+    browser surface metadata (``simulated_sites``, ``site_host_aliases``,
+    ``browser_determinism``, ``browser_first_page``, ``browser_local_world``) into
+    ``<output>/job.json``.  Reconciling ONLY that explicit allowlist into ``job_path``
+    ensures subsequent reloads (runtime validation, ``--certify-only``, and Bundle V2)
+    never drop authored metadata, never copy untrusted verification evidence
+    (``reference_renders``, ``total_api_requests``, etc.), and never overwrite ``source.kind``.
     """
     authored_count = len(load_written(output))
-    if authored_count <= 0 or authored_count == job.scenario_count:
+    on_disk_doc = _job_document(job_path)
+    on_disk_meta = (
+        on_disk_doc.get("metadata")
+        if isinstance(on_disk_doc.get("metadata"), dict)
+        else {}
+    )
+    authored_doc = _job_document(output / "job.json")
+    authored_meta = (
+        authored_doc.get("metadata")
+        if isinstance(authored_doc.get("metadata"), dict)
+        else {}
+    )
+    in_memory_meta = job.metadata if isinstance(job.metadata, dict) else {}
+
+    merged_meta: dict[str, Any] = dict(on_disk_meta or in_memory_meta)
+    for key in _AUTHORED_METADATA_KEYS:
+        if key in in_memory_meta and in_memory_meta[key] is not None:
+            merged_meta[key] = _sanitize_authored_metadata_value(
+                key, in_memory_meta[key]
+            )
+    for key in _AUTHORED_METADATA_KEYS:
+        if key in authored_meta and authored_meta[key] is not None:
+            merged_meta[key] = _sanitize_authored_metadata_value(
+                key, authored_meta[key]
+            )
+    for forbidden_key in _UNTRUSTED_URL_GYM_EVIDENCE_KEYS:
+        merged_meta.pop(forbidden_key, None)
+
+    if "url_gym" in merged_meta:
+        # Once the website pipeline compiles an offline world, drop the capture-only
+        # remote_browser / relaxed egress keys if authoring cleared them.
+        has_authored_remote = (
+            "remote_browser" in authored_meta
+            if authored_meta
+            else "remote_browser" in in_memory_meta
+        )
+        if not has_authored_remote:
+            merged_meta.pop("remote_browser", None)
+        has_authored_egress = (
+            "browser_egress_policy" in authored_meta
+            if authored_meta
+            else "browser_egress_policy" in in_memory_meta
+        )
+        if not has_authored_egress and merged_meta.get("browser_egress_policy") not in (
+            None,
+            "strict",
+        ):
+            merged_meta.pop("browser_egress_policy", None)
+
+    updates: dict[str, Any] = {}
+    if authored_count > 0 and authored_count != job.scenario_count:
+        updates["scenario_count"] = authored_count
+    if merged_meta != on_disk_meta:
+        updates["metadata"] = merged_meta
+    if not updates:
         return
-    updated = job.model_copy(update={"scenario_count": authored_count})
+
+    updated = job.model_copy(update=updates)
     temporary = job_path.with_suffix(f"{job_path.suffix}.tmp")
     temporary.write_text(
         json.dumps(updated.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -783,6 +873,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         if warn_only_invariants
         else partial(validate_once, reuse_invariants_only=True)
     )
+    from .input_requests import AwaitingInput
+
     try:
         outcome = asyncio.run(
             validate_and_repair(
@@ -804,6 +896,8 @@ def _certify_only(args: argparse.Namespace) -> int:
                 ),
             )
         )
+    except AwaitingInput:
+        raise
     except RuntimeValidationError as exc:
         if exc.failure is not None:
             write_failure_file(exc.failure, output)
@@ -1063,18 +1157,37 @@ def build_deadline(args: argparse.Namespace, started: float) -> float:
 
 def _await_harness(output: Path) -> int:
     """Wait while the conversation's harness builds the environment in this sandbox."""
+    from . import input_requests
+    from .input_needed import EXIT_NEEDS_INPUT, INPUT_NEEDED_FILE, read_input_needed
+
     finished = output / ".futureagi-build-finished.json"
     deadline = time.monotonic() + int(
         os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300
     )
+    max_extension = float(
+        input_requests.MAX_QUESTIONS_PER_BUILD * input_requests.MAX_WARM_SECONDS
+    )
+    extended = 0.0
     while time.monotonic() < deadline:
         # The failure wins: a build that was refused and also finished is still refused.
         if (output / FAILURE_FILE).is_file():
             print(failure_message(output), file=sys.stderr)
             return EXIT_REFUSED
+        if (output / INPUT_NEEDED_FILE).is_file():
+            request = read_input_needed(output)
+            summary = request.summary if request is not None else "Additional input is required."
+            print(f"input_needed: {summary}", file=sys.stderr, flush=True)
+            return EXIT_NEEDS_INPUT
         if finished.is_file():
             return 0
+        waiting = input_requests.REQUEST_PATH.exists()
+        started = time.monotonic()
         time.sleep(5)
+        if (waiting or input_requests.REQUEST_PATH.exists()) and extended < max_extension:
+            step = max(5.0, time.monotonic() - started)
+            delta = min(step, max_extension - extended)
+            deadline += delta
+            extended += delta
     print("the harness did not finish the build in time", file=sys.stderr)
     return 1
 
@@ -1177,6 +1290,34 @@ def _refuse_reviewed(output: Path, error: ReleaseError) -> int:
     return EXIT_REFUSED
 
 
+def _validation_resume_fallback(
+    output_dir: Path, scenario_count: int, *, await_harness: bool
+) -> tuple[str | None, int, int]:
+    """Decide whether a ``validation`` resume can skip authoring or must finish authoring first.
+
+    Returns ``(fallback_stage, written, wanted)``.  ``fallback_stage`` is ``None`` when the
+    checkpoint already holds enough authored scenarios to enter validation directly; otherwise
+    ``"scenarios"`` or ``"world"`` depending on whether a world snapshot is saved.
+    """
+    from .authoring_runtime_validation import supported_count
+    from .world.snapshot import saved as world_saved
+
+    if not (output_dir / "contract.json").is_file():
+        raise RuntimeError(
+            "resume_stage=validation requires contract.json in the checkpoint"
+        )
+    written = len(load_written(output_dir))
+    wanted = max(1, supported_count(output_dir, scenario_count))
+    if written >= wanted:
+        return None, written, wanted
+    if await_harness:
+        raise RuntimeError(
+            f"resume_stage=validation requires {wanted} authored scenarios "
+            f"in the checkpoint; {written} are saved"
+        )
+    return ("scenarios" if world_saved(output_dir) else "world"), written, wanted
+
+
 def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> int:
     started = time.time()
     parser = argparse.ArgumentParser()
@@ -1263,6 +1404,20 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         type=Path,
         help="A reading's raw contract.json at /work/seed/contract.json; the build reuses it when it matches the job",
     )
+    parser.add_argument(
+        "--resume-stage",
+        default=None,
+        help=(
+            "Resume an interrupted or parked build from a verified checkpoint stage "
+            "(start, world, scenarios, validation, checks)"
+        ),
+    )
+    parser.add_argument(
+        "--user-inputs",
+        type=Path,
+        default=None,
+        help="Optional non-secret JSON document carrying user answers supplied to resume the build",
+    )
     args = parser.parse_args(argv)
     from .grounding import publish_source_root
 
@@ -1284,7 +1439,15 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     if args.certify_only:
         if args.bundle_output is None:
             parser.error("--certify-only requires --bundle-output")
-        return _certify_only(args)
+        from . import input_requests
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT
+
+        input_requests.clear_request()
+        try:
+            return _certify_only(args)
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
     if args.read_agent_only:
         import logging
         from dataclasses import replace
@@ -1403,6 +1566,27 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     source_kind = agent_source_kind(job, profile)
     source_free_provider = source_kind == "provider"
 
+    from .input_needed import (
+        clear_input_needed,
+        load_user_inputs,
+        normalize_resume_stage,
+        user_inputs_guidance,
+    )
+
+    resume_stage = (
+        normalize_resume_stage(args.resume_stage)
+        if args.resume_stage is not None
+        else None
+    )
+    output_dir = args.output.resolve()
+    if resume_stage is not None:
+        clear_input_needed(output_dir)
+        (output_dir / FAILURE_FILE).unlink(missing_ok=True)
+        if resume_stage in ("start", "world", "scenarios"):
+            (output_dir / ".futureagi-build-finished.json").unlink(missing_ok=True)
+    resumed_user_inputs = load_user_inputs(args.user_inputs)
+    extra_user_guidance = user_inputs_guidance(resumed_user_inputs)
+
     async def runtime_readiness(candidate_job, source, authoring):
         from .authoring_runtime_validation import (
             RuntimeValidationError,
@@ -1422,11 +1606,11 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         path=str(args.source.resolve()),
         name=str(job.metadata.get("agent_name") or args.source.name),
         kind=source_kind,
-        out=str(args.output.resolve()),
+        out=str(output_dir),
         count=job.scenario_count,
         interactive=False,
         model=None,
-        guidance=job.authoring_guidance(),
+        guidance=[*job.authoring_guidance(), *extra_user_guidance],
         adjustments_path=str(args.adjustments) if args.adjustments else None,
         conversation_capabilities_path=(
             str(args.conversation_capabilities)
@@ -1441,6 +1625,8 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         job=job,
         provider_profile=profile if source_free_provider else None,
         reviewed=reviewed,
+        target_secrets=str(args.target_secrets) if args.target_secrets else None,
+        resume_stage=resume_stage,
     )
     previous_profile_path = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV)
     with tempfile.TemporaryDirectory(prefix="alk-provider-profile-") as temporary:
@@ -1454,6 +1640,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         reviewer = None
         if (
             args.await_harness
+            and resume_stage != "validation"
             and validate_runtime
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
@@ -1467,13 +1654,39 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 daemon=True,
             )
             reviewer.start()
+        from . import input_requests
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT, InputPolicy
+
+        if not args.await_harness:
+            input_requests.clear_request()
+
+        skipped_authoring = False
         try:
             try:
-                status = (
-                    _await_harness(args.output.resolve())
-                    if args.await_harness
-                    else asyncio.run(_auto(namespace))
-                )
+                if resume_stage == "validation":
+                    fallback_stage, written, wanted = _validation_resume_fallback(
+                        output_dir,
+                        job.scenario_count,
+                        await_harness=args.await_harness,
+                    )
+                    if fallback_stage is None:
+                        skipped_authoring = True
+                        status = 0
+                    else:
+                        print(
+                            f"resume_stage=validation: {written}/{wanted} authored scenarios "
+                            f"saved; resuming authoring from {fallback_stage}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        namespace.resume_stage = fallback_stage
+                        with input_requests.use_input_policy(InputPolicy.from_job(job)):
+                            status = asyncio.run(_auto(namespace))
+                elif args.await_harness:
+                    status = _await_harness(output_dir)
+                else:
+                    with input_requests.use_input_policy(InputPolicy.from_job(job)):
+                        status = asyncio.run(_auto(namespace))
                 if status == 0 and reviewed is not None:
                     reviewed.check_complete(load_written(args.output), args.output)
             except ReleaseError as exc:
@@ -1482,21 +1695,49 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 early.set()
                 if reviewer is not None:
                     reviewer.join()
-            if status == 0 and validate_runtime and reviewed is None:
+            if status == 0 and validate_runtime:
                 from .authoring_runtime_validation import (
                     RuntimeValidationError,
                     validate_and_repair,
                 )
                 from .understand import load as load_contract
 
-                _persist_authored_scenario_count(args.job, job, args.output.resolve())
+                if reviewed is None:
+                    _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
+                input_requests.merge_job_input_state(job, runtime_job)
                 if profile is not None:
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
+                validation_options = {}
+                if reviewed is not None:
+                    from .authoring_runtime_validation import validate_once
+                    from .repair_controller import RepairBudgets, RepairController
+
+                    async def refuse_reviewed_repair(phase, guidance):
+                        raise RuntimeValidationError(
+                            phase, "Reviewed-source certification cannot repair approved content. " + guidance
+                        )
+
+                    # Review approval freezes the authored inputs, not the obligation to certify
+                    # them. Author missing invariant evidence here; readiness may only reuse it.
+                    validation_options = {
+                        "validate": partial(validate_once, preserve_authored=True),
+                        "repair": refuse_reviewed_repair,
+                        "controller": RepairController(
+                            RepairBudgets(
+                                compiler_candidates=0,
+                                runtime_patches=0,
+                                environment_patches=0,
+                                scenario_patches=0,
+                                held_case_rounds=0,
+                            )
+                        ),
+                    }
                 if (
-                    args.await_harness
+                    reviewed is None
+                    and (args.await_harness or skipped_authoring)
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
                 ):
@@ -1522,6 +1763,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             args.source.resolve(),
                             args.output.resolve(),
                             deadline_at=build_deadline(args, started),
+                            **validation_options,
                         )
                     )
                 except RuntimeValidationError as exc:
@@ -1533,6 +1775,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 _write_rl_serve_data(
                     args.output.resolve(), getattr(outcome, "drivable", outcome)
                 )
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
         finally:
             if previous_profile_path is None:
                 os.environ.pop(PROVIDER_IMPORT_PROFILE_PATH_ENV, None)

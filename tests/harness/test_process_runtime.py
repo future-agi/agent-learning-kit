@@ -5436,6 +5436,7 @@ def test_world_clone_template_database_issues_terminate_drop_create_template(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
         "WHERE datname = 'w0' AND pid <> pg_backend_pid()",
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "alk_baseline_postgres"',
     ]
 
@@ -6841,6 +6842,41 @@ def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
 
     assert captured_envs[0]["OPENAI_API_KEY"] == "sk-real-openai-key"
     assert "OPENAI_BASE_URL" not in captured_envs[0]
+
+
+def test_lifecycle_target_secret_values_excludes_harness_secrets_and_preserves_missing_keys(
+    tmp_path: Path,
+) -> None:
+    provider, _, _, _ = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-key",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "BROWSERBASE_API_KEY": "browser_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    provider._context = types.SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-key")
+    )
+    filtered = provider._lifecycle_target_secret_values(
+        {
+            "OPENAI_API_KEY": "proxy-policy-key",
+            "VAPI_API_KEY": "",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        ("OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"),
+    )
+    assert filtered == {
+        "OPENAI_API_KEY": "proxy-policy-key",
+        "VAPI_API_KEY": "",
+        "BROWSERBASE_API_KEY": "",
+    }
 
 
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
@@ -12432,6 +12468,7 @@ def test_clone_world_database_points_a_copy_at_a_fresh_baseline_clone():
     assert runtime.endpoints["db"].address.endswith("/w0")
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "lane3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "lane3" TEMPLATE "baseline_t"',
     ]
 
@@ -13583,3 +13620,563 @@ def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path:
         process, injected=values, world_dir=tmp_path, resolved_user=None,
         chown=lambda *args: None,
     ) == values
+
+
+def test_provision_reset_and_close_expose_and_clear_private_agent_log_path(
+    tmp_path: Path,
+) -> None:
+    def add_dispatch_env(body: dict[str, Any]) -> dict[str, Any]:
+        for process in body["processes"]:
+            if process["name"] == "agent":
+                process["environment"]["LIVEKIT_AGENT_NAME"] = "agent-w{{WORLD_INDEX}}"
+        return body
+
+    manifest = _manifest(add_dispatch_env)
+    source, bundle_dir = _provision_dirs(tmp_path)
+    seen_log_paths: list[Path] = []
+
+    class _RecordingHandle(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    def recording_runner(argv, *, cwd, env, log_path, **kwargs):
+        seen_log_paths.append(log_path)
+        return _RecordingHandle(log_path)
+
+    provider = _sql_spy_provider(
+        secrets_path=tmp_path / "secrets.json",
+        runner=recording_runner,
+    )
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=2,
+            require_declared_user=False,
+        )
+    )
+
+    # Public metadata stays clean while private _agent_log_path carries the exact spawner log_path.
+    assert [runtime.metadata for runtime in runtimes] == [
+        {"livekit_agent_name": "agent-w0"},
+        {"livekit_agent_name": "agent-w1"},
+    ]
+    assert runtimes[0]._agent_log_path in seen_log_paths
+    assert runtimes[1]._agent_log_path in seen_log_paths
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+    assert runtimes[1]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 1, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.reset(runtimes[0], work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path is None
+    assert runtimes[1]._agent_log_path is None
+
+
+def test_agent_log_path_for_prefers_unique_dispatch_handle_then_control_service(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest()
+    provider = pr.ProcessRuntimeProvider()
+    provider._manifest = manifest
+
+    class _WithLog(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    voice_log = tmp_path / "voice.log"
+    control_log = tmp_path / "agent.log"
+    handles = {
+        "agent": pr.SpawnedWorldProcess(
+            process_name="agent",
+            handle=_WithLog(control_log),
+            port=8001,
+            world_index=0,
+            dispatch_agent_name=None,
+        ),
+        "voice-worker": pr.SpawnedWorldProcess(
+            process_name="voice-worker",
+            handle=_WithLog(voice_log),
+            port=8002,
+            world_index=0,
+            dispatch_agent_name="voice-w0",
+        ),
+    }
+
+    assert provider._agent_log_path_for(0, handles) == voice_log
+
+    # Without a dispatched worker, falls back to control_service.
+    handles["voice-worker"].dispatch_agent_name = None
+    assert provider._agent_log_path_for(0, handles) == control_log
+
+
+def test_customer_subprocess_gets_customer_fi_secrets_and_never_controller_harness_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", "https://platform-obs.example")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-run-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-run-secret")
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform-run.example")
+    monkeypatch.setenv("FI_API_KEY", "ambient-controller-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "ambient-controller-fi-secret")
+    monkeypatch.setenv("FI_BASE_URL", "https://ambient-controller.invalid")
+
+    without_customer = _spawn(tmp_path / "no-customer-fi", _source_process(name="agent"))
+    for name in (
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_URL",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+    ):
+        assert name not in without_customer["env"]
+
+    selected = pr.select_process_secrets(
+        _source_process(name="agent", secret_purposes=[SecretPurpose.TARGET_PROVIDER]),
+        secret_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+            "HARNESS_OBSERVABILITY_API_KEY": "platform-obs-key",
+        },
+        secret_purposes={
+            "FI_API_KEY": "target_provider",
+            "FI_SECRET_KEY": "target_provider",
+            "FI_BASE_URL": "target_provider",
+            "HARNESS_OBSERVABILITY_API_KEY": "simulator_provider",
+        },
+    )
+    assert selected == {
+        "FI_API_KEY": "customer-fi-key",
+        "FI_SECRET_KEY": "customer-fi-secret",
+        "FI_BASE_URL": "https://customer-fi.example",
+    }
+
+    with_customer = _spawn(
+        tmp_path / "with-customer-fi",
+        _source_process(name="agent", environment=selected),
+    )
+    assert with_customer["env"]["FI_API_KEY"] == "customer-fi-key"
+    assert with_customer["env"]["FI_SECRET_KEY"] == "customer-fi-secret"
+    assert with_customer["env"]["FI_BASE_URL"] == "https://customer-fi.example"
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in with_customer["env"]
+    assert "HARNESS_PLATFORM_API_KEY" not in with_customer["env"]
+
+
+def test_build_cache_oserror_maps_to_infrastructure_build_cache_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_files
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def boom(_build_dir: Path) -> dict[str, str]:
+        raise PermissionError("cache dir read-only")
+
+    monkeypatch.setattr(runtime_files, "prepare_runtime_environment", boom)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            _source_process(working_directory="."),
+            source_root=source,
+            build_root=build_root,
+            require_declared_user=False,
+        )
+
+    assert excinfo.value.stage == "build"
+    assert excinfo.value.code == "build_failed"
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_depends_on_timeout_splits_exited_dependency_source_vs_slow_running_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(_control("agent"))
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Slow-but-running dependency -> INFRASTRUCTURE / depends_on_timeout.
+    running_handle = FakeHandle("still starting...\n")
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", running_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 2. Exited dependency during readiness wait -> SOURCE / compose_dependency_exited.
+    exited_handle = FakeHandle("fatal: bad config\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as early_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert early_exc.value.domain is pr.FailureDomain.AGENT
+    assert early_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 3. Dependency exits with an observed exit code right at the probe timeout boundary.
+    class _ExitOnTimeoutHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("exited at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitOnTimeoutHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert timeout_exit_exc.value.code == "depends_on_timeout"
+    assert timeout_exit_exc.value.domain is pr.FailureDomain.AGENT
+    assert timeout_exit_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_wait_for_store_ready_stays_infrastructure_for_running_and_exited_handle(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                *body["readiness"],
+                {
+                    "capability": "database",
+                    "timeout_seconds": 0.05,
+                    "interval_seconds": 0.01,
+                },
+            ],
+        }
+    )
+    postgres = next(
+        proc for proc in manifest.processes if isinstance(proc, pr.ManagedProcess)
+    )
+    ctx = _spawn_context(
+        manifest,
+        bundle_dir=tmp_path,
+        prober=lambda **kwargs: False,
+        work_directory=tmp_path,
+    )
+
+    # Running but slow -> INFRASTRUCTURE / depends_on_timeout.
+    running = FakeHandle()
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=running,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited kit-managed store -> still INFRASTRUCTURE / depends_on_timeout (never blames user).
+    class _ExitedStoreHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("FATAL: invalid config\n")
+            self.terminated = True
+
+        def exit_code(self) -> int | None:
+            return 1
+
+    ticks2 = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=_ExitedStoreHandle(),
+            clock=lambda: ticks2["t"],
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_started_check_timeout_splits_exited_dependency_vs_slow_running() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    body["processes"][2],
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # Slow-but-running -> INFRASTRUCTURE / depends_on_timeout.
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", FakeHandle("booting\n"), 15001, 0),
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited with observed exit code at timeout -> SOURCE / compose_dependency_exited.
+    class _ExitAtDeadlineHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("booting\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_deadline = _ExitAtDeadlineHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 1.0:
+            at_deadline.returncode = 2
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_deadline, 15001, 0),
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.AGENT
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_build_process_tree_classifies_npm_lockfile_and_python_version_failures(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from fi.alk.harness.diagnostics import DiagnosticLocation, RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    # 1. npm ci EUSAGE out-of-sync lockfile -> NPM_LOCKFILE_OUT_OF_SYNC.
+    node_src = tmp_path / "node_src"
+    node_src.mkdir()
+    (node_src / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def fake_npm_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr=(
+                "npm error code EUSAGE\n"
+                "npm error `npm ci` can only install packages when your package.json and "
+                "package-lock.json are in sync.\n"
+            ),
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as npm_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["npm", "ci"]],
+            ),
+            source_root=node_src,
+            build_root=build_root,
+            run=fake_npm_fail,
+            require_declared_user=False,
+        )
+    assert npm_exc.value.code == "build_failed"
+    assert npm_exc.value.reason == FailureReason(
+        code=ReasonCode.NPM_LOCKFILE_OUT_OF_SYNC,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 2. Incompatible requires-python in pyproject.toml -> PYTHON_VERSION_UNSUPPORTED with line.
+    py_src = tmp_path / "py_src"
+    py_src.mkdir()
+    (py_src / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.9,<3.11"\n',
+        encoding="utf-8",
+    )
+
+    def fake_uv_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr="error: No interpreter found for Python >=3.9,<3.11\n",
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as py_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync"]],
+            ),
+            source_root=py_src,
+            build_root=tmp_path / "build2",
+            run=fake_uv_fail,
+            require_declared_user=False,
+        )
+    assert py_exc.value.code == "build_failed"
+    assert py_exc.value.reason == FailureReason(
+        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+        owner=RepairOwner.SOURCE,
+        evidence=(DiagnosticLocation(source_path="pyproject.toml", line=3),),
+    )
+
+
+def test_managed_dependency_exit_at_probe_timeout_stays_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                {
+                    "capability": "database",
+                    "timeout_seconds": 1,
+                    "interval_seconds": 0.5,
+                }
+            ],
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    class _ManagedExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__()
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    handle = _ManagedExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 1.0:
+            handle.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "postgres",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("postgres", handle, 15000, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )

@@ -36,6 +36,7 @@ _FAILURE_DOMAINS_BY_CODE = {
     "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
     "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
     "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
+    "target_agent_failed": FailureDomain.AGENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
     "egress_blocked": FailureDomain.AGENT,

@@ -18,7 +18,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -32,8 +32,10 @@ from . import (
     bundle_v2,
     call_runner,
     failure_record,
+    features,
     hosted_entrypoint,
     judge,
+    kit_adapt,
     live_proof,
     outbound,
     process_runtime,
@@ -50,16 +52,66 @@ from .egress_failure import (
     strip_egress_blocked_note,
 )
 from .contract import AgentContract
+from .diagnostics import DiagnosticLocation, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    classify_env_missing,
+    classify_npm_lockfile,
+    classify_python_version,
+    has_env_missing_signal,
+    reason_of,
+)
 from .prove import JUDGED_CODES
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+from .repair_controller import RepairAction, RepairOutcome
 from .voice_transport import detect_unsupported_voice_transport
+
+_KIT_TERMINAL = frozenset({RepairAction.REJECT, RepairAction.ASK})
+_MAX_KIT_ADAPTATIONS = 8
+_GENERIC_CANDIDATE_FILES = frozenset(
+    {
+        "generic-harness/source-model.json",
+        "generic-harness/world-ir.json",
+        "generic-harness/live-source-schema.sql",
+        "generic-harness/live-source-schema.json",
+        "generic-harness/install-ladder.json",
+        "generic-harness/install-tiers.json",
+        "generic-harness/observed.json",
+    }
+)
+# Non-candidate bookkeeping, spend, event, and session files written under authoring/
+# during live turns and stages. Mutating these must never change the candidate hash.
+_NON_CANDIDATE_AUTHORING_FILES = frozenset(
+    {
+        "runtime-validation.json",
+        "cost.json",
+        "harness-events.jsonl",
+        "harness-events.acked.json",
+        "harness-events.acked.tmp",
+        "failure.json",
+        "session.json",
+        "chat.jsonl",
+        "adjustments.jsonl",
+        "adjustment-status.jsonl",
+        "written.jsonl",
+        "proofs.json",
+        "scenario-proofs.json",
+        "coverage.json",
+    }
+)
+_NON_CANDIDATE_AUTHORING_PREFIXES = (
+    ".spend-",
+    ".futureagi-",
+)
 
 if TYPE_CHECKING:
     from .diagnostics import UnsupportedTargetRefusal
+    from .input_needed import BuildInputRequest
     from .job import FailureCause, HarnessFailure
     from .runtime_repair import UnsupportedChatIngressRefusal
     from .source_model import SourceModel
@@ -113,6 +165,54 @@ def _scenario_mentions_external_url(document: Mapping[str, Any]) -> bool:
         ):
             return True
     return False
+
+
+def _require_scenario_request_variables(scenarios, bundle: Path, job, interface) -> None:
+    """Ensure every saved scenario supplies valid values for ``interface.request_variables``.
+
+    When ``runtime_repair`` adds ``request_variables`` to an existing contract after scenarios
+    were authored, raising under ``phase="scenarios"`` routes the suite to scenario repair so
+    every scenario gets its own real caller/record value instead of running as a default.
+    """
+    from fi.simulate.agent.wrappers.http import is_valid_request_variable_value
+
+    from .chat_call_runner import _scenario_document, _with_scenario_edits
+
+    req_vars = (
+        getattr(interface, "request_variables", None) or {}
+        if interface is not None and getattr(interface, "kind", None) == "http"
+        else {}
+    )
+    if not req_vars:
+        return
+    missing_by_scenario: list[str] = []
+    for item in scenarios:
+        source_key = getattr(item, "source_scenario_key", None) or item.scenario_key
+        document = _with_scenario_edits(
+            _scenario_document(bundle, source_key),
+            getattr(job, "metadata", None),
+            source_key,
+        )
+        raw_vars = document.get("variables") if isinstance(document, dict) else None
+        provided = raw_vars if isinstance(raw_vars, dict) else {}
+        missing = sorted(
+            name
+            for name in req_vars
+            if not is_valid_request_variable_value(provided.get(name))
+        )
+        if missing:
+            missing_by_scenario.append(f"{item.scenario_key} ({', '.join(missing)})")
+    if missing_by_scenario:
+        examples = ", ".join(
+            f"{name} (e.g. {default!r})" for name, default in sorted(req_vars.items())
+        )
+        raise RuntimeValidationError(
+            "scenarios",
+            "Scenario(s) are missing valid HTTP request variable(s) "
+            f"{examples}: {'; '.join(missing_by_scenario)}. "
+            "Populate each required key in each scenario's variables matching that "
+            "scenario's caller/record.",
+        )
 
 
 def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
@@ -322,10 +422,9 @@ def _write_runtime_evidence(
                 + "; ".join(skipped)
             )
     from .mcp_stdio_plan import (
-        MCP_CONFIG_FILE,
         STDIO_PLAN_ENV,
         STDIO_VALIDATION_ENV,
-        plan_stdio_servers,
+        plan_process_stdio_servers,
     )
 
     if stubbed_stdio_mcp or any(
@@ -336,27 +435,20 @@ def _write_runtime_evidence(
             "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
         )
     elif source is not None:
-        from .bundle_author_v2 import _unwrapped_start
-
         control_service = getattr(getattr(manifest, "runtime", None), "control_service", None)
         for process in getattr(manifest, "processes", ()) or ():
             if (
                 getattr(process, "name", None) == control_service
                 and STDIO_PLAN_ENV not in getattr(process, "environment", {})
+                and plan_process_stdio_servers(
+                    source,
+                    process.run_command,
+                    working_directory=process.working_directory,
+                ).outside_root
             ):
-                root = (source / process.working_directory).resolve()
-                _, folder = _unwrapped_start(list(process.run_command))
-                config_file = root / folder / MCP_CONFIG_FILE
-                if config_file.exists() or config_file.is_symlink():
-                    start = (root / folder).resolve()
-                    if (
-                        not start.is_relative_to(root)
-                        and plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
-                        is not None
-                    ):
-                        limitations.append(
-                            "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
-                        )
+                limitations.append(
+                    "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
+                )
     scenarios = authoring / "scenarios"
     if not scenarios.exists():
         scenarios = authoring / "scenario"
@@ -547,12 +639,13 @@ def _generic_candidate_hash(source: Path, authoring: Path) -> str:
     digest.update(source_fingerprint(source).encode("ascii"))
     for path in sorted(item for item in authoring.rglob("*") if item.is_file()):
         relative = path.relative_to(authoring).as_posix()
-        if relative == "runtime-validation.json":
+        if relative in _NON_CANDIDATE_AUTHORING_FILES or path.name.startswith(
+            _NON_CANDIDATE_AUTHORING_PREFIXES
+        ):
             continue
-        if relative.startswith("generic-harness/") and relative not in {
-            "generic-harness/source-model.json",
-            "generic-harness/world-ir.json",
-        }:
+        if relative.startswith("generic-harness/") and (
+            relative not in _GENERIC_CANDIDATE_FILES
+        ):
             continue
         digest.update(f"authoring/{relative}\n".encode("utf-8"))
         digest.update(path.read_bytes())
@@ -732,6 +825,40 @@ def _looks_like_runtime_plan_failure(detail: str) -> bool:
     )
 
 
+_SECRET_MATERIAL_MARKER = "generated_runtime_secret_material_detected:"
+_MISSING_MODULE_RE = re.compile(
+    r"No module named ['\"]([\w.\-]+)['\"]"
+    r"|Cannot find (?:module|package) ['\"]([@\w./\-]+)['\"]"
+)
+
+
+def missing_module_names(detail: str) -> set[str]:
+    """Full names of modules or packages the agent failed to import."""
+    return {
+        python_name or node_name
+        for python_name, node_name in _MISSING_MODULE_RE.findall(detail)
+        if not (python_name or node_name).startswith((".", "/"))
+    }
+
+
+def unexcludable_secret_files(detail: str) -> list[str]:
+    """Secret-flagged files the runtime requires, which a repair cannot exclude from its context."""
+    marker = detail.find(_SECRET_MATERIAL_MARKER)
+    if marker < 0:
+        return []
+    start = detail.find("{", marker + len(_SECRET_MATERIAL_MARKER))
+    if start < 0:
+        return []
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(detail, start)
+    except ValueError:
+        return []
+    required = payload.get("required") if isinstance(payload, dict) else None
+    if not isinstance(required, list):
+        return []
+    return [str(relative) for relative in required]
+
+
 def _repair_guidance(diagnostics) -> str:
     """Render the complete secret-safe evidence needed for one constrained repair."""
 
@@ -861,9 +988,11 @@ class RuntimeValidationError(RuntimeError):
         failure: HarnessFailure | None = None,
         severity: Literal["hard", "soft"] = "hard",
         soft_problems: Sequence[RepairProblem] = (),
+        input_request: BuildInputRequest | None = None,
         blocked_egress_notes: Sequence[str] = (),
         unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
         retryable_probe_candidate: bool = False,
+        reason: FailureReason | None = None,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -872,11 +1001,13 @@ class RuntimeValidationError(RuntimeError):
         self.failure = failure
         self.severity: Literal["hard", "soft"] = severity
         self.soft_problems: tuple[RepairProblem, ...] = tuple(soft_problems)
+        self.input_request: BuildInputRequest | None = input_request
         self.blocked_egress_notes: tuple[str, ...] = tuple(blocked_egress_notes)
         self.unconfirmed_proxy_blocked_hosts: tuple[str, ...] = tuple(
             unconfirmed_proxy_blocked_hosts
         )
         self.retryable_probe_candidate = retryable_probe_candidate
+        self.reason: FailureReason | None = reason
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -918,8 +1049,10 @@ def _with_egress_note(
         failure=error.failure,
         severity=error.severity,
         soft_problems=error.soft_problems,
+        input_request=error.input_request,
         blocked_egress_notes=normalized_hosts,
         unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
+        reason=error.reason,
     )
     annotated.process_evidence = error.process_evidence
     annotated.target_process_evidence = error.target_process_evidence
@@ -965,17 +1098,25 @@ def _is_cua_certification_soft_error(exc: RuntimeValidationError) -> bool:
 
 
 def _cua_certification_repair_phase(
-    problems: Sequence[RepairProblem],
+    problems: Sequence[RepairProblem | str] | RepairProblem | str,
 ) -> Literal["scenarios", "environment"]:
     """Route scenario-fixable CUA certification failures away from environment/WorldIR repair."""
-    if not problems:
+    if isinstance(problems, (str, RepairProblem)):
+        items: Sequence[RepairProblem | str] = (problems,)
+    else:
+        items = problems
+    if not items:
         return "environment"
-    for problem in problems:
-        if problem.code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
+    for problem in items:
+        code = problem if isinstance(problem, str) else problem.code
+        detail = "" if isinstance(problem, str) else problem.detail
+        if code == "cua_certification_failed:clone_integrity":
+            return "environment"
+        if code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
             continue
         if (
-            problem.code == "cua_certification_failed:reset_idempotency"
-            and "world state digest did not change" in problem.detail.lower()
+            code == "cua_certification_failed:reset_idempotency"
+            and "world state digest did not change" in detail.lower()
         ):
             continue
         return "environment"
@@ -1079,17 +1220,15 @@ def stamp_certified_bundle_rl_eligibility(
     if not certified_bundle.is_dir():
         return None
     cert_src = artifact_root / "cua-certification.json"
-    copied = False
     if cert_src.is_file():
         shutil.copyfile(cert_src, certified_bundle / "cua-certification.json")
-        copied = True
-    meta_updates: dict[str, Any] = {}
-    if not rl_eligible:
-        meta_updates["rl_eligible"] = False
+    eligible = bool(rl_eligible)
+    meta_updates: dict[str, Any] = {"rl_eligible": eligible}
+    if not eligible:
         if rl_blocked_reason:
             meta_updates["rl_blocked_reason"] = rl_blocked_reason
-    if not copied and not meta_updates:
-        return certified_bundle
+    elif "rl_blocked_reason" in bundle_v2.load_bundle_v2(certified_bundle).metadata:
+        meta_updates["rl_blocked_reason"] = None
     sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
     for record_path in (
         authoring / "runtime-validation.json",
@@ -1184,6 +1323,11 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
         return True
     meta = getattr(job, "metadata", None)
     if isinstance(meta, Mapping):
+        remote_browser = meta.get("remote_browser")
+        if remote_browser is not None and (
+            not isinstance(remote_browser, Mapping) or bool(remote_browser)
+        ):
+            return True
         allowed = meta.get("browser_allowed_sites")
         sim = meta.get("simulated_sites") or []
         sim_hosts = {
@@ -1197,6 +1341,8 @@ def _is_live_site_environment(contract: AgentContract, job: Any) -> bool:
             if str(host).strip()
         ):
             return True
+    elif getattr(meta, "remote_browser", None) is not None:
+        return True
     return False
 
 
@@ -1221,7 +1367,10 @@ def _bind_certification_world_tools(
     if hasattr(world, "bind_tools") and getattr(contract, "tools", None):
         try:
             bound = live_proof.service_endpoints(
-                contract, endpoints, live_proof.served_by_toolbox(endpoints)
+                contract,
+                endpoints,
+                live_proof.served_by_toolbox(endpoints),
+                live_proof.served_by_world_mcp(endpoints),
             )
             if bound:
                 world.bind_tools(
@@ -1229,6 +1378,7 @@ def _bind_certification_world_tools(
                     bound,
                     contract.tool_names(),
                     mcp_toolbox=_endpoint_address(endpoints.get("mcp_toolbox", "")),
+                    world_mcp=_endpoint_address(endpoints.get(live_proof.WORLD_MCP, "")),
                 )
         except Exception:  # noqa: BLE001 - best-effort binding for contract tools
             pass
@@ -1248,6 +1398,533 @@ def _bind_certification_world_tools(
                 world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
 
 
+def _is_website_source(job: Any) -> bool:
+    """Whether ``job.source.kind`` is ``SourceKind.WEBSITE`` (or ``"website"``)."""
+    from .job import SourceKind
+
+    kind = getattr(getattr(job, "source", None), "kind", None)
+    if kind is SourceKind.WEBSITE:
+        return True
+    val = getattr(kind, "value", kind)
+    return isinstance(val, str) and val.strip().lower() == SourceKind.WEBSITE.value
+
+
+def _extract_url_gym_metadata(job: Any, manifest: Any) -> Mapping[str, Any] | None:
+    """Return URL-to-Gym metadata dict from ``job`` or ``manifest`` when present."""
+    for holder in (job, manifest):
+        meta = getattr(holder, "metadata", None)
+        raw = (
+            meta.get("url_gym")
+            if isinstance(meta, Mapping)
+            else getattr(meta, "url_gym", None)
+        )
+        if isinstance(raw, Mapping) and raw:
+            return raw
+    return None
+
+
+def _resolve_url_gym_blueprint_root(
+    authoring: Path,
+    bundle: Path,
+    url_gym_meta: Mapping[str, Any],
+) -> Path | None:
+    """Resolve ``blueprint_root`` across explicit metadata and standard output/bundle locations."""
+    candidates: list[Path] = []
+    explicit = url_gym_meta.get("blueprint_root")
+    if isinstance(explicit, (str, Path)) and str(explicit).strip():
+        candidates.append(Path(explicit))
+    candidates.extend(
+        [
+            bundle / "generated" / "tool-server" / "blueprint",
+            bundle / "tool-server" / "blueprint",
+            bundle / "blueprint",
+            bundle.parent / "blueprint",
+            authoring / "blueprint",
+            authoring / "generic-harness" / "blueprint",
+            authoring / "url-gym-capture",
+        ]
+    )
+    first_dir: Path | None = None
+    first_with_bp: Path | None = None
+    first_with_ref: Path | None = None
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if first_dir is None:
+            first_dir = candidate
+        has_bp = (candidate / "blueprint.json").is_file()
+        has_ref = (candidate / "reference").is_dir()
+        if has_bp and has_ref:
+            return candidate
+        if has_bp and first_with_bp is None:
+            first_with_bp = candidate
+        if has_ref and first_with_ref is None:
+            first_with_ref = candidate
+    return first_with_bp or first_with_ref or first_dir
+
+
+def _extract_secret_strings(raw_value: Any) -> list[str]:
+    """Extract raw and structured credential secret strings via the SSOT extractor."""
+    from .url_gym.scrub import extract_credential_secret_values
+
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val and val not in out:
+            out.append(val)
+
+    if isinstance(raw_value, Mapping):
+        for item in extract_credential_secret_values(raw_value):
+            _add(item)
+    elif isinstance(raw_value, str) and raw_value:
+        stripped = raw_value.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                for item in extract_credential_secret_values(parsed):
+                    _add(item)
+                return out
+        _add(raw_value)
+    return out
+
+
+def _secret_ref_key(ref: Any) -> str:
+    if ref is None:
+        return ""
+    raw = ref.get("key") if isinstance(ref, Mapping) else getattr(ref, "key", None)
+    return str(raw or "").strip()
+
+
+def _resolve_url_gym_secret_values(
+    job: Any,
+    *,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+    url_gym_meta: Mapping[str, Any] | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve declared ``TARGET_SITE_LOGIN`` / ``BROWSER_PROVIDER`` secret values for leak scanning.
+
+    Aligns lookup priority with ``url_gym.pipeline._resolve_website_secrets``:
+    checks ``resolved_secrets``, mounted secrets files (``DEFAULT_HOSTED_SECRETS_PATH``
+    overlaid by ``secrets_path``), ``job.secret_resolver``, and ``runtime_configuration_value``
+    by both ``alias`` and ``ref.key`` — while never reading raw host ``os.environ`` in hosted mode.
+    """
+    from .bundle_v2 import SecretPurpose
+    from .secrets import (
+        RUNTIME_CONFIGURATION_NAMES_ENV,
+        runtime_configuration_value,
+    )
+    from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH
+
+    target_purposes = frozenset(
+        {
+            SecretPurpose.TARGET_SITE_LOGIN.value,
+            SecretPurpose.BROWSER_PROVIDER.value,
+        }
+    )
+
+    declared_refs: dict[str, Any] = {}
+    agent = getattr(job, "agent", None)
+    raw_refs = getattr(agent, "secret_refs", None)
+    if isinstance(raw_refs, Mapping):
+        for alias, ref in raw_refs.items():
+            purpose = (
+                ref.get("purpose")
+                if isinstance(ref, Mapping)
+                else getattr(ref, "purpose", None)
+            )
+            purpose_val = str(getattr(purpose, "value", purpose) or "").strip().lower()
+            if purpose_val in target_purposes:
+                declared_refs[str(alias)] = ref
+
+    website = getattr(getattr(job, "source", None), "website", None)
+    auth_alias = getattr(website, "auth_secret_alias", None)
+    if isinstance(auth_alias, str) and auth_alias.strip():
+        cleaned_auth = auth_alias.strip()
+        if cleaned_auth not in declared_refs:
+            declared_refs[cleaned_auth] = (
+                raw_refs.get(cleaned_auth) if isinstance(raw_refs, Mapping) else None
+            )
+
+    file_secrets: dict[str, Any] = {}
+    candidate_paths: list[Path] = [DEFAULT_HOSTED_SECRETS_PATH]
+    if secrets_path is not None:
+        candidate_paths.append(Path(secrets_path))
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    file_secrets.update(loaded)
+            except (OSError, ValueError):
+                continue
+
+    env_source: Mapping[str, str] = (
+        environment if environment is not None else os.environ
+    )
+    exec_mode = getattr(job, "execution", None)
+    exec_val = str(getattr(exec_mode, "value", exec_mode) or "").strip().lower()
+    is_hosted = exec_val == "hosted" or RUNTIME_CONFIGURATION_NAMES_ENV in env_source
+    if is_hosted and RUNTIME_CONFIGURATION_NAMES_ENV not in env_source:
+        runtime_env: Mapping[str, str] = {
+            **env_source,
+            RUNTIME_CONFIGURATION_NAMES_ENV: "",
+        }
+    else:
+        runtime_env = env_source
+
+    resolver = getattr(job, "secret_resolver", None)
+    collected: list[str] = []
+
+    for alias, ref in declared_refs.items():
+        ref_key = _secret_ref_key(ref)
+        val: Any = None
+        if isinstance(resolved_secrets, Mapping):
+            if alias in resolved_secrets and resolved_secrets.get(alias):
+                val = resolved_secrets.get(alias)
+            elif ref_key and ref_key in resolved_secrets and resolved_secrets.get(ref_key):
+                val = resolved_secrets.get(ref_key)
+        if not val:
+            if alias in file_secrets and file_secrets.get(alias):
+                val = file_secrets.get(alias)
+            elif ref_key and ref_key in file_secrets and file_secrets.get(ref_key):
+                val = file_secrets.get(ref_key)
+        if not val and callable(resolver):
+            try:
+                val = resolver(alias)
+            except TypeError:
+                try:
+                    val = resolver(alias, ref)
+                except Exception:  # noqa: BLE001
+                    val = None
+            except Exception:  # noqa: BLE001
+                val = None
+            if not val and ref_key and ref_key != alias:
+                try:
+                    val = resolver(ref_key)
+                except Exception:  # noqa: BLE001
+                    val = None
+        if not val:
+            from_runtime = runtime_configuration_value(alias, environment=runtime_env)
+            if from_runtime:
+                val = from_runtime
+            elif ref_key:
+                from_ref_runtime = runtime_configuration_value(
+                    ref_key, environment=runtime_env
+                )
+                if from_ref_runtime:
+                    val = from_ref_runtime
+        if val is not None:
+            collected.extend(_extract_secret_strings(val))
+
+    if isinstance(url_gym_meta, Mapping):
+        raw_meta_secrets = url_gym_meta.get("secret_values") or ()
+        if isinstance(raw_meta_secrets, str) and raw_meta_secrets:
+            collected.extend(_extract_secret_strings(raw_meta_secrets))
+        elif isinstance(raw_meta_secrets, Sequence) and not isinstance(
+            raw_meta_secrets, (bytes, bytearray)
+        ):
+            for item in raw_meta_secrets:
+                if item:
+                    collected.extend(_extract_secret_strings(str(item)))
+
+    return tuple(dict.fromkeys(s for s in collected if s))
+
+
+def _extract_declared_simulated_sites(
+    job: Any, manifest: Any, contract: AgentContract
+) -> list[Any]:
+    """Collect declared simulated sites from ``job``, ``manifest``, and ``contract``."""
+    sites: list[Any] = []
+    for holder in (job, manifest):
+        meta = getattr(holder, "metadata", None)
+        if isinstance(meta, Mapping):
+            raw_sites = meta.get("simulated_sites")
+            if isinstance(raw_sites, Sequence) and not isinstance(
+                raw_sites, (str, bytes, bytearray)
+            ):
+                sites.extend(item for item in raw_sites if item)
+    surface = getattr(contract, "surface", None)
+    if surface is not None:
+        for site in getattr(surface, "sites", ()) or ():
+            if getattr(site, "mode", "simulated") == "simulated":
+                host = getattr(site, "host", None)
+                if host:
+                    sites.append({"host": host})
+    return sites
+
+
+def _parse_remote_browser_for_readiness(metadata: Any) -> Any:
+    """Parse ``metadata.remote_browser`` for soft readiness probing, returning None if absent/invalid."""
+    from .browser_environment import SitesProblem, remote_browser_config
+
+    if isinstance(metadata, Mapping):
+        raw_meta: Mapping[str, Any] = metadata
+    else:
+        raw_remote = getattr(metadata, "remote_browser", None)
+        if raw_remote is None:
+            return None
+        if hasattr(raw_remote, "model_dump"):
+            raw_meta = {"remote_browser": raw_remote.model_dump()}
+        elif isinstance(raw_remote, Mapping):
+            raw_meta = {"remote_browser": raw_remote}
+        else:
+            return None
+    try:
+        return remote_browser_config(raw_meta)
+    except SitesProblem:
+        return None
+
+
+def _resolve_remote_browser_secret_alias(
+    alias: str,
+    *,
+    job: Any,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+) -> str | None:
+    """Resolve one remote-browser secret alias without reading raw host env in hosted mode."""
+    cleaned = alias.strip()
+    if not cleaned:
+        return None
+    if isinstance(resolved_secrets, Mapping):
+        raw = resolved_secrets.get(cleaned)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+
+    from .secrets import RUNTIME_CONFIGURATION_NAMES_ENV, runtime_configuration_value
+    from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH
+
+    candidate_paths: list[Path] = [DEFAULT_HOSTED_SECRETS_PATH]
+    if secrets_path is not None:
+        candidate_paths.append(Path(secrets_path))
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(loaded, Mapping):
+                val = loaded.get(cleaned)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+
+    resolver = getattr(job, "secret_resolver", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(cleaned)
+        except Exception:  # noqa: BLE001
+            resolved = None
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+
+    exec_mode = getattr(job, "execution", None)
+    exec_val = str(getattr(exec_mode, "value", exec_mode) or "").strip().lower()
+    is_hosted = exec_val == "hosted" or RUNTIME_CONFIGURATION_NAMES_ENV in os.environ
+    runtime_env: Mapping[str, str] = (
+        {**os.environ, RUNTIME_CONFIGURATION_NAMES_ENV: ""}
+        if is_hosted and RUNTIME_CONFIGURATION_NAMES_ENV not in os.environ
+        else os.environ
+    )
+    from_runtime = runtime_configuration_value(cleaned, environment=runtime_env)
+    if isinstance(from_runtime, str) and from_runtime.strip():
+        return from_runtime.strip()
+    return None
+
+
+def _instantiate_readiness_provider(
+    remote_cfg: Any,
+    *,
+    api_key: str,
+    proxy_url: str | None,
+    work_dir: Path | None,
+    provider_factory: Callable[..., Any] | None,
+) -> Any:
+    import inspect
+
+    from . import cloud_browser
+    from .cloud_browser.base import CloudBrowserProvider
+
+    if provider_factory is None:
+        cls = cloud_browser.resolve(remote_cfg.provider)
+        return cls(
+            remote_cfg,
+            api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+        )
+    if isinstance(provider_factory, type) and issubclass(
+        provider_factory, CloudBrowserProvider
+    ):
+        return provider_factory(
+            remote_cfg,
+            api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+        )
+    sig = inspect.signature(provider_factory)
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if len(pos_params) == 0:
+        return provider_factory()
+    if len(pos_params) == 1:
+        return provider_factory(remote_cfg)
+    return provider_factory(remote_cfg, api_key)
+
+
+def _run_live_web_readiness_probe(
+    remote_cfg: Any,
+    *,
+    provider_factory: Callable[..., Any] | None = None,
+    cdp_version_probe: Callable[[Any], Mapping[str, Any]] | None = None,
+    api_key: str = "",
+    proxy_url: str | None = None,
+    work_dir: Path | None = None,
+    timeout_s: float = 15.0,
+) -> Any:
+    """Soft readiness probe for a remote cloud browser: create -> Browser.getVersion -> release.
+
+    Always releases the created session in ``finally`` even when probing fails, redacts URL and
+    credential secrets from diagnostics, and never enables RL eligibility.
+    """
+    from .cua_certification import CertificationCheckResult
+    from .visual_evidence import _strip_url_secrets
+
+    t0 = time.monotonic()
+    provider_obj: Any = None
+    session: Any = None
+    release_error: str | None = None
+    result: CertificationCheckResult | None = None
+
+    def _safe_text(text: str) -> str:
+        cleaned = _strip_url_secrets(text)
+        if api_key and api_key in cleaned:
+            cleaned = cleaned.replace(api_key, "***")
+        return cleaned
+
+    try:
+        provider_obj = _instantiate_readiness_provider(
+            remote_cfg,
+            api_key=api_key,
+            proxy_url=proxy_url,
+            work_dir=work_dir,
+            provider_factory=provider_factory,
+        )
+        if hasattr(provider_obj, "open"):
+            session = provider_obj.open()
+        else:
+            session = provider_obj.create_session()
+
+        if cdp_version_probe is not None:
+            version_info = cdp_version_probe(session)
+        else:
+            from .cdp_transport import CdpWebSocketTransport
+
+            transport = CdpWebSocketTransport(
+                session.ws_url,
+                headers=getattr(session, "headers", None) or {},
+                connect_timeout=timeout_s,
+            )
+            try:
+                version_info = transport.call(
+                    "Browser.getVersion", {}, timeout=timeout_s
+                )
+            finally:
+                transport.close()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(version_info, Mapping):
+            result = CertificationCheckResult(
+                name="live_web_readiness",
+                status=CheckStatus.FAILED,
+                duration_ms=duration_ms,
+                detail="live_web_readiness_failed: Browser.getVersion returned non-mapping payload",
+                evidence={
+                    "provider": remote_cfg.provider,
+                    "session_id": str(getattr(session, "session_id", "") or ""),
+                },
+            )
+        else:
+            product = str(version_info.get("product") or "").strip()
+            protocol_version = str(version_info.get("protocolVersion") or "").strip()
+            if not product and not protocol_version:
+                result = CertificationCheckResult(
+                    name="live_web_readiness",
+                    status=CheckStatus.FAILED,
+                    duration_ms=duration_ms,
+                    detail="live_web_readiness_failed: Browser.getVersion returned empty payload",
+                    evidence={
+                        "provider": remote_cfg.provider,
+                        "session_id": str(getattr(session, "session_id", "") or ""),
+                    },
+                )
+            else:
+                result = CertificationCheckResult(
+                    name="live_web_readiness",
+                    status=CheckStatus.PASSED,
+                    duration_ms=duration_ms,
+                    detail="ok",
+                    evidence={
+                        "provider": remote_cfg.provider,
+                        "session_id": str(getattr(session, "session_id", "") or ""),
+                        "product": product,
+                        "protocol_version": protocol_version,
+                    },
+                )
+    except Exception as exc:  # noqa: BLE001
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        evidence: dict[str, Any] = {
+            "provider": remote_cfg.provider,
+            "error_type": type(exc).__name__,
+        }
+        sid = str(getattr(session, "session_id", "") or "")
+        if sid:
+            evidence["session_id"] = sid
+        result = CertificationCheckResult(
+            name="live_web_readiness",
+            status=CheckStatus.FAILED,
+            duration_ms=duration_ms,
+            detail=f"live_web_readiness_failed: {type(exc).__name__}: {_safe_text(str(exc))}",
+            evidence=evidence,
+        )
+    finally:
+        if session is not None and provider_obj is not None:
+            try:
+                if hasattr(provider_obj, "close"):
+                    provider_obj.close(session)
+                elif hasattr(provider_obj, "close_session"):
+                    provider_obj.close_session(session.session_id)
+            except Exception as exc:  # noqa: BLE001
+                release_error = f"{type(exc).__name__}: {_safe_text(str(exc))}"
+                logging.getLogger(__name__).warning(
+                    "live_web_readiness: failed releasing session %s (%s)",
+                    getattr(session, "session_id", "<unknown>"),
+                    release_error,
+                )
+
+    assert result is not None
+    if release_error:
+        result = CertificationCheckResult(
+            name=result.name,
+            status=result.status,
+            duration_ms=result.duration_ms,
+            detail=result.detail,
+            evidence={**result.evidence, "release_error": release_error},
+        )
+    return result
+
+
 async def _certify_surface(
     *,
     job: Any,
@@ -1260,8 +1937,12 @@ async def _certify_surface(
     factory: Any,
     work: Path,
     seed: int,
+    resolved_secrets: Mapping[str, Any] | None = None,
+    secrets_path: Path | None = None,
+    live_web_provider_factory: Callable[..., Any] | None = None,
+    live_web_cdp_version_probe: Callable[[Any], Mapping[str, Any]] | None = None,
 ) -> tuple[bool, str | None, tuple[RepairProblem, ...]]:
-    """Run the 4-check CUA surface certification inside ``validate_once``.
+    """Run the CUA surface certification (with ``clone_integrity`` pre-check for URL-to-Gym) inside ``validate_once``.
 
     Returns ``(rl_eligible, rl_blocked_reason, soft_problems)``.
     No-op for voice/chat bundles (empty ``environment_needs``).
@@ -1279,19 +1960,82 @@ async def _certify_surface(
     if not env_needs:
         return True, None, ()
 
-    from .cua_certification import certify_surface, live_site_certification_report
+    from .cua_certification import (
+        CertificationCheckResult,
+        CuaCertificationReport,
+        certify_surface,
+        live_site_certification_report,
+    )
     from .scenario_tools import load_scenarios as load_authored_scenarios
     from .world_door import SurfaceExecutor
 
     surface_kind = "desktop" if "desktop" in env_needs else "browser"
     cert_output = authoring / "generic-harness" / "cua-certification.json"
     if _is_live_site_environment(contract, job):
-        live_site_certification_report(
+        base_report = live_site_certification_report(
             environment=manifest.name,
             surface=surface_kind,
-            output=cert_output,
+            output=None,
         )
-        return False, "live_site", ()
+        readiness_problems: tuple[RepairProblem, ...] = ()
+        probe_result: CertificationCheckResult | None = None
+        remote_cfg = _parse_remote_browser_for_readiness(getattr(job, "metadata", None))
+        if remote_cfg is not None:
+            api_key = (
+                _resolve_remote_browser_secret_alias(
+                    remote_cfg.credential_alias,
+                    job=job,
+                    resolved_secrets=resolved_secrets,
+                    secrets_path=secrets_path,
+                )
+                if remote_cfg.credential_alias
+                else None
+            )
+            proxy_url = (
+                _resolve_remote_browser_secret_alias(
+                    remote_cfg.proxy_url_alias,
+                    job=job,
+                    resolved_secrets=resolved_secrets,
+                    secrets_path=secrets_path,
+                )
+                if remote_cfg.proxy_url_alias
+                else None
+            )
+            if (
+                live_web_provider_factory is not None
+                or live_web_cdp_version_probe is not None
+                or bool(api_key)
+            ):
+                probe_result = await asyncio.to_thread(
+                    _run_live_web_readiness_probe,
+                    remote_cfg,
+                    provider_factory=live_web_provider_factory,
+                    cdp_version_probe=live_web_cdp_version_probe,
+                    api_key=api_key or "",
+                    proxy_url=proxy_url,
+                    work_dir=work,
+                )
+                if not probe_result.passed:
+                    readiness_problems = (
+                        RepairProblem(
+                            code="live_web_readiness_failed",
+                            detail=probe_result.detail,
+                            severity="soft",
+                        ),
+                    )
+        final_report = (
+            CuaCertificationReport(
+                environment=base_report.environment,
+                surface=base_report.surface,
+                certified=False,
+                checks=(*base_report.checks, probe_result),
+                timestamp=base_report.timestamp,
+            )
+            if probe_result is not None
+            else base_report
+        )
+        final_report.save(cert_output)
+        return False, "live_site", readiness_problems
 
     authored = load_authored_scenarios(authoring)
     try:
@@ -1332,6 +2076,69 @@ async def _certify_surface(
             surface_executor.browser = live_browser
             surface_executor.desktop = live_desktop
 
+    pre_checks: tuple[Callable[..., Any], ...] = ()
+    is_website = _is_website_source(job)
+    url_gym_meta = _extract_url_gym_metadata(job, manifest)
+    if is_website and url_gym_meta is None:
+        # Fail closed: a SourceKind.WEBSITE build MUST NEVER skip clone_integrity
+        # or certify 4/4 when url_gym metadata was dropped or corrupt.
+        def _fail_missing_url_gym_metadata() -> CertificationCheckResult:
+            return CertificationCheckResult(
+                name="clone_integrity",
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail=(
+                    "missing_url_gym_metadata: website source job is missing "
+                    "url_gym metadata required for clone_integrity"
+                ),
+                evidence={
+                    "reason": "missing_url_gym_metadata",
+                    "failed_sub_checks": ["missing_url_gym_metadata"],
+                },
+            )
+
+        pre_checks = (_fail_missing_url_gym_metadata,)
+    elif url_gym_meta is not None:
+        from .url_gym.clone_integrity import (
+            CloneIntegrityContext,
+            check_clone_integrity,
+        )
+
+        track = str(
+            url_gym_meta.get("track")
+            or url_gym_meta.get("resolved_track")
+            or "replay"
+        ).strip().lower()
+        blueprint_root = _resolve_url_gym_blueprint_root(
+            authoring, bundle, url_gym_meta
+        )
+        secret_values = _resolve_url_gym_secret_values(
+            job,
+            resolved_secrets=resolved_secrets,
+            secrets_path=secrets_path,
+            url_gym_meta=url_gym_meta,
+        )
+        clone_ctx = CloneIntegrityContext(
+            bundle_root=bundle,
+            track=track,
+            world=world,
+            executor=surface_executor,
+            scenarios=authored,
+            blueprint_root=blueprint_root,
+            secret_values=secret_values,
+            metadata=dict(url_gym_meta),
+        )
+        pre_checks = (lambda: check_clone_integrity(clone_ctx),)
+
+    declared_simulated_sites = _extract_declared_simulated_sites(
+        job, manifest, contract
+    )
+    probe_url_gym_meta = (
+        url_gym_meta
+        if url_gym_meta is not None
+        else ({"source_kind": "website"} if is_website else None)
+    )
+
     report = await certify_surface(
         authored,
         world=world,
@@ -1340,17 +2147,31 @@ async def _certify_surface(
         output=cert_output,
         environment=manifest.name,
         surface=surface_kind,
+        pre_checks=pre_checks,
+        simulated_sites=declared_simulated_sites,
+        url_gym_metadata=probe_url_gym_meta,
+        bundle_root=bundle,
     )
     if report.certified:
         return True, None, ()
+    failing_checks = [
+        check
+        for check in report.checks
+        if not check.passed
+        and not (
+            check.status is CheckStatus.NOT_RUN
+            and check.detail == "pre_check_failed"
+        )
+    ]
+    if not failing_checks:
+        failing_checks = [check for check in report.checks if not check.passed]
     soft_problems = tuple(
         RepairProblem(
             code=f"cua_certification_failed:{check.name}",
             detail=check.detail,
             severity="soft",
         )
-        for check in report.checks
-        if not check.passed
+        for check in failing_checks
     )
     return False, "cua_certification_failed", soft_problems
 
@@ -1374,6 +2195,14 @@ def _unsupported_chat_ingress_error(
         f"{UNSUPPORTED_CHAT_INGRESS_CODE}: {diagnostic.redacted_message}",
         diagnostics=(diagnostic,),
         cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+        reason=FailureReason(
+            code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
+            owner=RepairOwner.UNSUPPORTED,
+            evidence=tuple(
+                DiagnosticLocation(source_path=path, line=1)
+                for path in refusal.evidence_paths
+            ),
+        ),
     )
 
 
@@ -1396,6 +2225,14 @@ def unsupported_voice_transport_error(
         f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {diagnostic.redacted_message}",
         diagnostics=(diagnostic,),
         cause=FailureCause.VOICE_TRANSPORT_UNSUPPORTED,
+        reason=FailureReason(
+            code=ReasonCode.VOICE_TRANSPORT_UNSUPPORTED,
+            owner=RepairOwner.UNSUPPORTED,
+            evidence=tuple(
+                DiagnosticLocation(source_path=path, line=1)
+                for path in refusal.evidence_paths
+            ),
+        ),
     )
 
 
@@ -1673,7 +2510,13 @@ def _prepare_runtime_work(
 
 
 def _runtime_provider(
-    job, secrets: Path, authoring: Path, *, local_runtime: bool, generic: bool
+    job,
+    secrets: Path,
+    authoring: Path,
+    *,
+    local_runtime: bool,
+    generic: bool,
+    allow_install_ladder: bool = True,
 ):
     """The process runtime provider validation starts the bundle with."""
     capabilities = None if local_runtime else outbound.load_capabilities(unlink=False)
@@ -1707,7 +2550,9 @@ def _runtime_provider(
             capabilities.expires_at if capabilities is not None else None
         ),
         generic_artifact_root=(authoring / "generic-harness") if generic else None,
+        kit_root=(authoring / "generic-harness") if allow_install_ladder else None,
         runtime_validation=True,
+        build_inputs_path=authoring / ".futureagi" / "build-inputs.json",
     )
 
 
@@ -1737,7 +2582,9 @@ async def validate_once(
     invariant_warnings: list[str] | None = None,
     review=None,
     readiness_only: bool = False,
+    preserve_authored: bool = False,
 ) -> ValidationOutcome:
+    """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
     from .compose_integration import enabled as compose_enabled
     from .hosted_compose_bootstrap import initialize_hosted_compose
@@ -1848,10 +2695,16 @@ async def validate_once(
         prefix="runtime-validation-", dir=temporary_parent
     ) as root:
         work = Path(root)
+        from . import input_requests
+
+        build_input_values = input_requests.sync_non_secret_build_inputs(job, authoring)
         secrets = _prepare_runtime_work(
             job, work, secrets_path, local_runtime=local_runtime
         )
-        redaction_values = json.loads(secrets.read_text())
+        raw_secrets = json.loads(secrets.read_text())
+        # Redact both secrets and non-secret build inputs from process evidence so user-supplied
+        # env values never leak into LLM repair prompts.
+        redaction_values = {**build_input_values, **raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
         validation_error = None
@@ -1862,10 +2715,19 @@ async def validate_once(
             secrets, job_secret_purposes(job)
         )
         secret_values = tuple(
-            str(value) for value in json.loads(secrets.read_text()).values()
+            dict.fromkeys(
+                [
+                    *(str(value) for value in raw_secrets.values()),
+                    *build_input_values.values(),
+                ]
+            )
         )
         provider = _runtime_provider(
-            job, secrets, authoring, local_runtime=local_runtime, generic=generic
+            job,
+            secrets,
+            authoring,
+            local_runtime=local_runtime,
+            generic=generic,
         )
         if hasattr(provider, "clear_blocked_egress_hosts"):
             provider.clear_blocked_egress_hosts()
@@ -1885,7 +2747,7 @@ async def validate_once(
         egress_sensitive = False
         try:
             bundle = work / "bundle"
-            if not readiness_only:
+            if not readiness_only and not preserve_authored:
                 # A pre-run session written from an actor record that has since changed is written again first.
                 from .pre_run import refresh_stale
 
@@ -2352,6 +3214,9 @@ async def validate_once(
                             "environment",
                             "Chat readiness requires a representative scenario",
                         )
+                    _require_scenario_request_variables(
+                        scenarios, bundle, job, interface
+                    )
                     candidates = _representative_chat_candidates(scenarios, bundle)
                     representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
@@ -2665,12 +3530,24 @@ async def validate_once(
                     factory=factory,
                     work=work,
                     seed=job.seed or 0,
+                    resolved_secrets=redaction_values,
+                    secrets_path=secrets_path,
                 )
                 cert_artifact = authoring / "generic-harness" / "cua-certification.json"
                 meta_updates: dict[str, Any] = {}
                 if cert_artifact.is_file():
                     shutil.copyfile(cert_artifact, bundle / "cua-certification.json")
-                if not rl_eligible:
+                    eligible = bool(rl_eligible)
+                    meta_updates["rl_eligible"] = eligible
+                    if not eligible:
+                        if rl_blocked_reason:
+                            meta_updates["rl_blocked_reason"] = rl_blocked_reason
+                    elif (
+                        isinstance(getattr(manifest, "metadata", None), Mapping)
+                        and "rl_blocked_reason" in manifest.metadata
+                    ):
+                        meta_updates["rl_blocked_reason"] = None
+                elif not rl_eligible:
                     meta_updates["rl_eligible"] = False
                     if rl_blocked_reason:
                         meta_updates["rl_blocked_reason"] = rl_blocked_reason
@@ -2731,6 +3608,13 @@ async def validate_once(
                     drivable = None
             return ValidationOutcome(len(scenarios), drivable)
         except RuntimeValidationError as exc:
+            from .input_needed import missing_inputs_from_exception
+
+            detected_input = exc.input_request or missing_inputs_from_exception(
+                exc,
+                failed_stage="validating_environment",
+                resume_stage="validation",
+            )
             validation_error = RuntimeValidationError(
                 exc.phase,
                 outbound.redact_outbound_text(
@@ -2741,13 +3625,30 @@ async def validate_once(
                 failure=exc.failure,
                 severity=exc.severity,
                 soft_problems=exc.soft_problems,
+                input_request=detected_input,
                 blocked_egress_notes=exc.blocked_egress_notes,
                 unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
+                reason=exc.reason,
             )
         except Exception as exc:
+            from .input_needed import (
+                manifest_target_secret_names,
+                missing_inputs_from_exception,
+            )
+
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
                 phase = "infrastructure"
+            detected_input = missing_inputs_from_exception(
+                exc,
+                failed_stage="validating_environment",
+                resume_stage="validation",
+                candidate_env_names=(
+                    manifest_target_secret_names(manifest)
+                    if manifest is not None
+                    else ()
+                ),
+            )
             validation_error = RuntimeValidationError(
                 phase,
                 outbound.redact_outbound_text(
@@ -2756,6 +3657,8 @@ async def validate_once(
                 diagnostics=tuple(getattr(exc, "diagnostics", ())),
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
                 failure=getattr(exc, "failure", None),
+                input_request=detected_input,
+                reason=reason_of(exc),
             )
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -2837,12 +3740,18 @@ async def validate_once(
                 )
                 control_service = (
                     getattr(manifest.runtime, "control_service", None)
-                    if manifest is not None else None
+                    if manifest is not None
+                    else None
                 )
                 if control_service:
-                    validation_error.target_process_evidence = retained_process_evidence(
-                        process_logs, logs_before, redaction_values,
-                        process_name=control_service, masks=source_masks,
+                    validation_error.target_process_evidence = (
+                        retained_process_evidence(
+                            process_logs,
+                            logs_before,
+                            redaction_values,
+                            process_name=control_service,
+                            masks=source_masks,
+                        )
                     )
             except _SourceMasksUnavailable:
                 pass  # logged where the walk failed
@@ -2852,7 +3761,76 @@ async def validate_once(
                     type(exc).__name__,
                     exc_info=True,
                 )
+            if (
+                validation_error.input_request is None
+                and validation_error.failure is None
+            ):
+                from .input_needed import missing_inputs_from_exception
+
+                validation_error.input_request = missing_inputs_from_exception(
+                    validation_error,
+                    failed_stage="validating_environment",
+                    resume_stage="validation",
+                )
+            classified = _classify_validation_reason(
+                validation_error,
+                source=source,
+                job=job,
+                extra_text=raw_process_evidence,
+            )
+            if classified is not None:
+                validation_error.reason = classified
             raise validation_error from None
+
+
+def _classify_validation_reason(
+    exc: RuntimeValidationError,
+    *,
+    source: Path,
+    job: Any = None,
+    extra_text: str = "",
+) -> FailureReason | None:
+    """Attach a typed classifier reason when an error has none or is a generic startup crash."""
+    existing = reason_of(exc)
+    if existing is not None and existing.code is not ReasonCode.AGENT_CRASHED_ON_START:
+        return existing
+
+    parts = [
+        str(exc),
+        extra_text,
+        getattr(exc, "process_evidence", ""),
+        getattr(exc, "target_process_evidence", ""),
+    ]
+    combined = "\n".join(part for part in parts if part)
+    if not combined:
+        return existing
+
+    if existing is None:
+        npm_reason = classify_npm_lockfile(combined)
+        if npm_reason is not None:
+            return npm_reason
+        py_reason = classify_python_version(build_log=combined)
+        if py_reason is not None:
+            return py_reason
+
+    if has_env_missing_signal(combined) and source.is_dir():
+        try:
+            from .credentials import discover_credentials
+
+            job_source = getattr(job, "source", None)
+            subfolder = getattr(job_source, "subfolder", None)
+            manifest = discover_credentials(source, agent_subfolder=subfolder)
+            env_reason = classify_env_missing(
+                combined, manifest, source_root=source
+            )
+            if env_reason is not None:
+                return env_reason
+        except Exception:
+            logger.debug(
+                "skipping env-missing classification after credential scan error",
+                exc_info=True,
+            )
+    return existing
 
 
 logger = logging.getLogger(__name__)
@@ -2935,7 +3913,12 @@ async def prove_on_sealed_runtime(
         # pass through that directory only, so a seed file under the private authoring tree is out of their reach.
         bundle = Path(shutil.copytree(bundle, work / "bundle", symlinks=True))
         provider = _runtime_provider(
-            job, secrets, authoring, local_runtime=local_runtime, generic=generic
+            job,
+            secrets,
+            authoring,
+            local_runtime=local_runtime,
+            generic=generic,
+            allow_install_ladder=False,
         )
         if hasattr(provider, "clear_blocked_egress_hosts"):
             provider.clear_blocked_egress_hosts()
@@ -3230,6 +4213,8 @@ _RUN_RECORDS = (
     YIELD_FILE,
     "source-data-review-",
     "runtime-plan-repair-",
+    "kit-adapt.json",
+    ".kit-adapt.",
 )
 
 
@@ -3646,19 +4631,29 @@ async def validate_and_repair(
 ) -> ValidationRepairOutcome:
     """Two repairs per phase; environment repairs cannot exhaust setup's budget. `deadline_at` (epoch seconds) is when
     the build is stopped, when known: repair rounds and held-case rewrites stop before running into it."""
+    from . import input_requests
+
+    policy = (
+        controller.input_policy
+        if controller is not None
+        and getattr(controller, "input_policy", None) is not None
+        else input_requests.InputPolicy.from_job(job, authoring=authoring)
+    )
     token = _SOURCE_MASKS.set({})
     try:
-        return await _validate_and_repair(
-            job,
-            source,
-            authoring,
-            validate=validate,
-            repair=repair,
-            controller=controller,
-            sleeper=sleeper,
-            readiness_only=readiness_only,
-            deadline_at=deadline_at,
-        )
+        with input_requests.use_input_policy(policy):
+            return await _validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+                controller=controller,
+                sleeper=sleeper,
+                readiness_only=readiness_only,
+                deadline_at=deadline_at,
+                input_policy=policy,
+            )
     finally:
         _SOURCE_MASKS.reset(token)
 
@@ -3674,6 +4669,7 @@ async def _validate_and_repair(
     sleeper,
     readiness_only: bool,
     deadline_at: float | None = None,
+    input_policy=None,
 ) -> ValidationRepairOutcome:
     from .job import HarnessJob
 
@@ -3854,24 +4850,37 @@ async def _validate_and_repair(
     _active_repair_diagnostics = ()
     _active_soft_cua_certification = False
     if generic:
+        from . import input_requests
         from .certification import GenericHarnessArtifactStore
+        from .input_requests import InputPolicy, MAX_QUESTIONS_PER_BUILD
         from .repair_controller import (
             CandidateObservation,
-            RepairAction,
             RepairBudgets,
             RepairController,
-            RepairOutcome,
             RepairPhase,
             held_case_repair_seconds,
         )
 
-        repair_controller = controller or RepairController(
-            RepairBudgets(
-                held_case_seconds=held_case_repair_seconds(
-                    int(getattr(job, "scenario_count", 0) or 0)
-                )
-            )
+        policy = (
+            input_policy
+            if input_policy is not None
+            else InputPolicy.from_job(job, authoring=authoring)
         )
+        if controller is not None:
+            repair_controller = controller
+            if repair_controller.input_policy is None:
+                repair_controller.input_policy = policy
+            else:
+                policy = repair_controller.input_policy
+        else:
+            repair_controller = RepairController(
+                RepairBudgets(
+                    held_case_seconds=held_case_repair_seconds(
+                        int(getattr(job, "scenario_count", 0) or 0)
+                    )
+                ),
+                input_policy=policy,
+            )
         artifacts = GenericHarnessArtifactStore(authoring / "generic-harness")
 
         def write_history():
@@ -3931,14 +4940,30 @@ async def _validate_and_repair(
         )
         candidate_hash = _generic_candidate_hash(source, authoring)
         held_rounds = 0
+        kit_adapt_rounds = 0
         yield_rounds: list[dict[str, Any]] = []
         asked = int(getattr(job, "scenario_count", 0) or 0)
         held_since: float | None = None
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
-        for _attempt in range(decision_bound + budgets.held_case_rounds):
+        unresolved_modules: set[str] = set()
+        last_error: RuntimeValidationError | None = None
+        ask_loop_headroom = MAX_QUESTIONS_PER_BUILD if policy.enabled else 0
+        attempt = 0
+        while (
+            attempt
+            < decision_bound
+            + budgets.held_case_rounds
+            + ask_loop_headroom
+            + kit_adapt_rounds * (1 + budgets.infrastructure_retries_per_candidate)
+        ):
+            attempt += 1
             # A record left by an earlier attempt must never speak for this one.
             failure_record.clear()
+            tiers_path = authoring / "generic-harness" / "install-tiers.json"
+            used_marker_path = authoring / "generic-harness" / ".install-ladder-used"
+            used_marker_path.unlink(missing_ok=True)
+            tiers_before = tiers_path.read_bytes() if tiers_path.is_file() else None
             try:
                 validation_started = _held_clock()
                 result = await validate(job, source, authoring)
@@ -3947,8 +4972,49 @@ async def _validate_and_repair(
                 # How long one more validation takes, so a held-case round leaves room for it before the deadline.
                 last_validation = _held_clock() - validation_started
             except RuntimeValidationError as exc:
+                classified = _classify_validation_reason(
+                    exc, source=source, job=job
+                )
+                if classified is not None:
+                    exc.reason = classified
+                last_error = exc
+                if exc.input_request is not None and not policy.enabled:
+                    # Missing user-supplied credentials/configuration cannot be invented
+                    # by automated LLM repair; surface immediately so the platform can park
+                    # and ask the user.
+                    raise
                 if readiness_only and exc.phase == "scenarios":
                     raise
+                tiers_after = tiers_path.read_bytes() if tiers_path.is_file() else None
+                ladder_used_this_attempt = used_marker_path.is_file()
+                if not readiness_only and _is_soft_only_error(exc):
+                    if tiers_after is not None and tiers_after != tiers_before:
+                        if kit_adapt_rounds >= _MAX_KIT_ADAPTATIONS:
+                            raise RuntimeValidationError(
+                                "environment",
+                                "install tier recorded but kit adaptation bound exhausted before sealing",
+                            )
+                        attempt_elapsed = max(0.0, _held_clock() - validation_started)
+                        remaining = deadline_headroom(
+                            max(last_validation, attempt_elapsed)
+                        )
+                        if remaining is not None and remaining <= 0:
+                            raise RuntimeValidationError(
+                                "environment",
+                                "install tier recorded but build deadline headroom exhausted before sealing",
+                            )
+                        candidate_hash = _generic_candidate_hash(source, authoring)
+                        kit_adapt_rounds += 1
+                        print(
+                            "kit adaptation: install tier recorded before soft outcome; re-validating promoted bundle",
+                            flush=True,
+                        )
+                        continue
+                    if ladder_used_this_attempt:
+                        raise RuntimeValidationError(
+                            "environment",
+                            "install ladder recovered but promotion did not seal the tier",
+                        )
                 diagnostics = exc.diagnostics or (
                     _fallback_diagnostic(exc, authoring=authoring),
                 )
@@ -3961,6 +5027,21 @@ async def _validate_and_repair(
                     flush=True,
                 )
                 failure_record.record(exc.phase, exc)
+                if blocked := unexcludable_secret_files(str(exc)):
+                    print(
+                        "runtime validation: secret material is in files the runtime "
+                        f"requires ({', '.join(blocked)}); not repairable",
+                        flush=True,
+                    )
+                    raise
+                if repeated := missing_module_names(str(exc)) & unresolved_modules:
+                    print(
+                        "runtime validation: a repair did not resolve the missing import "
+                        f"({', '.join(sorted(repeated))}); not repairable",
+                        flush=True,
+                    )
+                    raise
+                unresolved_modules |= missing_module_names(str(exc))
                 _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
@@ -3974,14 +5055,113 @@ async def _validate_and_repair(
                         candidate_hash=candidate_hash,
                         phase=phase,
                         diagnostics=diagnostics,
-                    )
+                    ),
+                    error=exc,
+                    source=source,
                 )
                 write_history()
+                if (
+                    exc.input_request is not None
+                    and decision.action is not RepairAction.ASK
+                ):
+                    raise
+                attempt_seconds = max(0.0, _held_clock() - validation_started)
+                if (
+                    decision.action in _KIT_TERMINAL
+                    and kit_adapt_rounds < _MAX_KIT_ADAPTATIONS
+                    and (readiness_only or not _is_soft_only_error(exc))
+                    and any(features.enabled(name, job) for name in features.FEATURES)
+                ):
+                    adapt_estimate = max(last_validation, attempt_seconds)
+                    pre_adapt_hash = _generic_candidate_hash(source, authoring)
+                    adapted = await kit_adapt.adapt(
+                        kit_adapt.AdaptContext(
+                            job=job,
+                            source=source,
+                            authoring=authoring,
+                            exc=exc,
+                            diagnostics=tuple(diagnostics),
+                            validate=validate,
+                            headroom=lambda: deadline_headroom(adapt_estimate),
+                        )
+                    )
+                    policy.reload_observed(authoring)
+                    if adapted is not None:
+                        remaining = deadline_headroom(adapt_estimate)
+                        if remaining is not None and remaining <= 0:
+                            print(
+                                "runtime validation: build deadline headroom exhausted after kit adaptation",
+                                flush=True,
+                            )
+                            raise exc
+                        after_hash = _generic_candidate_hash(source, authoring)
+                        if after_hash == pre_adapt_hash and adapted.job is None:
+                            print(
+                                f"kit adaptation: {adapted.adapter} made no material change",
+                                flush=True,
+                            )
+                        else:
+                            if (
+                                decision.action is RepairAction.ASK
+                                and decision.request is not None
+                            ):
+                                policy.release_unasked(decision.request)
+                            repair_controller.reopen(decision.sequence)
+                            repair_controller.record_result(
+                                decision.sequence,
+                                after_candidate_hash=after_hash,
+                                outcome=RepairOutcome.APPLIED,
+                            )
+                            write_history()
+                            print(
+                                f"kit adaptation: {adapted.adapter} applied",
+                                flush=True,
+                            )
+                            job = adapted.job or job
+                            candidate_hash = after_hash
+                            kit_adapt_rounds += 1
+                            continue
+                if decision.action is RepairAction.ASK:
+                    assert decision.request is not None
+                    request = policy.narrow_request(decision.request)
+                    started_wait = _wall_clock()
+                    input_requests.write_request(request)
+                    answer = await input_requests.await_answer(
+                        request,
+                        warm_seconds=policy.warm_seconds,
+                        sleeper=sleeper,
+                    )
+                    if deadline_at is not None:
+                        deadline_at += max(0.0, _wall_clock() - started_wait)
+                    input_requests.clear_request()
+                    policy.apply(answer, request=request, authoring=authoring)
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=candidate_hash,
+                        outcome=RepairOutcome.APPLIED,
+                    )
+                    write_history()
+                    continue
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    if (
+                        exc.reason is None
+                        and exc.cause is None
+                        and any(
+                            marker in decision.reason
+                            for marker in (
+                                "budget exhausted",
+                                "repeated diagnostics",
+                                "did not move the failure",
+                            )
+                        )
+                    ):
+                        exc.reason = FailureReason(
+                            code=ReasonCode.REPAIR_EXHAUSTED,
+                            owner=RepairOwner.AUTHORING,
+                        )
                     raise
-                attempt_seconds = max(0.0, _held_clock() - validation_started)
                 # For PATCH_* actions, typical model repair-session time is covered by
                 # DEADLINE_MARGIN_SECONDS; RETRY_INFRASTRUCTURE also reserves its explicit backoff.
                 needed = (
@@ -4062,6 +5242,9 @@ async def _validate_and_repair(
 
                     scenarios_before = load_scenarios(authoring)
                 before_repair_hash = _generic_candidate_hash(source, authoring)
+                repair_failed = False
+                repair_failed_from_exception = False
+                after_hash = candidate_hash
                 try:
                     repair_result = await repair(repair_phase, guidance)
                 except Exception as repair_error:
@@ -4075,176 +5258,266 @@ async def _validate_and_repair(
                         outcome=RepairOutcome.FAILED,
                     )
                     write_history()
-                    if (sealed := seal_soft_outcome(exc)) is not None:
-                        return sealed
-                    raise exc from None
-                if repair_phase == "environment":
-                    from .repair_patch import (
-                        RepairPatchRejected,
-                        WorldIRRepairPatch,
-                        apply_world_ir_repair_patch,
-                    )
-                    from .runtime_repair import (
-                        RuntimePlanPatch,
-                        UnsupportedChatIngressRefusal,
-                        apply_runtime_plan_patch,
-                        validate_unsupported_chat_ingress_refusal,
-                    )
-
-                    from .repair_controller import is_chat_setup_investigation
-
-                    if isinstance(repair_result, UnsupportedChatIngressRefusal):
-                        from .contract import AgentContract
-
-                        current_contract = AgentContract.model_validate_json(
-                            (authoring / "contract.json").read_text(encoding="utf-8")
+                    repair_failed = True
+                    repair_failed_from_exception = True
+                if not repair_failed:
+                    if repair_phase == "environment":
+                        from .repair_patch import (
+                            RepairPatchRejected,
+                            WorldIRRepairPatch,
+                            apply_world_ir_repair_patch,
                         )
-                        validated_refusal = validate_unsupported_chat_ingress_refusal(
-                            source,
-                            current_contract,
-                            repair_result,
-                            allowed_diagnostic_codes={
-                                item.code for item in diagnostics
-                            },
-                            allow_ingress_repair=readiness_only,
+                        from .runtime_repair import (
+                            RuntimePlanPatch,
+                            UnsupportedChatIngressRefusal,
+                            apply_runtime_plan_patch,
+                            validate_unsupported_chat_ingress_refusal,
                         )
-                        refusal_error = _unsupported_chat_ingress_error(validated_refusal)
-                        failure_record.record(refusal_error.phase, refusal_error)
-                        repair_controller.record_result(
-                            decision.sequence,
-                            after_candidate_hash=candidate_hash,
-                            outcome=RepairOutcome.FAILED,
-                        )
-                        write_history()
-                        raise refusal_error
-                    if is_chat_setup_investigation(diagnostics) and not isinstance(
-                        repair_result, RuntimePlanPatch
-                    ):
-                        status = 1
-                    elif isinstance(repair_result, WorldIRRepairPatch):
-                        if _active_soft_cua_certification:
-                            print(
-                                "runtime validation: refusing world_ir_patch for soft CUA certification failure",
-                                flush=True,
+
+                        from .repair_controller import is_chat_setup_investigation
+
+                        if isinstance(repair_result, UnsupportedChatIngressRefusal):
+                            from .contract import AgentContract
+
+                            current_contract = AgentContract.model_validate_json(
+                                (authoring / "contract.json").read_text(encoding="utf-8")
                             )
+                            validated_refusal = validate_unsupported_chat_ingress_refusal(
+                                source,
+                                current_contract,
+                                repair_result,
+                                allowed_diagnostic_codes={
+                                    item.code for item in diagnostics
+                                },
+                                allow_ingress_repair=readiness_only,
+                            )
+                            refusal_error = _unsupported_chat_ingress_error(
+                                validated_refusal
+                            )
+                            failure_record.record(refusal_error.phase, refusal_error)
+                            repair_controller.record_result(
+                                decision.sequence,
+                                after_candidate_hash=candidate_hash,
+                                outcome=RepairOutcome.FAILED,
+                            )
+                            write_history()
+                            raise refusal_error
+                        if is_chat_setup_investigation(diagnostics) and not isinstance(
+                            repair_result, RuntimePlanPatch
+                        ):
                             status = 1
-                        else:
-                            source_model = artifacts.read_source_model()
-                            world_ir = artifacts.read_world_ir()
-                            artifacts.write_repair_patch(
-                                repair_result, sequence=decision.sequence
-                            )
-                            try:
-                                repaired_world = _stored_in_world(
-                                    authoring,
-                                    apply_world_ir_repair_patch(
-                                        world_ir,
-                                        source_model,
-                                        repair_result,
-                                        allowed_reason_codes={
-                                            item.code for item in diagnostics
-                                        },
-                                    ),
-                                    source_model,
-                                )
-                            except RepairPatchRejected as rejected:
+                        elif isinstance(repair_result, WorldIRRepairPatch):
+                            if _active_soft_cua_certification:
                                 print(
-                                    f"runtime validation: repair rejected: {rejected}",
+                                    "runtime validation: refusing world_ir_patch for soft CUA certification failure",
                                     flush=True,
                                 )
                                 status = 1
                             else:
-                                artifacts.write_world_ir(repaired_world)
-                                still_broken = _invariants_the_ir_still_breaks(
-                                    repaired_world, authoring
+                                source_model = artifacts.read_source_model()
+                                world_ir = artifacts.read_world_ir()
+                                artifacts.write_repair_patch(
+                                    repair_result, sequence=decision.sequence
                                 )
-                                if still_broken:
+                                try:
+                                    repaired_world = _stored_in_world(
+                                        authoring,
+                                        apply_world_ir_repair_patch(
+                                            world_ir,
+                                            source_model,
+                                            repair_result,
+                                            allowed_reason_codes={
+                                                item.code for item in diagnostics
+                                            },
+                                        ),
+                                        source_model,
+                                    )
+                                except RepairPatchRejected as rejected:
                                     print(
-                                        "runtime validation: patch did not close the "
-                                        "invariants, repairing again without rebuilding: "
-                                        + "; ".join(still_broken)[:400],
+                                        f"runtime validation: repair rejected: {rejected}",
                                         flush=True,
                                     )
-                                status = 0
-                    elif isinstance(repair_result, RuntimePlanPatch):
-                        apply_runtime_plan_patch(
-                            source,
-                            authoring / "contract.json",
-                            repair_result,
-                            allowed_diagnostic_codes={
-                                item.code for item in diagnostics
-                            },
-                            available_secret_aliases=available_secret_aliases,
-                            allow_ingress_repair=readiness_only,
-                        )
-                        patch_path = (
-                            authoring
-                            / "generic-harness"
-                            / f"runtime-plan-repair-{decision.sequence}.json"
-                        )
-                        patch_path.write_text(
-                            repair_result.model_dump_json(indent=2) + "\n",
-                            encoding="utf-8",
-                        )
-                        status = 0
-                    else:
-                        status = repair_result
-                else:
-                    from .scenario_repair import certify_scenario_repair
-                    from .scenario_tools import load_scenarios, write_scenarios
-
-                    status = repair_result
-                    for correction in range(budgets.scenario_patches + 1):
-                        if status:
-                            break
-                        assert scenarios_before is not None
-                        scenarios_after = load_scenarios(authoring)
-                        try:
-                            receipt = certify_scenario_repair(
-                                scenarios_before,
-                                scenarios_after,
-                                expected_count=job.scenario_count,
-                                diagnostic_codes={item.code for item in diagnostics},
-                            )
-                        except Exception as rejected:
-                            # Restore the last certified candidate; a rejected patch never becomes
-                            # the input to another repair attempt.
-                            write_scenarios(scenarios_before, authoring)
-                            if correction == budgets.scenario_patches:
-                                if not readiness_only and _is_soft_only_error(exc):
                                     status = 1
-                                    break
-                                raise
+                                else:
+                                    artifacts.write_world_ir(repaired_world)
+                                    still_broken = _invariants_the_ir_still_breaks(
+                                        repaired_world, authoring
+                                    )
+                                    if still_broken:
+                                        print(
+                                            "runtime validation: patch did not close the "
+                                            "invariants, repairing again without rebuilding: "
+                                            + "; ".join(still_broken)[:400],
+                                            flush=True,
+                                        )
+                                    status = 0
+                        elif isinstance(repair_result, RuntimePlanPatch):
+                            apply_runtime_plan_patch(
+                                source,
+                                authoring / "contract.json",
+                                repair_result,
+                                allowed_diagnostic_codes={
+                                    item.code for item in diagnostics
+                                },
+                                available_secret_aliases=available_secret_aliases,
+                                allow_ingress_repair=readiness_only,
+                            )
+                            patch_path = (
+                                authoring
+                                / "generic-harness"
+                                / f"runtime-plan-repair-{decision.sequence}.json"
+                            )
+                            patch_path.write_text(
+                                repair_result.model_dump_json(indent=2) + "\n",
+                                encoding="utf-8",
+                            )
+                            status = 0
+                        else:
+                            status = repair_result
+                    else:
+                        from .scenario_repair import certify_scenario_repair
+                        from .scenario_tools import load_scenarios, write_scenarios
+
+                        status = repair_result
+                        for correction in range(budgets.scenario_patches + 1):
+                            if status:
+                                break
+                            assert scenarios_before is not None
+                            scenarios_after = load_scenarios(authoring)
+                            try:
+                                receipt = certify_scenario_repair(
+                                    scenarios_before,
+                                    scenarios_after,
+                                    expected_count=job.scenario_count,
+                                    diagnostic_codes={item.code for item in diagnostics},
+                                )
+                            except Exception as rejected:
+                                # Restore the last certified candidate; a rejected patch never becomes
+                                # the input to another repair attempt.
+                                write_scenarios(scenarios_before, authoring)
+                                if correction == budgets.scenario_patches:
+                                    if not readiness_only and _is_soft_only_error(exc):
+                                        status = 1
+                                        break
+                                    raise
+                                print(
+                                    f"runtime validation: scenario repair rejected, repairing again: {rejected}",
+                                    flush=True,
+                                )
+                                status = await repair(
+                                    repair_phase,
+                                    guidance
+                                    + "\nThe previous repair was rejected and undone: "
+                                    + f"{rejected}. Repair again within these rules.",
+                                )
+                                continue
+                            artifacts.write_scenario_repair(
+                                receipt, sequence=decision.sequence
+                            )
+                            break
+                    after_hash = _generic_candidate_hash(source, authoring)
+                    if status or after_hash == before_repair_hash:
+                        after_hash = candidate_hash
+                    repair_controller.record_result(
+                        decision.sequence,
+                        after_candidate_hash=after_hash,
+                        outcome=(
+                            RepairOutcome.FAILED if status else RepairOutcome.APPLIED
+                        ),
+                    )
+                    write_history()
+                    repair_failed = bool(status)
+                if repair_failed:
+                    if (
+                        kit_adapt_rounds < _MAX_KIT_ADAPTATIONS
+                        and (readiness_only or not _is_soft_only_error(exc))
+                        and any(
+                            features.enabled(name, job) for name in features.FEATURES
+                        )
+                    ):
+                        adapt_estimate = max(last_validation, attempt_seconds)
+                        pre_adapt_hash = _generic_candidate_hash(source, authoring)
+                        if pre_adapt_hash != before_repair_hash:
                             print(
-                                f"runtime validation: scenario repair rejected, repairing again: {rejected}",
+                                "kit adaptation: skipped; failed repair left the candidate modified",
                                 flush=True,
                             )
-                            status = await repair(
-                                repair_phase,
-                                guidance
-                                + "\nThe previous repair was rejected and undone: "
-                                + f"{rejected}. Repair again within these rules.",
+                            adapted = None
+                        else:
+                            adapted = await kit_adapt.adapt(
+                                kit_adapt.AdaptContext(
+                                    job=job,
+                                    source=source,
+                                    authoring=authoring,
+                                    exc=exc,
+                                    diagnostics=tuple(diagnostics),
+                                    validate=validate,
+                                    headroom=lambda: deadline_headroom(adapt_estimate),
+                                )
                             )
-                            continue
-                        artifacts.write_scenario_repair(
-                            receipt, sequence=decision.sequence
-                        )
-                        break
-                after_hash = _generic_candidate_hash(source, authoring)
-                if status or after_hash == before_repair_hash:
-                    after_hash = candidate_hash
-                repair_controller.record_result(
-                    decision.sequence,
-                    after_candidate_hash=after_hash,
-                    outcome=(RepairOutcome.FAILED if status else RepairOutcome.APPLIED),
-                )
-                write_history()
-                if status:
+                        if adapted is not None:
+                            remaining = deadline_headroom(adapt_estimate)
+                            if remaining is not None and remaining <= 0:
+                                print(
+                                    "runtime validation: build deadline headroom exhausted after kit adaptation",
+                                    flush=True,
+                                )
+                                if repair_failed_from_exception:
+                                    raise exc from None
+                                raise
+                            after_adapt_hash = _generic_candidate_hash(
+                                source, authoring
+                            )
+                            if after_adapt_hash == pre_adapt_hash and (
+                                adapted.job is None
+                            ):
+                                print(
+                                    f"kit adaptation: {adapted.adapter} made no material change",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"kit adaptation: {adapted.adapter} applied",
+                                    flush=True,
+                                )
+                                job = adapted.job or job
+                                candidate_hash = after_adapt_hash
+                                kit_adapt_rounds += 1
+                                continue
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    if repair_failed_from_exception:
+                        raise exc from None
                     raise
                 candidate_hash = after_hash
             else:
+                last_error = None
+                tiers_after = tiers_path.read_bytes() if tiers_path.is_file() else None
+                ladder_used_this_attempt = used_marker_path.is_file()
+                if tiers_after is not None and tiers_after != tiers_before:
+                    if kit_adapt_rounds >= _MAX_KIT_ADAPTATIONS:
+                        raise RuntimeValidationError(
+                            "environment",
+                            "install tier recorded but kit adaptation bound exhausted before sealing",
+                        )
+                    remaining = deadline_headroom(last_validation)
+                    if remaining is not None and remaining <= 0:
+                        raise RuntimeValidationError(
+                            "environment",
+                            "install tier recorded but build deadline headroom exhausted before sealing",
+                        )
+                    candidate_hash = _generic_candidate_hash(source, authoring)
+                    kit_adapt_rounds += 1
+                    print(
+                        "kit adaptation: install tier recorded; re-validating promoted bundle",
+                        flush=True,
+                    )
+                    continue
+                if ladder_used_this_attempt:
+                    raise RuntimeValidationError(
+                        "environment",
+                        "install ladder recovered but promotion did not seal the tier",
+                    )
                 # A validation that may not repair scenarios (certify-only) never reads or hands back held cases, and
                 # every round, with the validation it causes, fits in one time budget from the first round.
                 round_started = _held_clock()
@@ -4367,8 +5640,16 @@ async def _validate_and_repair(
                         + "\n"
                     )
                 return ValidationRepairOutcome(last_drivable)
+        exhausted_reason = (
+            reason_of(last_error) if last_error is not None else None
+        ) or FailureReason(
+            code=ReasonCode.REPAIR_EXHAUSTED,
+            owner=RepairOwner.AUTHORING,
+        )
         raise RuntimeValidationError(
-            "environment", "generic repair controller decision bound exhausted"
+            "environment",
+            "generic repair controller decision bound exhausted",
+            reason=exhausted_reason,
         )
 
     repairs = {"environment": 0, "scenarios": 0}
@@ -4380,6 +5661,8 @@ async def _validate_and_repair(
             count = int(result)
             last_drivable = getattr(result, "drivable", None)
         except RuntimeValidationError as exc:
+            if exc.input_request is not None:
+                raise
             print(f"runtime validation: {exc.phase}: {exc}", flush=True)
             failure_record.record(exc.phase, exc)
             _active_soft_cua_certification = _is_cua_certification_soft_error(exc)

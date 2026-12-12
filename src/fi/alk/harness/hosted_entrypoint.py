@@ -61,6 +61,7 @@ from .egress_failure import (
 )
 from .framework_detection import FrameworkFolders, framework_folders_for
 from .hosted_compose_bootstrap import initialize_hosted_compose
+from .secrets import mark_controller_process
 from .source_folder import folder_failure, non_github_folder_failure
 from .world.observation import ObservationWorldFactory
 from .call_runner import (
@@ -246,11 +247,6 @@ _SIMULATOR_SECRET_ALIASES = frozenset(
         "ALK_VERTEX_LOCATION",
         "CARTESIA_API_KEY",
         "DEEPGRAM_API_KEY",
-        # Observe configuration: the platform's own account, never the customer's.
-        "FI_API_KEY",
-        "FI_BASE_URL",
-        "FI_HARNESS_PROJECT",
-        "FI_SECRET_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -259,7 +255,12 @@ _SIMULATOR_SECRET_ALIASES = frozenset(
         "GOOGLE_GENAI_USE_VERTEXAI",
         "HARNESS_BACKGROUND_NOISE_VOLUME",
         "HARNESS_CALLER_BARGE_IN_RATE",
+        # Observe configuration: the platform's own account, never the customer's.
         "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
         "LIVEKIT_URL",
         "LIVEKIT_API_KEY",
         "LIVEKIT_API_SECRET",
@@ -416,10 +417,17 @@ def load_simulator_secret_values(path: Path) -> dict[str, str]:
             logger.warning("simulator-secrets.json unlink failed: %s", exc)
     if not isinstance(raw, dict):
         return {}
+    normalized = observability.normalize_platform_observability_aliases(
+        {
+            str(alias): str(value)
+            for alias, value in raw.items()
+            if value not in (None, "")
+        }
+    )
     return {
-        str(alias): str(value)
-        for alias, value in raw.items()
-        if str(alias) in _SIMULATOR_SECRET_ALIASES and value not in (None, "")
+        alias: value
+        for alias, value in normalized.items()
+        if alias in _SIMULATOR_SECRET_ALIASES
     }
 
 
@@ -2573,6 +2581,7 @@ async def run_job(
     # `hosted_entrypoint` IS the hosted guest main (the local lane never runs it, so its gate stays
     # off). Must precede any scenario/engine run below.
     os.environ.setdefault("FI_HOSTED_DISPATCH_ACK", "1")
+    mark_controller_process()
 
     # 1. Boot -- capabilities. CapabilitiesError -> exit non-zero-and-NOT-3, no event (v1.3 table):
     # there is no channel yet to report a terminal event through.
@@ -3028,6 +3037,28 @@ async def run_job(
                 policy_endpoint=bool((job.metadata or {}).get("policy_endpoint")),
             )
         except PreflightError as exc:
+            from .input_needed import (
+                manifest_target_secret_names,
+                missing_inputs_from_exception,
+                write_input_needed,
+            )
+
+            input_request = missing_inputs_from_exception(
+                exc,
+                failed_stage=HarnessStage.VALIDATING_ENVIRONMENT.value,
+                resume_stage="checks",
+                candidate_env_names=manifest_target_secret_names(manifest),
+            )
+            if input_request is not None:
+                marker_dir = (
+                    work_directory / "authoring"
+                    if (work_directory / "authoring").is_dir()
+                    else work_directory
+                )
+                try:
+                    write_input_needed(input_request, marker_dir)
+                except OSError:
+                    logger.warning("could not write build input-needed marker", exc_info=True)
             return await _fail(
                 domain=FailureDomain.ENVIRONMENT,
                 fail_stage=HarnessStage.VALIDATING_ENVIRONMENT,

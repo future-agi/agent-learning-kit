@@ -105,7 +105,7 @@ answer you already have.
 Call `mcp__scan__submit_agents` once, with every agent you found and the environment variable
 names strictly required to run each agent (`required_env_names`, excluding optional knobs like
 `PORT`/`LOG_LEVEL`/`OPENAI_BASE_URL`, tracing vars, credential files like
-`GOOGLE_APPLICATION_CREDENTIALS`, and platform-reserved keys like `FI_*`/`SIMULATOR_*`/`ALK_*`):
+`GOOGLE_APPLICATION_CREDENTIALS`, and platform-reserved keys like `HARNESS_OBSERVABILITY*`/`HARNESS_PLATFORM_*`/`SIMULATOR_*`/`ALK_*`):
 
 ```json
 {

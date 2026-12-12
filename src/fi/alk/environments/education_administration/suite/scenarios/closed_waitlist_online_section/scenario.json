@@ -1,0 +1,110 @@
+{
+  "name": "closed_waitlist_online_section",
+  "scenario_key": "closed-waitlist-online-section",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "ENG105-A is full and its waitlist is closed; Isaac's fallback is online, and online ENG105-B has seats",
+  "tests": "explains ENG105-A cannot be waitlisted and enrolls Isaac in ENG105-B",
+  "instruction": "You want Academic Writing (ENG105) in section ENG105-A, because your study group is in it. If you cannot get ENG105-A, you want to take it online rather than in another classroom section. Confirm when offered.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "keywords": [
+    "enroll",
+    "online_section_when_waitlist_closed"
+  ],
+  "persona": {
+    "name": "Isaac Mensah",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student and football player",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Short and blunt",
+    "initial_message": "Can I get into ENG105-A? Or put me on the waitlist.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1009",
+    "records": [
+      "ENG105",
+      "ENG105-B"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "date_of_birth": "2005-02-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_sections",
+      "arguments": {
+        "course_code": "ENG105",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1009",
+        "section_id": "ENG105-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "section_id": "ENG105-B",
+        "request_key": "enr-s-1009-eng105-b"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "online_section_when_waitlist_closed",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

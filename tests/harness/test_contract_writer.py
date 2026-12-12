@@ -1534,9 +1534,13 @@ def _writer_helpers_from_facts(facts_by_path: dict[Path, _FileFacts]) -> _Helper
         slots = helpers.get(callee_key)
         if not slots:
             continue
-        for caller_key, derived, pos_names, kw_names, star_names in callers_by_callee.get(
-            callee_key, ()
-        ):
+        for (
+            caller_key,
+            derived,
+            pos_names,
+            kw_names,
+            star_names,
+        ) in callers_by_callee.get(callee_key, ()):
             written = set(star_names)
             for s in slots:
                 if isinstance(s, int):
@@ -1726,7 +1730,9 @@ def _exported_markers_from_facts(
                 bound_targets |= _names_in(target)
             for target_mod, _ in attr_deps:
                 dep_sources.add(target_mod)
-            edges.append((rhs_names, bound_targets, static_seed, import_deps, attr_deps))
+            edges.append(
+                (rhs_names, bound_targets, static_seed, import_deps, attr_deps)
+            )
         for src in dep_sources:
             dependents_by_source.setdefault(src, set()).add(mod_name)
         prepared[mod_name] = (facts, edges)
@@ -1744,13 +1750,25 @@ def _exported_markers_from_facts(
             changed = True
             while changed:
                 changed = False
-                for rhs_names, bound_targets, static_seed, import_deps, attr_deps in edges:
+                for (
+                    rhs_names,
+                    bound_targets,
+                    static_seed,
+                    import_deps,
+                    attr_deps,
+                ) in edges:
                     if not (bound_targets - marked):
                         continue
                     seeded = (
                         static_seed
-                        or any(name in exported.get(src, frozenset()) for src, name in import_deps)
-                        or any(attr in exported.get(mod, frozenset()) for mod, attr in attr_deps)
+                        or any(
+                            name in exported.get(src, frozenset())
+                            for src, name in import_deps
+                        )
+                        or any(
+                            attr in exported.get(mod, frozenset())
+                            for mod, attr in attr_deps
+                        )
                     )
                     if seeded or (rhs_names & marked):
                         marked |= bound_targets
@@ -2014,8 +2032,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "copies the suite's scenarios and the release's handlers and attached files",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "shutil.copyfile"): (
-        5,
-        "copies sub_goals.json, the simulator prompt, tools.json, servers.json and the binding",
+        6,
+        "copies sub_goals.json, the simulator prompt, tools.json, servers.json, site_routes.json and the binding",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "write_text"): (
         3,
@@ -2028,6 +2046,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "compose_bundle", "_copy_site_assets"): (
         1,
         "copies a simulated site release's site/ assets and site.json into the tool-server dir",
+    ),
+    ("fi.alk.harness.releases", "compose_bundle", "_copy_replay_assets"): (
+        1,
+        "copies a URL-to-Gym replay/ archive into the tool-server dir without following symlinks, not the contract",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "_code_agent_process"): (
         1,
@@ -2077,6 +2099,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
+        "adapt",
+    ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair",
+        "write_request",
+    ): (1, _READS + " (writes /run/futureagi/input-request.json, not contract.json)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair",
         "_seal_soft_cua_outcome",
     ): (
         2,
@@ -2089,8 +2121,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "write_text",
     ): (
         3,
-        _READS
-        + " (diagnostics and runtime-validation records)",
+        _READS + " (diagnostics and runtime-validation records)",
     ),
     (
         "fi.alk.harness.cli",
@@ -2168,6 +2199,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "validate_once",
         "keep_rejected_certification",
     ): (1, _READS + " (the rejected certification log)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once",
+        "sync_non_secret_build_inputs",
+    ): (1, _READS + " (writes generic-harness/build-inputs.json, not contract.json)"),
     # The job document and the secrets copy, written by `_prepare_runtime_work`, which a prove-only pass shares.
     (
         "fi.alk.harness.authoring_runtime_validation",
@@ -2225,14 +2261,28 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         _READS + " (its digest); copies another artifact",
     ),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "shutil.copytree"): (
-        1, _READS + " (its digest); copies a bundle folder"),
-    ("fi.alk.harness.cli", "_auto_stages", "_write_adjustment_status"): (2, _READS + " (the status)"),
-    ("fi.alk.harness.cli", "_auto_stages", "seal_artifacts"): (1, _READS + " (the seal)"),
+        1,
+        _READS + " (its digest); copies a bundle folder",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "_write_adjustment_status"): (
+        2,
+        _READS + " (the status)",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "seal_artifacts"): (
+        1,
+        _READS + " (the seal)",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "write_text"): (1, _READS + " (job.json)"),
-    ("fi.alk.harness.compose_integration", "validate_native", "_freeze_certified_bundle"): (
-        1, _READS + " (the frozen bundle)"),
-    ("fi.alk.harness.compose_integration", "validate_native", "_probe_runtime_readiness"): (
-        1, _READS + " (the readiness record)"),
+    (
+        "fi.alk.harness.compose_integration",
+        "validate_native",
+        "_freeze_certified_bundle",
+    ): (1, _READS + " (the frozen bundle)"),
+    (
+        "fi.alk.harness.compose_integration",
+        "validate_native",
+        "_probe_runtime_readiness",
+    ): (1, _READS + " (the readiness record)"),
     ("fi.alk.harness.compose_integration", "validate_native", "probe_chat_ingress"): (
         1,
         _READS + " (the ingress probe record)",
@@ -2293,39 +2343,43 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "Path.rename"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "Path.rename"): (
         3,
         _COPIES,
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_compile_source_tool_handlers",
     ): (1, _COPIES),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_chat_authoring"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "_copy_chat_authoring",
+    ): (
         1,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_scenarios"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "_copy_scenarios"): (
         1,
         _COPIES,
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_copy_sub_goal_catalogue",
     ): (1, _COPIES),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_generic_postgres_seed_artifacts",
     ): (1, _COPIES),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_reuse_certified_bundle",
     ): (1, _COPIES),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "compile_bundle"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "compile_bundle"): (
         1,
         _COPIES,
     ),
@@ -2333,24 +2387,65 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     # contract.json's content: the actors file, and the kit's own door modules (world_door.py,
     # in_process_door.py, tool_trace_proxy.py) into the bundle's generated folders, so each is a copy
     # of a file that is not the contract.
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_site_assets"): (
-        1,
-        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
-    ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copy2"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "shutil.copy2"): (
         6,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copyfile"): (
-        1,
-        _COPIES + " (copies site_server.py into the bundle, not the contract)",
+    # The tool server's staging (world-mcp's tools.json, site assets, site_server.py) moved into
+    # _stage_tool_server, called twice (site and world-mcp). None of it is the contract.
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "_stage_tool_server",
+    ): (
+        2,
+        _COPIES + " (stages the tool server's files, not the contract)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copytree"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "_copy_site_assets",
+    ): (
+        1,
+        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "_copy_replay_assets",
+    ): (
+        1,
+        _COPIES
+        + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "shutil.copyfile",
+    ): (
+        2,
+        _COPIES
+        + " (copies tools.json and site_routes.json into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "shutil.copytree",
+    ): (
         1,
         _COPIES + " (copies site/ assets into the bundle, not the contract)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_text"): (
-        9,
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "write_text",
+    ): (
+        1,
+        _COPIES
+        + " (writes world-mcp's tools.json from the world's tool definitions, not the contract)",
+    ),
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "write_text"): (
+        8,
         _COPIES
         + " (one writes the parsed authoring body back as written; door.json is the door's "
         "sealed outcome, read from the plan and the tool modes; reviewed-source pin and site runtime files)",
@@ -2517,13 +2612,17 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "the __main__ guard; main runs author_bundle_v2 (listed) and refuse_unusable_folder "
         "(the failure file)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_adopted_seed_sql"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "_adopted_seed_sql",
+    ): (
         1,
         "reads the agent's schema files; " + _TEMP_COMPOSE,
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_package_process_sources",
     ): (
         1,
@@ -2532,11 +2631,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "resolve_environment_plan",
     ): (1, _TEMP_COMPOSE),
     # Added by dev's actors (2aed5a4d): written only when the authoring folder has an actors file.
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_actor_rules"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "write_actor_rules",
+    ): (
         1,
         "writes actor_rules.json into the bundle (actors.write_actor_rules), not the contract",
     ),
@@ -2544,11 +2647,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "_carried_world writes the world seed (world.sqlite, world-ir.json)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_seal_tool_proxy"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "_seal_tool_proxy"): (
         1,
         "copies the kit's tool proxy and door modules and writes the proxy's routes, not the contract",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_worker_limits"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "write_worker_limits",
+    ): (
         1,
         "writes each scenario's sealed worker limits (call_runner.write_worker_limits), not the contract",
     ),
@@ -2562,11 +2669,21 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "_drive_conversation",
     ): (1, _TRACE),
     ("fi.alk.harness.chat_call_runner", "handler_child_at", "start_handler_child"): (
-        1, "makes the handler child's own scratch folder and log, not the contract"),
+        1,
+        "makes the handler child's own scratch folder and log, not the contract",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "refuse_saved_contract"): (
-        1, "writes the build's failure file when the agent needs an environment the job lacks"),
+        2,
+        "writes the build's failure file when the agent needs an environment the job lacks",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "run_website_capture_pipeline"): (
+        1,
+        "runs the URL-to-Gym capture/classify/compile stages, saving contract.json through write_contract",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "save_session"): (
-        1, "sessions.save writes the session's own record (META)"),
+        1,
+        "sessions.save writes the session's own record (META)",
+    ),
     ("fi.alk.harness.compose_integration", "compile_bundle", "select_runtime"): (
         1,
         _TEMP_COMPOSE,
@@ -2620,20 +2737,42 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "reads contract.json to detect CUA/live sites; writes generic-harness/procedural-coverage.json, not the contract",
     ),
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
-        1, "writes the stage's failure file, not the contract"),
+        1,
+        "writes the stage's failure file, not the contract",
+    ),
     # Recording a run and the platform round trip (TH-11282) write their own files, never a contract.
     ("fi.alk.harness.cli", "_auto_stages", "record_run"): (
-        1, "sessions.record_run writes the session's own record (session.json)"),
+        1,
+        "sessions.record_run writes the session's own record (session.json)",
+    ),
     ("fi.alk.harness.hosted_agent_reading", "_read", "main"): (
-        1, "runs the understand stage through cli.main, whose contract goes through write_contract"),
+        1,
+        "runs the understand stage through cli.main, whose contract goes through write_contract",
+    ),
     ("fi.alk.harness.submit", "_upload_bundle", "Path.open"): (
-        1, "reads contract.json and the other authoring inputs into the upload archive"),
+        1,
+        "reads contract.json and the other authoring inputs into the upload archive",
+    ),
     ("fi.alk.harness.submit", "submit", "Path.replace"): (
-        1, "publishes the staged download folder of a platform run, which holds no contract"),
+        1,
+        "publishes the staged download folder of a platform run, which holds no contract",
+    ),
     ("fi.alk.harness.submit", "submit", "_download"): (
-        1, "writes a platform run's results, transcripts and job.json, not the contract"),
+        1,
+        "writes a platform run's results, transcripts and job.json, not the contract",
+    ),
     ("fi.alk.harness.submit", "submit", "record_run"): (
-        1, "sessions.record_run writes the session's own record (session.json)"),
+        1,
+        "sessions.record_run writes the session's own record (session.json)",
+    ),
+    ("fi.alk.harness.observe", "trial", "apply_runtime_plan_patch"): (
+        1,
+        "applies a kit-made observed RuntimePlanPatch through write_contract",
+    ),
+    ("fi.alk.harness.observe", "trial", "_restore_file"): (
+        1,
+        "atomically restores the pre-trial contract.json snapshot after a failed trial",
+    ),
 }
 
 
@@ -3145,7 +3284,9 @@ def test_no_file_the_amend_chain_writes_holds_the_password(tmp_path: Path) -> No
         assert PASSWORD not in text and KEY not in text, path
 
 
-def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path) -> None:
+def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.contract import AgentContract as Contract
     from fi.alk.harness.contract import write_contract as write
 
@@ -3164,18 +3305,24 @@ def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path)
     saved = (tmp_path / "contract.json").read_text(encoding="utf-8")
     assert "hunter2pass" not in saved
     body = json.loads(saved)
-    for text in (body["system_prompt_from"][0]["text"], body["workers"][0]["instructions"]):
+    for text in (
+        body["system_prompt_from"][0]["text"],
+        body["workers"][0]["instructions"],
+    ):
         url = re.search(r"https?://\S+", text)
         assert url is not None
         assert urlsplit(url.group(0)).hostname == "api.example.com"
 
 
-
-def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: Path) -> None:
+def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.contract import AgentContract as Contract
     from fi.alk.harness.tools import _copy_prompt
 
-    (tmp_path / "main.py").write_text('PROMPT = """You help with billing."""\n', encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        'PROMPT = """You help with billing."""\n', encoding="utf-8"
+    )
     contract = Contract.model_validate(
         {
             "agent": "a",
@@ -3186,7 +3333,12 @@ def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: 
                 {
                     "id": "w",
                     "prompt_from": [
-                        {"path": "main.py", "start_line": 1, "end_line": 1, "text": "Invented."}
+                        {
+                            "path": "main.py",
+                            "start_line": 1,
+                            "end_line": 1,
+                            "text": "Invented.",
+                        }
                     ],
                 }
             ],

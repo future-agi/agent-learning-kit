@@ -51,9 +51,11 @@ from .secrets import (
     client_name_reserved,
     tool_credential_name,
     controller_name_reserved,
+    runner_name_reserved,
     target_provider_aliases,
     runtime_configuration_value,
 )
+from .source_discovery import parse_schema_from_entries
 
 logger = logging.getLogger(__name__)
 
@@ -1573,21 +1575,13 @@ def _contract_runtime_configuration_names(contract: Any | None) -> list[str]:
                     "GOOGLE_CLOUD_LOCATION",
                 )
             )
-    forbidden = {
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-    }
     supplied = os.environ.get(RUNTIME_CONFIGURATION_NAMES_ENV, "")
     names.update(
         name
         for name in supplied.split(",")
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
     )
-    return sorted(
-        name for name in names if name not in forbidden and not name.startswith("ALK_")
-    )
+    return sorted(name for name in names if not runner_name_reserved(name))
 
 
 def _saved_runtime_configuration_names(destination: Path) -> list[str]:
@@ -1616,18 +1610,11 @@ def _saved_runtime_configuration_names(destination: Path) -> list[str]:
     if previous is not None:
         names.update(previous.runtime_configuration_names)
 
-    forbidden = {
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-    }
     return sorted(
         name
         for name in names
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-        and name not in forbidden
-        and not name.startswith("ALK_")
+        and not runner_name_reserved(name)
     )
 
 
@@ -2055,15 +2042,19 @@ def _managed_compose(
         )
 
     init_mounts: list[str] = []
-    schema_value = str(getattr(store, "schema_from", "") or "").strip()
-    if schema_value:
+    try:
+        schema_entries = parse_schema_from_entries(getattr(store, "schema_from", ""))
+    except ValueError:
+        schema_entries = []
+    source_root = source.resolve()
+    mount_index = 1
+    for schema_value in schema_entries:
         # ``schema_from`` is evidence extracted from source, not guaranteed to be a path. Models
         # may accurately describe an inline DDL constant here (including table names), and feeding
         # that prose to ``stat`` can raise ENAMETOOLONG before a submitted Dockerfile is built.
         # Only a real path contained by the submitted checkout is eligible for an init mount.
         try:
             schema = (source / schema_value).resolve()
-            source_root = source.resolve()
             schema_is_source_path = (
                 schema.is_relative_to(source_root) and schema.exists()
             )
@@ -2072,12 +2063,16 @@ def _managed_compose(
         if schema_is_source_path and (
             schema.is_dir() or schema.suffix.lower() == ".sql"
         ):
-            target = (
-                "/docker-entrypoint-initdb.d/source"
-                if schema.is_dir()
-                else "/docker-entrypoint-initdb.d/001-source.sql"
-            )
+            if schema.is_dir():
+                target = (
+                    "/docker-entrypoint-initdb.d/source"
+                    if mount_index == 1 and len(schema_entries) == 1
+                    else f"/docker-entrypoint-initdb.d/{mount_index:03d}-source"
+                )
+            else:
+                target = f"/docker-entrypoint-initdb.d/{mount_index:03d}-source.sql"
             init_mounts.append(f"{schema}:{target}:ro")
+            mount_index += 1
 
     database = str(getattr(store, "database", "") or "harness")
     user = str(getattr(store, "user", "") or "harness")
@@ -2281,10 +2276,13 @@ def provision(
     if compose is None and contract is not None:
         if not packaging.candidates and not (source_root / "Dockerfile").is_file():
             try:
+                from .input_requests import active_input_policy
+
                 generated_runtime = prepare_generated_runtime(
                     source_root,
                     destination,
                     getattr(contract, "runtime", None),
+                    input_policy=active_input_policy(),
                 )
             except GeneratedRuntimeError as exc:
                 dependencies = list(getattr(contract, "dependencies", None) or [])

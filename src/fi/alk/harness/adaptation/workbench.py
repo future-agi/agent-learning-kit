@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from ..binding_trajectories import derive_trajectories
-from ..bindings import MappedToolBinding, UnsupportedToolBinding, agent_call_problems
+from ..bindings import (
+    MappedToolBinding,
+    UnsupportedToolBinding,
+    agent_call_problems,
+    required_input_gaps,
+)
 from ..catalogue import load_catalogue
 from ..folder import read_folder
 from ..releases import (
@@ -726,7 +731,8 @@ class Workbench:
             if gaps := self.capability_gaps():
                 self.pause_for_help(
                     "The reviewed tools cannot supply the required inputs: "
-                    + "; ".join(gaps)
+                    + "; ".join(gaps),
+                    gaps=gaps,
                 )
             elif self.failed_proofs >= 2:
                 self.pause_for_help(
@@ -761,6 +767,8 @@ class Workbench:
         A submitted binding may rename an argument or obtain it from an earlier step;
         those are still repairable and must go through proof.
         """
+        if self.binding is None:
+            return []
         agents = {tool["name"]: tool for tool in self.profile.agent_tools}
         worlds = {tool.name: tool for tool in self.environment_tools}
         entries = [
@@ -784,7 +792,14 @@ class Workbench:
             # failed cases are blockers once a proof has identified them.
             if self.proof is not None and failed and entry.key not in failed:
                 continue
-            scenario = read_folder(self.suite_root, Path(entry.path).name)
+            # The base suite is sealed; read its routes once for this workbench.
+            if not hasattr(self, "_capability_scenarios"):
+                self._capability_scenarios = {}
+            if entry.key not in self._capability_scenarios:
+                self._capability_scenarios[entry.key] = read_folder(
+                    self.suite_root, Path(entry.path).name
+                )
+            scenario = self._capability_scenarios[entry.key]
             routes = [scenario.solution, *scenario.alternatives]
             paired_routes = [
                 route
@@ -800,50 +815,34 @@ class Workbench:
                     if not agent_name or agent_name not in agents:
                         problems.append(f"no agent tool for {call.tool}")
                         continue
-                    available = set(
-                        (agents[agent_name].get("parameters") or {}).get("properties")
-                        or {}
+                    matching = [
+                        one
+                        for one in entries
+                        if one.agent_tool == agent_name
+                        and any(step.tool == call.tool for step in one.steps)
+                    ]
+                    if not matching:
+                        continue  # A rename may still be authored; no binding exists yet.
+                    verdict = self.verdicts.get(entry.key)
+                    missing = set.intersection(
+                        *(
+                            set(
+                                required_input_gaps(
+                                    one,
+                                    worlds[call.tool],
+                                    agents[agent_name].get("parameters") or {},
+                                    fixtures=getattr(self.binding, "fixtures", {}),
+                                    failure_reason=verdict.reason
+                                    if verdict and verdict.status == "failed"
+                                    else "",
+                                )
+                            )
+                            for one in matching
+                        )
                     )
-                    required = set(call.arguments or {}) | set(
-                        worlds[call.tool].parameters.get("required") or []
-                    )
-                    supplied = set(available)
-                    for binding_entry in entries:
-                        if binding_entry.agent_tool != agent_name:
-                            continue
-                        for step in binding_entry.steps:
-                            if step.tool != call.tool:
-                                continue
-                            for name, value in step.arguments.items():
-                                leaves = value.leaves()
-                                declared = all(
-                                    leaf.arg is None
-                                    or leaf.arg.split(".")[0] in available
-                                    for leaf in leaves
-                                )
-                                dynamic = any(
-                                    leaf.form in {"arg", "step", "fixture"}
-                                    for leaf in leaves
-                                )
-                                schema = (
-                                    worlds[call.tool].parameters.get("properties") or {}
-                                ).get(name, {})
-                                if not isinstance(schema, Mapping):
-                                    schema = {}
-                                defaulted = value.form == "const" and (
-                                    (
-                                        "default" in schema
-                                        and value.const == schema["default"]
-                                    )
-                                    or schema.get("enum") == [value.const]
-                                )
-                                # A fabricated constant is not an input the agent can
-                                # supply (notably an approval or identity token).
-                                if declared and (dynamic or defaulted):
-                                    supplied.add(name)
-                    if missing := sorted(required - supplied):
+                    if missing:
                         problems.append(
-                            f"{agent_name} lacks inputs for {call.tool}: {', '.join(missing)}"
+                            f"{agent_name} lacks inputs for {call.tool}: {', '.join(sorted(missing))}"
                         )
                 route_gaps.append(problems)
             if route_gaps and all(route_gaps):
@@ -858,9 +857,10 @@ class Workbench:
                     unpaired_gaps.append(detail)
         return gaps or (unpaired_gaps if not has_paired_route else [])
 
-    def pause_for_help(self, reason: str) -> None:
+    def pause_for_help(self, reason: str, *, gaps: list[str] | None = None) -> None:
         if self.recovery is None:
-            gaps = self.capability_gaps()
+            if gaps is None:
+                gaps = self.capability_gaps()
             self.recovery = {
                 "kind": "adaptation_recovery",
                 "repairable": not bool(gaps),
@@ -912,8 +912,9 @@ class Workbench:
             return False, "No recovery decision is pending."
         # Older paused attempts did not record capability gaps. Recheck their actual
         # schemas before offering another paid attempt.
-        if gaps := self.capability_gaps():
-            self.recovery.update(repairable=False, capability_gaps=gaps)
+        if "capability_gaps" not in self.recovery:
+            gaps = self.capability_gaps()
+            self.recovery.update(repairable=not bool(gaps), capability_gaps=gaps)
             self._save_state()
         repairable = self.recovery.get("repairable", True)
         options = ["Change mapping or agent", "Cancel adaptation"]

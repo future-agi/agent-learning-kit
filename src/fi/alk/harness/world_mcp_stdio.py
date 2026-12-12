@@ -7,17 +7,30 @@ rules, its transaction and its call log answer and record the call exactly as th
 
 Standard library only, started with `python3 -I`: the agent's interpreter has nothing of ALK's.
 
+A tool the contract binds to a function of the agent's own code (`ALK_MCP_STDIO_LOCAL`) is the one exception: no
+world process may run the agent's code, so this process, which the agent itself starts, calls that function, behind
+the world's door (`in_process_door_bootstrap.door`, beside this file) like any tool the agent runs in its own
+process: the door applies the world's rules and records the call. It is then started without `-I`.
+
     ALK_WORLD_MCP_URL       the world's endpoint, without `/mcp`
     ALK_MCP_STDIO_SERVER    the server name in the agent's file
     ALK_MCP_STDIO_TOOLS     JSON map (`shown -> world`), or `*` for single-server passthrough
     ALK_MCP_STDIO_VALIDATION  set to `1` during validation without a world URL (`tools/list` -> `[]`,
                               `tools/call` -> tool error)
+    ALK_MCP_STDIO_LOCAL     JSON map (`shown -> {"module", "callable", "tool", "description", "parameters"}`) of the
+                            tools the agent's own functions serve: where each function is, the name the world
+                            knows the tool by, and what the contract declares of it
+    ALK_WORLD_DOOR_URL      the door those calls go through; without it none of them is served
+    ALK_MCP_STDIO_ROOT      the agent's folder, which those modules are imported from
 
 It exits when its input closes, because the MCP client starts it in a session of its own, out of reach of the
 harness stopping the agent's process group."""
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import inspect
 import json
 import os
 import sys
@@ -46,6 +59,105 @@ def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
     return json.loads(raw)
 
 
+class LocalTools:
+    """The tools of this server that functions of the agent's own code serve. Each is imported from the agent's
+    folder on first use and called behind the world's door (`door`), one call at a time."""
+
+    def __init__(self, bindings: dict[str, dict[str, Any]], door: Any, root: str = "") -> None:
+        self.bindings = bindings
+        self._door = door
+        self._functions: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        for folder in (os.path.join(root, "src"), root) if root else ():
+            if os.path.isdir(folder) and folder not in sys.path:
+                sys.path.insert(0, folder)
+
+    def __contains__(self, shown: str) -> bool:
+        return shown in self.bindings
+
+    def _function(self, shown: str) -> Any:
+        if shown not in self._functions:
+            binding = self.bindings[shown]
+            held = self._door(binding["tool"])(getattr(importlib.import_module(binding["module"]), binding["callable"]))
+            if not getattr(held, "__alk_world_door__", False):
+                # The door leaves a class or a streaming function as it is: a call of it would go unrecorded.
+                raise TypeError(f"{binding['module']}.{binding['callable']} is not a function the door can hold")
+            self._functions[shown] = held
+        return self._functions[shown]
+
+    def listed(self) -> list[dict[str, Any]]:
+        """The tools that load, as the contract declares them. One that does not is said in the agent's log and not
+        offered."""
+        tools = []
+        with self._lock:
+            for shown in sorted(self.bindings):
+                try:
+                    self._function(shown)
+                except Exception as exc:  # noqa: BLE001 - said in the agent's log; the tool is not offered
+                    sys.stderr.write(f"world_mcp_stdio: {shown} can't be served: {type(exc).__name__}: {exc}\n")
+                    continue
+                binding = self.bindings[shown]
+                tools.append(
+                    {
+                        "name": shown,
+                        "description": binding.get("description") or "",
+                        "inputSchema": binding.get("parameters") or {"type": "object", "properties": {}},
+                    }
+                )
+        return tools
+
+    def call(self, shown: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        """Whether the call succeeded, and its answer as text: the function's result, or what it raised (the door's
+        refusal or fault among them)."""
+        with self._lock:
+            try:
+                result = self._function(shown)(**arguments)
+                if inspect.isawaitable(result):
+                    result = asyncio.run(_awaited(result))
+            except Exception as exc:  # noqa: BLE001 - told to the agent as the tool's own failure
+                return False, f"{type(exc).__name__}: {exc}"
+        return True, result if isinstance(result, str) else json.dumps(result, default=str)
+
+
+async def _awaited(result: Any) -> Any:
+    return await result
+
+
+def _agent_environment() -> dict[str, str]:
+    """The environment of the process that started this one, the agent. An MCP client passes a server it starts
+    almost none of it, and the agent's own function needs the settings the agent runs with (its backend's address,
+    its keys). Read from the kernel, so none of it is written anywhere; empty where that can't be read."""
+    try:
+        with open(f"/proc/{os.getppid()}/environ", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return {}
+    pairs = (item.split(b"=", 1) for item in raw.split(b"\0") if b"=" in item)
+    return {name.decode("utf-8", "replace"): value.decode("utf-8", "replace") for name, value in pairs}
+
+
+def _local_tools() -> LocalTools | None:
+    """The agent's own functions this server's tools are served from, ready to call; None when there are none, or
+    when there is no door to hold and record their calls."""
+    try:
+        bindings = json.loads(os.environ.get("ALK_MCP_STDIO_LOCAL") or "{}")
+    except ValueError:
+        bindings = {}
+    if not bindings or not os.environ.get("ALK_WORLD_DOOR_URL"):
+        return None
+    # The door's hook sits beside this file. It is imported before anything of the agent's can be found.
+    from in_process_door_bootstrap import door  # type: ignore[import-not-found]
+
+    for name, value in _agent_environment().items():
+        # The agent's own settings; never the harness's, and never over what this server was given.
+        if not name.startswith("ALK_"):
+            os.environ.setdefault(name, value)
+    # The agent's modules may print as they load or run; only MCP messages go to the client.
+    sys.stdout = sys.stderr
+    sys.argv = sys.argv[:1]
+    return LocalTools(bindings, door, os.environ.get("ALK_MCP_STDIO_ROOT", ""))
+
+
 class StandIn:
     def __init__(
         self,
@@ -56,6 +168,7 @@ class StandIn:
         *,
         timeout: float = TIMEOUT_SECONDS,
         validation: bool = False,
+        local: LocalTools | None = None,
     ) -> None:
         self.url = url.rstrip("/") + "/mcp" if url else ""
         self.server = server
@@ -68,6 +181,7 @@ class StandIn:
         self.out = out
         self.timeout = timeout
         self.validation = validation
+        self.local = local
         self._write_lock = threading.Lock()
 
     def write(self, message: dict[str, Any]) -> None:
@@ -85,14 +199,23 @@ class StandIn:
         request_id = message.get("id")
         if method == "tools/call":
             name = str(params.get("name") or "")
+            if self.local is not None and name in self.local:
+                arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                ok, text = self.local.call(name, arguments)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"content": [{"type": "text", "text": text}], "isError": not ok},
+                }
             if self.tools is not None:
                 if name not in self.tools:
                     # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
                     # so it is not sent there, where it would be recorded as the agent's fault.
                     return self._tool_error(request_id, f"{name} is not available")
                 message = {**message, "params": {**params, "name": self.tools[name]}}
-        if self.validation and not self.url:
-            return self._validation_answer(method, request_id, expects_reply)
+        if not self.url:
+            # No endpoint: validation without one, or every tool of this server is the agent's own function.
+            return self._with_local(method, self._validation_answer(method, request_id, expects_reply))
         try:
             reply = _post(self.url, message, self.timeout)
         except Exception:  # noqa: BLE001 - told to the agent; its own backend is never tried
@@ -124,7 +247,14 @@ class StandIn:
                 if isinstance(tool, dict) and tool.get("name") in self.shown:
                     listed.append({**tool, "name": self.shown[tool["name"]]})
             reply = {**reply, "result": {**result, "tools": listed}}
-        return reply
+        return self._with_local(method, reply)
+
+    def _with_local(self, method: str, reply: dict[str, Any] | None) -> dict[str, Any] | None:
+        """A `tools/list` answer with the agent's own functions' tools added."""
+        if method != "tools/list" or self.local is None or reply is None or not isinstance(reply.get("result"), dict):
+            return reply
+        result = reply["result"]
+        return {**reply, "result": {**result, "tools": [*(result.get("tools") or []), *self.local.listed()]}}
 
     def _validation_answer(
         self, method: str, request_id: Any, expects_reply: bool
@@ -152,7 +282,9 @@ class StandIn:
             ]
             return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
         if method == "tools/call":
-            return self._tool_error(request_id, "not available during validation")
+            return self._tool_error(
+                request_id, "not available during validation" if self.validation else "not available"
+            )
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
 
     def _tool_error(self, request_id: Any, text: str) -> dict[str, Any]:
@@ -214,11 +346,13 @@ def main() -> int:
             )
             return 2
         tools = {str(k): str(v) for k, v in parsed.items()}
-    if not url and not validation:
+    # Without an endpoint only the agent's own functions can answer; a tool of the world's needs one.
+    if not url and not validation and (tools is None or tools):
         sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL is required\n")
         return 2
     server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
-    StandIn(url, server, tools, sys.stdout, validation=validation).serve(sys.stdin)
+    out = sys.stdout
+    StandIn(url, server, tools, out, validation=validation, local=_local_tools()).serve(sys.stdin)
     return 0
 
 
