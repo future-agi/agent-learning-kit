@@ -531,3 +531,46 @@ def test_provider_stop_reaches_nonretryable_build_failure(tmp_path, reason, code
     assert failure["retryable"] is False
     # A fresh process reading the same checkpoint cannot restart this build either.
     assert _runtime(tmp_path, state="running")._build_is_over()
+
+
+@pytest.mark.parametrize("principal,fixed", [("EMP001", True), ("{{persona.employee_id}}", False)])
+def test_fixed_login_can_reuse_caller_without_relaxing_case_duplicates(tmp_path, monkeypatch, principal, fixed):
+    from test_writer_deals import _case, _kept_as_given
+
+    from fi.alk.harness import scenario_tools as module
+    from fi.alk.harness.contract import Runtime
+    from fi.alk.harness.scenario_tools import (
+        _already_in_the_suite,
+        _fixed_authenticated_caller,
+    )
+
+    contract = _environment(tmp_path)
+    contract.runtime = Runtime(interface={
+        "kind": "http", "protocol": "json_template", "path": "/chat", "port": 8765,
+        "request_template": {"message": "{{new_message_content}}"},
+        "response_text_path": "answer",
+        "headers_template": {"Authorization": "Bearer {{auth_token}}"},
+        "setup_requests": [{
+            "path": "/login", "body_template": {"identity": principal, "password": "demo"},
+            "capture": {"auth_token": "token"},
+        }],
+    })
+    assert _fixed_authenticated_caller(contract) is fixed
+    monkeypatch.setattr(module, "accept_scenario", _kept_as_given)
+    server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=2)
+    handlers = {one.name: one.handler for one in server.tools}
+    first = {**_case("first", ("t1", "hurried")), "persona": {"name": "Asha Mehta"}}
+    second = {**_case("second", ("t2", "confused")), "persona": {"name": "Asha Mehta"}}
+    assert "kept" in asyncio.run(handlers["submit_scenario"](first))["content"][0]["text"]
+    reply = asyncio.run(handlers["submit_scenario"](second))["content"][0]["text"]
+    assert ("kept" in reply) is fixed, reply
+    assert len(kept) == (2 if fixed else 1)
+    notice = asyncio.run(handlers["names_taken"]({"names": ["Asha Mehta"]}))["content"][0]["text"]
+    assert ("fixed caller" in notice) is fixed
+    # Reusing identity must not allow the same scenario prompt twice.
+    duplicate = {"name": "third", "instruction": "i", "persona": {"name": "Asha Mehta"}}
+    assert "same instruction" in _already_in_the_suite(
+        duplicate, kept, allow_same_cell=True, allow_same_caller=True
+    )
+    contract.runtime.interface.headers_template = {"Authorization": "Bearer fixed-api-key"}
+    assert not _fixed_authenticated_caller(contract), "a shared API key does not identify a fixed caller"

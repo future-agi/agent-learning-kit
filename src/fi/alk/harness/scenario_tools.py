@@ -1313,7 +1313,35 @@ NAMES_IN_A_SUMMARY = 30
 NAMES_ASKED_AT_ONCE = 50
 
 
-def suite_summary(kept: list[Scenario], grid: dict[str, list[str]] | None) -> str:
+def _fixed_authenticated_caller(contract: AgentContract) -> bool:
+    """A literal login principal whose captured credential authenticates every chat.
+
+    A shared API key alone does not imply one caller. Require an explicit principal in
+    the setup request that supplies the chat's authentication header.
+    """
+    interface = contract.runtime.interface if contract.runtime is not None else None
+    if interface is None:
+        return False
+    auth = " ".join(
+        value for key, value in interface.headers_template.items()
+        if key.lower() in {"authorization", "cookie"}
+    )
+    for request in interface.setup_requests:
+        body = request.body_template
+        if not isinstance(body, dict) or not any(
+            re.search(r"{{\s*" + re.escape(name) + r"\s*}}", auth)
+            for name in (*request.capture, *request.capture_headers)
+        ):
+            continue
+        if any(
+            isinstance(body.get(key), str) and body[key].strip() and "{{" not in body[key]
+            for key in ("identity", "username", "email", "user_id", "employee_id", "account_id", "login")
+        ):
+            return True
+    return False
+
+
+def suite_summary(kept: list[Scenario], grid: dict[str, list[str]] | None, *, fixed_caller: bool = False) -> str:
     """The suite as a writer needs it, the same size at ten cases or a thousand: how many each level of the plan
     holds, and the latest caller names taken."""
     lines = [f"The suite holds {len(kept)}."]
@@ -1328,7 +1356,9 @@ def suite_summary(kept: list[Scenario], grid: dict[str, list[str]] | None) -> st
         for one in kept
         if one.persona is not None and str(one.persona.name or "").strip()
     ]
-    if taken:
+    if fixed_caller:
+        lines.append("The interface logs in as one fixed caller. Reuse that caller's real name and identity; vary tasks and circumstances.")
+    elif taken:
         shown = taken[-NAMES_IN_A_SUMMARY:]
         lines.append(
             "Caller names taken, the latest: "
@@ -1355,6 +1385,7 @@ def _already_in_the_suite(
     wanted: int = 0,
     grid: dict[str, list[str]] | None = None,
     allow_same_cell: bool = False,
+    allow_same_caller: bool = False,
 ) -> str:
     """Why this scenario is one the suite already has, or "" when it is new. The limits scale with the suite asked
     for (`wanted`) and the plan's variety (`grid`): a cell may hold one scenario per the suite's share of each cell
@@ -1380,7 +1411,7 @@ def _already_in_the_suite(
     my_instruction = _norm_prompt_text(args.get("instruction"))
     my_opening = _norm_prompt_text(persona_map.get("initial_message"))
     # Parallel writers start empty, so only the saved suite shows names a sibling already used.
-    if first and first in (elsewhere or set()):
+    if not allow_same_caller and first and first in (elsewhere or set()):
         return (
             f"another scenario in this suite already has a caller named {first.title()!r}. Two "
             "results under one name cannot be told apart by anybody reading the report, so give "
@@ -1436,7 +1467,7 @@ def _already_in_the_suite(
                     "Write a variation with a fresh caller opening instead of "
                     "repeating the same initial_message"
                 )
-        if first and one.persona is not None:
+        if not allow_same_caller and first and one.persona is not None:
             if " ".join(str(one.persona.name or "").lower().split()) == first:
                 return (
                     f"{one.name!r} already has a caller named {first.title()!r}. Two results under "
@@ -5393,6 +5424,8 @@ def scenario_tools(
     def _name_clash(args: dict[str, Any], same: str) -> str:
         """The case that already has this caller's full name, as a refusal, or "" when the name is free. Cheap: read
         from the suite in hand and the names saved or journalled beside it, never from a proof."""
+        if _fixed_authenticated_caller(contract):
+            return ""
         first = " ".join(
             str((args.get("persona") or {}).get("name") or "").lower().split()
         )
@@ -5583,10 +5616,11 @@ def scenario_tools(
             wanted=cap(),
             grid=target.get("axes"),
             allow_same_cell=variations,
+            allow_same_caller=_fixed_authenticated_caller(contract),
         )
         if twin:
             return _refuse(twin)
-        if cap() and target.get("people") != "alike" and not variations:
+        if cap() and target.get("people") != "alike" and not variations and not _fixed_authenticated_caller(contract):
             # A replacement does not count against itself.
             crowded = (
                 crowded_field(
@@ -6038,6 +6072,9 @@ def scenario_tools(
         target["count"] = count
         said = f"aiming for {count}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
+        if _fixed_authenticated_caller(contract):
+            people = "alike"
+            said += ". The interface fixes the authenticated caller; preserve that identity and vary tasks and circumstances"
         if people in ("varied", "alike"):
             target["people"] = people
             said += (
@@ -6484,7 +6521,7 @@ def scenario_tools(
                 "\n".join(lines)
                 + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message, each with its own "
                 "deal and this summary, and with what each cell means and the sub-goal that must fail there:\n\n"
-                + suite_summary(kept, target["axes"])
+                + suite_summary(kept, target["axes"], fixed_caller=_fixed_authenticated_caller(contract))
                 + "\n\n"
                 + "\n\n".join(briefs)
             )
@@ -6566,6 +6603,12 @@ def scenario_tools(
         ]
         if not asked:
             return _err("Give the full names to check.")
+        if _fixed_authenticated_caller(contract):
+            return _ok(
+                "The interface logs in as one fixed caller. Reuse that caller's source-backed "
+                "name across scenarios; do not invent identities to satisfy name variety. "
+                "Scenario keys, prompts, tasks and circumstances must still be distinct."
+            )
         saved = _first_names_on_disk(destination)
         held = {
             " ".join(str(one.persona.name or "").lower().split()): one.name
