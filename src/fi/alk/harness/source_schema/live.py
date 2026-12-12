@@ -2649,7 +2649,7 @@ class LiveSchemaAdapter:
                 asyncio.to_thread(_run_and_cleanup),
                 timeout=timeout_s + 5.0,
             )
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             print("kit adaptation: live_schema failed - tool_timeout", flush=True)
             return None
         tool_label = result.tool.value if result.tool is not None else "-"
