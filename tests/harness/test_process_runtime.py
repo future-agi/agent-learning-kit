@@ -11224,6 +11224,48 @@ def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(tmp_path: Pa
         assert (captured["world_dir"] / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
 
 
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "sitecustomize.py",
+        "simulation_mark_bootstrap.py",
+        "simulation_worker_events.py",
+        "simulation_measure.py",
+        "simulation_mark_node.cjs",
+    ],
+)
+def test_reset_does_not_write_hooks_through_symlinks(tmp_path: Path, hook: str) -> None:
+    # TH-12544: the agent's user owns world_dir and may leave a link where a hook was.
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
+    root = tmp_path / "root"
+    captured = _spawn(root, process, _EXPORT)
+    placed = captured["world_dir"] / hook
+    assert placed.is_file() and not placed.is_symlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "planted"
+    placed.unlink()
+    placed.symlink_to(target)
+
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        _spawn(root, process, _EXPORT)
+
+    assert raised.value.code == "spawn_failed"
+    assert not target.exists()
+    assert list(outside.iterdir()) == []
+
+
+def test_reset_reuses_existing_hook_files_unchanged(tmp_path: Path) -> None:
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
+    first = _spawn(tmp_path, process, _EXPORT)
+    hook = first["world_dir"] / "sitecustomize.py"
+    before = hook.stat()
+    _spawn(tmp_path, process, _EXPORT)
+    after = hook.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert after.st_mode & 0o777 == 0o444
+
+
 def _hosted_job(secret_refs: dict[str, SecretRef]) -> HarnessJob:
     return HarnessJob(
         job_id="job-1",
