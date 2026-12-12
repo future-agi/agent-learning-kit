@@ -28,9 +28,10 @@ import tokenize
 import warnings
 from bisect import bisect_left
 from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Literal
+from typing import Literal
 
 from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS as _BUILD_IGNORED
 from .credentials import (
@@ -59,6 +60,7 @@ from .framework_detection import (
 from .reading_entry import MaskSecrets
 from .secrets import RUNNER_RESERVED_ENVIRONMENT, agent_value_name_reserved
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
+from .ts_ast import analyze_ts_file, load_tsconfig_paths, resolve_ts_import
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -102,7 +104,7 @@ _MAX_PROMPT_PATHS = 20_000
 _HAZARD_ENTRIES = 200_000
 _HAZARD_PATH_BYTES = 67_108_864
 # The most setting names a row keeps: all the answer file writes.
-ENV_NAMES_KEPT = 50
+ENV_NAMES_KEPT = 200
 # File-based credential aliases are collected through a separate file upload control, never as
 # text env vars.
 _CREDENTIAL_FILE_ENVS = frozenset(
@@ -137,8 +139,33 @@ _RAW_LLM_ENDPOINT_BYTES = (
     b"/chat/completions",
     b"/v1/messages",
     b"/v1/responses",
+    b"/openai/realtime",
+    b"realtime?api-version",
     b"openrouter.ai",
     b"bedrock-runtime",
+)
+_CLI_AGENT_SUBPROCESS_BYTES = (
+    b"claude -p",
+    b'"claude", "-p"',
+    b"'claude', '-p'",
+    b"stream-json",
+    b"--allowedTools",
+    b"--mcp-config",
+)
+_EXTRA_LLM_TOP_MODULES = frozenset(
+    {
+        "vllm",
+        "ray",
+        "litellm",
+        "ollama",
+        "groq",
+        "mistralai",
+        "cohere",
+        "together",
+        "fireworks",
+        "boto3",
+        "bedrock",
+    }
 )
 _PYPROJECT = "pyproject.toml"
 _PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
@@ -241,7 +268,9 @@ _SDK_SETTINGS: frozenset[str] = frozenset(
         "TAVILY_API_KEY",
     }
     | frozenset(_CONNECTOR_REQUIREMENTS["livekit"])
-    | frozenset(name for names in _LIVEKIT_PROVIDER_CREDENTIALS.values() for name in names)
+    | frozenset(
+        name for names in _LIVEKIT_PROVIDER_CREDENTIALS.values() for name in names
+    )
 )
 _LANGGRAPH = "langgraph.json"
 _SCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -259,14 +288,19 @@ _CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
     ("OpenAI",): ("openai", ("OPENAI_API_KEY",)),
     ("AsyncOpenAI",): ("openai", ("OPENAI_API_KEY",)),
     ("AzureOpenAI",): ("openai", ()),
+    ("AsyncAzureOpenAI",): ("openai", ()),
     ("Anthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
     ("AsyncAnthropic",): ("anthropic", ("ANTHROPIC_API_KEY",)),
-    # Either name: the credential check offers the two as one choice.
+    ("AnthropicBedrock",): ("anthropic", ()),
+    ("AnthropicVertex",): ("anthropic", ()),
     ("genai", "Client"): ("google_genai", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
     ("Mistral",): ("mistral", ("MISTRAL_API_KEY",)),
     ("cohere", "Client"): ("cohere", ("CO_API_KEY",)),
     ("cohere", "ClientV2"): ("cohere", ("CO_API_KEY",)),
     ("Groq",): ("groq", ("GROQ_API_KEY",)),
+    ("AsyncGroq",): ("groq", ("GROQ_API_KEY",)),
+    ("Together",): ("together", ("TOGETHER_API_KEY",)),
+    ("AsyncTogether",): ("together", ("TOGETHER_API_KEY",)),
     ("litellm", "completion"): ("litellm", ()),
     ("litellm", "acompletion"): ("litellm", ()),
 }
@@ -295,6 +329,26 @@ _PY_SDK_SELF_PACKAGES = frozenset(
         "instructor",
         "outlines",
         "litellm",
+        "langchain",
+        "langchain-core",
+        "langgraph",
+        "crewai",
+        "autogen",
+        "pyautogen",
+        "autogen-agentchat",
+        "openai-agents",
+        "claude-agent-sdk",
+        "claude-code-sdk",
+        "pydantic-ai",
+        "google-adk",
+        "llama-index",
+        "llama-index-core",
+        "livekit-agents",
+        "pipecat-ai",
+        "smolagents",
+        "dspy",
+        "agno",
+        "strands-agents",
     }
 )
 _DATA_MODEL_FOLDERS = frozenset(
@@ -346,10 +400,15 @@ _PROVIDER_MODULES = (
     ("openai",),
     ("anthropic",),
     ("google", "genai"),
+    ("google", "generativeai"),
     ("mistralai",),
     ("cohere",),
     ("groq",),
     ("litellm",),
+    ("together",),
+    ("fireworks",),
+    ("ollama",),
+    ("boto3",),
 )
 _TOOL_DECORATORS = frozenset({"tool", "function_tool"})
 # A `tools=[...]` argument, or a module's own `tools` or `TOOLS` list, names its tools.
@@ -394,6 +453,7 @@ _NON_AGENT_FOLDERS = _TEST_FOLDERS | frozenset(
         "deployment",
         "migrations",
         "migration",
+        "alembic",
         "seeds",
         "seed",
         "cron",
@@ -410,6 +470,19 @@ _NON_AGENT_FOLDERS = _TEST_FOLDERS | frozenset(
         "experiment",
         "docs",
         "doc",
+        "docs-site",
+        "website",
+        "site",
+        "storybook",
+        "snippets",
+        "snippet",
+        "fixtures",
+        "fixture",
+        "__fixtures__",
+        "test_fixtures",
+        "extension_test_fixtures",
+        "mocks",
+        "__mocks__",
         "vendor",
         "vendored",
         "third_party",
@@ -418,12 +491,202 @@ _NON_AGENT_FOLDERS = _TEST_FOLDERS | frozenset(
         "archived",
         "legacy",
         "deprecated",
+        "ecosystem-tests",
+        "ecosystem_tests",
+        "type-tests",
+        "type_tests",
+        "libraries",
     }
 )
+_HARD_SKIP_WALK_DIRS = frozenset(
+    {
+        "tests",
+        "test",
+        "__tests__",
+        "unit_tests",
+        "unit_test",
+        "integration_tests",
+        "integration_test",
+        "e2e",
+        "e2e_tests",
+        "e2e_test",
+        "testdata",
+        "test_data",
+        "fixtures",
+        "fixture",
+        "__fixtures__",
+        "test_fixtures",
+        "extension_test_fixtures",
+        "mocks",
+        "__mocks__",
+        "docs",
+        "doc",
+        "docs-site",
+        "storybook",
+        ".storybook",
+        "snippets",
+        "snippet",
+        "benchmarks",
+        "benchmark",
+        "bench",
+        "evals",
+        "eval",
+        "evaluations",
+        "evaluation",
+        "migrations",
+        "migration",
+        "alembic",
+        "vendor",
+        "vendored",
+        "third_party",
+        "archive",
+        "archived",
+        "legacy",
+        "deprecated",
+        "public",
+        "static",
+        "fonts",
+        "locales",
+        "i18n",
+        "coverage",
+        "target",
+        "ecosystem-tests",
+        "ecosystem_tests",
+        "type-tests",
+        "type_tests",
+        "libraries",
+    }
+)
+_HELPER_FOLDERS = frozenset(
+    {
+        "providers",
+        "llm_providers",
+        "llm_clients",
+        "llms",
+        "adapters",
+        "integrations",
+        "extras",
+        "middleware",
+        "middlewares",
+        "instrumentation",
+        "anthropic_clients",
+        "openai_clients",
+    }
+)
+_HELPER_BASENAMES = frozenset(
+    {
+        "provider.py",
+        "llm_client.py",
+        "ai_client.py",
+        "model.py",
+        "baseclass.py",
+        "genericclient.py",
+        "memory.ts",
+        "processors.ts",
+    }
+)
+_MOCK_LLM_MARKERS = (
+    b"FakeMessageChatModel",
+    b"FakeListLLM",
+    b"FakeListChatModel",
+    b"GenericFakeChatModel",
+    b"MockLLMClient",
+    b"MockLLM",
+)
+_JS_APP_FRAMEWORK_DEPS = frozenset(
+    {
+        "next",
+        "express",
+        "fastify",
+        "hono",
+        "koa",
+        "ws",
+        "elysia",
+        "@nestjs/core",
+        "@livekit/agents",
+        "@mastra/core",
+        "nuxt",
+        "astro",
+        "@sveltejs/kit",
+        "react",
+        "vue",
+    }
+)
+_JS_PEER_AGENT_FRAMEWORKS = frozenset(
+    {
+        "langchain",
+        "@langchain/core",
+        "@langchain/langgraph",
+        "ai",
+        "@mastra/core",
+        "@openai/agents",
+        "@livekit/agents",
+        "llamaindex",
+    }
+)
+_DOCS_SITE_DEPS = frozenset(
+    {
+        "@docusaurus/core",
+        "vitepress",
+        "nextra",
+        "mintlify",
+        "gitbook",
+        "@astrojs/starlight",
+    }
+)
+_ROUTE_AGENT_TOKENS = (
+    "chat",
+    "agent",
+    "completion",
+    "assistant",
+    "copilot",
+    "mastra",
+    "vapi",
+    "retell",
+    "voice",
+    "stream",
+    "run",
+    "query",
+    "session",
+    "workflow",
+)
+_SYSTEM_PROMPT_ASSIGN_NAMES = frozenset(
+    {
+        "system_prompt",
+        "system_message",
+        "system_instruction",
+        "SYSTEM_PROMPT",
+        "SYSTEM_MESSAGE",
+        "SYSTEM_INSTRUCTION",
+    }
+)
+_JS_FRONTEND_DIRS = frozenset({"frontend", "client", "renderer"})
+_SERVER_CLI_ENTRY_NAMES = frozenset(
+    {
+        "main.py",
+        "app.py",
+        "server.py",
+        "cli.py",
+        "run.py",
+        "fast_api_app.py",
+        "agent.py",
+        "index.ts",
+        "index.tsx",
+        "index.js",
+        "server.ts",
+        "server.js",
+        "app.ts",
+        "main.ts",
+        "route.ts",
+        "route.tsx",
+        "route.js",
+        "actions.ts",
+        "agent.ts",
+    }
+)
+_TOP_LEVEL_NON_AGENT_FILES = frozenset({"setup.py", "manage.py"})
 _NON_AGENT_FILES = frozenset(
     {
-        "setup.py",
-        "manage.py",
         "noxfile.py",
         "fabfile.py",
         "conftest.py",
@@ -480,7 +743,9 @@ _SERVER_SIGNALS = frozenset(
     }
 )
 _CLI_MODULES = frozenset({"argparse", "click", "typer", "fire", "optparse"})
-_TOOL_DISPATCH_ATTRS = frozenset({"tool_calls", "function_call", "tool_use", "call_tool"})
+_TOOL_DISPATCH_ATTRS = frozenset(
+    {"tool_calls", "function_call", "tool_use", "call_tool"}
+)
 _TOOL_DISPATCH_STRINGS = frozenset(
     {"tool_calls", "tool_use", "function_call", "tool_call_id", "tool_result"}
 )
@@ -517,12 +782,25 @@ _CHAT_API_CHAINS = (
     ("chat", "completions", "create"),
     ("chat", "completions", "parse"),
     ("chat", "completions", "stream"),
+    ("ChatCompletion", "create"),
+    ("ChatCompletion", "acreate"),
+    ("Completion", "create"),
     ("completions", "create"),
     ("responses", "create"),
     ("responses", "stream"),
     ("responses", "parse"),
     ("messages", "create"),
     ("messages", "stream"),
+    ("messages", "tool_runner"),
+    ("beta", "messages", "create"),
+    ("beta", "messages", "stream"),
+    ("beta", "messages", "tool_runner"),
+    ("beta", "agents", "create"),
+    ("beta", "agents", "sessions", "create"),
+    ("beta", "agents", "runs", "create"),
+    ("agents", "sessions", "create"),
+    ("beta", "realtime", "connect"),
+    ("realtime", "connect"),
     ("models", "generate_content"),
     ("models", "generate_content_stream"),
     ("chats", "create"),
@@ -536,9 +814,25 @@ _CHAT_API_METHODS = frozenset(
         "chat_stream",
         "completion",
         "acompletion",
+        "tool_runner",
     }
 )
-_MODEL_INVOKE_METHODS = frozenset({"invoke", "ainvoke", "stream", "astream", "bind_tools"})
+_PROVIDER_REQUIRED_CHAT_METHODS = frozenset(
+    {"send_message", "send_message_stream", "chat_stream"}
+)
+_MODEL_INVOKE_METHODS = frozenset(
+    {
+        "invoke",
+        "ainvoke",
+        "stream",
+        "astream",
+        "bind_tools",
+        "chat",
+        "achat",
+        "complete",
+        "acomplete",
+    }
+)
 # Subfolders that hold child/sub-agents belonging to a parent coordinator in the same project.
 _SUB_AGENT_FOLDERS = frozenset(
     {
@@ -832,12 +1126,15 @@ _JS_SDK_SELF_PACKAGES = frozenset(
         "openai",
         "@anthropic-ai/sdk",
         "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
         "@openai/agents",
         "@openai/agents-core",
+        "@openai/agents-realtime",
         "@langchain/langgraph",
         "@langchain/core",
         "langchain",
         "@mastra/core",
+        "mastra",
         "@livekit/agents",
         "@google/adk",
         "@google/genai",
@@ -870,6 +1167,7 @@ class Candidate:
     prompt_files: int
     evidence: tuple[tuple[str, str, int], ...]
     env_reads: tuple[tuple[str, EnvKind, str, int], ...] = ()
+    providers: tuple[str, ...] = ()
 
     @property
     def required_env(self) -> tuple[str, ...]:
@@ -897,12 +1195,16 @@ class WalkResult:
     upload_others: int
     # Of `upload_others`, those inside side folders.
     upload_others_side: int
+    has_llm_or_agent_signals: bool = False
+    structural_negative_reason: str = ""
+    suggested_subfolders: tuple[str, ...] = ()
+    is_library_like_manifest: bool = False
+    runnable_launchers: tuple[str, ...] = ()
+    py_fw_findings: tuple[tuple[str, str, int, str], ...] = ()
 
 
 @dataclass(frozen=True)
 class _AstSignals:
-    """Structural agent-vs-script signals from a bounded AST pass on LLM/agent files."""
-
     has_chat_call: bool = False
     has_non_agent_api: bool = False
     has_agent_loop: bool = False
@@ -912,6 +1214,12 @@ class _AstSignals:
     has_system_prompt: bool = False
     is_cli_script: bool = False
     only_factory_client: bool = False
+    has_agent_class_or_fn: bool = False
+    is_mcp_server_only: bool = False
+    has_anthropic_tool_runner: bool = False
+    has_voice_webhook: bool = False
+    has_main_guard: bool = False
+    is_mcp_server_file: bool = False
 
 
 _NO_AST = _AstSignals()
@@ -919,22 +1227,16 @@ _NO_AST = _AstSignals()
 
 @dataclass(frozen=True)
 class _Facts:
-    """What one Python file showed: small tuples, never its tokens."""
-
     builds: tuple[tuple[str, int], ...]
-    # A chat model on its own, which the framework check already counts as its framework.
     models: tuple[tuple[str, int], ...]
     found_any: bool
     openai_agents: int
     provider: bool
     clients: tuple[tuple[str, int], ...]
     env: tuple[str, ...]
-    # Distinct tool names: decorated, or listed in a `tools=` argument or a module's `TOOLS`.
     tools: tuple[str, ...]
-    # The keys its clients read for themselves (`_CLIENTS`); its frameworks' come from `_file_keys`.
     keys: tuple[str, ...]
     imports: tuple[tuple[int, tuple[str, ...]], ...]
-    # `graph_id` references (e.g. DeepAgents AsyncSubAgent specs) to sibling langgraph.json graphs.
     graph_refs: tuple[str, ...] = ()
     delegates: bool = False
     invokes: tuple[tuple[str, int], ...] = ()
@@ -943,6 +1245,17 @@ class _Facts:
     only_openai_agents: bool = False
     env_reads: tuple[tuple[str, EnvKind, int], ...] = ()
     key_line: int = 0
+    ts_local_imports: tuple[str, ...] = ()
+    is_provider_adapter_only: bool = False
+    has_mock_llm: bool = False
+    providers: tuple[str, ...] = ()
+    is_barrel_only: bool = False
+    is_browser_client_only: bool = False
+    is_viz_only: bool = False
+    is_react_hook_only: bool = False
+    is_mcp_server_file: bool = False
+    has_llm_or_agent_import: bool = False
+    fw_imports: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1015,7 +1328,9 @@ def _held_names(names: Iterable[str]) -> int:
     return sum(_ENTRY + _text(name) for name in names)
 
 
-def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ...]) -> int:
+def _held_package_dirs(
+    folder: str, found: tuple[tuple[tuple[str, ...], str], ...]
+) -> int:
     return (
         _ENTRY
         + _text(folder)
@@ -1038,19 +1353,29 @@ def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
         return ()
     found: list[tuple[tuple[str, ...], str]] = []
     for name, folder in list(mapping.items())[:_NAMES_PER_FILE]:
-        if not isinstance(name, str) or not isinstance(folder, str) or folder.startswith("/"):
+        if (
+            not isinstance(name, str)
+            or not isinstance(folder, str)
+            or folder.startswith("/")
+        ):
             continue
         target = posixpath.normpath(folder) if folder else "."
         if target == ".." or target.startswith("../"):
             continue
-        found.append((tuple(name.split(".")) if name else (), "" if target == "." else target))
+        found.append(
+            (tuple(name.split(".")) if name else (), "" if target == "." else target)
+        )
     return tuple(sorted(found, key=lambda pair: -len(pair[0])))
 
 
 def _joined(path: str, facts: _Facts) -> bool:
     """Whether the file counts against `_MAX_JOINED`: it imports something or carries its own
     sign. A graph target isn't known yet when its facts are kept, so it doesn't count."""
-    return bool(facts.imports) or bool(facts.graph_refs) or _sign(path, facts, {}) is not None
+    return (
+        bool(facts.imports)
+        or bool(facts.graph_refs)
+        or _sign(path, facts, {}) is not None
+    )
 
 
 def _join_share(path: str) -> int:
@@ -1086,10 +1411,7 @@ def _held_facts(path: str, facts: _Facts) -> int:
     size += _tuple(len(facts.env_reads))
     for name, kind, line in facts.env_reads:
         size += (
-            _tuple(3)
-            + _text(name)
-            + _text(kind)
-            + (_INT if line > _SMALL_INT else 0)
+            _tuple(3) + _text(name) + _text(kind) + (_INT if line > _SMALL_INT else 0)
         )
     if facts.key_line > _SMALL_INT:
         size += _INT
@@ -1278,13 +1600,25 @@ def _is_never_agent_path(path: str) -> bool:
     """Test files, build/packaging files, and any file under a test, script, eval, notebook,
     benchmark, docs or vendored folder: never runnable agents."""
     parts = path.split("/")
-    if any(part.lower() in _NON_AGENT_FOLDERS for part in parts[:-1]):
+    lower_dirs = [part.lower() for part in parts[:-1]]
+    if any(part in _NON_AGENT_FOLDERS for part in lower_dirs):
         return True
+    for idx, part in enumerate(lower_dirs):
+        if (
+            part in ("templates", "template")
+            and idx > 0
+            and (
+                lower_dirs[idx - 1] == "cli"
+                or lower_dirs[idx - 1].startswith("create-")
+            )
+        ):
+            return True
     name = parts[-1]
     lowered = name.lower()
     return (
         _is_test_file(name)
         or lowered in _NON_AGENT_FILES
+        or (len(parts) == 1 and lowered in _TOP_LEVEL_NON_AGENT_FILES)
         or ".test." in lowered
         or ".spec." in lowered
     )
@@ -1318,11 +1652,34 @@ def _has_link(top: str, folder: str) -> bool:
     return not os.path.isdir(current)
 
 
+def _is_helper_path(path: str) -> bool:
+    parts = [p.lower() for p in path.split("/")]
+    if any(p in _HELPER_FOLDERS for p in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name in _HELPER_BASENAMES:
+        return True
+    stem = name.rsplit(".", 1)[0]
+    return stem.endswith(
+        ("_provider", "_llm_client", "_ai_client", "_adapter", "_middleware")
+    )
+
+
+def _fits_relaxed_path(path: str) -> bool:
+    if not path or len(path) > _FOLDER_MAX or "\x00" in path:
+        return False
+    if path.startswith("/") or path.endswith("/"):
+        return False
+    parts = path.split("/")
+    return all(part and part not in (".", "..") for part in parts)
+
+
 def _folders_to_enter(directory: str, names: list[str], *, at_top: bool) -> list[str]:
     return [
         name
         for name in names
         if name not in _ALWAYS_SKIPPED
+        and name.lower() not in _HARD_SKIP_WALK_DIRS
         and not (at_top and name in _TOP_ONLY_SKIPS)
         and not os.path.islink(os.path.join(directory, name))
     ]
@@ -1344,10 +1701,16 @@ def _chain(
 
 
 def _string_value(text: str) -> str | None:
-    """The value of one plain string literal; None for an f-string, bytes, or anything
-    too long to be a setting's name."""
     if len(text) > _ENV_NAME_MAX + 8:
         return None
+    if (
+        len(text) >= 2
+        and text[0] in ("'", '"')
+        and text[-1] == text[0]
+        and "\\" not in text
+        and not text.startswith(("'''", '"""'))
+    ):
+        return text[1:-1]
     body = text.lstrip("rRuUbBfFtT")
     if text[: len(text) - len(body)].lower() not in _STRING_PREFIXES:
         return None
@@ -1446,7 +1809,7 @@ class _OwnReader:
                 and _fstring_delegates(text, self._work)
             ):
                 self.delegates = True
-            if token.type == tokenize.STRING and _string_value(text) == "graph_id":
+            if token.type == tokenize.STRING and text in ('"graph_id"', "'graph_id'"):
                 nxt = next(tokens, None)
                 while nxt is not None and nxt.type == tokenize.NL:
                     nxt = next(tokens, None)
@@ -1544,7 +1907,12 @@ class _OwnReader:
             return parts[0] in _DELEGATION_ARGUMENTS or (
                 self._named_calls[-1:] == [(self._depth, parts[0])]
             )
-        return parts[-1].startswith(_TRANSFER_PREFIX) and following in ("(", ",", "]", ")")
+        return parts[-1].startswith(_TRANSFER_PREFIX) and following in (
+            "(",
+            ",",
+            "]",
+            ")",
+        )
 
     def _call(
         self,
@@ -1724,7 +2092,7 @@ def _attr_chain(node: ast.AST) -> tuple[str, ...]:
 
 
 def _is_chat_call(
-    node: ast.Call, *, has_provider: bool, has_models: bool
+    node: ast.Call, *, has_provider: bool, has_models: bool, raw_llm_hint: bool = False
 ) -> bool:
     chain = _attr_chain(node.func)
     if not chain:
@@ -1735,13 +2103,23 @@ def _is_chat_call(
     last = chain[-1]
     if last in ("completion", "acompletion"):
         return _has_nonempty_kwarg(node, frozenset({"messages"}))
+    if last in _PROVIDER_REQUIRED_CHAT_METHODS:
+        return has_provider or has_models or raw_llm_hint
     if last in _CHAT_API_METHODS:
         return True
-    if has_provider and isinstance(node.func, ast.Attribute) and node.func.attr == "chat":
+    if (
+        has_provider
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "chat"
+    ):
         return True
-    if has_models and isinstance(node.func, ast.Attribute) and node.func.attr in _MODEL_INVOKE_METHODS:
+    if raw_llm_hint and last in ("post", "urlopen"):
         return True
-    return False
+    return bool(
+        has_models
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _MODEL_INVOKE_METHODS
+    )
 
 
 def _is_non_agent_call(node: ast.Call) -> bool:
@@ -1791,9 +2169,13 @@ def _dict_has_role(node: ast.Dict, roles: frozenset[str]) -> bool:
 
 
 def _inspect_python_ast(
-    data: bytes, *, has_provider: bool, has_models: bool, has_tools: bool
+    data: bytes,
+    *,
+    has_provider: bool,
+    has_models: bool,
+    has_tools: bool,
+    raw_llm_hint: bool = False,
 ) -> _AstSignals:
-    """Bounded AST pass distinguishing runnable agents from one-shot / utility scripts."""
     if len(data) > _MAX_AST_BYTES:
         return _NO_AST
     try:
@@ -1815,7 +2197,15 @@ def _inspect_python_ast(
     has_cli_signal = False
     has_top_level_client = False
     has_nested_client = False
-    client_names = {parts[-1] for parts in _CLIENTS} | {parts[-1] for parts in _MODEL_KEYS}
+    has_mcp_server_import = False
+    has_mcp_server_tool = False
+    has_anthropic_tool_runner = False
+    has_agent_class_or_fn = False
+    has_voice_webhook = False
+    has_main_guard = False
+    client_names = {parts[-1] for parts in _CLIENTS} | {
+        parts[-1] for parts in _MODEL_KEYS
+    }
 
     def walk(
         node: ast.AST,
@@ -1831,12 +2221,19 @@ def _inspect_python_ast(
         nonlocal has_server_import, has_server_signal, has_interactive_input
         nonlocal has_system_prompt, has_cli_signal
         nonlocal has_top_level_client, has_nested_client
+        nonlocal has_mcp_server_import, has_mcp_server_tool
+        nonlocal has_anthropic_tool_runner, has_agent_class_or_fn, has_voice_webhook
+        nonlocal has_main_guard
 
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0]
                 if top in _MCP_MODULES:
                     has_tools_or_mcp = True
+                if top == "fastmcp" or alias.name.startswith("mcp.server"):
+                    has_mcp_server_import = True
+                if alias.name.startswith("anthropic.tools"):
+                    has_anthropic_tool_runner = True
                 if top in _SERVER_MODULES:
                     has_server_import = True
                 if top in _CLI_MODULES:
@@ -1847,17 +2244,39 @@ def _inspect_python_ast(
                 top = node.module.split(".", 1)[0]
                 if top in _MCP_MODULES:
                     has_tools_or_mcp = True
+                if top == "fastmcp" or node.module.startswith("mcp.server"):
+                    has_mcp_server_import = True
+                if node.module.startswith("anthropic.tools"):
+                    has_anthropic_tool_runner = True
                 if top in _SERVER_MODULES:
                     has_server_import = True
                 if top in _CLI_MODULES:
                     has_cli_signal = True
+                if "retell" in node.module.lower() or "vapi" in node.module.lower():
+                    has_voice_webhook = True
             return
 
+        if isinstance(node, ast.ClassDef) and node.name.endswith(
+            ("Agent", "Assistant", "Supervisor", "Orchestrator", "ConversationEntity")
+        ):
+            has_agent_class_or_fn = True
+
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if re.search(
+                r"(?:run_agent|create_agent|handle_retell|handle_vapi|agent_loop|chat_loop|async_process)",
+                node.name.lower(),
+            ):
+                has_agent_class_or_fn = True
             for dec in node.decorator_list:
                 chain = _attr_chain(dec.func if isinstance(dec, ast.Call) else dec)
                 if chain and chain[-1] in _SERVER_SIGNALS:
                     has_server_signal = True
+                if (
+                    len(chain) >= 2
+                    and chain[-1] == "tool"
+                    and chain[0] in ("mcp", "server")
+                ):
+                    has_mcp_server_tool = True
             local_chat = [False]
             for child in ast.iter_child_nodes(node):
                 if child in node.decorator_list:
@@ -1873,7 +2292,6 @@ def _inspect_python_ast(
             return
 
         if isinstance(node, ast.While):
-            # [saw_chat, saw_dispatch, saw_break_or_return, saw_input]
             flags = [False, False, False, False]
             for child in ast.iter_child_nodes(node):
                 walk(
@@ -1912,6 +2330,52 @@ def _inspect_python_ast(
                     loop_flags[i] = loop_flags[i] or flags[i]
             return
 
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            left = node.test.left
+            if (
+                isinstance(left, ast.Name)
+                and left.id == "__name__"
+                and len(node.test.comparators) == 1
+                and isinstance(node.test.comparators[0], ast.Constant)
+                and node.test.comparators[0].value == "__main__"
+            ):
+                has_main_guard = True
+
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                tname = (
+                    tgt.id
+                    if isinstance(tgt, ast.Name)
+                    else (tgt.attr if isinstance(tgt, ast.Attribute) else "")
+                )
+                if tname in _SYSTEM_PROMPT_ASSIGN_NAMES and (
+                    (
+                        isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                        and len(node.value.value.strip()) >= 12
+                    )
+                    or isinstance(node.value, ast.JoinedStr)
+                ):
+                    has_system_prompt = True
+
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            tname = (
+                node.target.id
+                if isinstance(node.target, ast.Name)
+                else (
+                    node.target.attr if isinstance(node.target, ast.Attribute) else ""
+                )
+            )
+            if tname in _SYSTEM_PROMPT_ASSIGN_NAMES and (
+                (
+                    isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                    and len(node.value.value.strip()) >= 12
+                )
+                or isinstance(node.value, ast.JoinedStr)
+            ):
+                has_system_prompt = True
+
         if isinstance(node, (ast.Break, ast.Return)):
             if loop_flags is not None:
                 loop_flags[2] = True
@@ -1941,12 +2405,19 @@ def _inspect_python_ast(
         elif isinstance(node, ast.Call):
             chain = _attr_chain(node.func)
             last = chain[-1] if chain else ""
+            if last == "tool_runner":
+                has_anthropic_tool_runner = True
             if last in client_names:
                 if fn_name:
                     has_nested_client = True
                 else:
                     has_top_level_client = True
-            if _is_chat_call(node, has_provider=has_provider, has_models=has_models):
+            if _is_chat_call(
+                node,
+                has_provider=has_provider,
+                has_models=has_models,
+                raw_llm_hint=raw_llm_hint,
+            ):
                 has_chat_call = True
                 if fn_has_chat is not None:
                     fn_has_chat[0] = True
@@ -1960,9 +2431,12 @@ def _inspect_python_ast(
                 node, frozenset({"tools", "functions", "tool_choice", "function_call"})
             ):
                 has_tools_or_mcp = True
-            if _has_nonempty_kwarg(node, _SYSTEM_PROMPT_KEYWORDS) or last == "SystemMessage":
+            if (
+                _has_nonempty_kwarg(node, _SYSTEM_PROMPT_KEYWORDS)
+                or last == "SystemMessage"
+            ):
                 has_system_prompt = True
-            if last == "ToolMessage" or last == "call_tool":
+            if last in ("ToolMessage", "call_tool"):
                 has_tool_dispatch = True
                 if loop_flags is not None:
                     loop_flags[1] = True
@@ -1992,11 +2466,13 @@ def _inspect_python_ast(
         walk(tree)
     except RecursionError:
         return _NO_AST
-    has_server_or_chat_ui = (has_server_import and has_server_signal) or has_interactive_input
+    has_server_or_chat_ui = (
+        has_server_import and has_server_signal
+    ) or has_interactive_input
     is_cli_script = (
         has_cli_signal
         and not has_server_or_chat_ui
-        and not (has_agent_loop and has_tools_or_mcp)
+        and not (has_agent_loop and (has_tools_or_mcp or has_system_prompt))
     )
     only_factory_client = (
         has_nested_client
@@ -2006,6 +2482,13 @@ def _inspect_python_ast(
         and not has_agent_loop
         and not has_tool_dispatch
         and not has_server_or_chat_ui
+    )
+    is_mcp_server_only = (
+        (has_mcp_server_import or has_mcp_server_tool)
+        and not has_provider
+        and not has_models
+        and not has_chat_call
+        and not raw_llm_hint
     )
     return _AstSignals(
         has_chat_call=has_chat_call,
@@ -2017,11 +2500,23 @@ def _inspect_python_ast(
         has_system_prompt=has_system_prompt,
         is_cli_script=is_cli_script,
         only_factory_client=only_factory_client,
+        has_agent_class_or_fn=has_agent_class_or_fn,
+        is_mcp_server_only=is_mcp_server_only,
+        has_anthropic_tool_runner=has_anthropic_tool_runner,
+        has_voice_webhook=has_voice_webhook and has_server_import,
+        has_main_guard=has_main_guard,
+        is_mcp_server_file=has_mcp_server_import or has_mcp_server_tool,
     )
 
 
 _TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
-_BRANCHES = (ast.ExceptHandler, ast.For, ast.AsyncFor, ast.comprehension, ast.match_case)
+_BRANCHES = (
+    ast.ExceptHandler,
+    ast.For,
+    ast.AsyncFor,
+    ast.comprehension,
+    ast.match_case,
+)
 
 
 def _dotted(node: ast.AST) -> str:
@@ -2094,7 +2589,9 @@ def _missing_test(test: ast.AST, variable: str) -> bool:
 def _catches_missing(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
-    caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    caught = (
+        handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    )
     return any(_dotted(error) in _MISSING_ERRORS for error in caught)
 
 
@@ -2126,7 +2623,11 @@ class _EnvReads:
                         if isinstance(child, ast.AST):
                             self.parents[child] = node
                             self.blocks[child] = (value, at)
-            if isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "os"
+                and not node.level
+            ):
                 for alias in node.names:
                     if alias.name in ("environ", "getenv"):
                         self.from_os[alias.asname or alias.name] = alias.name
@@ -2136,7 +2637,10 @@ class _EnvReads:
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
                     self._bind(target, node.value)
-            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            elif (
+                isinstance(node, (ast.AnnAssign, ast.NamedExpr))
+                and node.value is not None
+            ):
                 self._bind(node.target, node.value)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
@@ -2309,9 +2813,14 @@ class _EnvReads:
     ) -> None:
         args = function.args
         positional = [*args.posonlyargs, *args.args]
-        defaults: list[ast.expr | None] = [None] * (len(positional) - len(args.defaults))
+        defaults: list[ast.expr | None] = [None] * (
+            len(positional) - len(args.defaults)
+        )
         defaults += args.defaults
-        for arg, default in [*zip(positional, defaults), *zip(args.kwonlyargs, args.kw_defaults)]:
+        for arg, default in [
+            *zip(positional, defaults),
+            *zip(args.kwonlyargs, args.kw_defaults),
+        ]:
             key = (function, arg.arg)
             self.bindings[key] = self.bindings.get(key, False) or (
                 default is not None and self._environ(default)
@@ -2328,7 +2837,11 @@ class _EnvReads:
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id == "dict":
-                return len(node.args) == 1 and not node.keywords and self._environ(node.args[0])
+                return (
+                    len(node.args) == 1
+                    and not node.keywords
+                    and self._environ(node.args[0])
+                )
             if isinstance(func, ast.Attribute) and func.attr == "copy":
                 return not node.args and not node.keywords and self._environ(func.value)
             return False
@@ -2376,7 +2889,9 @@ class _EnvReads:
             and func.attr in ("get", "pop")
             and self._aliased(func.value)
         ):
-            given = node.args[1:2] or [kw.value for kw in node.keywords if kw.arg == "default"]
+            given = node.args[1:2] or [
+                kw.value for kw in node.keywords if kw.arg == "default"
+            ]
             default = any(not _empty_default(value) for value in given)
             direct = _dotted(func) == "os.getenv" or (
                 isinstance(func, ast.Attribute) and _dotted(func.value) == "os.environ"
@@ -2387,7 +2902,9 @@ class _EnvReads:
             return name, is_pop_required, default, direct
         return None
 
-    def _kind(self, node: ast.AST, name: str, *, subscript: bool, default: bool) -> EnvKind:
+    def _kind(
+        self, node: ast.AST, name: str, *, subscript: bool, default: bool
+    ) -> EnvKind:
         if subscript:
             state = self._condition(node, name)
             if state == "guarded":
@@ -2406,7 +2923,11 @@ class _EnvReads:
             check, holder = parent, self.parents.get(parent)
             while isinstance(holder, ast.BoolOp) and isinstance(holder.op, ast.Or):
                 check, holder = holder, self.parents.get(holder)
-            if isinstance(holder, ast.If) and holder.test is check and _stops(holder.body):
+            if (
+                isinstance(holder, ast.If)
+                and holder.test is check
+                and _stops(holder.body)
+            ):
                 return self._when_reached(holder)
         top, above = node, parent
         while (isinstance(above, ast.BoolOp) and isinstance(above.op, ast.And)) or (
@@ -2424,7 +2945,9 @@ class _EnvReads:
             isinstance(above, (ast.If, ast.IfExp, ast.While)) and above.test is top
         ):
             return "optional"
-        if isinstance(above, ast.comprehension) and any(test is top for test in above.ifs):
+        if isinstance(above, ast.comprehension) and any(
+            test is top for test in above.ifs
+        ):
             return "optional"
         if isinstance(parent, ast.keyword) and parent.arg in _SECRET_ARGUMENTS:
             return self._when_reached(parent)
@@ -2544,11 +3067,12 @@ class _EnvReads:
                     if name is not None and any(map(_catches_missing, parent.handlers)):
                         return "guarded"
                     conditional = True
-            elif isinstance(parent, _BRANCHES):
-                if current is not getattr(parent, "iter", None) and current is not getattr(
-                    parent, "target", None
-                ):
-                    conditional = True
+            elif (
+                isinstance(parent, _BRANCHES)
+                and current is not getattr(parent, "iter", None)
+                and current is not getattr(parent, "target", None)
+            ):
+                conditional = True
             current, parent = parent, self.parents.get(parent)
         if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
             place = self.blocks.get(current)
@@ -2595,7 +3119,8 @@ def _python_env_reads(
 
 
 def _file_env_reads(
-    token_reads: dict[str, tuple[EnvKind, int]], parsed: dict[str, tuple[EnvKind, int]] | None
+    token_reads: dict[str, tuple[EnvKind, int]],
+    parsed: dict[str, tuple[EnvKind, int]] | None,
 ) -> dict[str, tuple[EnvKind, int]]:
     if parsed is None:
         return dict(token_reads)
@@ -2612,13 +3137,29 @@ def _python_facts(
     data: bytes,
     shadowed: frozenset[str],
     workflows_declared: Callable[[], bool] | None = None,
+    *,
+    collect_env: bool = True,
 ) -> _Facts:
-    """Raises for a file that has to count as unread."""
     if _has_long_line(data):
         raise _Unread()
     work = _Work(_FILE_WORK)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            all_tokens = list(_visible_tokens(data, work, fstrings=True))
+        except _OverBudget:
+            raise
+        except (
+            tokenize.TokenError,
+            IndentationError,
+            UnicodeDecodeError,
+            LookupError,
+            ValueError,
+            SyntaxError,
+        ):
+            raise _Unread()
     scan = _FileScan(shadowed, frozenset(), work)
-    if _scan_file(data, scan, read_uses=True):
+    if _scan_file(data, scan, read_uses=True, pre_tokens=all_tokens):
         raise _Unread()
     if _bare_workflows(scan.llama_roots) and not (
         workflows_declared is not None and workflows_declared()
@@ -2628,9 +3169,8 @@ def _python_facts(
         }
     own = _OwnReader(work)
     with warnings.catch_warnings():
-        # On 3.12 `tokenize` and `literal_eval` warn once per `\{`, which floods stderr.
         warnings.simplefilter("ignore")
-        own.read(_visible_tokens(data, work, fstrings=True))
+        own.read(iter(all_tokens))
     builds = sorted(
         (framework, line)
         for (framework, strength), line in scan.found.items()
@@ -2646,6 +3186,11 @@ def _python_facts(
         for (framework, strength), line in scan.found.items()
         if strength == "model"
     )
+    fw_imports = sorted(
+        (framework, line)
+        for (framework, strength), line in scan.found.items()
+        if strength == "import"
+    )
     openai_agents = min(
         (
             line
@@ -2656,6 +3201,15 @@ def _python_facts(
     )
     clients = tuple(sorted(own.clients.items(), key=lambda item: (item[1], item[0])))
     raw_llm_hint = any(marker in data for marker in _RAW_LLM_ENDPOINT_BYTES)
+    has_mock_llm = any(marker in data for marker in _MOCK_LLM_MARKERS)
+    is_viz_only = (
+        b"draw_all_possible_flows" in data
+        and not own.provider
+        and not clients
+        and not models
+        and not own.tools
+        and not raw_llm_hint
+    )
     needs_ast = (
         not builds or all(framework == "openai_agents" for framework, _ in builds)
     ) and (
@@ -2665,6 +3219,21 @@ def _python_facts(
         or bool(scan.found)
         or bool(own.tools)
         or raw_llm_hint
+        or b"FastAPI" in data
+        or b"APIRouter" in data
+        or b"Flask" in data
+        or b"retell" in data.lower()
+        or b"vapi" in data.lower()
+        or b"tool_runner" in data
+        or b"anthropic.tools" in data
+        or b"tool_use" in data
+        or b"tool_calls" in data
+        or b"tool_result" in data
+        or b"system_prompt" in data
+        or b"system_message" in data
+        or b"SYSTEM_PROMPT" in data
+        or b"__main__" in data
+        or b"Agent" in data
     )
     ast_signals = (
         _inspect_python_ast(
@@ -2672,30 +3241,71 @@ def _python_facts(
             has_provider=own.provider,
             has_models=bool(models),
             has_tools=bool(own.tools),
+            raw_llm_hint=raw_llm_hint,
         )
         if needs_ast
         else _NO_AST
     )
+    if ast_signals.has_anthropic_tool_runner and not any(
+        fw == "claude_agent_sdk" for fw, _ in builds
+    ):
+        builds.append(("claude_agent_sdk", 1))
+    if ast_signals.has_voice_webhook and not builds:
+        if b"retell" in data.lower():
+            builds.append(("retell", 1))
+        elif b"vapi" in data.lower():
+            builds.append(("vapi", 1))
+    providers: set[str] = {sdk for sdk, _ in clients}
+    for level, parts in own.imports:
+        if level == 0 and parts:
+            if parts[0] == "anthropic":
+                providers.add("anthropic")
+            elif parts[0] == "openai":
+                providers.add("openai")
+            elif parts[:2] in (("google", "genai"), ("google", "generativeai")):
+                providers.add("google_genai")
+            elif parts[0] in (
+                "mistralai",
+                "cohere",
+                "groq",
+                "litellm",
+                "together",
+                "ollama",
+            ):
+                providers.add(parts[0])
     keys = own.keys if (own.provider or models or builds) else set()
     framework_keys = any(_FRAMEWORK_KEYS.get(framework) for framework, _ in builds)
     only_openai_agents = bool(scan.found) and all(
         framework == "openai_agents" for framework, _ in scan.found
     )
-    reads = _file_env_reads(own.env, _python_env_reads(data, own.env, work))
+    reads = (
+        _file_env_reads(own.env, _python_env_reads(data, own.env, work))
+        if collect_env
+        else {}
+    )
     key_line = (
         min((line for _, line in (*builds, *clients, *models)), default=0)
         if keys or framework_keys
         else 0
     )
+    has_extra_llm_mod = any(
+        level == 0 and parts and parts[0] in _EXTRA_LLM_TOP_MODULES
+        for level, parts in own.imports
+    )
+    has_cli_agent_subproc = any(m in data for m in _CLI_AGENT_SUBPROCESS_BYTES) and (
+        b"subprocess" in data or b"create_subprocess" in data or b"shutil" in data
+    )
     return _Facts(
         builds=tuple(builds),
         models=tuple(models),
-        found_any=bool(scan.found),
+        found_any=bool(scan.found) or bool(builds),
         openai_agents=openai_agents,
         provider=own.provider,
         clients=clients,
         env=tuple(sorted(reads)),
-        env_reads=tuple((name, kind, line) for name, (kind, line) in sorted(reads.items())),
+        env_reads=tuple(
+            (name, kind, line) for name, (kind, line) in sorted(reads.items())
+        ),
         key_line=key_line,
         tools=tuple(sorted(own.tools)),
         keys=tuple(sorted(keys)),
@@ -2706,6 +3316,22 @@ def _python_facts(
         ast=ast_signals,
         raw_llm_hint=raw_llm_hint,
         only_openai_agents=only_openai_agents,
+        has_mock_llm=has_mock_llm,
+        providers=tuple(sorted(providers)),
+        is_viz_only=is_viz_only and not ast_signals.has_server_or_chat_ui,
+        is_mcp_server_file=ast_signals.is_mcp_server_file,
+        has_llm_or_agent_import=bool(
+            builds
+            or invokes
+            or models
+            or scan.found
+            or own.provider
+            or clients
+            or raw_llm_hint
+            or has_extra_llm_mod
+            or has_cli_agent_subproc
+        ),
+        fw_imports=tuple(fw_imports),
     )
 
 
@@ -2797,7 +3423,9 @@ def _template_names(data: bytes) -> set[str]:
         value = line[match.end() :].lstrip(" \t")
         follows_wrap = wraps
         # A pasted key's first line can carry trailing blanks or a note after it.
-        wraps = _ENCODED_VALUE.fullmatch(value.split(" #", 1)[0].rstrip(" \t")) is not None
+        wraps = (
+            _ENCODED_VALUE.fullmatch(value.split(" #", 1)[0].rstrip(" \t")) is not None
+        )
         quoted = value[:1] in ("'", '"', "`")
         if quoted and not _closes(value[1:], value[0]):
             open_quote = value[0]
@@ -2879,7 +3507,9 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
     direct(_PROCESS_ENV)
     if "import.meta.env" in text or "Deno.env" in text or "Bun.env" in text:
         direct(_SCRIPT_EXTRA_ENV)
-    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {"process"}
+    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {
+        "process"
+    }
     if aliases:
         direct(_alias_reads(aliases))
     counted = 0
@@ -2998,14 +3628,92 @@ def _script_implied_keys(text: str, imports: set[str]) -> tuple[set[str], int]:
     return keys, first_line
 
 
-def _script_facts(data: bytes) -> _Facts:
-    """Bounded static facts for a JS/TS file: agent framework builds, env reads, and implied keys."""
+def _script_facts(data: bytes, path: str = "file.ts") -> _Facts:
     if _has_long_line(data):
         raise _Unread()
+    ts = analyze_ts_file(data, path)
+    if ts.parsed_ok:
+        reads: dict[str, tuple[EnvKind, int]] = {}
+        for name, kind, line in ts.env_reads:
+            if (
+                _good_env_name(name)
+                and name not in _OS_ENVIRONMENT
+                and not _is_reserved_env(name)
+            ):
+                env_kind: EnvKind = (
+                    "required"
+                    if kind == "required"
+                    else ("optional" if kind == "optional" else "unclear")
+                )
+                _keep_read(reads, name, env_kind, line)
+        builds = list(ts.builds)
+        if (
+            not builds
+            and "/api/vapi/" in path.lower()
+            and ts.has_server_or_handler
+            and (
+                ts.has_chat_call
+                or ts.has_tools_or_mcp
+                or b"assistant-request" in data
+                or b"tool-calls" in data
+                or b"function-call" in data
+            )
+        ):
+            builds.append(("vapi", 1))
+        ast_sig = _AstSignals(
+            has_chat_call=ts.has_chat_call,
+            has_non_agent_api=False,
+            has_agent_loop=ts.has_agent_loop,
+            has_tools_or_mcp=ts.has_tools_or_mcp,
+            has_tool_dispatch=ts.has_tool_dispatch,
+            has_server_or_chat_ui=ts.has_server_or_handler,
+            has_system_prompt=ts.has_system_prompt,
+            is_cli_script=False,
+            only_factory_client=False,
+            has_agent_class_or_fn=ts.has_agent_class_or_fn,
+            is_mcp_server_only=ts.is_mcp_server_only,
+        )
+        key_line = ts.key_line or (builds[0][1] if builds else 0)
+        return _Facts(
+            builds=tuple(builds),
+            models=(),
+            found_any=bool(builds) or bool(ts.framework_imports),
+            openai_agents=0,
+            provider=bool(ts.provider_imports)
+            or bool(ts.clients)
+            or bool(ts.implied_keys),
+            clients=ts.clients,
+            env=tuple(sorted(reads)),
+            env_reads=tuple(
+                (name, kind, line) for name, (kind, line) in sorted(reads.items())
+            ),
+            key_line=key_line,
+            tools=(),
+            keys=ts.implied_keys,
+            imports=(),
+            invokes=ts.invokes,
+            ast=ast_sig,
+            raw_llm_hint=ts.raw_llm_hint,
+            ts_local_imports=ts.local_specifiers,
+            is_provider_adapter_only=ts.is_provider_adapter_only,
+            has_mock_llm=any(marker in data for marker in _MOCK_LLM_MARKERS),
+            providers=tuple(
+                sorted(ts.provider_imports | {sdk for sdk, _ in ts.clients})
+            ),
+            is_barrel_only=ts.is_barrel_only,
+            is_browser_client_only=ts.is_browser_client_only,
+            is_react_hook_only=ts.is_react_hook_only,
+            is_mcp_server_file=ts.is_mcp_server_file,
+            has_llm_or_agent_import=ts.has_llm_or_agent_import
+            or (
+                any(m in data for m in _CLI_AGENT_SUBPROCESS_BYTES)
+                and (b"child_process" in data or b"spawn" in data)
+            ),
+        )
     text = data.decode("utf-8", errors="ignore")
     imports = _script_imports(text)
     reads = _script_reads(data)
-    builds: list[tuple[str, int]] = []
+    builds = []
     for fw_name, pkgs, builder_re in _JS_AGENT_RULES:
         if any(imp == p or imp.startswith(p + "/") for imp in imports for p in pkgs):
             m = builder_re.search(text)
@@ -3056,7 +3764,9 @@ def _is_project_pyproject(data: bytes) -> bool:
     if any(isinstance(document.get(key), dict) for key in _PYPROJECT_PROJECT_KEYS):
         return True
     tool = document.get("tool")
-    return isinstance(tool, dict) and any(key in _PYPROJECT_PROJECT_TOOLS for key in tool)
+    return isinstance(tool, dict) and any(
+        key in _PYPROJECT_PROJECT_TOOLS for key in tool
+    )
 
 
 class _Projects:
@@ -3064,7 +3774,10 @@ class _Projects:
     folder. ``charge`` counts each entry before it is kept."""
 
     def __init__(
-        self, top: str, names: tuple[str, ...], charge: Callable[[int], None] | None = None
+        self,
+        top: str,
+        names: tuple[str, ...],
+        charge: Callable[[int], None] | None = None,
     ) -> None:
         self._top = top
         self._names = names
@@ -3163,17 +3876,45 @@ def _sign(
     *,
     shadowed_openai: bool = False,
     imported: bool = False,
+    allow_scripts_fallback: bool = False,
 ) -> Sign | None:
+    if (
+        facts.has_mock_llm
+        or facts.is_provider_adapter_only
+        or facts.is_barrel_only
+        or facts.is_browser_client_only
+        or facts.is_react_hook_only
+        or facts.is_viz_only
+        or facts.ast.is_mcp_server_only
+    ):
+        return None
     if _is_never_agent_path(path):
+        if allow_scripts_fallback:
+            parts = [p.lower() for p in path.split("/")[:-1]]
+            if "scripts" in parts and _effective_builds(
+                facts, shadowed_openai=shadowed_openai
+            ):
+                return "framework"
         return None
     if _effective_builds(facts, shadowed_openai=shadowed_openai):
         return "framework"
     if path in graph_files:
         return "graph"
     ast_sig = facts.ast
-    if ast_sig.has_non_agent_api and not ast_sig.has_chat_call:
+    if ast_sig.has_non_agent_api and not ast_sig.has_chat_call and not facts.models:
         return None
-    if ast_sig.is_cli_script and not imported:
+    if (
+        ast_sig.is_cli_script
+        and not imported
+        and not (
+            ast_sig.has_chat_call
+            and (
+                ast_sig.has_agent_loop
+                or ast_sig.has_tools_or_mcp
+                or ast_sig.has_system_prompt
+            )
+        )
+    ):
         return None
     is_one_shot_chat = (
         not facts.models
@@ -3184,32 +3925,108 @@ def _sign(
             or ast_sig.has_agent_loop
             or ast_sig.has_tool_dispatch
             or ast_sig.has_server_or_chat_ui
+            or ast_sig.has_agent_class_or_fn
         )
     )
-    named_agent_py = posixpath.basename(path) == "agent.py" and not (
+    base_name = posixpath.basename(path).lower()
+    named_agent_file = base_name in (
+        "agent.py",
+        "agent.ts",
+        "agent.tsx",
+        "agent.js",
+    ) and not (
         any(part.lower() in _DATA_MODEL_FOLDERS for part in path.split("/")[:-1])
         and not ast_sig.has_chat_call
     )
-    if not named_agent_py and (
+    if not named_agent_file and (
         is_one_shot_chat or (not facts.models and ast_sig.only_factory_client)
     ):
         return None
-    if (
-        not facts.models
-        and ast_sig.has_chat_call
-        and ast_sig.has_tools_or_mcp
-        and (ast_sig.has_agent_loop or ast_sig.has_tool_dispatch)
-    ):
-        return "custom_agent"
-    if named_agent_py and (
+    if not facts.models and ast_sig.has_chat_call:
+        has_sdk_or_prov = facts.provider or bool(facts.clients)
+        if has_sdk_or_prov and (
+            (
+                ast_sig.has_tools_or_mcp
+                and (
+                    ast_sig.has_agent_loop
+                    or ast_sig.has_tool_dispatch
+                    or ast_sig.has_system_prompt
+                    or ast_sig.has_server_or_chat_ui
+                )
+            )
+            or ast_sig.has_agent_loop
+            or (ast_sig.has_server_or_chat_ui and ast_sig.has_system_prompt)
+            or (
+                ast_sig.has_agent_class_or_fn
+                and (
+                    ast_sig.has_tools_or_mcp
+                    or ast_sig.has_tool_dispatch
+                    or ast_sig.has_system_prompt
+                )
+            )
+        ):
+            return "custom_agent"
+        if (
+            not has_sdk_or_prov
+            and facts.raw_llm_hint
+            and ast_sig.has_system_prompt
+            and (
+                ast_sig.has_agent_loop
+                or ast_sig.has_tool_dispatch
+                or ast_sig.has_tools_or_mcp
+                or ast_sig.has_server_or_chat_ui
+                or ast_sig.has_agent_class_or_fn
+            )
+        ):
+            return "custom_agent"
+        if (
+            not has_sdk_or_prov
+            and not facts.raw_llm_hint
+            and (
+                (
+                    ast_sig.has_tools_or_mcp
+                    and (
+                        ast_sig.has_agent_loop
+                        or ast_sig.has_tool_dispatch
+                        or ast_sig.has_system_prompt
+                    )
+                )
+                or (
+                    ast_sig.has_agent_loop
+                    and (ast_sig.has_system_prompt or ast_sig.has_agent_class_or_fn)
+                )
+                or (
+                    ast_sig.has_agent_class_or_fn
+                    and (
+                        ast_sig.has_tools_or_mcp
+                        or ast_sig.has_tool_dispatch
+                        or ast_sig.has_system_prompt
+                    )
+                )
+            )
+        ):
+            return "custom_agent"
+    if named_agent_file and (
         facts.provider
+        or facts.raw_llm_hint
+        or ast_sig.has_agent_loop
+        or (ast_sig.has_tools_or_mcp and ast_sig.has_system_prompt)
         or (facts.found_any and not (facts.only_openai_agents and shadowed_openai))
     ):
         return "agent_py"
-    if facts.models:
+    if facts.models and not _is_helper_path(path):
         return "model"
-    if facts.clients:
-        return "client"
+    if (
+        facts.clients
+        and not _is_helper_path(path)
+        and (
+            ast_sig.has_agent_loop
+            or ast_sig.has_tool_dispatch
+            or (ast_sig.has_tools_or_mcp and ast_sig.has_system_prompt)
+            or (ast_sig.has_server_or_chat_ui and ast_sig.has_system_prompt)
+        )
+    ):
+        return "custom_agent"
     return None
 
 
@@ -3230,7 +4047,9 @@ def _evidence(
         builds = _effective_builds(facts, shadowed_openai=shadowed_openai)
         found += [(f"builds {name}", entry, line) for name, line in builds]
     if not found and absorbed_builds:
-        found += [(f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]]
+        found += [
+            (f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]
+        ]
     if graph is not None:
         found.append(("graph", graph, 0))
     if custom_agent and facts is not None:
@@ -3337,7 +4156,9 @@ def _source_files(
             new = directories
             if not first_pass:
                 new = [name for name in directories if _is_side_part(name)]
-            charge(sum(2 * _SLOT + _text(os.path.join(directory, name)) for name in new))
+            charge(
+                sum(2 * _SLOT + _text(os.path.join(directory, name)) for name in new)
+            )
         folder = "/".join(relative)
         for name in files:
             if side is None or _read_with_side_files(_join(folder, name)) is side:
@@ -3375,7 +4196,9 @@ class _ShadowedNames:
         else:
             project = self._projects.nearest(folder) or ""
         if project not in self._by_project:
-            names = _own_modules(Path(self._top, project) if project else Path(self._top), set())
+            names = _own_modules(
+                Path(self._top, project) if project else Path(self._top), set()
+            )
             if self._charge is not None:
                 self._charge(_ENTRY + _block(_SET) + _held_names(names))
             self._by_project[project] = names
@@ -3392,11 +4215,13 @@ class _Walk:
         deadline: float,
         clock: Callable[[], float],
         hazards: dict[str, Hazard] | None = None,
+        collect_env: bool = True,
     ) -> None:
         self.source = Path(source)
         self.top = os.fspath(source)
         self.deadline = deadline
         self.clock = clock
+        self.collect_env = collect_env
         self.hazards: dict[str, Hazard] = {} if hazards is None else hazards
         self.facts: dict[str, _Facts] = {}
         self.graphs: dict[str, str] = {}
@@ -3434,12 +4259,52 @@ class _Walk:
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
         self._owned_by: dict[str, _Owned] = {}
+        self._tsconfig_cache: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {}
+        self._library_only_cache: str | None = None
+        self._structural_neg_reason = ""
+        self._suggested_subfolders: tuple[str, ...] = ()
+        self._is_lib_like: bool | None = None
+        self.root_agent_yamls: list[str] = []
+
+    def _has_non_side_strong_facts(self) -> bool:
+        for path, facts in self.facts.items():
+            if _is_side_path(path) or _is_never_agent_path(path):
+                continue
+            if (
+                facts.has_mock_llm
+                or facts.is_provider_adapter_only
+                or facts.is_barrel_only
+                or facts.is_browser_client_only
+                or facts.is_react_hook_only
+                or facts.is_viz_only
+                or facts.ast.is_mcp_server_only
+            ):
+                continue
+            if _is_helper_path(path):
+                continue
+            entry_dir = posixpath.dirname(path)
+            if self._is_py_sdk_self_folder(entry_dir):
+                continue
+            if path.endswith(_SCRIPT_SUFFIXES) and self._is_js_sdk_self_folder(
+                entry_dir
+            ):
+                continue
+            if facts.builds or path in self.graphs:
+                return True
+            ast_sig = facts.ast
+            if ast_sig.has_chat_call and (
+                ast_sig.has_agent_loop
+                or ast_sig.has_tool_dispatch
+                or (ast_sig.has_tools_or_mcp and ast_sig.has_system_prompt)
+            ):
+                return True
+        return bool(self.root_agent_yamls)
 
     def run(self) -> None:
-        # The customer's own code first, then side folders, so tests and examples can't use
-        # up the caps before the agent is reached.
         try:
             for side in (False, True):
+                if side and self._has_non_side_strong_facts():
+                    break
                 for directory, folder, name in _source_files(
                     self.top, self.top, side=side, charge=self.reader.charge
                 ):
@@ -3450,17 +4315,21 @@ class _Walk:
                     if self.stopped:
                         return
         except _CapReached:
-            # A charge made outside one file's read: a folder's listing or a prompt path.
             self.stopped = "limit"
 
     def _take(self, directory: str, folder: str, name: str) -> None:
         path = _join(folder, name)
         full = os.path.join(directory, name)
         outside_side = not _is_side_path(path)
-        if (name.endswith(_SOURCE_SUFFIXES) or name == "root_agent.yaml") and outside_side:
+        if (
+            name.endswith(_SOURCE_SUFFIXES) or name == "root_agent.yaml"
+        ) and outside_side:
             self.source_outside_side = True
         if (_is_written_script(path) or name == "root_agent.yaml") and outside_side:
             self.script_outside_side = True
+        if name == "root_agent.yaml" and not os.path.islink(full):
+            self.root_agent_yamls.append(path)
+            return
         if (
             "prompt" in path.lower()
             and len(self.prompt_paths) < _MAX_PROMPT_PATHS
@@ -3479,9 +4348,6 @@ class _Walk:
             or name in _TEMPLATES
         ):
             return
-        # Every read of one file sits in this one `try`: a file the tokenizer, the JSON
-        # reader or the decoder rejects is that file's problem, never the walk's. What is kept
-        # is charged first, so at a cap the walk stops with none of the file kept.
         try:
             data = self.reader.read(full)
             if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
@@ -3493,26 +4359,44 @@ class _Walk:
                         data,
                         self.shadowed.for_folder(folder),
                         lambda: self._declares_llama_index(folder),
+                        collect_env=self.collect_env,
                     ),
                 )
             elif is_script:
-                facts = _script_facts(data)
-                if self._is_js_sdk_self_folder(folder):
+                facts = _script_facts(data, path)
+                if self._is_js_sdk_self_project(""):
                     facts = _Facts(
                         builds=(),
-                        models=facts.models,
+                        models=(),
                         found_any=False,
                         openai_agents=0,
-                        provider=facts.provider,
-                        clients=facts.clients,
+                        provider=False,
+                        clients=(),
                         env=facts.env,
                         env_reads=facts.env_reads,
                         key_line=facts.key_line,
                         tools=facts.tools,
                         keys=facts.keys,
                         imports=facts.imports,
+                        ts_local_imports=facts.ts_local_imports,
+                        is_provider_adapter_only=True,
+                        is_barrel_only=facts.is_barrel_only,
+                        is_browser_client_only=facts.is_browser_client_only,
+                        is_react_hook_only=facts.is_react_hook_only,
+                        is_mcp_server_file=facts.is_mcp_server_file,
+                        has_llm_or_agent_import=facts.has_llm_or_agent_import,
                     )
-                if facts.builds or facts.env or facts.keys or path in self.graphs:
+                if (
+                    facts.builds
+                    or facts.env
+                    or facts.keys
+                    or facts.ts_local_imports
+                    or facts.provider
+                    or facts.ast.has_chat_call
+                    or facts.ast.has_server_or_chat_ui
+                    or facts.has_llm_or_agent_import
+                    or path in self.graphs
+                ):
                     self._keep_facts(path, facts)
             elif name == _LANGGRAPH:
                 self._keep_graphs(path, self._graph_targets(folder, data))
@@ -3544,8 +4428,7 @@ class _Walk:
             self._llama_index_declared[project] = declared
         return declared
 
-    def _is_py_sdk_self_folder(self, folder: str) -> bool:
-        proj = self.projects.nearest(folder) or ""
+    def _is_py_sdk_self_project(self, proj: str) -> bool:
         cached = self._py_sdk_self_packages.get(proj)
         if cached is not None:
             return cached
@@ -3570,17 +4453,24 @@ class _Walk:
                         if isinstance(doc, dict)
                         else None
                     )
-                    name = poetry.get("name") if isinstance(poetry, dict) else None
+                    if isinstance(poetry, dict):
+                        name = poetry.get("name")
                 if isinstance(name, str):
                     norm = re.sub(r"[-_.]+", "-", name.strip()).lower()
-                    is_self = norm in _PY_SDK_SELF_PACKAGES
+                    if norm in _PY_SDK_SELF_PACKAGES:
+                        is_self = True
             except (OSError, ValueError, UnicodeDecodeError):
                 pass
         self._py_sdk_self_packages[proj] = is_self
         return is_self
 
-    def _is_js_sdk_self_folder(self, folder: str) -> bool:
-        proj = self.script_projects.nearest(folder) or ""
+    def _is_py_sdk_self_folder(self, folder: str) -> bool:
+        proj = self.projects.nearest(folder) or ""
+        return self._is_py_sdk_self_project(proj) or (
+            bool(proj) and self._is_py_sdk_self_project("")
+        )
+
+    def _is_js_sdk_self_project(self, proj: str) -> bool:
         cached = self._sdk_self_packages.get(proj)
         if cached is not None:
             return cached
@@ -3592,14 +4482,106 @@ class _Walk:
         )
         if os.path.isfile(pkg) and not os.path.islink(pkg):
             try:
-                doc = json.loads(_read_file(pkg, 65_536).decode("utf-8"))
+                doc = json.loads(_read_file(pkg, 512_000).decode("utf-8"))
                 if isinstance(doc, dict):
                     pkg_name = str(doc.get("name") or "").strip().lower()
-                    is_self = pkg_name in _JS_SDK_SELF_PACKAGES
+                    deps = (
+                        doc.get("dependencies")
+                        if isinstance(doc.get("dependencies"), dict)
+                        else {}
+                    )
+                    peer = (
+                        doc.get("peerDependencies")
+                        if isinstance(doc.get("peerDependencies"), dict)
+                        else {}
+                    )
+                    scripts = (
+                        doc.get("scripts")
+                        if isinstance(doc.get("scripts"), dict)
+                        else {}
+                    )
+                    dev_cmd = str(scripts.get("dev") or "").lower()
+                    is_lib_bundler_dev = bool(
+                        dev_cmd
+                        and any(
+                            b in dev_cmd
+                            for b in (
+                                "tsup",
+                                "tsc ",
+                                "tsc\t",
+                                "rollup",
+                                "unbuild",
+                                "esbuild",
+                                "pkgroll",
+                            )
+                        )
+                        and not any(
+                            srv in dev_cmd
+                            for srv in (
+                                "next ",
+                                "vite",
+                                "mastra",
+                                "tsx ",
+                                "node ",
+                                "bun ",
+                                "wrangler",
+                                "turbo",
+                            )
+                        )
+                    )
+                    has_app_scripts = (
+                        "start" in scripts
+                        or "serve" in scripts
+                        or ("dev" in scripts and not is_lib_bundler_dev)
+                    )
+                    main_val = doc.get("main")
+                    has_dist_main = isinstance(main_val, str) and main_val.lstrip(
+                        "./"
+                    ).startswith(("dist/", "build/", "lib/"))
+                    is_published_lib = bool(
+                        not doc.get("private")
+                        and (
+                            doc.get("exports")
+                            or doc.get("types")
+                            or doc.get("typings")
+                            or has_dist_main
+                        )
+                    )
+                    dep_keys = {str(k).lower() for k in deps}
+                    peer_keys = {str(k).lower() for k in peer}
+                    is_self = bool(
+                        pkg_name in _JS_SDK_SELF_PACKAGES
+                        or pkg_name.startswith("@ai-sdk/")
+                        or (
+                            is_published_lib
+                            and (
+                                "@ai-sdk/provider" in dep_keys
+                                or "@ai-sdk/provider" in peer_keys
+                            )
+                        )
+                        or (
+                            is_published_lib
+                            and not doc.get("bin")
+                            and not has_app_scripts
+                            and bool(peer_keys & _JS_PEER_AGENT_FRAMEWORKS)
+                        )
+                        or (
+                            is_published_lib
+                            and not doc.get("bin")
+                            and not has_app_scripts
+                            and not (dep_keys & _JS_APP_FRAMEWORK_DEPS)
+                        )
+                    )
             except (OSError, ValueError, UnicodeDecodeError):
                 pass
         self._sdk_self_packages[proj] = is_self
         return is_self
+
+    def _is_js_sdk_self_folder(self, folder: str) -> bool:
+        proj = self.script_projects.nearest(folder) or ""
+        return self._is_js_sdk_self_project(proj) or (
+            bool(proj) and self._is_js_sdk_self_project("")
+        )
 
     def _keep_facts(self, path: str, facts: _Facts) -> None:
         joined = _joined(path, facts)
@@ -3645,12 +4627,16 @@ class _Walk:
         except _CapReached:
             self.stopped = "limit"
         except (*_FILE_ERRORS, ImportError) as error:
-            logger.info("agent walk: package-dir not read, error=%s", type(error).__name__)
+            logger.info(
+                "agent walk: package-dir not read, error=%s", type(error).__name__
+            )
 
     def _keep_template(self, folder: str, name: str, names: set[str]) -> None:
         size = _held_names(names)
         if folder not in self.templates:
-            size += 2 * _ENTRY + _text(folder) + _block(_SET) + _text(_join(folder, name))
+            size += (
+                2 * _ENTRY + _text(folder) + _block(_SET) + _text(_join(folder, name))
+            )
         self.reader.charge(size)
         self.templates.setdefault(folder, set()).update(names)
         self.template_files.setdefault(folder, _join(folder, name))
@@ -3683,7 +4669,11 @@ class _Walk:
         roots: list[tuple[tuple[str, ...], str]] = []
         current = self.projects.nearest(folder)
         while current:
-            roots += [*self._mapped_roots(current), ((), current), ((), _join(current, "src"))]
+            roots += [
+                *self._mapped_roots(current),
+                ((), current),
+                ((), _join(current, "src")),
+            ]
             current = self.projects.nearest(posixpath.dirname(current))
         roots += [*self._mapped_roots(""), ((), ""), ((), "src")]
         if folder and ((), folder) not in roots:
@@ -3703,13 +4693,23 @@ class _Walk:
                 return self._keys[path]
         return None
 
+    def _tsconfig_for(self, project: str) -> tuple[str, dict[str, tuple[str, ...]]]:
+        cached = self._tsconfig_cache.get(project)
+        if cached is None:
+            proj_dir = Path(self.top, project) if project else Path(self.top)
+            cached = load_tsconfig_paths(proj_dir)
+            if not cached[1] and project:
+                cached = load_tsconfig_paths(Path(self.top))
+            self._tsconfig_cache[project] = cached
+        return cached
+
     def _imported(self, path: str) -> tuple[str, ...]:
-        """The read files ``path`` imports. An import that matches none is ignored."""
         if path not in self._edges:
             folder = posixpath.dirname(path)
             found: dict[str, None] = {}
             roots: list[tuple[tuple[str, ...], str]] | None = None
-            for level, parts in self.facts[path].imports:
+            facts = self.facts[path]
+            for level, parts in facts.imports:
                 target = None
                 if level == 0:
                     if parts:
@@ -3731,7 +4731,21 @@ class _Walk:
                         target = self._module_file(base, parts)
                 if target is not None and target != path:
                     found[target] = None
-            for graph_id in self.facts[path].graph_refs:
+            if facts.ts_local_imports:
+                proj = self._project_of(path)
+                base_url, paths_map = self._tsconfig_for(proj)
+                for spec in facts.ts_local_imports:
+                    target = resolve_ts_import(
+                        path,
+                        spec,
+                        self.facts,
+                        project_rel=proj,
+                        base_url=base_url,
+                        paths_map=paths_map,
+                    )
+                    if target is not None and target != path:
+                        found[self._keys.get(target, target)] = None
+            for graph_id in facts.graph_refs:
                 target = self._graph_named(path, graph_id)
                 if target is not None and target != path and target in self.facts:
                     found[self._keys[target]] = None
@@ -3779,15 +4793,13 @@ class _Walk:
             return True
         if signs[importer] == "graph":
             return True
-        if (
+        return bool(
             coordinators
             and importer in coordinators
             and not _is_side_path(imported)
             and (project_of or self._project_of)(importer)
             == (project_of or self._project_of)(imported)
-        ):
-            return True
-        return False
+        )
 
     def _absorbed_builds(
         self, entry: str, edges: dict[str, list[str]]
@@ -3820,6 +4832,493 @@ class _Walk:
             frontier = next_frontier
         return tuple(builds)
 
+    def _is_library_like_manifest(self) -> bool:
+        if self._is_lib_like is not None:
+            return self._is_lib_like
+        lib_like = False
+        root_py = os.path.join(self.top, _PYPROJECT)
+        if (
+            sys.version_info >= (3, 11)
+            and os.path.isfile(root_py)
+            and not os.path.islink(root_py)
+        ):
+            try:
+                doc = tomllib.loads(
+                    _read_file(root_py, 65_536).decode("utf-8-sig", errors="ignore")
+                )
+                if isinstance(doc, dict):
+                    if isinstance(doc.get("build-system"), dict):
+                        proj = (
+                            doc.get("project")
+                            if isinstance(doc.get("project"), dict)
+                            else {}
+                        )
+                        pname = (
+                            str(proj.get("name") or "")
+                            .strip()
+                            .lower()
+                            .replace("-", "_")
+                        )
+                        has_pkg_dir = bool(
+                            pname
+                            and (
+                                os.path.isdir(os.path.join(self.top, pname))
+                                or os.path.isdir(os.path.join(self.top, "src", pname))
+                            )
+                        )
+                        classifiers = (
+                            proj.get("classifiers")
+                            if isinstance(proj.get("classifiers"), list)
+                            else []
+                        )
+                        has_lib_clf = any(
+                            "Software Development :: Libraries" in str(c)
+                            for c in classifiers
+                        )
+                        deps = (
+                            proj.get("dependencies")
+                            if isinstance(proj.get("dependencies"), list)
+                            else []
+                        )
+                        dep_str = " ".join(str(d).lower() for d in deps)
+                        opt_deps = (
+                            proj.get("optional-dependencies")
+                            if isinstance(proj.get("optional-dependencies"), dict)
+                            else {}
+                        )
+                        opt_str = " ".join(
+                            str(d).lower()
+                            for vals in opt_deps.values()
+                            if isinstance(vals, list)
+                            for d in vals
+                        )
+                        fw_toks = (
+                            "langgraph",
+                            "langchain",
+                            "crewai",
+                            "autogen",
+                            "pyautogen",
+                            "pydantic-ai",
+                            "google-adk",
+                            "livekit",
+                            "pipecat",
+                            "openai-agents",
+                            "claude-agent-sdk",
+                            "llama-index",
+                        )
+                        has_opt_only_fw = any(
+                            tok in opt_str for tok in fw_toks
+                        ) and not any(tok in dep_str for tok in fw_toks)
+                        if has_pkg_dir and (
+                            not proj.get("scripts") or has_lib_clf or has_opt_only_fw
+                        ):
+                            lib_like = True
+                    uv_ws = (doc.get("tool") or {}).get("uv", {}).get("workspace")
+                    if (
+                        not lib_like
+                        and isinstance(uv_ws, dict)
+                        and os.path.isdir(os.path.join(self.top, "packages"))
+                    ):
+                        pkg_dir = os.path.join(self.top, "packages")
+                        sub_libs = 0
+                        sub_with_scripts = 0
+                        try:
+                            for entry in os.scandir(pkg_dir):
+                                sub_py = os.path.join(entry.path, _PYPROJECT)
+                                if (
+                                    entry.is_dir()
+                                    and not entry.is_symlink()
+                                    and os.path.isfile(sub_py)
+                                ):
+                                    sub_doc = tomllib.loads(
+                                        _read_file(sub_py, 32_768).decode(
+                                            "utf-8-sig", errors="ignore"
+                                        )
+                                    )
+                                    if isinstance(sub_doc, dict) and isinstance(
+                                        sub_doc.get("build-system"), dict
+                                    ):
+                                        sub_libs += 1
+                                        sub_proj = (
+                                            sub_doc.get("project")
+                                            if isinstance(sub_doc.get("project"), dict)
+                                            else {}
+                                        )
+                                        if sub_proj.get("scripts"):
+                                            sub_with_scripts += 1
+                        except (OSError, ValueError):
+                            pass
+                        if (
+                            sub_libs >= 2
+                            and sub_with_scripts == 0
+                            and not os.path.isdir(os.path.join(self.top, "apps"))
+                        ):
+                            lib_like = True
+            except (OSError, ValueError):
+                pass
+        root_pkg = os.path.join(self.top, _PACKAGE_FILE)
+        if not lib_like and os.path.isfile(root_pkg) and not os.path.islink(root_pkg):
+            try:
+                doc = json.loads(
+                    _read_file(root_pkg, 512_000).decode("utf-8", errors="ignore")
+                )
+                if (
+                    isinstance(doc, dict)
+                    and not doc.get("private")
+                    and (doc.get("exports") or doc.get("types") or doc.get("typings"))
+                ):
+                    scripts = (
+                        doc.get("scripts")
+                        if isinstance(doc.get("scripts"), dict)
+                        else {}
+                    )
+                    if (
+                        not doc.get("bin")
+                        and "start" not in scripts
+                        and "serve" not in scripts
+                    ):
+                        lib_like = True
+            except (OSError, ValueError):
+                pass
+        self._is_lib_like = lib_like
+        return lib_like
+
+    def _structural_side_only_check(self, side_entries: list[str]) -> str:
+        if self._library_only_cache is not None:
+            return self._library_only_cache
+        has_docs_site = False
+        is_py_lib = False
+        is_js_pub_lib = False
+        has_core_fw_dep = False
+        has_cli_scripts = False
+        has_polyglot_sdk = False
+        fw_tokens = (
+            "langgraph",
+            "langchain",
+            "crewai",
+            "autogen",
+            "pyautogen",
+            "pydantic-ai",
+            "google-adk",
+            "livekit",
+            "pipecat",
+            "openai-agents",
+            "claude-agent-sdk",
+            "llama-index",
+            "agno",
+            "strands",
+            "smolagents",
+            "@mastra",
+            "@langchain",
+            "@livekit",
+            "@openai/agents",
+            "@anthropic-ai/claude-agent-sdk",
+            "llamaindex",
+        )
+        root_py = os.path.join(self.top, _PYPROJECT)
+        root_pkg = os.path.join(self.top, _PACKAGE_FILE)
+        if (
+            any(
+                os.path.isfile(os.path.join(self.top, f"docusaurus.config.{ext}"))
+                for ext in ("js", "ts", "mjs", "cjs")
+            )
+            or (
+                os.path.isfile(os.path.join(self.top, "mkdocs.yml"))
+                and not os.path.isfile(root_py)
+                and not os.path.isfile(root_pkg)
+            )
+        ) and not os.path.isfile(os.path.join(self.top, _LANGGRAPH)):
+            has_docs_site = True
+        if (
+            sys.version_info >= (3, 11)
+            and os.path.isfile(root_py)
+            and not os.path.islink(root_py)
+        ):
+            try:
+                doc = tomllib.loads(
+                    _read_file(root_py, 65_536).decode("utf-8-sig", errors="ignore")
+                )
+                if isinstance(doc, dict):
+                    proj = (
+                        doc.get("project")
+                        if isinstance(doc.get("project"), dict)
+                        else {}
+                    )
+                    if isinstance(doc.get("build-system"), dict):
+                        is_py_lib = True
+                    if proj.get("scripts"):
+                        has_cli_scripts = True
+                    deps = (
+                        proj.get("dependencies")
+                        if isinstance(proj.get("dependencies"), list)
+                        else []
+                    )
+                    dep_str = " ".join(str(d).lower() for d in deps)
+                    if any(tok in dep_str for tok in fw_tokens):
+                        has_core_fw_dep = True
+            except (OSError, ValueError):
+                pass
+        if os.path.isfile(root_pkg) and not os.path.islink(root_pkg):
+            try:
+                doc = json.loads(
+                    _read_file(root_pkg, 512_000).decode("utf-8", errors="ignore")
+                )
+                if isinstance(doc, dict):
+                    deps_block = (
+                        doc.get("dependencies")
+                        if isinstance(doc.get("dependencies"), dict)
+                        else {}
+                    )
+                    dev_block = (
+                        doc.get("devDependencies")
+                        if isinstance(doc.get("devDependencies"), dict)
+                        else {}
+                    )
+                    all_js_deps = {str(k).lower() for k in deps_block} | {
+                        str(k).lower() for k in dev_block
+                    }
+                    if all_js_deps & _DOCS_SITE_DEPS:
+                        has_docs_site = True
+                    scripts_block = (
+                        doc.get("scripts")
+                        if isinstance(doc.get("scripts"), dict)
+                        else {}
+                    )
+                    is_pub_js_lib = bool(
+                        not doc.get("private")
+                        and (
+                            doc.get("exports") or doc.get("types") or doc.get("typings")
+                        )
+                        and not any(
+                            k in scripts_block for k in ("start", "serve", "dev")
+                        )
+                    )
+                    if self._is_js_sdk_self_project("") or is_pub_js_lib:
+                        is_js_pub_lib = True
+                    if doc.get("bin"):
+                        has_cli_scripts = True
+                    dep_str = " ".join(str(k).lower() for k in deps_block)
+                    if any(tok in dep_str for tok in fw_tokens) or "ai" in deps_block:
+                        has_core_fw_dep = True
+            except (OSError, ValueError):
+                pass
+        if (
+            os.path.isdir(os.path.join(self.top, "libraries"))
+            and (
+                os.path.isfile(
+                    os.path.join(self.top, "libraries", "python", _PYPROJECT)
+                )
+                or os.path.isfile(
+                    os.path.join(self.top, "libraries", "typescript", _PACKAGE_FILE)
+                )
+            )
+            and not has_core_fw_dep
+        ):
+            has_polyglot_sdk = True
+        if (
+            not has_polyglot_sdk
+            and os.path.isfile(os.path.join(self.top, "python", _PYPROJECT))
+            and os.path.isfile(os.path.join(self.top, "typescript", _PACKAGE_FILE))
+            and not has_core_fw_dep
+        ):
+            has_polyglot_sdk = True
+        if (
+            not has_polyglot_sdk
+            and is_py_lib
+            and os.path.isfile(root_pkg)
+            and os.path.isdir(os.path.join(self.top, "packages"))
+            and not os.path.isdir(os.path.join(self.top, "apps"))
+            and not has_core_fw_dep
+        ):
+            pkg_root = os.path.join(self.top, "packages")
+            js_sub_libs = 0
+            try:
+                for ent in os.scandir(pkg_root):
+                    if (
+                        ent.is_dir()
+                        and not ent.is_symlink()
+                        and self._is_js_sdk_self_project(f"packages/{ent.name}")
+                    ):
+                        js_sub_libs += 1
+            except OSError:
+                pass
+            if js_sub_libs >= 2:
+                has_polyglot_sdk = True
+        side_fws: set[str] = set()
+        for entry in side_entries:
+            ef = self.facts.get(entry)
+            if ef is not None:
+                for fw, _ in ef.builds:
+                    side_fws.add(fw)
+        multi_fw_examples = len(side_fws) >= 2
+        if has_docs_site:
+            reason = "docs_or_collection_root"
+        elif (
+            has_polyglot_sdk
+            or (is_js_pub_lib and not has_core_fw_dep)
+            or (
+                is_py_lib
+                and not has_core_fw_dep
+                and not has_cli_scripts
+                and multi_fw_examples
+            )
+        ):
+            reason = "published_library_sdk"
+        else:
+            reason = ""
+        self._library_only_cache = reason
+        return reason
+
+    def _is_pure_mcp_server_repo(self) -> bool:
+        has_mcp_srv = False
+        for path, facts in self.facts.items():
+            if _is_side_path(path) or _is_never_agent_path(path):
+                continue
+            if facts.is_mcp_server_file:
+                has_mcp_srv = True
+            if (
+                (
+                    facts.has_llm_or_agent_import
+                    or facts.builds
+                    or facts.models
+                    or facts.provider
+                    or facts.clients
+                    or facts.ast.has_chat_call
+                    or facts.ast.has_agent_loop
+                )
+                and not facts.has_mock_llm
+                and not facts.ast.is_mcp_server_only
+            ):
+                return False
+        return has_mcp_srv
+
+    def _check_collection_root(
+        self, agents: list[_Agent]
+    ) -> tuple[bool, tuple[str, ...]]:
+        if not agents or os.path.isfile(os.path.join(self.top, _LANGGRAPH)):
+            return False, ()
+        root_app_dirs = {
+            "src",
+            "app",
+            "backend",
+            "server",
+            "lib",
+            "api",
+            "agent",
+            "agents",
+        }
+        for a in agents:
+            if a.side:
+                continue
+            parts = a.entry.split("/")
+            if len(parts) == 1 or parts[0].lower() in root_app_dirs:
+                return False, ()
+        root_pkg = os.path.join(self.top, _PACKAGE_FILE)
+        if os.path.isfile(root_pkg) and not os.path.islink(root_pkg):
+            try:
+                doc = json.loads(
+                    _read_file(root_pkg, 65_536).decode("utf-8", errors="ignore")
+                )
+                if isinstance(doc, dict):
+                    deps = {str(k).lower() for k in (doc.get("dependencies") or {})}
+                    if deps & {
+                        "next",
+                        "@mastra/core",
+                        "@livekit/agents",
+                        "express",
+                        "fastify",
+                        "hono",
+                    }:
+                        return False, ()
+            except (OSError, ValueError):
+                pass
+        root_py = os.path.join(self.top, _PYPROJECT)
+        if (
+            sys.version_info >= (3, 11)
+            and os.path.isfile(root_py)
+            and not os.path.islink(root_py)
+        ):
+            try:
+                doc = tomllib.loads(
+                    _read_file(root_py, 65_536).decode("utf-8-sig", errors="ignore")
+                )
+                proj = doc.get("project") if isinstance(doc, dict) else None
+                if isinstance(proj, dict) and proj.get("name"):
+                    return False, ()
+            except (OSError, ValueError):
+                pass
+        top_dirs: dict[str, set[str]] = {}
+        for a in agents:
+            if a.side:
+                continue
+            top_dir = a.entry.split("/", 1)[0]
+            facts = self.facts.get(a.entry)
+            fws = {fw for fw, _ in (facts.builds if facts else ())} | {
+                fw for fw, _, _ in a.absorbed_builds
+            }
+            if fws:
+                top_dirs.setdefault(top_dir, set()).update(fws)
+        all_fws = {fw for fws in top_dirs.values() for fw in fws}
+        if len(top_dirs) >= 14 and len(all_fws) >= 5:
+            return True, tuple(sorted(top_dirs)[:12])
+        return False, ()
+
+    def _collect_runnable_launchers(self) -> tuple[str, ...]:
+        ranked: list[tuple[int, int, str]] = []
+        launcher_names = frozenset(
+            {
+                "main.py",
+                "app.py",
+                "server.py",
+                "api.py",
+                "cli.py",
+                "run.py",
+                "__main__.py",
+                "streamlit.py",
+                "streamlit_app.py",
+                "fast_api_app.py",
+                "server.ts",
+                "server.js",
+                "main.ts",
+                "app.ts",
+                "index.ts",
+            }
+        )
+        for path, facts in self.facts.items():
+            if (
+                _is_side_path(path)
+                or _is_never_agent_path(path)
+                or _is_helper_path(path)
+            ):
+                continue
+            if (
+                facts.is_barrel_only
+                or facts.is_browser_client_only
+                or facts.is_react_hook_only
+            ):
+                continue
+            bname = posixpath.basename(path).lower()
+            is_srv = facts.ast.has_server_or_chat_ui
+            is_main = facts.ast.has_main_guard
+            is_named = bname in launcher_names
+            if (
+                is_srv
+                or is_main
+                or (is_named and (facts.imports or facts.ts_local_imports))
+            ):
+                pri = (
+                    0
+                    if (is_srv and is_named)
+                    else (
+                        1
+                        if is_srv
+                        else (2 if (is_main and is_named) else (3 if is_named else 4))
+                    )
+                )
+                ranked.append((pri, path.count("/"), path))
+        ranked.sort()
+        return tuple(p for _, _, p in ranked[:10])
+
     def agents(self, signs: dict[str, Sign]) -> list[_Agent]:
         work_signs = dict(signs)
         coordinators: set[str] = set()
@@ -3842,31 +5341,49 @@ class _Walk:
 
         non_side_strong_per_project: dict[str, int] = {}
         for path, sign in work_signs.items():
-            if sign not in _WEAKEST and not is_side(path):
+            if sign not in _WEAKEST and not is_side(path) and not _is_helper_path(path):
                 proj = project_of(path)
                 non_side_strong_per_project[proj] = (
                     non_side_strong_per_project.get(proj, 0) + 1
                 )
 
-        # Promote plain Python coordinator entrypoints (e.g. main.py, orchestrator.py)
-        # that unite 2+ non-side agents within the same project.
+        active_projects = {
+            proj for proj, count in non_side_strong_per_project.items() if count >= 1
+        }
         multi_projects = {
             proj for proj, count in non_side_strong_per_project.items() if count >= 2
         }
-        if multi_projects:
+        if active_projects:
+            pending_coords: list[tuple[str, list[str], str]] = []
             for path in sorted(self.facts):
                 if (
                     path in work_signs
-                    or posixpath.basename(path) not in _COORDINATOR_NAMES
                     or _is_never_agent_path(path)
                     or is_side(path)
+                    or _is_helper_path(path)
+                ):
+                    continue
+                bname = posixpath.basename(path)
+                is_coord_name = (
+                    bname in _COORDINATOR_NAMES or bname in _SERVER_CLI_ENTRY_NAMES
+                )
+                if not is_coord_name:
+                    continue
+                if bname in ("route.ts", "route.tsx", "route.js") and not any(
+                    tok in path.lower() for tok in _ROUTE_AGENT_TOKENS
                 ):
                     continue
                 facts = self.facts[path]
-                if not facts.imports or facts.ast.is_cli_script:
+                if (
+                    not (facts.imports or facts.ts_local_imports)
+                    or facts.ast.is_cli_script
+                    or facts.is_barrel_only
+                    or facts.is_browser_client_only
+                    or facts.is_react_hook_only
+                ):
                     continue
                 proj = project_of(path)
-                if proj not in multi_projects:
+                if proj not in active_projects:
                     continue
                 reached = self._reached(path, work_signs)
                 same_strong = [
@@ -3876,20 +5393,82 @@ class _Walk:
                     and project_of(target) == proj
                     and work_signs[target] not in _WEAKEST
                 ]
-                if len(same_strong) >= 2 and (
-                    posixpath.basename(path) not in _GENERIC_ENTRY_NAMES
-                    or facts.delegates
-                    or any(_in_sub_agent_folder(target) for target in same_strong)
+                if not same_strong:
+                    continue
+                if (
+                    proj in multi_projects
+                    and len(same_strong) >= 2
+                    and (
+                        bname not in _GENERIC_ENTRY_NAMES
+                        or facts.delegates
+                        or facts.ast.has_server_or_chat_ui
+                        or any(_in_sub_agent_folder(target) for target in same_strong)
+                    )
+                ) or (
+                    bname in _SERVER_CLI_ENTRY_NAMES
+                    and (
+                        facts.ast.has_server_or_chat_ui
+                        or bname
+                        in (
+                            "route.ts",
+                            "route.tsx",
+                            "route.js",
+                            "actions.ts",
+                            "index.ts",
+                            "main.py",
+                            "app.py",
+                            "server.py",
+                            "cli.py",
+                        )
+                    )
+                    and any(
+                        _is_helper_path(t)
+                        or _in_sub_agent_folder(t)
+                        or posixpath.basename(t).lower()
+                        in (
+                            "factory.py",
+                            "router.py",
+                            "agent.ts",
+                            "agent.py",
+                            "agents.ts",
+                            "shared.ts",
+                        )
+                        or "/agents/" in t.lower()
+                        or "/mastra/" in t.lower()
+                        or "/services/" in t.lower()
+                        or "/lib/" in t.lower()
+                        for t in same_strong
+                    )
                 ):
-                    work_signs[path] = "agent_py"
-                    coordinators.add(path)
+                    pending_coords.append((path, same_strong, bname))
+            target_in_degree: dict[str, int] = {}
+            for _, same_strong, _ in pending_coords:
+                for tgt in same_strong:
+                    target_in_degree[tgt] = target_in_degree.get(tgt, 0) + 1
+            for path, same_strong, bname in pending_coords:
+                is_api_route = bname in ("route.ts", "route.tsx", "route.js") or any(
+                    p.lower() in ("api", "routers", "routes")
+                    for p in path.split("/")[:-1]
+                )
+                if (
+                    is_api_route
+                    and len(same_strong) == 1
+                    and target_in_degree.get(same_strong[0], 0) >= 3
+                ):
+                    continue
+                work_signs[path] = "agent_py"
+                coordinators.add(path)
 
         nodes = sorted(work_signs)
         for node in nodes:
             if work_signs[node] not in ("agent_py", "client", "model") or is_side(node):
                 continue
             facts = self.facts.get(node)
-            if facts is not None and facts.ast.is_cli_script:
+            if facts is not None and (
+                facts.ast.is_cli_script
+                or facts.is_barrel_only
+                or facts.is_browser_client_only
+            ):
                 continue
             reached = self._reached(node, work_signs)
             if reached:
@@ -3901,11 +5480,10 @@ class _Walk:
                     and _STRENGTH[work_signs[target]] > _STRENGTH[work_signs[node]]
                     and project_of(target) == proj
                 ]
-                # Plain `client`/`model` files (e.g. an eval/judge script comparing 2 agents)
-                # only become a coordinator when they explicitly delegate or coordinate a
-                # dedicated sub-agents folder.
                 delegates = facts is not None and facts.delegates
-                has_sub_agent = any(_in_sub_agent_folder(target) for target in same_strong)
+                has_sub_agent = any(
+                    _in_sub_agent_folder(target) for target in same_strong
+                )
                 if (
                     (work_signs[node] == "agent_py" and len(same_strong) >= 1)
                     or (len(same_strong) >= 2 and (delegates or has_sub_agent))
@@ -3945,6 +5523,7 @@ class _Walk:
             min(
                 members,
                 key=lambda path: (
+                    _is_helper_path(path),
                     path not in coordinators,
                     -_STRENGTH[work_signs[path]],
                     len(path),
@@ -3954,32 +5533,80 @@ class _Walk:
             for number, members in enumerate(components)
             if number not in taken
         ]
-        stronger_any: set[str] = set()
         stronger_own: set[str] = set()
         for path, sign in work_signs.items():
-            if sign not in _WEAKEST:
-                project = project_of(path)
-                stronger_any.add(project)
-                if not is_side(path):
-                    stronger_own.add(project)
-        outside_projects = {
-            project_of(path) for path in signs if not is_side(path)
-        }
-        kept = []
+            if sign not in _WEAKEST and not _is_helper_path(path) and not is_side(path):
+                stronger_own.add(project_of(path))
+        has_any_non_side_strong = any(
+            not is_side(entry)
+            and not _is_helper_path(entry)
+            and work_signs[entry] not in _WEAKEST
+            and not self._is_py_sdk_self_folder(posixpath.dirname(entry))
+            and not (
+                entry.endswith(_SCRIPT_SUFFIXES)
+                and self._is_js_sdk_self_folder(posixpath.dirname(entry))
+            )
+            for entry in entries
+        )
+        kept: list[tuple[str, bool]] = []
         for entry in sorted(entries):
             self._in_time()
             side = is_side(entry)
-            if self._is_py_sdk_self_folder(posixpath.dirname(entry)):
+            entry_dir = posixpath.dirname(entry)
+            if self._is_py_sdk_self_folder(entry_dir) or (
+                entry.endswith(_SCRIPT_SUFFIXES)
+                and self._is_js_sdk_self_folder(entry_dir)
+            ):
+                continue
+            facts_entry = self.facts.get(entry)
+            if facts_entry is not None and (
+                facts_entry.is_barrel_only or facts_entry.is_viz_only
+            ):
+                continue
+            if _is_helper_path(entry):
+                continue
+            if has_any_non_side_strong and side:
                 continue
             if work_signs[entry] in _WEAKEST and entry not in coordinators:
-                if side and work_signs[entry] == "client":
+                if side or work_signs[entry] == "client":
                     continue
                 project = project_of(entry)
-                if side and project in outside_projects:
+                if project in stronger_own:
                     continue
-                if project in (stronger_any if side else stronger_own):
+                if facts_entry is None or not (
+                    facts_entry.ast.has_tools_or_mcp
+                    or facts_entry.ast.has_agent_loop
+                    or facts_entry.ast.has_server_or_chat_ui
+                    or facts_entry.ast.has_system_prompt
+                ):
                     continue
             kept.append((entry, side))
+        if len(kept) > 1:
+            non_browser = [
+                (entry, side)
+                for entry, side in kept
+                if not (
+                    entry.endswith(_SCRIPT_SUFFIXES)
+                    and (
+                        (
+                            self.facts.get(entry) is not None
+                            and self.facts[entry].is_browser_client_only
+                        )
+                        or any(
+                            part.lower() in _JS_FRONTEND_DIRS
+                            for part in entry.split("/")[:-1]
+                        )
+                    )
+                )
+            ]
+            if non_browser:
+                kept = non_browser
+        if kept and all(side for _, side in kept):
+            side_entries = [entry for entry, _ in kept]
+            side_reason = self._structural_side_only_check(side_entries)
+            if side_reason:
+                self._structural_neg_reason = side_reason
+                return []
         sharing: dict[str, int] = {}
         for other, other_side in kept:
             if not other_side:
@@ -4108,12 +5735,15 @@ class _Walk:
             if facts is not None
             else ()
         )
+        provider_set: set[str] = set(facts.providers) if facts is not None else set()
+        for dep in seen_imp:
+            df = self.facts.get(dep)
+            if df is not None and df.providers:
+                provider_set.update(df.providers)
         return Candidate(
             entry=agent.entry,
             subfolder=subfolder,
             sign=agent.sign,
-            # The subfolder is always the entry's folder or one above it, so the
-            # entry's path holds every part of it.
             side=agent.side,
             builds=(
                 tuple(name for name, _ in effective_builds)
@@ -4130,6 +5760,7 @@ class _Walk:
             partial=False,
             env_names=env_names,
             env_reads=_row_env_reads(env_names, reads, keys, templates),
+            providers=tuple(sorted(provider_set)),
             tools=tools,
             prompt_files=_prompt_count(self.prompt_paths, subfolder),
             evidence=_evidence(
@@ -4163,7 +5794,10 @@ class _Walk:
         reads: dict[str, tuple[EnvKind, str, int]] = {}
         at = start
         checked = 0
-        for skip_start, skip_end in [*sorted(_range(paths, folder) for folder in deeper), (end, end)]:
+        for skip_start, skip_end in [
+            *sorted(_range(paths, folder) for folder in deeper),
+            (end, end),
+        ]:
             while at < min(skip_start, end):
                 path = paths[at]
                 at += 1
@@ -4212,7 +5846,139 @@ class _Walk:
                     imported.add(target)
         return frozenset(imported)
 
-    def result(self, *, upload: bool) -> WalkResult:
+    def _promote_provider_callers(self, signs: dict[str, Sign]) -> None:
+        sdk_provider_files = {
+            path
+            for path, facts in self.facts.items()
+            if (facts.provider or facts.clients or facts.models or facts.invokes)
+            and not facts.has_mock_llm
+            and not facts.ast.is_mcp_server_only
+        }
+        chat_provider_files = sdk_provider_files | {
+            path
+            for path, facts in self.facts.items()
+            if facts.ast.has_chat_call
+            and not _is_helper_path(path)
+            and not facts.has_mock_llm
+            and not facts.ast.is_mcp_server_only
+        }
+        if not chat_provider_files:
+            return
+        sdk_projects = {
+            self._project_of(p)
+            for p in sdk_provider_files
+            if not _is_side_path(p) and not _is_never_agent_path(p)
+        }
+        for path, facts in self.facts.items():
+            if (
+                path in signs
+                or _is_never_agent_path(path)
+                or _is_helper_path(path)
+                or facts.has_mock_llm
+                or facts.is_provider_adapter_only
+                or facts.is_barrel_only
+                or facts.is_browser_client_only
+                or facts.is_react_hook_only
+                or facts.is_viz_only
+                or facts.ast.is_mcp_server_only
+            ):
+                continue
+            bname = posixpath.basename(path).lower()
+            stem = bname.rsplit(".", 1)[0]
+            ast_sig = facts.ast
+            is_agent_file = stem in (
+                "agent",
+                "agents",
+                "agent_worker",
+                "agent_runner",
+                "agent_loop",
+            ) or stem.endswith(("_agent", "_agents", "agent"))
+            if (
+                not _is_side_path(path)
+                and self._project_of(path) in sdk_projects
+                and ast_sig.has_agent_loop
+                and (ast_sig.has_tool_dispatch or ast_sig.has_tools_or_mcp)
+                and ast_sig.has_system_prompt
+            ):
+                signs[path] = "custom_agent"
+                continue
+            looks_like_agent = (
+                is_agent_file
+                or bname
+                in (
+                    "chat.py",
+                    "loop.py",
+                    "server.py",
+                    "main.py",
+                    "app.py",
+                    "cli.py",
+                    "run.py",
+                    "analysis.py",
+                    "prompts.py",
+                    "route.ts",
+                    "route.tsx",
+                    "route.js",
+                )
+                or ast_sig.has_agent_class_or_fn
+                or ast_sig.has_agent_loop
+                or ast_sig.has_tool_dispatch
+            )
+            if not looks_like_agent:
+                continue
+            has_agentic_signal = (
+                (
+                    ast_sig.has_agent_loop
+                    and (
+                        ast_sig.has_tools_or_mcp
+                        or ast_sig.has_system_prompt
+                        or ast_sig.has_agent_class_or_fn
+                        or is_agent_file
+                    )
+                )
+                or (
+                    ast_sig.has_tool_dispatch
+                    and (
+                        ast_sig.has_tools_or_mcp
+                        or ast_sig.has_system_prompt
+                        or ast_sig.has_agent_class_or_fn
+                    )
+                )
+                or (ast_sig.has_tools_or_mcp and ast_sig.has_system_prompt)
+                or (
+                    ast_sig.has_agent_class_or_fn
+                    and (ast_sig.has_tools_or_mcp or ast_sig.has_system_prompt)
+                )
+                or (
+                    is_agent_file
+                    and (
+                        ast_sig.has_tools_or_mcp
+                        or ast_sig.has_system_prompt
+                        or ast_sig.has_agent_class_or_fn
+                    )
+                )
+            )
+            if not has_agentic_signal:
+                continue
+            frontier = list(self._imported(path))
+            seen = {path}
+            hits_provider = False
+            for _ in range(4):
+                nxt: list[str] = []
+                for dep in frontier:
+                    if dep in seen:
+                        continue
+                    seen.add(dep)
+                    if dep in chat_provider_files:
+                        hits_provider = True
+                        break
+                    nxt.extend(self._imported(dep))
+                if hits_provider or not nxt:
+                    break
+                frontier = nxt
+            if hits_provider:
+                signs[path] = "custom_agent"
+
+    def result(self, *, upload: bool, relaxed_paths: bool = False) -> WalkResult:
         for graph_path in list(self.graphs):
             if graph_path not in self.facts and graph_path.endswith(_SCRIPT_SUFFIXES):
                 full = os.path.join(self.top, graph_path)
@@ -4229,6 +5995,20 @@ class _Walk:
                         keys=(),
                         imports=(),
                     )
+        for yaml_path in self.root_agent_yamls:
+            if yaml_path not in self.facts:
+                self.facts[yaml_path] = _Facts(
+                    builds=(("google_adk", 1),),
+                    models=(),
+                    found_any=True,
+                    openai_agents=0,
+                    provider=False,
+                    clients=(),
+                    env=(),
+                    tools=(),
+                    keys=(),
+                    imports=(),
+                )
         signs: dict[str, Sign] = {}
         imported = self._imported_in_project()
         for path, facts in self.facts.items():
@@ -4241,20 +6021,79 @@ class _Walk:
             )
             if sign is not None:
                 signs[path] = sign
+        self._promote_provider_callers(signs)
+        if not any(not _is_helper_path(p) for p in signs):
+            for path, facts in self.facts.items():
+                sign = _sign(
+                    path,
+                    facts,
+                    self.graphs,
+                    shadowed_openai=self._shadows_openai(path, facts),
+                    imported=path in imported,
+                    allow_scripts_fallback=True,
+                )
+                if sign is not None:
+                    signs[path] = sign
+        path_ok = _fits_relaxed_path if relaxed_paths else fits_path_rule
         left_out = 0
         agents = []
         for agent in self.agents(signs):
-            if fits_path_rule(agent.entry) and (
-                not agent.subfolder or fits_path_rule(agent.subfolder)
+            if path_ok(agent.entry) and (
+                not agent.subfolder or path_ok(agent.subfolder)
             ):
                 agents.append(agent)
             else:
                 left_out += 1
-        agents.sort(
-            key=lambda a: (a.side, -_STRENGTH[a.sign], a.subfolder, a.entry)
-        )
+        if not agents and not self._structural_neg_reason:
+            if self._is_py_sdk_self_project("") or self._is_js_sdk_self_project(""):
+                self._structural_neg_reason = "published_library_sdk"
+            elif self._is_pure_mcp_server_repo():
+                self._structural_neg_reason = "pure_mcp_server"
+        if agents and self._is_pure_mcp_server_repo():
+            agents = []
+            self._structural_neg_reason = "pure_mcp_server"
+        if agents:
+            is_coll, coll_subs = self._check_collection_root(agents)
+            if is_coll:
+                agents = []
+                self._structural_neg_reason = "docs_or_collection_root"
+                self._suggested_subfolders = coll_subs
+        agents.sort(key=lambda a: (a.side, -_STRENGTH[a.sign], a.subfolder, a.entry))
         listed = agents[:1] if upload else agents[:_MAX_AGENTS]
         outside = {sign for path, sign in signs.items() if not _is_side_path(path)}
+        has_llm_or_agent = any(
+            not _is_never_agent_path(p)
+            and (
+                f.has_llm_or_agent_import
+                or bool(f.builds)
+                or bool(f.models)
+                or f.provider
+                or bool(f.clients)
+                or f.raw_llm_hint
+                or f.ast.has_chat_call
+            )
+            and not f.has_mock_llm
+            for p, f in self.facts.items()
+        )
+        py_fw_findings: list[tuple[str, str, int, str]] = []
+        for path, facts in self.facts.items():
+            if not path.endswith(".py") or _is_never_agent_path(path):
+                continue
+            sh_openai = self._shadows_openai(path, facts)
+            for fw, ln in facts.builds:
+                if sh_openai and fw == "openai_agents":
+                    continue
+                py_fw_findings.append((fw, path, ln, "builds"))
+            for fw, ln in facts.invokes:
+                if sh_openai and fw == "openai_agents":
+                    continue
+                py_fw_findings.append((fw, path, ln, "invokes"))
+            for fw, ln in facts.models:
+                py_fw_findings.append((fw, path, ln, "model"))
+            for fw, ln in facts.fw_imports:
+                if sh_openai and fw == "openai_agents":
+                    continue
+                py_fw_findings.append((fw, path, ln, "import"))
         rows = []
         for agent in listed:
             self._in_time()
@@ -4273,6 +6112,12 @@ class _Walk:
             upload_others_side=sum(agent.side for agent in agents[len(listed) :])
             if upload
             else 0,
+            has_llm_or_agent_signals=has_llm_or_agent,
+            structural_negative_reason=self._structural_neg_reason,
+            suggested_subfolders=self._suggested_subfolders,
+            is_library_like_manifest=self._is_library_like_manifest(),
+            runnable_launchers=self._collect_runnable_launchers(),
+            py_fw_findings=tuple(py_fw_findings),
         )
 
 
@@ -4352,7 +6197,11 @@ def _env_names(
     clean_code = [name for name in code if not _is_reserved_env(name)]
     keys = _implied_keys(clean_code, templates, implied)
     required = _required_keys(keys)
-    sdk = {name for name in ((templates | keys) & _SDK_SETTINGS) if not _is_reserved_env(name)}
+    sdk = {
+        name
+        for name in ((templates | keys) & _SDK_SETTINGS)
+        if not _is_reserved_env(name)
+    }
     in_code = set(clean_code)
     held = reads or {}
 
@@ -4443,7 +6292,9 @@ def _prompt_count(paths: list[str], subfolder: str) -> int:
     )
 
 
-def _empty_result(walk: _Walk, stopped: Literal["limit", "memory", "clock"]) -> WalkResult:
+def _empty_result(
+    walk: _Walk, stopped: Literal["limit", "memory", "clock"]
+) -> WalkResult:
     return WalkResult(
         agents=(),
         more_than_fifty=False,
@@ -4466,13 +6317,19 @@ def walk_repo(
     upload: bool = False,
     clock: Callable[[], float] = time.monotonic,
     hazards: dict[str, Hazard] | None = None,
+    relaxed_paths: bool = False,
+    collect_env: bool = True,
 ) -> WalkResult:
-    """``hazards`` is one scan's answers from ``build_hazard``, shared with ``describe_entry``."""
-    walk = _Walk(source, deadline=deadline, clock=clock, hazards=hazards)
+    walk = _Walk(
+        source,
+        deadline=deadline,
+        clock=clock,
+        hazards=hazards,
+        collect_env=collect_env,
+    )
     try:
         walk.run()
     except MemoryError:
-        # Only finished rows survive a memory error, and the walk has none yet.
         walk.facts.clear()
         walk.graphs.clear()
         walk.graph_by_id.clear()
@@ -4480,10 +6337,8 @@ def walk_repo(
         walk.prompt_paths.clear()
         logger.warning("agent walk: stopped=memory unread=%d", walk.unread)
         return _empty_result(walk, "memory")
-    # Any other fault here is the kit's, not the repository's: it goes to the scan's crash
-    # path, never to "the repository is larger than the scan reads".
     try:
-        result = walk.result(upload=upload)
+        result = walk.result(upload=upload, relaxed_paths=relaxed_paths)
     except _ResultOutOfTime:
         # Joining a huge import graph into agents ran past its deadline: the scan ends in its
         # own file (scan_timed_out), never at the helper's hard stop.
@@ -4559,7 +6414,9 @@ def _hazard(
     entries = 0
     listed = 0
     # os.walk reports no listing errors unless asked, so nothing here is expected to raise.
-    for index, (here, directories, files) in enumerate(os.walk(folder, followlinks=False)):
+    for index, (here, directories, files) in enumerate(
+        os.walk(folder, followlinks=False)
+    ):
         # The folder's own listing is one read and always looked at; the clock bounds the
         # folders below it.
         if index and clock() > deadline:
@@ -4634,7 +6491,7 @@ class _Description:
                         self.short = True
                     except MemoryError:
                         raise
-                    except Exception:
+                    except (OSError, ValueError, RuntimeError, LookupError):
                         self._fault("a template's reader failed")
         start = os.path.join(self.top, self.subfolder) if self.subfolder else self.top
         for directory, folder, name in _source_files(self.top, start):
@@ -4656,7 +6513,7 @@ class _Description:
     def _fault(self, what: str) -> None:
         # A fault in the kit that hits every file logs one trace, not one per file.
         if not self.faults:
-            logger.warning("agent description: %s", what, exc_info=True)
+            logger.warning("agent description: %s", what)
         self.faults += 1
         self.short = True
 
@@ -4706,7 +6563,7 @@ class _Description:
             self.short = True
         except MemoryError:
             raise
-        except Exception:
+        except (OSError, ValueError, RuntimeError, LookupError, TypeError):
             self._fault("a file's reader failed")
 
     def _read(self, path: str) -> bytes | None:
@@ -4763,7 +6620,8 @@ def describe_entry(
         reading.partial = True
     facts = reading.facts.get(entry)
     reads: dict[str, tuple[EnvKind, str, int]] = {
-        name: (kind, path, line) for name, (path, kind, line) in reading.script_env.items()
+        name: (kind, path, line)
+        for name, (path, kind, line) in reading.script_env.items()
     }
     keys: dict[str, tuple[str, int]] = dict(reading.script_keys)
     for path in sorted(reading.facts):
@@ -4783,7 +6641,9 @@ def describe_entry(
     if not partial:
         logger.info("agent description: files_read=%d", reading.reader.files_read)
     else:
-        logger.info("agent description: files_read=%d partial=yes", reading.reader.files_read)
+        logger.info(
+            "agent description: files_read=%d partial=yes", reading.reader.files_read
+        )
     return Candidate(
         entry=entry,
         subfolder=subfolder,

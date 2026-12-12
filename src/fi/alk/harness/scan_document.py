@@ -24,12 +24,12 @@ from typing import TYPE_CHECKING, Any
 from .scan_walk import (
     _GOOGLE_KEYS,
     _VERTEX_FLAGS,
+    ENV_NAMES_KEPT,
     _kept_by_rank,
     _read_rank,
     fits_path_rule,
     sanitize_required_env_names,
 )
-from .scan_walk import ENV_NAMES_KEPT as ENV_NAMES_KEPT
 
 if TYPE_CHECKING:
     from .job import HarnessJob
@@ -86,7 +86,18 @@ _AGENT_KEYS = (
     "env_names",
     "estimates",
 )
-_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices")
+_OPTIONAL_AGENT_KEYS = (
+    "required_env_names",
+    "required_env_choices",
+    "tools",
+    "tool_names",
+    "prompt",
+    "run_mode",
+    "install_command",
+    "start_command",
+    "framework_version",
+    "secondary_frameworks",
+)
 MODEL_PROVIDER_KEYS = frozenset(
     {
         "AGENTCC_API_KEY",
@@ -168,6 +179,14 @@ class Row:
     finished: bool
     found_by_ai: bool
     required_env_names: tuple[str, ...] = ()
+    tools: tuple[dict[str, Any], ...] | None = None
+    tool_names: tuple[str, ...] | None = None
+    prompt: dict[str, Any] | None = None
+    run_mode: dict[str, Any] | str | None = None
+    install_command: str | None = None
+    start_command: str | None = None
+    framework_version: str | None = None
+    secondary_frameworks: tuple[str, ...] | None = None
 
 
 class ScanResultInvalid(Exception):
@@ -274,13 +293,19 @@ def _sentence(kind: str, path: Any = "", line: Any = 0) -> str | None:
     if "{where}" in template:
         at_line = (
             f", line {line}"
-            if isinstance(line, int) and not isinstance(line, bool) and 0 < line < _LINE_SHOWN_BELOW
+            if isinstance(line, int)
+            and not isinstance(line, bool)
+            and 0 < line < _LINE_SHOWN_BELOW
             else ""
         )
         fixed = len(template.format(**words)) + len(at_line)
         words["where"] = _shown_path(path, EVIDENCE_MAX - fixed) + at_line
     sentence = template.format(**words)
-    return sentence if len(sentence) <= EVIDENCE_MAX else sentence[: EVIDENCE_MAX - 1] + "…"
+    return (
+        sentence
+        if len(sentence) <= EVIDENCE_MAX
+        else sentence[: EVIDENCE_MAX - 1] + "…"
+    )
 
 
 def _framework_name(row: Row) -> str:
@@ -401,7 +426,7 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
             required = (*required, *model_keys)
         else:
             choices.append(list(model_keys))
-    return {
+    payload: dict[str, Any] = {
         "name": name,
         "subfolder": candidate.subfolder,
         "entry": candidate.entry,
@@ -413,10 +438,35 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         **({"required_env_choices": choices} if choices else {}),
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
     }
+    if row.tools is not None:
+        payload["tools"] = [dict(t) if isinstance(t, Mapping) else t for t in row.tools]
+    if row.tool_names is not None:
+        payload["tool_names"] = list(row.tool_names)
+    if row.prompt is not None:
+        payload["prompt"] = (
+            dict(row.prompt) if isinstance(row.prompt, Mapping) else row.prompt
+        )
+    if row.run_mode is not None:
+        payload["run_mode"] = (
+            dict(row.run_mode) if isinstance(row.run_mode, Mapping) else row.run_mode
+        )
+    if row.install_command is not None:
+        payload["install_command"] = row.install_command
+    if row.start_command is not None:
+        payload["start_command"] = row.start_command
+    if row.framework_version is not None:
+        payload["framework_version"] = row.framework_version
+    if row.secondary_frameworks is not None:
+        payload["secondary_frameworks"] = list(row.secondary_frameworks)
+    return payload
 
 
 def _model_keys_read(candidate: Candidate, kept_env: set[str]) -> tuple[str, ...]:
-    code_reads = {name for name, kind, _, line in candidate.env_reads if line > 0 or kind == "required"}
+    code_reads = {
+        name
+        for name, kind, _, line in candidate.env_reads
+        if line > 0 or kind == "required"
+    }
     read = {
         name
         for name in (*candidate.required_env, *candidate.unclear_env, *code_reads)
@@ -498,7 +548,13 @@ def finish(
         name = _base_name(row.candidate.subfolder, root)[:NAME_MAX]
         alone = _wire_row(row, name=name, shares=False)
         problems = wire_problems(
-            _document(status="found", commit_sha=None, agents=[alone], truncated=False, error=None)
+            _document(
+                status="found",
+                commit_sha=None,
+                agents=[alone],
+                truncated=False,
+                error=None,
+            )
         )
         if problems:
             logger.warning("agent scan: row left out, problem=%s", problems[0])
@@ -508,12 +564,15 @@ def finish(
 
     folders = Counter(row.candidate.subfolder for row in kept)
     shares = [folders[row.candidate.subfolder] > 1 for row in kept]
-    order = sorted(range(len(kept)), key=lambda index: _order_key(kept[index], shares[index]))
+    order = sorted(
+        range(len(kept)), key=lambda index: _order_key(kept[index], shares[index])
+    )
     kept = [kept[index] for index in order]
     shares = [shares[index] for index in order]
     names = _names(kept, root)
     agents = [
-        _wire_row(row, name=name, shares=shared) for row, name, shared in zip(kept, names, shares)
+        _wire_row(row, name=name, shares=shared)
+        for row, name, shared in zip(kept, names, shares)
     ]
 
     if rows and error is not None:
@@ -534,10 +593,14 @@ def finish(
     problems = wire_problems(document)
     if problems:
         raise ScanResultInvalid(problems[0])
-    body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
     if len(body) > MAX_BYTES:
         raise ScanResultInvalid("document.too_large")
-    logger.info("agent scan: rows written=%d left out=%d", len(agents), len(rows) - len(agents))
+    logger.info(
+        "agent scan: rows written=%d left out=%d", len(agents), len(rows) - len(agents)
+    )
     return body, dropped
 
 
@@ -604,13 +667,20 @@ def _count_problems(value: Any, where: str) -> list[str]:
 
 
 def _texts_problems(
-    value: Any, where: str, *, most: int, longest: int, pattern: re.Pattern[str] | None = None
+    value: Any,
+    where: str,
+    *,
+    most: int,
+    longest: int,
+    pattern: re.Pattern[str] | None = None,
 ) -> list[str]:
     if not isinstance(value, list):
         return [f"{where}.not_a_list"]
     problems = [f"{where}.too_many"] if len(value) > most else []
     for index, item in enumerate(value):
-        problems += _text_problems(item, f"{where}[{index}]", longest=longest, pattern=pattern)
+        problems += _text_problems(
+            item, f"{where}[{index}]", longest=longest, pattern=pattern
+        )
     return problems
 
 
@@ -621,9 +691,13 @@ def _framework_problems(value: Any, where: str) -> list[str]:
     if "name" in value:
         problems += _choice_problems(value["name"], f"{where}.name", FRAMEWORK_NAMES)
     if "version" in value:
-        problems += _text_problems(value["version"], f"{where}.version", longest=64, nullable=True)
+        problems += _text_problems(
+            value["version"], f"{where}.version", longest=64, nullable=True
+        )
     if "label" in value:
-        problems += _text_problems(value["label"], f"{where}.label", longest=128, nullable=True)
+        problems += _text_problems(
+            value["label"], f"{where}.label", longest=128, nullable=True
+        )
     if not problems and (value["name"] == "other") != (value["label"] is not None):
         problems.append(f"{where}.label.other_only")
     return problems
@@ -647,16 +721,21 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
     if "framework" in agent:
         problems += _framework_problems(agent["framework"], f"{where}.framework")
     if "confidence" in agent:
-        problems += _choice_problems(agent["confidence"], f"{where}.confidence", _CONFIDENCES)
+        problems += _choice_problems(
+            agent["confidence"], f"{where}.confidence", _CONFIDENCES
+        )
     if "evidence" in agent:
         problems += _texts_problems(
-            agent["evidence"], f"{where}.evidence", most=EVIDENCE_KEPT, longest=EVIDENCE_MAX
+            agent["evidence"],
+            f"{where}.evidence",
+            most=EVIDENCE_KEPT,
+            longest=EVIDENCE_MAX,
         )
     if "env_names" in agent:
         problems += _texts_problems(
             agent["env_names"],
             f"{where}.env_names",
-            most=200,
+            most=ENV_NAMES_KEPT,
             longest=128,
             pattern=_ENV_NAME_PATTERN,
         )
@@ -664,7 +743,7 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
         problems += _texts_problems(
             agent["required_env_names"],
             f"{where}.required_env_names",
-            most=200,
+            most=ENV_NAMES_KEPT,
             longest=128,
             pattern=_ENV_NAME_PATTERN,
         )
@@ -684,7 +763,49 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
         if isinstance(estimates, dict):
             for key in _ESTIMATE_KEYS:
                 if key in estimates:
-                    problems += _count_problems(estimates[key], f"{where}.estimates.{key}")
+                    problems += _count_problems(
+                        estimates[key], f"{where}.estimates.{key}"
+                    )
+    if "tools" in agent and not isinstance(agent["tools"], list):
+        problems.append(f"{where}.tools.not_a_list")
+    if "tool_names" in agent:
+        problems += _texts_problems(
+            agent["tool_names"], f"{where}.tool_names", most=200, longest=128
+        )
+    if "prompt" in agent and not isinstance(agent["prompt"], (dict, str)):
+        problems.append(f"{where}.prompt.type")
+    if "run_mode" in agent and not isinstance(agent["run_mode"], (dict, str)):
+        problems.append(f"{where}.run_mode.type")
+    if "install_command" in agent:
+        problems += _text_problems(
+            agent["install_command"],
+            f"{where}.install_command",
+            longest=512,
+            nullable=True,
+            blank=True,
+        )
+    if "start_command" in agent:
+        problems += _text_problems(
+            agent["start_command"],
+            f"{where}.start_command",
+            longest=512,
+            nullable=True,
+            blank=True,
+        )
+    if "framework_version" in agent:
+        problems += _text_problems(
+            agent["framework_version"],
+            f"{where}.framework_version",
+            longest=64,
+            nullable=True,
+        )
+    if "secondary_frameworks" in agent:
+        problems += _texts_problems(
+            agent["secondary_frameworks"],
+            f"{where}.secondary_frameworks",
+            most=20,
+            longest=64,
+        )
     return problems
 
 
@@ -698,11 +819,15 @@ def _choices_problems(agent: dict[str, Any], where: str) -> list[str]:
     required = agent.get("required_env_names") or []
     for index, choice in enumerate(choices):
         at = f"{where}[{index}]"
-        found = _texts_problems(choice, at, most=20, longest=128, pattern=_ENV_NAME_PATTERN)
+        found = _texts_problems(
+            choice, at, most=20, longest=128, pattern=_ENV_NAME_PATTERN
+        )
         if not found and len(choice) < 2:
             found.append(f"{at}.too_few")
-        if not found and isinstance(env_names, list) and any(
-            name not in env_names for name in choice
+        if (
+            not found
+            and isinstance(env_names, list)
+            and any(name not in env_names for name in choice)
         ):
             found.append(f"{at}.not_in_env_names")
         if not found and isinstance(required, list) and set(choice) & set(required):
@@ -718,7 +843,9 @@ def _error_problems(error: Any) -> list[str]:
     if not isinstance(error, dict):
         return problems
     if "code" in error:
-        problems += _text_problems(error["code"], "error.code", longest=64, pattern=_CODE_PATTERN)
+        problems += _text_problems(
+            error["code"], "error.code", longest=64, pattern=_CODE_PATTERN
+        )
     if "message" in error:
         problems += _text_problems(error["message"], "error.message", longest=2000)
     return problems
@@ -778,19 +905,20 @@ def write_agents_json(output: Path, body: bytes) -> Path:
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     path = output / AGENTS_FILE
-    temporary = tempfile.NamedTemporaryFile(
+    with tempfile.NamedTemporaryFile(
         "wb", dir=output, prefix=".agents-", suffix=".tmp", delete=False
-    )
+    ) as temporary:
+        temp_name = temporary.name
     try:
-        with temporary:
-            temporary.write(body)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.chmod(temporary.name, 0o644)
-        os.replace(temporary.name, path)
+        with open(temp_name, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o644)
+        os.replace(temp_name, path)
     except BaseException:
         try:
-            os.unlink(temporary.name)
+            os.unlink(temp_name)
         except OSError:
             pass
         raise
