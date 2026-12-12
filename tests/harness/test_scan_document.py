@@ -133,6 +133,9 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "env_names": ["OPENAI_API_KEY", "SUPPORT_DB_URL"],
                 "required_env_names": [],
                 "estimates": {"tools": 3, "prompt_files": 1},
+                "entry_options": [
+                    {"path": "services/support/graph.py", "reason": "picked"}
+                ],
             },
             {
                 "name": "shop",
@@ -144,6 +147,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "env_names": ["OPENAI_API_KEY"],
                 "required_env_names": [],
                 "estimates": {"tools": 0, "prompt_files": 0},
+                "entry_options": [{"path": "main.py", "reason": "picked"}],
             },
         ],
         "truncated": False,
@@ -159,6 +163,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "required_env_names",
         "estimates",
+        "entry_options",
     ]
     assert [list(agent) for agent in document["agents"]] == [expected_keys] * 2
     assert sd._AGENT_KEYS == (
@@ -171,7 +176,11 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "estimates",
     )
-    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names", "required_env_choices")
+    assert sd._OPTIONAL_AGENT_KEYS == (
+        "required_env_names",
+        "required_env_choices",
+        "entry_options",
+    )
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
@@ -793,5 +802,75 @@ def test_bad_required_env_choices_are_refused(choices: Any, problem: str) -> Non
     document["agents"][0].update(
         env_names=["A_KEY", "B_KEY"], required_env_names=required, required_env_choices=choices
     )
+
+    assert problem in wire_problems(document)
+
+
+def test_entry_options_list_the_entry_first_with_each_reason() -> None:
+    row = replace(
+        _row("src/server.ts"),
+        entry_options=(
+            ("src/main.ts", "picked"),
+            ("src/server.ts", "start_command"),
+            ("src/routes.ts", "serves"),
+            ("src/../escape.ts", "runnable"),
+            ("src/odd.ts", "guessed"),
+            *((f"src/tool_{index}.ts", "runnable") for index in range(12)),
+        ),
+    )
+
+    document, _, _ = _finish([row])
+
+    options = document["agents"][0]["entry_options"]
+    assert options[:3] == [
+        {"path": "src/server.ts", "reason": "start_command"},
+        {"path": "src/main.ts", "reason": "picked"},
+        {"path": "src/routes.ts", "reason": "serves"},
+    ]
+    assert len(options) == 10
+    assert options[3:] == [
+        {"path": f"src/tool_{index}.ts", "reason": "runnable"} for index in range(7)
+    ]
+
+
+def test_a_row_without_options_lists_its_entry_as_picked() -> None:
+    document, _, _ = _finish([_row("agent.py", "agent")])
+
+    assert document["agents"][0]["entry_options"] == [
+        {"path": "agent.py", "reason": "picked"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("options", "problem"),
+    [
+        ("main.py", "agents[0].entry_options.not_a_list"),
+        ([], "agents[0].entry_options.empty"),
+        (
+            [{"path": "main.py", "reason": "picked"}] * 11,
+            "agents[0].entry_options.too_many",
+        ),
+        ([{"path": "main.py"}], "agents[0].entry_options[0].reason.missing"),
+        (
+            [{"path": "main.py", "reason": "picked", "line": 1}],
+            "agents[0].entry_options[0].unknown_keys",
+        ),
+        (
+            [{"path": "/main.py", "reason": "picked"}],
+            "agents[0].entry_options[0].path.pattern",
+        ),
+        (
+            [{"path": "main.py", "reason": "liked"}],
+            "agents[0].entry_options[0].reason.choice",
+        ),
+        (
+            [{"path": "app.py", "reason": "picked"}],
+            "agents[0].entry_options[0].not_the_entry",
+        ),
+    ],
+)
+def test_bad_entry_options_are_refused(options: Any, problem: str) -> None:
+    document, _, _ = _finish([_row("main.py")])
+    document["agents"][0]["entry_options"] = options
 
     assert problem in wire_problems(document)

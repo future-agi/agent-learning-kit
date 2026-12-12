@@ -172,12 +172,12 @@ def test_a_provider_schema_marks_only_required_arguments_and_carries_limits():
     }
 
 
-def test_a_provider_schema_without_required_arguments_still_requires_them_all():
+def test_a_provider_schema_without_required_arguments_requires_none():
     from fi.alk.providers.agent import _authored_tool
 
     tool = _authored_tool({"name": "order", "args": ["item_id", "quantity"]}, [])
 
-    assert tool["parameters"]["required"] == ["item_id", "quantity"]
+    assert tool["parameters"]["required"] == []
 
 
 def test_brief_carries_argument_types_into_downstream_prompts():
@@ -4715,7 +4715,7 @@ def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
     from fi.alk.harness import checks
     from fi.alk.harness.world import handler_host
     from fi.alk.harness.world import tools as world_tools
-    from fi.alk.harness.world.mutate import EMPTIED, SILENCED
+    from fi.alk.harness.world.mutate import damage
     from fi.alk.harness.world.snapshot import read_manifest
 
     root = _mutation_world(tmp_path)
@@ -4740,9 +4740,9 @@ def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
     )
 
     assert blinded == ["hollow"]
-    assert set(survived) == {EMPTIED, SILENCED}
-    # Both checks on each of the two damaged copies, every one in the child on an isolated copy.
-    assert in_child == [("world-check", "process", True)] * 4
+    assert set(survived) == set(damage())
+    # Both checks on every damaged copy, always in the child on an isolated copy.
+    assert in_child == [("world-check", "process", True)] * (2 * len(damage()))
 
 
 def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
@@ -4774,7 +4774,9 @@ def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
     )
 
     assert blinded == ["hollow"]
-    assert in_process == [False] * 4
+    from fi.alk.harness.world.mutate import damage
+
+    assert in_process == [False] * (2 * len(damage()))
 
 
 @pytest.mark.parametrize(
@@ -5014,6 +5016,8 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "door_unreached",
         # Set by the gate from the reading's answer: a browser agent needs a browser.
         "environment_needs",
+        # Set by kit-owned observe_request_shape adaptation, never by submit_contract.
+        "content_type",
     }
 
     def named(model: type[BaseModel]) -> list[str]:
@@ -5712,6 +5716,8 @@ def test_hosted_claude_session_uses_durable_resume_and_restricted_tools(
     assert options.resume == "provider-session-id"
     assert options.session_store is transcript_store
     assert options.session_store_flush == "eager"
+    # One large CLI message must not fail the turn at the SDK's 1 MiB default (TH-14896).
+    assert options.max_buffer_size == 32 * 1024 * 1024
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert options.env["CLAUDE_CODE_PROJECT_DIR_NAME"] == "conversation-stage"
     assert options.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".claude")
@@ -12101,9 +12107,11 @@ def test_check_world_says_when_the_list_of_call_actors_is_empty(tmp_path, monkey
         tools = {one.name: one.handler for one in server.tools}
         return asyncio.run(tools["check_world"]({}))["content"][0]["text"]
 
-    assert "No actor speaks on calls yet" in said()
+    empty = said()
+    assert "No additional actors are configured" in empty
+    assert "Otherwise no additional actor is needed" in empty
     save_call_actors(destination, _listed(_SECOND))
-    assert "No actor speaks on calls yet" not in said()
+    assert "No additional actors are configured" not in said()
 
 
 def test_the_coverage_plan_and_the_world_view_name_the_environment_s_call_actors(

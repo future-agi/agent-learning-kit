@@ -52,6 +52,9 @@ class BuilderClient:
         self.queries: list[dict] = []
         self.applied = applied
 
+    async def commands(self):
+        return []
+
     async def emit(self, kind, **kwargs):
         self.events.append({"kind": kind, **kwargs})
         acknowledged = kwargs.get("acknowledge_through")
@@ -2657,8 +2660,11 @@ def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
         assert runtime._failed_turns == 1
 
 
-def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch):
+@pytest.mark.parametrize("turn_delay", [0, 0.6])
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch, turn_delay):
     async def act(stage):
+        # Slow turns also poll the client's command queue before completing.
+        await asyncio.sleep(turn_delay)
         await _tool(stage, "nudge", "report_update").handler(
             {"changed": False, "notes": "ok"}
         )
@@ -7981,3 +7987,80 @@ def test_land_on_turn_complete_failed_turn_still_stops_runtime_and_resets_flag(
     assert completed[0]["payload"]["command_message_id"] == "m-variations-fail"
     assert completed[0]["payload"]["outcome"] == "failed"
 
+
+
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+def test_failed_turn_replays_the_actual_error_detail(tmp_path, monkeypatch, ending):
+    async def act(stage):
+        if ending == "raised":
+            raise RuntimeError("Provider quota exceeded")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "Provider quota exceeded"})
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act, redeliver=True
+    )
+    endings = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(endings) == 2 and endings[0] == endings[1]
+    assert "quota exceeded" in endings[0]["message"]
+    assert endings[0]["error"]
+
+
+def test_failed_adaptation_ends_before_automatic_continuation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from fi.alk.harness.adaptation.workbench import RESULT, Workbench
+
+    async def act(stage):
+        return None
+
+    runtime, _client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+    bench = Workbench.__new__(Workbench)
+    bench.output = runtime.workspace
+    bench.done = False
+    bench.releases = []
+    bench.finished_marker = None
+    bench.proof = None
+    bench.conflicts = []
+    runtime.workbench = bench
+    monkeypatch.setattr(runtime, "_adapting", lambda: True)
+    runtime._turn_acknowledged_through = 4
+    asyncio.run(runtime._fail_turn({}, "m-failed", "a-failed", "inv-failed",
+                                   "Provider quota exceeded", "stage_failed"))
+    assert bench.done
+    result = json.loads((runtime.workspace / RESULT).read_text())
+    assert result["failure"]["code"] == "model_call_failed"
+    assert "quota exceeded" in result["failure"]["message"]
+    runtime._retry_at = 0
+    runtime._what_exists = Mock(side_effect=AssertionError("must not re-check after failure"))
+    assert asyncio.run(runtime._carry_on()) is False
+    # Reopening the failed workbench restores its terminal state.
+    bench.done = False
+    bench._restore()
+    assert bench.done
+
+
+def test_an_unreadable_cli_reply_is_reported_in_words(tmp_path, monkeypatch, capsys):
+    """TH-14896: the SDK's CLIJSONDecodeError reaches the person as a reason, not a class name or
+    the CLI's raw line; the detail stays in the sandbox log."""
+    from claude_agent_sdk import CLIJSONDecodeError
+
+    async def act(stage):
+        raise CLIJSONDecodeError(
+            '{"type":"user","message":{"content":"' + "x" * 200,
+            ValueError("Buffer size 1048577 exceeds limit 1048576"),
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+
+    reply = next(
+        e for e in client.events if e["kind"] == "assistant_message" and e["payload"].get("error")
+    )
+    assert reply["payload"]["text"] == (
+        "I couldn't complete that turn: the builder's reply couldn't be read."
+    )
+    assert reply["payload"]["error"] == "CLIJSONDecodeError"
+    ending = next(e["payload"] for e in client.events if e["kind"] == "turn_completed")
+    assert "Failed to decode JSON" not in ending["message"]
+    assert "Failed to decode JSON" in capsys.readouterr().err

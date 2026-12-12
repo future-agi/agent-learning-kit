@@ -32,8 +32,8 @@ jobs:
       matrix:
         # 0.18.3, the version the hook's exporter handling was read against, and 0.20.0, the newest
         # on openai 2; 0.24.0, the reference example's pin, and 0.25.0, the newest, on openai 3
-        # (0.21.0 and later need openai>=3).
-        openai-agents: ["0.18.3", "0.20.0", "0.24.0", "0.25.0"]
+        # (0.21.0 and later need openai>=3); 0.27.0 is the failing HR Desk agent's lock.
+        openai-agents: ["0.18.3", "0.20.0", "0.24.0", "0.25.0", "0.27.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -54,7 +54,8 @@ jobs:
         shell: bash
         run: |
           python -m pytest -q -rs tests/harness/test_python_tool_trace_bootstrap.py \
-            -k real_openai_agents_sdk | tee pytest.out
+            tests/harness/test_openai_agents_local_evidence.py \
+            -k 'real_openai_agents_sdk or sdk_runner_tools' | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   langgraph-reference:
@@ -508,7 +509,7 @@ jobs:
     # Sharded + xdist-parallelized engine, dispatch, acceptance and harness suites, feeding the
     # `kit-tests` required-check gate.
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -563,6 +564,9 @@ jobs:
           uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
           print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
           if p['name'] == 'claude-agent-sdk'))")"
+      - name: Run golden corpus check (flags off and ALK_FEATURES_ALL=1)
+        if: matrix.shard == 1
+        run: python scripts/golden_corpus.py --check
       - name: Run engine + dispatch + acceptance tests (shard ${{ matrix.shard }}/7)
         # Scoped to the suites this PR adds/relies on. The broader tests/ tree has
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
@@ -570,161 +574,192 @@ jobs:
         # separately so this gate stays green and meaningful.
         # Deselected below: test_the_system_prompt_stays_within_budget is out until its budget
         # is decided (the scenario writer's prompt is 170k characters against a 90k budget set on
-        # 23 Sep). (The run is one folded line, so it is named here rather than beside its
-        # --deselect.)
-        run: >-
-          python -m pytest -q --durations=25
-          -n 3 --dist=worksteal
-          --splits=7 --group=${{ matrix.shard }} --splitting-algorithm=least_duration
-          --durations-path=.github/test_durations.json
-          tests/runtime/test_livekit_engine.py
-          tests/runtime/test_manifest_engine_dispatch.py
-          tests/test_acceptance_regressions.py
-          tests/runtime/test_voice_environment.py
-          tests/test_retell_endpoint.py
-          tests/test_retell_transport_validation.py
-          tests/test_call_originator_factory.py
-          tests/test_retell_evidence.py
-          tests/test_retell_webcall_bridge.py
-          tests/harness/test_process_runtime.py
-          tests/harness/test_provider_import.py
-          tests/harness/test_provider_drift.py
-          tests/harness/test_provider_binding_cleaning_rule.py
-          tests/harness/test_multi_agent_compatibility_references.py
-          tests/harness/test_source_folder.py
-          tests/test_harness_refusals.py
-          tests/test_harness_generated_runtime.py
-          tests/test_harness_service_environments.py
-          tests/test_harness_architecture.py
-          tests/test_harness_credentials.py
-          tests/harness/test_controller_env.py
-          tests/harness/test_call_runner.py
-          tests/harness/test_tool_evidence.py
-          tests/harness/test_chat_call_runner.py
-          tests/harness/test_handler_child.py
-          tests/harness/test_handler_host.py
-          tests/harness/test_http_completed_events.py
-          tests/harness/test_http_native_response.py
-          tests/harness/test_http_sse_stream.py
-          tests/harness/test_kit_browser.py
-          tests/harness/test_kit_browser_runtime.py
-          tests/test_harness_secrets.py
-          tests/test_evals_openai_instrumentor.py
-          tests/test_eval_delegate_fail_closed.py
-          tests/test_evaluator_batch_denial.py
-          tests/test_guardrails_fail_closed.py
-          tests/test_scanner_pipeline_fail_closed.py
-          tests/test_protect_fail_closed.py
-          tests/test_protect_refusals.py
-          tests/test_cloud_engine_history_roles.py
-          tests/test_live_mcp_worker_errors.py
-          tests/harness/test_grade.py
-          tests/harness/test_vertex_gemini_backend.py
-          tests/harness/test_claude_workers.py
-          tests/test_harness.py
-          --deselect tests/test_harness.py::test_the_system_prompt_stays_within_budget
-          tests/harness/test_runtime_repair.py
-          tests/harness/test_runtime_selection_admission.py
-          tests/harness/test_nudge_turn.py
-          tests/harness/test_seed_rows.py
-          tests/harness/test_builder_chat.py
-          --deselect tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
-          tests/harness/test_hosted_conversation.py
-          tests/harness/test_source_tool_evidence.py
-          tests/harness/test_source_directory_names.py
-          tests/harness/test_storage_decision_admission.py
-          tests/harness/test_authoring_runtime_validation.py
-          tests/harness/test_failure_file.py
-          tests/harness/test_contract_tools_subfolder.py
-          tests/harness/test_secret_paths.py
-          tests/harness/test_import_roots.py
-          tests/harness/test_source_data_invariants_folder.py
-          tests/harness/test_hosted_authoring_entrypoint.py
-          tests/harness/test_certify_only.py
-          tests/harness/test_bundle_author_v2.py
-          tests/harness/test_in_process_door.py
-          tests/harness/test_framework_tool_spans.py
-          tests/harness/test_python_extras.py
-          tests/harness/test_tool_certification.py
-          tests/harness/test_contract.py
-          tests/harness/test_tool_module_rewrite.py
-          tests/harness/test_reading_routes.py
-          tests/harness/test_reading_guidance.py
-          tests/harness/test_reading_replay.py
-          tests/harness/test_chat_readiness.py
-          tests/harness/test_python_tool_trace_bootstrap.py
-          tests/harness/test_workflow_intent.py
-          tests/harness/test_simulation_mark_bootstrap.py
-          tests/harness/test_process_preflight.py
-          tests/harness/test_process_diagnostics.py
-          tests/providers
-          --deselect tests/providers/test_secret_shapes.py::test_five_mib_cleans_within_the_budget
-          --deselect tests/providers/test_secret_shapes.py::test_a_name_in_a_url_host_cleans_in_linear_time
-          --deselect tests/providers/test_secret_shapes.py::test_rule_1b_costs_at_most_twice_the_cleaner_without_it
-          --deselect tests/providers/test_secret_shapes.py::test_rule_1s_shapes_grow_with_the_text
-          --deselect tests/providers/test_secret_shapes.py::test_the_round_five_patterns_clean_adversarial_text_in_linear_time
-          --deselect tests/providers/test_providers_agent_build.py::test_a_long_run_of_scheme_characters_cleans_in_linear_time
-          --deselect tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time
-          --deselect tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base
-          tests/harness/test_observability.py
-          tests/harness/test_scenario_source_provision_agent.py
-          tests/harness/test_outbound.py
-          tests/harness/test_artifact_masking.py
-          tests/harness/test_framework_detection.py
-          tests/harness/test_framework_support.py
-          tests/harness/test_openai_agents_reference.py
-          tests/harness/test_hosted_entrypoint.py
-          tests/harness/test_hosted_entrypoint_provision_retry.py
-          tests/harness/test_hosted_scheduler.py
-          tests/harness/test_pydantic_ai_reference.py
-          tests/harness/test_instrumentation_evidence.py
-          --deselect tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
-          tests/harness/test_agent_type_refusal.py
-          tests/harness/test_google_adk_reference.py
-          tests/harness/test_http_streamed_tool_calls.py
-          tests/harness/test_livekit_reference.py
-          tests/harness/test_livekit_claude_reference.py
-          tests/harness/test_python_source_codecs.py
-          tests/harness/test_executor_completed_counts.py
-          tests/harness/test_deep_agents_reference.py
-          tests/harness/test_langgraph_http_adapter.py
-          tests/harness/test_langgraph_reference.py
-          tests/harness/test_reading_entry.py
-          tests/harness/test_agent_reading.py
-          tests/harness/test_newer_python_syntax.py
-          tests/harness/test_crewai_reference.py
-          tests/harness/test_langchain_reference.py
-          tests/harness/test_scan_walk.py
-          tests/harness/test_browser_scan_cut.py
-          tests/harness/test_save_child.py
-          tests/harness/test_save_checker.py
-          tests/harness/test_import_lines.py
-          tests/harness/test_import_lines_diff.py
-          tests/harness/test_scan_folders.py
-          tests/harness/test_scan_document.py
-          tests/harness/test_scan_ai.py
-          tests/harness/test_scan_env_ai.py
-          tests/harness/test_scan_multi_agent_and_scripts.py
-          tests/harness/test_agent_scan.py
-          tests/harness/test_authoring_entrypoint_find_agents.py
-          tests/harness/test_seed_contract.py
-          tests/harness/test_browser_environment.py
-          tests/harness/test_container_image.py
-          tests/harness/test_egress_failure.py
-          tests/test_bump_deployment_values.py
-          tests/test_release_workflow.py
-          tests/test_e2b_template_build_id.py
-          tests/test_release_pr_step.py
-          tests/test_source_scenarios.py
-          tests/test_reviewed_design_sources.py
-          tests/test_connected_reviewed_sources.py
-          tests/test_genuine_agent_source_scenarios.py
-          tests/test_environment_source_audiences.py
-          tests/test_environment_inputs.py
-          tests/test_environment_source_transport.py
-          tests/episode
-          tests/trainer_adapters
-          tests/test_pydantic_floor.py
+        # 23 Sep).
+        shell: bash
+        run: |
+          for flag in 0 1; do
+            echo "::group::pytest (ALK_FEATURES_ALL=$flag)"
+            ALK_FEATURES_ALL="$flag" python -m pytest -q --durations=25 \
+              -n 3 --dist=worksteal \
+              --splits=7 --group=${{ matrix.shard }} --splitting-algorithm=least_duration \
+              --durations-path=.github/test_durations.json \
+              tests/runtime/test_livekit_engine.py \
+              tests/runtime/test_manifest_engine_dispatch.py \
+              tests/test_acceptance_regressions.py \
+              tests/runtime/test_voice_environment.py \
+              tests/test_retell_endpoint.py \
+              tests/test_retell_transport_validation.py \
+              tests/test_call_originator_factory.py \
+              tests/test_retell_evidence.py \
+              tests/test_retell_webcall_bridge.py \
+              tests/harness/test_process_runtime.py \
+              tests/harness/test_provider_import.py \
+              tests/harness/test_provider_drift.py \
+              tests/harness/test_provider_binding_cleaning_rule.py \
+              tests/harness/test_multi_agent_compatibility_references.py \
+              tests/harness/test_source_folder.py \
+              tests/test_harness_refusals.py \
+              tests/test_harness_generated_runtime.py \
+              tests/test_harness_service_environments.py \
+              tests/test_harness_architecture.py \
+              tests/test_harness_credentials.py \
+              tests/harness/test_controller_env.py \
+              tests/harness/test_call_runner.py \
+              tests/harness/test_tool_evidence.py \
+              tests/harness/test_chat_call_runner.py \
+              tests/harness/test_handler_child.py \
+              tests/harness/test_handler_host.py \
+              tests/harness/test_http_completed_events.py \
+              tests/harness/test_http_native_response.py \
+              tests/harness/test_http_sse_stream.py \
+              tests/harness/test_kit_browser.py \
+              tests/harness/test_kit_browser_runtime.py \
+              tests/test_harness_secrets.py \
+              tests/test_evals_openai_instrumentor.py \
+              tests/test_eval_delegate_fail_closed.py \
+              tests/test_evaluator_batch_denial.py \
+              tests/test_guardrails_fail_closed.py \
+              tests/test_scanner_pipeline_fail_closed.py \
+              tests/test_protect_fail_closed.py \
+              tests/test_protect_refusals.py \
+              tests/test_cloud_engine_history_roles.py \
+              tests/test_live_mcp_worker_errors.py \
+              tests/harness/test_grade.py \
+              tests/harness/test_vertex_gemini_backend.py \
+              tests/harness/test_claude_workers.py \
+              tests/test_harness.py \
+              --deselect tests/test_harness.py::test_the_system_prompt_stays_within_budget \
+              tests/harness/test_runtime_repair.py \
+              tests/harness/test_runtime_builder_regressions.py \
+              tests/harness/test_runtime_selection_admission.py \
+              tests/harness/test_nudge_turn.py \
+              tests/harness/test_seed_rows.py \
+              tests/harness/test_builder_chat.py \
+              --deselect tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta \
+              tests/harness/test_hosted_conversation.py \
+              tests/harness/test_source_tool_evidence.py \
+              tests/harness/test_source_directory_names.py \
+              tests/harness/test_storage_decision_admission.py \
+              tests/harness/test_authoring_runtime_validation.py \
+              tests/harness/test_failure_file.py \
+              tests/harness/test_contract_tools_subfolder.py \
+              tests/harness/test_secret_paths.py \
+              tests/harness/test_import_roots.py \
+              tests/harness/test_source_data_invariants_folder.py \
+              tests/harness/test_hosted_authoring_entrypoint.py \
+              tests/harness/test_certify_only.py \
+              tests/harness/test_bundle_author_v2.py \
+              tests/harness/test_in_process_door.py \
+              tests/harness/test_framework_tool_spans.py \
+              tests/harness/test_python_extras.py \
+              tests/harness/test_tool_certification.py \
+              tests/harness/test_contract.py \
+              tests/harness/test_tool_module_rewrite.py \
+              tests/harness/test_reading_routes.py \
+              tests/harness/test_reading_guidance.py \
+              tests/harness/test_reading_replay.py \
+              tests/harness/test_chat_readiness.py \
+              tests/harness/test_python_tool_trace_bootstrap.py \
+              tests/harness/test_workflow_intent.py \
+              tests/harness/test_simulation_mark_bootstrap.py \
+              tests/harness/test_process_preflight.py \
+              tests/harness/test_process_diagnostics.py \
+              tests/providers \
+              --deselect tests/providers/test_secret_shapes.py::test_five_mib_cleans_within_the_budget \
+              --deselect tests/providers/test_secret_shapes.py::test_a_name_in_a_url_host_cleans_in_linear_time \
+              --deselect tests/providers/test_secret_shapes.py::test_rule_1b_costs_at_most_twice_the_cleaner_without_it \
+              --deselect tests/providers/test_secret_shapes.py::test_rule_1s_shapes_grow_with_the_text \
+              --deselect tests/providers/test_secret_shapes.py::test_the_round_five_patterns_clean_adversarial_text_in_linear_time \
+              --deselect tests/providers/test_providers_agent_build.py::test_a_long_run_of_scheme_characters_cleans_in_linear_time \
+              --deselect tests/providers/test_providers_agent_build.py::test_a_token_of_many_starts_cleans_in_linear_time \
+              --deselect tests/providers/test_providers_agent_build.py::test_five_mib_of_url_dense_prose_cleans_in_a_bounded_time_and_within_a_multiple_of_the_base \
+              tests/harness/test_observability.py \
+              tests/harness/test_scenario_source_provision_agent.py \
+              tests/harness/test_outbound.py \
+              tests/harness/test_artifact_masking.py \
+              tests/harness/test_framework_detection.py \
+              tests/harness/test_framework_support.py \
+              tests/harness/test_openai_agents_reference.py \
+              tests/harness/test_hosted_entrypoint.py \
+              tests/harness/test_hosted_entrypoint_provision_retry.py \
+              tests/harness/test_hosted_scheduler.py \
+              tests/harness/test_pydantic_ai_reference.py \
+              tests/harness/test_instrumentation_evidence.py \
+              --deselect tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget \
+              tests/harness/test_agent_type_refusal.py \
+              tests/harness/test_google_adk_reference.py \
+              tests/harness/test_http_streamed_tool_calls.py \
+              tests/harness/test_livekit_reference.py \
+              tests/harness/test_livekit_claude_reference.py \
+              tests/harness/test_python_source_codecs.py \
+              tests/harness/test_executor_completed_counts.py \
+              tests/harness/test_deep_agents_reference.py \
+              tests/harness/test_langgraph_http_adapter.py \
+              tests/harness/test_langgraph_reference.py \
+              tests/harness/test_reading_entry.py \
+              tests/harness/test_agent_reading.py \
+              tests/harness/test_newer_python_syntax.py \
+              tests/harness/test_crewai_reference.py \
+              tests/harness/test_langchain_reference.py \
+              tests/harness/test_scan_walk.py \
+              tests/harness/test_browser_scan_cut.py \
+              tests/harness/test_save_child.py \
+              tests/harness/test_save_checker.py \
+              tests/harness/test_import_lines.py \
+              tests/harness/test_import_lines_diff.py \
+              tests/harness/test_scan_folders.py \
+              tests/harness/test_scan_document.py \
+              tests/harness/test_scan_ai.py \
+              tests/harness/test_scan_env_ai.py \
+              tests/harness/test_scan_multi_agent_and_scripts.py \
+              tests/harness/test_agent_scan.py \
+              tests/harness/test_authoring_entrypoint_find_agents.py \
+              tests/harness/test_seed_contract.py \
+              tests/harness/test_browser_environment.py \
+              tests/harness/test_container_image.py \
+              tests/harness/test_egress_failure.py \
+              tests/test_bump_deployment_values.py \
+              tests/test_release_workflow.py \
+              tests/test_e2b_template_build_id.py \
+              tests/test_release_pr_step.py \
+              tests/test_source_scenarios.py \
+              tests/test_reviewed_design_sources.py \
+              tests/test_connected_reviewed_sources.py \
+              tests/test_genuine_agent_source_scenarios.py \
+              tests/test_environment_source_audiences.py \
+              tests/test_environment_inputs.py \
+              tests/test_environment_source_transport.py \
+              tests/episode \
+              tests/trainer_adapters \
+              tests/harness/test_golden_corpus.py \
+              tests/harness/test_monotonic_hooks.py \
+              tests/harness/test_kit_adapt_hook.py \
+              tests/harness/test_failure_cause_file.py \
+              tests/harness/test_failure_reasons.py \
+              tests/harness/test_failure_reasons_contract.py \
+              tests/harness/test_build_overrides.py \
+              tests/harness/test_hosted_authoring_exit76.py \
+              tests/harness/test_input_requests.py \
+              tests/harness/test_repair_controller_ask.py \
+              tests/harness/test_validate_and_repair_ask.py \
+              tests/harness/test_live_schema_detect.py \
+              tests/harness/test_live_schema_sanitize.py \
+              tests/harness/test_live_schema_compile_hooks.py \
+              tests/harness/test_live_schema_capture.py \
+              tests/harness/test_live_schema_namespace.py \
+              tests/harness/test_live_schema_adapter.py \
+              tests/harness/test_install_ladder_safe_argv.py \
+              tests/harness/test_install_ladder_tiers.py \
+              tests/harness/test_install_ladder_build_tree.py \
+              tests/harness/test_install_ladder_promote.py \
+              tests/harness/test_install_ladder_adapter.py \
+              tests/harness/test_observe_candidates.py \
+              tests/harness/test_observe_adapters.py \
+              tests/harness/test_runtime_repair_observed.py \
+              tests/harness/test_input_requests_observed.py \
+              tests/test_pydantic_floor.py
+            echo "::endgroup::"
+          done
 
   kit-tests-serial:
     # Serial + timing-budget tail from kit-tests, run in parallel with kit-tests-shard so it

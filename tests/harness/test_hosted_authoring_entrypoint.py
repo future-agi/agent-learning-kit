@@ -139,7 +139,11 @@ def test_exhausted_runtime_repair_returns_nonretryable_exit(tmp_path, monkeypatc
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "cause.json")
     assert entrypoint.main([]) == 78
-    assert json.loads((tmp_path / "cause.json").read_text()) == {"cause": None}
+    cause_payload = json.loads((tmp_path / "cause.json").read_text())
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] is None
+    assert "reason" not in cause_payload
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 @pytest.mark.parametrize(
@@ -170,7 +174,13 @@ def test_runtime_validation_exit_records_only_the_closed_cause(
 
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
-    assert json.loads(cause_path.read_text()) == {"cause": cause}
+    raw_cause = cause_path.read_text()
+    assert "HELD-BACK CASE" not in raw_cause
+    cause_payload = json.loads(raw_cause)
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == cause
+    assert "reason" not in cause_payload
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
@@ -193,7 +203,9 @@ def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
     assert not cause_path.is_symlink()
-    assert json.loads(cause_path.read_text()) == {"cause": None}
+    cause_payload = json.loads(cause_path.read_text())
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] is None
     assert elsewhere.read_text() == "untouched"
 
 
@@ -733,9 +745,15 @@ def test_unsupported_chat_ingress_exits_78_with_closed_cause_and_no_refusal_file
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
 
     assert entrypoint.main([]) == 78
-    assert json.loads(cause_path.read_text(encoding="utf-8")) == {
-        "cause": "chat_ingress_unsupported"
+    cause_payload = json.loads(cause_path.read_text(encoding="utf-8"))
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == "chat_ingress_unsupported"
+    assert cause_payload["reason"] == {
+        "code": "unsupported_chat_ingress",
+        "owner": "unsupported",
+        "candidates": [],
     }
+    assert "Interactive console REPL" not in cause_path.read_text(encoding="utf-8")
     assert not (output / "failure.json").exists()
     assert SHOWN_CODE.fullmatch("unsupported_chat_ingress")
     assert SHOWN_CODE.fullmatch(FailureCause.CHAT_INGRESS_UNSUPPORTED.value)

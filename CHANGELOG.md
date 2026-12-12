@@ -23,6 +23,32 @@ All notable release changes for Agent Learning Kit are tracked here.
   - **Dev / hosted deploy note:** Rebuild hosted/sandbox images from this commit or later before using
     `ALK_HOSTED_SOURCE_OVERLAY`; pre-PR images contain a site-packages `fi/__init__.py` that shadows a PEP 420
     source overlay.
+- Agent entry from the start command (`fi.alk.harness.scan_entry`, `fi.alk.harness.agent_scan`,
+  `fi.alk.harness.scan_document`, `fi.alk.harness.scan_walk`, `fi.alk.harness.job`,
+  `fi.alk.harness.bundle_author_v2`, `find-agents` skill):
+  - The scan names the file the agent's folder starts, from its Dockerfile's last `CMD`/`ENTRYPOINT`, else
+    its `package.json` start script, else a Procfile `web:` line, over the code check's or the model's pick.
+    A start command the scan can't read falls back to that pick. Folders shared by several agents keep each
+    agent's own entry.
+  - Each agent row gains an optional `entry_options` list (at most 10 `{"path", "reason"}` items, the entry
+    first; reasons `start_command`, `serves`, `picked`, `runnable`) so a person can pick another start file.
+  - Among Python entry candidates that otherwise tie, a file that serves requests wins over a shorter path.
+  - Jobs take an optional `source.entry` (relative to the source root, inside any subfolder; an invalid one is
+    ignored). The reading and the build are told to start it, and a Dockerfile `CMD` fill that starts another
+    file of the same language starts the named entry instead, as does a Python plan that would otherwise
+    start `agent.py`.
+- Path B rollout (`fi.alk.trainer_adapters.trl.path_b_rollout_func`, `policy_capture.make_path_b_rollout_func`):
+  a missing, ungraded or uncaptured episode now gives a one-token pad row (`env_mask=[0]`, `reward=None`) instead of
+  an empty `[]` row, so the batch keeps one row per task and trial. A `poll_interval` of zero or below is refused
+  before any run starts unless you pass your own `sleep_fn`.
+- Trainer SDK episodes (`fi.alk.trainer`): the call that ends an episode is retried once, under the same action id,
+  when it fails to connect or gets a retryable 5xx, and each episode the TRL adapter drops now logs one warning,
+  `episode dropped (<reason>): <error>`.
+- `alk rl`: a network error prints one `alk rl: ...` line and exits 1 instead of a traceback, and `start-run` takes
+  `--release-digest` to pin the environment version a run trains on.
+- `PolicyCaptureProxy.auth_token` is removed; use `inbound_api_key`, the same token.
+- Retail environment (`fi.alk.environments.retail`): every coded check fails when a change to a customer's records
+  was tried for a customer other than the one in the conversation, including a try the store refused.
 - Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
   - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`
@@ -42,6 +68,32 @@ All notable release changes for Agent Learning Kit are tracked here.
   - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
     returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
     `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+- RL training SDK (`fi.alk.trainer`) covers the calls around a training loop: `check_key`, `environments`,
+  `sessions`, `runs`, `cancel_run`, `wait_for_run`, `start_evaluation` and `evaluation`. `start_run` gains
+  `policy_model`, `parallelism` and `release_digest`; `run_episodes` gains `finished` and
+  `include_tool_calls`. A new `alk rl` command (`check-key`, `environments`, `tasks`, `sessions`, `session`, `runs`,
+  `run`, `start-run`, `cancel`, `eval-start`, `eval`, `finish`) prints each answer as JSON and reads a model
+  endpoint's key from an environment variable, never from an argument.
+- `Episode.speech_tool` (and `await AsyncEpisode.speech_tool()`) names the tool that speaks to the simulated
+  person (one `task_tools?format=openai` call per episode on first read). Once it is known, `say()` speaks through
+  it when no `tool=` is given; before that `say()` still uses `"say"` and makes no extra call.
+- Path B set-up in `fi.alk.trainer_adapters`: `trl.path_b_train_dataset` builds the dataset a Path B rollout reads;
+  `path_b_rollout_func` and `make_path_b_rollout_func` take `training_run=` and `checkpoint=` so every step's hosted
+  run carries the same training run and the trainer's step as its round (`FutureAGILabels` binds to the rollout
+  function too); `PolicyCaptureProxy(port=...)` listens on a port you choose and reports it as `.port`, and a port
+  already in use raises a `RuntimeError` that says how to free it.
+- `fi.alk.trainer_adapters.trl.GRPOTrainer` keeps the newest batch a rollout produced on `last_rollout` (the token
+  ids, log-probs, mask and rewards TRL trained on, plus each row's task handle), for both paths, and binds a
+  `FutureAGILabels` callback to a Path B rollout function as it already did to an environment class.
+  `alk rl finish` names the missing flag when `--policy-base-url` comes without `--policy-model`.
+- Path B policy capture proxy (`fi.alk.trainer_adapters.policy_capture.PolicyCaptureProxy`) now requires the
+  bearer token on every method (`GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` answer 401 without it and 405
+  with it), and refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace;
+  `examples/path_b_grpo.py` passes `proxy.inbound_api_key` as `policy_api_key`.
+- TRL adapter (`fi.alk.trainer_adapters.trl`): a tool whose parameters carry `enum` or `items` is now shown to
+  the model as its `/task_tools?format=openai` schema, so the allowed values and the item types reach the prompt
+  as they do in verl and in the evaluation. Every other tool renders exactly as before. The typed tool methods
+  (the stock `trl.GRPOTrainer` path) gain `Literal` and typed `list` annotations for the same tools.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
   clipped at `max_completion_length` or producing no action never re-run their last turn.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,
@@ -60,6 +112,21 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
   (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
   `process.env.KEY`.
+- Agent scan and framework detection (`fi.alk.harness.scan_walk`, `fi.alk.harness.framework_detection`):
+  JavaScript and TypeScript agents built with `@openai/agents`, `@langchain/langgraph`, the Claude Agent SDK,
+  the Vercel AI SDK (only with `tools`, `maxSteps`, `stopWhen` or an SDK agent class) and other listed SDKs are
+  now found as entry points, and zod schemas parsed against `process.env` or built with `createEnv` are read as
+  settings. Pydantic `BaseSettings` fields (v2 aliases, v1 `Field(env=...)`, an inherited `env_prefix`) are read
+  as settings, `browser_use` and `mcp_agent` are named, and settings read by config modules an entry imports are
+  listed. A local `agents` package (with `__init__.py`) beside the importing file also shadows `openai-agents`, a
+  `workflows` import counts as LlamaIndex only when the repo declares or imports LlamaIndex, and a
+  `package.json` moves only a script agent's folder. Each model client the code builds still requires its own key.
+  Config modules are followed up to three imports deep and 256 files, for agents in a subfolder only.
+  `os.environ.pop` reads are listed, script comments and `import type` lines are not read as code, a script
+  check that logs before it exits or throws still makes its setting required, and a client given its key
+  through a prefixed argument (`openai_api_key=`), a `**` spread, a positional key or an `apiKey` shorthand
+  implies no model key. The `package.json` framework fallback reads the nearest `package.json`, and only for a
+  folder with script source and no Python, under the file limit.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

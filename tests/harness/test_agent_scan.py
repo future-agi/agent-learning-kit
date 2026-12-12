@@ -38,6 +38,10 @@ from fi.alk.harness.scan_walk import Candidate, WalkResult
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 SCRIPT_AGENT = (
+    "import { runAgentLoop } from './loop';\n"
+    "export const agent = runAgentLoop({ llm, tools: [] });\n"
+)
+LISTED_SCRIPT_AGENT = (
     "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
     "export const agent = createReactAgent({ llm, tools: [] });\n"
 )
@@ -968,6 +972,24 @@ def test_an_agent_in_any_script_suffix_beside_a_helper_is_asked_for(tmp_path, ai
     assert _entries(_agents(output)) == ["backend/judge.py", entry]
 
 
+@pytest.mark.parametrize("helper", sorted(HELPERS))
+def test_a_script_agent_the_walk_lists_keeps_the_python_helper_beside_it(
+    tmp_path, ai, helper
+) -> None:
+    files = {
+        "web/src/agent.ts": LISTED_SCRIPT_AGENT,
+        "backend/judge.py": HELPERS[helper],
+    }
+    source = _write(tmp_path / "source", files)
+    output = tmp_path / "out"
+
+    assert _read_mode("github", source, output) == 0
+
+    document = _agents(output)
+    assert ai.calls == []
+    assert sorted(_entries(document)) == ["backend/judge.py", "web/src/agent.ts"]
+
+
 def test_built_vendored_and_config_scripts_do_not_ask_for_the_model(tmp_path, ai) -> None:
     scripts = {
         "tailwind.config.js": False,
@@ -1761,3 +1783,113 @@ def test_the_settings_model_is_asked_only_about_the_rows_the_document_keeps(
 
     [call] = env_ai.calls
     assert len(call["entries"]) == MAX_AGENTS
+
+
+SERVER_TS = (
+    "import express from 'express';\n"
+    "const app = express();\n"
+    "app.get('/health', (_req, res) => res.send('ok'));\n"
+    "app.post('/v1/chat/completions', (_req, res) => res.json({}));\n"
+    "app.listen(process.env.PORT);\n"
+)
+BATCH_TS = (
+    "import { readdirSync, writeFileSync } from 'node:fs';\n"
+    "for (const name of readdirSync('data')) writeFileSync(`out/${name}`, name);\n"
+    "process.exit(0);\n"
+)
+CLIENT_TS = "import Anthropic from '@anthropic-ai/sdk';\nexport const client = new Anthropic();\n"
+START_SCRIPT = json.dumps(
+    {
+        "type": "module",
+        "scripts": {"start": "node src/server.ts", "batch": "node src/main.ts"},
+        "dependencies": {"@anthropic-ai/sdk": "^0.40.0", "express": "^4.19.0"},
+    }
+)
+SERVER_CMD = 'FROM node:22-slim\nWORKDIR /app\nCOPY . .\nCMD ["node","src/server.ts"]\n'
+SERVER_AND_BATCH = {
+    "src/agent.ts": CLIENT_TS,
+    "src/main.ts": BATCH_TS,
+    "src/server.ts": SERVER_TS,
+}
+
+
+@pytest.mark.parametrize(
+    "start",
+    [{"Dockerfile": SERVER_CMD}, {"package.json": START_SCRIPT}],
+    ids=["dockerfile-cmd", "start-script"],
+)
+def test_an_uploads_start_command_decides_its_entry_over_the_models_pick(
+    tmp_path, ai, start
+) -> None:
+    source = _write(tmp_path / "source", {**SERVER_AND_BATCH, **start})
+    ai.outcome = _outcome("pairs", [("", "src/main.ts")])
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert agent["entry"] == "src/server.ts"
+    assert agent["entry_options"] == [
+        {"path": "src/server.ts", "reason": "start_command"},
+        {"path": "src/main.ts", "reason": "picked"},
+        {"path": "src/agent.ts", "reason": "runnable"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        "FROM node:22\nCMD node src/server.ts | tee run.log\n",
+        'FROM node:22\nCMD ["node", \n',
+        'FROM node:22\nCMD ["node", "dist/server.js"]\n',
+    ],
+    ids=["shell-pipe", "broken-json", "missing-file"],
+)
+def test_a_dockerfile_the_scan_cannot_use_keeps_the_models_pick(
+    tmp_path, ai, dockerfile
+) -> None:
+    source = _write(tmp_path / "source", {**SERVER_AND_BATCH, "Dockerfile": dockerfile})
+    ai.outcome = _outcome("pairs", [("", "src/main.ts")])
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert agent["entry"] == "src/main.ts"
+    assert agent["entry_options"][:2] == [
+        {"path": "src/main.ts", "reason": "picked"},
+        {"path": "src/server.ts", "reason": "serves"},
+    ]
+
+
+def test_agents_sharing_a_folder_keep_their_own_entries(tmp_path, ai) -> None:
+    source = _write(tmp_path / "source", {**SERVER_AND_BATCH, "Dockerfile": SERVER_CMD})
+    ai.outcome = _outcome("pairs", [("", "src/main.ts"), ("", "src/agent.ts")])
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    document = _agents(tmp_path / "out")
+    assert sorted(_entries(document)) == ["src/agent.ts", "src/main.ts"]
+    for agent in document["agents"]:
+        options = agent["entry_options"]
+        assert options[0] == {"path": agent["entry"], "reason": "picked"}
+        assert {"path": "src/server.ts", "reason": "start_command"} in options
+
+
+def test_a_walk_rows_entry_follows_its_folders_dockerfile(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "graph.py": GRAPH,
+            "app.py": "import graph\n",
+            "Dockerfile": 'FROM python:3.12\nCMD ["python", "app.py"]\n',
+        },
+    )
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert ai.calls == []
+    assert agent["entry"] == "app.py"
+    assert agent["entry_options"] == [
+        {"path": "app.py", "reason": "start_command"},
+        {"path": "graph.py", "reason": "picked"},
+    ]

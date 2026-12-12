@@ -1,0 +1,7 @@
+{
+  "name": "one",
+  "instruction": "Check account 1.",
+  "sub_goals": [
+    "found"
+  ]
+}

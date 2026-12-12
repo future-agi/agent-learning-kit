@@ -236,7 +236,11 @@ access at all:
 
 Bindings are small adapters to the callable the repository ships. There is no generated-handler
 fallback. If the callable cannot be imported or the shipped service cannot start, the build stops
-and reports the missing runtime/configuration seam.
+and reports the missing runtime/configuration seam. Static tool binding verdicts (`tool_binding.py`)
+classify every declared tool from the contract and source using one closed vocabulary (`bound`,
+`factory_created`, `not_module_level`, `no_entrypoint`, `started_as_script`, `import_failed`,
+`call_failed`); the verdict is written into `extension.tool_binding` on the agent document so
+Definition flags unbindable tools before a build starts.
 
 **The distinction the whole design turns on** (`runtime.py`):
 
@@ -577,6 +581,10 @@ The target itself may execute tools during the request.
 Failed requests prevent certification. Candidate configuration errors use the
 existing source-backed runtime-plan repair budget. Authentication and unexplained
 application failures remain errors; they do not permit rewriting scenario outcomes.
+When every observed tool call stops before reaching the world and tool evidence is
+required, chat readiness joins each called tool with its static binding verdict,
+sets `FailureCause.TOOL_NOT_BOUND` and `ReasonCode.TOOL_NOT_BOUND` with bounded
+per-tool entries in `failure-cause.json`, and names the expected tool shape.
 Each attempt retains a bounded sanitized receipt under `generic-harness/chat-readiness`.
 ALK resets a successful disposable instance before continuing and closes failed
 instances. Certificates require explicit `chat_ingress` evidence. Voice and external
