@@ -161,7 +161,7 @@ _TARGET_KEYS = (
 
 def _why_it_failed(done: StageDone) -> str:
     """What actually went wrong, said in terms somebody can act on."""
-    said = "; ".join(str(error) for error in done.errors)[:400]
+    said = _redact_text("; ".join(str(error) for error in done.errors), [], [])[:400]
     if "invalid_rapt" in said or "invalid_grant" in said:
         return (
             "the provider rejected the credentials. GOOGLE_APPLICATION_CREDENTIALS is probably "
@@ -489,7 +489,10 @@ class Stage:
             # The reported outcome alone is not the outcome. A call that failed upstream can
             # still arrive saying "success", so reporting it verbatim tells somebody their
             # stage worked when nothing happened at all.
-            failed = bool(received.is_error or received.api_error_status)
+            failed = bool(
+                received.is_error or received.api_error_status or received.errors
+                or received.outcome == "failed" or received.outcome.startswith("error")
+            )
             turn.outcome = "failed" if failed else received.outcome
             turn.turns = received.turns
             turn.cost_usd = received.cost_usd

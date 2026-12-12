@@ -1096,7 +1096,10 @@ def test_certify_only_rejection_records_the_closed_cause_and_no_guest_text(
     )
 
     recorded = (tmp_path / "cause.json").read_text()
-    assert json.loads(recorded) == {"cause": cause}
+    payload = json.loads(recorded)
+    assert payload["schema_version"] == 2
+    assert payload["cause"] == cause
+    assert set(payload) == {"schema_version", "cause", "kit_version"}
     assert "HELD-BACK" not in recorded
 
 

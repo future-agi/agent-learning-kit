@@ -1301,3 +1301,34 @@ def test_the_cli_counts_a_reader_whose_turn_limit_it_does_not_know_and_says_so(
     assert closing == [(False, 1)]
     assert _counted(output) == len(_streamed())
     assert "turn limit is not known" in caplog.text
+
+
+@pytest.mark.parametrize("subtype", ["success", "error_max_turns"])
+def test_failed_result_preserves_provider_detail_when_errors_are_empty(subtype):
+    from fi.alk.harness.session import _why_it_failed
+
+    result = _result({})
+    result.subtype = subtype
+    result.is_error = subtype == "success"
+    result.result = "Provider rejected request: quota exceeded"
+    done = _done(_session(), result)
+    assert done.is_error
+    assert "quota exceeded" in _why_it_failed(done)
+
+
+def test_successful_result_text_is_not_a_provider_error():
+    result = _result({})
+    result.result = "The mapping is ready."
+    done = _done(_session(), result)
+    assert not done.is_error and not done.errors
+
+
+def test_provider_error_redacts_credentials_before_truncation():
+    from fi.alk.harness.session import _why_it_failed
+
+    result = _result({})
+    result.is_error = True
+    result.result = "Quota exceeded at https://user:private-password@example.test/api?api_key=private-key"
+    said = _why_it_failed(_done(_session(), result))
+    assert "Quota exceeded" in said
+    assert "private-password" not in said and "private-key" not in said
