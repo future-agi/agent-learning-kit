@@ -250,7 +250,9 @@ def save(session: Session) -> None:
 
 def load(identifier: str, base: Path | None = None) -> Session | None:
     path = root(base) / identifier
-    if not path.is_dir():
+    # Same rule as remove(): only a folder directly inside the sessions root is a session, so an
+    # id like "..", "../x" or an absolute path can never open some other directory.
+    if path.resolve().parent != root(base).resolve() or not path.is_dir():
         return None
     body: dict[str, Any] = {}
     found = path / META

@@ -7223,6 +7223,24 @@ def test_deleting_a_session_will_not_reach_outside_the_sessions_root(tmp_path):
     assert not one.path.exists()
 
 
+def test_loading_a_session_will_not_reach_outside_the_sessions_root(tmp_path):
+    """Only a folder directly inside the sessions root can be opened as a session."""
+    from fi.alk.harness import sessions
+
+    one = sessions.create(agent="kept", base=tmp_path)
+    outsider = tmp_path.parent / "not-a-session"
+    outsider.mkdir(exist_ok=True)
+
+    assert sessions.load("../not-a-session", tmp_path) is None
+    assert sessions.load(str(outsider), tmp_path) is None
+    assert sessions.load("..", tmp_path) is None
+    assert sessions.load(".", tmp_path) is None
+
+    loaded = sessions.load(one.id, tmp_path)
+    assert loaded is not None
+    assert loaded.id == one.id
+
+
 def test_any_stage_whose_input_exists_can_be_opened(tmp_path):
     """Stages are not a wizard. Coming back to correct a contract after the world is built is
     the ordinary case, so what cannot be skipped is the input, not the order."""
