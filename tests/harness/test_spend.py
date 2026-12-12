@@ -506,7 +506,22 @@ def test_the_price_table_agrees_with_the_platform_model_table():
 
         pytest.skip("platform checkout not beside this repo")
 
-    models = json.loads(table.read_text(encoding="utf-8"))
+    # The table of record is the platform's dev branch; the checkout's working tree may be on any
+    # branch, and an older one holds older prices. The working tree is read only when git can't
+    # give the dev branch.
+    import subprocess
+
+    platform = table.parents[3]
+    at_dev = f"origin/dev:{table.relative_to(platform).as_posix()}"
+    shown = subprocess.run(
+        ["git", "-C", str(platform), "show", at_dev],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    models = json.loads(
+        shown.stdout if shown.returncode == 0 else table.read_text(encoding="utf-8")
+    )
     # Today's rates only: the gateway's table holds no schedule yet.
     for name in PRICES_PER_MILLION:
         rates = current_rates(name)

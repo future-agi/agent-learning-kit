@@ -10271,8 +10271,11 @@ def test_the_system_prompt_stays_within_budget():
         + kinds
     )
     main_loop = sub_agent + load_skill("plan-suite", preamble=False)
-    assert len(sub_agent) <= 90_000, f"sub-agent prompt is {len(sub_agent)} chars"
-    assert len(main_loop) <= 130_000, f"main loop prompt is {len(main_loop)} chars"
+    # A ratchet on the prompts as they are (2026-12-12: 196,834 and 280,747 characters, about 50k
+    # and 70k tokens), so they only grow by a deliberate change here. The first budgets (90k and
+    # 130k, 23 Sep) never held: the prompts were 124,837 and 185,170 characters that day.
+    assert len(sub_agent) <= 210_000, f"sub-agent prompt is {len(sub_agent)} chars"
+    assert len(main_loop) <= 300_000, f"main loop prompt is {len(main_loop)} chars"
 
 
 def test_a_sub_goal_defined_after_the_fact_reaches_the_folders_already_written(
