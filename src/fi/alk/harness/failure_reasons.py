@@ -43,7 +43,9 @@ MAX_EVIDENCE = 8
 MAX_EVIDENCE_LINE = 1_000_000
 MAX_TOOLS = 12
 MAX_TOOL_NAME_CHARS = 128
+MAX_TOOL_PATH_CHARS = 128
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_SAFE_TOOL_PATH_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
 NO_ERROR_GIVEN = "no error given"
 
 
@@ -407,6 +409,15 @@ def _valid_tool_line(line: Any) -> bool:
     )
 
 
+def is_safe_tool_path(value: Any) -> bool:
+    """Return True when ``value`` is a portable relative path accepted by Platform's ``_SAFE_PATH_RE``."""
+    return (
+        isinstance(value, str)
+        and is_portable_relative_path(value, max_chars=MAX_TOOL_PATH_CHARS)
+        and _SAFE_TOOL_PATH_RE.fullmatch(value) is not None
+    )
+
+
 def sanitize_tool_binding(item: Any) -> ToolBinding | None:
     """Normalize a ``ToolBinding`` to safe C1 bounds, dropping bad path/line without losing the tool."""
     if (
@@ -415,12 +426,7 @@ def sanitize_tool_binding(item: Any) -> ToolBinding | None:
         or not _valid_tool_name(item.tool)
     ):
         return None
-    safe_path = (
-        item.path
-        if item.path is not None
-        and is_portable_relative_path(item.path, max_chars=MAX_CANDIDATE_CHARS)
-        else None
-    )
+    safe_path = item.path if is_safe_tool_path(item.path) else None
     safe_line = (
         item.line
         if safe_path is not None and _valid_tool_line(item.line)
@@ -872,10 +878,13 @@ def build_failure_cause_payload(
         payload["kit_sha"] = kit_sha
 
     if reason is not None:
+        strict_tool_paths = reason.code is ReasonCode.TOOL_NOT_BOUND
         candidates: list[str] = []
         seen_candidates: set[str] = set()
         for item in reason.candidates:
             if not is_portable_relative_path(item, max_chars=MAX_CANDIDATE_CHARS):
+                continue
+            if strict_tool_paths and not is_safe_tool_path(item):
                 continue
             if item in seen_candidates:
                 continue
@@ -892,6 +901,7 @@ def build_failure_cause_payload(
             if (
                 path is None
                 or not is_portable_relative_path(path, max_chars=MAX_CANDIDATE_CHARS)
+                or (strict_tool_paths and not is_safe_tool_path(path))
                 or not isinstance(line, int)
                 or isinstance(line, bool)
                 or not (1 <= line <= MAX_EVIDENCE_LINE)
@@ -963,6 +973,7 @@ __all__ = [
     "MAX_FAILURE_CAUSE_BYTES",
     "MAX_TOOLS",
     "MAX_TOOL_NAME_CHARS",
+    "MAX_TOOL_PATH_CHARS",
     "NO_ERROR_GIVEN",
     "REASON_BUCKETS",
     "REASON_OWNERS",
@@ -978,6 +989,7 @@ __all__ = [
     "find_pyproject_optional_dependency_line",
     "has_env_missing_signal",
     "is_portable_relative_path",
+    "is_safe_tool_path",
     "normalize_unsupported_language",
     "portable_candidates",
     "reason_of",

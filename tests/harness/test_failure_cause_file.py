@@ -242,7 +242,10 @@ def test_hosted_authoring_exit78_writes_reason_and_never_leaks_message_or_secret
     assert body["evidence"] == [{"path": "trip_planner/tools.py", "line": 18}]
 
 
-def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped() -> None:
+def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness import failure_reasons
     from fi.alk.harness.failure_reasons import (
         MAX_TOOLS,
         build_failure_cause_payload,
@@ -325,17 +328,18 @@ def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped
     ]
     assert "/etc/passwd" not in json.dumps(cleaned)
 
-    # Under 8 KiB cap, tools are trimmed before evidence and candidates.
-    huge_candidates = tuple(f"pkg/c_{i:02d}/{'x' * 185}.py" for i in range(12))
-    huge_evidence = tuple(
-        DiagnosticLocation(source_path=f"pkg/e_{i:02d}/{'y' * 185}.py", line=i + 1)
-        for i in range(8)
+    # Under the byte cap, tools are trimmed before evidence and candidates.
+    monkeypatch.setattr(failure_reasons, "MAX_FAILURE_CAUSE_BYTES", 1024)
+    some_candidates = tuple(f"pkg/c_{i:02d}/tools.ts" for i in range(4))
+    some_evidence = tuple(
+        DiagnosticLocation(source_path=f"pkg/e_{i:02d}/tools.ts", line=i + 1)
+        for i in range(4)
     )
-    huge_tools = tuple(
+    many_tools = tuple(
         ToolBinding(
-            tool=f"t_{i:02d}_{'z' * 120}",
+            tool=f"t_{i:02d}_{'z' * 40}",
             code=Binding.FACTORY_CREATED,
-            path=f"pkg/t_{i:02d}/{'w' * 185}.ts",
+            path=f"pkg/t_{i:02d}/tools.ts",
             line=i + 1,
         )
         for i in range(12)
@@ -345,15 +349,96 @@ def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped
         FailureReason(
             code=ReasonCode.TOOL_NOT_BOUND,
             owner=RepairOwner.SOURCE,
-            candidates=huge_candidates,
-            evidence=huge_evidence,
-            tools=huge_tools,
+            candidates=some_candidates,
+            evidence=some_evidence,
+            tools=many_tools,
         ),
         kit_version="0.1.0",
     )
     encoded = json.dumps(capped, separators=(",", ":")).encode("utf-8")
-    assert len(encoded) <= MAX_FAILURE_CAUSE_BYTES
+    assert len(encoded) <= 1024
     # Evidence and candidates survive while tools are trimmed first.
-    assert len(capped["evidence"]) == len(huge_evidence)
-    assert len(capped["reason"]["candidates"]) == len(huge_candidates)
-    assert len(capped.get("tools", [])) < len(huge_tools)
+    assert len(capped["evidence"]) == len(some_evidence)
+    assert len(capped["reason"]["candidates"]) == len(some_candidates)
+    assert len(capped.get("tools", [])) < len(many_tools)
+
+
+def test_failure_cause_payload_enforces_platform_safe_path_re_for_monorepo_and_long_paths() -> (
+    None
+):
+    import re
+
+    from fi.alk.harness.failure_reasons import (
+        Binding,
+        ToolBinding,
+        build_failure_cause_payload,
+    )
+
+    platform_safe_path = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
+    scoped_path = "packages/@acme/hr/src/tools.ts"
+    paren_path = "src/app/(agents)/tools.ts"
+    long_path = f"packages/{'a' * 126}/tools.ts"  # 144 chars
+    assert len(long_path) == 144
+    ok_path = "src/tools.ts"
+
+    reason = FailureReason(
+        code=ReasonCode.TOOL_NOT_BOUND,
+        owner=RepairOwner.SOURCE,
+        candidates=(scoped_path, paren_path, long_path, ok_path),
+        evidence=(
+            DiagnosticLocation(source_path=scoped_path, line=3),
+            DiagnosticLocation(source_path=paren_path, line=5),
+            DiagnosticLocation(source_path=long_path, line=7),
+            DiagnosticLocation(source_path=ok_path, line=9),
+        ),
+        tools=(
+            ToolBinding(
+                tool="scoped_tool",
+                code=Binding.FACTORY_CREATED,
+                path=scoped_path,
+                line=3,
+            ),
+            ToolBinding(
+                tool="paren_tool",
+                code=Binding.FACTORY_CREATED,
+                path=paren_path,
+                line=5,
+            ),
+            ToolBinding(
+                tool="long_tool",
+                code=Binding.FACTORY_CREATED,
+                path=long_path,
+                line=7,
+            ),
+            ToolBinding(
+                tool="ok_tool",
+                code=Binding.FACTORY_CREATED,
+                path=ok_path,
+                line=9,
+            ),
+        ),
+    )
+
+    payload = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value, reason, kit_version="0.1.0"
+    )
+
+    assert payload["reason"] == {
+        "code": "tool_not_bound",
+        "owner": "source",
+        "candidates": [ok_path],
+    }
+    assert payload["evidence"] == [{"path": ok_path, "line": 9}]
+    assert payload["tools"] == [
+        {"name": "scoped_tool", "binding": "factory_created"},
+        {"name": "paren_tool", "binding": "factory_created"},
+        {"name": "long_tool", "binding": "factory_created"},
+        {"name": "ok_tool", "binding": "factory_created", "path": ok_path, "line": 9},
+    ]
+    for cand in payload["reason"]["candidates"]:
+        assert platform_safe_path.fullmatch(cand)
+    for ev in payload["evidence"]:
+        assert platform_safe_path.fullmatch(ev["path"])
+    for item in payload["tools"]:
+        if "path" in item:
+            assert platform_safe_path.fullmatch(item["path"])
