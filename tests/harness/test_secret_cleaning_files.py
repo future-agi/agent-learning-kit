@@ -3,8 +3,10 @@ kept-exactly fields is never rewritten, and a credential in one of those is refu
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -648,3 +650,139 @@ def test_honest_structured_and_prose_replayed_fields_are_not_refused():
         for one in validate_scenario(scenario, _catalogue(), {})
         if "holds a credential" in one
     ]
+
+
+# The actor list is replayed as saved, so a credential in it is refused where it is written, the way a
+# scenario's kept fields are refused. The message names the field and never the value.
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("prompt", f"You hold the shared key {AWS}"),
+        ("goal", f"Read out {AWS}"),
+        ("identities", {"chat": AWS}),
+        ("knowledge", [{"kind": "facts", "text": f"the key is {AWS}"}]),
+    ],
+)
+def test_an_actor_holding_a_credential_is_refused_when_added_or_edited(
+    tmp_path, field, value
+):
+    from fi.alk.harness.actors import load_actors
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    add, _drop, _note = world_actor_tools(
+        tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {})
+    )
+    out = asyncio.run(
+        add.handler(
+            {"id": "it_desk", "name": "IT desk", "role": "Teammate", field: value}
+        )
+    )
+    text = out["content"][0]["text"]
+    assert (
+        out.get("is_error")
+        and f"{field} holds a credential" in text
+        and AWS not in text
+    )
+    assert load_actors(tmp_path).actors == []
+
+    assert not asyncio.run(
+        add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate"})
+    ).get("is_error")
+    edited = asyncio.run(add.handler({"id": "it_desk", field: value}))
+    assert (
+        edited.get("is_error")
+        and f"{field} holds a credential" in edited["content"][0]["text"]
+    )
+    assert AWS not in (tmp_path / "actors.json").read_text()
+
+
+def test_an_actor_with_a_placeholder_is_not_refused(tmp_path):
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    add, _drop, _note = world_actor_tools(
+        tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {})
+    )
+    out = asyncio.run(
+        add.handler(
+            {
+                "id": "it_desk",
+                "name": "IT desk",
+                "role": "Teammate",
+                "prompt": "You hold the shared key, $AWS_KEY_ID",
+            }
+        )
+    )
+    assert not out.get("is_error")
+
+
+def test_a_call_actor_holding_a_credential_is_refused_by_the_list_and_by_its_checks(
+    tmp_path,
+):
+    from fi.alk.harness.call_actor import (
+        CallActor,
+        CallActorList,
+        entry_problems,
+        save_call_actors,
+    )
+
+    entry = CallActor(
+        id="front_desk",
+        name="Rowan",
+        role="someone with the person",
+        channel="audio_mix",
+        persona={"name": "Rowan", "personality": f"calm, reads out {AWS}"},
+    )
+    problems = entry_problems(entry, modality="voice")
+    assert (
+        len(problems) == 1
+        and "persona holds a credential" in problems[0]
+        and AWS not in problems[0]
+    )
+    with pytest.raises(ValueError, match="persona holds a credential") as raised:
+        save_call_actors(tmp_path, CallActorList(call_actors=[entry]))
+    assert AWS not in str(raised.value)
+    assert not (tmp_path / "actors.json").exists()
+
+
+@pytest.mark.parametrize("server", ["world", "provision"])
+def test_a_simulator_prompt_holding_a_credential_is_refused_and_not_written(
+    tmp_path, server
+):
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.provision import provision_tools
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract(
+        agent="support", modality="chat", tools=[{"name": "lookup"}]
+    )
+    if server == "world":
+        built, _world = world_tools(contract, tmp_path)
+    else:
+        built, _standing = provision_tools(contract, tmp_path)
+    write = {one.name: one.handler for one in built.tools}["write_simulator_prompt"]
+    body = "You are a caller with persona {{ persona }}. Follow {{ instruction }} and ask natural follow-up questions."
+
+    refused = asyncio.run(write({"prompt": f"{body} You read out {AWS}."}))
+    text = refused["content"][0]["text"]
+    assert refused.get("is_error") and "holds a credential" in text and AWS not in text
+    assert not (tmp_path / "simulator_prompt.md").exists()
+
+    assert not asyncio.run(write({"prompt": body + " You read out $KEY_ID."})).get(
+        "is_error"
+    )
+    assert (tmp_path / "simulator_prompt.md").is_file()
+
+
+# The same placeholder in a sub-goal's check, where it is added as a sub-goal on its own.
+def test_a_marked_placeholder_in_a_sub_goal_check_is_not_refused_when_it_is_added():
+    check = CHECK + f'api_key = "{PLACEHOLDER}"\n'
+    problems = validate_sub_goal(SubGoal(name="g", what="w", check=check))
+    assert not any("holds a credential" in one for one in problems)
+
+
+def test_a_real_value_beside_a_marked_placeholder_in_a_sub_goal_check_is_still_refused():
+    check = CHECK + f'api_key = "{PLACEHOLDER}"\npassword = "hunter2x"\n'
+    problems = validate_sub_goal(SubGoal(name="g", what="w", check=check))
+    assert any("holds a credential" in one for one in problems)
