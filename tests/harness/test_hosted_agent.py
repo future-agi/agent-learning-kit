@@ -159,3 +159,46 @@ def test_a_cancel_that_is_not_a_stop_is_never_billed_completed(
 
     assert adapter.uploads == []
     assert [record["outcome"] for record in usage.records] == ["failed"]
+
+
+def test_an_agent_failure_mid_call_keeps_the_call_and_bills_the_agent(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness.hosted_scheduler import CallAborted, CallOutcome
+
+    adapter, usage = _Adapter(), _Usage()
+    monkeypatch.setattr(hosted_agent, "_client", lambda: None)
+    monkeypatch.setattr(hosted_agent, "_clear_tool_trace_calls", lambda _dsn: None)
+    monkeypatch.setattr(hosted_agent, "_read_tool_trace", lambda _runtime: ())
+
+    async def converse(*_args, **_kwargs):
+        transcript = Transcript(
+            exchanges=[
+                Exchange("customer", "Refund order 1043"),
+                Exchange("agent", "Looking it up"),
+            ]
+        )
+        transcript.simulator_input_tokens = 40
+        transcript.simulator_output_tokens = 2
+        exc = RuntimeError("model went away")
+        exc.partial_transcript = transcript  # type: ignore[attr-defined]
+        raise exc
+
+    monkeypatch.setattr(hosted_agent, "converse", converse)
+    runner = hosted_agent.HostedAgentCallRunner(adapter, _context(tmp_path, usage))
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(
+            runner.run(
+                SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _runtime()
+            )
+        )
+
+    assert caught.value.code == "target_agent_failed"
+    assert isinstance(caught.value.partial, CallOutcome)
+    assert caught.value.partial.turns == 2
+    (record,) = usage.records
+    assert (record["outcome"], record["amount"], record["failure_domain"]) == (
+        "failed",
+        42,
+        "agent",
+    )

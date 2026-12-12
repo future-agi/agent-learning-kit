@@ -229,3 +229,7 @@ def test_failure_domain_for_code_stays_in_sync_with_hosted_scheduler() -> None:
     assert failure_domain_for_code("target_agent_failed") is FailureDomain.AGENT
     for code, domain in _FAILURE_DOMAINS_BY_CODE.items():
         assert _CODE_DOMAIN[code] is domain
+    # Every code the scheduler blames on the agent is billed to the agent, never as a platform failure.
+    for code, domain in _CODE_DOMAIN.items():
+        if domain is FailureDomain.AGENT:
+            assert failure_domain_for_code(code) is FailureDomain.AGENT, code

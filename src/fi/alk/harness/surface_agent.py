@@ -140,6 +140,17 @@ async def run_surface_episode(
             int(getattr(policy, "tokens", 0) or 0),
             int(getattr(exc, "spent_tokens", 0) or 0),
         )
+        # What the call did before it failed, so the runner can still report the call.
+        if getattr(exc, "partial_episode", None) is None:
+            exc.partial_episode = SurfaceEpisodeResult(  # type: ignore[attr-defined]
+                status="aborted",
+                steps=steps_taken,
+                turns=turns_taken,
+                tokens=exc.spent_tokens,  # type: ignore[attr-defined]
+                messages=list(messages),
+                actions=list(actions_log),
+                calls=list(calls),
+            )
         return exc
 
     try:
@@ -1036,8 +1047,9 @@ class SurfaceAgentCallRunner:
             )
             transcript = _episode_transcript(task, episode)
         except CallAborted as exc:
+            # The call started: report what it kept (below), then raise.
             failure = exc
-            raise
+            episode = getattr(exc, "partial_episode", None)
         except asyncio.CancelledError as exc:
             if not self._context.stop_requested():
                 raise
@@ -1047,8 +1059,8 @@ class SurfaceAgentCallRunner:
                 f"surface_agent_failed: {type(exc).__name__}: {exc}",
                 code="target_agent_failed",
             )
+            wrapped.__cause__ = exc
             failure = wrapped
-            raise wrapped from exc
         finally:
             sealing.set()
             spent_tokens = (
@@ -1116,7 +1128,9 @@ class SurfaceAgentCallRunner:
             ended_at=format_rfc3339_millis(ended),
             duration_ms=_duration_ms(started, ended),
             transcript_artifact=transcript_id,
-            stop_reason=episode.status if episode is not None else None,
+            stop_reason=(
+                episode.status if episode is not None and failure is None else None
+            ),
             messages=canonical_messages,
             evidence_collected=trace is not None,
             tool_capture_failed=trace is None,
@@ -1124,6 +1138,10 @@ class SurfaceAgentCallRunner:
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")
+            raise failure
+        if failure is not None:
+            if failure.partial is None:
+                failure.partial = outcome
             raise failure
         return outcome
 

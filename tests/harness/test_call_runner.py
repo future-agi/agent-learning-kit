@@ -3451,6 +3451,24 @@ def test_failed_text_call_reports_partial_tokens_and_failure_domain() -> None:
     assert reporter.recorded[0]["outcome"] == "failed"
     assert reporter.recorded[0]["failure_domain"] == "simulator"
 
+    for code, domain in (
+        ("target_timeout", "agent"),
+        ("target_auth_failed", "agent"),
+        ("target_protocol_error", "agent"),
+        ("policy_protocol_error", "agent"),
+        ("simulator_stalled", "simulator"),
+        ("not_a_known_code", "infrastructure"),
+    ):
+        reporter.recorded.clear()
+        failure = CallAborted("call failed", code=code)
+        asyncio.run(record())
+        (one,) = reporter.recorded
+        assert (one["action"], one["outcome"], one["failure_domain"]) == (
+            "text_call",
+            "failed",
+            domain,
+        ), code
+
 
 def test_a_timed_out_call_with_a_real_conversation_is_graded_not_aborted(
     tmp_path: Path,

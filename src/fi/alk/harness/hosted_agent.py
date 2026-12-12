@@ -423,8 +423,9 @@ class HostedAgentCallRunner:
                 world_root=self._context.bundle_dir,
             )
         except CallAborted as exc:
+            # The call started: seal what it kept below, then raise.
             failure = exc
-            raise
+            transcript = getattr(exc, "partial_transcript", None) or Transcript()
         except asyncio.CancelledError as exc:
             if not self._context.stop_requested():
                 raise
@@ -435,11 +436,12 @@ class HostedAgentCallRunner:
                 f"hosted_agent_failed: {type(exc).__name__}: {exc}",
                 code="target_agent_failed",
             )
+            wrapped.__cause__ = exc
             partial = getattr(exc, "partial_transcript", None)
             if partial is not None:
                 wrapped.partial_transcript = partial  # type: ignore[attr-defined]
             failure = wrapped
-            raise wrapped from exc
+            transcript = partial or Transcript()
         finally:
             sealing.set()
             await _record_text_usage(
@@ -481,5 +483,9 @@ class HostedAgentCallRunner:
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")
+            raise failure
+        if failure is not None:
+            if failure.partial is None:
+                failure.partial = outcome
             raise failure
         return outcome
