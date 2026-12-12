@@ -319,7 +319,9 @@ def test_agent_document_carries_framework(
     framework = {"name": "crewai", "version": None}
     assert payload["agent"]["agent"]["extension"]["framework"] == framework
     assert payload["agent"]["agent"] == build_authored_agent(
-        contract, framework=framework
+        contract,
+        framework=framework,
+        tool_binding={"tools": [{"name": "find_slots", "binding": "no_entrypoint"}]},
     )
 
 
