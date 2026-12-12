@@ -1587,47 +1587,14 @@ class LocalSandbox:
                     config_controller, config_runtime = _configuration_environment(
                         job.agent.config
                     )
-                    # The job's own values win over its connector configuration.
-                    runtime_configuration = {
-                        **config_runtime,
-                        **{
-                            name: value
-                            for name, value in resolved_secrets.items()
-                            if name in runtime_names
-                        },
-                    }
-                    file_names = {
-                        str(name) for name in job.metadata.get("secret_file_names", [])
-                    }
-                    controller_configuration = {
-                        **config_controller,
-                        # The job's own values for connection names are the controller's too.
-                        **{
-                            name: value
-                            for name, value in resolved_secrets.items()
-                            if name in runtime_names
-                            and name in CONTROLLER_CONNECTION_NAMES
-                            and name not in file_names
-                            and name not in target_aliases
-                        },
-                        **{
-                            name: value
-                            for name, value in resolved_secrets.items()
-                            if name not in runtime_names
-                        },
-                    }
-                    child_environment = worker_environment(
-                        controller_configuration,
-                        runtime_configuration=runtime_configuration,
-                    )
-                    # The provisioner must explicitly pass customer-provided values into
-                    # Dockerfile/generated runtime containers.  Persist names only; values stay
-                    # in this child process environment and never enter the job or bundle.
-                    child_environment[RUNTIME_CONFIGURATION_NAMES_ENV] = ",".join(
-                        sorted(runtime_configuration)
-                    )
-                    child_environment[TARGET_PROVIDER_ALIASES_ENV] = ",".join(
-                        sorted(target_aliases)
+                    child_environment = _worker_child_environment(
+                        job=job,
+                        output=output,
+                        resolved_secrets=resolved_secrets,
+                        runtime_names=runtime_names,
+                        target_aliases=target_aliases,
+                        config_controller=config_controller,
+                        config_runtime=config_runtime,
                     )
                     child_environment["ALK_RUNTIME_SECRET_FILE_NAMES"] = ",".join(
                         sorted(self._ephemeral_secret_file_names.get(job.job_id, set()))
@@ -2624,6 +2591,73 @@ def _dev_mode() -> bool:
         and _unauthenticated_allowed()
         and _is_loopback(os.getenv("ALK_SANDBOX_HOST", "127.0.0.1"))
     )
+
+
+def _worker_child_environment(
+    *,
+    job: Any,
+    output: Path,
+    resolved_secrets: dict[str, str],
+    runtime_names: set[str],
+    target_aliases: set[str],
+    config_controller: dict[str, str],
+    config_runtime: dict[str, str],
+    host_environment: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Compose the sandbox worker environment, isolating non-secret build inputs to runtime config.
+
+    Non-secret build inputs are read directly from ``job.metadata["build_inputs"]`` (plus any
+    pre-existing ``output/authoring/.futureagi/build-inputs.json``) and routed ONLY into
+    ``runtime_configuration`` — never into ``controller_configuration`` or ``resolved_secrets``.
+    """
+    from .input_requests import load_build_input_env, non_secret_build_input_env
+
+    build_input_runtime = {
+        **non_secret_build_input_env(job),
+        **load_build_input_env(output / "authoring"),
+    }
+    # The job's own values win over its connector configuration and build inputs.
+    runtime_configuration = {
+        **config_runtime,
+        **build_input_runtime,
+        **{
+            name: value
+            for name, value in resolved_secrets.items()
+            if name in runtime_names
+        },
+    }
+    metadata = getattr(job, "metadata", None) or {}
+    file_names = {str(name) for name in metadata.get("secret_file_names", [])}
+    controller_configuration = {
+        **config_controller,
+        # The job's own values for connection names are the controller's too.
+        **{
+            name: value
+            for name, value in resolved_secrets.items()
+            if name in runtime_names
+            and name in CONTROLLER_CONNECTION_NAMES
+            and name not in file_names
+            and name not in target_aliases
+        },
+        **{
+            name: value
+            for name, value in resolved_secrets.items()
+            if name not in runtime_names
+        },
+    }
+    child_environment = worker_environment(
+        controller_configuration,
+        runtime_configuration=runtime_configuration,
+        host_environment=host_environment,
+    )
+    # The provisioner must explicitly pass customer-provided values into
+    # Dockerfile/generated runtime containers.  Persist names only; values stay
+    # in this child process environment and never enter the job or bundle.
+    child_environment[RUNTIME_CONFIGURATION_NAMES_ENV] = ",".join(
+        sorted(runtime_configuration)
+    )
+    child_environment[TARGET_PROVIDER_ALIASES_ENV] = ",".join(sorted(target_aliases))
+    return child_environment
 
 
 def _resolve_local_references(

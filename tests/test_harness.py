@@ -172,12 +172,12 @@ def test_a_provider_schema_marks_only_required_arguments_and_carries_limits():
     }
 
 
-def test_a_provider_schema_without_required_arguments_still_requires_them_all():
+def test_a_provider_schema_without_required_arguments_requires_none():
     from fi.alk.providers.agent import _authored_tool
 
     tool = _authored_tool({"name": "order", "args": ["item_id", "quantity"]}, [])
 
-    assert tool["parameters"]["required"] == ["item_id", "quantity"]
+    assert tool["parameters"]["required"] == []
 
 
 def test_brief_carries_argument_types_into_downstream_prompts():
@@ -5014,6 +5014,8 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "door_unreached",
         # Set by the gate from the reading's answer: a browser agent needs a browser.
         "environment_needs",
+        # Set by kit-owned observe_request_shape adaptation, never by submit_contract.
+        "content_type",
     }
 
     def named(model: type[BaseModel]) -> list[str]:
@@ -5712,6 +5714,8 @@ def test_hosted_claude_session_uses_durable_resume_and_restricted_tools(
     assert options.resume == "provider-session-id"
     assert options.session_store is transcript_store
     assert options.session_store_flush == "eager"
+    # One large CLI message must not fail the turn at the SDK's 1 MiB default (TH-14896).
+    assert options.max_buffer_size == 32 * 1024 * 1024
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert options.env["CLAUDE_CODE_PROJECT_DIR_NAME"] == "conversation-stage"
     assert options.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".claude")

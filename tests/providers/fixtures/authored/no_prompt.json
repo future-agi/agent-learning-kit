@@ -72,7 +72,7 @@
     "name": "faq-bot",
     "provider_ref": null,
     "schema_version": "1.0",
-    "setup_hash": "sh1:623c59ec1c95beda440c199e89e00053fd26d61c624185f44f990d5a38d6fb7e",
+    "setup_hash": "sh1:6b67e314ce17bc1e95127ad6a384cdd291c05cee83fc8b2da6913d25d910725f",
     "supports": [],
     "telephony": [],
     "tools": [
@@ -85,9 +85,7 @@
           "properties": {
             "query": {}
           },
-          "required": [
-            "query"
-          ],
+          "required": [],
           "type": "object"
         }
       }

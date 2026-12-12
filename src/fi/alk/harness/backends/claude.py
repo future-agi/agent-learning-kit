@@ -109,6 +109,13 @@ def _gateway_compatible_schema(value: Any) -> Any:
     return normalize(tool_input_schema(value))
 
 
+# The SDK refuses any one line of the CLI's stream-json output over its buffer (1 MiB by default)
+# with CLIJSONDecodeError, which fails the whole turn. Eager session storage also mirrors the
+# system prompt in one transcript_mirror frame, before any model/tool output (TH-14896).
+# Adaptation uses a compact prompt; keep headroom for other prompts and large tool replies.
+_CLI_MESSAGE_BUFFER_BYTES = 32 * 1024 * 1024
+
+
 def _sdk_server(server: ToolServer, *, gateway_compatible: bool = False) -> Any:
     """A ToolServer as the in-process MCP server the SDK routes calls to."""
     return create_sdk_mcp_server(
@@ -656,6 +663,18 @@ class ClaudeSession:
                 *list(getattr(received, "errors", None) or []),
                 *self._mirror_errors,
             ]
+            failed = bool(
+                getattr(received, "is_error", False)
+                or getattr(received, "api_error_status", None)
+                or errors
+                or received.subtype.startswith("error")
+            )
+            # The SDK may put the provider failure in result instead of errors.
+            # Successful result text is an answer, never an error.
+            if failed and not errors and getattr(received, "result", None):
+                errors.append(received.result)
+            if failed and not errors and received.subtype != "success":
+                errors.append(received.subtype)
             return [
                 StageDone(
                     outcome=received.subtype,
@@ -678,9 +697,7 @@ class ClaudeSession:
                         if self._reported_model
                         else set(model_usage or {})
                     ),
-                    is_error=bool(
-                        getattr(received, "is_error", False) or self._mirror_errors
-                    ),
+                    is_error=failed,
                     api_error_status=getattr(received, "api_error_status", None),
                     errors=errors,
                 )
@@ -936,6 +953,7 @@ class ClaudeBackend:
             resume=context.resume_session_id if context is not None else None,
             session_store=context.transcript_store if context is not None else None,
             session_store_flush="eager",
+            max_buffer_size=_CLI_MESSAGE_BUFFER_BYTES,
         )
         if spec.cwd is not None:
             options.cwd = spec.cwd

@@ -4118,9 +4118,10 @@ def test_a_failed_turn_does_not_use_up_an_idle_turn(tmp_path):
 
 
 def _stub_fail_turn(runtime):
-    runtime._end_turn = lambda message_id, outcome: {
+    runtime._end_turn = lambda message_id, outcome, **detail: {
         "command_message_id": message_id,
         "outcome": outcome,
+        **detail,
     }
     runtime._journal_unsuccessful = lambda journal, message_id: None
 
