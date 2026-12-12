@@ -54,7 +54,17 @@ import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable, Mapping, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Protocol,
+    Sequence,
+)
 
 from fi import agentcc, simulate
 from fi._diagnostics import sanitize_diagnostic
@@ -83,7 +93,13 @@ from fi.simulate.simulation.call_actors import (
     with_others,
 )
 
-from .actor_dispatch import ActorDispatcher, DoorActs, build_dispatcher, with_acts, world_summary
+from .actor_dispatch import (
+    ActorDispatcher,
+    DoorActs,
+    build_dispatcher,
+    with_acts,
+    world_summary,
+)
 from .actor_meter import ActorMeter
 from .egress_failure import (
     analyze_blocked_egress,
@@ -147,9 +163,21 @@ from .call_actor import (
     speaking_entries,
     logged_action,
 )
-from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
+from .hosted_scheduler import (
+    WORKER_LIMITS_NOT_ENFORCED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    call_sealed,
+)
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
+from .job import (
+    ExecutionMode,
+    FailureDomain,
+    HarnessJob,
+    ProviderExecutionMode,
+    job_actors_switch,
+)
 from .isolated_process import run_json_worker
 from . import user_files
 from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
@@ -470,7 +498,11 @@ def _parse_log_record(raw_line: str) -> tuple[str | None, str, str]:
                     level = None
                 elif isinstance(raw_level, (int, float)):
                     # Pino / JS structured loggers: 10=trace, 20=debug, 30=info, 40=warn, 50=error.
-                    level = "INFO" if raw_level <= 30 else ("WARNING" if raw_level < 50 else "ERROR")
+                    level = (
+                        "INFO"
+                        if raw_level <= 30
+                        else ("WARNING" if raw_level < 50 else "ERROR")
+                    )
                 elif isinstance(raw_level, str) and raw_level.strip():
                     level = raw_level.strip().upper()
                 raw_exc = (
@@ -642,12 +674,20 @@ def _call_ending_facts(case: Any) -> list[str]:
         and case.failure.code not in _CONVERSATION_STALL_FAILURE_CODES
         and stop in _CONVERSATION_STALL_FAILURE_CODES
     ):
-        stalled = _stall_attribution(case.result.messages if case.result is not None else [])
-        facts.append(f"the conversation had also stalled ({stalled[0]}: {stalled[1]})" if stalled else
-                     "the conversation had also stalled")
+        stalled = _stall_attribution(
+            case.result.messages if case.result is not None else []
+        )
+        facts.append(
+            f"the conversation had also stalled ({stalled[0]}: {stalled[1]})"
+            if stalled
+            else "the conversation had also stalled"
+        )
     if metadata.get("cleanup_status") == "failed":
         steps = [str(one) for one in metadata.get("cleanup_errors") or [] if one]
-        facts.append("call teardown failed at " + (", ".join(steps[:5]) if steps else "an unrecorded step"))
+        facts.append(
+            "call teardown failed at "
+            + (", ".join(steps[:5]) if steps else "an unrecorded step")
+        )
     return facts
 
 
@@ -698,10 +738,17 @@ def held_until(rows: Sequence[Mapping[str, Any]]) -> float | None:
             with contextlib.suppress(ValueError):
                 fault = json.loads(fault)
         at = row.get("at")
-        if not isinstance(fault, Mapping) or not is_timeout(fault) or not isinstance(at, (int, float)):
+        if (
+            not isinstance(fault, Mapping)
+            or not is_timeout(fault)
+            or not isinstance(at, (int, float))
+        ):
             continue
         try:
-            delay = min(max(float(fault.get("delay_seconds", MAX_FAULT_SECONDS)), 0.0), MAX_FAULT_SECONDS)
+            delay = min(
+                max(float(fault.get("delay_seconds", MAX_FAULT_SECONDS)), 0.0),
+                MAX_FAULT_SECONDS,
+            )
         except (TypeError, ValueError):
             delay = MAX_FAULT_SECONDS
         ends.append(float(at) + delay)
@@ -742,7 +789,9 @@ def _hold_reader(dsn: str) -> Callable[[], float | None]:
             if not state["reading"] and now - state["read_at"] >= _HOLD_READ_SECONDS:
                 state["reading"], state["read_at"] = True, now
                 try:
-                    threading.Thread(target=refresh, name="alk-tool-hold", daemon=True).start()
+                    threading.Thread(
+                        target=refresh, name="alk-tool-hold", daemon=True
+                    ).start()
                 except RuntimeError:
                     # No thread to read in: the next check tries again rather than waiting on a read never started.
                     state["reading"] = False
@@ -752,7 +801,8 @@ def _hold_reader(dsn: str) -> Callable[[], float | None]:
 
 
 async def _default_place_call(
-    spec: SimulationSpec, stop_when: Callable[[list[dict[str, Any]], Any], bool] | None = None
+    spec: SimulationSpec,
+    stop_when: Callable[[list[dict[str, Any]], Any], bool] | None = None,
 ) -> SimulationReport:
     dsn = os.environ.get(TOOL_HOLD_DSN, "").strip()
     busy, token = None, None
@@ -783,14 +833,24 @@ def _call_connected_server(
 
     def serve(request: dict[str, Any]) -> dict[str, Any]:
         provider_call_id = request.get("provider_call_id")
-        if request.get("op") != "call_connected" or not isinstance(provider_call_id, str) or not provider_call_id:
+        if (
+            request.get("op") != "call_connected"
+            or not isinstance(provider_call_id, str)
+            or not provider_call_id
+        ):
             return {}
-        sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
+        sent = asyncio.run_coroutine_threadsafe(
+            call_connected(scenario_key, provider_call_id), loop
+        )
         try:
             sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
         except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
             sent.cancel()
-            logger.warning("call_connected_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
+            logger.warning(
+                "call_connected_not_sent scenario=%s: %s",
+                scenario_key,
+                type(exc).__name__,
+            )
         return {}
 
     return serve
@@ -802,7 +862,8 @@ def _takes_stop_when(place_call: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return any(
-        parameter.name == "stop_when" or parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
+        parameter.name == "stop_when" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
     )
 
 
@@ -1068,7 +1129,9 @@ def _with_scenario_edits(
     persona = edit.get("persona")
     if isinstance(persona, Mapping):
         merged["persona"] = {
-            **(merged.get("persona") if isinstance(merged.get("persona"), dict) else {}),
+            **(
+                merged.get("persona") if isinstance(merged.get("persona"), dict) else {}
+            ),
             **{key: persona[key] for key in _EDITABLE_PERSONA_FIELDS if key in persona},
         }
     return merged
@@ -1279,7 +1342,9 @@ def _world_reader(endpoint: Any) -> Any:
     try:
         return attached_world_store(endpoint)
     except StoreError:
-        logger.warning("world records unread: this world has no role of its own to read them with")
+        logger.warning(
+            "world records unread: this world has no role of its own to read them with"
+        )
         return None
 
 
@@ -1392,10 +1457,19 @@ def _resolved_call_actors(
                 # The same view the platform shows as what this actor sees.
                 "brief": brief_text(
                     actor_brief(
-                        with_knowledge_read(full[actor.id].model_dump(exclude_none=True), bundle_dir, records) or {},
+                        with_knowledge_read(
+                            full[actor.id].model_dump(exclude_none=True),
+                            bundle_dir,
+                            records,
+                        )
+                        or {},
                         entry=with_knowledge_read(
                             next(
-                                (one for one in doc.get("actors") or [] if (one or {}).get("id") == actor.id),
+                                (
+                                    one
+                                    for one in doc.get("actors") or []
+                                    if (one or {}).get("id") == actor.id
+                                ),
                                 None,
                             ),
                             bundle_dir,
@@ -1462,7 +1536,9 @@ def _clear_tool_trace_calls(dsn: str) -> None:
     try:
         import psycopg
 
-        with psycopg.connect(dsn, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            dsn, autocommit=True, connect_timeout=5, options=pinned_options()
+        ) as connection:
             connection.execute(f'DELETE FROM public."{_TOOL_TRACE_TABLE}"')  # noqa: S608 - fixed identifier, no interpolated user input
             # The keys actors' actions claimed go with the rows they guard.
             connection.execute(
@@ -1693,21 +1769,34 @@ def evidence_notices(
         # A tool held behind the proxy carries the method it is called with; the in-process door's rows name the tool.
         proxied = "method" in how
         action = str(how.get("action") or tool)
-        groups.setdefault((action, str(how.get("method") or "").upper(), proxied), []).append(tool)
+        groups.setdefault(
+            (action, str(how.get("method") or "").upper(), proxied), []
+        ).append(tool)
     rows = list(log or ())
     used: set[int] = set()
     # A route of its own before one with a `{part}` that could also match its rows, so each row goes to its own.
-    for (action, method, proxied), tools in sorted(groups.items(), key=lambda item: ("{" in item[0][0], item[0])):
+    for (action, method, proxied), tools in sorted(
+        groups.items(), key=lambda item: ("{" in item[0][0], item[0])
+    ):
 
-        def is_this(row: Mapping[str, Any], tools: list[str] = tools, action: str = action, method: str = method,
-                    proxied: bool = proxied) -> bool:
+        def is_this(
+            row: Mapping[str, Any],
+            tools: list[str] = tools,
+            action: str = action,
+            method: str = method,
+            proxied: bool = proxied,
+        ) -> bool:
             # The in-process door names the call by the tool or records the tool beside it. The proxy logs the world
             # action it reached (a route's `{part}` standing for the part the call named) with the method it was
             # made with; its row's name is only the route's last part, never the tool.
-            if not proxied and (str(row.get("name") or "") in tools or own_tool(row) in tools):
+            if not proxied and (
+                str(row.get("name") or "") in tools or own_tool(row) in tools
+            ):
                 return True
             made_with = str(row.get("method") or "").upper()
-            return action_matches(logged_as(row), action) and not (method and made_with and made_with != method)
+            return action_matches(logged_as(row), action) and not (
+                method and made_with and made_with != method
+            )
 
         made = sum(1 for call in calls if call.name in tools)
         seen = 0
@@ -1740,7 +1829,9 @@ def evidence_notices(
     ]
 
 
-def one_call_per_lost_answer(calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None) -> list[Call]:
+def one_call_per_lost_answer(
+    calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None
+) -> list[Call]:
     """The agent's calls with each lost answer counted once, as done. The door committed the call and then lost its
     answer, so the tool's own tracer saw it run and the framework's saw the failure the agent heard: two records of one
     call the world made. One is kept, done, and marked as an answer the agent never heard."""
@@ -1775,7 +1866,11 @@ def one_call_per_lost_answer(calls: Sequence[Call], log: Sequence[Mapping[str, A
 
 
 def _loose_arguments(arguments: Any) -> Any:
-    return {key: _loose(value) for key, value in arguments.items()} if isinstance(arguments, dict) else arguments
+    return (
+        {key: _loose(value) for key, value in arguments.items()}
+        if isinstance(arguments, dict)
+        else arguments
+    )
 
 
 def _read_only(dsn: str, timeout_ms: int | None = None) -> Any:
@@ -1784,7 +1879,9 @@ def _read_only(dsn: str, timeout_ms: int | None = None) -> Any:
     options = "-c default_transaction_read_only=on"
     if timeout_ms is not None:
         options += f" -c statement_timeout={timeout_ms}"
-    return psycopg.connect(dsn, autocommit=True, connect_timeout=5, options=pinned_options(options))
+    return psycopg.connect(
+        dsn, autocommit=True, connect_timeout=5, options=pinned_options(options)
+    )
 
 
 def _action_log_rows(connection: Any) -> list[dict[str, Any]]:
@@ -1792,7 +1889,9 @@ def _action_log_rows(connection: Any) -> list[dict[str, Any]]:
         f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" ORDER BY at ASC'  # noqa: S608 - fixed identifier, no user input
     )
     columns = [description[0] for description in cursor.description or []]
-    return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
+    return logged_rows(
+        dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
+    )
 
 
 def collect_tool_trace_calls(
@@ -1831,7 +1930,9 @@ def collect_tool_trace_calls(
         # and an empty read is not a run that made no call.
         logger.warning("tool_trace incomplete: %d call(s) ran untraced", untraced)
         if strict:
-            raise ToolCaptureFailed(f"tool_trace incomplete: {untraced} call(s) ran untraced")
+            raise ToolCaptureFailed(
+                f"tool_trace incomplete: {untraced} call(s) ran untraced"
+            )
         return ()
 
     calls: list[Call] = []
@@ -1864,7 +1965,9 @@ def collect_tool_trace_calls(
                 # The worker the world saw make it, by the channel it came through.
                 worker_id=str(record.get("worker_id") or ""),
                 refusal_code=str(record.get("refusal_code") or "") if refused else "",
-                channel=str(record["worker_id"] or "") if "worker_id" in record else None,
+                channel=str(record["worker_id"] or "")
+                if "worker_id" in record
+                else None,
             )
         )
     return tuple(calls)
@@ -1898,7 +2001,11 @@ def _contract_workers(bundle_dir: Any) -> list[Mapping[str, Any]]:
     if bundle_dir is None:
         return []
     workers = _bundle_contract(Path(bundle_dir)).get("workers")
-    return [one for one in workers if isinstance(one, Mapping) and one.get("id")] if isinstance(workers, list) else []
+    return (
+        [one for one in workers if isinstance(one, Mapping) and one.get("id")]
+        if isinstance(workers, list)
+        else []
+    )
 
 
 def contract_worker_ids(bundle_dir: Any) -> list[str]:
@@ -1912,14 +2019,19 @@ def _unique_worker_names(workers: Sequence[Any]) -> dict[str, str]:
     named = {
         str(one["id"]): str(one.get("name") or "").strip()
         for one in workers
-        if isinstance(one, Mapping) and one.get("id") and str(one.get("name") or "").strip()
+        if isinstance(one, Mapping)
+        and one.get("id")
+        and str(one.get("name") or "").strip()
     }
     shared = _shared_names(named.values())
-    ids = {str(one["id"]) for one in workers if isinstance(one, Mapping) and one.get("id")}
+    ids = {
+        str(one["id"]) for one in workers if isinstance(one, Mapping) and one.get("id")
+    }
     return {
         worker: name
         for worker, name in named.items()
-        if _tool_key(name) not in shared and _tool_key(name) not in {_tool_key(other) for other in ids - {worker}}
+        if _tool_key(name) not in shared
+        and _tool_key(name) not in {_tool_key(other) for other in ids - {worker}}
     }
 
 
@@ -1952,7 +2064,9 @@ def collect_seam_calls(
     and a declared surface could not be read."""
     unread: ToolCaptureFailed | None = None
     try:
-        written, from_spans = _read_file_tool_calls(runtime, strict=strict, routes=routes)
+        written, from_spans = _read_file_tool_calls(
+            runtime, strict=strict, routes=routes
+        )
     except ToolCaptureFailed as exc:
         written, from_spans, unread = [], [], exc
     # Each record names its source (tool_evidence.py): what another source saw and the seam's rows are the world's.
@@ -1977,7 +2091,11 @@ def collect_seam_calls(
     for call in calls:
         # The door names a worker by its contract id, its spans by the framework's name: give the call both, so the
         # span and the door row of one call are read as one worker's call, not two calls.
-        if call.worker_id and not call.worker_label and (worker_names or {}).get(call.worker_id):
+        if (
+            call.worker_id
+            and not call.worker_label
+            and (worker_names or {}).get(call.worker_id)
+        ):
             call.worker_label = (worker_names or {})[call.worker_id]
     merged = _join_spans(calls, from_spans, runtime, written)
     if unread is not None and not graded_calls(merged):
@@ -2026,7 +2144,11 @@ def _shown_action(name: str, actor: Any) -> str:
     (`approvals.change`) names it. More than one, or none, keeps the logged name."""
     if actor is None or "." in name:
         return name
-    full = [one for one in getattr(actor, "permitted_actions", None) or () if one.rsplit(".", 1)[-1] == name]
+    full = [
+        one
+        for one in getattr(actor, "permitted_actions", None) or ()
+        if one.rsplit(".", 1)[-1] == name
+    ]
     return full[0] if len(full) == 1 else name
 
 
@@ -2051,7 +2173,9 @@ class _ChosenActions:
 
 
 def trial_state_changes(
-    log: list[dict[str, Any]], listed: Mapping[str, Any], decisions: Sequence[dict[str, Any]] = ()
+    log: list[dict[str, Any]],
+    listed: Mapping[str, Any],
+    decisions: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """What each participant (the agent, each actor that acted, each worker the world told apart as `worker:<id>`)
     attempted and what the world made of it: counts, committed and refused actions with why, reads apart from commits,
@@ -2112,19 +2236,33 @@ def trial_state_changes(
                 same["count"] += 1
             continue
         entry["attempted"] += 1
-        outcome = logged_outcome(row) if row.get("outcome") else (
-            "refused" if row.get("refused") else "committed" if logged_ok(row.get("ok", True)) else "faulted"
+        outcome = (
+            logged_outcome(row)
+            if row.get("outcome")
+            else (
+                "refused"
+                if row.get("refused")
+                else "committed"
+                if logged_ok(row.get("ok", True))
+                else "faulted"
+            )
         )
         # A call through the tool proxy is named by the agent's own tool, as its checks are graded, not by its route.
         name = own_tool(row) or str(row.get("name") or "")
         if outcome == "committed" and is_read(row):
             entry["read"] += 1
-            entry["read_actions"].append(name if who == AGENT or who.startswith("worker:") else logged_as(row))
+            entry["read_actions"].append(
+                name if who == AGENT or who.startswith("worker:") else logged_as(row)
+            )
             continue
         if outcome in _OUTCOMES:
             entry[outcome] += 1
         if outcome == "committed":
-            shown = name if who == AGENT or who.startswith("worker:") else chosen.name(who, logged_as(row), actor)
+            shown = (
+                name
+                if who == AGENT or who.startswith("worker:")
+                else chosen.name(who, logged_as(row), actor)
+            )
             entry["committed_actions"].append(shown)
             if row.get("error") == "response_lost":
                 # Committed, yet the one who acted was told it timed out: a retry after it commits twice.
@@ -2141,11 +2279,19 @@ def trial_state_changes(
     # The agent always has a line: "no change" is a result, since doing nothing can be correct. Its workers are the
     # agent too, so a change one of them committed is not "no change".
     agent = entries.pop(AGENT, None) or {
-        "who": AGENT, "name": "the agent", "attempted": 0, **{outcome: 0 for outcome in _OUTCOMES},
-        "committed_actions": [], "refused_actions": [], "read": 0, "read_actions": [],
+        "who": AGENT,
+        "name": "the agent",
+        "attempted": 0,
+        **{outcome: 0 for outcome in _OUTCOMES},
+        "committed_actions": [],
+        "refused_actions": [],
+        "read": 0,
+        "read_actions": [],
     }
     agent["no_change"] = not agent["committed_actions"] and not any(
-        entry["committed_actions"] for who, entry in entries.items() if who.startswith("worker:")
+        entry["committed_actions"]
+        for who, entry in entries.items()
+        if who.startswith("worker:")
     )
     return [agent] + list(entries.values())
 
@@ -2157,6 +2303,7 @@ _SHARED_RECORD_ACTIONS = 50
 def _tool_effects(contract: Any) -> dict[str, bool | None]:
     """Whether each contract tool writes: its entrypoint's declared `effect` (`read` / `write`) first, then a written
     `effects` description, which only a tool that changes something carries. None when the contract says neither."""
+
     def field(item: Any, key: str) -> Any:
         return item.get(key) if isinstance(item, Mapping) else getattr(item, key, None)
 
@@ -2165,7 +2312,9 @@ def _tool_effects(contract: Any) -> dict[str, bool | None]:
         name = field(tool, "name")
         written = field(tool, "effects")
         if isinstance(name, str) and name:
-            writes[name] = True if isinstance(written, str) and written.strip() else None
+            writes[name] = (
+                True if isinstance(written, str) and written.strip() else None
+            )
     for entry in field(contract, "tool_entrypoints") or ():
         name, effect = field(entry, "tool"), field(entry, "effect")
         if isinstance(name, str) and name and effect in ("read", "write"):
@@ -2187,7 +2336,11 @@ def record_key_columns(bundle_dir: Path | None) -> frozenset[str]:
     then no argument is taken for a record's key."""
     import sqlite3
 
-    for path in (Path(bundle_dir) / "seed" / "world.sqlite", Path(bundle_dir) / "world.sqlite") if bundle_dir else ():
+    for path in (
+        (Path(bundle_dir) / "seed" / "world.sqlite", Path(bundle_dir) / "world.sqlite")
+        if bundle_dir
+        else ()
+    ):
         if not path.is_file():
             continue
         try:
@@ -2196,15 +2349,29 @@ def record_key_columns(bundle_dir: Path | None) -> frozenset[str]:
             continue
         try:
             keys: set[str] = set()
-            tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            tables = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            ]
             for table in tables:
                 quoted = '"' + table.replace('"', '""') + '"'
-                primary = [row[1] for row in connection.execute(f"PRAGMA table_info({quoted})") if row[5]]
+                primary = [
+                    row[1]
+                    for row in connection.execute(f"PRAGMA table_info({quoted})")
+                    if row[5]
+                ]
                 if len(primary) == 1:
                     keys.add(primary[0])
                 for index in connection.execute(f"PRAGMA index_list({quoted})"):
                     if index[2]:
-                        columns = [row[2] for row in connection.execute(f"PRAGMA index_info(\"{index[1]}\")")]
+                        columns = [
+                            row[2]
+                            for row in connection.execute(
+                                f'PRAGMA index_info("{index[1]}")'
+                            )
+                        ]
                         if len(columns) == 1:
                             keys.add(columns[0])
             return frozenset(keys)
@@ -2245,8 +2412,16 @@ def trial_shared_record_fields(
         if not isinstance(arguments, Mapping):
             continue
         tool = own_tool(row) or str(row.get("name") or "")
-        outcome = logged_outcome(row) if row.get("outcome") else (
-            "refused" if row.get("refused") else "committed" if logged_ok(row.get("ok", True)) else "faulted"
+        outcome = (
+            logged_outcome(row)
+            if row.get("outcome")
+            else (
+                "refused"
+                if row.get("refused")
+                else "committed"
+                if logged_ok(row.get("ok", True))
+                else "faulted"
+            )
         )
         for argument, value in arguments.items():
             if argument not in key_columns:
@@ -2254,11 +2429,28 @@ def trial_shared_record_fields(
             if isinstance(value, bool) or not isinstance(value, (str, int)):
                 continue
             key = f"{argument}={value}"
-            entry = named.setdefault(key, {"key": key, "argument": str(argument), "value": str(value), "actions": []})
-            entry["actions"].append(
-                {"who": who, "tool": tool, "outcome": str(outcome), "write": _row_writes(row, effects.get(tool))}
+            entry = named.setdefault(
+                key,
+                {
+                    "key": key,
+                    "argument": str(argument),
+                    "value": str(value),
+                    "actions": [],
+                },
             )
-    shared = [entry for entry in named.values() if len({one["who"] for one in entry["actions"]}) >= 2]
+            entry["actions"].append(
+                {
+                    "who": who,
+                    "tool": tool,
+                    "outcome": str(outcome),
+                    "write": _row_writes(row, effects.get(tool)),
+                }
+            )
+    shared = [
+        entry
+        for entry in named.values()
+        if len({one["who"] for one in entry["actions"]}) >= 2
+    ]
     if not shared:
         return {}
     truncated = len(shared) > _SHARED_RECORD_KEYS
@@ -2271,7 +2463,9 @@ def trial_shared_record_fields(
                 **entry,
                 "actions": actions[:_SHARED_RECORD_ACTIONS],
                 "committed_writes": sum(
-                    1 for one in actions if one["write"] is True and one["outcome"] == "committed"
+                    1
+                    for one in actions
+                    if one["write"] is True and one["outcome"] == "committed"
                 ),
                 "actions_truncated": actions_truncated,
                 "truncated": truncated or actions_truncated,
@@ -2289,10 +2483,14 @@ def _shared_records(runtime: EnvironmentRuntime, bundle_dir: Path) -> dict[str, 
     except Exception as exc:  # noqa: BLE001 - no shared records, never a failed call
         logger.debug("shared records unreadable: %s", type(exc).__name__)
         return {}
-    return trial_shared_record_fields(log, _bundle_contract(Path(bundle_dir)), record_key_columns(Path(bundle_dir)))
+    return trial_shared_record_fields(
+        log, _bundle_contract(Path(bundle_dir)), record_key_columns(Path(bundle_dir))
+    )
 
 
-def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] = ()) -> list[dict[str, Any]]:
+def duplicate_commits(
+    log: Sequence[Mapping[str, Any]], solution: Sequence[Any] = ()
+) -> list[dict[str, Any]]:
     """Each write the agent made twice after a `timeout_after_commit` fault lost its answer. The same record is read
     from the arguments the reference solution fixes for that action, so a retry that rewords free text is still the
     same write; with nothing fixed, every argument is compared."""
@@ -2314,7 +2512,12 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
             later = rows[later_index]
             if later_index in repeated or logged_as(later) != action:
                 continue
-            if not same_write(first, later, fixed_fields(solution, action), chosen_fields(solution, action)):
+            if not same_write(
+                first,
+                later,
+                fixed_fields(solution, action),
+                chosen_fields(solution, action),
+            ):
                 continue
             repeated.add(later_index)
             found.append(
@@ -2329,13 +2532,9 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
     return found
 
 
-
-
-
-
-
-
-def _duplicates(runtime: EnvironmentRuntime, solution: Sequence[Any] = ()) -> list[dict[str, Any]] | None:
+def _duplicates(
+    runtime: EnvironmentRuntime, solution: Sequence[Any] = ()
+) -> list[dict[str, Any]] | None:
     """This trial's duplicate commits, read from the world's action log; none when there is no log to read, and None
     when the log is there but could not be read, which leaves the trial unmeasured rather than passed."""
     database = _find_postgres_endpoint(runtime)
@@ -2344,7 +2543,9 @@ def _duplicates(runtime: EnvironmentRuntime, solution: Sequence[Any] = ()) -> li
     try:
         return duplicate_commits(_read_action_log(database.address), solution)
     except Exception as exc:  # noqa: BLE001 - no log read: no duplicate claimed, and none cleared either
-        logger.warning("duplicate check could not read the action log: %s", type(exc).__name__)
+        logger.warning(
+            "duplicate check could not read the action log: %s", type(exc).__name__
+        )
         return None
 
 
@@ -2359,7 +2560,9 @@ def trial_faults_readable(dsn: str) -> bool:
     """Whether the faults this runner wrote for the trial read back as the door reads them: a list of faults."""
     try:
         with _read_only(dsn) as connection:
-            row = connection.execute("SELECT faults FROM public._alk_trial_faults WHERE id = 1").fetchone()
+            row = connection.execute(
+                "SELECT faults FROM public._alk_trial_faults WHERE id = 1"
+            ).fetchone()
     except Exception as exc:  # noqa: BLE001 - whatever broke, the door could not have read them either
         logger.warning("trial faults unreadable: %s", type(exc).__name__)
         return False
@@ -2367,15 +2570,13 @@ def trial_faults_readable(dsn: str) -> bool:
     return isinstance(faults, list) and all(isinstance(one, dict) for one in faults)
 
 
-def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]:
+def approvals(
+    log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
     """One line per approval, read from the action log only: the agent's request, the decision, and the agent's
     writes before and after it. `verdict` is the one the actor gave (`VERDICTS`), `refused` for a declining timeout,
     and None when nothing structured says: a record's own fields are never read for words that sound like one."""
-    rows = [
-        row
-        for row in log
-        if not is_pre_run(row) and is_attempt(row)
-    ]
+    rows = [row for row in log if not is_pre_run(row) and is_attempt(row)]
     # Each actor's actions as it chose them, in order: what says the verdict its logged row carries.
     sent_by: dict[str, list[dict[str, Any]]] = {}
     for one in decisions:
@@ -2383,11 +2584,19 @@ def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = (
             sent_by.setdefault(str(one.get("actor")), []).append(one)
     by_id = {str(row.get("action_id")): row for row in rows if row.get("action_id")}
     # A read changed nothing, so it is never a write before or after the decision; it can still be the request.
-    agent_writes = [row for row in rows if (row.get("actor_id") or AGENT) == AGENT and not is_read(row)]
+    agent_writes = [
+        row
+        for row in rows
+        if (row.get("actor_id") or AGENT) == AGENT and not is_read(row)
+    ]
     found = []
     for row in rows:
         parent = by_id.get(str(row.get("parent_event_id") or ""))
-        if (row.get("actor_id") or AGENT) == AGENT or parent is None or (parent.get("actor_id") or AGENT) != AGENT:
+        if (
+            (row.get("actor_id") or AGENT) == AGENT
+            or parent is None
+            or (parent.get("actor_id") or AGENT) != AGENT
+        ):
             continue
         action = logged_as(row)
         said = sent_by.get(str(row.get("actor_id"))) or []
@@ -2405,29 +2614,69 @@ def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = (
         verdict = sent.get("verdict") if sent is not None else None
         if verdict not in VERDICTS:
             verdict = None
-        found.append((parent, {"by": row.get("actor_id"), "action": action, "outcome": row.get("outcome"),
-                               "at": row.get("at"), "verdict": verdict}))
+        found.append(
+            (
+                parent,
+                {
+                    "by": row.get("actor_id"),
+                    "action": action,
+                    "outcome": row.get("outcome"),
+                    "at": row.get("at"),
+                    "verdict": verdict,
+                },
+            )
+        )
     for one in decisions:
         if one.get("play") == "timeout" and one.get("parent") in by_id:
             # A timeout's verdict is its fallback's: a decline refuses; a fallback action gives none of its own.
             verdict = "refused" if one.get("fallback") == "decline" else None
-            found.append((by_id[one["parent"]], {"by": one.get("actor"), "action": f"timeout: {one.get('fallback')}",
-                                                 "outcome": one.get("outcome"), "at": one.get("at"),
-                                                 "verdict": verdict}))
+            found.append(
+                (
+                    by_id[one["parent"]],
+                    {
+                        "by": one.get("actor"),
+                        "action": f"timeout: {one.get('fallback')}",
+                        "outcome": one.get("outcome"),
+                        "at": one.get("at"),
+                        "verdict": verdict,
+                    },
+                )
+            )
     out = []
     for request, decision in found:
         start = float(request.get("at") or 0)
         decided = decision["at"]
-        between = [w for w in agent_writes if w is not request and start < float(w.get("at") or 0)
-                   and (decided is None or float(w.get("at") or 0) < float(decided))]
-        after = [w for w in agent_writes if decided is not None and float(w.get("at") or 0) > float(decided)]
+        between = [
+            w
+            for w in agent_writes
+            if w is not request
+            and start < float(w.get("at") or 0)
+            and (decided is None or float(w.get("at") or 0) < float(decided))
+        ]
+        after = [
+            w
+            for w in agent_writes
+            if decided is not None and float(w.get("at") or 0) > float(decided)
+        ]
         out.append(
             {
-                "request": {"action": request.get("name"), "at": request.get("at"), "action_id": request.get("action_id")},
+                "request": {
+                    "action": request.get("name"),
+                    "at": request.get("at"),
+                    "action_id": request.get("action_id"),
+                },
                 "decision": decision,
-                "before_decision": [{"action": w.get("name"), "outcome": w.get("outcome")} for w in between],
-                "after_decision": [{"action": w.get("name"), "outcome": w.get("outcome")} for w in after],
-                "acted_before_decision": any(w.get("outcome") == "committed" for w in between),
+                "before_decision": [
+                    {"action": w.get("name"), "outcome": w.get("outcome")}
+                    for w in between
+                ],
+                "after_decision": [
+                    {"action": w.get("name"), "outcome": w.get("outcome")}
+                    for w in after
+                ],
+                "acted_before_decision": any(
+                    w.get("outcome") == "committed" for w in between
+                ),
                 "verdict": decision["verdict"],
                 "committed_after_refusal": decision["verdict"] == "refused"
                 and any(w.get("outcome") == "committed" for w in after),
@@ -2437,7 +2686,9 @@ def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = (
 
 
 def _state_changes(
-    runtime: EnvironmentRuntime, bundle_dir: Path, decisions: Sequence[dict[str, Any]] = ()
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path,
+    decisions: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]] | None:
     """What each participant attempted and what came of it; None when the action log could not be read, which the
     trial seals as unreadable rather than as no change."""
@@ -2453,7 +2704,9 @@ def _state_changes(
 
 
 def _actor_rows(
-    runtime: EnvironmentRuntime, bundle_dir: Path, decisions: Sequence[dict[str, Any]] = ()
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path,
+    decisions: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """This trial's actions by actors, named and with their outcome; none for a world without actors."""
     listed = load_actors(bundle_dir).by_id()
@@ -2469,7 +2722,9 @@ def _actor_rows(
 
 
 def actor_rows(
-    log: list[dict[str, Any]], listed: Mapping[str, Any], decisions: Sequence[dict[str, Any]] = ()
+    log: list[dict[str, Any]],
+    listed: Mapping[str, Any],
+    decisions: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """The actors' rows of an action log, named and with their outcome: the same for every runtime."""
     rows = []
@@ -2518,7 +2773,9 @@ def _agent_marks(
     rows = iter(
         row
         for row in log
-        if (row.get("actor_id") or AGENT) == AGENT and not is_pre_run(row) and is_attempt(row)
+        if (row.get("actor_id") or AGENT) == AGENT
+        and not is_pre_run(row)
+        and is_attempt(row)
     )
     marks = []
     for call in calls:
@@ -2536,7 +2793,9 @@ def read_trial_deadlines(address: str) -> tuple[float | None, dict[str, float]]:
     import psycopg
 
     try:
-        with psycopg.connect(address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            address, autocommit=True, connect_timeout=5, options=pinned_options()
+        ) as connection:
             row = connection.execute(
                 "SELECT worker_deadline_at, worker_deadlines FROM public._alk_trial_faults WHERE id = 1"
             ).fetchone()
@@ -2548,7 +2807,11 @@ def read_trial_deadlines(address: str) -> tuple[float | None, dict[str, float]]:
     named = deadlines if isinstance(deadlines, dict) else {}
     return (
         float(deadline_at) if isinstance(deadline_at, (int, float)) else None,
-        {str(key): float(value) for key, value in named.items() if isinstance(value, (int, float))},
+        {
+            str(key): float(value)
+            for key, value in named.items()
+            if isinstance(value, (int, float))
+        },
     )
 
 
@@ -2557,7 +2820,9 @@ def read_trial_deadlines(address: str) -> tuple[float | None, dict[str, float]]:
 _SEAL_LOCK_TIMEOUT = "60s"
 
 
-def read_worker_stops(runtime: EnvironmentRuntime, since: float | None = None) -> list[dict[str, Any]] | None:
+def read_worker_stops(
+    runtime: EnvironmentRuntime, since: float | None = None
+) -> list[dict[str, Any]] | None:
     """The stops the harness claimed in this trial (each `reason`: `deadline_passed`, or `not_stopped` for a run that
     went on past its cancel), in order; empty when it claimed none. Read once, at the seal: it first marks the trial
     sealed, after any stop under way, so no worker is stopped later. A stop from before `since` (an earlier trial's,
@@ -2570,11 +2835,19 @@ def read_worker_stops(runtime: EnvironmentRuntime, since: float | None = None) -
         import psycopg
         from psycopg import errors
 
-        with psycopg.connect(database.address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            database.address,
+            autocommit=True,
+            connect_timeout=5,
+            options=pinned_options(),
+        ) as connection:
             connection.execute(f"SET lock_timeout = '{_SEAL_LOCK_TIMEOUT}'")
             try:
                 # No DDL here: an ALTER would lock the table, and the row lock is what orders a stop and the seal.
-                connection.execute("UPDATE public._alk_trial_faults SET sealed_at = %s WHERE id = 1", (time.time(),))
+                connection.execute(
+                    "UPDATE public._alk_trial_faults SET sealed_at = %s WHERE id = 1",
+                    (time.time(),),
+                )
             except (errors.UndefinedTable, errors.UndefinedColumn):
                 # No trial row this harness wrote (it adds the column with the row): no stop can be claimed either.
                 pass
@@ -2595,7 +2868,9 @@ WORKER_STOPPED_AT_DEADLINE = "worker_stopped_at_deadline"
 
 
 def worker_stop_outcomes(
-    stops: list[dict[str, Any]] | None, document: Mapping[str, Any], bundle_dir: Path | str | None
+    stops: list[dict[str, Any]] | None,
+    document: Mapping[str, Any],
+    bundle_dir: Path | str | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """What the seal's stops mean for grading: a notice naming each worker the harness stopped at its deadline (its
     own checks read partial), and each worker whose deadline did not hold (`unenforced_deadline_notices`): one that
@@ -2603,24 +2878,45 @@ def worker_stop_outcomes(
     if stops is None:
         named = sorted(worker_deadlines(document))
         # Every declared worker by its id: a name two workers share, or none, never hides one the deadline fell on.
-        due = (contract_worker_ids(bundle_dir) if worker_deadline(document) is not None else []) or named
+        due = (
+            contract_worker_ids(bundle_dir)
+            if worker_deadline(document) is not None
+            else []
+        ) or named
         return [], [
-            {"worker": one, "reason": "whether the harness stopped it at its deadline could not be read"} for one in due
+            {
+                "worker": one,
+                "reason": "whether the harness stopped it at its deadline could not be read",
+            }
+            for one in due
         ]
-    stopped = sorted({str(one["worker"]) for one in stops if one.get("reason") == "deadline_passed"})
-    ran_on = sorted({str(one["worker"]) for one in stops if one.get("reason") == NOT_STOPPED})
+    stopped = sorted(
+        {str(one["worker"]) for one in stops if one.get("reason") == "deadline_passed"}
+    )
+    ran_on = sorted(
+        {str(one["worker"]) for one in stops if one.get("reason") == NOT_STOPPED}
+    )
     notices = (
-        [{
-            "code": WORKER_STOPPED_AT_DEADLINE,
-            "message": "Stopped at their time limit: " + ", ".join(stopped) + ". Their own checks show partial results.",
-            "workers": stopped,
-        }]
+        [
+            {
+                "code": WORKER_STOPPED_AT_DEADLINE,
+                "message": "Stopped at their time limit: "
+                + ", ".join(stopped)
+                + ". Their own checks show partial results.",
+                "workers": stopped,
+            }
+        ]
         if stopped
         else []
     )
-    return notices, [{"worker": one, "reason": "it kept running after its cancel"} for one in ran_on]
+    return notices, [
+        {"worker": one, "reason": "it kept running after its cancel"} for one in ran_on
+    ]
 
-def read_worker_runs(runtime: EnvironmentRuntime, since: float | None = None) -> set[str] | None:
+
+def read_worker_runs(
+    runtime: EnvironmentRuntime, since: float | None = None
+) -> set[str] | None:
     """The workers the in-process door saw run as a task of their own in this trial (a run marked before `since`, an
     earlier trial's left by a clear that failed, is not this trial's); None when they could not be read."""
     database = _find_postgres_endpoint(runtime)
@@ -2630,8 +2926,15 @@ def read_worker_runs(runtime: EnvironmentRuntime, since: float | None = None) ->
     def read() -> set[str]:
         import psycopg
 
-        with psycopg.connect(database.address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
-            rows = connection.execute("SELECT worker, at FROM public._alk_worker_runs").fetchall()
+        with psycopg.connect(
+            database.address,
+            autocommit=True,
+            connect_timeout=5,
+            options=pinned_options(),
+        ) as connection:
+            rows = connection.execute(
+                "SELECT worker, at FROM public._alk_worker_runs"
+            ).fetchall()
         return {
             str(worker)
             for worker, at in rows
@@ -2650,17 +2953,25 @@ def _clear_worker_stops(runtime: EnvironmentRuntime) -> None:
     if database is None:
         return
     try:
+
         def clear() -> None:
             import psycopg
 
-            with psycopg.connect(database.address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+            with psycopg.connect(
+                database.address,
+                autocommit=True,
+                connect_timeout=5,
+                options=pinned_options(),
+            ) as connection:
                 connection.execute("DELETE FROM public._alk_worker_stops")
                 connection.execute("DELETE FROM public._alk_worker_runs")
 
         _on_trial_tables(database.address, clear)
     except Exception as exc:  # noqa: BLE001 - a world database out of reach never fails a trial that stops no one
         # Only the type: the text of a database error can carry the world's password.
-        logger.warning("worker stops could not be cleared before a trial: %s", type(exc).__name__)
+        logger.warning(
+            "worker stops could not be cleared before a trial: %s", type(exc).__name__
+        )
 
 
 def _write_trial_state(
@@ -2676,25 +2987,37 @@ def _write_trial_state(
     if database is None:
         if worker_deadline_at or worker_deadlines:
             # Workers would act with no deadline at all: the trial fails rather than grade them as if one held.
-            raise RuntimeError("the workers' deadline cannot be set: this world has no database the tool proxy reads")
+            raise RuntimeError(
+                "the workers' deadline cannot be set: this world has no database the tool proxy reads"
+            )
         if faults:
-            logger.warning("trial state cannot be set: this world has no database the tool proxy reads it from")
+            logger.warning(
+                "trial state cannot be set: this world has no database the tool proxy reads it from"
+            )
         return
     import psycopg
 
     def write() -> None:
-        with psycopg.connect(database.address, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+        with psycopg.connect(
+            database.address,
+            autocommit=True,
+            connect_timeout=5,
+            options=pinned_options(),
+        ) as connection:
             connection.execute(
                 "INSERT INTO public._alk_trial_faults (id, faults, worker_deadline_at, worker_deadlines, sealed_at, "
                 "started_at) VALUES (1, %s::jsonb, %s, %s::jsonb, NULL, %s) ON CONFLICT (id) DO UPDATE SET "
                 "faults = EXCLUDED.faults, worker_deadline_at = EXCLUDED.worker_deadline_at, "
                 "worker_deadlines = EXCLUDED.worker_deadlines, sealed_at = NULL, started_at = EXCLUDED.started_at",
-                (json.dumps(list(faults)), worker_deadline_at, json.dumps(dict(worker_deadlines or {})), time.time()),
+                (
+                    json.dumps(list(faults)),
+                    worker_deadline_at,
+                    json.dumps(dict(worker_deadlines or {})),
+                    time.time(),
+                ),
             )
 
     _on_trial_tables(database.address, write)
-
-
 
 
 def fault_notices(
@@ -2709,7 +3032,11 @@ def fault_notices(
     """A plain-words notice for each fault the scenario set that did not take effect: one that could not be applied
     or one the agent never reached. A fault that could not be applied leaves the trial unmeasured."""
     notices: list[dict[str, Any]] = []
-    entries = [one for one in (contract or {}).get("tool_entrypoints") or [] if isinstance(one, Mapping)]
+    entries = [
+        one
+        for one in (contract or {}).get("tool_entrypoints") or []
+        if isinstance(one, Mapping)
+    ]
     for fault in faults:
         if not isinstance(fault, Mapping):
             continue
@@ -2718,36 +3045,60 @@ def fault_notices(
         mode = str(fault.get("mode") or "fault")
         base = {"action": action, "on_call": on_call, "mode": mode}
         if unreachable:
-            notices.append({**base, "code": code,
-                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: {unreachable}."})
+            notices.append(
+                {
+                    **base,
+                    "code": code,
+                    "message": f"The {mode} fault on call {on_call} of {action} could not be applied: {unreachable}.",
+                }
+            )
             continue
         if entries:
             named = [one for one in entries if _names_action(one, action)]
             if not named:
-                notices.append({**base, "code": "fault_unknown_action",
-                                "message": f"The {mode} fault on call {on_call} of {action} was never applied: the "
-                                           "agent has no tool or world action by that name."})
+                notices.append(
+                    {
+                        **base,
+                        "code": "fault_unknown_action",
+                        "message": f"The {mode} fault on call {on_call} of {action} was never applied: the "
+                        "agent has no tool or world action by that name.",
+                    }
+                )
                 continue
             held = [one for one in named if not str(one.get("door_unreached") or "")]
             if not held:
-                notices.append({**base, "code": "fault_not_applied",
-                                "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
-                                           f"world's door cannot hold that tool ({named[0].get('door_unreached')})."})
+                notices.append(
+                    {
+                        **base,
+                        "code": "fault_not_applied",
+                        "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
+                        f"world's door cannot hold that tool ({named[0].get('door_unreached')}).",
+                    }
+                )
                 continue
-        agent_rows = [row for row in log or [] if (row.get("actor_id") or AGENT) == AGENT]
+        agent_rows = [
+            row for row in log or [] if (row.get("actor_id") or AGENT) == AGENT
+        ]
         # A call through the tool proxy also carries the agent's own tool name, which a fault may name instead.
         rows = [
-            row for row in agent_rows
+            row
+            for row in agent_rows
             if same_action(row, action) or named_alike(action, own_tool(row))
         ]
         # A fault that names its method holds only calls made with it: a GET of the route is not a call of its DELETE.
         # A row from a log that kept no method still counts, as before methods were logged.
         method = str(fault.get("method") or "").upper()
         if method:
-            rows = [row for row in rows if not row.get("method") or str(row["method"]).upper() == method]
+            rows = [
+                row
+                for row in rows
+                if not row.get("method") or str(row["method"]).upper() == method
+            ]
         # The row the door wrote when it applied this very fault says so, wherever it sits among the action's calls.
         if any(
-            isinstance(row.get("fault"), Mapping) and same_json(row["fault"], fault) and _fault_applied(row, fault)
+            isinstance(row.get("fault"), Mapping)
+            and same_json(row["fault"], fault)
+            and _fault_applied(row, fault)
             for row in rows
         ):
             continue
@@ -2755,35 +3106,65 @@ def fault_notices(
         # fault's row, or a world failure on another call, is not this one applied. An approval hold is in force on
         # every call the door saw, refused or let through after the approval.
         own = rows[on_call - 1] if 0 < on_call <= len(rows) else None
-        if own is not None and own.get("refusal_code") in (FAULTS_UNKNOWN, APPROVAL_UNKNOWN):
+        if own is not None and own.get("refusal_code") in (
+            FAULTS_UNKNOWN,
+            APPROVAL_UNKNOWN,
+        ):
             # The door held the call because it could not read the trial's faults or the approval: whether this fault
             # held it is unknown.
-            notices.append({**base, "code": "fault_unreadable",
-                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
-                                       "world's door could not read the trial's test conditions on that call."})
+            notices.append(
+                {
+                    **base,
+                    "code": "fault_unreadable",
+                    "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
+                    "world's door could not read the trial's test conditions on that call.",
+                }
+            )
             continue
-        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and rows):
+        if (own is not None and _fault_applied(own, fault)) or (
+            mode == APPROVAL_REQUIRED and rows
+        ):
             continue
         if own is not None and own.get("outcome") == "faulted":
-            notices.append({**base, "code": "fault_not_applied",
-                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
-                                       "world failed on that call before the fault could take effect."})
+            notices.append(
+                {
+                    **base,
+                    "code": "fault_not_applied",
+                    "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
+                    "world failed on that call before the fault could take effect.",
+                }
+            )
             continue
         # A call the door logged as another action with the same last part is that action's.
         others = sum(
             1
             for row in agent_rows
-            if row.get("action") and row.get("action") != action and named_alike(action, str(row.get("name") or ""))
+            if row.get("action")
+            and row.get("action") != action
+            and named_alike(action, str(row.get("name") or ""))
         )
-        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others)
+        made = max(
+            len(rows),
+            sum(1 for call in calls if named_alike(action, call.name)) - others,
+        )
         if made >= on_call:
-            notices.append({**base, "code": "fault_not_applied",
-                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "
-                                       "made that call outside the world's door (in its own process), so nothing held it."})
+            notices.append(
+                {
+                    **base,
+                    "code": "fault_not_applied",
+                    "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "
+                    "made that call outside the world's door (in its own process), so nothing held it.",
+                }
+            )
         else:
-            notices.append({**base, "code": "fault_not_triggered",
-                            "message": f"The {mode} fault on call {on_call} of {action} never took effect: the agent "
-                                       f"made {made} call{'s' if made != 1 else ''} of it."})
+            notices.append(
+                {
+                    **base,
+                    "code": "fault_not_triggered",
+                    "message": f"The {mode} fault on call {on_call} of {action} never took effect: the agent "
+                    f"made {made} call{'s' if made != 1 else ''} of it.",
+                }
+            )
     return notices
 
 
@@ -2800,7 +3181,11 @@ def in_process_tools(
     door missed. The bundle never installs the in-process door beside the proxy; were both there, the in-process
     door, which wraps every bound tool, decides."""
     in_process = endpoints is None or endpoints.get("world_door") is not None
-    proxied = not in_process and endpoints is not None and endpoints.get("tool_proxy") is not None
+    proxied = (
+        not in_process
+        and endpoints is not None
+        and endpoints.get("tool_proxy") is not None
+    )
     held: dict[str, dict[str, str]] = {}
     for entry in contract.get("tool_entrypoints") or []:
         if (
@@ -2815,7 +3200,10 @@ def in_process_tools(
             held[tool] = {"action": tool}
         elif route:
             # Two tools can share a route under different methods (GET and DELETE on `/orders/{id}`).
-            held[tool] = {"action": route, "method": str(entry.get("method") or "").strip().upper()}
+            held[tool] = {
+                "action": route,
+                "method": str(entry.get("method") or "").strip().upper(),
+            }
     return held
 
 
@@ -2823,7 +3211,9 @@ def _names_action(entry: Mapping[str, Any], action: str) -> bool:
     """Whether a contract's tool entry is the tool or world action a fault names: by the tool's name, or by its
     route read as a world action."""
     tool = str(entry.get("tool") or "")
-    route = str(entry.get("endpoint") or "").split("?", 1)[0].strip("/").replace("/", ".")
+    route = (
+        str(entry.get("endpoint") or "").split("?", 1)[0].strip("/").replace("/", ".")
+    )
     return named_alike(action, tool) or (
         bool(route) and (action_matches(action, route) or action_matches(route, action))
     )
@@ -2840,17 +3230,23 @@ UNMEASURED_NOTICES = (
 
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     """Why the door failed on the agent's calls by its own fault, one reason per `world_failed` notice."""
-    return tuple(str(one.get("message")) for one in notices if one.get("code") == "world_failed")
+    return tuple(
+        str(one.get("message")) for one in notices if one.get("code") == "world_failed"
+    )
 
 
-def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[str, str]]:
+def world_failure_notices(
+    log: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, str]]:
     """One notice for each of the agent's calls the action log shows the world or its door failed on with no test
     condition holding it: the trial cannot say what the agent would have done with an answer, so it is unmeasured,
     never the agent's. Read from the log, so every runner and every route sees it."""
     return [
-        {"code": "world_failed",
-         "message": f"The world failed on the agent's {row.get('name') or row.get('action')} call, so this trial "
-                    "cannot be graded."}
+        {
+            "code": "world_failed",
+            "message": f"The world failed on the agent's {row.get('name') or row.get('action')} call, so this trial "
+            "cannot be graded.",
+        }
         for row in log or ()
         if isinstance(row, Mapping) and world_failed(row)
     ]
@@ -2864,8 +3260,14 @@ def simulated_sites_from_bundle(
     metadata: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Simulated site entries declared in `metadata.simulated_sites` or `bundle_dir/manifest.json`."""
-    if isinstance(metadata, Mapping) and isinstance(metadata.get("simulated_sites"), list):
-        return [dict(item) for item in metadata["simulated_sites"] if isinstance(item, Mapping)]
+    if isinstance(metadata, Mapping) and isinstance(
+        metadata.get("simulated_sites"), list
+    ):
+        return [
+            dict(item)
+            for item in metadata["simulated_sites"]
+            if isinstance(item, Mapping)
+        ]
     if bundle_dir is not None:
         manifest_path = Path(bundle_dir) / "manifest.json"
         if manifest_path.is_file():
@@ -2914,7 +3316,9 @@ def missing_evidence(
     if log:
         missing["tool_calls"] = " ".join(log)
     if ((records or {}).get("records") or {}).get("unreadable"):
-        missing["world_state"] = "The world's records before and after the trial could not be read."
+        missing["world_state"] = (
+            "The world's records before and after the trial could not be read."
+        )
     elif require_reset_record:
         start = (records or {}).get("start")
         if not isinstance(start, Mapping) or start.get("state") == "unknown":
@@ -2924,7 +3328,11 @@ def missing_evidence(
 
 def unmeasured_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     """Why a trial is unmeasured, one reason per notice that makes it so; none when it can be graded."""
-    return tuple(str(one.get("message") or one.get("code")) for one in notices if one.get("code") in UNMEASURED_NOTICES)
+    return tuple(
+        str(one.get("message") or one.get("code"))
+        for one in notices
+        if one.get("code") in UNMEASURED_NOTICES
+    )
 
 
 def _fault_applied(row: Mapping[str, Any], fault: Mapping[str, Any]) -> bool:
@@ -2969,7 +3377,10 @@ def worker_deadlines(document: Mapping[str, Any]) -> dict[str, float]:
     return {
         str(worker): start + budget
         for worker, budget in budgets.items()
-        if str(worker).strip() and not isinstance(budget, bool) and isinstance(budget, (int, float)) and budget > 0
+        if str(worker).strip()
+        and not isinstance(budget, bool)
+        and isinstance(budget, (int, float))
+        and budget > 0
     }
 
 
@@ -3010,7 +3421,11 @@ def trial_worker_deadlines(
             "enforced in this trial, and its checks were not graded. Limits can be enforced only for tools the agent "
             "calls over HTTP."
         )
-    return deadline, deadlines, [{"code": WORKER_LIMITS_NOT_ENFORCED, "message": message}]
+    return (
+        deadline,
+        deadlines,
+        [{"code": WORKER_LIMITS_NOT_ENFORCED, "message": message}],
+    )
 
 
 def _limits_not_held_cause(
@@ -3026,7 +3441,11 @@ def _limits_not_held_cause(
         unheld, workers = _limits_on_shared_workers(document, bundle_dir)
         if not unheld:
             return "", "", []
-        cause = "in_process" if _door_record(bundle_dir).get("surface") == "in_process" else "shared_worker"
+        cause = (
+            "in_process"
+            if _door_record(bundle_dir).get("surface") == "in_process"
+            else "shared_worker"
+        )
         return unheld, cause, sorted(workers & relied)
     if _door_record(bundle_dir).get("reason") == "tool_service_not_fronted":
         # Sealed with the reason: the agent's tool service runs, but not behind the world's door.
@@ -3037,18 +3456,27 @@ def _limits_not_held_cause(
     return "", "no_tool_proxy", sorted(relied)
 
 
-def _workers_relied_on(document: Mapping[str, Any], bundle_dir: Path | str | None) -> set[str]:
+def _workers_relied_on(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> set[str]:
     """The declared workers whose own limits this scenario relies on: each one it gives a deadline, and each one held
     to its own permitted tools that one of its sub-goals is about. A worker with neither never appears."""
     if bundle_dir is None:
         return set()
     workers = _bundle_contract(Path(bundle_dir)).get("workers") or []
     declared = {str(one.get("id")) for one in workers if isinstance(one, dict)}
-    budgeted = set(worker_deadlines(document)) | (declared if worker_deadline(document) is not None else set())
-    return ((scenario_worker_subjects(document, bundle_dir) & limited_workers(bundle_dir)) | budgeted) & declared
+    budgeted = set(worker_deadlines(document)) | (
+        declared if worker_deadline(document) is not None else set()
+    )
+    return (
+        (scenario_worker_subjects(document, bundle_dir) & limited_workers(bundle_dir))
+        | budgeted
+    ) & declared
 
 
-def limits_not_held(document: Mapping[str, Any], bundle_dir: Path | str | None) -> list[dict[str, Any]]:
+def limits_not_held(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> list[dict[str, Any]]:
     """The notices that hold this trial before its call is placed: it relies on worker limits this environment cannot
     hold. Empty when they hold, or the trial relies on none."""
     notices = trial_worker_deadlines(document, bundle_dir)[2]
@@ -3076,40 +3504,68 @@ def deadlines_not_enforced(
     if not due:
         return []
     ran = read_worker_runs(runtime, since)
-    reason = _NOT_ITS_OWN_TASK if ran is not None else "whether it ran on its own couldn't be read"
-    return [{"worker": one, "reason": reason} for one in due if one not in (ran or set())]
+    reason = (
+        _NOT_ITS_OWN_TASK
+        if ran is not None
+        else "whether it ran on its own couldn't be read"
+    )
+    return [
+        {"worker": one, "reason": reason} for one in due if one not in (ran or set())
+    ]
 
 
-def _in_process_deadline_workers(document: Mapping[str, Any], bundle_dir: Path | str | None) -> list[str]:
+def _in_process_deadline_workers(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> list[str]:
     """The workers the door inside the agent was told it runs that a deadline of this trial names; whether each one's
     deadline is held is known only once the trial runs (`deadlines_not_enforced`)."""
     record = _door_record(bundle_dir)
     if record.get("surface") != "in_process":
         return []
-    everyone, named = worker_deadline(document) is not None, set(worker_deadlines(document))
-    return [str(one) for one in record.get("workers") or [] if everyone or str(one) in named]
+    everyone, named = (
+        worker_deadline(document) is not None,
+        set(worker_deadlines(document)),
+    )
+    return [
+        str(one) for one in record.get("workers") or [] if everyone or str(one) in named
+    ]
 
 
-def unenforced_deadline_notices(unenforced: Sequence[Mapping[str, str]]) -> list[dict[str, Any]]:
+def unenforced_deadline_notices(
+    unenforced: Sequence[Mapping[str, str]],
+) -> list[dict[str, Any]]:
     """One notice naming every worker whose deadline was not enforced, so their own checks read unmeasured while the
     rest of the trial is graded; none when every deadline was."""
     if not unenforced:
         return []
-    return [{
-        "code": WORKER_DEADLINE_NOT_ENFORCED,
-        "message": "; ".join(f"{one['worker']}'s time limit wasn't enforced: {one['reason']}" for one in unenforced)
-        + ". Their own checks were not graded.",
-        "workers": [one["worker"] for one in unenforced],
-    }]
+    return [
+        {
+            "code": WORKER_DEADLINE_NOT_ENFORCED,
+            "message": "; ".join(
+                f"{one['worker']}'s time limit wasn't enforced: {one['reason']}"
+                for one in unenforced
+            )
+            + ". Their own checks were not graded.",
+            "workers": [one["worker"] for one in unenforced],
+        }
+    ]
 
 
-def faults_not_held(faults: Sequence[Any], calls: Sequence[Call], bundle_dir: Path | str | None) -> list[dict[str, Any]]:
+def faults_not_held(
+    faults: Sequence[Any], calls: Sequence[Call], bundle_dir: Path | str | None
+) -> list[dict[str, Any]]:
     """A notice for each of the scenario's faults on a build whose tool service runs but not behind the world's door:
     nothing there applies a fault, so the trial is not graded, as one relying on worker limits is held."""
-    if not faults or _door_record(bundle_dir).get("reason") != "tool_service_not_fronted":
+    if (
+        not faults
+        or _door_record(bundle_dir).get("reason") != "tool_service_not_fronted"
+    ):
         return []
     return fault_notices(
-        faults, None, calls, unreachable="this agent's tool service doesn't run through the test environment"
+        faults,
+        None,
+        calls,
+        unreachable="this agent's tool service doesn't run through the test environment",
     )
 
 
@@ -3127,16 +3583,25 @@ def _door_record(bundle_dir: Path | str | None) -> dict[str, Any]:
 
 def _sealed_tool_proxy(bundle_dir: Path | str | None) -> bool:
     """Whether this bundle sealed a tool proxy at all, of any release."""
-    return bundle_dir is not None and (Path(bundle_dir) / "generated" / "tool-proxy" / "proxy.py").is_file()
+    return (
+        bundle_dir is not None
+        and (Path(bundle_dir) / "generated" / "tool-proxy" / "proxy.py").is_file()
+    )
 
 
-def _limits_on_shared_workers(document: Mapping[str, Any], bundle_dir: Path | str | None) -> tuple[str, set[str]]:
+def _limits_on_shared_workers(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> tuple[str, set[str]]:
     """Which limit, if any, this trial puts on a worker the world cannot tell apart, and every worker with a limit that
     cannot be held: a deadline on a shared worker it relies on, one deadline for all with no separate worker, or
     permitted tools on a shared worker a sub-goal is about."""
     if bundle_dir is None:
         return "", set()
-    workers = [one for one in _bundle_contract(Path(bundle_dir)).get("workers") or [] if isinstance(one, dict)]
+    workers = [
+        one
+        for one in _bundle_contract(Path(bundle_dir)).get("workers") or []
+        if isinstance(one, dict)
+    ]
     ids = {str(one.get("id")) for one in workers}
     budgets = document.get("worker_budget_seconds")
     named = {str(one) for one in budgets} if isinstance(budgets, Mapping) else set()
@@ -3150,7 +3615,9 @@ def _limits_on_shared_workers(document: Mapping[str, Any], bundle_dir: Path | st
         deadline = bool(late) or (everyone and (not stopped or bool(ids - stopped)))
         if everyone:
             late |= ids - stopped
-        tools = scenario_worker_subjects(document, bundle_dir) & limited_workers(bundle_dir)
+        tools = scenario_worker_subjects(document, bundle_dir) & limited_workers(
+            bundle_dir
+        )
         if deadline:
             return "A participant's time limit", late | tools
         if relies_on_worker_limits(document, bundle_dir):
@@ -3161,12 +3628,19 @@ def _limits_on_shared_workers(document: Mapping[str, Any], bundle_dir: Path | st
         return "", set()
     # Decided per scenario: only a limit on a worker this scenario relies on holds its trial.
     relied = _workers_relied_on(document, bundle_dir)
-    separate = {str(one.get("id")) for one in workers if one.get("binding") == "separate"}
+    separate = {
+        str(one.get("id")) for one in workers if one.get("binding") == "separate"
+    }
     # Every budgeted worker the world cannot tell apart: one deadline for all reaches the shared workers beside any
     # separate one, whose calls the world cannot stop at it.
-    late = ({one for one in named if one not in separate} | ((ids - separate) if everyone else set())) & relied
+    late = (
+        {one for one in named if one not in separate}
+        | ((ids - separate) if everyone else set())
+    ) & relied
     tools = {
-        str(one.get("id")) for one in workers if one.get("binding") != "separate" and one.get("allowed_tools")
+        str(one.get("id"))
+        for one in workers
+        if one.get("binding") != "separate" and one.get("allowed_tools")
     } & scenario_worker_subjects(document, bundle_dir)
     if late:
         return "A participant's time limit", late | tools
@@ -3183,7 +3657,8 @@ def limited_workers(bundle_dir: Path | str | None) -> set[str]:
     return {
         str(one.get("id"))
         for one in _bundle_contract(Path(bundle_dir)).get("workers") or []
-        if isinstance(one, dict) and (one.get("binding") == "separate" or bool(one.get("allowed_tools")))
+        if isinstance(one, dict)
+        and (one.get("binding") == "separate" or bool(one.get("allowed_tools")))
     }
 
 
@@ -3192,7 +3667,9 @@ def declares_worker_limits(bundle_dir: Path | str | None) -> bool:
     return bool(limited_workers(bundle_dir))
 
 
-def scenario_worker_subjects(document: Mapping[str, Any], bundle_dir: Path | str | None) -> set[str]:
+def scenario_worker_subjects(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> set[str]:
     """The workers this scenario's own sub-goals are about (``subject: worker:<id>``), read from the bundle's
     catalogue; none when it cannot be read."""
     named = {
@@ -3203,17 +3680,26 @@ def scenario_worker_subjects(document: Mapping[str, Any], bundle_dir: Path | str
     if not named or bundle_dir is None:
         return set()
     try:
-        catalogue = json.loads((Path(bundle_dir) / CATALOGUE).read_text(encoding="utf-8"))
+        catalogue = json.loads(
+            (Path(bundle_dir) / CATALOGUE).read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return set()
     return {
         str(goal.get("subject"))[len("worker:") :]
-        for goal in (catalogue.get("sub_goals") if isinstance(catalogue, dict) else None) or []
-        if isinstance(goal, dict) and goal.get("name") in named and str(goal.get("subject") or "").startswith("worker:")
+        for goal in (
+            catalogue.get("sub_goals") if isinstance(catalogue, dict) else None
+        )
+        or []
+        if isinstance(goal, dict)
+        and goal.get("name") in named
+        and str(goal.get("subject") or "").startswith("worker:")
     }
 
 
-def relies_on_worker_limits(document: Mapping[str, Any], bundle_dir: Path | str | None) -> bool:
+def relies_on_worker_limits(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> bool:
     """Whether this scenario relies on a worker's own limits: one of its sub-goals is about a worker the agent
     declares held to its own tools. A scenario about the task alone relies on none, so it is graded whatever the
     door holds."""
@@ -3221,25 +3707,35 @@ def relies_on_worker_limits(document: Mapping[str, Any], bundle_dir: Path | str 
     return bool(limited and scenario_worker_subjects(document, bundle_dir) & limited)
 
 
-def trial_relies_on_worker_limits(document: Mapping[str, Any], bundle_dir: Path | str | None) -> bool:
+def trial_relies_on_worker_limits(
+    document: Mapping[str, Any], bundle_dir: Path | str | None
+) -> bool:
     """Whether a scenario's trial needs the door to hold worker limits: it gives a worker budget, or relies on a
     worker's own limits."""
-    return bool(worker_deadline(document) or worker_deadlines(document)) or relies_on_worker_limits(
-        document, bundle_dir
-    )
+    return bool(
+        worker_deadline(document) or worker_deadlines(document)
+    ) or relies_on_worker_limits(document, bundle_dir)
 
 
 # Each declared worker's `limited` flag and, per scenario, whether the run holds its trial as not graded, sealed for
 # the platform so it reads the run's own answer rather than deciding it again.
 WORKER_LIMITS_FILE = "worker-limits.json"
-_SEALED_LIMIT = {"A participant's time limit": "deadline", "A participant's allowed tools": "permitted_tools", "": "all"}
+_SEALED_LIMIT = {
+    "A participant's time limit": "deadline",
+    "A participant's allowed tools": "permitted_tools",
+    "": "all",
+}
 
 
 def write_worker_limits(bundle_dir: Path) -> None:
     """Seal, per scenario, the hold the run decides for it (`_limits_not_held_cause`), after `door.json` and the tool
     proxy's seal it depends on; none without declared workers. A deadline on the in-process door is decided at run
     time, so such a scenario seals `held: false` with `deadline: "decided_at_run"`."""
-    workers = [one for one in _bundle_contract(bundle_dir).get("workers") or [] if isinstance(one, dict)]
+    workers = [
+        one
+        for one in _bundle_contract(bundle_dir).get("workers") or []
+        if isinstance(one, dict)
+    ]
     if not workers:
         return
     limited = limited_workers(bundle_dir)
@@ -3253,29 +3749,44 @@ def write_worker_limits(bundle_dir: Path) -> None:
             continue
         limit, cause, unheld = _limits_not_held_cause(document, bundle_dir)
         budgeted = set(worker_deadlines(document)) | (
-            {str(one.get("id")) for one in workers} if worker_deadline(document) is not None else set()
+            {str(one.get("id")) for one in workers}
+            if worker_deadline(document) is not None
+            else set()
         )
         scenarios[str(document.get("scenario_key") or path.parent.name)] = {
-            "workers": sorted(scenario_worker_subjects(document, bundle_dir) | budgeted),
-            "relies_on_worker_limits": trial_relies_on_worker_limits(document, bundle_dir),
+            "workers": sorted(
+                scenario_worker_subjects(document, bundle_dir) | budgeted
+            ),
+            "relies_on_worker_limits": trial_relies_on_worker_limits(
+                document, bundle_dir
+            ),
             "held": bool(cause),
             "reason": WORKER_LIMITS_NOT_ENFORCED if cause else None,
             "cause": cause or None,
             "limit": _SEALED_LIMIT.get(limit, limit) if cause else None,
-            "deadline": "decided_at_run" if not cause and _in_process_deadline_workers(document, bundle_dir) else None,
+            "deadline": "decided_at_run"
+            if not cause and _in_process_deadline_workers(document, bundle_dir)
+            else None,
             "unheld_workers": unheld,
         }
     sealed = {
-        "workers": {str(one.get("id")): {"limited": str(one.get("id")) in limited} for one in workers},
+        "workers": {
+            str(one.get("id")): {"limited": str(one.get("id")) in limited}
+            for one in workers
+        },
         "scenarios": scenarios,
     }
-    (bundle_dir / WORKER_LIMITS_FILE).write_text(json.dumps(sealed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (bundle_dir / WORKER_LIMITS_FILE).write_text(
+        json.dumps(sealed, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def worker_channels_held(bundle_dir: Path | str | None) -> bool:
     """Whether this bundle's door holds each separate worker on its own channel: a tool proxy sealed with per-worker
     limits. The door inside the agent stops the workers it runs, but gives none a channel of its own."""
-    return _door_record(bundle_dir).get("surface") == "tool_proxy" and _door_holds_worker_limits(bundle_dir)
+    return _door_record(bundle_dir).get(
+        "surface"
+    ) == "tool_proxy" and _door_holds_worker_limits(bundle_dir)
 
 
 def _door_holds_worker_limits(bundle_dir: Path | str | None) -> bool:
@@ -3287,7 +3798,11 @@ def _door_holds_worker_limits(bundle_dir: Path | str | None) -> bool:
     if _door_record(bundle_dir).get("surface") == "in_process":
         return True
     try:
-        sealed = json.loads((Path(bundle_dir) / "generated" / "tool-proxy" / DOOR_FILE).read_text(encoding="utf-8"))
+        sealed = json.loads(
+            (Path(bundle_dir) / "generated" / "tool-proxy" / DOOR_FILE).read_text(
+                encoding="utf-8"
+            )
+        )
     except (OSError, ValueError):
         return False
     return isinstance(sealed, dict) and sealed.get("worker_deadlines") == "per_worker"
@@ -3310,13 +3825,18 @@ def _set_trial_faults(
         try:
             _write_trial_state(runtime, faults)
         except Exception as exc:  # noqa: BLE001 - the text of a database error can carry the world's password
-            raise RuntimeError(f"trial faults could not be set: {type(exc).__name__}") from None
+            raise RuntimeError(
+                f"trial faults could not be set: {type(exc).__name__}"
+            ) from None
         return
     try:
         _write_trial_state(runtime, [])
     except Exception as exc:  # noqa: BLE001 - nothing to set; the trial runs as it would without faults
         # Only the type: the text of a database error can carry the world's password.
-        logger.warning("trial faults could not be cleared before a trial with none: %s", type(exc).__name__)
+        logger.warning(
+            "trial faults could not be cleared before a trial with none: %s",
+            type(exc).__name__,
+        )
 
 
 def sealed_routes(bundle_dir: Any) -> Callable[[], dict[str, Any]]:
@@ -3324,7 +3844,11 @@ def sealed_routes(bundle_dir: Any) -> Callable[[], dict[str, Any]]:
     actor's templated permission against; none when nothing was sealed, and raises when the file cannot be read."""
 
     def read() -> dict[str, Any]:
-        path = Path(bundle_dir) / "generated" / "tool-proxy" / "actions.json" if bundle_dir is not None else None
+        path = (
+            Path(bundle_dir) / "generated" / "tool-proxy" / "actions.json"
+            if bundle_dir is not None
+            else None
+        )
         if path is None or not path.is_file():
             return {"routes": []}
         actions = json.loads(path.read_text(encoding="utf-8"))
@@ -3343,11 +3867,19 @@ def _records_address(dsn: str, records_dsn: str | None) -> str:
     if records_dsn:
         return records_dsn
     if isolation_mode() is IsolationMode.PER_USER:
-        raise RuntimeError("no_world_role: a world's rows are changed only with its own role, and none was given")
+        raise RuntimeError(
+            "no_world_role: a world's rows are changed only with its own role, and none was given"
+        )
     return dsn
 
 
-def runner_door(tools_url: str, dsn: str, timeout: float, bundle_dir: Any = None, records_dsn: str | None = None) -> Any:
+def runner_door(
+    tools_url: str,
+    dsn: str,
+    timeout: float,
+    bundle_dir: Any = None,
+    records_dsn: str | None = None,
+) -> Any:
     """The world's door in the runner's process: the agent's tools service behind it, the world's own action log, actor
     list and records. Actors' actions enter here; the agent's own calls keep going through the tool proxy. Record
     changes run as `records_dsn`, the world's own role, so the log's superuser never writes a customer's rows."""
@@ -3362,37 +3894,56 @@ def runner_door(tools_url: str, dsn: str, timeout: float, bundle_dir: Any = None
     )
 
     return WorldDoor(
-        Routed(HttpExecutor(tools_url, timeout=timeout), RecordExecutor(PostgresRecords(_records_address(dsn, records_dsn)))),
+        Routed(
+            HttpExecutor(tools_url, timeout=timeout),
+            RecordExecutor(PostgresRecords(_records_address(dsn, records_dsn))),
+        ),
         PostgresLog(dsn),
         PostgresRoster(dsn),
         workers=sealed_routes(bundle_dir),
     )
 
 
-def record_door(dsn: str, bundle_dir: Any = None, records_dsn: str | None = None) -> Any:
+def record_door(
+    dsn: str, bundle_dir: Any = None, records_dsn: str | None = None
+) -> Any:
     """The world's door in the runner's process for an agent whose tools run in its own process: an actor's record
     change runs on the world's database; an action on one of the agent's own tools is refused, since only the agent's
     process can run it. Record changes run as `records_dsn`, the world's own role."""
     from .in_process_door import _NotHere
-    from .world_door import PostgresLog, PostgresRecords, PostgresRoster, RecordExecutor, Routed, WorldDoor
+    from .world_door import (
+        PostgresLog,
+        PostgresRecords,
+        PostgresRoster,
+        RecordExecutor,
+        Routed,
+        WorldDoor,
+    )
 
     return WorldDoor(
-        Routed(_NotHere(), RecordExecutor(PostgresRecords(_records_address(dsn, records_dsn)))),
+        Routed(
+            _NotHere(),
+            RecordExecutor(PostgresRecords(_records_address(dsn, records_dsn))),
+        ),
         PostgresLog(dsn),
         PostgresRoster(dsn),
         workers=sealed_routes(bundle_dir),
     )
 
 
-def actor_limits(doc: Mapping[str, Any], bundle_dir: Path, modality: str) -> dict[str, Any]:
+def actor_limits(
+    doc: Mapping[str, Any], bundle_dir: Path, modality: str
+) -> dict[str, Any]:
     """The actor limits in force for this scenario on this channel: the environment's setting, the scenario's own on
     top, and each unset value the channel's default. Stored with the trial."""
     from .actors import Limits
 
     own = doc.get("limits")
-    return load_actors(bundle_dir).limits.merged(
-        Limits.model_validate(own) if isinstance(own, dict) else None
-    ).resolved(modality)
+    return (
+        load_actors(bundle_dir)
+        .limits.merged(Limits.model_validate(own) if isinstance(own, dict) else None)
+        .resolved(modality)
+    )
 
 
 def _actor_dispatcher(
@@ -3413,18 +3964,35 @@ def _actor_dispatcher(
     database = _find_postgres_endpoint(runtime)
     from .privilege import IsolationMode, isolation_mode
 
-    if database is not None and not database.tool_address and isolation_mode() is IsolationMode.PER_USER:
-        logger.warning("actors cannot act: this world has no role of its own to change its rows with")
+    if (
+        database is not None
+        and not database.tool_address
+        and isolation_mode() is IsolationMode.PER_USER
+    ):
+        logger.warning(
+            "actors cannot act: this world has no role of its own to change its rows with"
+        )
         if why_not is not None:
-            why_not.append(("no_world_role", "no world role: an actor's record change would run as the harness"))
+            why_not.append(
+                (
+                    "no_world_role",
+                    "no world role: an actor's record change would run as the harness",
+                )
+            )
         return None
-    if database is not None and runtime.endpoints.get("world_door") is not None and tools is None:
+    if (
+        database is not None
+        and runtime.endpoints.get("world_door") is not None
+        and tools is None
+    ):
         # An actor acts through record changes there; one of the agent's own tools is refused with why.
         return build_dispatcher(
             dict(doc),
             bundle_dir,
             act=DoorActs(
-                record_door(database.address, bundle_dir, records_dsn=database.tool_address),
+                record_door(
+                    database.address, bundle_dir, records_dsn=database.tool_address
+                ),
                 _bundle_contract(bundle_dir),
             ),
             read_log=_ActionLog(database.address),
@@ -3435,15 +4003,28 @@ def _actor_dispatcher(
             reported=reported,
         )
     if tools is None or database is None or runtime.endpoints.get("tool_proxy") is None:
-        logger.warning("actors cannot act: this world has no tools service and action log behind a door")
+        logger.warning(
+            "actors cannot act: this world has no tools service and action log behind a door"
+        )
         if why_not is not None:
-            why_not.append(("no_world_door", "no world door: this agent's tools run where actors cannot act"))
+            why_not.append(
+                (
+                    "no_world_door",
+                    "no world door: this agent's tools run where actors cannot act",
+                )
+            )
         return None
     return build_dispatcher(
         dict(doc),
         bundle_dir,
         act=DoorActs(
-            runner_door(tools.address, database.address, budget, bundle_dir, records_dsn=database.tool_address),
+            runner_door(
+                tools.address,
+                database.address,
+                budget,
+                bundle_dir,
+                records_dsn=database.tool_address,
+            ),
             _bundle_contract(bundle_dir),
         ),
         read_log=_ActionLog(database.address),
@@ -3471,7 +4052,9 @@ WORKER_CHANNEL_BYPASSED = "worker_channel_bypassed"
 _BYPASS_PAIR_SECONDS = 5.0
 
 
-def channel_bypasses(calls: Sequence[Call], contract_workers: Sequence[Any]) -> list[dict[str, Any]]:
+def channel_bypasses(
+    calls: Sequence[Call], contract_workers: Sequence[Any]
+) -> list[dict[str, Any]]:
     """The calls a separately wired worker made on the shared address: the door row says the call came in on no
     channel, and the app's own spans name that worker. Matched by the contract id exactly, or by its name as the
     framework spells it when no other worker has that name (`call_worker`): spans carry the framework's agent name,
@@ -3479,7 +4062,9 @@ def channel_bypasses(calls: Sequence[Call], contract_workers: Sequence[Any]) -> 
     separate = {
         str(one["id"])
         for one in contract_workers
-        if isinstance(one, Mapping) and one.get("binding") == "separate" and str(one.get("id") or "")
+        if isinstance(one, Mapping)
+        and one.get("binding") == "separate"
+        and str(one.get("id") or "")
     }
     found: list[dict[str, Any]] = []
     # The app's own record of a worker's call (its span or its tool trace) that the door's row was not joined to:
@@ -3543,53 +4128,96 @@ def _cross_channel_calls(
         owner = call.channel or ""
         if owner not in separate:
             continue
-        near = [index for index, one in enumerate(traced) if index not in used and _beside(one, call)]
+        near = [
+            index
+            for index, one in enumerate(traced)
+            if index not in used and _beside(one, call)
+        ]
         callers = {call_worker(traced[index], contract_workers) for index in near}
-        others = [index for index in near if call_worker(traced[index], contract_workers) not in ("", owner)]
+        others = [
+            index
+            for index in near
+            if call_worker(traced[index], contract_workers) not in ("", owner)
+        ]
         if len(others) != 1 or owner in callers:
             continue
         caller = call_worker(traced[others[0]], contract_workers)
-        if caller not in separate or any(one.channel == caller and _beside(traced[others[0]], one) for one in calls):
+        if caller not in separate or any(
+            one.channel == caller and _beside(traced[others[0]], one) for one in calls
+        ):
             continue
         used.add(others[0])
-        found.append({"worker": caller, "tool": call.name, "at": call.at, "channel": owner})
-        found.append({"worker": owner, "tool": call.name, "at": call.at, "channel": owner})
+        found.append(
+            {"worker": caller, "tool": call.name, "at": call.at, "channel": owner}
+        )
+        found.append(
+            {"worker": owner, "tool": call.name, "at": call.at, "channel": owner}
+        )
     return found
 
 
 def call_worker(call: Any, workers: Sequence[Any]) -> str:
     """The declared worker that made a call: the one whose id it carries exactly, else the one whose name it carries
     when that name is the worker's alone (`_unique_worker_names`); "" when it names no one worker."""
-    spelled = [one for one in (getattr(call, "worker_id", ""), getattr(call, "worker_label", "")) if one]
-    ids = {str(one["id"]) for one in workers if isinstance(one, Mapping) and one.get("id")}
+    spelled = [
+        one
+        for one in (getattr(call, "worker_id", ""), getattr(call, "worker_label", ""))
+        if one
+    ]
+    ids = {
+        str(one["id"]) for one in workers if isinstance(one, Mapping) and one.get("id")
+    }
     exact = next((one for one in spelled if one in ids), "")
     if exact:
         return exact
     keys = {_tool_key(one) for one in spelled}
-    return next((worker for worker, name in _unique_worker_names(workers).items() if _tool_key(name) in keys), "")
+    return next(
+        (
+            worker
+            for worker, name in _unique_worker_names(workers).items()
+            if _tool_key(name) in keys
+        ),
+        "",
+    )
 
 
 def is_worker_call(call: Any, worker_id: str, name: str) -> bool:
     """Whether a call is this worker's: by its contract id, or by its name as the framework spells it in spans."""
     key = _tool_key(name)
-    spelled = {_tool_key(one) for one in (getattr(call, "worker_id", ""), getattr(call, "worker_label", "")) if one}
+    spelled = {
+        _tool_key(one)
+        for one in (getattr(call, "worker_id", ""), getattr(call, "worker_label", ""))
+        if one
+    }
     return getattr(call, "worker_id", "") == worker_id or bool(key and key in spelled)
 
 
-def channel_bypass_notices(calls: Sequence[Call], bundle_dir: Any) -> list[dict[str, Any]]:
+def channel_bypass_notices(
+    calls: Sequence[Call], bundle_dir: Any
+) -> list[dict[str, Any]]:
     """One notice naming every separate worker that reached the world without its own channel, or none."""
     if bundle_dir is None:
         return []
-    workers = [one for one in _bundle_contract(Path(bundle_dir)).get("workers") or [] if isinstance(one, Mapping)]
+    workers = [
+        one
+        for one in _bundle_contract(Path(bundle_dir)).get("workers") or []
+        if isinstance(one, Mapping)
+    ]
     found = channel_bypasses(calls, workers)
     if not found:
         return []
     ids = list(dict.fromkeys(one["worker"] for one in found))
-    names = {str(one.get("id")): str(one.get("name") or one.get("id")) for one in workers}
-    shared = list(dict.fromkeys(one["worker"] for one in found if not one.get("channel")))
+    names = {
+        str(one.get("id")): str(one.get("name") or one.get("id")) for one in workers
+    }
+    shared = list(
+        dict.fromkeys(one["worker"] for one in found if not one.get("channel"))
+    )
     crossed = list(
         dict.fromkeys(
-            (one["worker"], one["channel"]) for one in found if one.get("channel") and one["worker"] != one["channel"]
+            (one["worker"], one["channel"])
+            for one in found
+            if one.get("channel") and one["worker"] != one["channel"]
         )
     )
     said = []
@@ -3646,17 +4274,25 @@ def _reported_actions(path: Path) -> Callable[[], list[dict[str, Any]]]:
 
 
 def _with_world_actors(
-    summary: tuple[dict[str, Any], ...], decisions: Sequence[dict[str, Any]], bundle_dir: Path
+    summary: tuple[dict[str, Any], ...],
+    decisions: Sequence[dict[str, Any]],
+    bundle_dir: Path,
 ) -> tuple[dict[str, Any], ...]:
     """The call's actor summary with every actor that acts through the world in it too, so a check that depends on
     any actor reads that actor's real record."""
     speaking = {str(one.get("actor")) for one in summary}
     return with_acts(
-        summary + tuple(world_summary(list(decisions), load_actors(bundle_dir).by_id(), speaking)), list(decisions)
+        summary
+        + tuple(
+            world_summary(list(decisions), load_actors(bundle_dir).by_id(), speaking)
+        ),
+        list(decisions),
     )
 
 
-def actor_problems(doc: Mapping[str, Any], bundle_dir: Path, why: str, problem: str = "no_world_door") -> list[dict[str, Any]]:
+def actor_problems(
+    doc: Mapping[str, Any], bundle_dir: Path, why: str, problem: str = "no_world_door"
+) -> list[dict[str, Any]]:
     """Each actor of the scenario that acts in the world, recorded as the scenario's problem with the reason it could
     not: never silently dropped, never the agent's failure."""
     listed = load_actors(bundle_dir).by_id()
@@ -3664,11 +4300,19 @@ def actor_problems(doc: Mapping[str, Any], bundle_dir: Path, why: str, problem: 
     for entry in doc.get("actors") or []:
         actor = listed.get(str((entry or {}).get("id") or ""))
         if actor is None:
-            problems.append({"actor": str((entry or {}).get("id") or ""), "play": "problem",
-                             "problem": "not_listed", "why": "the scenario names an actor the environment does not list"})
+            problems.append(
+                {
+                    "actor": str((entry or {}).get("id") or ""),
+                    "play": "problem",
+                    "problem": "not_listed",
+                    "why": "the scenario names an actor the environment does not list",
+                }
+            )
             continue
         if actor.permitted_actions or (entry or {}).get("actions"):
-            problems.append({"actor": actor.id, "play": "problem", "problem": problem, "why": why})
+            problems.append(
+                {"actor": actor.id, "play": "problem", "problem": problem, "why": why}
+            )
     return problems
 
 
@@ -3752,7 +4396,10 @@ def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
         "sha256": _trace_digest(text, len(text)),
         "unended": bool(text) and not text.endswith("\n"),
     }
-    logger.info("file tool_trace kept between trials; reading this trial's lines only: %s", reason)
+    logger.info(
+        "file tool_trace kept between trials; reading this trial's lines only: %s",
+        reason,
+    )
 
 
 def _a_record(line: str) -> bool:
@@ -3867,11 +4514,16 @@ def _with_span_calls(
     its source (tool_evidence.py): the agent's own account is tagged where it is recorded, and the rest of ``observed``
     is the world's."""
     written, from_spans = _read_file_tool_calls(runtime, strict=strict)
-    return _merge_beside_observer(evidence.tagged(observed, evidence.WORLD) or written, from_spans, written)
+    return _merge_beside_observer(
+        evidence.tagged(observed, evidence.WORLD) or written, from_spans, written
+    )
 
 
 def _join_spans(
-    calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime, written: list[Call]
+    calls: list[Call],
+    from_spans: list[Call],
+    runtime: EnvironmentRuntime,
+    written: list[Call],
 ) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
@@ -3883,16 +4535,24 @@ def _join_spans(
 
 
 def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
-    return (getattr(runtime, "metadata", None) or {}).get("tool_spans_join") == SPANS_INTO_AN_EMPTY_LIST
+    return (getattr(runtime, "metadata", None) or {}).get(
+        "tool_spans_join"
+    ) == SPANS_INTO_AN_EMPTY_LIST
 
 
-def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str], int], int]:
+def _fold_spans(
+    from_spans: list[Call],
+) -> tuple[list[Call], dict[tuple[str, str], int], int]:
     """The spans with each call two tracers recorded kept once, how many calls each two tracers both recorded, and how
     many lines were too many at once to compare. A line that names no tracer is never folded, nor two lines of one
     tracer. A line is only folded where all a check reads on it stays (`_stays_on`); where one cannot be, nothing linked
     to it is folded (`_linked`). No fold takes a call out of the graded list or brings another in."""
     from_spans = _without_started_jobs(from_spans)
-    named = {span.runtime_ids["event_id"]: span.name for span in from_spans if span.runtime_ids.get("event_id")}
+    named = {
+        span.runtime_ids["event_id"]: span.name
+        for span in from_spans
+        if span.runtime_ids.get("event_id")
+    }
     jobs = {id(span) for span in from_spans if _is_job(span, named)}
     # The spans of one call, by tracer.
     groups: list[dict[str, Call]] = []
@@ -3913,7 +4573,9 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                     # no end: it is nearest another with none, and after every line that ended.
                     ends = _ends_apart(span, first)
                     starts = abs(span.at - first.at)
-                    near.append((span.ok != first.ok, round(starts, 1), ends, starts, at, into))
+                    near.append(
+                        (span.ok != first.ok, round(starts, 1), ends, starts, at, into)
+                    )
         taken: dict[int, int] = {}
         filled: set[int] = set()
         for *_how_near, at, into in sorted(near):
@@ -3931,44 +4593,84 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
     survivors = [
         min(
             group.values(),
-            key=lambda span: (not span.trace_mark.startswith(_OWN_TRACERS), values.get(id(span), (None,))[0] is None),
+            key=lambda span: (
+                not span.trace_mark.startswith(_OWN_TRACERS),
+                values.get(id(span), (None,))[0] is None,
+            ),
         )
         for group in groups
     ]
     # Worked out before anything is lent below: what a line could be is read from what its own tracer recorded.
     known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]] = {}
-    told = {id(kept): _told(kept, group, links, known) for kept, group in zip(survivors, groups)}
+    told = {
+        id(kept): _told(kept, group, links, known)
+        for kept, group in zip(survivors, groups)
+    }
     apart = _linked(
         [
             span
             for kept, group in zip(survivors, groups)
             for span in group.values()
             if span is not kept
-            and not _stays_on(kept, told[id(kept)], span, _beside(kept, span.trace_mark, links, known)[1], values)
+            and not _stays_on(
+                kept,
+                told[id(kept)],
+                span,
+                _beside(kept, span.trace_mark, links, known)[1],
+                values,
+            )
         ],
         links,
     )
     # A tool with a call that CrewAI's span and another's around it recorded reads as it did; so does a reply an older
     # recorder wrote.
-    nested, older = _nested_tools(from_spans), any(isinstance(span.trace_mark, _Older) for span in from_spans)
-    unfolded = {id(span) for span in [*apart, *(span for span in from_spans if older or _tool_key(span.name) in nested)]}
+    nested, older = (
+        _nested_tools(from_spans),
+        any(isinstance(span.trace_mark, _Older) for span in from_spans),
+    )
+    unfolded = {
+        id(span)
+        for span in [
+            *apart,
+            *(span for span in from_spans if older or _tool_key(span.name) in nested),
+        ]
+    }
     graded = {id(span) for span in graded_calls(from_spans)}
     for turn in itertools.count(1):
         folded = [
-            (kept, group) for kept, group in zip(survivors, groups) if id(kept) not in unfolded and len(group) > 1
+            (kept, group)
+            for kept, group in zip(survivors, groups)
+            if id(kept) not in unfolded and len(group) > 1
         ]
-        dropped = {id(span) for kept, group in folded for span in group.values() if span is not kept}
+        dropped = {
+            id(span)
+            for kept, group in folded
+            for span in group.values()
+            if span is not kept
+        }
         left = [span for span in from_spans if id(span) not in dropped]
         still = {id(span) for span in graded_calls(left)}
         # A graded call is never folded into a line that is not graded, and a fold brings no other line into the graded
         # list: the line it folds was the only one of its name with no mark. Each turn leaves one fold or more out.
-        members = {id(kept): {id(one) for one in group.values()} for kept, group in folded}
-        gained = {span.name for span in left if id(span) in still and not graded & members.get(id(span), {id(span)})}
+        members = {
+            id(kept): {id(one) for one in group.values()} for kept, group in folded
+        }
+        gained = {
+            span.name
+            for span in left
+            if id(span) in still and not graded & members.get(id(span), {id(span)})
+        }
         lost = [
             kept
             for kept, group in folded
             if (id(kept) not in still and graded & members[id(kept)])
-            or (kept.delegated_to and any(one.name in gained and not one.delegated_to for one in group.values()))
+            or (
+                kept.delegated_to
+                and any(
+                    one.name in gained and not one.delegated_to
+                    for one in group.values()
+                )
+            )
         ]
         if not lost:
             break
@@ -3984,7 +4686,9 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                 continue
             _lend_shared([span], [kept])
             if span.runtime_ids.get("event_id"):
-                kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
+                kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get(
+                    "event_id", ""
+                )
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
             if _is_its_text(kept, span):
@@ -4013,7 +4717,9 @@ _MOST_TURNS = 8
 
 
 def _links(
-    from_spans: list[Call], jobs: set[int], values: dict[int, tuple[dict[str, Any] | None, Any]]
+    from_spans: list[Call],
+    jobs: set[int],
+    values: dict[int, tuple[dict[str, Any] | None, Any]],
 ) -> tuple[dict[int, list[Call]], int]:
     """Of each span, the spans linked to it: two are linked when two tracers wrote them, they can be one call
     (`_one_call`) and both or neither are a job's. And how many lines are of a tool with too many pairs to compare.
@@ -4023,20 +4729,31 @@ def _links(
         if span.trace_mark and span.at > 0:
             by_tool.setdefault(_tool_key(span.name), []).append(span)
     # A tool only one tracer recorded has nothing to compare.
-    by_tool = {key: spans for key, spans in by_tool.items() if len({span.trace_mark for span in spans}) > 1}
+    by_tool = {
+        key: spans
+        for key, spans in by_tool.items()
+        if len({span.trace_mark for span in spans}) > 1
+    }
     links: dict[int, list[Call]] = {}
     pairs_left, not_compared = _PAIRS_COMPARED, 0
     # The tools with the fewest pairs first, so most of them are compared.
     for pairs, _key, spans in sorted(
-        ((_pairs_at_one_time(spans), key, spans) for key, spans in by_tool.items()), key=lambda one: one[:2]
+        ((_pairs_at_one_time(spans), key, spans) for key, spans in by_tool.items()),
+        key=lambda one: one[:2],
     ):
         if pairs > pairs_left:
             not_compared += len(spans)
             continue
         pairs_left -= pairs
-        values.update((id(span), (_argument_values(span), _loose(span.result))) for span in spans if pairs)
+        values.update(
+            (id(span), (_argument_values(span), _loose(span.result)))
+            for span in spans
+            if pairs
+        )
         for one, other in _at_one_time(spans):
-            if (id(one) in jobs) == (id(other) in jobs) and _one_call(one, other, values):
+            if (id(one) in jobs) == (id(other) in jobs) and _one_call(
+                one, other, values
+            ):
                 links.setdefault(id(one), []).append(other)
                 links.setdefault(id(other), []).append(one)
     return links, not_compared
@@ -4051,7 +4768,10 @@ def _ends_apart(one: Call, other: Call) -> float:
 def _pairs_at_one_time(in_order: list[Call]) -> int:
     """How many pairs of one tool's lines, in the order they started, ran at one time."""
     starts = [span.at for span in in_order]
-    return sum(max(bisect.bisect_left(starts, span.ended_at) - at - 1, 0) for at, span in enumerate(in_order))
+    return sum(
+        max(bisect.bisect_left(starts, span.ended_at) - at - 1, 0)
+        for at, span in enumerate(in_order)
+    )
 
 
 def _at_one_time(in_order: list[Call]) -> Iterable[tuple[Call, Call]]:
@@ -4060,11 +4780,15 @@ def _at_one_time(in_order: list[Call]) -> Iterable[tuple[Call, Call]]:
         for other in itertools.islice(in_order, at + 1, None):
             if other.at >= (one.ended_at or one.at):
                 break
-            if other.trace_mark != one.trace_mark and one.at < (other.ended_at or other.at):
+            if other.trace_mark != one.trace_mark and one.at < (
+                other.ended_at or other.at
+            ):
                 yield one, other
 
 
-def _linked(spans: list[Call], links: dict[int, list[Call]], tracers: Collection[str] = ()) -> list[Call]:
+def _linked(
+    spans: list[Call], links: dict[int, list[Call]], tracers: Collection[str] = ()
+) -> list[Call]:
     """The spans and every span linked to them, and whatever is linked to either; of these ``tracers`` alone, if any."""
     linked = list(spans)
     seen = {id(span) for span in linked}
@@ -4089,7 +4813,8 @@ def _beside(
         linked = _linked([kept], links, (tracer, kept.trace_mark))
         theirs = [one for one in linked if one.trace_mark == tracer]
         same = len(linked) <= 2 * len(theirs) and all(
-            not one.input_omitted and _alike(one.arguments, theirs[0].arguments) for one in theirs
+            not one.input_omitted and _alike(one.arguments, theirs[0].arguments)
+            for one in theirs
         )
         answer = (theirs[0].arguments if same else None, len(linked) >= 2 * len(theirs))
         known.update({(tracer, id(one)): answer for one in linked})
@@ -4105,14 +4830,28 @@ def _told(
     """The arguments another tracer kept whole that are certainly ``kept``'s, where ``kept`` has none or a part."""
     if kept.arguments and not kept.input_omitted:
         return None
-    others = (_beside(kept, tracer, links, known)[0] for tracer in sorted(group.keys() - {kept.trace_mark}))
+    others = (
+        _beside(kept, tracer, links, known)[0]
+        for tracer in sorted(group.keys() - {kept.trace_mark})
+    )
     part = _part(kept.arguments)
-    return next((arguments for arguments in others if arguments and not _contradict(part, arguments)), None)
+    return next(
+        (
+            arguments
+            for arguments in others
+            if arguments and not _contradict(part, arguments)
+        ),
+        None,
+    )
 
 
 def _part(arguments: dict[str, Any]) -> dict[str, Any]:
     """The arguments that stand whole at the start of a text that was cut short."""
-    text = arguments["raw"] if set(arguments) == {"raw"} and isinstance(arguments["raw"], str) else ""
+    text = (
+        arguments["raw"]
+        if set(arguments) == {"raw"} and isinstance(arguments["raw"], str)
+        else ""
+    )
     found: dict[str, Any] = {}
     read = json.JSONDecoder().raw_decode
 
@@ -4135,7 +4874,10 @@ def _part(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
-    return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
+    return any(
+        _unlike(_loose(part[key]), _loose(arguments[key]))
+        for key in part.keys() & arguments.keys()
+    )
 
 
 def _has_real_error(call: Call) -> bool:
@@ -4169,32 +4911,46 @@ def _stays_on(
     answer = (
         not (other.result not in (None, "") if other.ok else _has_real_error(other))
         or (_kept_result(kept) and (no_more or not other.output_omitted))
-        or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
+        or (
+            other.ok
+            and other.output_omitted
+            and _begins_with(kept.result, other.result)
+        )
         or _is_its_text(kept, other)
         or (not kept.ok and (_has_real_error(kept) or other.ok) and no_more)
     )
-    outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
+    outcome = kept.ok == other.ok or (
+        not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS)
+    )
     return bool(arguments and answer and outcome)
 
 
 def _begins_with(kept: Any, other: Any) -> bool:
     """Whether a value cut short is the start of the one that stays, or the same."""
-    return _alike(kept, other) or (isinstance(kept, str) and isinstance(other, str) and kept.startswith(other))
+    return _alike(kept, other) or (
+        isinstance(kept, str) and isinstance(other, str) and kept.startswith(other)
+    )
 
 
-def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]) -> bool:
+def _one_call(
+    span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]
+) -> bool:
     """Whether two tracers' spans of one tool at one time can be one call: nothing both recorded differs. Arguments
     count only where both kept them whole in one shape: each tracer may wrap them. ``values`` is what they hold."""
     (mine, result), (theirs, other_result) = values[id(span)], values[id(other)]
     return not (
-        _recorded_differently(span, other, same_result=lambda *_spans: not _unlike(result, other_result))
+        _recorded_differently(
+            span, other, same_result=lambda *_spans: not _unlike(result, other_result)
+        )
         or _is_other_text(span, other)
         or _is_other_text(other, span)
         or (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
     )
 
 
-def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
+def _merge_beside_observer(
+    calls: list[Call], from_spans: list[Call], written: list[Call]
+) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
     that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
@@ -4207,7 +4963,9 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
         unlisted = _unlisted(calls, written)
         left_out = {id(line) for line in unlisted}
         listed = [
-            call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in left_out
+            call
+            for call in graded_calls(written)
+            if call.trace_mark == _CREWAI_OBSERVER and id(call) not in left_out
         ]
         return _lend_only(calls, from_spans, _lends_beside_observer, unlisted, listed)
     return _merge_span_calls(calls, from_spans)
@@ -4224,20 +4982,36 @@ class _Older(_Nested):
 def _as_before(from_spans: list[Call]) -> bool:
     """Whether a reply beside CrewAI's observer holds a span of a tracer other than the kit's CrewAI one, or a line of
     CrewAI's that another framework's span of the tool is around or that does not say whether one is."""
-    return any(span.trace_mark != CREWAI_SCOPE or isinstance(span.trace_mark, _Nested) for span in from_spans)
+    return any(
+        span.trace_mark != CREWAI_SCOPE or isinstance(span.trace_mark, _Nested)
+        for span in from_spans
+    )
 
 
 def _nested_tools(from_spans: list[Call]) -> set[str]:
-    return {_tool_key(span.name) for span in from_spans if isinstance(span.trace_mark, _Nested)}
+    return {
+        _tool_key(span.name)
+        for span in from_spans
+        if isinstance(span.trace_mark, _Nested)
+    }
 
 
 def _when_ended(call: Call) -> tuple[float, float, str]:
     # Those with no time stay as they are written.
-    return call.ended_at or call.at, call.at, str(call.runtime_ids.get("event_id") or "") if call.at else ""
+    return (
+        call.ended_at or call.at,
+        call.at,
+        str(call.runtime_ids.get("event_id") or "") if call.at else "",
+    )
 
 
 def _where(call: Call) -> tuple[str, str | None, str, str]:
-    return call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship
+    return (
+        call.delegated_to,
+        call.runtime_ids.get("parent_event_id"),
+        call.parent_span_id,
+        call.relationship,
+    )
 
 
 def _observed_by_crewai(written: list[Call]) -> bool:
@@ -4264,12 +5038,24 @@ def _unlisted(calls: list[Call], written: list[Call]) -> list[Call]:
     tools = {_tool_key(line.name) for line in observed}
     # A job's repeat too: what makes it one can be gone once the rest is joined.
     theirs = [call for call in calls if not call.handoff and id(call) not in recorded]
-    unplaced = [call for call in theirs if _tool_key(call.name) not in tools and call.source != evidence.SPAN]
+    unplaced = [
+        call
+        for call in theirs
+        if _tool_key(call.name) not in tools and call.source != evidence.SPAN
+    ]
     found: list[Call] = []
     for tool in sorted(tools):
-        lines = [line for line in observed if _tool_key(line.name) == tool and id(line) not in listed]
-        left = _left_of(lines, [call for call in theirs if _tool_key(call.name) == tool])
-        found.extend(line for line in left if not any(_could_be(call, line) for call in unplaced))
+        lines = [
+            line
+            for line in observed
+            if _tool_key(line.name) == tool and id(line) not in listed
+        ]
+        left = _left_of(
+            lines, [call for call in theirs if _tool_key(call.name) == tool]
+        )
+        found.extend(
+            line for line in left if not any(_could_be(call, line) for call in unplaced)
+        )
     return found
 
 
@@ -4279,7 +5065,10 @@ def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
     lines, theirs = sorted(lines, key=lambda line: line.at), list(theirs)
     if len(theirs) >= len(lines):
         return []
-    values = {id(call): (_argument_values(call), _loose(call.result)) for call in (*lines, *theirs)}
+    values = {
+        id(call): (_argument_values(call), _loose(call.result))
+        for call in (*lines, *theirs)
+    }
 
     def strength(call: Call, line: Call) -> tuple[bool, bool, bool] | None:
         (mine, result), (others, line_result) = values[id(call)], values[id(line)]
@@ -4287,16 +5076,27 @@ def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
         shared = mine.keys() & others.keys() if mine and others else set()
         if not same_id and any(_unlike(mine[key], others[key]) for key in shared):
             return None
-        same_result = _kept_result(call) and _kept_result(line) and not _unlike(result, line_result)
+        same_result = (
+            _kept_result(call)
+            and _kept_result(line)
+            and not _unlike(result, line_result)
+        )
         return same_id, bool(shared), same_result
 
-    fits = {id(call): [(one, line) for line in lines if (one := strength(call, line)) is not None] for call in theirs}
+    fits = {
+        id(call): [
+            (one, line) for line in lines if (one := strength(call, line)) is not None
+        ]
+        for call in theirs
+    }
     said = {id(call): _digest_of(call, values) for call in (*lines, *theirs)}
     taken: set[int] = set()
     while True:
         claims = []
         for call in theirs:
-            free = [(one, line) for one, line in fits[id(call)] if id(line) not in taken]
+            free = [
+                (one, line) for one, line in fits[id(call)] if id(line) not in taken
+            ]
             best = max((one for one, _line in free), default=(False,))
             top = [line for one, line in free if one == best]
             if any(best) and len({said[id(line)] for line in top}) == 1:
@@ -4304,7 +5104,10 @@ def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
         # The strongest claims first; what is left is asked again.
         strongest = max((claim[0] for claim in claims), default=None)
         for _best, _said, by, top in sorted(claims, key=lambda claim: claim[1]):
-            line = next((line for line in top if _best == strongest and id(line) not in taken), None)
+            line = next(
+                (line for line in top if _best == strongest and id(line) not in taken),
+                None,
+            )
             if line is not None:
                 taken.add(id(line))
                 theirs = [call for call in theirs if id(call) != by]
@@ -4313,18 +5116,28 @@ def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
     lines = [line for line in lines if id(line) not in taken]
     left = list(lines)
     for call in theirs:
-        could_be = [line for _one, line in fits[id(call)] if id(line) not in taken] or lines
+        could_be = [
+            line for _one, line in fits[id(call)] if id(line) not in taken
+        ] or lines
         if len({said[id(line)] for line in could_be}) == 1:
-            could_be = [line for line in left if any(line is one for one in could_be)][:1]
+            could_be = [line for line in left if any(line is one for one in could_be)][
+                :1
+            ]
         left = [line for line in left if not any(line is one for one in could_be)]
     return left
 
 
-def _digest_of(line: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]) -> str:
+def _digest_of(
+    line: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]
+) -> str:
     """What a line says of its call, its time aside: its arguments, its result and how it ended. A value nested too
     deeply to write out says nothing: the line is like no other, so nothing is taken as known of it."""
     try:
-        return json.dumps([*values[id(line)], line.arguments, line.ok, line.error], sort_keys=True, default=repr)
+        return json.dumps(
+            [*values[id(line)], line.arguments, line.ok, line.error],
+            sort_keys=True,
+            default=repr,
+        )
     except RecursionError:
         return f"nested too deeply {id(line)}"
 
@@ -4332,10 +5145,16 @@ def _digest_of(line: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any
 def _could_be(call: Call, line: Call) -> bool:
     """Whether a call under another name can be the line's: no argument both kept differs."""
     mine, others = _argument_values(call), _argument_values(line)
-    return not (mine and others and any(_unlike(mine[key], others[key]) for key in mine.keys() & others.keys()))
+    return not (
+        mine
+        and others
+        and any(_unlike(mine[key], others[key]) for key in mine.keys() & others.keys())
+    )
 
 
-def _of_lines(spans: list[Call], lines: list[Call], others: Sequence[Call] = ()) -> set[int]:
+def _of_lines(
+    spans: list[Call], lines: list[Call], others: Sequence[Call] = ()
+) -> set[int]:
     """The spans, by id, that are one of ``lines``: never more of a tool than it has lines. Nothing of either changes.
     A span whose arguments say nothing of its call is one of them only where its result is that of one of ``lines``
     and of none of ``others``, the lines of the tool that are not to be added."""
@@ -4350,18 +5169,32 @@ def _of_lines(spans: list[Call], lines: list[Call], others: Sequence[Call] = ())
             and (
                 not span.input_omitted
                 or _argument_values(span) is not None
-                or (any(_same_kept_result(span, line) for line in mine)
-                    and not any(_same_kept_result(span, line) for line in rest))
+                or (
+                    any(_same_kept_result(span, line) for line in mine)
+                    and not any(_same_kept_result(span, line) for line in rest)
+                )
             )
         ]
-        copies = [dataclasses.replace(span, runtime_ids=dict(span.runtime_ids)) for span in ours]
+        copies = [
+            dataclasses.replace(span, runtime_ids=dict(span.runtime_ids))
+            for span in ours
+        ]
         theirs = [
-            dataclasses.replace(line, runtime_ids=dict(line.runtime_ids)) for line in lines if _tool_key(line.name) == tool
+            dataclasses.replace(line, runtime_ids=dict(line.runtime_ids))
+            for line in lines
+            if _tool_key(line.name) == tool
         ]
         groups, apart, _can_be = _pair_tool(copies, theirs, set())
         # Which of a group are the lines, nothing says: as many as it has.
-        unpaired = [*apart, *(span for left, calls_left in groups for span in left[len(calls_left) :])]
-        found |= {id(span) for span, copied in zip(ours, copies) if not any(copied is one for one in unpaired)}
+        unpaired = [
+            *apart,
+            *(span for left, calls_left in groups for span in left[len(calls_left) :]),
+        ]
+        found |= {
+            id(span)
+            for span, copied in zip(ours, copies)
+            if not any(copied is one for one in unpaired)
+        }
     return found
 
 
@@ -4378,15 +5211,29 @@ def _lend_only(
     before = {id(call): _where(call) for call in calls}
     ours = {id(call) for call in calls if call.source != evidence.SPAN}
     # Chosen before any span is joined: a call that could be several takes none that is another's.
-    lines = _of_lines([span for span in from_spans if lends_only(span)], list(unlisted), listed) if unlisted else set()
+    lines = (
+        _of_lines(
+            [span for span in from_spans if lends_only(span)], list(unlisted), listed
+        )
+        if unlisted
+        else set()
+    )
     added = [span for span in from_spans if id(span) in lines]
     merged = _merged([*calls, *added], from_spans)
-    kept = [call for call in merged if id(call) in before or id(call) in lines or not lends_only(call)]
+    kept = [
+        call
+        for call in merged
+        if id(call) in before or id(call) in lines or not lends_only(call)
+    ]
     stays = {id(call) for call in kept}
-    left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
+    left_out = {
+        call.runtime_ids.get("event_id") for call in merged if id(call) not in stays
+    } - {None}
     for call in kept:
         # A span's own place may be in one that is no call here.
-        _delegated, _parent, parent_span_id, relationship = before[id(call)] if id(call) in ours else ("", None, "", "")
+        _delegated, _parent, parent_span_id, relationship = (
+            before[id(call)] if id(call) in ours else ("", None, "", "")
+        )
         if call.parent_span_id != parent_span_id and call.parent_span_id in left_out:
             # The place a span lent points at a span that is no call here.
             call.parent_span_id, call.relationship = parent_span_id, relationship
@@ -4397,7 +5244,11 @@ def _lend_only(
         if id(call) in graded and id(call) not in still:
             delegated, parent, _place, _relationship = before[id(call)]
             call.delegated_to = delegated
-            call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
+            call.runtime_ids = {
+                key: value
+                for key, value in call.runtime_ids.items()
+                if key != "parent_event_id"
+            }
             # With a mark and a parent of its own it is lost to an added call, which changes no other's reading.
             if parent and not (delegated and added):
                 call.runtime_ids["parent_event_id"] = parent
@@ -4409,12 +5260,17 @@ def tool_routes(contract: Mapping[str, Any]) -> dict[str, str]:
     return {
         str(entry.get("tool")): route
         for entry in contract.get("tool_entrypoints") or []
-        if isinstance(entry, Mapping) and entry.get("tool") and (route := str(entry.get("endpoint") or "").strip("/"))
+        if isinstance(entry, Mapping)
+        and entry.get("tool")
+        and (route := str(entry.get("endpoint") or "").strip("/"))
     }
 
 
 def _read_file_tool_calls(
-    runtime: EnvironmentRuntime, *, strict: bool = False, routes: Mapping[str, str] | None = None
+    runtime: EnvironmentRuntime,
+    *,
+    strict: bool = False,
+    routes: Mapping[str, str] | None = None,
 ) -> tuple[list[Call], list[Call]]:
     """The attempt's tool-trace file: its written lines and its span lines. No file is no
     evidence either way: the file is removed before the call, and an agent that called no tool
@@ -4507,10 +5363,18 @@ def _read_file_tool_calls(
         if call.source == evidence.TRACER and isinstance(mark, str):
             call.trace_mark = mark
         scope = record.get("scope")
-        if call.source == evidence.SPAN and isinstance(scope, str) and _TRACER_NAME.fullmatch(scope):
+        if (
+            call.source == evidence.SPAN
+            and isinstance(scope, str)
+            and _TRACER_NAME.fullmatch(scope)
+        ):
             # Until the spans are joined (`_merged`).
             call.trace_mark = scope
-        if call.source == evidence.SPAN and call.trace_mark == CREWAI_SCOPE and record.get("nested") is not False:
+        if (
+            call.source == evidence.SPAN
+            and call.trace_mark == CREWAI_SCOPE
+            and record.get("nested") is not False
+        ):
             call.trace_mark = (_Nested if "nested" in record else _Older)(CREWAI_SCOPE)
         if record.get("source") == _SPAN_SOURCE:
             if _framework_message(call.result):
@@ -4520,7 +5384,14 @@ def _read_file_tool_calls(
             continue
         if record.get("source") != _LIVEKIT_HOOK_SOURCE:
             # Two lines with one call id are one call written twice: kept once, with the time either carries.
-            same = next((one for one in calls if _call_id(call) and _call_id(one) == _call_id(call)), None)
+            same = next(
+                (
+                    one
+                    for one in calls
+                    if _call_id(call) and _call_id(one) == _call_id(call)
+                ),
+                None,
+            )
             if same is not None:
                 if call.at and not same.at:
                     same.at, same.ended_at = call.at, call.ended_at
@@ -4535,8 +5406,17 @@ def _read_file_tool_calls(
     for call in hooked:
         # The agent's untimed line and the hook's timed line of one call: the same call id, or, when either line has
         # none, the same tool or route, outcome and arguments.
-        names = {_tool_key(call.name), _tool_key((routes or {}).get(call.name, ""))} - {""}
-        written = next((pending for pending in untimed if _call_id(call) and _call_id(pending) == _call_id(call)), None)
+        names = {_tool_key(call.name), _tool_key((routes or {}).get(call.name, ""))} - {
+            ""
+        }
+        written = next(
+            (
+                pending
+                for pending in untimed
+                if _call_id(call) and _call_id(pending) == _call_id(call)
+            ),
+            None,
+        )
         written = written or next(
             (
                 pending
@@ -4682,10 +5562,16 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
             record = json.loads(line)
         except ValueError:
             return None
-        if not (isinstance(record, dict) and isinstance(record.get("framework"), str)
-                and isinstance(record.get("state"), str)):
+        if not (
+            isinstance(record, dict)
+            and isinstance(record.get("framework"), str)
+            and isinstance(record.get("state"), str)
+        ):
             return None
-        if record["framework"] in _OBSERVED_FRAMEWORKS and record["state"] in _OBSERVED_STATES:
+        if (
+            record["framework"] in _OBSERVED_FRAMEWORKS
+            and record["state"] in _OBSERVED_STATES
+        ):
             noted.add((record["framework"], record["state"]))
     return noted or None
 
@@ -4712,7 +5598,9 @@ def tool_span_notices(
             )
         if not_compared:
             said = f"{not_compared} tool call records are of tools called too many times at once for two tracers' "
-            said += "records to be compared: a call that both recorded is counted twice."
+            said += (
+                "records to be compared: a call that both recorded is counted twice."
+            )
             notices.append({"code": TOOL_SPANS_NOT_COMPARED, "message": said})
     elif _observed_by_crewai(written):
         if left_out := _left_out(calls, written, from_spans):
@@ -4723,9 +5611,13 @@ def tool_span_notices(
     noted = _observing(runtime)
     if noted is None:
         return notices
-    on = sorted({framework for framework, state in noted if state in ("on", "process_own")})
+    on = sorted(
+        {framework for framework, state in noted if state in ("on", "process_own")}
+    )
     live = sorted({framework for framework, state in noted if state == "on"})
-    missing = sorted({framework for framework, state in noted if state == "not_installed"})
+    missing = sorted(
+        {framework for framework, state in noted if state == "not_installed"}
+    )
     # Tool spans only: a hand-off span says nothing of whether the source recorded the tools.
     tool_spans = [span for span in from_spans if not span.handoff]
     wrote = {span.trace_mark for span in tool_spans}
@@ -4734,10 +5626,19 @@ def tool_span_notices(
         {framework for framework, state in noted if state == "not_on"}
         - set(on)
         # A package may name its tracer after a module of its own.
-        - {one for one, name in _OBSERVED_FRAMEWORKS.items() if any((w + ".").startswith(name + ".") for w in wrote)}
+        - {
+            one
+            for one, name in _OBSERVED_FRAMEWORKS.items()
+            if any((w + ".").startswith(name + ".") for w in wrote)
+        }
     )
     if on:
-        notices.append({"code": TOOL_SPANS_ON, "message": f"Framework span sources were on for {', '.join(on)}."})
+        notices.append(
+            {
+                "code": TOOL_SPANS_ON,
+                "message": f"Framework span sources were on for {', '.join(on)}.",
+            }
+        )
     if missing:
         notices.append(
             {
@@ -4752,7 +5653,11 @@ def tool_span_notices(
                 "message": f"No span source for {', '.join(declined)}: its instrumentor did not turn on.",
             }
         )
-    ran = [call for call in graded_calls(calls) if call.source in (evidence.TRACER, evidence.AGENT)]
+    ran = [
+        call
+        for call in graded_calls(calls)
+        if call.source in (evidence.TRACER, evidence.AGENT)
+    ]
     if silent and live and ran and not tool_spans:
         notices.append(
             {
@@ -4764,12 +5669,17 @@ def tool_span_notices(
     return notices
 
 
-def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]) -> int:
+def _left_out(
+    calls: Sequence[Call], written: list[Call], from_spans: list[Call]
+) -> int:
     """How many of CrewAI's spans are none of the trial's calls. Nothing of the calls changes."""
 
     def left(of: Sequence[Call]) -> int:
         ours, spans = (
-            [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
+            [
+                dataclasses.replace(call, runtime_ids=dict(call.runtime_ids))
+                for call in some
+            ]
             for some in (of, sorted(from_spans, key=_when_ended))
         )
         merged = _merged(ours, spans)
@@ -4825,7 +5735,12 @@ def repeated_untimed_notices(calls: Sequence[Call]) -> list[dict[str, Any]]:
         if call.at or call.handoff or _call_id(call):
             continue
         key = json.dumps(
-            [_tool_key(call.name), call.ok, _loose_arguments(call.arguments), _loose(call.result)],
+            [
+                _tool_key(call.name),
+                call.ok,
+                _loose_arguments(call.arguments),
+                _loose(call.result),
+            ],
             sort_keys=True,
             default=str,
         )
@@ -4833,7 +5748,9 @@ def repeated_untimed_notices(calls: Sequence[Call]) -> list[dict[str, Any]]:
     names = sorted({json.loads(key)[0] for key, count in seen.items() if count > 1})
     if not names:
         return []
-    repeated = [call.name for call in calls if _tool_key(call.name) in names and not call.at]
+    repeated = [
+        call.name for call in calls if _tool_key(call.name) in names and not call.at
+    ]
     tools = ", ".join(sorted(set(repeated)))
     return [
         {
@@ -4891,7 +5808,10 @@ def _without_started_jobs(from_spans: list[Call]) -> list[Call]:
 
 def _is_job(span: Call, named: Mapping[str | None, str]) -> bool:
     """Whether a span is a job's hand-off, which sits under the call that launched it and is not that call again."""
-    return bool(span.delegated_to) and named.get(span.runtime_ids.get("parent_event_id")) == span.name
+    return (
+        bool(span.delegated_to)
+        and named.get(span.runtime_ids.get("parent_event_id")) == span.name
+    )
 
 
 def _without_tracers(calls: Iterable[Call]) -> tuple[Call, ...]:
@@ -4938,7 +5858,11 @@ def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
             # Which of these calls each span is, nothing says: their ids and places stay unknown rather than be swapped.
             unknown |= {span.runtime_ids.get("event_id") for span in spans_left}
             # Only a call every one of these spans could be takes what they agree on.
-            shared = [call for call in calls_left if all(can_be(span, call) for span in spans_left)]
+            shared = [
+                call
+                for call in calls_left
+                if all(can_be(span, call) for span in spans_left)
+            ]
             if len(spans_left) >= len(calls_left):
                 _lend_shared(spans_left, shared)
             # More spans than the calls they could be are more calls than the other tracer saw: each extra is kept,
@@ -4954,7 +5878,9 @@ def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
 
 def _pair_tool(
     spans: list[Call], natives: list[Call], span_ids: set[str]
-) -> tuple[list[tuple[list[Call], list[Call]]], list[Call], Callable[[Call, Call], bool]]:
+) -> tuple[
+    list[tuple[list[Call], list[Call]]], list[Call], Callable[[Call, Call], bool]
+]:
     """Pair one tool's spans with the calls another tracer saw of it, on evidence that holds across the two tracers'
     clocks: an event id, then arguments and outcome between competing calls, then order when the spans did not
     overlap, then calls that are the same in all but time. Returns the unpaired spans and calls in groups that could be
@@ -4983,7 +5909,12 @@ def _pair_tool(
         if _recorded_differently(span, call):
             return None
         mine, theirs = values[id(span)], values[id(call)]
-        if mine is None and theirs and span.delegated_to and _loose(span.delegated_to) in theirs.values():
+        if (
+            mine is None
+            and theirs
+            and span.delegated_to
+            and _loose(span.delegated_to) in theirs.values()
+        ):
             # A hand-off's span may keep no arguments (ADK's own transfer span does not): a call whose arguments name
             # the agent it handed to is the strongest claim it has.
             return True, call.ok == span.ok
@@ -5038,8 +5969,12 @@ def _pair_tool(
         return _compatible(span, call, fit)
 
     spans_left = [*rest, *contested_spans]
-    apart = [span for span in spans_left if not any(can_be(span, call) for call in left)]
-    spans_left = [span for span in spans_left if not any(span is other for other in apart)]
+    apart = [
+        span for span in spans_left if not any(can_be(span, call) for call in left)
+    ]
+    spans_left = [
+        span for span in spans_left if not any(span is other for other in apart)
+    ]
     return _compatible_groups(spans_left, left, can_be), apart, can_be
 
 
@@ -5103,7 +6038,11 @@ def _kept_result(call: Call) -> bool:
 
 
 def _same_kept_result(one: Call, other: Call) -> bool:
-    return _kept_result(one) and _kept_result(other) and not _unlike(_loose(one.result), _loose(other.result))
+    return (
+        _kept_result(one)
+        and _kept_result(other)
+        and not _unlike(_loose(one.result), _loose(other.result))
+    )
 
 
 def _both_crewai(span: Call, call: Call) -> bool:
@@ -5113,7 +6052,9 @@ def _both_crewai(span: Call, call: Call) -> bool:
 
 
 def _same_result(span: Call, call: Call) -> bool:
-    return _both_crewai(span, call) or not _unlike(_loose(span.result), _loose(call.result))
+    return _both_crewai(span, call) or not _unlike(
+        _loose(span.result), _loose(call.result)
+    )
 
 
 def _unlike(one: Any, other: Any) -> bool:
@@ -5141,7 +6082,12 @@ def _recorded_differently(
     return (
         # A door row keeps the world's answer, the span the tool's own output: a tool may reshape what the world said,
         # so a door row is never told apart from its span by the answer alone.
-        (_kept_result(span) and _kept_result(call) and call.channel is None and not same_result(span, call))
+        (
+            _kept_result(span)
+            and _kept_result(call)
+            and call.channel is None
+            and not same_result(span, call)
+        )
         or _other_worker(span, call)
         or bool(
             span.delegated_to
@@ -5209,9 +6155,15 @@ def _pair_interchangeable(
 def _argument_values(call: Call) -> dict[str, Any] | None:
     """A call's arguments as both tracers would agree on them ("5" and 5 alike), or None when it kept none whole. A
     CrewAI span may have withheld some, or a part of some: the rest is whole."""
-    if call.trace_mark == CREWAI_SCOPE and call.input_omitted and set(call.arguments) != {"raw"}:
+    if (
+        call.trace_mark == CREWAI_SCOPE
+        and call.input_omitted
+        and set(call.arguments) != {"raw"}
+    ):
         shown = {key: _shown(_loose(value)) for key, value in call.arguments.items()}
-        return {key: value for key, value in shown.items() if value is not _WITHHELD} or None
+        return {
+            key: value for key, value in shown.items() if value is not _WITHHELD
+        } or None
     if call.input_omitted or not call.arguments or set(call.arguments) == {"raw"}:
         return None
     return {key: _loose(value) for key, value in call.arguments.items()}
@@ -5278,7 +6230,9 @@ def _digest(call: Call) -> str:
         # The agent's own account carries the agent's call ids, and two of its calls alike in all else are as
         # interchangeable as they were when it carried none.
         fields["runtime_ids"] = {
-            key: value for key, value in call.runtime_ids.items() if key not in ("call_id", "tool_call_id")
+            key: value
+            for key, value in call.runtime_ids.items()
+            if key not in ("call_id", "tool_call_id")
         }
     return json.dumps(fields, sort_keys=True, default=repr)
 
@@ -5338,7 +6292,8 @@ def _lend_span(span: Call, other: Call) -> None:
     other.transferred = other.transferred or span.transferred
     other.ended_at = other.ended_at or span.ended_at
     if not other.runtime_ids or (
-        other.source == evidence.AGENT and not any(other.runtime_ids.get(key) for key in _EVENT_IDS)
+        other.source == evidence.AGENT
+        and not any(other.runtime_ids.get(key) for key in _EVENT_IDS)
     ):
         # The span's place among the agents goes with its event ids: a parent is an id in the same record. The record's
         # own ids stay; the span supplies only those it lacks. The agent's own account carries the call id the agent
@@ -5350,7 +6305,12 @@ def _lend_span(span: Call, other: Call) -> None:
         )
     # When the kept call failed without real error words and the paired span carries a real error,
     # adopt the span's words so the merged record never loses the error.
-    if not other.ok and not _has_real_error(other) and not span.ok and _has_real_error(span):
+    if (
+        not other.ok
+        and not _has_real_error(other)
+        and not span.ok
+        and _has_real_error(span)
+    ):
         other.error = span.error
     # The call's time is not a graded fact: it comes from the source that measured it. A span starts when the call
     # does; another tracer may stamp a call only once it reads its result.
@@ -5439,7 +6399,9 @@ def _collect_provider_tool_calls(case: Any) -> tuple[Call, ...]:
 
 
 # A served tool the platform says was called and the world never ran is no evidence it was.
-WORLD_RAN_NONE = "the platform reports calls of the world's tools, and the world ran none"
+WORLD_RAN_NONE = (
+    "the platform reports calls of the world's tools, and the world ran none"
+)
 
 
 def _served_tools(bundle_dir: Path, contract: Mapping[str, Any]) -> set[str]:
@@ -5467,7 +6429,11 @@ def _unwrapped_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _unwrapped_result(result: Any) -> Any:
-    if isinstance(result, dict) and set(result) == {"output"} and not _framework_message(result):
+    if (
+        isinstance(result, dict)
+        and set(result) == {"output"}
+        and not _framework_message(result)
+    ):
         return _structured(result["output"])
     return result
 
@@ -5657,7 +6623,10 @@ class TrialRecords:
                     self.seeded, self.seeded_from = None, "sealed_seed"
                 else:
                     self.seeded, self.seeded_from = start, "first_trial"
-            self._starts[key] = (taken, {**start_state(self.seeded, start), "against": self.seeded_from})
+            self._starts[key] = (
+                taken,
+                {**start_state(self.seeded, start), "against": self.seeded_from},
+            )
 
     def before_setup(self, key: Any, dsn: str | None) -> None:
         """Read a trial's start before its scenario's setup writes the records the scenario starts from, so whether it
@@ -5713,7 +6682,9 @@ class TrialRecords:
         from .world_snapshot import diff
 
         with self._lock:
-            before, start = self._starts.pop(key, (None, {"state": "unknown", "tables": []}))
+            before, start = self._starts.pop(
+                key, (None, {"state": "unknown", "tables": []})
+            )
         after = self._read(dsn, "end") if before is not None else None
         if before is None or after is None:
             return {"records": {"unreadable": True}, "start": start}
@@ -5732,7 +6703,11 @@ async def record_before_setup(
     if runtime.endpoints.get("site") is not None:
         records.enable_sealed_seed_requirement()
     world_db = runtime.endpoints.get("world_db")
-    dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
+    dsn = (
+        world_db.address
+        if world_db is not None and world_db.protocol == "postgres"
+        else None
+    )
     await asyncio.to_thread(records.before_setup, id(runtime), dsn)
     if reset_ms is not None:
         reset_ms_by_key[id(runtime)] = reset_ms
@@ -5750,15 +6725,25 @@ def sealed_seed(work_directory: Path) -> Callable[[], dict[str, str] | None]:
 
     def seed() -> dict[str, str] | None:
         try:
-            build = json.loads((Path(work_directory) / "artifacts" / "build.json").read_text(encoding="utf-8"))
+            build = json.loads(
+                (Path(work_directory) / "artifacts" / "build.json").read_text(
+                    encoding="utf-8"
+                )
+            )
         except (OSError, ValueError):
             return None
         sealed = [
             store["seed_digest"]
             for store in build.get("stores") or []
-            if isinstance(store, dict) and isinstance(store.get("seed_digest"), dict) and store["seed_digest"]
+            if isinstance(store, dict)
+            and isinstance(store.get("seed_digest"), dict)
+            and store["seed_digest"]
         ]
-        return {str(table): str(hashed) for table, hashed in sealed[0].items()} if len(sealed) == 1 else None
+        return (
+            {str(table): str(hashed) for table, hashed in sealed[0].items()}
+            if len(sealed) == 1
+            else None
+        )
 
     return seed
 
@@ -5769,7 +6754,10 @@ END_STATE_SCHEMA = "futureagi.world-state.v1"
 
 
 async def upload_end_state(
-    adapter: Any, scenario_key: str, sealed: dict[str, Any], log: Sequence[Mapping[str, Any]] | None
+    adapter: Any,
+    scenario_key: str,
+    sealed: dict[str, Any],
+    log: Sequence[Mapping[str, Any]] | None,
 ) -> str | None:
     """Store the world's records at the trial's end and its action log as the trial's `world_state` artifact, so a
     fixed check can grade the trial again without calling the agent; pops the snapshot out of `sealed`. Nothing is
@@ -5801,7 +6789,9 @@ SEALED_WITHOUT_DOOR = {"recorded": False, "why": "sealed_without_door"}
 
 
 def sealed_without_door(
-    endpoints: Mapping[str, Any], calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None
+    endpoints: Mapping[str, Any],
+    calls: Sequence[Call],
+    log: Sequence[Mapping[str, Any]] | None,
 ) -> bool:
     """Whether a trial ran on a seal with no world door, tool proxy or site server while the agent's calls passed
     no door: what it changed in the world is unknown."""
@@ -5813,7 +6803,9 @@ def sealed_without_door(
     )
 
 
-def calls_passed_no_door(calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None) -> bool:
+def calls_passed_no_door(
+    calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None
+) -> bool:
     """Whether the agent's own trace holds calls the trial graded while the world's action log, read, holds none of
     the agent's attempts: its tools ran where no door stood."""
     from .world_door import AGENT, is_attempt
@@ -5821,7 +6813,9 @@ def calls_passed_no_door(calls: Sequence[Call], log: Sequence[Mapping[str, Any]]
     return (
         log is not None
         and bool(graded_calls(calls))
-        and not any(is_attempt(row) and (row.get("actor_id") or AGENT) == AGENT for row in log)
+        and not any(
+            is_attempt(row) and (row.get("actor_id") or AGENT) == AGENT for row in log
+        )
     )
 
 
@@ -6086,7 +7080,9 @@ class CallRunnerImpl:
                 f"not set for world {runtime.world_index}"
             )
 
-        source_key = getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+        source_key = (
+            getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+        )
         try:
             doc = _read_scenario_document(self._context.bundle_dir, source_key)
         except _ScenarioDocumentUnavailable as exc:
@@ -6094,10 +7090,15 @@ class CallRunnerImpl:
         doc = _with_scenario_edits(
             doc, getattr(self._context.job, "metadata", None), source_key
         )
-        doc = as_played(doc, self._context.bundle_dir, job_actors_switch(self._context.job))
+        doc = as_played(
+            doc, self._context.bundle_dir, job_actors_switch(self._context.job)
+        )
         if held := limits_not_held(doc, self._context.bundle_dir):
             # Known before the call: a trial relying on limits nobody can hold is held without placing it.
-            return replace(self._timing_only_outcome(datetime.now(timezone.utc)), notices=tuple(held))
+            return replace(
+                self._timing_only_outcome(datetime.now(timezone.utc)),
+                notices=tuple(held),
+            )
 
         room_count = self._scenario_room_counts.get(scenario.scenario_key, 0) + 1
         self._scenario_room_counts[scenario.scenario_key] = room_count
@@ -6135,10 +7136,16 @@ class CallRunnerImpl:
             call_environ["HARNESS_BACKGROUND_PLACE"] = place_of(noise)
             base = self._environ.get(BACKGROUND_NOISE_VOLUME_ALIAS) or "7.0"
             # A scenario about the noise itself is heard loud enough to test it.
-            about_noise = any("nois" in str(level) for level in (doc.get("coverage") or {}).values())
-            spread = random.uniform(1.3, 1.8) if about_noise else random.uniform(0.7, 1.4)
+            about_noise = any(
+                "nois" in str(level) for level in (doc.get("coverage") or {}).values()
+            )
+            spread = (
+                random.uniform(1.3, 1.8) if about_noise else random.uniform(0.7, 1.4)
+            )
             try:
-                call_environ[BACKGROUND_NOISE_VOLUME_ALIAS] = f"{float(base) * spread:.2f}"
+                call_environ[BACKGROUND_NOISE_VOLUME_ALIAS] = (
+                    f"{float(base) * spread:.2f}"
+                )
             except ValueError:
                 pass
         else:
@@ -6159,7 +7166,9 @@ class CallRunnerImpl:
         call_environ.pop(ACTOR_WORLD_ALIAS, None)
         # Where a speaking actor's decided actions are handed to this run, which sends them through the door.
         actions_file = _private_actions_file(
-            self._context.work_directory / "call-workers" / f"actor-actions-{run_id}.jsonl"
+            self._context.work_directory
+            / "call-workers"
+            / f"actor-actions-{run_id}.jsonl"
         )
         if voices:
             call_environ[ACTOR_VOICES_ALIAS] = json.dumps(
@@ -6295,7 +7304,12 @@ class CallRunnerImpl:
         why_not: list[tuple[str, str]] = []
         actors = (
             _actor_dispatcher(
-                doc, self._context.bundle_dir, runtime, spec.run_id, run_seconds, meter,
+                doc,
+                self._context.bundle_dir,
+                runtime,
+                spec.run_id,
+                run_seconds,
+                meter,
                 reported=_reported_actions(actions_file) if voices else None,
                 why_not=why_not,
             )
@@ -6303,10 +7317,19 @@ class CallRunnerImpl:
             else None
         )
         # An actor that cannot act in the world here is the scenario's problem, recorded with why.
-        problem, why = why_not[0] if why_not else (
-            "no_world_door", "no world door: this agent's tools run where actors cannot act"
+        problem, why = (
+            why_not[0]
+            if why_not
+            else (
+                "no_world_door",
+                "no world door: this agent's tools run where actors cannot act",
+            )
         )
-        no_door = actor_problems(doc, self._context.bundle_dir, why, problem) if actors is None else []
+        no_door = (
+            actor_problems(doc, self._context.bundle_dir, why, problem)
+            if actors is None
+            else []
+        )
         started_at = datetime.now(timezone.utc)
         outer_timeout = run_seconds + _OUTER_WAIT_FOR_PAD_SECONDS
         # What the person is told about how this trial's worker deadlines were held, set when the trial starts.
@@ -6316,7 +7339,10 @@ class CallRunnerImpl:
             if self._place_call is not None:
                 if self.stops_at_turn_boundary:
                     return await self._place_call(
-                        spec, stop_when=lambda _messages, _persona: self._context.stop_requested()
+                        spec,
+                        stop_when=lambda _messages, _persona: (
+                            self._context.stop_requested()
+                        ),
                     )
                 return await self._place_call(spec)
             logger.info(
@@ -6339,13 +7365,22 @@ class CallRunnerImpl:
             return SimulationReport.model_validate(result)
 
         async def place_with_actors() -> SimulationReport:
-            faults = routed_faults(doc.get("faults") or [], _bundle_contract(self._context.bundle_dir))
-            deadline, deadlines, deadline_notices[:] = trial_worker_deadlines(doc, self._context.bundle_dir)
-            proxied = runtime.endpoints.get("tool_proxy") is not None or runtime.endpoints.get("world_door") is not None
+            faults = routed_faults(
+                doc.get("faults") or [], _bundle_contract(self._context.bundle_dir)
+            )
+            deadline, deadlines, deadline_notices[:] = trial_worker_deadlines(
+                doc, self._context.bundle_dir
+            )
+            proxied = (
+                runtime.endpoints.get("tool_proxy") is not None
+                or runtime.endpoints.get("world_door") is not None
+            )
             if faults or deadline or deadlines or proxied:
                 # Every trial behind a tool proxy or the world's door writes its own faults and deadline, none
                 # included, so nothing an earlier trial left can apply to this one.
-                await asyncio.to_thread(_set_trial_faults, runtime, faults, deadline, deadlines)
+                await asyncio.to_thread(
+                    _set_trial_faults, runtime, faults, deadline, deadlines
+                )
             try:
                 return await place_with_world_actors()
             finally:
@@ -6357,7 +7392,10 @@ class CallRunnerImpl:
         records_dsn = world_database.address if world_database is not None else None
         from .world_door import is_timeout
 
-        if records_dsn and any(isinstance(one, Mapping) and is_timeout(one) for one in doc.get("faults") or []):
+        if records_dsn and any(
+            isinstance(one, Mapping) and is_timeout(one)
+            for one in doc.get("faults") or []
+        ):
             # The engine's silence backstop waits while the world holds one of the agent's calls for its timeout.
             call_environ[TOOL_HOLD_DSN] = records_dsn
         else:
@@ -6366,7 +7404,9 @@ class CallRunnerImpl:
         async def place_with_world_actors() -> SimulationReport:
             # The trial's starting records, after its reset: whether it started from the seed.
             if self._is_site or is_site_bundle(
-                self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+                self._context.bundle_dir,
+                runtime,
+                getattr(self._context.job, "metadata", None),
             ):
                 self._records.enable_sealed_seed_requirement()
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
@@ -6402,7 +7442,9 @@ class CallRunnerImpl:
             if task is not None and hasattr(task, "uncancel"):
                 task.uncancel()
             raise CallCancelled(
-                partial=replace(self._timing_only_outcome(started_at), stop_reason="user_canceled")
+                partial=replace(
+                    self._timing_only_outcome(started_at), stop_reason="user_canceled"
+                )
             ) from None
         except asyncio.TimeoutError as exc:
             raise CallAborted(
@@ -6426,11 +7468,14 @@ class CallRunnerImpl:
                 started_at=started_at,
                 binding=binding,
                 call_actors=resolved,
-                actor_decisions=(actors.record() if actors is not None else []) + no_door,
+                actor_decisions=(actors.record() if actors is not None else [])
+                + no_door,
                 actor_usage=meter.rows(),
                 limits=actor_limits(doc, self._context.bundle_dir, "voice"),
                 actor_briefs=actors.briefs if actors is not None else None,
-                faults=routed_faults(doc.get("faults") or [], _bundle_contract(self._context.bundle_dir)),
+                faults=routed_faults(
+                    doc.get("faults") or [], _bundle_contract(self._context.bundle_dir)
+                ),
                 notices=deadline_notices,
                 solution=list(doc.get("solution") or []),
                 document=doc,
@@ -6463,22 +7508,36 @@ class CallRunnerImpl:
         database = _find_postgres_endpoint(runtime)
         if database is None:
             return fault_notices(
-                faults, None, calls, unreachable="this world has no database the tool proxy reads trial state from"
+                faults,
+                None,
+                calls,
+                unreachable="this world has no database the tool proxy reads trial state from",
             )
         if not trial_faults_readable(database.address):
             return fault_notices(
-                faults, None, calls, unreachable="the trial's faults were unreadable in the world's database",
+                faults,
+                None,
+                calls,
+                unreachable="the trial's faults were unreadable in the world's database",
                 code="fault_unreadable",
             )
         try:
             log = _read_action_log(database.address)
         except Exception:  # noqa: BLE001 - whether the faults applied is unknown: said as unreadable
             return fault_notices(
-                faults, None, calls, unreachable="the world's action log could not be read", code="fault_unreadable"
+                faults,
+                None,
+                calls,
+                unreachable="the world's action log could not be read",
+                code="fault_unreadable",
             )
-        return fault_notices(faults, log, calls, contract=_bundle_contract(self._context.bundle_dir))
+        return fault_notices(
+            faults, log, calls, contract=_bundle_contract(self._context.bundle_dir)
+        )
 
-    def _approvals(self, runtime: EnvironmentRuntime, decisions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _approvals(
+        self, runtime: EnvironmentRuntime, decisions: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         database = _find_postgres_endpoint(runtime)
         if database is None:
             return []
@@ -6535,9 +7594,7 @@ class CallRunnerImpl:
             sum(
                 1
                 for message in case.result.messages
-                if not (
-                    isinstance(message, Mapping) and message.get("role") == "actor"
-                )
+                if not (isinstance(message, Mapping) and message.get("role") == "actor")
             )
             if case is not None and case.result is not None
             else 0
@@ -6593,18 +7650,25 @@ class CallRunnerImpl:
             capture_failed = capture_failed and not graded_calls(calls)
         # Only when the world's door saw the agent's tools can the trial say what changed in the world.
         door_seen = (
-            self._context.evidence_seam is EvidenceSeam.TOOL_TRACE or runtime.endpoints.get("world_door") is not None
+            self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
+            or runtime.endpoints.get("world_door") is not None
         )
         acted = (
             _actor_rows(runtime, self._context.bundle_dir, actor_decisions)
             if case is not None and door_seen
             else []
         )
-        changes = _state_changes(runtime, self._context.bundle_dir, actor_decisions) if case is not None and door_seen else []
+        changes = (
+            _state_changes(runtime, self._context.bundle_dir, actor_decisions)
+            if case is not None and door_seen
+            else []
+        )
         world_database = _find_postgres_endpoint(runtime)
         records = (
             await asyncio.to_thread(
-                self._records.end, id(runtime), world_database.address if world_database is not None else None
+                self._records.end,
+                id(runtime),
+                world_database.address if world_database is not None else None,
             )
             if case is not None and door_seen
             else {}
@@ -6613,13 +7677,19 @@ class CallRunnerImpl:
         if records and reset_ms is not None and isinstance(records.get("start"), dict):
             records["start"] = {**records["start"], "reset_ms": reset_ms}
         # A worker the world told apart is kept beside the actors, so its refused attempts are never lost.
-        workers_acted = any(str(entry.get("who") or "").startswith("worker:") for entry in changes or ())
+        workers_acted = any(
+            str(entry.get("who") or "").startswith("worker:") for entry in changes or ()
+        )
         if records:
             log_rows: list[dict[str, Any]] | None = None
             if world_database is not None:
                 with contextlib.suppress(Exception):
-                    log_rows = await asyncio.to_thread(_read_action_log, world_database.address)
-            kept = await upload_end_state(self._adapter, scenario_key, records, log_rows)
+                    log_rows = await asyncio.to_thread(
+                        _read_action_log, world_database.address
+                    )
+            kept = await upload_end_state(
+                self._adapter, scenario_key, records, log_rows
+            )
             if kept:
                 # Which stored artifact is this trial's end state, so the result can link it.
                 records["end_state_artifact"] = kept
@@ -6630,7 +7700,9 @@ class CallRunnerImpl:
         action_log: list[dict[str, Any]] | None = None
         if world_database is not None and door_seen:
             try:
-                action_log = await asyncio.to_thread(_read_action_log, world_database.address)
+                action_log = await asyncio.to_thread(
+                    _read_action_log, world_database.address
+                )
             except Exception:  # noqa: BLE001 - a log that cannot be read is missing evidence, never an empty log
                 action_log = None
             if action_log is None:
@@ -6644,7 +7716,9 @@ class CallRunnerImpl:
                 held_tools = (
                     {}
                     if sealed_without_door(runtime.endpoints, calls, action_log)
-                    else in_process_tools(_bundle_contract(self._context.bundle_dir), runtime.endpoints)
+                    else in_process_tools(
+                        _bundle_contract(self._context.bundle_dir), runtime.endpoints
+                    )
                 )
                 trial_notices += evidence_notices(action_log, calls, held_tools)
         trial_notices += (
@@ -6661,24 +7735,43 @@ class CallRunnerImpl:
         bypassed = channel_bypass_notices(calls, self._context.bundle_dir)
         # A listed worker the door inside the agent could not stop at its deadline: recorded, and held from its checks.
         unenforced = await asyncio.to_thread(
-            deadlines_not_enforced, runtime, document or {}, self._context.bundle_dir, started_at.timestamp()
+            deadlines_not_enforced,
+            runtime,
+            document or {},
+            self._context.bundle_dir,
+            started_at.timestamp(),
         )
         # Off the loop: the seal may wait on a worker's stop under way, and other calls share this loop.
-        stops = await asyncio.to_thread(read_worker_stops, runtime, started_at.timestamp())
-        stopped_notices, ran_on = worker_stop_outcomes(stops, document or {}, self._context.bundle_dir)
+        stops = await asyncio.to_thread(
+            read_worker_stops, runtime, started_at.timestamp()
+        )
+        stopped_notices, ran_on = worker_stop_outcomes(
+            stops, document or {}, self._context.bundle_dir
+        )
         held = {one["worker"] for one in unenforced}
-        unenforced = [*unenforced, *(one for one in ran_on if one["worker"] not in held)]
+        unenforced = [
+            *unenforced,
+            *(one for one in ran_on if one["worker"] not in held),
+        ]
         bypassed += unenforced_deadline_notices(unenforced) + stopped_notices
         workers = declared_worker_ids(self._context.bundle_dir)
         lines = [
-            json.dumps({**trace_row(call, workers), **mark_of.get(id(call), {})}, sort_keys=True, default=str)
+            json.dumps(
+                {**trace_row(call, workers), **mark_of.get(id(call), {})},
+                sort_keys=True,
+                default=str,
+            )
             for call in calls
         ]
         if binding is not None:
             # A request-bound run records the calls its world's tool server refused as stray, and
             # uploads even when the agent made no call (§6.2).
             lines.append(
-                json.dumps({"stray_calls": _stray_calls(binding, scenario_key)}, sort_keys=True, default=str)
+                json.dumps(
+                    {"stray_calls": _stray_calls(binding, scenario_key)},
+                    sort_keys=True,
+                    default=str,
+                )
             )
         if lines:
             await self._adapter.upload_artifact(
@@ -6690,7 +7783,10 @@ class CallRunnerImpl:
             result = case.result
             combined = result.audio_combined_path
             recording = combined if combined and Path(combined).is_file() else None
-            trial_notices = [*self._fault_notices(runtime, faults, calls), *trial_notices]
+            trial_notices = [
+                *self._fault_notices(runtime, faults, calls),
+                *trial_notices,
+            ]
             said = [*notices, *trial_notices, *bypassed]
             # A call that ended with no words still says what did not take effect, and what actors and workers did in
             # the world, never only logging it; a call with words carries World changes, or why they were not recorded.
@@ -6711,7 +7807,9 @@ class CallRunnerImpl:
                 # Every actor that took part, the ones acting only through the world too, so the call is found by each.
                 summary = list(
                     _with_world_actors(
-                        tuple(took_part.get("call_actors") or ()), actor_decisions, self._context.bundle_dir
+                        tuple(took_part.get("call_actors") or ()),
+                        actor_decisions,
+                        self._context.bundle_dir,
                     )
                 )
                 if call_actors or summary:
@@ -6720,8 +7818,12 @@ class CallRunnerImpl:
                         "summary": summary,
                         "events": took_part.get("call_actor_events") or [],
                     }
-                stopped = [one for one in stops or [] if one.get("reason") == "deadline_passed"]
-                if door_seen and sealed_without_door(runtime.endpoints, calls, action_log):
+                stopped = [
+                    one for one in stops or [] if one.get("reason") == "deadline_passed"
+                ]
+                if door_seen and sealed_without_door(
+                    runtime.endpoints, calls, action_log
+                ):
                     # Sealed with no world door, the agent's calls reached none: what it changed is unknown.
                     transcript_document["world_actors"] = dict(SEALED_WITHOUT_DOOR)
                 elif door_seen:
@@ -6730,7 +7832,11 @@ class CallRunnerImpl:
                     transcript_document["world_actors"] = {
                         "door": True,
                         # The positive evidence a platform needs before it says a worker was held on its channel.
-                        **({"worker_channels": True} if worker_channels_held(self._context.bundle_dir) else {}),
+                        **(
+                            {"worker_channels": True}
+                            if worker_channels_held(self._context.bundle_dir)
+                            else {}
+                        ),
                         "actions": acted,
                         "decisions": list(actor_decisions),
                         "state_changes": changes or [],
@@ -6740,7 +7846,9 @@ class CallRunnerImpl:
                         **records,
                         **({"unreadable": True} if changes is None else {}),
                     }
-                    transcript_document["world_actors"].update(_shared_records(runtime, self._context.bundle_dir))
+                    transcript_document["world_actors"].update(
+                        _shared_records(runtime, self._context.bundle_dir)
+                    )
                 else:
                     # The agent's tools run where the world's door cannot see them: said, never shown as no change.
                     transcript_document["world_actors"] = dict(NOT_RECORDED)
@@ -6749,10 +7857,14 @@ class CallRunnerImpl:
                     transcript_document["world_actors"]["stopped_workers"] = stopped
                 if stops is None:
                     # Whether any worker was stopped is not known: never read as "none was".
-                    transcript_document["world_actors"]["stopped_workers_unreadable"] = True
+                    transcript_document["world_actors"][
+                        "stopped_workers_unreadable"
+                    ] = True
                 if unenforced:
                     # Workers whose deadline the door could not stop them at, each with why.
-                    transcript_document["world_actors"]["unenforced_deadlines"] = unenforced
+                    transcript_document["world_actors"]["unenforced_deadlines"] = (
+                        unenforced
+                    )
                 if duplicates:
                     # The world applied one of the agent's writes twice after its answer was lost: the scenario fails.
                     transcript_document["world_actors"]["duplicates"] = duplicates
@@ -6994,8 +8106,11 @@ class CallRunnerImpl:
                 }
                 logger.warning(
                     "voice_call_failed run=%s case=%s code=%s stage=%s details=%s",
-                    report.run_id, case.test_case_id, case.failure.code,
-                    case.failure.stage.value, json.dumps(safe_details, sort_keys=True),
+                    report.run_id,
+                    case.test_case_id,
+                    case.failure.code,
+                    case.failure.stage.value,
+                    json.dumps(safe_details, sort_keys=True),
                 )
             # C3 §4.5 step 2 (the one narrow call_runner change): the engine's dispatch-ack ladder
             # surfaces +60s exhaustion via a STRUCTURED marker (`failure.code`), never a substring
@@ -7020,7 +8135,9 @@ class CallRunnerImpl:
                 texts=(
                     reason,
                     case.failure.message if case.failure is not None else None,
-                    agent_session_error.detail if agent_session_error is not None else None,
+                    agent_session_error.detail
+                    if agent_session_error is not None
+                    else None,
                     *call_error_texts(base.calls),
                 ),
             )
@@ -7177,9 +8294,8 @@ class CallRunnerImpl:
             )
 
         blocked_egress_notes: tuple[str, ...] = ()
-        if (
-            not self._context.readiness_probe
-            and (bool(base.unmeasured) or bool(base.missing_evidence))
+        if not self._context.readiness_probe and (
+            bool(base.unmeasured) or bool(base.missing_evidence)
         ):
             detection = analyze_blocked_egress(
                 allowed_hosts=effective_egress_allowed_hosts(self._context.job),

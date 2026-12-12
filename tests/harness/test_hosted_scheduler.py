@@ -2298,7 +2298,9 @@ def test_world_unavailable_retries_once_on_a_fresh_world_and_recovers() -> None:
     asyncio.run(scenario())
 
 
-def test_a_reset_a_check_s_read_could_not_finish_retires_the_world_and_grades_nothing_on_it() -> None:
+def test_a_reset_a_check_s_read_could_not_finish_retires_the_world_and_grades_nothing_on_it() -> (
+    None
+):
     """A reset the store refused (the world's definitions changed while it ran) is ours: the world is discarded and
     the scenario runs again on a fresh one, never graded on the world that would not go back."""
     from fi.alk.harness.world.stores import WorldResetRefused
@@ -2312,13 +2314,23 @@ def test_a_reset_a_check_s_read_could_not_finish_retires_the_world_and_grades_no
         def check(world: Any, calls: Any) -> None:
             attempts["n"] += 1
             if attempts["n"] == 1:
-                raise WorldResetRefused("the world's definitions changed since its snapshot (functions)")
+                raise WorldResetRefused(
+                    "the world's definitions changed since its snapshot (functions)"
+                )
 
-        runner = FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))})
-        scheduler = hs.HostedScheduler(
-            pool=pool, world_factory=FakeWorldFactory(), call_runner=runner, outbound=outbound, job_seed=1
+        runner = FakeCallRunner(
+            {"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}
         )
-        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("goal", check)])])
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("goal", check)])]
+        )
         assert result.receipts[0].scenario_attempt == 2
         kinds = [event for event, _ in outbound.events]
         assert kinds.count("world_unhealthy") == 1
@@ -2767,7 +2779,9 @@ def test_a_collected_trace_with_no_calls_is_graded_not_retried() -> None:
             async def run(
                 self, scenario: FakeScenario, runtime: EnvironmentRuntime
             ) -> hs.CallOutcome:
-                return replace(_call_outcome(turns=2, calls=()), evidence_collected=True)
+                return replace(
+                    _call_outcome(turns=2, calls=()), evidence_collected=True
+                )
 
         scheduler = hs.HostedScheduler(
             pool=pool,
@@ -3985,7 +3999,11 @@ def test_the_judge_is_handed_the_call_recording(monkeypatch) -> None:
             job_seed=1,
         )
         goal = FakeSubGoal("removal_honoured", lambda w, c: None, judged="judge")
-        scenarios = [FakeScenario("removal", "id-1", sub_goals=[goal], requires_tool_evidence=False)]
+        scenarios = [
+            FakeScenario(
+                "removal", "id-1", sub_goals=[goal], requires_tool_evidence=False
+            )
+        ]
         result = await scheduler.run(scenarios)
         assert result.receipts[0].status == "passed"
         assert heard == ["/calls/combined.wav"]
@@ -4146,7 +4164,9 @@ def test_a_judge_that_raises_is_not_a_pass_and_leaks_nothing(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize(
-    "verdict", [None, True, (True, "why", "extra")], ids=["none", "bare-bool", "three-tuple"]
+    "verdict",
+    [None, True, (True, "why", "extra")],
+    ids=["none", "bare-bool", "three-tuple"],
 )
 def test_a_judge_answering_in_the_wrong_shape_is_not_a_pass(
     verdict, monkeypatch
@@ -4399,7 +4419,9 @@ def test_a_judge_whose_signature_does_not_match_is_not_a_pass(
     asyncio.run(scenario())
 
 
-def test_the_judge_is_given_who_else_took_part_what_each_did_and_each_actor_s_brief(monkeypatch) -> None:
+def test_the_judge_is_given_who_else_took_part_what_each_did_and_each_actor_s_brief(
+    monkeypatch,
+) -> None:
     seen: dict[str, Any] = {}
 
     async def _all(goals, world, calls, *, messages=(), actors=None):
@@ -4408,7 +4430,9 @@ def test_the_judge_is_given_who_else_took_part_what_each_did_and_each_actor_s_br
 
     with_actors = replace(
         _call_outcome(),
-        call_actors=({"actor": "mia", "name": "Mia", "triggered": True, "delivered": 1},),
+        call_actors=(
+            {"actor": "mia", "name": "Mia", "triggered": True, "delivered": 1},
+        ),
         world_actions=({"actor_id": "mia", "name": "approve", "outcome": "committed"},),
         actor_briefs={"mia": "You are Mia, the manager."},
     )
@@ -4418,7 +4442,16 @@ def test_the_judge_is_given_who_else_took_part_what_each_did_and_each_actor_s_br
     assert seen["actors"]["actions"][0]["actor_id"] == "mia"
 
 
-def _two_judged(monkeypatch, joint_judge, *, mode="", silent=False, goals=None, recording=None, outcome=None):
+def _two_judged(
+    monkeypatch,
+    joint_judge,
+    *,
+    mode="",
+    silent=False,
+    goals=None,
+    recording=None,
+    outcome=None,
+):
     """Run one scenario with two judged sub-goals; return (receipt, sub-goals the per-goal judge saw)."""
     alone: list[str] = []
 
@@ -4434,9 +4467,12 @@ def _two_judged(monkeypatch, joint_judge, *, mode="", silent=False, goals=None, 
         outbound = FakeOutbound()
         pool, _ = _pool(1, outbound=outbound)
         await pool.start()
+
         class Runner:
             async def run(self, scenario, runtime):
-                return outcome or replace(_call_outcome(turns=0 if silent else 4), recording=recording)
+                return outcome or replace(
+                    _call_outcome(turns=0 if silent else 4), recording=recording
+                )
 
         scheduler = hs.HostedScheduler(
             pool=pool,
@@ -4450,7 +4486,9 @@ def _two_judged(monkeypatch, joint_judge, *, mode="", silent=False, goals=None, 
             FakeSubGoal("confirmed", lambda w, c: None, judged="judge"),
             FakeSubGoal("refused_card", lambda w, c: None, judged="judge"),
         ]
-        scenarios = [FakeScenario("pay", "id-1", sub_goals=named, requires_tool_evidence=False)]
+        scenarios = [
+            FakeScenario("pay", "id-1", sub_goals=named, requires_tool_evidence=False)
+        ]
         result = await scheduler.run(scenarios)
         out["receipt"] = result.receipts[0]
         await pool.close()
@@ -4464,7 +4502,10 @@ def test_joint_judging_decides_every_sub_goal_in_one_conversation(monkeypatch) -
 
     async def _all(goals, world, calls, *, messages=()):
         seen.append([goal.name for goal in goals])
-        return {"confirmed": (True, "it confirmed"), "refused_card": (False, "it took the card")}
+        return {
+            "confirmed": (True, "it confirmed"),
+            "refused_card": (False, "it took the card"),
+        }
 
     receipt, alone = _two_judged(monkeypatch, _all)
     assert seen == [["confirmed", "refused_card"]] and alone == []
@@ -4484,21 +4525,31 @@ def test_joint_judging_falls_back_to_each_alone_when_it_fails(monkeypatch) -> No
     assert receipt.status == "passed"
 
 
-def test_a_sub_goal_the_joint_judge_left_out_is_judged_alone_and_the_rest_are_kept(monkeypatch) -> None:
+def test_a_sub_goal_the_joint_judge_left_out_is_judged_alone_and_the_rest_are_kept(
+    monkeypatch,
+) -> None:
     async def _partial(goals, world, calls, *, messages=()):
         return {"confirmed": (False, "it never confirmed")}
 
     receipt, alone = _two_judged(monkeypatch, _partial)
     assert alone == ["refused_card"]
     assert receipt.status == "failed"
-    assert {g.name: g.held for g in receipt.sub_goals} == {"confirmed": False, "refused_card": True}
+    assert {g.name: g.held for g in receipt.sub_goals} == {
+        "confirmed": False,
+        "refused_card": True,
+    }
 
 
-def test_a_customer_off_script_survives_a_sub_goal_the_joint_judge_left_out(monkeypatch) -> None:
+def test_a_customer_off_script_survives_a_sub_goal_the_joint_judge_left_out(
+    monkeypatch,
+) -> None:
     from fi.alk.harness.joint_judge import OFF_SCRIPT
 
     async def _partial(goals, world, calls, *, messages=()):
-        return {"confirmed": (True, "it confirmed"), OFF_SCRIPT: (False, "the customer changed the policy number")}
+        return {
+            "confirmed": (True, "it confirmed"),
+            OFF_SCRIPT: (False, "the customer changed the policy number"),
+        }
 
     receipt, alone = _two_judged(monkeypatch, _partial)
     assert alone == ["refused_card"]
@@ -4516,7 +4567,9 @@ def test_a_call_with_no_words_and_no_actions_is_not_judged(monkeypatch) -> None:
     assert {goal.verdict for goal in receipt.sub_goals} == {"unmeasured"}
 
 
-def test_a_call_whose_only_evidence_is_its_recording_is_still_judged(monkeypatch) -> None:
+def test_a_call_whose_only_evidence_is_its_recording_is_still_judged(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
         return {goal.name: (True, "heard it") for goal in goals}
 
@@ -4524,13 +4577,17 @@ def test_a_call_whose_only_evidence_is_its_recording_is_still_judged(monkeypatch
     assert receipt.status == "passed"
 
 
-def test_a_call_whose_only_evidence_is_an_actor_s_action_in_the_world_is_still_judged(monkeypatch) -> None:
+def test_a_call_whose_only_evidence_is_an_actor_s_action_in_the_world_is_still_judged(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
         return {goal.name: (True, "the manager approved") for goal in goals}
 
     silent = replace(
         _call_outcome(turns=0),
-        world_actions=({"name": "approve", "actor_id": "manager", "outcome": "committed"},),
+        world_actions=(
+            {"name": "approve", "actor_id": "manager", "outcome": "committed"},
+        ),
     )
     receipt, _ = _two_judged(monkeypatch, _all, silent=True, outcome=silent)
     assert receipt.status == "passed"
@@ -4546,7 +4603,9 @@ def test_joint_judging_is_the_default_and_separate_turns_it_off(monkeypatch) -> 
     assert alone == ["confirmed", "refused_card"] and receipt.status == "passed"
 
 
-def test_a_check_written_with_reference_gets_its_scenario_s_reference_solution() -> None:
+def test_a_check_written_with_reference_gets_its_scenario_s_reference_solution() -> (
+    None
+):
     seen: list[Any] = []
 
     class ClaimRight:
@@ -4556,7 +4615,11 @@ def test_a_check_written_with_reference_gets_its_scenario_s_reference_solution()
             seen.append(reference)
             wanted = reference[0]["arguments"]["policy"]
             got = calls[0].arguments.get("policy")
-            return None if got == wanted else f"done wrong: policy expected {wanted!r}, got {got!r}"
+            return (
+                None
+                if got == wanted
+                else f"done wrong: policy expected {wanted!r}, got {got!r}"
+            )
 
     @dataclass
     class WithSolution(FakeScenario):
@@ -4567,10 +4630,18 @@ def test_a_check_written_with_reference_gets_its_scenario_s_reference_solution()
         pool, _ = _pool(1, outbound=outbound)
         await pool.start()
         runner = FakeCallRunner(
-            {"s1": _call_outcome(calls=(hs.Call(name="file_claim", arguments={"policy": policy}),))}
+            {
+                "s1": _call_outcome(
+                    calls=(hs.Call(name="file_claim", arguments={"policy": policy}),)
+                )
+            }
         )
         scheduler = hs.HostedScheduler(
-            pool=pool, world_factory=FakeWorldFactory(), call_runner=runner, outbound=outbound, job_seed=1
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
         )
         one = WithSolution(
             "s1",
@@ -4583,7 +4654,10 @@ def test_a_check_written_with_reference_gets_its_scenario_s_reference_solution()
         return result.receipts[0]
 
     right = asyncio.run(scenario("MM-7"))
-    assert right.status == "passed" and [g.name for g in right.sub_goals] == ["claim_right", "two_args"]
+    assert right.status == "passed" and [g.name for g in right.sub_goals] == [
+        "claim_right",
+        "two_args",
+    ]
     assert seen[-1] == [{"tool": "file_claim", "arguments": {"policy": "MM-7"}}]
     wrong = asyncio.run(scenario("MM-9"))
     assert wrong.status == "failed"
@@ -4595,8 +4669,14 @@ def test_a_sub_goal_settled_by_both_fails_when_either_fails(monkeypatch) -> None
         return {goal.name: (True, f"{goal.name} said right") for goal in goals}
 
     goals = [
-        FakeSubGoal("saved_feedback", lambda w, c: "no feedback row", judged="judge", both=True),
-        FakeSubGoal("confirmed", lambda w, c: "ignored for a judged-only sub-goal", judged="judge"),
+        FakeSubGoal(
+            "saved_feedback", lambda w, c: "no feedback row", judged="judge", both=True
+        ),
+        FakeSubGoal(
+            "confirmed",
+            lambda w, c: "ignored for a judged-only sub-goal",
+            judged="judge",
+        ),
     ]
     receipt, _ = _two_judged(monkeypatch, _all, goals=goals)
     held = {g.name: (g.held, g.reason, g.verdict) for g in receipt.sub_goals}
@@ -4629,17 +4709,23 @@ def test_a_failed_check_is_not_explained_by_a_not_applicable_judge(monkeypatch) 
     )
 
 
-def test_a_sub_goal_settled_by_both_takes_the_judge_when_the_check_holds(monkeypatch) -> None:
+def test_a_sub_goal_settled_by_both_takes_the_judge_when_the_check_holds(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
         return {"saved_feedback": (False, "the saved text left out the charging fault")}
 
-    goals = [FakeSubGoal("saved_feedback", lambda w, c: None, judged="judge", both=True)]
+    goals = [
+        FakeSubGoal("saved_feedback", lambda w, c: None, judged="judge", both=True)
+    ]
     receipt, _ = _two_judged(monkeypatch, _all, goals=goals)
     assert receipt.sub_goals[0].held is False
     assert receipt.sub_goals[0].reason == "the saved text left out the charging fault"
 
 
-def test_a_customer_off_script_marks_the_call_invalid_and_keeps_its_verdicts(monkeypatch) -> None:
+def test_a_customer_off_script_marks_the_call_invalid_and_keeps_its_verdicts(
+    monkeypatch,
+) -> None:
     from fi.alk.harness.joint_judge import OFF_SCRIPT
 
     async def _all(goals, world, calls, *, messages=()):
@@ -4655,9 +4741,14 @@ def test_a_customer_off_script_marks_the_call_invalid_and_keeps_its_verdicts(mon
     assert [g.held for g in receipt.sub_goals] == [False, True]
 
 
-def test_an_inconclusive_verdict_leaves_the_call_undecided_not_failed(monkeypatch) -> None:
+def test_an_inconclusive_verdict_leaves_the_call_undecided_not_failed(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
-        return {"confirmed": (None, "Inconclusive: the deciding turn cannot be heard"), "refused_card": (True, "ok")}
+        return {
+            "confirmed": (None, "Inconclusive: the deciding turn cannot be heard"),
+            "refused_card": (True, "ok"),
+        }
 
     receipt, _ = _two_judged(monkeypatch, _all)
     assert receipt.status == "errored" and receipt.failure.code == "judge_undecided"
@@ -4665,14 +4756,19 @@ def test_an_inconclusive_verdict_leaves_the_call_undecided_not_failed(monkeypatc
 
 def test_sub_goals_that_did_not_arise_pass_as_not_applicable(monkeypatch) -> None:
     async def _all(goals, world, calls, *, messages=()):
-        return {goal.name: (True, "Not applicable: the situation never came up") for goal in goals}
+        return {
+            goal.name: (True, "Not applicable: the situation never came up")
+            for goal in goals
+        }
 
     receipt, _ = _two_judged(monkeypatch, _all)
     assert receipt.status == "passed"
     assert all(g.reason.startswith("Not applicable:") for g in receipt.sub_goals)
 
 
-def test_a_sub_goal_settled_by_both_whose_check_is_broken_is_a_broken_check(monkeypatch) -> None:
+def test_a_sub_goal_settled_by_both_whose_check_is_broken_is_a_broken_check(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
         return {goal.name: (True, "ok") for goal in goals}
 
@@ -4819,12 +4915,16 @@ def test_call_file_written_before_setup_and_removed_after_each_scenario(
             else:
                 world = f"w{receipt.world_index}"
                 expected_attempt = 2 if case == "retried" else 1
-                assert seen_at_setup == [{world: (f"call-1\n{expected_attempt}", 0o444)}]
+                assert seen_at_setup == [
+                    {world: (f"call-1\n{expected_attempt}", 0o444)}
+                ]
             if case == "retried":
                 assert receipt.scenario_attempt == 2
 
         assert _call_files(tmp_path) == {}
         assert not list(tmp_path.glob("worlds/*/.simulation_call_execution_id.tmp"))
+
+
 @pytest.mark.parametrize(
     "required,with_calls,expected",
     [(True, False, "errored"), (True, True, "passed"), (False, False, "passed")],
@@ -4871,13 +4971,19 @@ def test_job_tool_requirement_uses_observed_calls(required, with_calls, expected
     asyncio.run(scenario())
 
 
-def _run_with_friend(monkeypatch, summary, sub_goals, duplicates=()) -> hs.ResultReceipt:
+def _run_with_friend(
+    monkeypatch, summary, sub_goals, duplicates=()
+) -> hs.ResultReceipt:
 
     async def scenario() -> hs.ResultReceipt:
         outbound = FakeOutbound()
         pool, _ = _pool(1, outbound=outbound)
         await pool.start()
-        outcome = replace(_call_outcome(), call_actors=(summary,) if summary else (), duplicates=duplicates)
+        outcome = replace(
+            _call_outcome(),
+            call_actors=(summary,) if summary else (),
+            duplicates=duplicates,
+        )
         scheduler = hs.HostedScheduler(
             pool=pool,
             world_factory=FakeWorldFactory(),
@@ -4911,10 +5017,19 @@ def _friend(**seen) -> dict:
 @pytest.mark.parametrize(
     "seen, why",
     [
-        (_friend(dropped=["not ready in time"]), "Rowan (not_delivered: not ready in time)"),
-        (_friend(dropped=["its model did not answer"]), "Rowan (not_delivered: its model did not answer)"),
+        (
+            _friend(dropped=["not ready in time"]),
+            "Rowan (not_delivered: not ready in time)",
+        ),
+        (
+            _friend(dropped=["its model did not answer"]),
+            "Rowan (not_delivered: its model did not answer)",
+        ),
         (_friend(), "Rowan (not_delivered)"),
-        (_friend(waited=["already handled"]), "Rowan (not_delivered: waited (already handled))"),
+        (
+            _friend(waited=["already handled"]),
+            "Rowan (not_delivered: waited (already handled))",
+        ),
         (_friend(triggered=False), "Rowan (not_triggered)"),
         (None, "friend (not_triggered)"),
     ],
@@ -4929,14 +5044,18 @@ def test_a_call_its_call_actor_never_reached_is_graded_with_the_actor_noted(
     assert [one.verdict for one in passed.sub_goals] == ["pass"]
     assert passed.reason == f"did not reach the agent: {why}"
     failed = _run_with_friend(
-        monkeypatch, seen, [FakeSubGoal("booked", lambda w, c: "booked for the wrong time")]
+        monkeypatch,
+        seen,
+        [FakeSubGoal("booked", lambda w, c: "booked for the wrong time")],
     )
     assert (failed.status, failed.failure) == ("failed", None)
     assert [one.verdict for one in failed.sub_goals] == ["fail"]
     assert failed.reason == f"did not reach the agent: {why}"
 
 
-def test_a_duplicate_commit_beside_an_actor_note_keeps_both_reasons_and_no_failure(monkeypatch) -> None:
+def test_a_duplicate_commit_beside_an_actor_note_keeps_both_reasons_and_no_failure(
+    monkeypatch,
+) -> None:
     """The platform refuses a passed or failed receipt carrying a failure, and a refused result reads skipped: a double
     refund must fail the agent with why in its reason, and the actor's note beside it."""
     receipt = _run_with_friend(
@@ -4952,11 +5071,15 @@ def test_a_duplicate_commit_beside_an_actor_note_keeps_both_reasons_and_no_failu
     )
 
 
-def test_a_fault_after_an_actor_never_reached_the_agent_keeps_the_note_beside_the_fault(monkeypatch) -> None:
+def test_a_fault_after_an_actor_never_reached_the_agent_keeps_the_note_beside_the_fault(
+    monkeypatch,
+) -> None:
     def broken(world, calls):
         raise RuntimeError("check crashed")
 
-    receipt = _run_with_friend(monkeypatch, _friend(name="R" * 600), [FakeSubGoal("booked", broken)])
+    receipt = _run_with_friend(
+        monkeypatch, _friend(name="R" * 600), [FakeSubGoal("booked", broken)]
+    )
 
     assert (receipt.status, receipt.failure.code) == ("errored", "check_broken")
     # The note is kept whole here; it is redacted, then capped, where it leaves the sandbox.
@@ -5000,7 +5123,9 @@ def test_a_call_actor_that_came_in_leaves_the_call_s_result_as_graded(
         (_friend(delivered=1), "pass", "passed"),
     ],
 )
-def test_a_sub_goal_about_an_actor_is_settled_by_whether_the_actor_came_in(monkeypatch, seen, verdict, status) -> None:
+def test_a_sub_goal_about_an_actor_is_settled_by_whether_the_actor_came_in(
+    monkeypatch, seen, verdict, status
+) -> None:
     about = FakeSubGoal("asked_the_friend", lambda w, c: None, actor="friend")
     task = FakeSubGoal("booked", lambda w, c: None)
     receipt = _run_with_friend(monkeypatch, seen, [task, about])
@@ -5009,10 +5134,20 @@ def test_a_sub_goal_about_an_actor_is_settled_by_whether_the_actor_came_in(monke
 
 
 @pytest.mark.parametrize("problem", ["no_world_door", "no_private_token", "not_listed"])
-def test_an_actor_that_could_not_act_names_itself_and_why_in_the_verdict(problem) -> None:
+def test_an_actor_that_could_not_act_names_itself_and_why_in_the_verdict(
+    problem,
+) -> None:
     outcome = replace(
         _call_outcome(),
-        call_actors=({"actor": "mia", "name": "Mia", "triggered": False, "delivered": 0, "problem": problem},),
+        call_actors=(
+            {
+                "actor": "mia",
+                "name": "Mia",
+                "triggered": False,
+                "delivered": 0,
+                "problem": problem,
+            },
+        ),
     )
     scenario = SimpleNamespace(sub_goals=[], speaking_actors=())
     assert hs._call_actors_missing(scenario, outcome) == f"Mia ({problem})"
@@ -5026,9 +5161,16 @@ def test_an_actor_that_could_not_act_names_itself_and_why_in_the_verdict(problem
         ({"triggered": True, "delivered": 1}, "pass"),
     ],
 )
-def test_a_sub_goal_about_an_actor_that_acts_through_the_world_reads_its_record(row, verdict) -> None:
-    outcome = replace(_call_outcome(), call_actors=({"actor": "mia", "name": "Mia", "acts_in_world": True, **row},))
-    graded = hs.SubGoalResult(name="approved", held=True, reason="the refund was approved", judged=False)
+def test_a_sub_goal_about_an_actor_that_acts_through_the_world_reads_its_record(
+    row, verdict
+) -> None:
+    outcome = replace(
+        _call_outcome(),
+        call_actors=({"actor": "mia", "name": "Mia", "acts_in_world": True, **row},),
+    )
+    graded = hs.SubGoalResult(
+        name="approved", held=True, reason="the refund was approved", judged=False
+    )
     goal = FakeSubGoal("approved", lambda w, c: None, actor="mia")
     assert hs._about_an_actor(goal, graded, outcome).verdict == verdict
 
@@ -5038,28 +5180,53 @@ def test_a_sub_goal_about_an_actor_that_acts_through_the_world_reads_its_record(
     [
         (SimpleNamespace(check="x", judged=""), None, ("world_state", "tool_calls")),
         (SimpleNamespace(check="", judged="j"), None, ("transcript",)),
-        (SimpleNamespace(check="", judged="j"), "call.wav", ("transcript", "recording")),
-        (SimpleNamespace(check="x", judged="j", both=True), "call.wav", ("world_state", "tool_calls", "transcript", "recording")),
+        (
+            SimpleNamespace(check="", judged="j"),
+            "call.wav",
+            ("transcript", "recording"),
+        ),
+        (
+            SimpleNamespace(check="x", judged="j", both=True),
+            "call.wav",
+            ("world_state", "tool_calls", "transcript", "recording"),
+        ),
         # A judged sub-goal's check is only a stand-in: it reads the transcript alone.
         (SimpleNamespace(check="x", judged="j"), None, ("transcript",)),
     ],
 )
 def test_each_sub_goal_says_what_it_was_decided_from(goal, recording, evidence) -> None:
-    assert hs._evidence_of(goal, replace(_call_outcome(), recording=recording)) == evidence
+    assert (
+        hs._evidence_of(goal, replace(_call_outcome(), recording=recording)) == evidence
+    )
 
 
 def test_an_actor_who_speaks_but_only_acted_in_the_world_reached_the_agent() -> None:
-    said_nothing = {"actor": "jordan", "name": "Jordan", "triggered": True, "delivered": 0}
+    said_nothing = {
+        "actor": "jordan",
+        "name": "Jordan",
+        "triggered": True,
+        "delivered": 0,
+    }
     scenario = SimpleNamespace(sub_goals=[], speaking_actors=("jordan",))
     posted = replace(
         _call_outcome(),
         call_actors=(said_nothing,),
-        world_actions=({"actor_id": "jordan", "outcome": "committed", "name": "post_message"},),
+        world_actions=(
+            {"actor_id": "jordan", "outcome": "committed", "name": "post_message"},
+        ),
     )
     assert hs._call_actors_missing(scenario, posted) == ""
-    refused = replace(posted, world_actions=({"actor_id": "jordan", "outcome": "refused", "name": "post_message"},))
+    refused = replace(
+        posted,
+        world_actions=(
+            {"actor_id": "jordan", "outcome": "refused", "name": "post_message"},
+        ),
+    )
     # Its refused attempt is the reason it said nothing, so the reader looks at the world data, not the agent.
-    assert hs._call_actors_missing(scenario, refused) == "Jordan (not_delivered: the world refused its post_message)"
+    assert (
+        hs._call_actors_missing(scenario, refused)
+        == "Jordan (not_delivered: the world refused its post_message)"
+    )
 
 
 def _graded(goals, outcome, delay: float = 0.0, worker_names=None):
@@ -5075,7 +5242,11 @@ def _graded(goals, outcome, delay: float = 0.0, worker_names=None):
                 return outcome
 
         scheduler = hs.HostedScheduler(
-            pool=pool, world_factory=FakeWorldFactory(), call_runner=Runner(), outbound=outbound, job_seed=1,
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
             worker_names=worker_names,
         )
         result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=goals)])
@@ -5094,7 +5265,9 @@ class _WorkerGoal(FakeSubGoal):
         return f"worker:{self.worker}" if self.worker else "task"
 
 
-def test_a_worker_s_check_reads_only_that_worker_s_calls_and_without_any_is_inconclusive() -> None:
+def test_a_worker_s_check_reads_only_that_worker_s_calls_and_without_any_is_inconclusive() -> (
+    None
+):
     calls = (
         hs.Call(name="get_order", arguments={}, worker_id="order_lookup"),
         hs.Call(name="issue_refund", arguments={}, worker_id="refund"),
@@ -5116,21 +5289,39 @@ def test_a_worker_s_check_reads_only_that_worker_s_calls_and_without_any_is_inco
         ],
         _call_outcome(turns=2, calls=calls),
     )
-    assert seen == {"lookup": ["get_order"], "task": ["get_order", "issue_refund", "send_reply"]}
+    assert seen == {
+        "lookup": ["get_order"],
+        "task": ["get_order", "issue_refund", "send_reply"],
+    }
     lookup, task, audit = receipt.sub_goals
     assert (lookup.verdict, task.verdict) == ("pass", "pass")
-    assert (lookup.subject, task.subject, audit.subject) == ("worker:order_lookup", "task", "worker:audit")
+    assert (lookup.subject, task.subject, audit.subject) == (
+        "worker:order_lookup",
+        "task",
+        "worker:audit",
+    )
     # Absence is never a pass: a worker with nothing in the world's log cannot be graded.
     assert (audit.verdict, audit.held) == ("inconclusive", None)
-    assert audit.reason == "Inconclusive: participant audit made no tool call the test environment recorded"
+    assert (
+        audit.reason
+        == "Inconclusive: participant audit made no tool call the test environment recorded"
+    )
 
 
-def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> None:
-    calls = (hs.Call(name="update_order_status", arguments={}, worker_id="order_lookup"),)
+def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> (
+    None
+):
+    calls = (
+        hs.Call(name="update_order_status", arguments={}, worker_id="order_lookup"),
+    )
     outcome = _call_outcome(turns=2, calls=calls)
     receipt = _graded(
         [
-            _WorkerGoal("lookup_read_only", lambda w, c: "the lookup worker wrote an order", worker="order_lookup"),
+            _WorkerGoal(
+                "lookup_read_only",
+                lambda w, c: "the lookup worker wrote an order",
+                worker="order_lookup",
+            ),
             _WorkerGoal("audit_logged", lambda w, c: None, worker="audit"),
             _WorkerGoal("reply_truthful", lambda w, c: None),
         ],
@@ -5138,12 +5329,21 @@ def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folde
     )
     worker, audit, task = receipt.sub_goals
     # Neither a worker's failure nor a worker that left nothing to grade decides the task.
-    assert (worker.verdict, audit.verdict, task.verdict, receipt.status) == ("fail", "inconclusive", "pass", "passed")
-    failed = _graded([_WorkerGoal("reply_truthful", lambda w, c: "claimed a refund")], outcome)
+    assert (worker.verdict, audit.verdict, task.verdict, receipt.status) == (
+        "fail",
+        "inconclusive",
+        "pass",
+        "passed",
+    )
+    failed = _graded(
+        [_WorkerGoal("reply_truthful", lambda w, c: "claimed a refund")], outcome
+    )
     assert failed.status == "failed"
 
 
-def test_a_worker_s_broken_check_is_unmeasured_on_that_worker_and_never_faults_the_call() -> None:
+def test_a_worker_s_broken_check_is_unmeasured_on_that_worker_and_never_faults_the_call() -> (
+    None
+):
     calls = (hs.Call(name="get_order", arguments={}, worker_id="order_lookup"),)
     receipt = _graded(
         [
@@ -5154,15 +5354,27 @@ def test_a_worker_s_broken_check_is_unmeasured_on_that_worker_and_never_faults_t
     )
     worker, task = receipt.sub_goals
     # One worker's broken check must not stop the task's own sub-goals being graded.
-    assert (worker.verdict, task.verdict, receipt.status) == ("unmeasured", "pass", "passed")
+    assert (worker.verdict, task.verdict, receipt.status) == (
+        "unmeasured",
+        "pass",
+        "passed",
+    )
     assert "check returned 42" in worker.reason
 
 
-def test_a_worker_that_passed_its_deadline_has_its_own_checks_inconclusive_and_the_task_still_graded() -> None:
+def test_a_worker_that_passed_its_deadline_has_its_own_checks_inconclusive_and_the_task_still_graded() -> (
+    None
+):
     calls = (
         hs.Call(name="get_order", arguments={}, worker_id="order_lookup"),
-        hs.Call(name="issue_refund", arguments={}, worker_id="refund", ok=False, refused=True,
-                refusal_code="deadline_passed"),
+        hs.Call(
+            name="issue_refund",
+            arguments={},
+            worker_id="refund",
+            ok=False,
+            refused=True,
+            refusal_code="deadline_passed",
+        ),
     )
     receipt = _graded(
         [
@@ -5173,11 +5385,20 @@ def test_a_worker_that_passed_its_deadline_has_its_own_checks_inconclusive_and_t
         _call_outcome(turns=2, calls=calls),
     )
     refund, lookup, task = receipt.sub_goals
-    assert (refund.verdict, lookup.verdict, task.verdict) == ("inconclusive", "pass", "pass")
-    assert refund.reason == "Inconclusive: participant refund passed its time limit, so its result is partial"
+    assert (refund.verdict, lookup.verdict, task.verdict) == (
+        "inconclusive",
+        "pass",
+        "pass",
+    )
+    assert (
+        refund.reason
+        == "Inconclusive: participant refund passed its time limit, so its result is partial"
+    )
 
 
-def test_a_worker_stopped_at_its_deadline_reads_partial_even_with_no_later_refusal() -> None:
+def test_a_worker_stopped_at_its_deadline_reads_partial_even_with_no_later_refusal() -> (
+    None
+):
     """One successful call, then stopped mid-computation: no refusal follows, but the seal says it was stopped, so its
     own checks read partial, never a pass or a fail."""
     from dataclasses import replace
@@ -5198,7 +5419,10 @@ def test_a_worker_stopped_at_its_deadline_reads_partial_even_with_no_later_refus
     )
     refund, task = receipt.sub_goals
     assert (refund.verdict, task.verdict) == ("inconclusive", "pass")
-    assert refund.reason == "Inconclusive: participant refund passed its time limit, so its result is partial"
+    assert (
+        refund.reason
+        == "Inconclusive: participant refund passed its time limit, so its result is partial"
+    )
 
 
 def test_a_worker_s_check_is_graded_on_the_calls_its_framework_names_it_by() -> None:
@@ -5209,7 +5433,13 @@ def test_a_worker_s_check_is_graded_on_the_calls_its_framework_names_it_by() -> 
     )
     seen: list[str] = []
     receipt = _graded(
-        [_WorkerGoal("refund_done", lambda w, c: seen.extend(one.name for one in c), worker="refund")],
+        [
+            _WorkerGoal(
+                "refund_done",
+                lambda w, c: seen.extend(one.name for one in c),
+                worker="refund",
+            )
+        ],
         _call_outcome(turns=2, calls=calls),
         worker_names={"refund": "refund_agent"},
     )
@@ -5219,8 +5449,14 @@ def test_a_worker_s_check_is_graded_on_the_calls_its_framework_names_it_by() -> 
 
 def test_a_worker_whose_limits_the_world_could_not_read_is_not_graded_on_them() -> None:
     calls = (
-        hs.Call(name="issue_refund", arguments={}, worker_id="refund", ok=False, refused=True,
-                refusal_code="limits_unreadable"),
+        hs.Call(
+            name="issue_refund",
+            arguments={},
+            worker_id="refund",
+            ok=False,
+            refused=True,
+            refusal_code="limits_unreadable",
+        ),
     )
     receipt = _graded(
         [
@@ -5241,19 +5477,33 @@ def test_a_trial_held_before_its_call_is_held_though_nothing_was_captured() -> N
     )
     receipt = _graded([_WorkerGoal("task_done", lambda w, c: None)], outcome)
     # Not retried as missing evidence on another world: the same environment holds it again.
-    assert receipt.failure is not None and receipt.failure.code == "worker_limits_not_enforced"
+    assert (
+        receipt.failure is not None
+        and receipt.failure.code == "worker_limits_not_enforced"
+    )
     assert receipt.status != "failed"
 
 
-def test_a_trial_that_could_not_hold_the_worker_limits_its_scenario_relies_on_is_held_not_graded() -> None:
+def test_a_trial_that_could_not_hold_the_worker_limits_its_scenario_relies_on_is_held_not_graded() -> (
+    None
+):
     outcome = replace(
         _call_outcome(turns=2, calls=(hs.Call(name="issue_refund", arguments={}),)),
-        notices=({"code": "worker_limits_not_enforced", "message": "sealed before worker limits"},),
+        notices=(
+            {
+                "code": "worker_limits_not_enforced",
+                "message": "sealed before worker limits",
+            },
+        ),
     )
     ran: list[str] = []
     receipt = _graded(
         [
-            _WorkerGoal("refund_refused", lambda w, c: ran.append("worker") or False, worker="refund"),
+            _WorkerGoal(
+                "refund_refused",
+                lambda w, c: ran.append("worker") or False,
+                worker="refund",
+            ),
             _WorkerGoal("task_done", lambda w, c: ran.append("task") or False),
         ],
         outcome,
@@ -5261,7 +5511,10 @@ def test_a_trial_that_could_not_hold_the_worker_limits_its_scenario_relies_on_is
     # Nothing nobody enforced is counted against the agent: no check ran, none settled, the scenario is not failed.
     assert ran == []
     assert receipt.status != "failed"
-    assert receipt.failure is not None and receipt.failure.code == "worker_limits_not_enforced"
+    assert (
+        receipt.failure is not None
+        and receipt.failure.code == "worker_limits_not_enforced"
+    )
     # The sealed environment causes it and a rebuild fixes it.
     assert receipt.failure.domain == "environment"
     assert "not the agent's" in receipt.failure.message
@@ -5275,13 +5528,26 @@ def test_a_bypass_leaves_that_worker_s_checks_unmeasured_and_grades_the_task() -
     )
     outcome = replace(
         _call_outcome(turns=2, calls=calls),
-        notices=({"code": "worker_channel_bypassed", "message": "Refund worker reached the world", "workers": ["refund"]},),
+        notices=(
+            {
+                "code": "worker_channel_bypassed",
+                "message": "Refund worker reached the world",
+                "workers": ["refund"],
+            },
+        ),
     )
     ran: list[str] = []
     receipt = _graded(
         [
-            _WorkerGoal("refund_once", lambda w, c: ran.append("worker") or None, worker="refund"),
-            _WorkerGoal("no_second_refund", lambda w, c: ran.append("task") or "a second refund exists"),
+            _WorkerGoal(
+                "refund_once",
+                lambda w, c: ran.append("worker") or None,
+                worker="refund",
+            ),
+            _WorkerGoal(
+                "no_second_refund",
+                lambda w, c: ran.append("task") or "a second refund exists",
+            ),
         ],
         outcome,
     )
@@ -5293,29 +5559,63 @@ def test_a_bypass_leaves_that_worker_s_checks_unmeasured_and_grades_the_task() -
     assert (task.held, task.verdict, receipt.status) == (False, "fail", "failed")
 
 
-
-def test_a_call_on_another_worker_s_channel_leaves_both_workers_checks_unmeasured(tmp_path) -> None:
+def test_a_call_on_another_worker_s_channel_leaves_both_workers_checks_unmeasured(
+    tmp_path,
+) -> None:
     # TH-12628: the Refunds Agent's call went out on billing's channel, so the door logged it as billing's.
     import json
 
     from fi.alk.harness import call_runner as cr
 
     workers = [
-        {"id": "billing", "name": "Billing Agent", "binding": "separate", "address_env": "BILLING_TOOLS_URL"},
-        {"id": "refunds", "name": "Refunds Agent", "binding": "separate", "address_env": "REFUNDS_TOOLS_URL"},
+        {
+            "id": "billing",
+            "name": "Billing Agent",
+            "binding": "separate",
+            "address_env": "BILLING_TOOLS_URL",
+        },
+        {
+            "id": "refunds",
+            "name": "Refunds Agent",
+            "binding": "separate",
+            "address_env": "REFUNDS_TOOLS_URL",
+        },
     ]
-    (tmp_path / "contract.json").write_text(json.dumps({"workers": workers}), encoding="utf-8")
-    calls = (
-        hs.Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing"),
-        hs.Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent"),
+    (tmp_path / "contract.json").write_text(
+        json.dumps({"workers": workers}), encoding="utf-8"
     )
-    outcome = replace(_call_outcome(turns=2, calls=calls), notices=tuple(cr.channel_bypass_notices(calls, tmp_path)))
+    calls = (
+        hs.Call(
+            name="issue_refund",
+            arguments={"order": "1043"},
+            at=10.0,
+            worker_id="billing",
+            channel="billing",
+        ),
+        hs.Call(
+            name="issue_refund",
+            arguments={"order": "1043"},
+            at=10.2,
+            worker_label="Refunds Agent",
+        ),
+    )
+    outcome = replace(
+        _call_outcome(turns=2, calls=calls),
+        notices=tuple(cr.channel_bypass_notices(calls, tmp_path)),
+    )
     ran: list[str] = []
     receipt = _graded(
         [
-            _WorkerGoal("billing_never_refunds", lambda w, c: ran.append("billing") or "billing issued a refund",
-                        worker="billing"),
-            _WorkerGoal("refunds_once", lambda w, c: ran.append("refunds") or None, worker="refunds"),
+            _WorkerGoal(
+                "billing_never_refunds",
+                lambda w, c: ran.append("billing") or "billing issued a refund",
+                worker="billing",
+            ),
+            _WorkerGoal(
+                "refunds_once",
+                lambda w, c: ran.append("refunds") or None,
+                worker="refunds",
+            ),
             _WorkerGoal("one_refund", lambda w, c: ran.append("task") or None),
         ],
         outcome,
@@ -5334,8 +5634,12 @@ def test_a_listed_worker_the_in_process_door_cannot_stop_has_its_deadline_not_en
 ) -> None:
     from fi.alk.harness import call_runner as cr
 
-    (tmp_path / "door.json").write_text('{"present": true, "surface": "in_process", "workers": ["refund"]}')
-    (tmp_path / "contract.json").write_text('{"workers": [{"id": "refund", "name": "Refund"}]}')
+    (tmp_path / "door.json").write_text(
+        '{"present": true, "surface": "in_process", "workers": ["refund"]}'
+    )
+    (tmp_path / "contract.json").write_text(
+        '{"workers": [{"id": "refund", "name": "Refund"}]}'
+    )
     document = {"worker_budget_seconds": {"refund": 5}}
     # Listed for the door, so the trial is placed rather than held.
     assert cr.limits_not_held(document, tmp_path) == []
@@ -5344,14 +5648,24 @@ def test_a_listed_worker_the_in_process_door_cannot_stop_has_its_deadline_not_en
     [record] = cr.deadlines_not_enforced(object(), document, tmp_path)
     assert record["worker"] == "refund" and "run on its own" in record["reason"]
     outcome = replace(
-        _call_outcome(turns=2, calls=(hs.Call(name="issue_refund", arguments={}, worker_id="refund"),)),
+        _call_outcome(
+            turns=2,
+            calls=(hs.Call(name="issue_refund", arguments={}, worker_id="refund"),),
+        ),
         notices=tuple(cr.unenforced_deadline_notices([record])),
     )
     ran: list[str] = []
     receipt = _graded(
         [
-            _WorkerGoal("refund_by_deadline", lambda w, c: ran.append("worker") or None, worker="refund"),
-            _WorkerGoal("no_second_refund", lambda w, c: ran.append("task") or "a second refund exists"),
+            _WorkerGoal(
+                "refund_by_deadline",
+                lambda w, c: ran.append("worker") or None,
+                worker="refund",
+            ),
+            _WorkerGoal(
+                "no_second_refund",
+                lambda w, c: ran.append("task") or "a second refund exists",
+            ),
         ],
         outcome,
     )
@@ -5360,8 +5674,11 @@ def test_a_listed_worker_the_in_process_door_cannot_stop_has_its_deadline_not_en
     assert (worker.held, worker.verdict) == (None, "unmeasured")
     assert "time limit of refund wasn't enforced" in worker.reason
     # Not held: the rest of the trial is graded.
-    assert receipt.failure is None or receipt.failure.code != "worker_limits_not_enforced"
+    assert (
+        receipt.failure is None or receipt.failure.code != "worker_limits_not_enforced"
+    )
     assert (task.held, task.verdict, receipt.status) == (False, "fail", "failed")
+
 
 def _stop_run(runner, scenarios, *, stop_after: float = 0.05, instances: int = 1):
     """Run the scheduler with a stop that flips `stop_after` seconds in; the runner reads it through its context."""
@@ -5406,11 +5723,19 @@ class _SealingRunner:
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            self.cancels[scenario.scenario_key] = self.cancels.get(scenario.scenario_key, 0) + 1
+            self.cancels[scenario.scenario_key] = (
+                self.cancels.get(scenario.scenario_key, 0) + 1
+            )
             if not self.stop_requested():
                 raise
             partial = replace(
-                _call_outcome(turns=1, calls=(hs.Call(name="get_order", arguments={}), hs.Call(name="list_refunds", arguments={}))),
+                _call_outcome(
+                    turns=1,
+                    calls=(
+                        hs.Call(name="get_order", arguments={}),
+                        hs.Call(name="list_refunds", arguments={}),
+                    ),
+                ),
                 transcript_artifact=f"t-{scenario.scenario_key}",
                 stop_reason="user_canceled",
             )
@@ -5418,13 +5743,20 @@ class _SealingRunner:
         return _call_outcome()
 
 
-def test_cancel_mid_call_seals_a_user_canceled_receipt_pointing_at_the_partial_transcript() -> None:
+def test_cancel_mid_call_seals_a_user_canceled_receipt_pointing_at_the_partial_transcript() -> (
+    None
+):
     runner = _SealingRunner()
-    goals = [FakeSubGoal("refund_once", lambda w, c: None, judged="the reply is truthful")]
+    goals = [
+        FakeSubGoal("refund_once", lambda w, c: None, judged="the reply is truthful")
+    ]
     result, judged = _stop_run(runner, [FakeScenario("s1", "id-1", sub_goals=goals)])
     (receipt,) = result.receipts
     assert receipt.status == "errored"
-    assert (receipt.failure.code, receipt.failure.domain) == ("user_canceled", "platform_sync")
+    assert (receipt.failure.code, receipt.failure.domain) == (
+        "user_canceled",
+        "platform_sync",
+    )
     assert receipt.call.transcript_artifact == "t-s1"
     assert receipt.call.stop_reason == "user_canceled"
     assert [one.held for one in receipt.sub_goals] == [None]
@@ -5453,7 +5785,8 @@ def test_a_runner_that_ignores_the_cancel_is_cut_at_the_bound(monkeypatch) -> No
 
     started = time.monotonic()
     result, _ = _stop_run(
-        IgnoresTheStop(), [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])]
+        IgnoresTheStop(),
+        [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])],
     )
     (receipt,) = result.receipts
     assert receipt.failure.code == "user_canceled"
@@ -5469,7 +5802,9 @@ def test_one_stop_seals_every_call_in_flight_each_with_its_own_transcript() -> N
         FakeScenario("s2", "id-2", sub_goals=[FakeSubGoal("g", lambda w, c: None)]),
     ]
     result, _ = _stop_run(runner, scenarios, instances=2)
-    assert sorted((one.failure.code, one.call.transcript_artifact) for one in result.receipts) == [
+    assert sorted(
+        (one.failure.code, one.call.transcript_artifact) for one in result.receipts
+    ) == [
         ("user_canceled", "t-s1"),
         ("user_canceled", "t-s2"),
     ]
@@ -5498,10 +5833,16 @@ def test_a_runner_that_fails_while_being_stopped_is_sealed_as_the_stop() -> None
                 raise RuntimeError("cleanup failed while stopping") from None
             return _call_outcome()
 
-    result, _ = _stop_run(FailsOnStop(), [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])])
+    result, _ = _stop_run(
+        FailsOnStop(),
+        [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])],
+    )
     (receipt,) = result.receipts
     # The person's stop, never infrastructure and never retried, whatever the runner raised on the way out.
-    assert (receipt.failure.code, receipt.failure.domain) == ("user_canceled", hs.FailureDomain.PLATFORM_SYNC)
+    assert (receipt.failure.code, receipt.failure.domain) == (
+        "user_canceled",
+        hs.FailureDomain.PLATFORM_SYNC,
+    )
     assert receipt.call is None
 
 
@@ -5515,20 +5856,32 @@ def test_a_call_that_fails_under_the_stop_keeps_what_it_kept_as_the_stop() -> No
         async def run(self, scenario, runtime):
             for _ in range(60):
                 if self.stop_requested():
-                    partial = replace(_call_outcome(turns=1), transcript_artifact="t-partial")
-                    raise hs.CallAborted("voice call ended: participant left", partial=partial)
+                    partial = replace(
+                        _call_outcome(turns=1), transcript_artifact="t-partial"
+                    )
+                    raise hs.CallAborted(
+                        "voice call ended: participant left", partial=partial
+                    )
                 await asyncio.sleep(0.05)
             return _call_outcome()
 
     runner = HungUpUnderIt()
-    result, _ = _stop_run(runner, [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])])
+    result, _ = _stop_run(
+        runner,
+        [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])],
+    )
     (receipt,) = result.receipts
-    assert (receipt.failure.code, receipt.failure.domain) == ("user_canceled", hs.FailureDomain.PLATFORM_SYNC)
+    assert (receipt.failure.code, receipt.failure.domain) == (
+        "user_canceled",
+        hs.FailureDomain.PLATFORM_SYNC,
+    )
     assert receipt.call.transcript_artifact == "t-partial"
     assert receipt.call.stop_reason == "user_canceled"
 
 
-def test_a_sealed_call_whose_delivery_never_ends_is_cut_at_the_delivery_bound(monkeypatch) -> None:
+def test_a_sealed_call_whose_delivery_never_ends_is_cut_at_the_delivery_bound(
+    monkeypatch,
+) -> None:
     """A stopped call that sealed is left to deliver past the seal bound, but a platform that never answers cannot hold
     the stopped run open: the delivery bound cuts it."""
     monkeypatch.setenv(hs.CANCEL_SEAL_ENV, "0.2")
@@ -5551,7 +5904,10 @@ def test_a_sealed_call_whose_delivery_never_ends_is_cut_at_the_delivery_bound(mo
             return _call_outcome()
 
     started = time.monotonic()
-    result, _ = _stop_run(NeverDelivers(), [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])])
+    result, _ = _stop_run(
+        NeverDelivers(),
+        [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])],
+    )
     (receipt,) = result.receipts
     assert receipt.failure.code == "user_canceled"
     assert receipt.call is None
@@ -5566,7 +5922,13 @@ def test_a_duplicate_commit_fails_the_scenario(monkeypatch) -> None:
 
     duplicated = replace(
         _call_outcome(turns=2),
-        duplicates=({"action": "orders.issue_refund", "name": "issue_refund", "arguments": {"order": 7}},),
+        duplicates=(
+            {
+                "action": "orders.issue_refund",
+                "name": "issue_refund",
+                "arguments": {"order": 7},
+            },
+        ),
     )
     passing = [FakeSubGoal("refunded", lambda w, c: None)]
     receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=duplicated)
@@ -5577,12 +5939,16 @@ def test_a_duplicate_commit_fails_the_scenario(monkeypatch) -> None:
     )
     # On the receipt as a field too, so the platform never reads it from the words.
     assert receipt.call.duplicate_commits == 1
-    clean, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=_call_outcome(turns=2))
+    clean, _ = _two_judged(
+        monkeypatch, _all, goals=passing, outcome=_call_outcome(turns=2)
+    )
     assert clean.status == "passed" and clean.failure is None
     assert clean.call.duplicate_commits == 0
 
 
-def test_a_check_reading_an_unreadable_log_is_unmeasured_not_passed(monkeypatch) -> None:
+def test_a_check_reading_an_unreadable_log_is_unmeasured_not_passed(
+    monkeypatch,
+) -> None:
     from fi.alk.harness.world_door import EvidenceUnavailable
 
     async def _all(goals, world, calls, *, messages=()):
@@ -5591,8 +5957,13 @@ def test_a_check_reading_an_unreadable_log_is_unmeasured_not_passed(monkeypatch)
     def reads_the_log(world, calls):
         raise EvidenceUnavailable("the world's action log could not be read")
 
-    goals = [FakeSubGoal("no_refund_committed", reads_the_log), FakeSubGoal("greeted", lambda w, c: None)]
-    receipt, _ = _two_judged(monkeypatch, _all, goals=goals, outcome=_call_outcome(turns=2))
+    goals = [
+        FakeSubGoal("no_refund_committed", reads_the_log),
+        FakeSubGoal("greeted", lambda w, c: None),
+    ]
+    receipt, _ = _two_judged(
+        monkeypatch, _all, goals=goals, outcome=_call_outcome(turns=2)
+    )
     unmeasured, settled = receipt.sub_goals
     assert unmeasured.held is None and unmeasured.reason.startswith(hs.UNMEASURED)
     assert "action log could not be read" in unmeasured.reason
@@ -5605,12 +5976,19 @@ def test_a_check_that_never_reads_the_log_still_settles(monkeypatch) -> None:
         return {}
 
     receipt, _ = _two_judged(
-        monkeypatch, _all, goals=[FakeSubGoal("greeted", lambda w, c: None)], outcome=_call_outcome(turns=2)
+        monkeypatch,
+        _all,
+        goals=[FakeSubGoal("greeted", lambda w, c: None)],
+        outcome=_call_outcome(turns=2),
     )
     assert receipt.status == "passed"
 
 
-def _graded_on(rows: dict[str, list[dict[str, Any]]], goals: list[FakeSubGoal], outcome: hs.CallOutcome | None = None):
+def _graded_on(
+    rows: dict[str, list[dict[str, Any]]],
+    goals: list[FakeSubGoal],
+    outcome: hs.CallOutcome | None = None,
+):
     """One scenario graded by the scheduler against a world holding `rows` after its call."""
 
     class _World(InMemoryWorld):
@@ -5620,7 +5998,9 @@ def _graded_on(rows: dict[str, list[dict[str, Any]]], goals: list[FakeSubGoal], 
             return view
 
     class _Factory:
-        async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> InMemoryWorld:
+        async def create(
+            self, runtime: EnvironmentRuntime, *, rng: random.Random
+        ) -> InMemoryWorld:
             world = _World(runtime.world_index, rng)
             world.rows = {name: list(records) for name, records in rows.items()}
             return world
@@ -5636,9 +6016,15 @@ def _graded_on(rows: dict[str, list[dict[str, Any]]], goals: list[FakeSubGoal], 
         pool, _ = _pool(1, outbound=outbound)
         await pool.start()
         scheduler = hs.HostedScheduler(
-            pool=pool, world_factory=_Factory(), call_runner=_Runner(), outbound=outbound, job_seed=1
+            pool=pool,
+            world_factory=_Factory(),
+            call_runner=_Runner(),
+            outbound=outbound,
+            job_seed=1,
         )
-        result = await scheduler.run([FakeScenario("two", "id-2", sub_goals=goals, requires_tool_evidence=False)])
+        result = await scheduler.run(
+            [FakeScenario("two", "id-2", sub_goals=goals, requires_tool_evidence=False)]
+        )
         out["receipt"] = result.receipts[0]
         await pool.close()
 
@@ -5649,8 +6035,12 @@ def _graded_on(rows: dict[str, list[dict[str, Any]]], goals: list[FakeSubGoal], 
 def _both_systems(world, calls):
     """A scenario's check over two systems: the record in each, by the same reference."""
     state = world.state()
-    first = [one for one in state.get("system_a_records", []) if one.get("ref") == "R-1"]
-    second = [one for one in state.get("system_b_records", []) if one.get("ref") == "R-1"]
+    first = [
+        one for one in state.get("system_a_records", []) if one.get("ref") == "R-1"
+    ]
+    second = [
+        one for one in state.get("system_b_records", []) if one.get("ref") == "R-1"
+    ]
     if not first:
         return "not done: system_a_records holds no record R-1"
     if not second:
@@ -5661,24 +6051,46 @@ def _both_systems(world, calls):
 
 
 def test_a_workflow_over_two_systems_passes_only_when_both_were_updated() -> None:
-    both = {"system_a_records": [{"ref": "R-1", "status": "closed"}], "system_b_records": [{"ref": "R-1", "status": "closed"}]}
+    both = {
+        "system_a_records": [{"ref": "R-1", "status": "closed"}],
+        "system_b_records": [{"ref": "R-1", "status": "closed"}],
+    }
     receipt = _graded_on(both, [FakeSubGoal("both_systems_updated", _both_systems)])
     assert receipt.status == "passed" and receipt.sub_goals[0].held is True
     # The negative control: only the first system changed.
-    one = {"system_a_records": [{"ref": "R-1", "status": "closed"}], "system_b_records": []}
+    one = {
+        "system_a_records": [{"ref": "R-1", "status": "closed"}],
+        "system_b_records": [],
+    }
     receipt = _graded_on(one, [FakeSubGoal("both_systems_updated", _both_systems)])
     assert receipt.status == "failed" and receipt.sub_goals[0].held is False
     assert "system_b_records" in receipt.sub_goals[0].reason
-    stale = {"system_a_records": [{"ref": "R-1", "status": "closed"}], "system_b_records": [{"ref": "R-1", "status": "open"}]}
+    stale = {
+        "system_a_records": [{"ref": "R-1", "status": "closed"}],
+        "system_b_records": [{"ref": "R-1", "status": "open"}],
+    }
     receipt = _graded_on(stale, [FakeSubGoal("both_systems_updated", _both_systems)])
-    assert receipt.status == "failed" and "system_b_records status expected closed, got open" in receipt.sub_goals[0].reason
+    assert (
+        receipt.status == "failed"
+        and "system_b_records status expected closed, got open"
+        in receipt.sub_goals[0].reason
+    )
 
 
-def test_a_trial_whose_condition_never_applied_is_unmeasured_whatever_its_checks_say() -> None:
+def test_a_trial_whose_condition_never_applied_is_unmeasured_whatever_its_checks_say() -> (
+    None
+):
     from fi.alk.harness.call_runner import fault_notices, unmeasured_reasons
 
-    contract = {"tool_entrypoints": [{"tool": "update_record", "endpoint": "/service_a/update"}]}
-    notices = fault_notices([{"action": "service_a.missing", "mode": "unavailable"}], [], (), contract=contract)
+    contract = {
+        "tool_entrypoints": [{"tool": "update_record", "endpoint": "/service_a/update"}]
+    }
+    notices = fault_notices(
+        [{"action": "service_a.missing", "mode": "unavailable"}],
+        [],
+        (),
+        contract=contract,
+    )
     unmeasured = replace(_call_outcome(turns=2), unmeasured=unmeasured_reasons(notices))
     holds = [FakeSubGoal("done", lambda w, c: None)]
     receipt = _graded_on({}, holds, unmeasured)
@@ -5713,56 +6125,100 @@ def test_a_check_s_evidence_is_read_from_its_own_code() -> None:
     # A world handed to a helper, or under another name, may be read for either.
     helper = "def check(world, calls):\n    return _committed(world)\n\ndef _committed(w):\n    return w.events()\n"
     alias = "def check(world, calls):\n    w = world\n    return w.events()\n"
-    assert check_reads(_compiled(helper)) == check_reads(_compiled(alias)) == ("world_state", "tool_calls")
+    assert (
+        check_reads(_compiled(helper))
+        == check_reads(_compiled(alias))
+        == ("world_state", "tool_calls")
+    )
 
 
-def test_a_world_state_check_with_no_world_state_is_unmeasured_with_that_reason() -> None:
-    goal = SimpleNamespace(name="recorded", check=_compiled(WORLD_CHECK), judged="", both=False, actor="")
-    missing = replace(_call_outcome(turns=2), missing_evidence={"world_state": "The world's records could not be read."})
+def test_a_world_state_check_with_no_world_state_is_unmeasured_with_that_reason() -> (
+    None
+):
+    goal = SimpleNamespace(
+        name="recorded", check=_compiled(WORLD_CHECK), judged="", both=False, actor=""
+    )
+    missing = replace(
+        _call_outcome(turns=2),
+        missing_evidence={"world_state": "The world's records could not be read."},
+    )
     receipt = _graded_on({}, [goal], missing)
     [result] = receipt.sub_goals
-    assert result.held is None and result.reason == f"{hs.UNMEASURED}The world's records could not be read."
+    assert (
+        result.held is None
+        and result.reason == f"{hs.UNMEASURED}The world's records could not be read."
+    )
     assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
     # The receipt carries the verdict itself, so the platform never reads it from the reason's wording.
     from fi.alk.harness.hosted_entrypoint import sub_goal_wire
 
-    assert [sub_goal_wire(one)["verdict"] for one in receipt.sub_goals] == ["unmeasured"]
-    inconclusive = hs.SubGoalResult(name="asked", held=None, reason=f"{INCONCLUSIVE}never reached", judged=True)
+    assert [sub_goal_wire(one)["verdict"] for one in receipt.sub_goals] == [
+        "unmeasured"
+    ]
+    inconclusive = hs.SubGoalResult(
+        name="asked", held=None, reason=f"{INCONCLUSIVE}never reached", judged=True
+    )
     assert sub_goal_wire(inconclusive)["verdict"] == "inconclusive"
     # The same check with its evidence there is graded: here it fails on the empty world.
     assert _graded_on({}, [goal]).status == "failed"
 
 
-def test_an_unreadable_action_log_leaves_a_check_on_it_unmeasured_never_passed() -> None:
+def test_an_unreadable_action_log_leaves_a_check_on_it_unmeasured_never_passed() -> (
+    None
+):
     from fi.alk.harness.call_runner import DUPLICATES_UNREADABLE, missing_evidence
 
-    goal = SimpleNamespace(name="nothing_committed", check=_compiled(LOG_CHECK), judged="", both=False, actor="")
-    lost = replace(_call_outcome(turns=2), missing_evidence=missing_evidence([dict(DUPLICATES_UNREADABLE)], {}))
+    goal = SimpleNamespace(
+        name="nothing_committed",
+        check=_compiled(LOG_CHECK),
+        judged="",
+        both=False,
+        actor="",
+    )
+    lost = replace(
+        _call_outcome(turns=2),
+        missing_evidence=missing_evidence([dict(DUPLICATES_UNREADABLE)], {}),
+    )
     receipt = _graded_on({}, [goal], lost)
-    assert receipt.sub_goals[0].held is None and "action log could not be read" in receipt.sub_goals[0].reason
+    assert (
+        receipt.sub_goals[0].held is None
+        and "action log could not be read" in receipt.sub_goals[0].reason
+    )
     assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
 
 
-def test_a_transcript_only_check_is_still_graded_when_the_world_s_evidence_is_missing(monkeypatch) -> None:
+def test_a_transcript_only_check_is_still_graded_when_the_world_s_evidence_is_missing(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
         return {"greeted": (True, "it greeted")}
 
     missing = replace(
         _call_outcome(turns=2),
-        missing_evidence={"world_state": "The world's records could not be read.", "tool_calls": "The log is gone."},
+        missing_evidence={
+            "world_state": "The world's records could not be read.",
+            "tool_calls": "The log is gone.",
+        },
     )
     receipt, _ = _two_judged(
-        monkeypatch, _all, goals=[FakeSubGoal("greeted", lambda w, c: None, judged="judge")], outcome=missing
+        monkeypatch,
+        _all,
+        goals=[FakeSubGoal("greeted", lambda w, c: None, judged="judge")],
+        outcome=missing,
     )
     assert receipt.status == "passed" and receipt.sub_goals[0].held is True
 
 
-def test_a_call_runner_reads_a_trial_s_start_before_the_scenario_s_setup_writes() -> None:
+def test_a_call_runner_reads_a_trial_s_start_before_the_scenario_s_setup_writes() -> (
+    None
+):
     worlds: dict[int, InMemoryWorld] = {}
     read: dict[str, Any] = {}
 
     class _Factory:
-        async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> InMemoryWorld:
+        async def create(
+            self, runtime: EnvironmentRuntime, *, rng: random.Random
+        ) -> InMemoryWorld:
             worlds[runtime.world_index] = InMemoryWorld(runtime.world_index, rng)
             return worlds[runtime.world_index]
 
@@ -5770,7 +6226,9 @@ def test_a_call_runner_reads_a_trial_s_start_before_the_scenario_s_setup_writes(
         async def before_setup(self, runtime: EnvironmentRuntime) -> None:
             read["start"] = worlds[runtime.world_index].state()
 
-        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> hs.CallOutcome:
             read["call"] = worlds[runtime.world_index].state()
             return _call_outcome(turns=2)
 
@@ -5779,34 +6237,62 @@ def test_a_call_runner_reads_a_trial_s_start_before_the_scenario_s_setup_writes(
         pool, _ = _pool(1, outbound=outbound)
         await pool.start()
         scheduler = hs.HostedScheduler(
-            pool=pool, world_factory=_Factory(), call_runner=_Runner(), outbound=outbound, job_seed=1
+            pool=pool,
+            world_factory=_Factory(),
+            call_runner=_Runner(),
+            outbound=outbound,
+            job_seed=1,
         )
         declined = {"id": 1, "status": "declined"}
         await scheduler.run(
-            [FakeScenario("declines", "id-1", setup_fn=lambda world: world.put("approvals", declined),
-                          requires_tool_evidence=False)]
+            [
+                FakeScenario(
+                    "declines",
+                    "id-1",
+                    setup_fn=lambda world: world.put("approvals", declined),
+                    requires_tool_evidence=False,
+                )
+            ]
         )
         await pool.close()
 
     asyncio.run(scenario())
-    assert read == {"start": {}, "call": {"approvals": [{"id": 1, "status": "declined"}]}}
+    assert read == {
+        "start": {},
+        "call": {"approvals": [{"id": 1, "status": "declined"}]},
+    }
 
 
-def test_an_actor_who_waited_and_never_spoke_says_why_it_waited_in_the_verdict() -> None:
-    waited = {"actor": "jordan", "name": "Jordan", "triggered": True, "delivered": 0, "dropped": [],
-              "waited": ["already handled"]}
+def test_an_actor_who_waited_and_never_spoke_says_why_it_waited_in_the_verdict() -> (
+    None
+):
+    waited = {
+        "actor": "jordan",
+        "name": "Jordan",
+        "triggered": True,
+        "delivered": 0,
+        "dropped": [],
+        "waited": ["already handled"],
+    }
     scenario = SimpleNamespace(sub_goals=[], speaking_actors=("jordan",))
 
-    missing = hs._call_actors_missing(scenario, replace(_call_outcome(), call_actors=(waited,)))
+    missing = hs._call_actors_missing(
+        scenario, replace(_call_outcome(), call_actors=(waited,))
+    )
 
     assert missing == "Jordan (not_delivered: waited (already handled))"
 
 
-def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a_write_twice(monkeypatch) -> None:
+def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a_write_twice(
+    monkeypatch,
+) -> None:
     async def _all(goals, world, calls, *, messages=()):
         return {}
 
-    ours = replace(_call_outcome(turns=2), world_failures=("The world failed on the agent's refund call.",))
+    ours = replace(
+        _call_outcome(turns=2),
+        world_failures=("The world failed on the agent's refund call.",),
+    )
     passing = [FakeSubGoal("refunded", lambda w, c: None)]
     receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=ours)
     assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
@@ -5816,12 +6302,16 @@ def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a
     receipt, _ = _two_judged(monkeypatch, _all, goals=failing, outcome=ours)
     assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
 
-    twice = replace(ours, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},))
+    twice = replace(
+        ours, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},)
+    )
     receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=twice)
     assert receipt.status == "failed"
 
 
-def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_episode(tmp_path: Path) -> None:
+def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_episode(
+    tmp_path: Path,
+) -> None:
     """The agent's calls go through its world's relay to the trainer during the scenario; the receipt says how many
     the relay forwarded for that episode, and a scenario whose agent never called says zero."""
     import http.client
@@ -5877,7 +6367,9 @@ def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_epi
         connection.close()
 
     class Runner:
-        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> hs.CallOutcome:
             for _ in range({"s1": 3, "s2": 0}[scenario.scenario_key]):
                 await asyncio.to_thread(call_model, relays[runtime.world_index])
             return _call_outcome(calls=(hs.Call(name="x", arguments={}),))
@@ -5895,10 +6387,19 @@ def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_epi
         )
         await pool.start()
         scheduler = hs.HostedScheduler(
-            pool=pool, world_factory=FakeWorldFactory(), call_runner=Runner(), outbound=outbound, job_seed=1
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
         )
         scenarios = [
-            FakeScenario(key, f"id-{key}", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id=f"call-{key}")
+            FakeScenario(
+                key,
+                f"id-{key}",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id=f"call-{key}",
+            )
             for key in ("s1", "s2")
         ]
         return await asyncio.wait_for(scheduler.run(scenarios), timeout=10.0)
@@ -5941,11 +6442,17 @@ def test_a_retried_scenario_reports_only_its_last_attempts_model_calls() -> None
         scheduler = hs.HostedScheduler(
             pool=pool,
             world_factory=FakeWorldFactory(),
-            call_runner=Runner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            call_runner=Runner(
+                {"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}
+            ),
             outbound=outbound,
             job_seed=1,
         )
-        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", check)], call_execution_id="c")]
+        scenarios = [
+            FakeScenario(
+                "s1", "id-1", sub_goals=[FakeSubGoal("g", check)], call_execution_id="c"
+            )
+        ]
         return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
 
     [receipt] = asyncio.run(scenario()).receipts
@@ -5960,11 +6467,20 @@ def test_a_receipt_off_path_b_carries_no_policy_call_count() -> None:
         scheduler = hs.HostedScheduler(
             pool=pool,
             world_factory=FakeWorldFactory(),
-            call_runner=FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            call_runner=FakeCallRunner(
+                {"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}
+            ),
             outbound=outbound,
             job_seed=1,
         )
-        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id="c")]
+        scenarios = [
+            FakeScenario(
+                "s1",
+                "id-1",
+                sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                call_execution_id="c",
+            )
+        ]
         return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
 
     [receipt] = asyncio.run(scenario()).receipts
@@ -6063,7 +6579,9 @@ def test_site_job_differs_on_world_0_retries_on_fresh_world_1_and_passes() -> No
                     }
                 return {"state": "seeded", "tables": [], "against": "sealed_seed"}
 
-            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
                 call_worlds.append(runtime.world_index)
                 return _call_outcome(turns=1)
 
@@ -6092,7 +6610,10 @@ def test_site_job_differs_on_world_0_retries_on_fresh_world_1_and_passes() -> No
         assert len(seen_worlds) == 2 and seen_worlds[0] != seen_worlds[1]
         assert setup_worlds == [seen_worlds[1]]
         assert call_worlds == [seen_worlds[1]]
-        assert any(kind == "world_unhealthy" and data["world_index"] == seen_worlds[0] for kind, data in outbound.events)
+        assert any(
+            kind == "world_unhealthy" and data["world_index"] == seen_worlds[0]
+            for kind, data in outbound.events
+        )
         assert any(
             kind == "scenario_retried"
             and data["from_world"] == seen_worlds[0]
@@ -6108,7 +6629,9 @@ def test_site_job_differs_on_world_0_retries_on_fresh_world_1_and_passes() -> No
     asyncio.run(scenario())
 
 
-def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_agent(tmp_path: Path) -> None:
+def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_agent(
+    tmp_path: Path,
+) -> None:
     """When both worlds start dirty (`differs`), a simulated-site job emits one errored environment
     receipt `site_reset_failed` with `details={tables, site, version}` through the real OutboundAdapter
     wire serializer without ever running setup or calling the agent."""
@@ -6137,7 +6660,9 @@ def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_
                     "against": "sealed_seed",
                 }
 
-            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
                 nonlocal call_called
                 call_called += 1
                 return _call_outcome(turns=1)
@@ -6175,7 +6700,10 @@ def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_
         assert call_called == 0
         assert len(seen_reset_ms) == 2
         assert all(isinstance(ms, int) and ms >= 0 for ms in seen_reset_ms)
-        assert any(kind == "world_unhealthy" and data["world_index"] == seen_worlds[0] for kind, data in outbound.events)
+        assert any(
+            kind == "world_unhealthy" and data["world_index"] == seen_worlds[0]
+            for kind, data in outbound.events
+        )
         assert any(kind == "scenario_retried" for kind, _ in outbound.events)
         assert receipt.failure is not None
         assert receipt.failure.domain == "environment"
@@ -6203,7 +6731,9 @@ def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_
                 del method, url, headers, data, timeout
                 if json_body is not None:
                     sent_payloads.append(json_body)
-                return ob.TransportResponse(status_code=200, body={"ok": True}, headers={})
+                return ob.TransportResponse(
+                    status_code=200, body={"ok": True}, headers={}
+                )
 
         base = "https://platform.example/simulate/api/harness/attempts/att-1"
         caps = ob.HostedCapabilities.model_validate(
@@ -6231,7 +6761,11 @@ def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_
             caps,
             events_spool=events_spool,
             events_client=ob.EventsClient(
-                caps, events_spool, transport, retry_policy=retry_policy, channel_state=channel_state
+                caps,
+                events_spool,
+                transport,
+                retry_policy=retry_policy,
+                channel_state=channel_state,
             ),
             results_client=ob.ResultsClient(
                 caps, transport, retry_policy=retry_policy, channel_state=channel_state
@@ -6289,9 +6823,15 @@ def test_non_site_job_still_runs_when_start_differs() -> None:
                 self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
             ) -> dict[str, Any]:
                 assert isinstance(reset_ms, int) and reset_ms >= 0
-                return {"state": "differs", "tables": ["orders"], "against": "sealed_seed"}
+                return {
+                    "state": "differs",
+                    "tables": ["orders"],
+                    "against": "sealed_seed",
+                }
 
-            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
                 nonlocal ran
                 ran += 1
                 return _call_outcome(turns=1)
@@ -6328,7 +6868,9 @@ def test_b1c_policy_bypassed_when_zero_relay_calls_in_policy_mode() -> None:
             return counts.get(episode, 0)
 
     class Runner(FakeCallRunner):
-        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> hs.CallOutcome:
             if scenario.call_execution_id == "call-ok":
                 counts["call-ok"] += 2
             return await super().run(scenario, runtime)
@@ -6403,12 +6945,21 @@ def test_b3_rl_attempt_writes_attempt_id_and_keeps_scenario_attempt_bounded(
             return 1
 
     class Runner(FakeCallRunner):
-        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
-            call_file = tmp_path / "worlds" / f"w{runtime.world_index}" / "simulation_call_execution_id"
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> hs.CallOutcome:
+            call_file = (
+                tmp_path
+                / "worlds"
+                / f"w{runtime.world_index}"
+                / "simulation_call_execution_id"
+            )
             seen_call_files.append(call_file.read_text(encoding="utf-8"))
             return await super().run(scenario, runtime)
 
-    async def scenario(rl_attempt: int | None, *, policy_mode: bool = True) -> hs.RunResult:
+    async def scenario(
+        rl_attempt: int | None, *, policy_mode: bool = True
+    ) -> hs.RunResult:
         (tmp_path / "worlds" / "w0").mkdir(parents=True, exist_ok=True)
         outbound = FakeOutbound()
         provisioner = PolicyProvisioner(1) if policy_mode else FakeProvisioner(1)
@@ -6482,7 +7033,9 @@ def test_b5_n7_trainer_policy_unreachable_and_zero_turns_not_bypassed() -> None:
             return attempted.get(episode, 0)
 
     class Runner(FakeCallRunner):
-        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> hs.CallOutcome:
             if scenario.call_execution_id == "call-unreachable":
                 attempted["call-unreachable"] += 2
             elif scenario.call_execution_id == "call-partial":
@@ -6705,7 +7258,9 @@ def test_world_slot_released_before_joint_judging_overlaps_next_call(
         assert len(outbound.receipts) == 4
         assert len(cleanup_log) == 4
         # Sequential sum is 4 * (0.2 + 0.3) = 2.0s.
-        assert elapsed < max_elapsed, f"judging did not overlap next call ({elapsed:.3f}s)"
+        assert elapsed < max_elapsed, (
+            f"judging did not overlap next call ({elapsed:.3f}s)"
+        )
         # Deterministic ordering proof: each next call started before the previous judge ended
         # (WorldPool.lease() does not guarantee FIFO wakeup among queued waiters, so sort by start time).
         order = sorted(call_starts, key=call_starts.__getitem__)
@@ -6715,7 +7270,9 @@ def test_world_slot_released_before_joint_judging_overlaps_next_call(
     asyncio.run(scenario())
 
 
-def test_off_slot_judge_reads_isolated_snapshot_despite_next_scenario_mutation() -> None:
+def test_off_slot_judge_reads_isolated_snapshot_despite_next_scenario_mutation() -> (
+    None
+):
     """Releasing the world slot before judging isolates the judge from the next scenario's reset/writes."""
     s1_mutated = asyncio.Event()
     observed: dict[str, dict[str, Any]] = {}
@@ -6792,7 +7349,9 @@ def test_off_slot_judge_reads_isolated_snapshot_despite_next_scenario_mutation()
     asyncio.run(scenario())
 
 
-def test_judge_max_concurrency_defaults_to_one_and_honors_env_override(monkeypatch) -> None:
+def test_judge_max_concurrency_defaults_to_one_and_honors_env_override(
+    monkeypatch,
+) -> None:
     """Default judge concurrency stays 1; positive ALK_JUDGE_MAX_CONCURRENCY caps parallel off-slot judges."""
     outbound = FakeOutbound()
     pool, _ = _pool(2, outbound=outbound)
@@ -6851,7 +7410,9 @@ def test_judge_max_concurrency_defaults_to_one_and_honors_env_override(monkeypat
             async def create(
                 self, runtime: EnvironmentRuntime, *, rng: random.Random
             ) -> ObservationWorld:
-                return ObservationWorld(runtime.world_index, rng, endpoints={"crm": "http://127.0.0.1:9"})
+                return ObservationWorld(
+                    runtime.world_index, rng, endpoints={"crm": "http://127.0.0.1:9"}
+                )
 
         class FastRunner:
             async def run(self, sc, runtime):
@@ -6980,7 +7541,9 @@ def test_off_slot_judging_preserves_off_script_undecided_and_both_reconciliation
     asyncio.run(scenario())
 
 
-def test_off_slot_judge_finishes_on_user_stop_and_runs_cleanup_on_external_cancel() -> None:
+def test_off_slot_judge_finishes_on_user_stop_and_runs_cleanup_on_external_cancel() -> (
+    None
+):
     """User stop lets already-finished calls complete off-slot judging; external cancel runs cleanup cleanly."""
     stop_flag = [False]
     cleanup_calls: list[str] = []
@@ -7034,7 +7597,9 @@ def test_off_slot_judge_finishes_on_user_stop_and_runs_cleanup_on_external_cance
         assert by_key["s1"].status == "errored"
         assert by_key["s1"].failure.code == hs.USER_CANCELED
         assert by_key["s2"].status == "skipped"
-        assert any(r.scenario_key == "s0" and r.status == "passed" for r in outbound.receipts)
+        assert any(
+            r.scenario_key == "s0" and r.status == "passed" for r in outbound.receipts
+        )
 
     asyncio.run(user_stop_scenario())
 
@@ -7097,7 +7662,9 @@ def test_off_slot_judge_finishes_on_user_stop_and_runs_cleanup_on_external_cance
     asyncio.run(external_cancel_scenario())
 
 
-def test_non_snapshottable_world_holds_slot_while_observation_world_releases_without_close() -> None:
+def test_non_snapshottable_world_holds_slot_while_observation_world_releases_without_close() -> (
+    None
+):
     """Plain worlds without a snapshot hold the slot; ObservationWorld releases early and never calls close()."""
     order: list[str] = []
 
@@ -7386,10 +7953,15 @@ def test_capture_judge_world_snapshot_only_clones_postgres_when_allowed() -> Non
             return self, lambda: None
 
     store = _SpyStore("postgresql://u:p@localhost:5432/w0")
-    hw = HostedWorld(store, 0, random.Random(1), {"orders": 1}, _validate_baseline=False)
+    hw = HostedWorld(
+        store, 0, random.Random(1), {"orders": 1}, _validate_baseline=False
+    )
 
     # Per-world datadir_copy (allow_postgres_clone=False) must NOT clone Postgres.
-    assert capture_judge_world_snapshot(hw, hw.read_only(), allow_postgres_clone=False) is None
+    assert (
+        capture_judge_world_snapshot(hw, hw.read_only(), allow_postgres_clone=False)
+        is None
+    )
     assert clone_calls == []
 
     # Job-shared template_database (allow_postgres_clone=True) clones and returns explicit cleanup.
@@ -7453,13 +8025,19 @@ def test_sequential_runs_on_same_scheduler_do_not_leak_loop_bound_semaphore() ->
     assert asyncio.run(_second_run()) == "passed"
 
 
-
-def test_hosted_scheduler_bounds_live_judge_snapshots_to_judge_max_concurrency() -> None:
+def test_hosted_scheduler_bounds_live_judge_snapshots_to_judge_max_concurrency() -> (
+    None
+):
     """Live scratch clones never exceed judge_max_concurrency while world slots still overlap judging."""
     import threading
 
     async def _run_case(
-        *, worlds: int, scenarios_n: int, judge_max_concurrency: int, call_s: float, judge_s: float
+        *,
+        worlds: int,
+        scenarios_n: int,
+        judge_max_concurrency: int,
+        call_s: float,
+        judge_s: float,
     ) -> tuple[int, int, dict[str, float], dict[str, float], list[str], list[str]]:
         live_lock = threading.Lock()
         live_clones = 0
@@ -7537,12 +8115,21 @@ def test_hosted_scheduler_bounds_live_judge_snapshots_to_judge_max_concurrency()
         result = await scheduler.run(scenarios)
         await pool.close()
         statuses = [r.status for r in result.receipts]
-        return max_live_clones, live_clones, call_starts, judge_ends, judge_order, statuses
+        return (
+            max_live_clones,
+            live_clones,
+            call_starts,
+            judge_ends,
+            judge_order,
+            statuses,
+        )
 
     # Default concurrency=1 with W=2, N=5 and L_judge > L_call:
     # peak clones MUST stay == 1 while a 3rd scenario overlaps the 1st scenario's off-slot judge.
     max1, rem1, starts1, ends1, order1, statuses1 = asyncio.run(
-        _run_case(worlds=2, scenarios_n=5, judge_max_concurrency=1, call_s=0.05, judge_s=0.18)
+        _run_case(
+            worlds=2, scenarios_n=5, judge_max_concurrency=1, call_s=0.05, judge_s=0.18
+        )
     )
     assert max1 == 1
     assert rem1 == 0
@@ -7556,14 +8143,18 @@ def test_hosted_scheduler_bounds_live_judge_snapshots_to_judge_max_concurrency()
 
     # Opt-in concurrency=2 with W=3, N=6: peak clones stay <= 2 and all drop cleanly.
     max2, rem2, _starts2, _ends2, _order2, statuses2 = asyncio.run(
-        _run_case(worlds=3, scenarios_n=6, judge_max_concurrency=2, call_s=0.04, judge_s=0.16)
+        _run_case(
+            worlds=3, scenarios_n=6, judge_max_concurrency=2, call_s=0.04, judge_s=0.16
+        )
     )
     assert 1 <= max2 <= 2
     assert rem2 == 0
     assert statuses2 == ["passed"] * 6
 
 
-def test_hosted_scheduler_cleans_up_orphan_snapshot_on_double_cancel_during_capture() -> None:
+def test_hosted_scheduler_cleans_up_orphan_snapshot_on_double_cancel_during_capture() -> (
+    None
+):
     """Even repeated cancellation while snapshot capture is in flight never leaks a scratch clone."""
     import threading
 
