@@ -4101,6 +4101,52 @@ def _install_root_for(root: Path, run_folder: Path, found: Path) -> tuple[Path, 
     return run_folder, found.relative_to(run_folder).as_posix()
 
 
+def _python_server_run_folder(
+    component: Path, selected: Path, command: Sequence[str]
+) -> Path:
+    """A package-qualified Python module or Uvicorn app uses its proven import root.
+
+    Selecting ``hrdesk`` selects the agent's source, not a different import name:
+    ``hrdesk.app:app`` and ``python -m hrdesk.cli`` still need the containing project
+    on sys.path. Only move when that exact module exists inside the selected package;
+    explicit app-dir and already resolvable targets retain their meaning.
+    """
+    tokens = _unwrap_runner_prefix(command)
+    if not tokens or not (selected / "__init__.py").is_file():
+        return selected
+    if Path(tokens[0]).name == "uvicorn":
+        arguments = tokens[1:]
+        modules = []
+    elif (
+        _INTERPRETER.fullmatch(Path(tokens[0]).name)
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+    ):
+        arguments = tokens[3:]
+        modules = [] if tokens[2] == "uvicorn" else [tokens[2]]
+    else:
+        return selected
+    if any(item.partition("=")[0] in _IMPORT_FOLDER_OPTIONS for item in arguments):
+        return selected
+    if not modules:
+        modules = [
+            target[1]
+            for item in arguments
+            if (target := re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item))
+        ]
+    for name in modules:
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name):
+            continue
+        module = Path(*name.split("."))
+        for suffix in (module.with_suffix(".py"), module / "__init__.py"):
+            if (selected / suffix).exists():
+                return selected
+            app = (component / suffix).resolve()
+            if app.is_relative_to(selected.resolve()) and app.is_file():
+                return component
+    return selected
+
+
 def _runtime_component(
     root: Path, configured_workdir: str, *, python_project: bool = True
 ) -> Path:
@@ -7224,7 +7270,11 @@ def resolve_environment_plan(
                     else _dockerfile_run(component)
                 )
             ),
-            run_folder=run_folder if subfolder and not js_runtime else None,
+            run_folder=(
+                _python_server_run_folder(component, run_folder, runtime_command)
+                if is_http_runtime and subfolder and not js_runtime
+                else run_folder if subfolder and not js_runtime else None
+            ),
             python_version_override=input_policy.python_version_override(),
             python_extras_override=input_policy.python_extras_override(),
             node_lockfile=input_policy.node_lockfile_override(),
@@ -7422,7 +7472,9 @@ def resolve_environment_plan(
             process = _python_component_command(
                 source=root,
                 component=(
-                    run_folder if subfolder else root if is_callback else component
+                    _python_server_run_folder(component, run_folder, runtime_command)
+                    if is_http_runtime and subfolder and not js_runtime
+                    else run_folder if subfolder else root if is_callback else component
                 ),
                 process=process,
             )
@@ -7863,7 +7915,11 @@ def resolve_environment_plan(
             (tool_entrypoints or [])
             if contract_interface_kind == "command"
             and not isinstance(selected, ComposeSelection)
-            else [],
+            else [
+                entry for entry in (tool_entrypoints or [])
+                if entry.get("mode") == "unreachable"
+                and not isinstance(selected, ComposeSelection)
+            ],
         )
     elif (
         voice
@@ -7965,6 +8021,8 @@ def _source_tool_trace_environment(
 ) -> dict[str, str]:
     if runtime.language.lower() not in {"", "python", "py"}:
         return {}
+    from .tool_certification import traced_framework_tool_bindings
+
     declared = []
     for raw in entries:
         entry = ToolEntry.model_validate(raw)
@@ -7976,6 +8034,8 @@ def _source_tool_trace_environment(
                     "callable": entry.callable,
                 }
             )
+        elif entry.mode == "unreachable":
+            declared.extend(traced_framework_tool_bindings(entry, source))
     # Every Python agent's framework spans are read for its tool calls and the agent that made
     # each, so any multi-agent source is observed without changes to it.
     environment = {
@@ -7996,7 +8056,7 @@ def _source_tool_trace_environment(
     return environment
 
 
-_SOURCE_TOOL_TRACE_VERSION = 1
+_SOURCE_TOOL_TRACE_VERSION = 2
 
 # Spans switched on where kit dev had them off; the reader adds a span as a call only to an empty list.
 _SPANS_NEWLY_ON = "ALK_TOOL_SPANS_JOIN"
