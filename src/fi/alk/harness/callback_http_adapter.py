@@ -9,11 +9,14 @@ either a canonical ``agent_callback(agent_input)`` or a generalized ``module:fun
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import importlib
 import inspect
 import json
+import math
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -121,7 +124,10 @@ def _load_callback() -> Any:
     return obj
 
 
-CALLBACK = _load_callback()
+# Set by main(): the callback is loaded after the loop exists, and every coroutine runs
+# on that one loop so loop-bound resources survive between turns.
+CALLBACK: Any = None
+LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def _extract_content_blocks(value: Any) -> str:
@@ -368,17 +374,91 @@ async def _invoke_in_loop(payload: dict[str, Any]) -> Any:
     return result
 
 
+async def _guarded(awaitable: Any) -> Any:
+    # An exit in the callback must not stop the shared loop; answer it as an error.
+    try:
+        return await awaitable
+    except (SystemExit, KeyboardInterrupt) as exc:
+        raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
+
+
+DEFAULT_TURN_TIMEOUT_SECONDS = 900.0
+
+
+def _read_turn_timeout() -> float | None:
+    raw = os.environ.get("ALK_CALLBACK_TURN_TIMEOUT_SECONDS")
+    if raw is None:
+        return DEFAULT_TURN_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        # A typo must not remove the limit: keep the default and say so.
+        print(
+            "callback_turn_timeout_invalid "
+            f"value={raw!r} using={DEFAULT_TURN_TIMEOUT_SECONDS:g}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return DEFAULT_TURN_TIMEOUT_SECONDS
+    if math.isnan(value) or math.isinf(value) or value <= 0:
+        return None
+    return value
+
+
+# Read once: the longest a request thread waits for one callback turn (None = no limit).
+TURN_TIMEOUT_SECONDS: float | None = _read_turn_timeout()
+HEALTH_LOOP_TIMEOUT_SECONDS = 2.0
+
+
+async def _noop() -> None:
+    return None
+
+
+def _loop_responsive() -> bool:
+    if LOOP is None:
+        return True
+    probe = _noop()
+    try:
+        future = asyncio.run_coroutine_threadsafe(probe, LOOP)
+    except RuntimeError:
+        probe.close()
+        return False
+    try:
+        future.result(HEALTH_LOOP_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - any failure means the loop cannot serve turns
+        future.cancel()
+        return False
+    return True
+
+
+def _run_on_loop(coro: Any) -> Any:
+    if LOOP is None:
+        coro.close()
+        raise RuntimeError("the callback event loop is not running")
+    future = asyncio.run_coroutine_threadsafe(coro, LOOP)
+    try:
+        return future.result(TURN_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError:
+        if future.done():
+            # The callback itself raised a timeout; report it as its own error.
+            raise
+        future.cancel()
+        raise RuntimeError(
+            f"the callback did not finish within {TURN_TIMEOUT_SECONDS:g} seconds"
+        ) from None
+
+
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         result = _call_with_introspection(CALLBACK, payload)
     except RuntimeError as exc:
         if "no running event loop" in str(exc).lower():
-            return _json_body(asyncio.run(_invoke_in_loop(payload)))
+            return _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
         raise
     if inspect.isasyncgen(result):
-        result = asyncio.run(_drain_async_gen(result))
+        result = _run_on_loop(_guarded(_drain_async_gen(result)))
     elif inspect.isawaitable(result):
-        result = asyncio.run(result)
+        result = _run_on_loop(_guarded(result))
     elif inspect.isgenerator(result):
         last: Any = None
         for item in result:
@@ -398,7 +478,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if self.path.rstrip("/") == "/health":
-            self._respond(200, {"status": "ok"})
+            if _loop_responsive():
+                self._respond(200, {"status": "ok"})
+            else:
+                self._respond(503, {"status": "loop_unresponsive"})
         else:
             self._respond(404, {"error": "not_found"})
 
@@ -449,8 +532,25 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global CALLBACK, LOOP
     port = int(os.environ.get("PORT", "8080"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    loop = asyncio.new_event_loop()
+    # Set before the callback import so it sees a current loop on the main thread.
+    asyncio.set_event_loop(loop)
+    try:
+        LOOP = loop
+        CALLBACK = _load_callback()
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            loop.run_forever()
+        finally:
+            server.shutdown()
+            listener.join()
+            server.server_close()
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":
