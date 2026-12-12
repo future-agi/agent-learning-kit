@@ -5015,6 +5015,8 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "door_unreached",
         # Set by the gate from the reading's answer: a browser agent needs a browser.
         "environment_needs",
+        # Set by kit-owned observe_request_shape adaptation, never by submit_contract.
+        "content_type",
     }
 
     def named(model: type[BaseModel]) -> list[str]:

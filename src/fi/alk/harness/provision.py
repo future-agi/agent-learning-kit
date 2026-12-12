@@ -2277,10 +2277,13 @@ def provision(
     if compose is None and contract is not None:
         if not packaging.candidates and not (source_root / "Dockerfile").is_file():
             try:
+                from .input_requests import active_input_policy
+
                 generated_runtime = prepare_generated_runtime(
                     source_root,
                     destination,
                     getattr(contract, "runtime", None),
+                    input_policy=active_input_policy(),
                 )
             except GeneratedRuntimeError as exc:
                 dependencies = list(getattr(contract, "dependencies", None) or [])

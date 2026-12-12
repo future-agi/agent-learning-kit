@@ -29,6 +29,14 @@ from packaging.utils import canonicalize_name
 if TYPE_CHECKING:
     from packaging.specifiers import SpecifierSet
 
+from .diagnostics import DiagnosticLocation, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    find_pyproject_line,
+    find_pyproject_optional_dependency_line,
+    portable_candidates,
+)
 from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
 
 GENERATED_DOCKERFILE = ".alk-generated.Dockerfile"
@@ -65,6 +73,14 @@ _NODE_ENTRYPOINTS = ("agent.js", "index.js", "main.js", "server.js")
 
 class GeneratedRuntimeError(ValueError):
     """The repository cannot be packaged without unsafe or ambiguous guessing."""
+
+    def __init__(
+        self,
+        *args: object,
+        reason: FailureReason | None = None,
+    ) -> None:
+        self.reason = reason
+        super().__init__(*args)
 
 
 @dataclass(frozen=True)
@@ -114,10 +130,18 @@ def can_generate_runtime(source: str | Path, runtime: Any | None = None) -> bool
 NODE_LANGUAGES = frozenset({"node", "nodejs", "javascript", "typescript", "js", "ts"})
 
 
-def planned_component(source: str | Path, runtime: Any | None = None) -> tuple[str, Path]:
+def planned_component(
+    source: str | Path,
+    runtime: Any | None = None,
+    *,
+    input_policy: Any | None = None,
+) -> tuple[str, Path]:
     """The language (``python`` or ``node``) and the component folder the plan builds, or one
     admission error. With no language it is inferred from the component's manifests, and a
     repository root that holds none takes the one component nested in it."""
+    from .input_requests import active_input_policy
+
+    input_policy = active_input_policy(input_policy)
     root = Path(source).expanduser().resolve()
     component = _component_root(root, str(getattr(runtime, "workdir", "") or ""))
     language = str(getattr(runtime, "language", "") or "").strip().lower()
@@ -149,10 +173,22 @@ def planned_component(source: str | Path, runtime: Any | None = None) -> tuple[s
     nested = _nested_components(component)
     if len(nested) == 1 and component == root:
         return planned_component(
-            root, _runtime_override(runtime, workdir=nested[0].relative_to(root).as_posix())
+            root,
+            _runtime_override(runtime, workdir=nested[0].relative_to(root).as_posix()),
+            input_policy=input_policy,
         )
     if len(nested) > 1:
-        choices = ", ".join(path.relative_to(root).as_posix() for path in nested[:12])
+        nested_choices = [path.relative_to(root).as_posix() for path in nested[:12]]
+        chosen = (
+            input_policy.entrypoint_choice() if input_policy is not None else None
+        )
+        if chosen and chosen in nested_choices:
+            return planned_component(
+                root,
+                _runtime_override(runtime, workdir=chosen),
+                input_policy=input_policy,
+            )
+        choices = ", ".join(nested_choices)
         raise GeneratedRuntimeError(
             "generated_runtime_component_ambiguous: multiple runnable components found: "
             f"{choices}; set runtime.workdir"
@@ -164,9 +200,15 @@ def planned_component(source: str | Path, runtime: Any | None = None) -> tuple[s
 
 
 def detect_generated_runtime(
-    source: str | Path, runtime: Any | None = None
+    source: str | Path,
+    runtime: Any | None = None,
+    *,
+    input_policy: Any | None = None,
 ) -> GeneratedRuntimePlan:
     """Return an auditable runtime plan, or one actionable admission error."""
+    from .input_requests import active_input_policy
+
+    input_policy = active_input_policy(input_policy)
     if (
         getattr(runtime, "execution", "auto") == "compose"
         or getattr(runtime, "compose_file", "")
@@ -179,12 +221,13 @@ def detect_generated_runtime(
         )
     root = Path(source).expanduser().resolve()
     configured = _component_root(root, str(getattr(runtime, "workdir", "") or ""))
-    language, component = planned_component(root, runtime)
+    language, component = planned_component(root, runtime, input_policy=input_policy)
     if component != configured:
         # The one component nested in the repository: planned with it as the workdir.
         return detect_generated_runtime(
             root,
             _runtime_override(runtime, workdir=component.relative_to(root).as_posix()),
+            input_policy=input_policy,
         )
 
     explicit_command = _explicit_command(runtime)
@@ -192,12 +235,19 @@ def detect_generated_runtime(
     if relative_component == ".":
         relative_component = ""
     if language == "python":
-        version = _python_language_version(
-            component, str(getattr(runtime, "version", "") or "")
+        py_override = (
+            input_policy.python_version_override() if input_policy is not None else None
         )
-        command = explicit_command or _python_command(component)
+        version = _python_language_version(
+            component,
+            str(getattr(runtime, "version", "") or ""),
+            override=py_override,
+        )
+        command = explicit_command or _python_command(
+            component, input_policy=input_policy
+        )
         dependency, strategy, install, extras = _python_install(
-            component, runtime, command
+            component, runtime, command, input_policy=input_policy
         )
         requirements = select_python_requirements(
             component,
@@ -230,8 +280,15 @@ def detect_generated_runtime(
         dockerfile = _python_dockerfile(version, dependency, strategy, install, command)
     else:
         version = _language_version(str(getattr(runtime, "version", "") or ""), "22")
-        dependency, strategy, install, runner = _node_install(component)
-        command = explicit_command or _node_command(component, runner)
+        lockfile_override = (
+            input_policy.node_lockfile_override() if input_policy is not None else None
+        )
+        dependency, strategy, install, runner = _node_install(
+            component, node_lockfile=lockfile_override
+        )
+        command = explicit_command or _node_command(
+            component, runner, input_policy=input_policy
+        )
         install.extend(_node_build_steps(component, runner, command))
         dockerfile = _node_dockerfile(version, dependency, install, command)
         extras = []
@@ -249,7 +306,11 @@ def detect_generated_runtime(
 
 
 def prepare_generated_runtime(
-    source: str | Path, destination: str | Path, runtime: Any | None = None
+    source: str | Path,
+    destination: str | Path,
+    runtime: Any | None = None,
+    *,
+    input_policy: Any | None = None,
 ) -> GeneratedRuntimePlan:
     """Detect the runtime and create its sanitized, session-owned build context."""
     source_root = Path(source).expanduser().resolve()
@@ -263,7 +324,7 @@ def prepare_generated_runtime(
             "generated_runtime_destination_inside_source: session artifacts must be outside "
             "the submitted repository"
         )
-    plan = detect_generated_runtime(source_root, runtime)
+    plan = detect_generated_runtime(source_root, runtime, input_policy=input_policy)
     component = source_root / plan.component if plan.component else source_root
     context = destination_root / "generated-runtime-context"
     if context.exists():
@@ -482,7 +543,11 @@ def _native_python_minor(
 
 
 def _python_language_version(
-    root: Path, configured: str, *, interpreter_selector: bool = False
+    root: Path,
+    configured: str,
+    *,
+    interpreter_selector: bool = False,
+    override: str | None = None,
 ) -> str:
     """Choose an image version or a native interpreter constraint.
 
@@ -493,6 +558,16 @@ def _python_language_version(
     """
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
     from packaging.version import Version
+
+    if override is None:
+        from .input_requests import active_input_policy
+
+        policy = active_input_policy()
+        if policy is not None:
+            override = policy.python_version_override()
+
+    if isinstance(override, str) and override in _NATIVE_PYTHONS:
+        return override
 
     declared = configured.strip()
     document = _pyproject_document(root / "pyproject.toml")
@@ -541,16 +616,30 @@ def _python_language_version(
         pin = pin_path.read_text(encoding="utf-8", errors="replace").strip()
         if re.fullmatch(r"3\.\d+(?:\.\d+)?", pin):
             source_pin = f"; source .python-version: {pin}"
+    evidence: tuple[DiagnosticLocation, ...] = ()
+    pyproject_path = root / "pyproject.toml"
+    if requires and pyproject_path.is_file():
+        line = find_pyproject_line(pyproject_path, "requires-python") or 1
+        evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
     raise GeneratedRuntimeError(
         f"generated_runtime_python_version_unsupported: {declared or requires}"
-        f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})"
+        f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
+        reason=FailureReason(
+            code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+            owner=RepairOwner.SOURCE,
+            evidence=evidence,
+        ),
     )
 
 
 def _python_install(
-    root: Path, runtime: Any | None, command: list[str]
+    root: Path,
+    runtime: Any | None,
+    command: list[str],
+    *,
+    input_policy: Any | None = None,
 ) -> tuple[str, str, list[str], list[str]]:
-    selection = _python_extras(root, runtime, command)
+    selection = _python_extras(root, runtime, command, input_policy=input_policy)
     extras = list(selection.names)
     uv_extras = selection.uv_arguments
     uv_script_project = _uv_script_project(root / "pyproject.toml")
@@ -1487,6 +1576,44 @@ def local_install_extra_claims(
     return tuple(claims)
 
 
+def filter_declared_python_extras(
+    root: Path,
+    requested: list[str] | tuple[str, ...],
+    *,
+    context_excludes: tuple[str, ...] = (),
+) -> list[str]:
+    """Return only extras that are both requested and declared in ``pyproject.toml``."""
+    if not requested:
+        return []
+    declared: set[str] = set()
+    root_doc = _pyproject_document(root / "pyproject.toml")
+    optional = root_doc.get("project", {}).get("optional-dependencies", {})
+    if isinstance(optional, dict):
+        declared.update(canonicalize_name(str(name)) for name in optional)
+    for member in sorted(python_workspace_members(root)):
+        if _context_path_excluded(
+            member.relative_to(root) / "pyproject.toml", context_excludes
+        ):
+            continue
+        member_doc = _pyproject_document(member / "pyproject.toml")
+        member_opt = member_doc.get("project", {}).get("optional-dependencies", {})
+        if isinstance(member_opt, dict):
+            declared.update(canonicalize_name(str(name)) for name in member_opt)
+
+    allowed: list[str] = []
+    seen: set[str] = set()
+    for name in requested:
+        if not isinstance(name, str) or not re.fullmatch(
+            r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*", name
+        ):
+            continue
+        canonical = canonicalize_name(name)
+        if canonical in declared and canonical not in seen:
+            seen.add(canonical)
+            allowed.append(name)
+    return allowed
+
+
 def validate_local_install_extras(
     root: Path,
     install: str,
@@ -1494,7 +1621,24 @@ def validate_local_install_extras(
     *,
     original_claims: tuple[tuple[Path, str], ...] = (),
     context_excludes: tuple[str, ...] = (),
+    input_policy: Any | None = None,
 ) -> None:
+    from .input_requests import active_input_policy
+
+    input_policy = active_input_policy(input_policy)
+    if input_policy is not None:
+        override_extras = input_policy.python_extras_override()
+        if override_extras:
+            extras = list(
+                dict.fromkeys(
+                    [
+                        *extras,
+                        *filter_declared_python_extras(
+                            root, override_extras, context_excludes=context_excludes
+                        ),
+                    ]
+                )
+            )
     selected = {canonicalize_name(name) for name in extras}
     for owner, name in (
         *original_claims,
@@ -1506,16 +1650,47 @@ def validate_local_install_extras(
             root, [name], required_owner=owner, context_excludes=context_excludes
         )
         if name not in selected:
+            pyproject_path = owner / "pyproject.toml"
+            rel_pyproject = (
+                owner.relative_to(root.resolve()) / "pyproject.toml"
+            ).as_posix()
+            extra_line = (
+                find_pyproject_optional_dependency_line(pyproject_path, name)
+                or find_pyproject_line(pyproject_path, "optional-dependencies")
+                or 1
+            )
             raise GeneratedRuntimeError(
-                f"generated_runtime_extra_omitted: {owner.relative_to(root.resolve()) / 'pyproject.toml'} requires {name} in runtime.extras"
+                f"generated_runtime_extra_omitted: {owner.relative_to(root.resolve()) / 'pyproject.toml'} requires {name} in runtime.extras",
+                reason=FailureReason(
+                    code=ReasonCode.GENERATED_RUNTIME_EXTRA_OMITTED,
+                    owner=RepairOwner.SOURCE,
+                    candidates=portable_candidates((name,)),
+                    evidence=(
+                        DiagnosticLocation(source_path=rel_pyproject, line=extra_line),
+                    ),
+                ),
             )
 
 
 def _python_extras(
-    root: Path, runtime: Any | None, command: list[str]
+    root: Path,
+    runtime: Any | None,
+    command: list[str],
+    *,
+    input_policy: Any | None = None,
 ) -> PythonExtraSelection:
+    from .input_requests import active_input_policy
+
+    input_policy = active_input_policy(input_policy)
     exclusions = _context_excludes(root, runtime, "pyproject.toml", command)
     requested = [str(item) for item in (getattr(runtime, "extras", None) or [])]
+    if input_policy is not None:
+        override_extras = input_policy.python_extras_override()
+        if override_extras:
+            allowed = filter_declared_python_extras(
+                root, override_extras, context_excludes=exclusions
+            )
+            requested = list(dict.fromkeys([*requested, *allowed]))
     if requested:
         return select_python_extras(root, requested, context_excludes=exclusions)
     document = _pyproject_document(root / "pyproject.toml")
@@ -1536,14 +1711,27 @@ def _python_extras(
     )
 
 
-def _python_command(root: Path) -> list[str]:
+def _python_command(
+    root: Path, *, input_policy: Any | None = None
+) -> list[str]:
+    from .input_requests import active_input_policy
+
+    input_policy = active_input_policy(input_policy)
+    chosen = input_policy.entrypoint_choice() if input_policy is not None else None
     scripts = _pyproject_scripts(root / "pyproject.toml")
     if len(scripts) == 1:
         return [scripts[0]]
     if len(scripts) > 1:
+        if chosen and chosen in scripts:
+            return [chosen]
         raise GeneratedRuntimeError(
             "generated_runtime_entrypoint_ambiguous: multiple pyproject scripts exist: "
-            + ", ".join(scripts)
+            + ", ".join(scripts),
+            reason=FailureReason(
+                code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                owner=RepairOwner.SOURCE,
+                candidates=portable_candidates(scripts),
+            ),
         )
     candidates = [name for name in _PYTHON_ENTRYPOINTS if root.joinpath(name).is_file()]
     runnable = [
@@ -1556,13 +1744,23 @@ def _python_command(root: Path) -> list[str]:
     ]
     choices = runnable or candidates
     if len(choices) != 1:
-        detail = ", ".join(choices) if choices else "none"
-        raise GeneratedRuntimeError(
-            "generated_runtime_entrypoint_ambiguous: expected exactly one runnable Python "
-            f"entrypoint, found {detail}; set runtime.command"
-        )
-    command = ["python", choices[0]]
-    content = root.joinpath(choices[0]).read_text(encoding="utf-8", errors="replace")
+        if chosen and chosen in choices:
+            selected = chosen
+        else:
+            detail = ", ".join(choices) if choices else "none"
+            raise GeneratedRuntimeError(
+                "generated_runtime_entrypoint_ambiguous: expected exactly one runnable Python "
+                f"entrypoint, found {detail}; set runtime.command",
+                reason=FailureReason(
+                    code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                    owner=RepairOwner.SOURCE,
+                    candidates=portable_candidates(choices),
+                ),
+            )
+    else:
+        selected = choices[0]
+    command = ["python", selected]
+    content = root.joinpath(selected).read_text(encoding="utf-8", errors="replace")
     if "cli.run_app" in content:
         command.append("start")
     return command
@@ -1581,7 +1779,15 @@ def _pyproject_scripts(path: Path) -> list[str]:
     return sorted(str(name) for name in scripts) if isinstance(scripts, dict) else []
 
 
-def _node_install(root: Path) -> tuple[str, str, list[str], str]:
+def _node_install(
+    root: Path, *, node_lockfile: str | None = None
+) -> tuple[str, str, list[str], str]:
+    if node_lockfile is None:
+        from .input_requests import active_input_policy
+
+        policy = active_input_policy()
+        if policy is not None:
+            node_lockfile = policy.node_lockfile_override()
     if root.joinpath("pnpm-lock.yaml").is_file():
         return (
             "pnpm-lock.yaml",
@@ -1590,6 +1796,15 @@ def _node_install(root: Path) -> tuple[str, str, list[str], str]:
             "pnpm",
         )
     if root.joinpath("package-lock.json").is_file():
+        if node_lockfile == "ignore_and_resolve":
+            from .bundle_author_v2 import _NPM_INSTALL_UNLOCKED
+
+            return (
+                "package.json",
+                "npm-install-unlocked",
+                ["RUN " + shlex.join(_NPM_INSTALL_UNLOCKED)],
+                "npm",
+            )
         return "package-lock.json", "npm-ci", ["RUN npm ci"], "npm"
     if root.joinpath("yarn.lock").is_file():
         return (
@@ -1601,7 +1816,12 @@ def _node_install(root: Path) -> tuple[str, str, list[str], str]:
     return "package.json", "npm-install-unlocked", ["RUN npm install"], "npm"
 
 
-def _node_command(root: Path, runner: str) -> list[str]:
+def _node_command(
+    root: Path, runner: str, *, input_policy: Any | None = None
+) -> list[str]:
+    from .input_requests import active_input_policy
+
+    input_policy = active_input_policy(input_policy)
     try:
         package = json.loads(root.joinpath("package.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1614,10 +1834,18 @@ def _node_command(root: Path, runner: str) -> list[str]:
         return ["node", main]
     candidates = [name for name in _NODE_ENTRYPOINTS if root.joinpath(name).is_file()]
     if len(candidates) != 1:
+        chosen = input_policy.entrypoint_choice() if input_policy is not None else None
+        if chosen and chosen in candidates:
+            return ["node", chosen]
         detail = ", ".join(candidates) if candidates else "none"
         raise GeneratedRuntimeError(
             "generated_runtime_entrypoint_ambiguous: package.json needs a start script or "
-            f"one existing main file, found {detail}; set runtime.command"
+            f"one existing main file, found {detail}; set runtime.command",
+            reason=FailureReason(
+                code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                owner=RepairOwner.SOURCE,
+                candidates=portable_candidates(candidates),
+            ),
         )
     return ["node", candidates[0]]
 
