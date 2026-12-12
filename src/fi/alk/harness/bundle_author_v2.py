@@ -40,11 +40,13 @@ from .actors import (
 from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
+from .source_model import LogicalType
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
     safe_schema_name,
 )
+from .source_schema.postgres import _logical_scalar
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -9619,16 +9621,19 @@ def _sql_code(text: str) -> str:
 
 
 def _column_kind(definition: str) -> str | None:
-    """What a column definition declares, as the gates read it: ``boolean``, ``text[]`` (any
-    array), ``jsonb`` or ``json``. Read off the type alone, never its default or constraints,
-    so ``jsonb DEFAULT '[]'`` is JSON and ``jsonb[]`` an array."""
+    """What a column definition declares, as the gates read it: ``boolean``, an array
+    with its element type such as ``int[]`` or ``uuid[]`` (``text[]`` when it names
+    none), ``jsonb`` or ``json``. Read off the type alone, never its default or
+    constraints, so ``jsonb DEFAULT '[]'`` is JSON and ``jsonb[]`` and ``boolean[]`` are
+    arrays."""
     kind = (
         _COLUMN_TYPE_END.split(" " + definition.strip(), maxsplit=1)[0].strip().upper()
     )
+    if "[" in kind or kind.startswith("ARRAY") or kind.endswith(" ARRAY"):
+        element = re.split(r"\[|\bARRAY\b", kind, maxsplit=1)[0]
+        return " ".join(element.lower().split() or ["text"]) + "[]"
     if kind.startswith("BOOL"):
         return "boolean"
-    if "[" in kind or kind.startswith("ARRAY") or kind.endswith(" ARRAY"):
-        return "text[]"
     if kind.startswith("JSONB"):
         return "jsonb"
     if kind.startswith("JSON"):
@@ -9725,3 +9730,57 @@ def declared_json_columns(
         # A missing or unreadable schema is reported where the bundle is compiled.
         return set()
     return {key for key, kind in declared.items() if kind in ("json", "jsonb")}
+
+
+# PostgreSQL's catalogue names for the types a schema may spell another way.
+_CATALOGUE_TYPE_NAMES = {
+    "smallint": "int2",
+    "int": "int4",
+    "integer": "int4",
+    "bigint": "int8",
+    "real": "float4",
+    "float": "float8",
+    "double precision": "float8",
+    "boolean": "bool",
+    "character varying": "varchar",
+    "character": "bpchar",
+    "timestamp without time zone": "timestamp",
+    "timestamp with time zone": "timestamptz",
+}
+
+
+def _array_element(kind: str) -> LogicalType:
+    """The element type of an array ``kind`` such as ``int[]``, as ``inspect_postgres``
+    reads it off the running database: a type it has no scalar for, such as an enum, is
+    text."""
+    element = re.sub(r"\([^)]*\)", "", kind.removesuffix("[]"))
+    element = " ".join(element.strip('" ').split())
+    return (
+        _logical_scalar(_CATALOGUE_TYPE_NAMES.get(element, element))
+        or LogicalType.STRING
+    )
+
+
+def declared_array_columns(
+    source: Path | str | None, *, contract: dict[str, Any] | None = None
+) -> dict[tuple[str, str], LogicalType]:
+    """The ``(table, column)`` pairs the agent's own schema declares as arrays, each
+    with its element type, read as `declared_json_columns` reads JSON columns.
+
+    The seed import converts an array cell by its element type, so a Postgres literal
+    such as ``{1,2}`` is a list of text in a ``text[]`` column and refused in an
+    ``int[]`` one. Empty when the source exposes no schema this can read.
+    """
+    if not source:
+        return {}
+    try:
+        artifacts = _source_schema_artifacts(Path(source), contract=contract)
+        declared = _schema_column_types([artifact.sql for artifact in artifacts])
+    except (OSError, ValueError, BundleAuthorError):
+        # A missing or unreadable schema is reported where the bundle is compiled.
+        return {}
+    return {
+        key: _array_element(kind)
+        for key, kind in declared.items()
+        if kind.endswith("[]")
+    }

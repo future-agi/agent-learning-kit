@@ -514,6 +514,19 @@ async def _build(args: argparse.Namespace) -> int:
     if not world_saved(destination):
         print("\nNo world was saved.", file=sys.stderr)
         return 1
+    from .world.tools import unseeded_database
+
+    # save_world refuses an empty world for the agent's database. A world saved empty
+    # before that refusal, or resumed from one, is still on disk, so the stage fails.
+    if not (external_runtime or native_runtime) and (
+        unseeded := unseeded_database(contract, destination)
+    ):
+        print(
+            f"\nThe saved world holds no baseline for the agent's {unseeded} "
+            "database, and the contract names no loader of the agent's own for it.",
+            file=sys.stderr,
+        )
+        return 1
     if native_runtime:
         if deferred_runtime:
             print(f"\nworld: {destination}")

@@ -11250,6 +11250,56 @@ def test_deferred_filesystem_authoring_keeps_an_empty_world(tmp_path):
     assert "native tool results" in guidance
 
 
+@pytest.mark.parametrize(
+    "loaded_by, code", [("", 1), ("setup", 0), ("tickets.seed:load_tickets", 0)]
+)
+def test_a_saved_world_with_no_baseline_for_the_agents_database_fails_the_stage(
+    tmp_path, monkeypatch, capsys, loaded_by, code
+):
+    """A world saved empty before save_world refused one, or resumed from one, is still
+    on disk when the stage ends. For an agent that keeps its records in a database the
+    stage fails on it, unless the contract names the agent's own loader for it: its
+    setup, or a module and callable."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness import cli
+    from fi.alk.harness.world.snapshot import save
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract(
+        agent="service-desk",
+        tools=[],
+        real_use_cases=["Open a ticket for a caller"],
+        data_store={"kind": "postgres", "loaded_by": loaded_by},
+    )
+    (tmp_path / "contract.json").write_text(contract.model_dump_json())
+    _server, world = world_tools(contract, tmp_path, deferred_runtime=True)
+    save(world, tmp_path)
+    world.close()
+
+    async def converse(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        cli, "build_stage", lambda *_a, **_k: (SimpleNamespace(spent_usd=0), None)
+    )
+    monkeypatch.setattr(cli, "_converse", converse)
+    monkeypatch.setattr(cli, "chosen_model", lambda: "a-model")
+    args = SimpleNamespace(
+        out=str(tmp_path),
+        path="",
+        name="service-desk",
+        external_runtime=False,
+        skip_source_provision=True,
+        interactive=False,
+    )
+
+    assert asyncio.run(cli._build(args)) == code
+    said = capsys.readouterr().err
+    assert ("no baseline for the agent's postgres database" in said) == bool(code)
+
+
 def test_prove_hands_a_reference_check_the_solution_and_it_fails_when_nothing_is_done(
     tmp_path,
 ):

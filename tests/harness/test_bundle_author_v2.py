@@ -12754,6 +12754,45 @@ def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(tmp_p
     assert declared_json_columns(repo, contract=contract) == {("user", "prefs")}
 
 
+def test_declared_array_columns_keep_each_arrays_element_type(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _schema_column_types,
+        declared_array_columns,
+    )
+    from fi.alk.harness.source_model import LogicalType
+
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "schema.sql").write_text(
+        "CREATE TABLE tickets (\n"
+        "  id UUID PRIMARY KEY,\n"
+        "  scores INT[] NOT NULL DEFAULT '{}',\n"
+        "  watchers uuid[],\n"
+        "  tags VARCHAR(40)[],\n"
+        "  weights DOUBLE PRECISION ARRAY,\n"
+        "  flags BOOLEAN[],\n"
+        "  notes JSONB\n"
+        ");\n",
+        encoding="utf-8",
+    )
+    sql = (tmp_path / "db" / "schema.sql").read_text(encoding="utf-8")
+
+    assert _schema_column_types([sql]) == {
+        ("tickets", "scores"): "int[]",
+        ("tickets", "watchers"): "uuid[]",
+        ("tickets", "tags"): "varchar(40)[]",
+        ("tickets", "weights"): "double precision[]",
+        ("tickets", "flags"): "boolean[]",
+        ("tickets", "notes"): "jsonb",
+    }
+    assert declared_array_columns(tmp_path) == {
+        ("tickets", "scores"): LogicalType.INTEGER,
+        ("tickets", "watchers"): LogicalType.UUID,
+        ("tickets", "tags"): LogicalType.STRING,
+        ("tickets", "weights"): LogicalType.NUMBER,
+        ("tickets", "flags"): LogicalType.BOOLEAN,
+    }
+
+
 @pytest.mark.parametrize(
     ("manifest", "lock_name", "lock_body", "expected_install"),
     [
