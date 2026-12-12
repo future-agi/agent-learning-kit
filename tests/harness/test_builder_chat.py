@@ -7981,3 +7981,55 @@ def test_land_on_turn_complete_failed_turn_still_stops_runtime_and_resets_flag(
     assert completed[0]["payload"]["command_message_id"] == "m-variations-fail"
     assert completed[0]["payload"]["outcome"] == "failed"
 
+
+
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+def test_failed_turn_replays_the_actual_error_detail(tmp_path, monkeypatch, ending):
+    async def act(stage):
+        if ending == "raised":
+            raise RuntimeError("Provider quota exceeded")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "Provider quota exceeded"})
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act, redeliver=True
+    )
+    endings = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(endings) == 2 and endings[0] == endings[1]
+    assert "quota exceeded" in endings[0]["message"]
+    assert endings[0]["error"]
+
+
+def test_failed_adaptation_ends_before_automatic_continuation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from fi.alk.harness.adaptation.workbench import RESULT, Workbench
+
+    async def act(stage):
+        return None
+
+    runtime, _client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+    bench = Workbench.__new__(Workbench)
+    bench.output = runtime.workspace
+    bench.done = False
+    bench.releases = []
+    bench.finished_marker = None
+    bench.proof = None
+    bench.conflicts = []
+    runtime.workbench = bench
+    monkeypatch.setattr(runtime, "_adapting", lambda: True)
+    runtime._turn_acknowledged_through = 4
+    asyncio.run(runtime._fail_turn({}, "m-failed", "a-failed", "inv-failed",
+                                   "Provider quota exceeded", "stage_failed"))
+    assert bench.done
+    result = json.loads((runtime.workspace / RESULT).read_text())
+    assert result["failure"]["code"] == "model_call_failed"
+    assert "quota exceeded" in result["failure"]["message"]
+    runtime._retry_at = 0
+    runtime._what_exists = Mock(side_effect=AssertionError("must not re-check after failure"))
+    assert asyncio.run(runtime._carry_on()) is False
+    # Reopening the failed workbench restores its terminal state.
+    bench.done = False
+    bench._restore()
+    assert bench.done

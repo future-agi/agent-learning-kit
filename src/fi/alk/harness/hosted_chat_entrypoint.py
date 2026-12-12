@@ -2769,6 +2769,27 @@ class HostedChatRuntime:
         if turns keep failing or three turns make no progress."""
         if self._build_is_over():
             return False
+        if self._adapting():
+            if self.workbench is not None and (
+                self.workbench.done or getattr(self.workbench, "recovery", None) is not None
+            ):
+                return False
+            # A resumed process has not opened a stage/workbench yet. Consult the
+            # persisted result and blocker before purchasing an automatic turn.
+            from .adaptation.hosted import ADAPTATION_DIRECTORY
+            from .adaptation.workbench import RESULT, STATE
+
+            output = self.workspace / ADAPTATION_DIRECTORY
+            if (output / RESULT).is_file():
+                return False
+            try:
+                state = json.loads((output / STATE).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {}
+            except (OSError, ValueError):
+                return False  # Unreadable recovery state cannot authorize a paid retry.
+            if not isinstance(state, dict) or state.get("recovery") is not None:
+                return False
         if (
             not (self._control_only() or self._designing())
             or self._side_chat()
@@ -3179,10 +3200,10 @@ class HostedChatRuntime:
 
         return {"usage": usage_delta(self._turn_spent, spend.snapshot())}
 
-    def _end_turn(self, message_id: str, outcome: str) -> dict[str, Any]:
+    def _end_turn(self, message_id: str, outcome: str, **detail: Any) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
         delivery fails, the restart replays this same ending."""
-        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage()}
+        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage(), **detail}
         endings = self._read_turn_endings()
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
@@ -3524,7 +3545,7 @@ class HostedChatRuntime:
                 message_id,
                 assistant_message_id,
                 invocation_id,
-                f"I couldn't complete that turn: {type(exc).__name__}.",
+                f"I couldn't complete that turn: {type(exc).__name__}: {_redact(str(exc))[:400]}",
                 type(exc).__name__,
                 progressed=(
                     progress_before is not None
@@ -3709,6 +3730,12 @@ class HostedChatRuntime:
         else:
             self._failed_turns += 1
             self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
+        # A failed adaptation must not buy another model turn or proof silently.
+        # Keep the terminal result before checkpointing so reopening cannot retry it.
+        if self._adapting() and self.workbench is not None and not self.workbench.done:
+            from .adaptation.errors import turn_failure_code
+
+            self.workbench.fail(turn_failure_code(error, text), text)
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
@@ -3716,7 +3743,7 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload={"text": text, "error": error},
         )
-        ending = self._end_turn(message_id, "failed")
+        ending = self._end_turn(message_id, "failed", error=error, message=text)
         self._journal_unsuccessful(journal, message_id)
         await self._checkpoint()
         await self.client.emit(
