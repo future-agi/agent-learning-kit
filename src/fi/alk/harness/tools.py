@@ -48,6 +48,7 @@ from .backends import tool, tool_server
 from .backends.files import secret_text
 from .source_discovery import parse_schema_from_entries
 
+from ..providers.agent import _redact
 from .contract import (
     conversational_flag,
     field_value,
@@ -398,6 +399,7 @@ def _checked_contract(
     # Only the save records lines it couldn't confirm, or that it copied the prompt whole.
     contract.unconfirmed_prompt_from = []
     contract.system_prompt_copied = False
+    contract.system_prompt_is_text = False
     _clear_copied_text(contract)
 
     problems = validate_contract(contract)
@@ -654,6 +656,7 @@ def _checked_against_source(
                             contract.system_prompt_excerpt = quote
                             contract.system_prompt_from = []
                             contract.system_prompt_copied = False
+                            contract.system_prompt_is_text = False
                             set_aside.append(
                                 f"system_prompt_from: the lines named ({named}) are left out and "
                                 "the quote is kept, since they don't hold it"
@@ -664,6 +667,7 @@ def _checked_against_source(
                             contract.system_prompt_excerpt = ""
                             contract.system_prompt_from = []
                             contract.system_prompt_copied = False
+                            contract.system_prompt_is_text = False
                             set_aside.append(
                                 f"system_prompt_from: the lines named ({named}) are recorded as "
                                 "unconfirmed and no prompt is saved, since they don't hold the "
@@ -682,6 +686,7 @@ def _checked_against_source(
                     # The lines hold the quote: the prompt is kept as the text they hold, and so
                     # is each part that keeps its own copy.
                     contract.system_prompt_excerpt = as_text[0]
+                    contract.system_prompt_is_text = True
                     for where, text in zip(contract.system_prompt_from, part_texts):
                         if where.text:
                             where.text = text
@@ -1416,8 +1421,15 @@ def _copy_prompt(
         if keep_parts:
             for where, excerpt in zip(contract.system_prompt_from, parts):
                 where.text = excerpt
-        # All parts or none: a prompt partly text and partly code would be neither.
-        if as_text is not None and texts and all(text is not None for text in texts):
+        # All parts or none: a prompt partly text and partly code would be neither. And none when
+        # the cleaner would change a part as written (a value masked beside its name): the lines
+        # are then kept as written, which the save masks as it does any lines, never as bare text.
+        if (
+            as_text is not None
+            and texts
+            and all(text is not None for text in texts)
+            and _redact(list(parts)) == list(parts)
+        ):
             plain = [text for text in texts if text is not None]
             as_text.append("\n\n".join(plain))
             if part_texts is not None:
