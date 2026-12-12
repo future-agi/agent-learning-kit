@@ -4080,6 +4080,13 @@ def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
     return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
 
 
+_NO_ERROR_GIVEN = "no error given"
+
+
+def _has_real_error(call: Call) -> bool:
+    return bool(call.error and call.error != _NO_ERROR_GIVEN)
+
+
 def _stays_on(
     kept: Call,
     told: dict[str, Any] | None,
@@ -4105,11 +4112,11 @@ def _stays_on(
         )
     )
     answer = (
-        not (other.result not in (None, "") if other.ok else other.error)
+        not (other.result not in (None, "") if other.ok else _has_real_error(other))
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
         or _is_its_text(kept, other)
-        or (not kept.ok and (kept.error or other.ok) and no_more)
+        or (not kept.ok and (_has_real_error(kept) or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
     return bool(arguments and answer and outcome)
@@ -4422,12 +4429,22 @@ def _read_file_tool_calls(
             arguments = _unwrapped_arguments(arguments)
         # Text read as JSON just now may hold what its own text did not.
         arguments, result = _storable(arguments), _storable(result)
+        raw_error = _storable(failed)
+        if not raw_error and is_error:
+            output_text = str(output).strip() if output is not None else ""
+            span_error = str(
+                record.get("error")
+                or record.get("status_description")
+                or record.get("exception_message")
+                or ""
+            ).strip()
+            raw_error = output_text or span_error or _NO_ERROR_GIVEN
         call = Call(
             name=name,
             arguments=arguments,
             result=result,
             ok=not is_error,
-            error=_storable(failed) or (str(output) if is_error and output is not None else None),
+            error=raw_error,
             **tool_call_attribution(record),
             runtime_ids=runtime_ids(record),
             handoff=record.get("kind") == "handoff",

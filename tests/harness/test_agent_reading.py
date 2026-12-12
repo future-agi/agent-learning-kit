@@ -368,7 +368,10 @@ def test_a_reading_leaves_the_contract_the_document_and_the_cost(tmp_path, model
     ).model_dump(mode="json")
     framework = detect_framework(source / SUPPORT, repo_root=source, package_dir=None)
     assert agent == build_authored_agent(
-        contract, subfolder=SUPPORT, framework=framework
+        contract,
+        subfolder=SUPPORT,
+        framework=framework,
+        tool_binding={"tools": [{"name": "add", "binding": "no_entrypoint"}]},
     )
     _assert_cost(output, 0.25, True)
 
@@ -498,6 +501,7 @@ def test_an_agent_the_kits_python_reads_whole_gets_the_document_it_got_before(
         (output / "contract.json").read_text(encoding="utf-8"),
         subfolder=None,
         framework=framework,
+        source=tmp_path / "source",
     )
     assert written == json.dumps(
         before, ensure_ascii=False, separators=(",", ":")
@@ -974,6 +978,7 @@ def test_the_contract_checked_is_the_contract_used(tmp_path, model, monkeypatch)
         framework=detect_framework(
             source / SUPPORT, repo_root=source, package_dir=None
         ),
+        tool_binding={"tools": [{"name": "add", "binding": "no_entrypoint"}]},
     )
     assert detect_framework(
         source / "agents/graph", repo_root=source, package_dir=None
@@ -3399,3 +3404,55 @@ def test_a_phone_or_livekit_agent_is_read_from_its_config(
         "reading_inputs"
     ]
     assert record["source"]["profile_sha256"] == _sha(profile)
+
+
+def test_a_reading_of_a_js_factory_folder_flags_tools_in_agent_json(tmp_path, model):
+    source = _repo(tmp_path)
+    (source / "src").mkdir(parents=True, exist_ok=True)
+    (source / "src" / "tools.ts").write_text(
+        """import { defineTool } from "@futureagi/omega";
+
+export function createTools(backend: unknown, state: unknown) {
+  return [
+    defineTool({ name: "verify_requester", description: "Verify requester" }),
+  ];
+}
+""",
+        encoding="utf-8",
+    )
+    model(
+        _writes(
+            {
+                "agent": "hr-payroll-desk",
+                "modality": "chat",
+                "real_use_cases": ["check leave balance"],
+                "runtime": {"language": "node", "command": ["node", "dist/index.js"]},
+                "tools": [{"name": "verify_requester", "args": ["employee_id"]}],
+                "tool_entrypoints": [
+                    {
+                        "tool": "verify_requester",
+                        "mode": "unreachable",
+                        "module": "src/tools.ts",
+                        "callable": "createTools",
+                    }
+                ],
+            }
+        )
+    )
+
+    assert _run(tmp_path) == 0
+
+    document = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
+    assert document["agent"]["extension"]["tool_binding"] == {
+        "tools": [
+            {
+                "name": "verify_requester",
+                "binding": "factory_created",
+                "path": "src/tools.ts",
+                "line": 3,
+            }
+        ]
+    }
+    Agent.model_validate(document["agent"])

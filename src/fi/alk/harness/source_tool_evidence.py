@@ -792,17 +792,524 @@ def _script_candidates(base: Path, relative: Path) -> list[Path]:
     return candidates
 
 
-def _declares_top_level_js_callable(stripped: str, name: str) -> bool:
+def _find_top_level_js_callable(
+    stripped: str, name: str
+) -> tuple[str, re.Match[str]] | None:
+    """Locate a column-0 JS/TS declaration for ``name``, preferring concrete declarations over re-exports."""
+    if not _JS_IDENT.fullmatch(name):
+        return None
     escaped = re.escape(name)
-    patterns = (
-        rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function(?:[ \t]*\*)?[ \t]+{escaped}\b",
-        rf"^(?:export[ \t]+)?(?:const|let|var)[ \t]+{escaped}(?:[ \t]*:[^=\n]+)?[ \t]*=",
-        rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:abstract[ \t]+)?class[ \t]+{escaped}\b",
-        rf"^export[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
-        rf"^(?:module\.)?exports\.{escaped}[ \t]*=",
-        rf"^module\.exports[ \t]*=[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+    patterns: tuple[tuple[str, str], ...] = (
+        (
+            "function",
+            rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function(?:[ \t]*\*)?[ \t]+{escaped}\b",
+        ),
+        (
+            "var",
+            rf"^(?:export[ \t]+)?(?:const|let|var)[ \t]+{escaped}(?:[ \t]*:[^=\n]+)?[ \t]*=",
+        ),
+        (
+            "class",
+            rf"^(?:export[ \t]+(?:default[ \t]+)?)?(?:abstract[ \t]+)?class[ \t]+{escaped}\b",
+        ),
+        ("var", rf"^(?:module\.)?exports\.{escaped}[ \t]*="),
+        (
+            "export",
+            rf"^export[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+        ),
+        (
+            "export",
+            rf"^module\.exports[ \t]*=[ \t]*\{{[^}}]*?(?<![\w$]){escaped}(?![\w$])[^}}]*?\}}",
+        ),
     )
-    return any(re.search(pat, stripped, re.MULTILINE) for pat in patterns)
+    for kind, pat in patterns:
+        match = re.search(pat, stripped, re.MULTILINE)
+        if match is not None:
+            return kind, match
+    return None
+
+
+def _declares_top_level_js_callable(stripped: str, name: str) -> bool:
+    return _find_top_level_js_callable(stripped, name) is not None
+
+
+def _skip_js_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t\n\r":
+        pos += 1
+    return pos
+
+
+def _scan_js_string(text: str, start: int) -> int:
+    quote = text[start]
+    n = len(text)
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "\n":
+            return i
+        if ch == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _scan_js_template(text: str, start: int) -> int:
+    n = len(text)
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            return i + 1
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            end = _scan_js_balanced(text, i + 1, "{", "}")
+            if end is None:
+                return n
+            i = end
+            continue
+        i += 1
+    return n
+
+
+def _scan_js_balanced(
+    text: str, start: int, open_ch: str, close_ch: str
+) -> int | None:
+    """Return index immediately after the matching ``close_ch`` for ``text[start] == open_ch``."""
+    n = len(text)
+    if start >= n or text[start] != open_ch:
+        return None
+    depth = 0
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            if (
+                i > 0
+                and (text[i - 1].isalnum() or text[i - 1] in "_$")
+                and _ident_ending_at(text, i) not in _EXPR_KEYWORDS
+            ):
+                i += 1
+                continue
+            i = _scan_js_string(text, i)
+            continue
+        if ch == "`":
+            i = _scan_js_template(text, i)
+            continue
+        if ch == "/":
+            prev_idx = _prev_non_ws_index(text, i)
+            if (
+                prev_idx < 0
+                or text[prev_idx] in _REGEX_PREDECESSORS
+                or _ident_ending_at(text, prev_idx + 1) in _EXPR_KEYWORDS
+            ):
+                end = _scan_regex_literal(text, i)
+                if end is not None:
+                    i = end
+                    continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _scan_js_function_body(stripped: str, pos: int) -> tuple[int, int] | None:
+    """Given ``pos`` right after ``function name`` (or anonymous ``function``), return ``(start, end)`` of ``{...}``."""
+    n = len(stripped)
+    i = _skip_js_ws(stripped, pos)
+    if i < n and stripped[i] == "<":
+        end = _scan_js_balanced(stripped, i, "<", ">")
+        if end is None:
+            return None
+        i = _skip_js_ws(stripped, end)
+    if i >= n or stripped[i] != "(":
+        return None
+    after_params = _scan_js_balanced(stripped, i, "(", ")")
+    if after_params is None:
+        return None
+    i = _skip_js_ws(stripped, after_params)
+    # Optional TS return type annotation (``: ReturnType``) before the body ``{``.
+    if i < n and stripped[i] == ":":
+        i += 1
+        while i < n:
+            ch = stripped[i]
+            if ch in ("'", '"'):
+                i = _scan_js_string(stripped, i)
+                continue
+            if ch == "`":
+                i = _scan_js_template(stripped, i)
+                continue
+            if ch == "(":
+                end = _scan_js_balanced(stripped, i, "(", ")")
+                if end is None:
+                    return None
+                i = end
+                continue
+            if ch == "[":
+                end = _scan_js_balanced(stripped, i, "[", "]")
+                if end is None:
+                    return None
+                i = end
+                continue
+            if ch == "<":
+                end = _scan_js_balanced(stripped, i, "<", ">")
+                if end is None:
+                    return None
+                i = end
+                continue
+            if ch == "{":
+                block_end = _scan_js_balanced(stripped, i, "{", "}")
+                if block_end is None:
+                    return None
+                # If another ``{`` immediately follows, the first was an object return type.
+                next_i = _skip_js_ws(stripped, block_end)
+                if next_i < n and stripped[next_i] == "{":
+                    i = next_i
+                    break
+                return (i, block_end)
+            if ch == ";":
+                return None
+            i += 1
+    i = _skip_js_ws(stripped, i)
+    if i < n and stripped[i] == "{":
+        body_end = _scan_js_balanced(stripped, i, "{", "}")
+        if body_end is not None:
+            return (i, body_end)
+    return None
+
+
+def _js_callable_body_span(
+    stripped: str, kind: str, match: re.Match[str]
+) -> tuple[str, tuple[int, int] | None]:
+    """Classify a top-level JS declaration and locate its callable body span when it is a callable.
+
+    Returns ``("callable", (start, end))`` for a function/arrow/class whose body could be scoped,
+    ``("value", None)`` for a non-function top-level value (such as ``export const t = defineTool(...)``),
+    or ``("unknown", None)`` when syntax could not be scoped (callers fail safe toward ``bound``).
+    """
+    n = len(stripped)
+    if kind == "function":
+        span = _scan_js_function_body(stripped, match.end())
+        return ("callable", span) if span is not None else ("unknown", None)
+    if kind == "class":
+        i = match.end()
+        while i < n and stripped[i] != "{":
+            if stripped[i] == ";":
+                return ("unknown", None)
+            i += 1
+        if i < n and stripped[i] == "{":
+            end = _scan_js_balanced(stripped, i, "{", "}")
+            if end is not None:
+                return ("callable", (i, end))
+        return ("unknown", None)
+    if kind == "var":
+        i = _skip_js_ws(stripped, match.end())
+        # Function expression: ``const createTools = [async] function[*](...) { ... }``
+        fn_expr = re.match(r"(?:async[ \t]+)?function(?:[ \t]*\*)?(?:[ \t]+[A-Za-z_$][\w$]*)?", stripped[i:])
+        if fn_expr is not None:
+            span = _scan_js_function_body(stripped, i + fn_expr.end())
+            return ("callable", span) if span is not None else ("unknown", None)
+        # Arrow function: ``const createTools = [async] [<T>] (...) [: Ret] => ...``
+        arrow_i = i
+        async_m = re.match(r"async(?=[ \t(<A-Za-z_$])[ \t]*", stripped[arrow_i:])
+        if async_m is not None:
+            arrow_i += async_m.end()
+        if arrow_i < n and stripped[arrow_i] == "<":
+            end = _scan_js_balanced(stripped, arrow_i, "<", ">")
+            if end is not None:
+                arrow_i = _skip_js_ws(stripped, end)
+        is_arrow = False
+        if arrow_i < n and stripped[arrow_i] == "(":
+            after_params = _scan_js_balanced(stripped, arrow_i, "(", ")")
+            if after_params is not None:
+                probe = _skip_js_ws(stripped, after_params)
+                if probe < n and stripped[probe] == ":":
+                    # Scan past optional TS return type to ``=>``.
+                    arrow_pos = stripped.find("=>", probe + 1)
+                    semi_pos = stripped.find(";", probe + 1)
+                    if arrow_pos != -1 and (semi_pos == -1 or arrow_pos < semi_pos):
+                        probe = arrow_pos
+                if stripped.startswith("=>", probe):
+                    is_arrow = True
+                    arrow_i = _skip_js_ws(stripped, probe + 2)
+        else:
+            single_param = re.match(r"[A-Za-z_$][\w$]*[ \t]*=>", stripped[arrow_i:])
+            if single_param is not None:
+                is_arrow = True
+                arrow_i = _skip_js_ws(stripped, arrow_i + single_param.end())
+        if is_arrow:
+            if arrow_i < n and stripped[arrow_i] in "{([":
+                pairs = {"{": "}", "(": ")", "[": "]"}
+                end = _scan_js_balanced(
+                    stripped, arrow_i, stripped[arrow_i], pairs[stripped[arrow_i]]
+                )
+                if end is not None:
+                    return ("callable", (arrow_i, end))
+            return ("unknown", None)
+        # Non-function top-level value (e.g. ``export const verifyRequester = defineTool({...})``).
+        return ("value", None)
+    return ("unknown", None)
+
+
+def _locate_script_file(
+    root: Path, bases: Sequence[Path], module: str
+) -> tuple[Path, Path] | None:
+    relatives = _script_relative_paths(module)
+    if not relatives:
+        return None
+    resolved_root = root.resolve()
+    for base in bases:
+        for relative in relatives:
+            for candidate in _script_candidates(base, relative):
+                if _script_file_in(candidate, resolved_root):
+                    return candidate, candidate.resolve().relative_to(resolved_root)
+    return None
+
+
+def script_module_path(
+    root: Path, bases: Sequence[Path], module: str
+) -> Path | None:
+    """Return the root-relative path of the JS/TS ``module`` under ``bases``, or ``None``."""
+    found = _locate_script_file(root, bases, module)
+    return found[1] if found is not None else None
+
+
+def script_tool_site(
+    root: Path,
+    bases: Sequence[Path],
+    module: str,
+    callable_name: str,
+    tool: str,
+) -> tuple[str, Path, int] | None:
+    """Classify where a JS/TS tool is declared in ``module``.
+
+    Returns ``("module_level" | "inside_callable", relpath, line)`` when the site is
+    statically proven, or ``None`` when the file is missing, the callable isn't top-level,
+    the tool isn't referenced, or syntax cannot be scoped (callers fail safe toward ``bound``).
+    """
+    cname = callable_name.strip()
+    tname = tool.strip()
+    if not _JS_IDENT.fullmatch(cname) or not tname:
+        return None
+    located = _locate_script_file(root, bases, module)
+    if located is None:
+        return None
+    candidate, relpath = located
+    text = read_module(candidate, _LARGEST_TOOL_MODULE)
+    if text is None:
+        return None
+    stripped = _strip_js_comments(text)
+    decl = _find_top_level_js_callable(stripped, cname)
+    if decl is None:
+        return None
+    kind, match = decl
+    line = stripped.count("\n", 0, match.start()) + 1
+    if tname == cname:
+        return ("module_level", relpath, line)
+    tool_decl = _find_top_level_js_callable(stripped, tname)
+    if tool_decl is not None:
+        tool_line = stripped.count("\n", 0, tool_decl[1].start()) + 1
+        return ("module_level", relpath, tool_line)
+    tool_matches = list(
+        re.finditer(rf"(?<![\w$]){re.escape(tname)}(?![\w$])", stripped)
+    )
+    if not tool_matches:
+        return None
+    shape, span = _js_callable_body_span(stripped, kind, match)
+    if shape == "value":
+        return ("module_level", relpath, line)
+    if shape == "callable" and span is not None:
+        body_start, body_end = span
+        if all(
+            body_start <= m.start() and m.end() <= body_end for m in tool_matches
+        ):
+            return ("inside_callable", relpath, line)
+        return None
+    return None
+
+
+def _locate_python_file(
+    root: Path, bases: Sequence[Path], module: str
+) -> tuple[Path, Path] | None:
+    parts = module.strip().split(".")
+    if not module.strip() or not all(part.isidentifier() for part in parts):
+        return None
+    resolved_root = root.resolve()
+    relative = Path(*parts)
+    for base in bases:
+        for candidate in (
+            base / relative.with_suffix(".py"),
+            base / relative / "__init__.py",
+        ):
+            if _file_in(candidate, resolved_root):
+                return candidate, candidate.resolve().relative_to(resolved_root)
+    return None
+
+
+def python_module_parsed_path(
+    root: Path, bases: Sequence[Path], module: str
+) -> Path | None:
+    """Return the root-relative path of Python ``module`` when it exists and parses cleanly."""
+    located = _locate_python_file(root, bases, module)
+    if located is None:
+        return None
+    candidate, relpath = located
+    text = read_module(candidate, _LARGEST_TOOL_MODULE)
+    if text is None or parsed(text) is None:
+        return None
+    return relpath
+
+
+def _iter_module_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield statements executing at module scope (descending into ``if``/``try``/``with`` blocks,
+    never into ``def`` or ``class`` bodies)."""
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith)):
+            yield from _iter_module_scope_stmts(stmt.body)
+            for branch in getattr(stmt, "orelse", ()):
+                yield from _iter_module_scope_stmts((branch,))
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _iter_module_scope_stmts(handler.body)
+            for final in getattr(stmt, "finalbody", ()):
+                yield from _iter_module_scope_stmts((final,))
+
+
+def _stmt_binds_name(stmt: ast.stmt, name: str) -> bool:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return stmt.name == name
+    if isinstance(stmt, ast.Assign):
+        return any(name in _bound_names_in_target(target) for target in stmt.targets)
+    if isinstance(stmt, ast.AnnAssign):
+        return name in _bound_names_in_target(stmt.target)
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return any(
+            (alias.asname or alias.name.split(".")[0]) == name for alias in stmt.names
+        )
+    return False
+
+
+def _python_body_defines_tool(body: Sequence[ast.stmt], tool_name: str) -> bool:
+    """Whether ``body`` defines a nested ``def`` named ``tool_name`` or passes ``name="tool_name"``."""
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == tool_name
+            ):
+                return True
+            if (
+                isinstance(node, ast.keyword)
+                and node.arg == "name"
+                and isinstance(node.value, ast.Constant)
+                and node.value.value == tool_name
+            ):
+                return True
+    return False
+
+
+def _enclosing_function_defining(
+    stmts: Sequence[ast.stmt], names: set[str]
+) -> int | None:
+    """Return the line of an enclosing ``def``/``async def`` whose body nests a definition of any name in ``names``."""
+    for stmt in _iter_module_scope_stmts(stmts):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(_python_body_defines_tool(stmt.body, target) for target in names):
+                return stmt.lineno
+        elif isinstance(stmt, ast.ClassDef):
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if any(
+                        _python_body_defines_tool(member.body, target)
+                        for target in names
+                    ):
+                        return member.lineno
+    return None
+
+
+def python_tool_site(
+    root: Path,
+    bases: Sequence[Path],
+    module: str,
+    callable_name: str,
+    tool: str,
+) -> tuple[str, Path, int] | None:
+    """Classify where a Python tool is declared in ``module`` without importing it.
+
+    Returns ``("module_level" | "inside_callable", relpath, line)`` when statically proven,
+    or ``None`` when the file is absent, unparseable, or defines neither a top-level nor nested site.
+    """
+    cname = callable_name.strip()
+    tname = tool.strip()
+    if not cname or not tname:
+        return None
+    located = _locate_python_file(root, bases, module)
+    if located is None:
+        return None
+    candidate, relpath = located
+    text = read_module(candidate, _LARGEST_TOOL_MODULE)
+    if text is None:
+        return None
+    tree = parsed(text)
+    if tree is None:
+        return None
+
+    if "." in cname:
+        owner, _, attr = cname.partition(".")
+        if not owner.isidentifier() or not attr.isidentifier():
+            return None
+        for stmt in _iter_module_scope_stmts(tree.body):
+            if isinstance(stmt, ast.ClassDef) and stmt.name == owner:
+                for member in stmt.body:
+                    if _stmt_binds_name(member, attr):
+                        return ("module_level", relpath, member.lineno)
+                # Inherited methods live on base classes outside this AST; fail safe toward bound.
+                if stmt.bases:
+                    return ("module_level", relpath, stmt.lineno)
+                return None
+        # Class itself nested inside a function?
+        for stmt in _iter_module_scope_stmts(tree.body):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(
+                    isinstance(node, ast.ClassDef) and node.name == owner
+                    for body_stmt in stmt.body
+                    for node in ast.walk(body_stmt)
+                ):
+                    return ("inside_callable", relpath, stmt.lineno)
+        return None
+
+    if not cname.isidentifier():
+        return None
+
+    top_stmts = list(_iter_module_scope_stmts(tree.body))
+    tool_is_top_level = tname.isidentifier() and any(
+        _stmt_binds_name(stmt, tname) for stmt in top_stmts
+    )
+    for stmt in top_stmts:
+        if not _stmt_binds_name(stmt, cname):
+            continue
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and tname != cname
+            and not tool_is_top_level
+            and _python_body_defines_tool(stmt.body, tname)
+        ):
+            return ("inside_callable", relpath, stmt.lineno)
+        return ("module_level", relpath, stmt.lineno)
+
+    enclosing_line = _enclosing_function_defining(tree.body, {cname, tname})
+    if enclosing_line is not None:
+        return ("inside_callable", relpath, enclosing_line)
+    return None
 
 
 def script_module_defines(

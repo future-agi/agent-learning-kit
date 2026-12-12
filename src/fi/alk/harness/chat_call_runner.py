@@ -963,6 +963,11 @@ def _record_completed_tool_call(
     failed = door_failure(result)
     if failed is not None:
         ok, error, result = False, failed, None
+    if not ok and not error:
+        fallback = response.get("message") or response.get("detail")
+        error = str(fallback).strip() if fallback not in (None, "") else ""
+        if not error:
+            error = "no error given"
     world.calls.append(
         Call(
             name=name,

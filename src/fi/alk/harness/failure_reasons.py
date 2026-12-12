@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .public_material import SECRET_CONTENT_PATTERNS
+from .tool_binding import Binding, ToolBinding
 
 if TYPE_CHECKING:
     from .credentials import CredentialManifest
@@ -34,12 +35,16 @@ else:  # pragma: no cover - Python 3.10 fallback
 
 Bucket = Literal["outside_scope", "user_actionable", "platform_internal"]
 
+# Stays v2 with additive optional top-level ``tools`` entries (D1); older parsers ignore unknown keys.
 FAILURE_CAUSE_SCHEMA_VERSION = 2
 MAX_FAILURE_CAUSE_BYTES = 8192
 MAX_CANDIDATES = 12
 MAX_CANDIDATE_CHARS = 200
 MAX_EVIDENCE = 8
 MAX_EVIDENCE_LINE = 1_000_000
+MAX_TOOLS = 12
+MAX_TOOL_NAME_CHARS = 128
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
 class ReasonCode(_StrEnum):
@@ -60,6 +65,7 @@ class ReasonCode(_StrEnum):
     DEPENDS_ON_TIMEOUT = "depends_on_timeout"
     BUILD_CACHE_UNAVAILABLE = "build_cache_unavailable"
     REPAIR_EXHAUSTED = "repair_exhausted"
+    TOOL_NOT_BOUND = "tool_not_bound"
 
 
 REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
@@ -79,6 +85,7 @@ REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
         ReasonCode.DEPENDS_ON_TIMEOUT: "platform_internal",
         ReasonCode.BUILD_CACHE_UNAVAILABLE: "platform_internal",
         ReasonCode.REPAIR_EXHAUSTED: "platform_internal",
+        ReasonCode.TOOL_NOT_BOUND: "user_actionable",
     }
 )
 
@@ -99,6 +106,7 @@ REASON_OWNERS: Mapping[ReasonCode, RepairOwner] = MappingProxyType(
         ReasonCode.DEPENDS_ON_TIMEOUT: RepairOwner.INFRASTRUCTURE,
         ReasonCode.BUILD_CACHE_UNAVAILABLE: RepairOwner.INFRASTRUCTURE,
         ReasonCode.REPAIR_EXHAUSTED: RepairOwner.AUTHORING,
+        ReasonCode.TOOL_NOT_BOUND: RepairOwner.SOURCE,
     }
 )
 
@@ -366,6 +374,7 @@ class FailureReason:
     owner: RepairOwner
     candidates: tuple[str, ...] = ()
     evidence: tuple[DiagnosticLocation, ...] = ()
+    tools: tuple[ToolBinding, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, ReasonCode):
@@ -386,6 +395,34 @@ class FailureReason:
         for location in self.evidence:
             if not isinstance(location, DiagnosticLocation):
                 raise ValueError("failure_reason_evidence_must_be_diagnostic_location")
+        for item in self.tools:
+            if not isinstance(item, ToolBinding):
+                raise ValueError("failure_reason_tool_must_be_tool_binding")
+            if not isinstance(item.code, Binding):
+                raise ValueError(f"failure_reason_tool_code_invalid: {item.code!r}")
+            if (
+                not isinstance(item.tool, str)
+                or not item.tool
+                or len(item.tool) > MAX_TOOL_NAME_CHARS
+                or _TOOL_NAME_RE.fullmatch(item.tool) is None
+            ):
+                raise ValueError("failure_reason_tool_name_invalid")
+            if item.path is not None and (
+                not isinstance(item.path, str)
+                or not item.path
+                or item.path.startswith(("/", "\\", "~"))
+                or _WINDOWS_DRIVE_RE.match(item.path)
+                or "\\" in item.path
+                or ".." in PurePosixPath(item.path).parts
+                or any(ch in item.path for ch in ("\x00", "\r", "\n"))
+            ):
+                raise ValueError("failure_reason_tool_path_must_be_relative")
+            if item.line is not None and (
+                not isinstance(item.line, int)
+                or isinstance(item.line, bool)
+                or not (1 <= item.line <= MAX_EVIDENCE_LINE)
+            ):
+                raise ValueError("failure_reason_tool_line_invalid")
 
 
 def export_buckets() -> dict[str, str]:
@@ -798,18 +835,62 @@ def build_failure_cause_payload(
             if len(evidence) >= MAX_EVIDENCE:
                 break
 
+        tools_payload: list[dict[str, Any]] = []
+        seen_tools: set[str] = set()
+        for item in getattr(reason, "tools", ()):
+            if not isinstance(item, ToolBinding) or not isinstance(item.code, Binding):
+                continue
+            if (
+                not isinstance(item.tool, str)
+                or not item.tool
+                or len(item.tool) > MAX_TOOL_NAME_CHARS
+                or _TOOL_NAME_RE.fullmatch(item.tool) is None
+                or _contains_secret_noise(item.tool)
+            ):
+                continue
+            if item.tool in seen_tools:
+                continue
+            entry: dict[str, Any] = {
+                "name": item.tool,
+                "binding": item.code.value,
+            }
+            if item.path is not None:
+                if not is_portable_relative_path(
+                    item.path, max_chars=MAX_CANDIDATE_CHARS
+                ):
+                    continue
+                entry["path"] = item.path
+            if item.line is not None:
+                if (
+                    not isinstance(item.line, int)
+                    or isinstance(item.line, bool)
+                    or not (1 <= item.line <= MAX_EVIDENCE_LINE)
+                ):
+                    continue
+                entry["line"] = item.line
+            seen_tools.add(item.tool)
+            tools_payload.append(entry)
+            if len(tools_payload) >= MAX_TOOLS:
+                break
+
         payload["reason"] = {
             "code": reason.code.value,
             "owner": reason.owner.value,
             "candidates": candidates,
         }
         payload["evidence"] = evidence
+        if tools_payload:
+            payload["tools"] = tools_payload
 
     def _encoded_size(body: Mapping[str, Any]) -> int:
         return len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
 
     while _encoded_size(payload) > MAX_FAILURE_CAUSE_BYTES:
-        if payload.get("evidence"):
+        if payload.get("tools"):
+            payload["tools"] = payload["tools"][:-1]
+            if not payload["tools"]:
+                payload.pop("tools", None)
+        elif payload.get("evidence"):
             payload["evidence"] = payload["evidence"][:-1]
         elif isinstance(payload.get("reason"), dict) and payload["reason"].get(
             "candidates"
@@ -818,6 +899,7 @@ def build_failure_cause_payload(
         elif "reason" in payload:
             payload.pop("reason", None)
             payload.pop("evidence", None)
+            payload.pop("tools", None)
         else:
             payload["cause"] = None
             break
@@ -834,6 +916,8 @@ __all__ = [
     "MAX_EVIDENCE",
     "MAX_EVIDENCE_LINE",
     "MAX_FAILURE_CAUSE_BYTES",
+    "MAX_TOOLS",
+    "MAX_TOOL_NAME_CHARS",
     "REASON_BUCKETS",
     "REASON_OWNERS",
     "ReasonCode",

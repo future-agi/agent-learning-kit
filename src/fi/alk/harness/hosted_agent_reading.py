@@ -49,10 +49,19 @@ def _read(source: Path, output: Path, name: str) -> None:
     )
     if status != 0:
         raise RuntimeError(f"understand exited {status}")
-    contract = AgentContract.model_validate_json(
+    validated = AgentContract.model_validate_json(
         (output / "contract.json").read_text(encoding="utf-8")
-    ).model_dump(mode="json")
-    document = {"sdk_version": _sdk_version, "agent": build_authored_agent(contract)}
+    )
+    from .tool_binding import document_part, tool_bindings
+
+    bindings = tool_bindings(validated, source)
+    document = {
+        "sdk_version": _sdk_version,
+        "agent": build_authored_agent(
+            validated.model_dump(mode="json"),
+            tool_binding=document_part(bindings) if bindings else None,
+        ),
+    }
     (output / AGENT_DOCUMENT).write_text(json.dumps(document) + "\n", encoding="utf-8")
 
 

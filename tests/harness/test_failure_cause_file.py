@@ -240,3 +240,117 @@ def test_hosted_authoring_exit78_writes_reason_and_never_leaks_message_or_secret
         "candidates": ["AMAP_API_KEY"],
     }
     assert body["evidence"] == [{"path": "trip_planner/tools.py", "line": 18}]
+
+
+def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped() -> None:
+    from fi.alk.harness.failure_reasons import (
+        MAX_TOOLS,
+        build_failure_cause_payload,
+    )
+    from fi.alk.harness.tool_binding import Binding, ToolBinding
+
+    # Constructor rejects non-relative paths in ToolBinding.
+    with pytest.raises(ValueError, match="failure_reason_tool_path_must_be_relative"):
+        FailureReason(
+            code=ReasonCode.TOOL_NOT_BOUND,
+            owner=RepairOwner.SOURCE,
+            tools=(
+                ToolBinding(
+                    tool="verify_requester",
+                    code=Binding.FACTORY_CREATED,
+                    path="/etc/passwd",
+                    line=1,
+                ),
+            ),
+        )
+
+    # 13 tools are capped to 12 in payload.
+    thirteen = tuple(
+        ToolBinding(
+            tool=f"tool_{i:02d}",
+            code=Binding.FACTORY_CREATED,
+            path="src/tools.ts",
+            line=i + 1,
+        )
+        for i in range(13)
+    )
+    payload = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value,
+        FailureReason(
+            code=ReasonCode.TOOL_NOT_BOUND,
+            owner=RepairOwner.SOURCE,
+            candidates=("src/tools.ts",),
+            evidence=(DiagnosticLocation(source_path="src/tools.ts", line=3),),
+            tools=thirteen,
+        ),
+        kit_version="0.1.0",
+    )
+    assert payload["schema_version"] == 2
+    assert len(payload["tools"]) == MAX_TOOLS
+    assert payload["tools"][0] == {
+        "name": "tool_00",
+        "binding": "factory_created",
+        "path": "src/tools.ts",
+        "line": 1,
+    }
+
+    # Defense-in-depth: bypassed ToolBinding with bad path is dropped.
+    bypassed = object.__new__(FailureReason)
+    object.__setattr__(bypassed, "code", ReasonCode.TOOL_NOT_BOUND)
+    object.__setattr__(bypassed, "owner", RepairOwner.SOURCE)
+    object.__setattr__(bypassed, "candidates", ())
+    object.__setattr__(bypassed, "evidence", ())
+    object.__setattr__(
+        bypassed,
+        "tools",
+        (
+            ToolBinding(
+                tool="bad_tool",
+                code=Binding.FACTORY_CREATED,
+                path="/etc/passwd",
+                line=1,
+            ),
+            ToolBinding(
+                tool="good_tool",
+                code=Binding.NO_ENTRYPOINT,
+            ),
+        ),
+    )
+    cleaned = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value, bypassed, kit_version="0.1.0"
+    )
+    assert cleaned["tools"] == [{"name": "good_tool", "binding": "no_entrypoint"}]
+    assert "/etc/passwd" not in json.dumps(cleaned)
+
+    # Under 8 KiB cap, tools are trimmed before evidence and candidates.
+    huge_candidates = tuple(f"pkg/c_{i:02d}/{'x' * 185}.py" for i in range(12))
+    huge_evidence = tuple(
+        DiagnosticLocation(source_path=f"pkg/e_{i:02d}/{'y' * 185}.py", line=i + 1)
+        for i in range(8)
+    )
+    huge_tools = tuple(
+        ToolBinding(
+            tool=f"t_{i:02d}_{'z' * 120}",
+            code=Binding.FACTORY_CREATED,
+            path=f"pkg/t_{i:02d}/{'w' * 185}.ts",
+            line=i + 1,
+        )
+        for i in range(12)
+    )
+    capped = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value,
+        FailureReason(
+            code=ReasonCode.TOOL_NOT_BOUND,
+            owner=RepairOwner.SOURCE,
+            candidates=huge_candidates,
+            evidence=huge_evidence,
+            tools=huge_tools,
+        ),
+        kit_version="0.1.0",
+    )
+    encoded = json.dumps(capped, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) <= MAX_FAILURE_CAUSE_BYTES
+    # Evidence and candidates survive while tools are trimmed first.
+    assert len(capped["evidence"]) == len(huge_evidence)
+    assert len(capped["reason"]["candidates"]) == len(huge_candidates)
+    assert len(capped.get("tools", [])) < len(huge_tools)

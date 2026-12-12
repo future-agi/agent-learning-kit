@@ -1990,3 +1990,56 @@ def test_the_agents_own_account_of_the_proxys_failure_answer_is_a_failed_call_of
     assert (answered.ok, answered.result) == (True, {"status": "pending"})
     # The code kept tells the customer's tools server failing from our world failing, as on the file-traced path.
     assert (ours.ok, ours.error) == (False, WORLD_FAILED)
+
+
+def test_failed_tool_calls_never_record_empty_error(tmp_path) -> None:
+    world = _World()
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-1"},
+        response={"success": False},
+    )
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-2"},
+        response={"success": False, "message": "employee record missing"},
+    )
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-3"},
+        response={"ok": False, "detail": "state not seeded"},
+    )
+
+    bare, with_msg, with_detail = world.calls
+    assert (bare.ok, bare.error) == (False, "no error given")
+    assert (with_msg.ok, with_msg.error) == (False, "employee record missing")
+    assert (with_detail.ok, with_detail.error) == (False, "state not seeded")
+
+    runtime = _runtime(
+        tmp_path,
+        [
+            {
+                "name": "verify_requester",
+                "arguments": "{}",
+                "output": "",
+                "is_error": True,
+                "source": "otel",
+            },
+            {
+                "name": "get_leave_balance",
+                "arguments": "{}",
+                "output": "",
+                "error": "backend not initialized",
+                "is_error": True,
+                "source": "otel",
+            },
+        ],
+    )
+    _, from_spans = call_runner._read_file_tool_calls(runtime)
+    assert [(call.name, call.ok, call.error) for call in from_spans] == [
+        ("verify_requester", False, "no error given"),
+        ("get_leave_balance", False, "backend not initialized"),
+    ]
