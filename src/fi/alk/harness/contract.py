@@ -1495,9 +1495,17 @@ class Runtime(BaseModel):
     required_environment: dict[str, list[str]] = Field(
         default_factory=dict,
         description=(
-            "Required environment names keyed by process name, never by environment name: "
-            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
-            "under Compose a process is its service name. No values."
+            "Always answer: the environment variables the selected process can't start or "
+            "answer without (an API key, a base URL, a token), keyed by process name, never by "
+            'environment name: {"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control '
+            "process is agent; under Compose a process is its service name. No values. A "
+            "variable is not required only when the code falls back to a value that works "
+            "without it (a port, a log level, a public base URL). A default that can't work "
+            'keeps it required: os.getenv("OPENAI_API_KEY", ""), os.environ.get("TOKEN", None), '
+            "a pydantic BaseSettings field with no default (the field's name after env_prefix), "
+            "a key read from .env through load_dotenv. If it needs none, give the process an "
+            'empty list, {"agent": []}: an empty object says nothing, and the save asks for an '
+            "answer."
         ),
     )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
@@ -2013,6 +2021,10 @@ class AgentContract(BaseModel):
     # not grade on it. Copied lines are as written, not complete: they are the ones the reading
     # named.
     system_prompt_copied: bool = False
+    # Set by the save, never by the reading: true when the excerpt (and each part's own copy) is the
+    # prompt's text, read from the lines that hold it, rather than the lines as written. The agent
+    # document then keeps it whole instead of unwrapping a name or a key from its front.
+    system_prompt_is_text: bool = False
     # None is unknown. Kept only when its name was found on the line cited in the source.
     model: ModelSource | None = None
     hard_constraints: list[str] = Field(default_factory=list)
@@ -2068,6 +2080,8 @@ class AgentContract(BaseModel):
         # And for whether the prompt was copied, kept only when it was.
         if not data.get("system_prompt_copied"):
             data.pop("system_prompt_copied", None)
+        if not data.get("system_prompt_is_text"):
+            data.pop("system_prompt_is_text", None)
         if not data.get("amendment_records"):
             data.pop("amendment_records", None)
         if not data.get("rule_sources"):
@@ -2425,6 +2439,7 @@ KEPT_AS_WRITTEN = (
     "AgentContract.system_prompt_from",
     "AgentContract.unconfirmed_prompt_from",
     "AgentContract.system_prompt_copied",
+    "AgentContract.system_prompt_is_text",
     # Where a rule is written: the rule, the file and its line as quoted, matched against the cases' citations.
     "AgentContract.rule_sources",
     "RuleSource.rule",

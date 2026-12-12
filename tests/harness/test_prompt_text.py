@@ -1,0 +1,840 @@
+"""A prompt named by its lines is saved as its text when the lines hold one string made only of
+plain literals, and as written otherwise. Nothing in the customer's file is run."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from fi.alk.harness.contract import AgentContract, PromptSource
+from fi.alk.harness.tools import _copy_prompt, contract_tools
+from fi.alk.providers.agent import build_authored_agent
+
+REPO = Path(__file__).resolve().parents[2]
+PYDANTIC_AI = REPO / "examples" / "harness" / "pydantic_ai_support" / "agent.py"
+SENTENCE = (
+    "You are a customer support agent for an online store. Use the tools to look up orders and "
+    "start returns, and never guess an order's status. Answer briefly."
+)
+
+
+def copied(root: Path, source: str, start: int, end: int, name: str = "agent.py"):
+    """What the copy saves for lines ``start``-``end``, and the text it offers (empty when the
+    lines stay as written)."""
+    (root / name).write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="a",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path=name, start_line=start, end_line=end)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, root, as_text=as_text) == []
+    return contract.system_prompt_excerpt, as_text
+
+
+def as_written(source: str, start: int, end: int) -> str:
+    return "\n".join(source.split("\n")[start - 1 : end])
+
+
+# The reference agent's prompt
+
+
+def _reference(tmp_path: Path) -> tuple[Path, int, int]:
+    """The Pydantic AI reference agent, and the lines its ``instructions=(`` call spans."""
+    shutil.copy(PYDANTIC_AI, tmp_path / "agent.py")
+    lines = PYDANTIC_AI.read_text(encoding="utf-8").split("\n")
+    opens = next(
+        index for index, line in enumerate(lines, 1) if "instructions=(" in line
+    )
+    return tmp_path, opens, opens + 3
+
+
+def test_the_reference_agents_prompt_is_saved_as_its_sentence(tmp_path) -> None:
+    root, opens, closes = _reference(tmp_path)
+    source = (root / "agent.py").read_text(encoding="utf-8")
+
+    excerpt, as_text = copied(root, source, opens, closes)
+
+    assert excerpt == as_written(source, opens, closes)
+    assert as_text == [SENTENCE]
+
+
+def test_named_tightly_the_reference_agents_prompt_is_its_sentence(tmp_path) -> None:
+    root, opens, closes = _reference(tmp_path)
+    source = (root / "agent.py").read_text(encoding="utf-8")
+
+    assert copied(root, source, opens + 1, closes - 1)[1] == [SENTENCE]
+
+
+def test_named_loosely_the_whole_call_stays_as_written(tmp_path) -> None:
+    # The agent's other arguments are on these lines too; text would drop them.
+    root, opens, closes = _reference(tmp_path)
+    source = (root / "agent.py").read_text(encoding="utf-8")
+
+    excerpt, as_text = copied(root, source, opens - 1, closes + 2)
+
+    assert as_text == []
+    assert excerpt == as_written(source, opens - 1, closes + 2)
+
+
+def test_through_the_save_the_reference_agents_prompt_is_its_sentence(tmp_path) -> None:
+    root, opens, closes = _reference(tmp_path)
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=root)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+
+    result = asyncio.run(
+        submit.handler(
+            {
+                "agent": "support",
+                "modality": "chat",
+                "real_use_cases": ["a return"],
+                "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+                # The quote is checked against the lines as written, then the text is kept.
+                "system_prompt_excerpt": "You are a customer support agent ... Answer briefly.",
+                "system_prompt_from": [
+                    {"path": "agent.py", "start_line": opens, "end_line": closes}
+                ],
+            }
+        )
+    )
+
+    assert not result.get("is_error"), result
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    assert saved["system_prompt_excerpt"] == SENTENCE
+
+
+# Each row of the rule
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end", "text"),
+    [
+        pytest.param('PROMPT = "Be brief."\n', 1, 1, "Be brief.", id="one-literal"),
+        pytest.param(
+            'PROMPT: str = "Be brief."\n', 1, 1, "Be brief.", id="annotated-name"
+        ),
+        pytest.param(
+            'PROMPT = "Line one.\\nLine two."\n',
+            1,
+            1,
+            "Line one.\nLine two.",
+            id="escapes-resolved",
+        ),
+        pytest.param(
+            'PROMPT = (\n    "Be "\n    "brief."\n)\n',
+            1,
+            4,
+            "Be brief.",
+            id="side-by-side",
+        ),
+        pytest.param(
+            'PROMPT = "Be " + "brief."\n', 1, 1, "Be brief.", id="joined-with-plus"
+        ),
+        pytest.param(
+            'PROMPT = f"Be {{brief}}."\n', 1, 1, "Be {brief}.", id="f-string-no-gaps"
+        ),
+        pytest.param(
+            'agent = Agent(\n    instructions="Be brief.",  # the persona\n)\n',
+            2,
+            2,
+            "Be brief.",
+            id="an-argument",
+        ),
+        pytest.param(
+            'PROMPT = """\nBe brief.\nBe kind.\n"""\n',
+            1,
+            4,
+            "\nBe brief.\nBe kind.\n",
+            id="triple-quoted-whole",
+        ),
+        pytest.param(
+            'PROMPT = """\nBe brief.\nBe kind.\n"""\n',
+            2,
+            3,
+            "Be brief.\nBe kind.",
+            id="inside-a-triple-quoted-string",
+        ),
+    ],
+)
+def test_one_plain_string_is_saved_as_its_text(
+    tmp_path, source, start, end, text
+) -> None:
+    assert copied(tmp_path, source, start, end)[1] == [text]
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param('PROMPT = f"Hi {name}."\n', 1, 1, id="f-string-with-a-gap"),
+        pytest.param('PROMPT = "Hi {}.".format(name)\n', 1, 1, id="format"),
+        pytest.param('PROMPT = "Hi %s." % name\n', 1, 1, id="percent"),
+        pytest.param('PROMPT = "Hi " + name\n', 1, 1, id="plus-a-name"),
+        pytest.param('PROMPT = "Hi " + who()\n', 1, 1, id="plus-a-call"),
+        pytest.param('PROMPT = dedent("Be brief.")\n', 1, 1, id="a-call-around-it"),
+        pytest.param('PROMPT = "Be brief.".strip()\n', 1, 1, id="a-method-on-it"),
+        pytest.param("PROMPT = BASE\n", 1, 1, id="a-name-defined-elsewhere"),
+        pytest.param('A = "Be brief."\nB = "Be kind."\n', 1, 2, id="two-strings"),
+        pytest.param('PROMPT = b"Be brief."\n', 1, 1, id="bytes"),
+        pytest.param("PROMPT = 42\n", 1, 1, id="not-a-string"),
+        pytest.param(
+            'PROMPT = """\nBe brief.\n"""\n', 2, 3, id="a-quote-mark-on-the-lines"
+        ),
+        pytest.param(
+            'agent = Agent(instructions="Be brief.")\n', 1, 1, id="the-call-on-the-line"
+        ),
+        pytest.param(
+            'PROMPT = "Be brief."\nprint(PROMPT)\n', 1, 2, id="more-code-on-the-lines"
+        ),
+        pytest.param('import os\nDB = "x"\n', 1, 2, id="a-statement-before-it"),
+        pytest.param(
+            'PROMPT = "Be brief."\ndef broken(:\n', 1, 1, id="a-file-that-doesnt-parse"
+        ),
+        pytest.param(
+            'X = 1\rPROMPT = "Be brief."\n', 1, 1, id="a-lone-carriage-return"
+        ),
+        # Python counts the lone carriage return as a line end and the copy does not: read from
+        # the parse, line 2 would be the other string.
+        pytest.param(
+            '# note\rPROMPT = "Wrong."\nPROMPT = "Right."\n',
+            2,
+            2,
+            id="a-lone-carriage-return-shifts-the-lines",
+        ),
+    ],
+)
+def test_anything_else_stays_as_written(tmp_path, source, start, end) -> None:
+    excerpt, as_text = copied(tmp_path, source, start, end)
+
+    assert as_text == []
+    assert excerpt == as_written(source, start, end)
+
+
+def test_a_prompt_file_that_is_not_python_is_text_already(tmp_path) -> None:
+    source = 'You are "Ava".\nAnswer briefly.\n'
+
+    as_text = copied(tmp_path, source, 1, 2, name="prompt.md")[1]
+
+    assert as_text == ['You are "Ava".\nAnswer briefly.']
+
+
+def test_all_parts_or_none(tmp_path) -> None:
+    (tmp_path / "persona.py").write_text('PERSONA = "Be brief."\n', encoding="utf-8")
+    (tmp_path / "rules.py").write_text('RULES = f"Serve {shop}."\n', encoding="utf-8")
+    (tmp_path / "extra.md").write_text("Be kind.\n", encoding="utf-8")
+
+    def parts(*names: str) -> tuple[str, list[str]]:
+        contract = AgentContract(
+            agent="a",
+            system_prompt_excerpt="quoted",
+            system_prompt_from=[
+                PromptSource(path=name, start_line=1, end_line=1) for name in names
+            ],
+        )
+        as_text: list[str] = []
+        assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+        return contract.system_prompt_excerpt, as_text
+
+    assert parts("persona.py", "extra.md")[1] == ["Be brief.\n\nBe kind."]
+    # One part only known when the agent runs: every part stays as written.
+    assert parts("persona.py", "rules.py") == (
+        'PERSONA = "Be brief."\n\nRULES = f"Serve {shop}."',
+        [],
+    )
+
+
+def test_the_customers_code_is_never_run(tmp_path) -> None:
+    marker = tmp_path / "ran"
+    source = (
+        f'import pathlib\npathlib.Path({str(marker)!r}).write_text("x")\n'
+        'PROMPT = "Be brief."\n'
+    )
+
+    assert copied(tmp_path, source, 3, 3)[1] == ["Be brief."]
+    assert not marker.exists()
+
+
+# What the text can't be read from, or shouldn't be
+
+
+def _submit(
+    root: Path, destination: Path, start: int, end: int, quote: str, **options
+) -> dict:
+    server = contract_tools(destination, source_root=root, **options)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    return asyncio.run(
+        submit.handler(
+            {
+                "agent": "support",
+                "modality": "chat",
+                "real_use_cases": ["a return"],
+                "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+                "system_prompt_excerpt": quote,
+                "system_prompt_from": [
+                    {"path": "agent.py", "start_line": start, "end_line": end}
+                ],
+            }
+        )
+    )
+
+
+def _saved_prompt(destination: Path) -> str:
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    return saved["system_prompt_excerpt"]
+
+
+@pytest.mark.parametrize("term", ["1", '"a"'], ids=["numbers", "strings"])
+def test_a_long_chain_elsewhere_in_the_file_is_read_past(tmp_path, term) -> None:
+    prompt = 'PROMPT = "Answer briefly and never guess an order\'s status."'
+    source = f"TOTAL = {' + '.join([term] * 1500)}\n{prompt}\n"
+    (tmp_path / "agent.py").write_text(source, encoding="utf-8")
+    destination = tmp_path / "out"
+
+    result = _submit(tmp_path, destination, 2, 2, "Answer briefly and never guess")
+
+    assert not result.get("is_error"), result
+    assert (
+        _saved_prompt(destination)
+        == "Answer briefly and never guess an order's status."
+    )
+
+
+@pytest.mark.parametrize("failing", ["python_tree", "plain_strings", "prompt_text"])
+def test_a_file_the_text_cant_be_read_from_keeps_the_lines_as_written(
+    tmp_path, monkeypatch, failing
+) -> None:
+    from fi.alk.harness import prompt_text
+
+    def fails(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(prompt_text, failing, fails)
+    written = 'PROMPT = "Answer briefly and never guess an order\'s status."'
+    (tmp_path / "agent.py").write_text(written + "\n", encoding="utf-8")
+    destination = tmp_path / "out"
+
+    # Checked in this process, where the stand-in that fails is.
+    result = _submit(
+        tmp_path,
+        destination,
+        1,
+        1,
+        "Answer briefly and never guess",
+        save_checks="thread",
+    )
+
+    assert not result.get("is_error"), result
+    assert _saved_prompt(destination) == written
+
+
+@pytest.mark.parametrize(
+    "escape",
+    [
+        "\\x00",
+        "\\x1b",
+        "\\x7f",
+        "\\x85",
+        "\\u202e",
+        "\\u2066",
+        "\\u200f",
+        "\\ud800",
+        "\\r",
+    ],
+    ids=[
+        "nul",
+        "escape",
+        "delete",
+        "c1-next-line",
+        "right-to-left-override",
+        "isolate",
+        "right-to-left-mark",
+        "lone-surrogate",
+        "carriage-return",
+    ],
+)
+def test_a_control_character_keeps_the_lines_as_written(tmp_path, escape) -> None:
+    source = f'PROMPT = "Be brief.{escape}Be kind."\n'
+
+    excerpt, as_text = copied(tmp_path, source, 1, 1)
+
+    assert as_text == []
+    assert excerpt == as_written(source, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "escape",
+    [
+        "\\U000e0041",
+        "\\U000e0000",
+        "\\U000e007f",
+        "\\u200b",
+        "\\u2060",
+        "\\u2063",
+        "\\ufeff",
+        "\\u2028",
+        "\\u2029",
+        "\\u180e",
+        "\\u206a",
+        "\\ufff9",
+    ],
+    ids=[
+        "tag-letter",
+        "tag-block-first",
+        "tag-block-last",
+        "zero-width-space",
+        "word-joiner",
+        "invisible-separator",
+        "byte-order-mark",
+        "line-separator",
+        "paragraph-separator",
+        "mongolian-vowel-separator",
+        "deprecated-format-control",
+        "interlinear-annotation",
+    ],
+)
+def test_a_character_that_shows_as_nothing_keeps_the_lines_as_written(
+    tmp_path, escape
+) -> None:
+    source = f'PROMPT = "Be brief.{escape}Be kind."\n'
+
+    excerpt, as_text = copied(tmp_path, source, 1, 1)
+
+    assert as_text == []
+    assert excerpt == as_written(source, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("written", "text"),
+    [
+        ('"Be brief. Be kind."', "Be brief. Be kind."),
+        # An emoji sequence joined with a zero-width joiner, and one with a variation selector.
+        (
+            '"Hi \\U0001f469\\u200d\\U0001f4bb and \\u2764\\ufe0f"',
+            "Hi \U0001f469\u200d\U0001f4bb and \u2764\ufe0f",
+        ),
+        # Hindi with a joiner and a non-joiner after a virama.
+        (
+            '"\\u0915\\u094d\\u200d\\u0937 \\u0915\\u094d\\u200c\\u0937"',
+            "\u0915\u094d\u200d\u0937 \u0915\u094d\u200c\u0937",
+        ),
+        # Persian, where a non-joiner is part of ordinary spelling.
+        (
+            '"\\u0645\\u06cc\\u200c\\u062e\\u0648\\u0627\\u0647\\u0645"',
+            "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+        ),
+        (
+            '"\u0645\u0631\u062d\u0628\u0627 \u4f60\u597d \u3053\u3093\u306b\u3061\u306f"',
+            "\u0645\u0631\u062d\u0628\u0627 \u4f60\u597d \u3053\u3093\u306b\u3061\u306f",
+        ),
+        ('"co\\u00adoperate"', "co\u00adoperate"),
+    ],
+    ids=[
+        "ordinary",
+        "emoji-joined",
+        "hindi-joiners",
+        "persian-non-joiner",
+        "arabic-chinese-japanese",
+        "soft-hyphen",
+    ],
+)
+def test_text_that_needs_its_joiners_is_still_text(tmp_path, written, text) -> None:
+    assert copied(tmp_path, f"PROMPT = {written}\n", 1, 1)[1] == [text]
+
+
+def test_a_tab_and_a_line_break_are_text(tmp_path) -> None:
+    source = 'PROMPT = "Be brief.\\tBe kind.\\nBe quick."\n'
+
+    assert copied(tmp_path, source, 1, 1)[1] == ["Be brief.\tBe kind.\nBe quick."]
+
+
+def test_a_file_is_walked_once_for_all_the_parts_it_holds(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import prompt_text
+
+    walks: list[object] = []
+    real = prompt_text._plain_strings
+    monkeypatch.setattr(
+        prompt_text, "_plain_strings", lambda tree: walks.append(tree) or real(tree)
+    )
+    (tmp_path / "persona.py").write_text(
+        "".join(f'P{number} = "Part {number}."\n' for number in range(50)),
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="a",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="persona.py", start_line=line, end_line=line)
+            for line in range(1, 51)
+        ],
+    )
+    as_text: list[str] = []
+
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == ["\n\n".join(f"Part {number}." for number in range(50))]
+    assert len(walks) == 1
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        r"Say \"hi\" and stop.",
+        r"A tab:\tdone.",
+        r"Use \\n for breaks.",
+        "This line goes on \\",
+    ],
+    ids=["quote", "tab", "backslash", "continuation"],
+)
+def test_lines_inside_a_string_stay_as_written_when_an_escape_changes_them(
+    tmp_path, line
+) -> None:
+    source = f'PROMPT = """\n{line}\nLast.\n"""\n'
+
+    excerpt, as_text = copied(tmp_path, source, 2, 3)
+
+    assert as_text == []
+    assert excerpt == as_written(source, 2, 3)
+
+
+def test_lines_inside_a_raw_string_are_its_text_backslashes_and_all(tmp_path) -> None:
+    source = 'PROMPT = r"""\nUse \\n for breaks.\nLast.\n"""\n'
+
+    assert copied(tmp_path, source, 2, 3)[1] == [as_written(source, 2, 3)]
+
+
+def test_lines_inside_strings_joined_over_lines_stay_as_written(tmp_path) -> None:
+    source = 'PROMPT = (\n    "first "\n    "second "\n    "third"\n)\n'
+
+    assert copied(tmp_path, source, 3, 3)[1] == []
+
+
+def test_a_long_string_is_tokenized_once_for_all_the_parts_inside_it(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import prompt_text
+
+    reads: list[object] = []
+    real = prompt_text.tokenize.generate_tokens
+    monkeypatch.setattr(
+        prompt_text.tokenize,
+        "generate_tokens",
+        lambda readline: reads.append(readline) or real(readline),
+    )
+    body = "".join(f"Part {number}.\n" for number in range(50))
+    (tmp_path / "persona.py").write_text(f'PROMPT = """\n{body}"""\n', encoding="utf-8")
+    contract = AgentContract(
+        agent="a",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="persona.py", start_line=line, end_line=line)
+            for line in range(2, 52)
+        ],
+    )
+    as_text: list[str] = []
+
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == ["\n\n".join(f"Part {number}." for number in range(50))]
+    assert len(reads) == 1
+
+
+def test_lines_that_never_held_the_quote_do_not_replace_it_with_their_text(
+    tmp_path,
+) -> None:
+    (tmp_path / "agent.py").write_text(
+        'PROMPT = "Answer in one short sentence, politely."\n', encoding="utf-8"
+    )
+    quote = "You are a travel planner who books flights."
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a return"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [{"path": "agent.py", "start_line": 1, "end_line": 1}],
+    }
+    results = []
+    for _ in range(4):
+        results.append(asyncio.run(submit.handler(dict(call))))
+        if not results[-1].get("is_error"):
+            break
+
+    assert not results[-1].get("is_error"), results
+    assert len(results) > 1, "the first call is sent back for the mismatch"
+    assert _saved_prompt(destination) == quote
+
+
+# A prompt in named parts: each part keeps its own copy, as text once the quote is confirmed
+
+_PERSONA = "Answer every customer briefly and politely."
+_RULES = "Never guess an order's status; look it up first."
+
+
+def _save_in_parts(tmp_path: Path, quote: str) -> dict:
+    (tmp_path / "persona.py").write_text(f"PERSONA = {_PERSONA!r}\n", encoding="utf-8")
+    (tmp_path / "rules.py").write_text(f"RULES = {_RULES!r}\n", encoding="utf-8")
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a return"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [
+            {"path": "persona.py", "start_line": 1, "end_line": 1, "label": "persona"},
+            {"path": "rules.py", "start_line": 1, "end_line": 1, "label": "rules"},
+        ],
+    }
+    for _ in range(4):
+        result = asyncio.run(submit.handler(dict(call)))
+        if not result.get("is_error"):
+            break
+    assert not result.get("is_error"), result
+    return json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+
+
+def test_a_confirmed_prompt_in_parts_keeps_each_parts_text(tmp_path) -> None:
+    saved = _save_in_parts(tmp_path, _PERSONA)
+
+    assert saved["system_prompt_excerpt"] == f"{_PERSONA}\n\n{_RULES}"
+    assert [part["text"] for part in saved["system_prompt_from"]] == [_PERSONA, _RULES]
+
+
+def test_parts_that_never_held_the_quote_keep_their_lines_as_written(tmp_path) -> None:
+    saved = _save_in_parts(tmp_path, "You are a travel planner who books flights.")
+
+    unconfirmed = saved.get("unconfirmed_prompt_from") or []
+    assert [part["path"] for part in unconfirmed] == ["persona.py", "rules.py"]
+    # Never their text: nobody confirmed these lines are the prompt.
+    assert [part.get("text", "") for part in unconfirmed] == [
+        f"PERSONA = {_PERSONA!r}",
+        f"RULES = {_RULES!r}",
+    ]
+
+
+# What is saved beside the name it is given to, and what is only known when the agent runs
+
+
+def _save_files(
+    tmp_path: Path, files: dict[str, str], quote: str, label: bool
+) -> tuple:
+    """A save naming the first line of each file as a part of the prompt (labelled, so each part
+    keeps its own copy); the contract as saved, as text, and the agent document built from it."""
+    for name, source in files.items():
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a return"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [
+            {
+                "path": name,
+                "start_line": 1,
+                "end_line": 1,
+                **({"label": name.split(".")[0]} if label else {}),
+            }
+            for name in files
+        ],
+    }
+    for _ in range(4):
+        result = asyncio.run(submit.handler(dict(call)))
+        if not result.get("is_error"):
+            break
+    assert not result.get("is_error"), result
+    raw = (destination / "contract.json").read_text(encoding="utf-8")
+    return json.loads(raw), raw, build_authored_agent(json.loads(raw))
+
+
+def test_a_value_masked_beside_its_name_is_never_saved_as_bare_text(tmp_path) -> None:
+    secret = "blue-hunter-42"
+
+    saved, raw, agent = _save_files(
+        tmp_path,
+        {
+            "persona.py": 'BASE = "You are the door agent."\n',
+            "door.py": f'DOOR_PASSWORD = "{secret}"\n',
+        },
+        "You are the door agent.",
+        label=True,
+    )
+
+    assert secret not in raw
+    assert secret not in json.dumps(agent)
+    # The prompt is kept as the lines are written, as it is when any part is masked.
+    assert saved["system_prompt_excerpt"].startswith('BASE = "You are')
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param(
+            'P = ("Hello {user}. Be brief.").format(user=u)\n', 1, 1, id="format"
+        ),
+        pytest.param(
+            'P = (\n    "Greet NAME politely."\n).replace("NAME", name)\n',
+            2,
+            2,
+            id="replace",
+        ),
+        pytest.param(
+            'P = (\n    "Be brief. "\n    + EXTRA\n)\n', 2, 2, id="joined-to-a-name"
+        ),
+        pytest.param(
+            'P = """\nHello {user}.\nBe brief.\n""".format(user=u)\n',
+            2,
+            3,
+            id="inside-format",
+        ),
+        pytest.param('P = "Hello %s. Be brief." % name\n', 1, 1, id="percent"),
+        pytest.param(
+            'P = dedent("Be brief and kind to everyone.")\n', 1, 1, id="call-argument"
+        ),
+    ],
+)
+def test_text_that_code_just_outside_the_lines_changes_stays_as_written(
+    tmp_path, source, start, end
+) -> None:
+    excerpt, as_text = copied(tmp_path, source, start, end)
+
+    assert as_text == []
+    assert excerpt == as_written(source, start, end)
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end", "text"),
+    [
+        pytest.param(
+            'P = ("Be brief. "\n     "Be kind.")\n',
+            1,
+            2,
+            "Be brief. Be kind.",
+            id="side-by-side",
+        ),
+        pytest.param(
+            'agent = Agent(\n    model,\n    instructions="Be brief.",\n)\n',
+            3,
+            3,
+            "Be brief.",
+            id="keyword",
+        ),
+    ],
+)
+def test_text_given_to_a_name_or_a_keyword_is_still_text(
+    tmp_path, source, start, end, text
+) -> None:
+    assert copied(tmp_path, source, start, end)[1] == [text]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param('Tone: "Speak kindly to every customer."', id="a-key-and-a-quote"),
+        pytest.param('greeting = "You are the door agent."', id="an-assignment"),
+    ],
+)
+def test_a_prompt_saved_as_text_reaches_the_agent_document_whole(
+    tmp_path, text
+) -> None:
+    saved, _, agent = _save_files(
+        tmp_path, {"agent.py": f"PROMPT = {text!r}\n"}, text, label=False
+    )
+
+    assert saved["system_prompt_excerpt"] == text
+    assert agent["behaviour"][0]["instructions"] == text
+
+
+# A prompt in a file that is not Python is kept as the lines are written, so the agent document
+# still unwraps its key or its block as it does for any such file
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "start", "end", "quote", "instructions"),
+    [
+        pytest.param(
+            "prompts.yaml",
+            'instruction: "You are a billing helper."\n',
+            1,
+            1,
+            'instruction: "You are a billing helper."',
+            "You are a billing helper.",
+            id="a-yaml-key-and-a-quote",
+        ),
+        pytest.param(
+            "prompts.yaml",
+            "instructions: |\n  You help with bills.\n  Be brief.\n",
+            1,
+            3,
+            "instructions: |\n  You help with bills.\n  Be brief.",
+            "You help with bills.\nBe brief.",
+            id="a-yaml-block",
+        ),
+    ],
+)
+def test_a_yaml_prompt_saved_through_the_contract_is_still_unwrapped(
+    tmp_path, name, source, start, end, quote, instructions
+) -> None:
+    (tmp_path / name).write_text(source, encoding="utf-8")
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a bill"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_bill", "args": ["bill_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [{"path": name, "start_line": start, "end_line": end}],
+    }
+    for _ in range(4):
+        result = asyncio.run(submit.handler(dict(call)))
+        if not result.get("is_error"):
+            break
+    assert not result.get("is_error"), result
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    assert not saved.get("system_prompt_is_text")
+    assert build_authored_agent(saved)["behaviour"][0]["instructions"] == instructions
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param('P = (\n    "Hello. Be brief."\n)[:5]\n', 2, 2, id="sliced"),
+        pytest.param(
+            'P = (\n    "Hello {user}."\n    if short else\n    "Hi {user}."\n).format(user=u)\n',
+            2,
+            2,
+            id="either-of-two-then-format",
+        ),
+        pytest.param(
+            'P = ("Hello {user}." or FALLBACK).format(user=u)\n',
+            1,
+            1,
+            id="or-then-format",
+        ),
+    ],
+)
+def test_text_that_is_sliced_or_chosen_then_changed_stays_as_written(
+    tmp_path, source, start, end
+) -> None:
+    excerpt, as_text = copied(tmp_path, source, start, end)
+
+    assert as_text == []
+    assert excerpt == as_written(source, start, end)

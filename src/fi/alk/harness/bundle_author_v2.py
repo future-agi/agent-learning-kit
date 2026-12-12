@@ -6427,7 +6427,9 @@ def resolve_environment_plan(
             not isinstance(selected, ComposeSelection)
             and runtime_model.execution == "native"
             and (
-                runtime_model.required_environment
+                # A process named with an empty list needs nothing; only a listed name moves
+                # the agent to a topology that can supply it.
+                any(runtime_model.required_environment.values())
                 or calls_tool_service
                 or any(
                     dependency.get("kind", "").lower()
@@ -6463,7 +6465,7 @@ def resolve_environment_plan(
             # Only a tool service shipped as `tools-api` puts the world's door in front of the tools; for any other
             # name the native choice stands.
             if isinstance(topology, ComposeSelection) and (
-                runtime_model.required_environment
+                any(runtime_model.required_environment.values())
                 or "tools-api" in topology.services
                 or not calls_tool_service
             ):

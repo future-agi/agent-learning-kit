@@ -386,6 +386,18 @@ Find, in roughly this order:
    HTTP, the runtime command must start the long-running web or API server the source documents
    for it, never a terminal REPL that reads a console.
 
+   **The settings it can't run without.** Always say, in `runtime.required_environment`, which
+   environment variables the selected process needs before it can start or answer: an API key, a
+   base URL, a token. Key them by that process (`agent` for a native process, the Compose
+   service's name otherwise), names only, never values. Follow a helper that reads a setting by
+   its name, and read the README. A variable is not required only when the code falls back to a
+   value that works without it: a port, a log level, a public base URL. A default that can't work
+   keeps it required: `os.getenv("OPENAI_API_KEY", "")`, `os.environ.get("TOKEN", None)`, a
+   pydantic `BaseSettings` field with no default (its variable is the field's name after the
+   class's env_prefix), and a key read from `.env` through `load_dotenv()`. If it needs none, give
+   the process an empty list (`{"agent": []}`): an empty `required_environment` says nothing, and
+   the save asks once for an answer.
+
    **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
    one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
    `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set

@@ -48,6 +48,7 @@ from .backends import tool, tool_server
 from .backends.files import secret_text
 from .source_discovery import parse_schema_from_entries
 
+from ..providers.agent import _redact
 from .contract import (
     conversational_flag,
     field_value,
@@ -85,6 +86,7 @@ from .instrumentation_evidence import (
     runs_javascript,
 )
 from .runtime_selection import (
+    COMPOSE_FILE_NAMES,
     COMPOSE_SERVICE_OUTSIDE_FOLDER,
     PathLookupsSpent,
     RuntimeSelectionError,
@@ -397,6 +399,7 @@ def _checked_contract(
     # Only the save records lines it couldn't confirm, or that it copied the prompt whole.
     contract.unconfirmed_prompt_from = []
     contract.system_prompt_copied = False
+    contract.system_prompt_is_text = False
     _clear_copied_text(contract)
 
     problems = validate_contract(contract)
@@ -591,7 +594,11 @@ def _checked_against_source(
         try:
             problems.extend(tool_evidence_problems(contract, source_root, subfolder))
             stage_ended("tool_evidence", "prompt_copy")
-            copy_problems = _copy_prompt(contract, source_root)
+            as_text: list[str] = []
+            part_texts: list[str] = []
+            copy_problems = _copy_prompt(
+                contract, source_root, as_text=as_text, part_texts=part_texts
+            )
             problems.extend(copy_problems)
             if contract.system_prompt_from and not copy_problems:
                 named = ", ".join(
@@ -649,6 +656,7 @@ def _checked_against_source(
                             contract.system_prompt_excerpt = quote
                             contract.system_prompt_from = []
                             contract.system_prompt_copied = False
+                            contract.system_prompt_is_text = False
                             set_aside.append(
                                 f"system_prompt_from: the lines named ({named}) are left out and "
                                 "the quote is kept, since they don't hold it"
@@ -659,6 +667,7 @@ def _checked_against_source(
                             contract.system_prompt_excerpt = ""
                             contract.system_prompt_from = []
                             contract.system_prompt_copied = False
+                            contract.system_prompt_is_text = False
                             set_aside.append(
                                 f"system_prompt_from: the lines named ({named}) are recorded as "
                                 "unconfirmed and no prompt is saved, since they don't hold the "
@@ -673,6 +682,19 @@ def _checked_against_source(
                             "unconfirmed and keeps the quote, or saves no prompt if the quote has "
                             "fewer than 16 letters"
                         )
+                if not mismatch and as_text:
+                    # The lines hold the quote: the prompt is kept as the text they hold, and so
+                    # is each part that keeps its own copy.
+                    contract.system_prompt_excerpt = as_text[0]
+                    # Text read out of Python strings is whole; a file of another kind (a yaml
+                    # key, a block) is kept as its lines, so the agent document unwraps it.
+                    contract.system_prompt_is_text = all(
+                        Path(where.path).suffix == ".py"
+                        for where in contract.system_prompt_from
+                    )
+                    for where, text in zip(contract.system_prompt_from, part_texts):
+                        if where.text:
+                            where.text = text
             stage_ended("prompt_copy", "model")
             # Where the model's path resolved and its file's syntax tree, so the check made again
             # below costs no lookups and no parse.
@@ -828,6 +850,21 @@ def _checked_against_source(
         except PathLookupsSpent:
             # Unproven under this budget; runtime certification still enforces it.
             pass
+    if (
+        runtime is not None
+        and asked is not None
+        and not subfolder_failed
+        and "required-environment" not in asked
+        and (
+            unanswered := _settings_unanswered(
+                runtime, source_root, runtime.source_subfolder or subfolder
+            )
+        )
+    ):
+        # Asked once, as the prompt's lines and the model are: a second contract with no answer
+        # is saved as it is, and the settings are then not known. Never a failed reading.
+        asked.add("required-environment")
+        problems.append(unanswered)
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
@@ -836,6 +873,48 @@ def _checked_against_source(
     )
     return contract.model_copy(
         update={"instrumentation": instrumentation, "runtime": runtime}
+    )
+
+
+def _settings_unanswered(
+    runtime: Runtime | dict, source_root: Path | None, subfolder: str | None
+) -> str | None:
+    """What to ask when ``runtime.required_environment`` gives no answer for the selected
+    process, or None. An empty list for it is an answer: the process needs nothing. Takes the
+    runtime as sent too, so the question can go with the first call's other nudges."""
+    if isinstance(runtime, dict):
+        service, compose_file = runtime.get("service"), runtime.get("compose_file")
+        execution = runtime.get("execution")
+        answers = runtime.get("required_environment")
+        if answers is None:
+            answers = {}
+        elif not isinstance(answers, dict):
+            # Malformed: the schema says so. That is not "no answer", so the one question is
+            # kept for a contract that gives none.
+            return None
+    else:
+        service, compose_file = runtime.service, runtime.compose_file
+        execution = runtime.execution
+        answers = runtime.required_environment
+    # Left to choose, the build runs a Compose file it finds, and the process is then a service
+    # of it, as `select_runtime` looks for one.
+    if not compose_file and execution != "native" and source_root is not None:
+        folder = source_root / subfolder if subfolder else source_root
+        compose_file = any((folder / name).is_file() for name in COMPOSE_FILE_NAMES)
+    # A Compose run is a service of it, named or not.
+    runs_compose = compose_file or execution == "compose"
+    process = (service.strip() if isinstance(service, str) else "") or (
+        "" if runs_compose else "agent"
+    )
+    if (process and process in answers) or (not process and answers):
+        return None
+    under = f'under "{process}"' if process else "under the selected service's name"
+    empty = f'{{"{process}": []}}' if process else "an empty list for it"
+    return (
+        "runtime.required_environment: no answer for the process the agent runs as. Name the "
+        "environment variables it can't start or answer without (an API key, a base URL, a "
+        f"token), names only, {under}; or, if it needs none, give {empty}. A contract with no "
+        "answer again is saved as it is, and the settings are then not known."
     )
 
 
@@ -1029,6 +1108,7 @@ def _provider_prompt_copied(
             "system_prompt_from": [],
             "unconfirmed_prompt_from": [],
             "system_prompt_copied": True,
+            "system_prompt_is_text": False,
         }
     )
 
@@ -1209,10 +1289,19 @@ class _PromptReader:
     lines_of: dict[Path, list[str]] = field(default_factory=dict)
     too_large: set[Path] = field(default_factory=set)
     found_at: dict[str, Path | None] = field(default_factory=dict)
+    # Each Python file's plain strings, walked once for all the parts it holds.
+    strings_of: dict[Path, Any] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
 
-    def copy(self, sources: list[Any], field_prefix: str) -> tuple[list[str], list[str]]:
+    def copy(
+        self,
+        sources: list[Any],
+        field_prefix: str,
+        texts: list[str | None] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Each part's lines as written. When ``texts`` is given, each part's text is put in it
+        too (see ``prompt_text``), or None for a part kept as written."""
         parts: list[str] = []
         problems: list[str] = []
         for index, where in enumerate(sources):
@@ -1274,7 +1363,32 @@ class _PromptReader:
                 )
                 break
             parts.append(excerpt)
+            if texts is not None:
+                texts.append(self._text(path, lines, where, excerpt))
         return parts, problems
+
+    def _text(
+        self, path: Path, lines: list[str], where: Any, excerpt: str
+    ) -> str | None:
+        """The part's text, or None to keep it as written."""
+        from .prompt_text import plain_strings, prompt_text, python_tree
+
+        if path.suffix != ".py":
+            # A prompt file that isn't Python is text already.
+            return excerpt
+        try:
+            if path not in self.strings_of:
+                tree = python_tree(lines)
+                self.strings_of[path] = None if tree is None else plain_strings(tree)
+            strings = self.strings_of[path]
+            if strings is None:
+                return None
+            return prompt_text(lines, where.start_line, where.end_line, strings)
+        except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
+            # Whatever reading the text fails on, the lines as written are saved, as before.
+            self.strings_of[path] = None
+            _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
+            return None
 
 
 def _clear_copied_text(contract: AgentContract) -> None:
@@ -1285,12 +1399,25 @@ def _clear_copied_text(contract: AgentContract) -> None:
         where.text = ""
 
 
-def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
+def _copy_prompt(
+    contract: AgentContract,
+    source_root: Path,
+    as_text: list[str] | None = None,
+    part_texts: list[str] | None = None,
+) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
-    and copy each worker's `prompt_from` into `worker.instructions`."""
+    and copy each worker's `prompt_from` into `worker.instructions`.
+
+    When ``as_text`` is given and every part of `system_prompt_from` reads as text (see
+    ``prompt_text``), the prompt's text is put in it, and each part's text, in order, in
+    ``part_texts`` when that is given. The save checks the quote against the lines as written,
+    then keeps the text, in the excerpt and in each part's own copy."""
     _clear_copied_text(contract)
     reader = _PromptReader(source_root.resolve())
-    parts, problems = reader.copy(contract.system_prompt_from, "system_prompt_from")
+    texts: list[str | None] | None = None if as_text is None else []
+    parts, problems = reader.copy(
+        contract.system_prompt_from, "system_prompt_from", texts=texts
+    )
     if parts and not problems:
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
@@ -1300,6 +1427,19 @@ def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
         if keep_parts:
             for where, excerpt in zip(contract.system_prompt_from, parts):
                 where.text = excerpt
+        # All parts or none: a prompt partly text and partly code would be neither. And none when
+        # the cleaner would change a part as written (a value masked beside its name): the lines
+        # are then kept as written, which the save masks as it does any lines, never as bare text.
+        if (
+            as_text is not None
+            and texts
+            and all(text is not None for text in texts)
+            and _redact(list(parts)) == list(parts)
+        ):
+            plain = [text for text in texts if text is not None]
+            as_text.append("\n\n".join(plain))
+            if part_texts is not None:
+                part_texts.extend(plain)
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
@@ -1704,9 +1844,11 @@ def contract_tools(
                     "description": "Where the agent's whole prompt is written: every part it is "
                     "assembled from, in order, as a path relative to the source root and the first "
                     "and last line of each (with an optional label for each step in a prompt chain, "
-                    "or worker_id when a part belongs to a declared worker). Once they are checked "
-                    "against your quote in system_prompt_excerpt, these lines replace it as written: "
-                    "keep the quote too.",
+                    "or worker_id when a part belongs to a declared worker). Name the lines of the "
+                    "prompt's string itself, from the line it opens on to the line it closes on, not "
+                    "the whole call around it. Once they are checked against your quote in "
+                    "system_prompt_excerpt, these lines replace it, a string made only of plain "
+                    "literals as its text and anything else as written: keep the quote too.",
                 },
                 # Nothing required inside it either: a model sent without its line reaches the
                 # save, which says what is missing, instead of failing the whole call here.
@@ -2965,6 +3107,21 @@ def contract_tools(
                 "copied whole.",
             ),
         ]
+        # Asked with the nudges above when one is sent back, so it costs no call of its own; the
+        # save asks it otherwise. Either way once.
+        sent_runtime = payload.get("runtime")
+        if sent_runtime is None and subfolder:
+            # A job that names the agent's folder gets a runtime from the save anyway.
+            sent_runtime = {}
+        unanswered = (
+            _settings_unanswered(sent_runtime, source_root, subfolder)
+            if isinstance(sent_runtime, dict)
+            else None
+        )
+        if unanswered and any(
+            when and key not in asked_before for key, when, _ in thin
+        ):
+            thin.append(("required-environment", True, unanswered))
         # All of them together, and each only once. Nudging in sequence would cost a turn per
         # nudge and read as though the requirements were being invented one at a time.
         say = [said for key, when, said in thin if when and key not in asked_before]
