@@ -38,7 +38,7 @@ def credentials_hint() -> str:
     which is a legitimate setup and an easy accident. The accident produces a provider auth
     error several layers down, so it is worth saying out loud which one is in play.
     """
-    if os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip() or agentcc.gateway():
+    if os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip() or agentcc.authoring_gateway():
         return "credentials: Agent Command Center virtual key"
     named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
     if named:
@@ -123,7 +123,7 @@ def refuse_a_model_we_cannot_afford(model: str) -> None:
 
 def behind_gateway(model: str) -> bool:
     """Whether this model is reached through Agent Command Center rather than the CLI's own route."""
-    has_gateway = agentcc.gateway() is not None or bool(
+    has_gateway = agentcc.authoring_gateway() is not None or bool(
         os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
         and os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
     )
@@ -188,7 +188,7 @@ def provider_env(model: str | None = None) -> dict[str, str]:
     chosen = chosen_model(model)
     refuse_a_model_we_cannot_afford(chosen)
     # Agent Command Center speaks Anthropic Messages in front of the model this run chose.
-    gateway = agentcc.gateway()
+    gateway = agentcc.authoring_gateway()
     if gateway is not None and not os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip():
         wire = gateway_wire_model(chosen)
         return {

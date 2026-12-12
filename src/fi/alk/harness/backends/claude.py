@@ -813,7 +813,7 @@ class ClaudeBackend:
         named = (model or "").lower()
         if "claude" in named:
             return True
-        gateway_ready = agentcc.gateway() is not None or bool(
+        gateway_ready = agentcc.authoring_gateway() is not None or bool(
             os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
             and os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
         )

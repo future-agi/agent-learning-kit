@@ -619,6 +619,7 @@ jobs:
               tests/test_live_mcp_worker_errors.py \
               tests/harness/test_grade.py \
               tests/harness/test_vertex_gemini_backend.py \
+              tests/harness/test_authoring_gateway.py \
               tests/harness/test_claude_workers.py \
               tests/test_harness.py \
               --deselect tests/test_harness.py::test_the_system_prompt_stays_within_budget \
