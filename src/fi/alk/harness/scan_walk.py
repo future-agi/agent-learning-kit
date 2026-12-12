@@ -4180,15 +4180,15 @@ def walk_repo(
         walk.facts.clear()
         return _empty_result(walk, "limit")
     logger.info(
-        "agent walk: files_read=%d unread=%d js_unread=%d js_imports_capped=%s reader_faults=%d agents=%d left_out=%d stopped=%s",
+        "agent walk: files_read=%d unread=%d reader_faults=%d agents=%d left_out=%d stopped=%s js_unread=%d js_imports_capped=%s",
         walk.reader.files_read,
         result.unread_files,
-        result.js_unread_files,
-        "yes" if result.js_imports_capped else "no",
         walk.faults,
         len(result.agents),
         result.paths_left_out,
         result.stopped or "no",
+        result.js_unread_files,
+        "yes" if result.js_imports_capped else "no",
     )
     return result
 

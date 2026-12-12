@@ -1917,12 +1917,12 @@ def test_mixed_repo_scan_isolates_frameworks_env_tools_and_truncation(
 ) -> None:
     monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
 
-    # 1. Mixed GitHub repo: CrewAI Python + LangGraph JS in same root + >1 MiB JS file.
+    # 1. Mixed GitHub repo: CrewAI Python at root + LangGraph JS in web/ + >1 MiB JS file.
     mixed = _write(
         tmp_path / "mixed",
         {
             "pyproject.toml": "[project]\nname = 'mixed'\n",
-            "package.json": json.dumps({"name": "mixed"}),
+            "web/package.json": json.dumps({"name": "web"}),
             "graph.py": (
                 "from crewai import Crew\n"
                 "import os\n"

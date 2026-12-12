@@ -4738,7 +4738,17 @@ def test_mixed_repo_isolates_env_keys_and_tools_between_python_and_js(
             ),
         },
     )
-    [py_walk] = _walk(py_repo).agents
+    by_entry = {a.entry: a for a in _walk(py_repo).agents}
+    assert set(by_entry) == {"graph.py", "frontend/src/auth.ts"}
+    py_walk = by_entry["graph.py"]
+    fe_walk = by_entry["frontend/src/auth.ts"]
+    assert set(fe_walk.env_names) == {
+        "NEXTAUTH_SECRET",
+        "STRIPE_SECRET_KEY",
+        "OPENAI_API_KEY",
+    }
+    assert "DB_URL" not in fe_walk.env_names
+    assert fe_walk.tools == 3
     [py_upload] = _walk(py_repo, upload=True).agents
     py_desc = describe_entry(py_repo, "graph.py", "", deadline=FOREVER)
     assert py_desc is not None
@@ -4824,15 +4834,20 @@ def test_mixed_repo_isolates_env_keys_and_tools_between_python_and_js(
             "examples/agent.ts": (
                 "import { StateGraph } from '@langchain/langgraph';\n"
                 "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
-                "import { load } from './cfg.js';\n"
-                "load(process.env);\n"
+                "import { loadCfg } from './cfg.js';\n"
+                "function loadLocal(env: Record<string, string>) {\n"
+                "  if (!env.SIDE_JS_KEY) throw new Error('missing');\n"
+                "  return env.SIDE_JS_KEY;\n"
+                "}\n"
+                "loadLocal(process.env);\n"
+                "loadCfg(process.env);\n"
                 "export const tn = new ToolNode([t1, t2]);\n"
                 "export const g = new StateGraph<any>(s);\n"
             ),
             "examples/cfg.ts": (
-                "export function load(env: Record<string, string>) {\n"
-                "  if (!env.SIDE_JS_KEY) throw new Error('missing');\n"
-                "  return env.SIDE_JS_KEY;\n"
+                "export function loadCfg(env: Record<string, string>) {\n"
+                "  if (!env.SIDE_CFG_KEY) throw new Error('missing');\n"
+                "  return env.SIDE_CFG_KEY;\n"
                 "}\n"
             ),
         },
@@ -4841,24 +4856,35 @@ def test_mixed_repo_isolates_env_keys_and_tools_between_python_and_js(
     assert side_upload.entry == "examples/agent.ts"
     assert "SIDE_JS_KEY" in side_upload.env_names
     assert side_upload.tools == 2
+    [side_github] = _walk(side_js, upload=False).agents
+    assert side_github.subfolder == "examples"
+    assert {"SIDE_JS_KEY", "SIDE_CFG_KEY"} <= set(side_github.env_names)
+    assert side_github.tools == 2
 
     # 6. describe_entry skips opposite-language symlinks before reading (partial stays False).
-    sym_repo = tmp_path / "sym_isolation"
+    py_with_js_sym = tmp_path / "py_with_js_sym"
     _write(
-        sym_repo,
+        py_with_js_sym,
         {
             "pyproject.toml": "[project]\nname = 'app'\n",
-            "package.json": json.dumps({"name": "web"}),
             "agent.py": GRAPH + "import os\nos.environ['PY_KEY']\n",
+        },
+    )
+    os.symlink("/nonexistent/target.ts", py_with_js_sym / "web_link.ts")
+
+    js_with_py_sym = tmp_path / "js_with_py_sym"
+    _write(
+        js_with_py_sym,
+        {
+            "package.json": json.dumps({"name": "web"}),
             "src/bot.ts": "export const k = process.env.JS_KEY;\n",
             "dist/bundle.js": "export const d = process.env.DIST_KEY;\n",
         },
     )
-    os.symlink("/nonexistent/target.ts", sym_repo / "web_link.ts")
-    os.symlink("/nonexistent/target.py", sym_repo / "py_link.py")
+    os.symlink("/nonexistent/target.py", js_with_py_sym / "py_link.py")
 
-    py_sym = describe_entry(sym_repo, "agent.py", "", deadline=FOREVER)
-    js_sym = describe_entry(sym_repo, "src/bot.ts", "", deadline=FOREVER)
+    py_sym = describe_entry(py_with_js_sym, "agent.py", "", deadline=FOREVER)
+    js_sym = describe_entry(js_with_py_sym, "src/bot.ts", "", deadline=FOREVER)
     assert py_sym is not None and py_sym.partial is False and py_sym.env_names == ("PY_KEY",)
     assert js_sym is not None and js_sym.partial is False and js_sym.env_names == ("JS_KEY",)
 
