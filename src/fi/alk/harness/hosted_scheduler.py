@@ -46,7 +46,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import observability
 from .egress_failure import (
@@ -607,6 +607,8 @@ class CallOutcome:
     benchmark_verdict: dict[str, Any] | None = None
     # Advisory blocked outbound host(s) observed during the trial without confirming egress_blocked.
     blocked_egress_notes: tuple[str, ...] = ()
+    # (artifact_id_or_none, local_path) for uploaded/attempted media files safe to release after judging.
+    uploaded_files: tuple[tuple[str | None, str], ...] = ()
 
 
 class CallAborted(RuntimeError):
@@ -2513,6 +2515,7 @@ class _ScenarioContext:
     attempt: int = 1
     call: CallSummary | None = None
     visual_recorder: Any = None
+    uploaded_files: list[tuple[str | None, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -2971,6 +2974,22 @@ class HostedScheduler:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _release_uploaded(
+        self, files: Iterable[tuple[str | None, str | Path]]
+    ) -> None:
+        """Hosted only: remove media the platform acked or permanently refused. Local sinks keep every file."""
+        acknowledged = getattr(self._outbound, "acknowledged", None)
+        if not callable(acknowledged):
+            return
+        if self._pool.fenced is not None or getattr(self._outbound, "is_fenced", False):
+            return
+        for artifact_id, path in files:
+            if artifact_id is None or (artifact_id and acknowledged(artifact_id)):
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("uploaded file not removed: %s", type(exc).__name__)
+
     async def _upload_visual_artifacts(
         self, visual_recorder: Any, *, scenario_key: str, score: float | None = None
     ) -> None:
@@ -3048,6 +3067,7 @@ class HostedScheduler:
             if fp.is_file() and fp.stat().st_size > 0:
                 items.append((ArtifactKind.SCREENSHOT, fp))
 
+        media: list[tuple[str | None, Path]] = []
         for kind, path in items:
             if self._pool.fenced is not None:
                 return
@@ -3055,7 +3075,9 @@ class HostedScheduler:
                 data = await asyncio.to_thread(path.read_bytes)
                 if not data:
                     continue
-                await upload_fn(data, kind=kind, scenario_key=scenario_key)
+                artifact_id = await upload_fn(
+                    data, kind=kind, scenario_key=scenario_key
+                )
             except _FATAL_OUTBOUND as exc:
                 self._pool.mark_fenced(exc)
                 raise
@@ -3067,6 +3089,10 @@ class HostedScheduler:
                     path.name,
                     exc,
                 )
+            else:
+                if kind in (ArtifactKind.RECORDING_VIDEO, ArtifactKind.SCREENSHOT):
+                    media.append((artifact_id, path))
+        self._release_uploaded(media)
 
     async def _driver_crashed_receipt(
         self,
@@ -3568,24 +3594,28 @@ class HostedScheduler:
             await self._emit(self._outbound.receipt(outcome), what="receipt")
             return outcome
         finally:
-            if not world_resolved:
-                if self._pool.fenced is not None:
-                    # The exception that skipped every path above was a fence (or the pool was
-                    # already fenced by something else) -- the world itself never did anything
-                    # wrong. `mark_unhealthy()` here would emit a false `world_unhealthy` after the
-                    # run already stopped emitting, and schedule a `provision()` reconcile for a
-                    # job that is not coming back for it.
-                    await self._pool.release(world_index)
-                else:
-                    # Something blew past every handled path above (a bug in this module
-                    # itself) — the world must not be silently stranded outside the pool's
-                    # bookkeeping. Discarded rather than released: an exception here leaves its
-                    # state unknown, and world-handle-interface.md's own exception rule is
-                    # "discarded and re-provisioned, never reused."
-                    await self._pool.mark_unhealthy(
-                        world_index,
-                        cause="scenario driver crashed while holding this world",
-                    )
+            try:
+                if not world_resolved:
+                    if self._pool.fenced is not None:
+                        # The exception that skipped every path above was a fence (or the pool was
+                        # already fenced by something else) -- the world itself never did anything
+                        # wrong. `mark_unhealthy()` here would emit a false `world_unhealthy` after the
+                        # run already stopped emitting, and schedule a `provision()` reconcile for a
+                        # job that is not coming back for it.
+                        await self._pool.release(world_index)
+                    else:
+                        # Something blew past every handled path above (a bug in this module
+                        # itself) — the world must not be silently stranded outside the pool's
+                        # bookkeeping. Discarded rather than released: an exception here leaves its
+                        # state unknown, and world-handle-interface.md's own exception rule is
+                        # "discarded and re-provisioned, never reused."
+                        await self._pool.mark_unhealthy(
+                            world_index,
+                            cause="scenario driver crashed while holding this world",
+                        )
+            finally:
+                self._release_uploaded(context.uploaded_files)
+                context.uploaded_files.clear()
 
     async def _execute(
         self,
@@ -3885,6 +3915,8 @@ class HostedScheduler:
             try:
                 call_outcome = await self._await_call(call_task)
             except CallCancelled as exc:
+                if exc.partial is not None:
+                    context.uploaded_files.extend(exc.partial.uploaded_files)
                 # Checks never run on a cancelled call: every sub-goal unmeasured, the receipt points at what was kept.
                 return self._fault(
                     scenario,
@@ -3903,6 +3935,8 @@ class HostedScheduler:
                     mark_unhealthy=True,
                 )
             except CallAborted as exc:
+                if exc.partial is not None:
+                    context.uploaded_files.extend(exc.partial.uploaded_files)
                 call = self._call_summary(exc.partial)
                 code = _call_aborted_code(exc)
                 details: dict[str, Any] | None = None
@@ -3976,6 +4010,8 @@ class HostedScheduler:
         # Set the moment the call step returns, so a crash later in this method (e.g.
         # `world.read_only()` below) still reports the call that genuinely ran, not `null`.
         context.call = self._call_summary(call_outcome)
+        if call_outcome is not None:
+            context.uploaded_files.extend(call_outcome.uploaded_files)
         unenforced = next(
             (
                 str(one.get("message") or "")

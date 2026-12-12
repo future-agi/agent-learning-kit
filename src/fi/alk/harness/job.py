@@ -483,7 +483,9 @@ class HarnessArtifactPolicy(BaseModel):
     level: ArtifactLevel = ArtifactLevel.TRACES
     retention_days: int | None = Field(default=30, ge=1, le=3650)
     allow_bundle_download: bool = False
-    max_artifact_bytes: int = Field(default=1_073_741_824, ge=0)
+    max_artifact_bytes: int = Field(default=5_368_709_120, ge=0)
+    # Bytes of max_artifact_bytes only evidence kinds may use; absent from older platforms, so 0.
+    protected_evidence_bytes: int = Field(default=0, ge=0)
 
 
 class SandboxSecurityPolicy(BaseModel):

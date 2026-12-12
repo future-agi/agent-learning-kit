@@ -7659,3 +7659,297 @@ def test_target_agent_failed_errors_immediately_without_retrying() -> None:
         await pool.close()
 
     asyncio.run(scenario())
+
+
+def test_visual_media_removed_after_ack_and_refusal_json_and_unacked_kept(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.outbound import ArtifactKind
+    from fi.alk.harness.visual_evidence import VisualRecorder
+
+    out_dir = tmp_path / "visual"
+    recorder = VisualRecorder(out_dir, surface="browser", scenario_key="s1")
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    video_path = out_dir / "recording.webm"
+    video_path.write_bytes(b"video-bytes")
+    frame_acked = frames_dir / "step_001.png"
+    frame_queued = frames_dir / "step_002.png"
+    frame_refused = frames_dir / "step_003.png"
+    frame_errored = frames_dir / "step_004.png"
+    frame_acked.write_bytes(b"png-acked")
+    frame_queued.write_bytes(b"png-queued")
+    frame_refused.write_bytes(b"png-refused")
+    frame_errored.write_bytes(b"png-errored")
+    timeline_path = out_dir / "timeline.json"
+    timeline_path.write_text('{"steps":[]}', encoding="utf-8")
+    guards_path = out_dir / "cua_guards.json"
+    guards_path.write_text('{"guards":[]}', encoding="utf-8")
+    recorder.ordered_frames = lambda: [
+        frame_acked,
+        frame_queued,
+        frame_refused,
+        frame_errored,
+    ]
+    recorder.rlds_steps = lambda score=None: [{"step": 1, "score": score}]
+
+    class HostedLikeOutbound(FakeOutbound):
+        def __init__(self) -> None:
+            super().__init__()
+            self._acked_ids: set[str] = set()
+
+        def acknowledged(self, artifact_id: str) -> bool:
+            return artifact_id in self._acked_ids
+
+        async def upload_artifact(
+            self, data: bytes, *, kind: ArtifactKind, scenario_key: str | None = None
+        ) -> str | None:
+            if data == b"png-queued":
+                return "sha256:queued"
+            if data == b"png-refused":
+                return None
+            if data == b"png-errored":
+                raise RuntimeError("transient read error")
+            artifact_id = f"sha256:{kind.value}:{len(data)}"
+            self._acked_ids.add(artifact_id)
+            return artifact_id
+
+    async def exercise() -> None:
+        outbound = HostedLikeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=FakeCallRunner({}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        await scheduler._upload_visual_artifacts(recorder, scenario_key="s1", score=1.0)
+        await pool.close()
+
+    asyncio.run(exercise())
+
+    # Acked video/frame and permanently budget-refused frame are removed.
+    assert not video_path.exists()
+    assert not frame_acked.exists()
+    assert not frame_refused.exists()
+    # Transiently queued and raised-exception frames stay on disk.
+    assert frame_queued.is_file()
+    assert frame_errored.is_file()
+    # Small structured visual files always stay for post-run audit.
+    assert timeline_path.is_file()
+    assert guards_path.is_file()
+    assert (out_dir / "rlds_trajectory.jsonl").is_file()
+
+
+def test_visual_media_and_recordings_kept_when_fenced(tmp_path: Path) -> None:
+    from fi.alk.harness.outbound import ArtifactKind
+    from fi.alk.harness.visual_evidence import VisualRecorder
+
+    out_dir = tmp_path / "visual"
+    recorder = VisualRecorder(out_dir, surface="browser", scenario_key="s1")
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    frame_path = frames_dir / "step_001.png"
+    frame_path.write_bytes(b"png-bytes")
+    wav_path = tmp_path / "combined.wav"
+    wav_path.write_bytes(b"RIFF-wav")
+    recorder.ordered_frames = lambda: [frame_path]
+
+    class FencedHostedOutbound(FakeOutbound):
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_fenced = False
+
+        def acknowledged(self, artifact_id: str) -> bool:
+            return True
+
+        async def upload_artifact(
+            self, data: bytes, *, kind: ArtifactKind, scenario_key: str | None = None
+        ) -> str | None:
+            # Simulates OutboundAdapter._guarded latching a fence internally and returning None.
+            self.is_fenced = True
+            return None
+
+    async def exercise() -> None:
+        outbound = FencedHostedOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=FakeCallRunner({}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        await scheduler._upload_visual_artifacts(recorder, scenario_key="s1")
+        assert frame_path.is_file()
+
+        # Also check pool.fenced directly on _release_uploaded.
+        outbound.is_fenced = False
+        pool.mark_fenced(
+            HostedFencedError(
+                ChannelError(
+                    ChannelOutcome.FENCED, 403, "fenced", "attempt superseded"
+                )
+            )
+        )
+        scheduler._release_uploaded(
+            [("sha256:acked", str(wav_path)), (None, str(frame_path))]
+        )
+        assert wav_path.is_file()
+        assert frame_path.is_file()
+        await pool.close()
+
+    asyncio.run(exercise())
+
+
+def test_local_outbound_keeps_every_file(tmp_path: Path) -> None:
+    from fi.alk.harness.outbound import ArtifactKind
+    from fi.alk.harness.visual_evidence import VisualRecorder
+
+    out_dir = tmp_path / "visual"
+    recorder = VisualRecorder(out_dir, surface="browser", scenario_key="s1")
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    video_path = out_dir / "recording.webm"
+    video_path.write_bytes(b"video-bytes")
+    frame_acked = frames_dir / "step_001.png"
+    frame_refused = frames_dir / "step_002.png"
+    frame_acked.write_bytes(b"png-acked")
+    frame_refused.write_bytes(b"png-refused")
+    wav_acked = tmp_path / "acked.wav"
+    wav_refused = tmp_path / "refused.wav"
+    wav_acked.write_bytes(b"RIFF-1")
+    wav_refused.write_bytes(b"RIFF-2")
+    recorder.ordered_frames = lambda: [frame_acked, frame_refused]
+
+    class LocalOutboundWithUpload(FakeOutbound):
+        # Deliberately has no `acknowledged` method, like LocalCertifiedSink.
+        async def upload_artifact(
+            self, data: bytes, *, kind: ArtifactKind, scenario_key: str | None = None
+        ) -> str | None:
+            return None if data == b"png-refused" else "sha256:local"
+
+    async def exercise() -> None:
+        outbound = LocalOutboundWithUpload()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(self, scenario, runtime):
+                return replace(
+                    _call_outcome(turns=2),
+                    recording=str(wav_acked),
+                    uploaded_files=(
+                        ("sha256:local", str(wav_acked)),
+                        (None, str(wav_refused)),
+                    ),
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        await scheduler._upload_visual_artifacts(recorder, scenario_key="s1")
+        await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    sub_goals=[FakeSubGoal("g", lambda w, c: True)],
+                    requires_tool_evidence=False,
+                )
+            ]
+        )
+        await pool.close()
+
+    asyncio.run(exercise())
+
+    assert video_path.is_file()
+    assert frame_acked.is_file()
+    assert frame_refused.is_file()
+    assert wav_acked.is_file()
+    assert wav_refused.is_file()
+
+
+def test_recording_survives_judging_then_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wav_acked = tmp_path / "combined.wav"
+    wav_refused = tmp_path / "stereo.wav"
+    wav_queued = tmp_path / "input.wav"
+    wav_acked.write_bytes(b"RIFF-combined")
+    wav_refused.write_bytes(b"RIFF-stereo")
+    wav_queued.write_bytes(b"RIFF-input")
+
+    existed_during_judge: dict[str, bool] = {}
+
+    async def _joint(goals, world, calls, *, messages=(), recording=None):
+        existed_during_judge["acked"] = wav_acked.is_file()
+        existed_during_judge["refused"] = wav_refused.is_file()
+        existed_during_judge["queued"] = wav_queued.is_file()
+        existed_during_judge["recording_matches"] = recording == str(wav_acked)
+        return {goal.name: (True, "ok") for goal in goals}
+
+    class HostedOutbound(FakeOutbound):
+        def acknowledged(self, artifact_id: str) -> bool:
+            return artifact_id == "sha256:acked"
+
+    async def exercise() -> None:
+        outbound = HostedOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(self, scenario, runtime):
+                return replace(
+                    _call_outcome(turns=4),
+                    recording=str(wav_acked),
+                    recording_artifacts=("sha256:acked", "sha256:queued"),
+                    uploaded_files=(
+                        ("sha256:acked", str(wav_acked)),
+                        (None, str(wav_refused)),
+                        ("sha256:queued", str(wav_queued)),
+                    ),
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            joint_judge=_joint,
+        )
+        scenarios = [
+            FakeScenario(
+                "pay",
+                "id-1",
+                sub_goals=[
+                    FakeSubGoal("confirmed", lambda w, c: None, judged="judge"),
+                    FakeSubGoal("refused_card", lambda w, c: None, judged="judge"),
+                ],
+                requires_tool_evidence=False,
+            )
+        ]
+        result = await scheduler.run(scenarios)
+        assert result.receipts[0].status == "passed"
+        await pool.close()
+
+    monkeypatch.setenv(hs.JUDGE_MODE_ENV, "")
+    asyncio.run(exercise())
+
+    assert existed_during_judge == {
+        "acked": True,
+        "refused": True,
+        "queued": True,
+        "recording_matches": True,
+    }
+    assert not wav_acked.exists()
+    assert not wav_refused.exists()
+    assert wav_queued.is_file()
