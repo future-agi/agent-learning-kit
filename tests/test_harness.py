@@ -9808,6 +9808,300 @@ def test_platform_headers_carry_the_explicit_workspace(monkeypatch):
     assert headers["X-Workspace-Id"] == "workspace-123"
 
 
+@pytest.mark.parametrize("operation", ["provision", "start"])
+def test_platform_create_reuses_timeout_key_but_not_for_a_rerun(monkeypatch, operation):
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    sent = []
+
+    def send(request):
+        sent.append((request.get_header("Idempotency-key"), request.data))
+        if len(sent) == 1:
+            raise TimeoutError("lost response")
+        return BytesIO(b'{"result": {}}')
+
+    monkeypatch.setattr(platform, "_open", send)
+    api = platform.Platform("https://platform.example", "key", "secret")
+
+    def create(**kwargs):
+        if operation == "provision":
+            return api.provision("suite", [{"name": "caller"}], **kwargs)
+        return api.start("rt-1", ["sid-1"], **kwargs)
+
+    with pytest.raises(platform.PlatformError) as lost:
+        create()
+    key = sent[0][0]
+    assert key and lost.value.idempotency_key == key
+    create(idempotency_key=key)
+    create()
+    assert sent[1] == sent[0]
+    assert sent[2][0] and sent[2][0] != key
+
+
+def test_begin_replays_both_creates_after_lost_start_response(monkeypatch):
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    provisions = []
+    starts = []
+    batches = []
+
+    def send(request):
+        key = request.get_header("Idempotency-key")
+        if request.full_url.endswith("/provision/"):
+            provisions.append((key, request.data))
+            return BytesIO(b'{"result":{"run_test_id":"rt","scenario_ids":["sid"]}}')
+        if request.full_url.endswith("/test-executions/"):
+            starts.append((key, request.data))
+            if len(starts) == 1:
+                raise TimeoutError("lost start response")
+            return BytesIO(b'{"result":{"test_execution_id":"te"}}')
+        batches.append(key)
+        return BytesIO(b'{"result":{"call_execution_ids":["ce"]}}')
+
+    monkeypatch.setattr(platform, "_open", send)
+    monkeypatch.setenv("ALK_HARNESS_JOB_ID", "job")
+    scenarios = [Scenario(name="caller")]
+
+    def begin(**kwargs):
+        api = platform.Platform("https://platform.example", "key", "secret")
+        return platform.begin(scenarios, name="suite", platform=api, **kwargs)
+
+    with pytest.raises(platform.PlatformError) as lost:
+        begin()
+    assert provisions[0][0] and starts[0][0] and provisions[0][0] != starts[0][0]
+    key = lost.value.idempotency_key
+    assert key
+    reported, calls = begin(idempotency_key=key)
+    assert (reported.run_test_id, reported.test_execution_id) == ("rt", "te")
+    assert calls == ["ce"]
+    assert provisions[0] == provisions[1]
+    assert starts[0] == starts[1]
+    assert json.loads(starts[0][1])["harness_job_id"] == "job"
+    assert json.loads(starts[0][1])["scenario_ids"] == ["sid"]
+    begin()
+    assert provisions[2][0] and provisions[2][0] != provisions[0][0]
+    assert starts[2][0] and starts[2][0] != starts[0][0]
+    assert batches == [None, None]
+
+
+@pytest.mark.parametrize("operation", ["provision", "start"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"result":{}}',
+        '{"result":null}',
+        '{"result":["ID"]}',
+        '{"result":"ID"}',
+        '{"result":{"ID":null}}',
+        '{"result":{"ID":""}}',
+        '{"result":{"ID":"  "}}',
+        '{"result":{"ID":true}}',
+        '{"result":{"ID":1.5}}',
+        '{"result":{"ID":["rt"]}}',
+        '{"result":{"ID":{"id":"rt"}}}',
+    ],
+)
+def test_begin_carries_the_retry_key_when_a_create_answers_without_an_id(
+    monkeypatch, operation, answer
+):
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    answers = {
+        "/provision/": b'{"result":{"run_test_id":"rt","scenario_ids":["sid"]}}',
+        "/test-executions/": b'{"result":{"test_execution_id":"te"}}',
+        "/batch/": b'{"result":{"call_execution_ids":["ce"]}}',
+    }
+    empty = "/provision/" if operation == "provision" else "/test-executions/"
+    field = "run_test_id" if operation == "provision" else "test_execution_id"
+    unusable = answer.replace("ID", field).encode()
+    answered_empty = []
+    sent = []
+
+    def send(request):
+        path = next(one for one in answers if request.full_url.endswith(one))
+        sent.append((path, request.get_header("Idempotency-key")))
+        if path == empty and not answered_empty:
+            answered_empty.append(path)
+            return BytesIO(unusable)
+        return BytesIO(answers[path])
+
+    monkeypatch.setattr(platform, "_open", send)
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    scenarios = [Scenario(name="caller")]
+
+    def begin(**kwargs):
+        api = platform.Platform("https://platform.example", "key", "secret")
+        return platform.begin(scenarios, name="suite", platform=api, **kwargs)
+
+    with pytest.raises(platform.PlatformError) as no_id:
+        begin()
+    key = no_id.value.idempotency_key
+    assert key
+    first = list(sent)
+    # Nothing is sent after the answer that holds no usable id.
+    assert [path for path, _ in first] == (
+        ["/provision/"] if operation == "provision" else ["/provision/", "/test-executions/"]
+    )
+    sent.clear()
+    reported, calls = begin(idempotency_key=key)
+    assert (reported.run_test_id, reported.test_execution_id, calls) == ("rt", "te", ["ce"])
+    assert first and all(header for _, header in first)
+    assert sent[: len(first)] == first
+
+
+def test_platform_error_carries_the_retry_key_when_the_error_body_cannot_be_read(
+    monkeypatch,
+):
+    import urllib.error
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    class SlowBody(BytesIO):
+        def read(self, *args):
+            raise TimeoutError("error body read timed out")
+
+    sent = []
+
+    def send(request):
+        sent.append(request.get_header("Idempotency-key"))
+        raise urllib.error.HTTPError(request.full_url, 503, "unavailable", {}, SlowBody())
+
+    monkeypatch.setattr(platform, "_open", send)
+    api = platform.Platform("https://platform.example", "key", "secret")
+
+    with pytest.raises(platform.PlatformError) as refused:
+        api.provision("suite", [{"name": "caller"}])
+    assert "(503)" in str(refused.value)
+    assert sent[0] and refused.value.idempotency_key == sent[0]
+
+
+def test_begin_sends_the_retry_key_only_to_platform_methods_that_take_it(monkeypatch):
+    from fi.alk.harness import platform
+
+    keys = []
+
+    class Override(platform.Platform):
+        def provision(self, name, personas, modality="text"):
+            keys.append("")
+            return {"run_test_id": "rt", "scenario_ids": ["sid"]}
+
+        def start(
+            self,
+            run_test_id,
+            scenario_ids=None,
+            *,
+            harness_job_id="",
+            scenario_selectors=None,
+        ):
+            keys.append("")
+            return {"test_execution_id": "te"}
+
+        def batch(self, test_execution_id, count):
+            return {"call_execution_ids": ["ce"]}
+
+    class Forwarding(Override):
+        def provision(self, name, personas, modality="text", **kwargs):
+            keys.append(kwargs.get("idempotency_key", ""))
+            return {"run_test_id": "rt", "scenario_ids": ["sid"]}
+
+        def start(self, run_test_id, scenario_ids=None, **kwargs):
+            keys.append(kwargs.get("idempotency_key", ""))
+            return {"test_execution_id": "te"}
+
+    class Mixed(Forwarding):
+        provision = Override.provision
+
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    for kind in (Override, Forwarding, Mixed):
+        api = kind("https://platform.example", "key", "secret")
+        reported, calls = platform.begin(
+            [Scenario(name="caller")], name="suite", platform=api
+        )
+        assert (reported.run_test_id, reported.test_execution_id, calls) == (
+            "rt",
+            "te",
+            ["ce"],
+        )
+    assert keys[:2] == ["", ""]
+    assert keys[2] and keys[3] and keys[2] != keys[3]
+    assert keys[4:] == ["", ""]
+
+
+@pytest.mark.parametrize("legacy", ["provision", "start"])
+def test_begin_hands_back_no_retry_key_it_cannot_replay(monkeypatch, legacy):
+    from fi.alk.harness import platform
+
+    called = []
+    sent = []
+
+    def send(request):
+        sent.append((request.full_url, request.get_header("Idempotency-key")))
+        raise TimeoutError("lost response")
+
+    class LegacyProvision(platform.Platform):
+        def provision(self, name, personas, modality="text"):
+            called.append("provision")
+            return {"run_test_id": "rt", "scenario_ids": ["sid"]}
+
+    class LegacyStart(platform.Platform):
+        def start(
+            self,
+            run_test_id,
+            scenario_ids=None,
+            *,
+            harness_job_id="",
+            scenario_selectors=None,
+        ):
+            called.append("start")
+            return {"test_execution_id": "te"}
+
+    monkeypatch.setattr(platform, "_open", send)
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    kind = LegacyProvision if legacy == "provision" else LegacyStart
+    api = kind("https://platform.example", "key", "secret")
+    scenarios = [Scenario(name="caller")]
+
+    # The inherited create sends a key of its own, which begin does not replay.
+    with pytest.raises(platform.PlatformError) as lost:
+        platform.begin(scenarios, name="suite", platform=api)
+    assert len(sent) == 1 and sent[0][1]
+    assert lost.value.idempotency_key == ""
+
+    called.clear()
+    sent.clear()
+    with pytest.raises(platform.PlatformError) as refused:
+        platform.begin(scenarios, name="suite", platform=api, idempotency_key="retry-key")
+    assert refused.value.idempotency_key == ""
+    assert (called, sent) == ([], [])
+
+    # A reused run test is only started, so a start that takes the key still replays it.
+    with pytest.raises(platform.PlatformError) as reused:
+        platform.begin(
+            scenarios,
+            name="suite",
+            run_test_id="rt",
+            platform=api,
+            idempotency_key="retry-key",
+        )
+    if legacy == "provision":
+        assert sent == [
+            (
+                f"https://platform.example{platform.INGESTION}/run-tests/rt/test-executions/",
+                "retry-key:start",
+            )
+        ]
+        assert reused.value.idempotency_key == "retry-key"
+    else:
+        assert (called, sent, reused.value.idempotency_key) == ([], [], "")
+
+
 @pytest.mark.parametrize(
     "env",
     [
