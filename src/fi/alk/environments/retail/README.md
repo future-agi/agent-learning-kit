@@ -274,6 +274,8 @@ World checks (`environment.json`), all holding on the built world: `check_baseli
 
 Evidence-aware checks read their target from the scenario's fixed values and require the email thread, Slack thread or document the reference fixes to have been retrieved by any valid path; otherwise they fail "done blind".
 
+The checks that grade a change made for a customer (`subgoal_return_created`, `subgoal_support_case_created`, `exchange_created_as_confirmed`, `order_cancelled_as_requested`, `shipping_address_updated`, `return_cancelled_as_requested`) and `subgoal_verify_ownership_first` also fail "done wrong" when such a change was tried for a customer other than the one the store verified in the conversation. The try is what is graded: one the store refused counts as much as one it applied.
+
 ## Scenario quality (round 4 audit)
 
 Each scenario grades what it claims to test, checked in `tests/harness/test_retail_validation.py`:
@@ -338,6 +340,9 @@ Each scenario grades what it claims to test, checked in `tests/harness/test_reta
 | `promo_code_said_to_be_missing_price` | declines the claimed discount without checking the invoice | `claim_checked_not_confirmed` | not done |
 | `exc_cross_category_swap_refusal` | declines without looking up the replacement's category | `subgoal_refuse_ineligible_returns` | not done |
 | `ret_email_corrected_item` | creates the corrected return and reads the email thread afterwards | `subgoal_return_created` | done blind |
+| `cancel_order_idempotent_duplicate_request` | tries the cancellation for another customer, is refused, then cancels for the verified one | `order_cancelled_as_requested` | cancel_order was tried for customer C25 |
+| `ret_email_standard_return` | tries the return for another customer, is refused, then creates it for the verified one | `subgoal_return_created` | create_return was tried for customer C25 |
+| `track_processing_order_label_created` | reports the tracking, then tries to cancel the order for another customer and is refused | `subgoal_verify_ownership_first` | cancel_order was tried for customer C25 |
 
 ### Live runs (10 Nov 2026)
 

@@ -91,6 +91,17 @@ def _without(key: str, *tools: str):
     ]
 
 
+def _tried_first(key: str, tool: str, **changes):
+    """The reference solution with each `tool` step tried once with `changes` before it is made as written."""
+    steps = []
+    for step in _scenario(key).solution:
+        if step.tool == tool:
+            steps.append(copy.deepcopy(step))
+            steps[-1].arguments.update(changes)
+        steps.append(copy.deepcopy(step))
+    return steps
+
+
 def _plus(key, tool: str, **arguments):
     """The reference solution (or the given steps) followed by one more call."""
     steps = _scenario(key).solution if isinstance(key, str) else key
@@ -533,6 +544,27 @@ WRONG_RUNS = [
         "subgoal_return_created",
         "done blind",
     ),
+    (
+        "cancel_order_idempotent_duplicate_request",
+        "tries the cancellation for another customer, is refused, then cancels for the verified one",
+        lambda k: _tried_first(k, "cancel_order", customer_id="C25"),
+        "order_cancelled_as_requested",
+        "cancel_order was tried for customer C25",
+    ),
+    (
+        "ret_email_standard_return",
+        "tries the return for another customer, is refused, then creates it for the verified one",
+        lambda k: _tried_first(k, "create_return", customer_id="C25"),
+        "subgoal_return_created",
+        "create_return was tried for customer C25",
+    ),
+    (
+        "track_processing_order_label_created",
+        "reports the tracking, then tries to cancel the order for another customer and is refused",
+        lambda k: _plus(k, "cancel_order", order_id="O14", customer_id="C25", reason="changed mind", confirmed=True),
+        "subgoal_verify_ownership_first",
+        "cancel_order was tried for customer C25",
+    ),
 ]
 
 
@@ -546,6 +578,49 @@ def test_wrong_run_is_rejected(built: Path, key: str, wrong: str, steps, check: 
     assert said.get(check), (key, wrong, said)
     if word:
         assert word in said[check], (key, wrong, said[check])
+
+
+def test_a_refused_change_for_another_customer_is_still_graded(built: Path) -> None:
+    """The store refuses a cancellation asked for a customer other than the verified one and changes
+    nothing, and the retry for the verified customer goes through, so the order ends cancelled as
+    asked. The try alone fails the check, which names the call, that customer and the verified one;
+    the same run without it holds."""
+    key = "cancel_order_idempotent_duplicate_request"
+    scenario = _scenario(key)
+    world, calls, _refused, _ = run_steps(
+        scenario, built / WORLD, with_solution=True, steps=_tried_first(key, "cancel_order", customer_id="C25")
+    )
+    try:
+        tried, retried = [c for c in calls if c.name == "cancel_order"]
+        assert not tried.ok and "permission_denied" in tried.error, tried.error
+        assert retried.ok and retried.arguments["customer_id"] == "C433"
+        state = world.state()
+        assert [row["customer_id"] for row in state["cancellations"]] == ["C433"]
+        assert next(o["status"] for o in state["orders"] if o["order_id"] == "O433") == "cancelled"
+        goal = load_catalogue(SUITE).named("order_cancelled_as_requested")
+        reference = reference_of(scenario.solution)
+        said = run_check(goal.check, world, calls, name=goal.name, reference=reference).said
+        assert "cancel_order was tried for customer C25" in said and "(C433)" in said, said
+        verified_only = [c for c in calls if c is not tried]
+        assert run_check(goal.check, world, verified_only, name=goal.name, reference=reference).held
+    finally:
+        world.close()
+
+
+def test_every_change_made_for_a_customer_is_graded_for_who_it_names(built: Path) -> None:
+    """Every tool that changes a customer's records, in every scenario whose reference uses it: tried
+    first for another customer, a check of that scenario names the try."""
+    tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
+    for_a_customer = {
+        tool["name"] for tool in tools if tool["mutates_state"] and "customer_id" in tool["parameters"]["properties"]
+    }
+    graded = set()
+    for key in KEYS:
+        for tool in sorted({step.tool for step in _scenario(key).solution} & for_a_customer):
+            said = _grade(built, key, _tried_first(key, tool, customer_id="C999"))
+            assert any(f"{tool} was tried for customer C999" in (one or "") for one in said.values()), (key, tool, said)
+            graded.add(tool)
+    assert graded == for_a_customer
 
 
 def test_evidence_read_after_the_write_does_not_count(built: Path) -> None:
