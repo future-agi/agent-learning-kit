@@ -704,6 +704,10 @@ def test_a_code_agent_whose_two_tools_share_one_function_is_refused_with_that_re
     assert "describe_records, query_records share one function (graph.make_tools)" in refused.value.detail
     assert "lookup_order" not in refused.value.detail
 
+    # A binding that gives the agent none of the shared tools is not refused for them.
+    process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+
 
 @pytest.mark.parametrize(
     ("command", "module", "safe_path"),

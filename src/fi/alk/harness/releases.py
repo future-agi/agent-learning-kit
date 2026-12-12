@@ -3248,7 +3248,8 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
-        shared = tools_sharing_a_callable(own) - stdio_tools
+        # Only the tools this binding gives the agent: a shared function it is not given does not block it.
+        shared = (tools_sharing_a_callable(own) & set(agent_tools)) - stdio_tools
         if shared:
             # The door can't tell their calls apart, so it binds none of them: say why, not "not in its process".
             functions = sorted({f"{item['module']}.{item['callable']}" for item in own if item["name"] in shared})
