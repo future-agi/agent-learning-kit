@@ -3511,6 +3511,49 @@ def channel_bypasses(calls: Sequence[Call], contract_workers: Sequence[Any]) -> 
                 worker = call_worker(record, contract_workers)
         if worker:
             found.append({"worker": worker, "tool": call.name, "at": call.at})
+    found += _cross_channel_calls(calls, contract_workers, separate, traced, used)
+    return found
+
+
+def _beside(record: Call, call: Call) -> bool:
+    """Whether the app's record of a call and the door's row can be one call: the same tool and arguments, both
+    timed and close together."""
+    return (
+        _tool_key(record.name) == _tool_key(call.name)
+        and same_json(record.arguments, call.arguments)
+        # A row or record with no time cannot be placed beside the other, so it is never paired.
+        and bool(record.at and call.at)
+        and abs(record.at - call.at) <= _BYPASS_PAIR_SECONDS
+    )
+
+
+def _cross_channel_calls(
+    calls: Sequence[Call],
+    contract_workers: Sequence[Any],
+    separate: set[str],
+    traced: list[Call],
+    used: set[int],
+) -> list[dict[str, Any]]:
+    """The calls a separate worker made on another separate worker's channel: the door held the call to the channel
+    owner's limits and logged it as the owner's, and the app's own record names the other worker. Both are reported:
+    the caller's limits were never applied, and the owner's lane holds a call it did not make. Only an unambiguous
+    pairing counts: one record of another worker beside the row, none of the owner, and no row of the caller's own."""
+    found: list[dict[str, Any]] = []
+    for call in calls:
+        owner = call.channel or ""
+        if owner not in separate:
+            continue
+        near = [index for index, one in enumerate(traced) if index not in used and _beside(one, call)]
+        callers = {call_worker(traced[index], contract_workers) for index in near}
+        others = [index for index in near if call_worker(traced[index], contract_workers) not in ("", owner)]
+        if len(others) != 1 or owner in callers:
+            continue
+        caller = call_worker(traced[others[0]], contract_workers)
+        if caller not in separate or any(one.channel == caller and _beside(traced[others[0]], one) for one in calls):
+            continue
+        used.add(others[0])
+        found.append({"worker": caller, "tool": call.name, "at": call.at, "channel": owner})
+        found.append({"worker": owner, "tool": call.name, "at": call.at, "channel": owner})
     return found
 
 
@@ -3543,13 +3586,27 @@ def channel_bypass_notices(calls: Sequence[Call], bundle_dir: Any) -> list[dict[
         return []
     ids = list(dict.fromkeys(one["worker"] for one in found))
     names = {str(one.get("id")): str(one.get("name") or one.get("id")) for one in workers}
+    shared = list(dict.fromkeys(one["worker"] for one in found if not one.get("channel")))
+    crossed = list(
+        dict.fromkeys(
+            (one["worker"], one["channel"]) for one in found if one.get("channel") and one["worker"] != one["channel"]
+        )
+    )
+    said = []
+    if shared:
+        said.append(
+            f"{', '.join(names.get(one, one) for one in shared)} used the app's connection instead of their own, so "
+            "their limits weren't enforced for those calls"
+        )
+    said += [
+        f"{names.get(caller, caller)} called through {names.get(owner, owner)}'s connection, so those calls were held "
+        f"to {names.get(owner, owner)}'s limits and logged as its own"
+        for caller, owner in crossed
+    ]
     return [
         {
             "code": WORKER_CHANNEL_BYPASSED,
-            "message": (
-                f"{', '.join(names.get(one, one) for one in ids)} used the app's connection instead of their own, so "
-                "their limits weren't enforced for those calls; their own checks were not graded."
-            ),
+            "message": f"{'; '.join(said)}; their own checks were not graded.",
             "workers": ids,
         }
     ]
