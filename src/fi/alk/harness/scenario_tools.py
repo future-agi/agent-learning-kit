@@ -4751,10 +4751,11 @@ def scenario_tools(
         "Python, or the name of a sub-goal in the catalogue), the calls an agent makes in that "
         "situation (played through a throwaway copy of the world, as in try_calls), and the "
         "reference a scenario would hand it (steps with `tool`, `arguments` and `fixed`). You see "
-        "whether the check held and what it said. Try each sub-goal once, when you write it or first "
+        "whether the check held and what it said. Try each Python check once, when you write it or first "
         "name it: "
         "an agent that does it right another way its instructions allow must pass, and an agent "
-        "that gets a fixed value wrong must fail. Nothing is saved.",
+        "that gets a fixed value wrong must fail. LLM-judged goals have no Python check: their "
+        "criteria apply to the live conversation, so this probe cannot settle them. Nothing is saved.",
         schema(
             {"check": str, "calls": list, "reference": list, "setup_code": str},
             ["check", "calls"],
@@ -4764,6 +4765,12 @@ def scenario_tools(
         source = str(args.get("check") or "")
         named = catalogue.named(source.strip())
         if named is not None:
+            if not named.check.strip() and named.judged.strip():
+                return _ok(
+                    f"NOT RUN: {named.name} is judged from the live conversation; "
+                    "it has no Python check to execute. Keep it on relevant scenarios. "
+                    "No pass or fail verdict was produced.\nCriteria: " + named.judged
+                )
             source = named.check
         if "def check(" not in source:
             return _err(
