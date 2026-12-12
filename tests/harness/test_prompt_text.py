@@ -12,6 +12,7 @@ import pytest
 
 from fi.alk.harness.contract import AgentContract, PromptSource
 from fi.alk.harness.tools import _copy_prompt, contract_tools
+from fi.alk.providers.agent import build_authored_agent
 
 REPO = Path(__file__).resolve().parents[2]
 PYDANTIC_AI = REPO / "examples" / "harness" / "pydantic_ai_support" / "agent.py"
@@ -620,3 +621,136 @@ def test_parts_that_never_held_the_quote_keep_their_lines_as_written(tmp_path) -
         f"PERSONA = {_PERSONA!r}",
         f"RULES = {_RULES!r}",
     ]
+
+
+# What is saved beside the name it is given to, and what is only known when the agent runs
+
+
+def _save_files(
+    tmp_path: Path, files: dict[str, str], quote: str, label: bool
+) -> tuple:
+    """A save naming the first line of each file as a part of the prompt (labelled, so each part
+    keeps its own copy); the contract as saved, as text, and the agent document built from it."""
+    for name, source in files.items():
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a return"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_order", "args": ["order_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [
+            {
+                "path": name,
+                "start_line": 1,
+                "end_line": 1,
+                **({"label": name.split(".")[0]} if label else {}),
+            }
+            for name in files
+        ],
+    }
+    for _ in range(4):
+        result = asyncio.run(submit.handler(dict(call)))
+        if not result.get("is_error"):
+            break
+    assert not result.get("is_error"), result
+    raw = (destination / "contract.json").read_text(encoding="utf-8")
+    return json.loads(raw), raw, build_authored_agent(json.loads(raw))
+
+
+def test_a_value_masked_beside_its_name_is_never_saved_as_bare_text(tmp_path) -> None:
+    secret = "blue-hunter-42"
+
+    saved, raw, agent = _save_files(
+        tmp_path,
+        {
+            "persona.py": 'BASE = "You are the door agent."\n',
+            "door.py": f'DOOR_PASSWORD = "{secret}"\n',
+        },
+        "You are the door agent.",
+        label=True,
+    )
+
+    assert secret not in raw
+    assert secret not in json.dumps(agent)
+    # The prompt is kept as the lines are written, as it is when any part is masked.
+    assert saved["system_prompt_excerpt"].startswith('BASE = "You are')
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param(
+            'P = ("Hello {user}. Be brief.").format(user=u)\n', 1, 1, id="format"
+        ),
+        pytest.param(
+            'P = (\n    "Greet NAME politely."\n).replace("NAME", name)\n',
+            2,
+            2,
+            id="replace",
+        ),
+        pytest.param(
+            'P = (\n    "Be brief. "\n    + EXTRA\n)\n', 2, 2, id="joined-to-a-name"
+        ),
+        pytest.param(
+            'P = """\nHello {user}.\nBe brief.\n""".format(user=u)\n',
+            2,
+            3,
+            id="inside-format",
+        ),
+        pytest.param('P = "Hello %s. Be brief." % name\n', 1, 1, id="percent"),
+        pytest.param(
+            'P = dedent("Be brief and kind to everyone.")\n', 1, 1, id="call-argument"
+        ),
+    ],
+)
+def test_text_that_code_just_outside_the_lines_changes_stays_as_written(
+    tmp_path, source, start, end
+) -> None:
+    excerpt, as_text = copied(tmp_path, source, start, end)
+
+    assert as_text == []
+    assert excerpt == as_written(source, start, end)
+
+
+@pytest.mark.parametrize(
+    ("source", "text"),
+    [
+        pytest.param(
+            'P = ("Be brief. "\n     "Be kind.")\n',
+            "Be brief. Be kind.",
+            id="side-by-side",
+        ),
+        pytest.param(
+            'agent = Agent(model, instructions="Be brief.")\n',
+            "Be brief.",
+            id="keyword",
+        ),
+    ],
+)
+def test_text_given_to_a_name_or_a_keyword_is_still_text(
+    tmp_path, source, text
+) -> None:
+    assert copied(tmp_path, source, 1, source.count("\n"))[1] == [text]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param('Tone: "Speak kindly to every customer."', id="a-key-and-a-quote"),
+        pytest.param('greeting = "You are the door agent."', id="an-assignment"),
+    ],
+)
+def test_a_prompt_saved_as_text_reaches_the_agent_document_whole(
+    tmp_path, text
+) -> None:
+    saved, _, agent = _save_files(
+        tmp_path, {"agent.py": f"PROMPT = {text!r}\n"}, text, label=False
+    )
+
+    assert saved["system_prompt_excerpt"] == text
+    assert agent["behaviour"][0]["instructions"] == text
