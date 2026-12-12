@@ -2381,7 +2381,9 @@ def test_a_build_started_from_the_agents_reading_keeps_its_modality(tmp_path):
     assert load(tmp_path).modality == "chat"
     assert not any("modality" in one for one in load(tmp_path).amendments)
 
-    same, said = set_modality(contract, tmp_path, modality="chat", why="it is a chat agent")
+    same, said = set_modality(
+        contract, tmp_path, modality="chat", why="it is a chat agent"
+    )
     assert not same and "already says chat" in said
 
 
@@ -8005,7 +8007,9 @@ def _run_converse_with_turns(monkeypatch, turns, replies=("Sure, checking.",)):
     return transcript, agent_heard
 
 
-def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(monkeypatch):
+def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(
+    monkeypatch,
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.run.conversation import SIMULATOR_FAILED
@@ -8748,7 +8752,9 @@ def test_platform_evals_uses_harness_platform_under_hosted_and_never_leaks_ambie
     monkeypatch.setenv("FI_BASE_URL", "https://customer-fi.invalid")
     assert not platform_evals.configured()
     with pytest.raises(RuntimeError, match="not configured"):
-        platform_evals.judge_builtin("customer_agent_task_completion", {"conversation": "hi"})
+        platform_evals.judge_builtin(
+            "customer_agent_task_completion", {"conversation": "hi"}
+        )
 
     monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform.example.test")
     monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-key")
@@ -8762,9 +8768,15 @@ def test_platform_evals_uses_harness_platform_under_hosted_and_never_leaks_ambie
             init_calls.append(kwargs)
 
         def evaluate(self, *, eval_templates, inputs, model_name):
-            output = "Pass" if eval_templates == "customer_agent_task_completion" else {"choice": "4"}
+            output = (
+                "Pass"
+                if eval_templates == "customer_agent_task_completion"
+                else {"choice": "4"}
+            )
             return SimpleNamespace(
-                eval_results=[SimpleNamespace(output=output, reason="ok", model=model_name)]
+                eval_results=[
+                    SimpleNamespace(output=output, reason="ok", model=model_name)
+                ]
             )
 
     monkeypatch.setattr("fi.evals.Evaluator", FakeEvaluator)
@@ -9858,7 +9870,9 @@ def test_platform_headers_carry_the_explicit_workspace(monkeypatch):
         },
     ],
 )
-def test_platform_credentials_are_atomic_and_never_fallback_under_hosted(monkeypatch, env):
+def test_platform_credentials_are_atomic_and_never_fallback_under_hosted(
+    monkeypatch, env
+):
     from fi.alk.harness import platform
 
     for name in (
@@ -13424,7 +13438,10 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(
         ]
 
     # No workers: nothing about them.
-    assert all("worker:refund" not in text and "worker:order_lookup" not in text for text in descriptions())
+    assert all(
+        "worker:refund" not in text and "worker:order_lookup" not in text
+        for text in descriptions()
+    )
     # Undeclared binding defaults to shared (no worker:<id> subject); separate workers get worker:<id>.
     contract.workers = [
         DeclaredWorker(

@@ -75,7 +75,9 @@ def _adopt(session: sessions.Session) -> None:
     source = None
     if session.source and session.kind:
         try:
-            source = resolve(session.kind, name=session.agent or session.id, root=session.source)
+            source = resolve(
+                session.kind, name=session.agent or session.id, root=session.source
+            )
         except Exception:
             source = None
     current = session
@@ -92,7 +94,12 @@ class Said(BaseModel):
 
 
 def _payload(event) -> str:
-    body = {"kind": event.kind, "text": event.text, "tool": event.tool, "detail": event.detail}
+    body = {
+        "kind": event.kind,
+        "text": event.text,
+        "tool": event.tool,
+        "detail": event.detail,
+    }
     return f"data: {json.dumps(body, default=str)}\n\n"
 
 
@@ -144,17 +151,38 @@ async def _stream_turn(coro_factory):
         except asyncio.CancelledError:
             queue.put_nowait(
                 _payload(
-                    type("E", (), {"kind": "done", "text": "", "tool": "", "detail": {
-                        "outcome": "stopped",
-                        "error": "stopped. The stage is closed; say something to start it again."}})()
+                    type(
+                        "E",
+                        (),
+                        {
+                            "kind": "done",
+                            "text": "",
+                            "tool": "",
+                            "detail": {
+                                "outcome": "stopped",
+                                "error": "stopped. The stage is closed; say something to start it again.",
+                            },
+                        },
+                    )()
                 )
             )
             raise
         except Exception as failed:
             queue.put_nowait(
                 _payload(
-                    type("E", (), {"kind": "done", "text": "", "tool": "", "detail": {
-                        "outcome": "failed", "error": f"{type(failed).__name__}: {failed}"}})()
+                    type(
+                        "E",
+                        (),
+                        {
+                            "kind": "done",
+                            "text": "",
+                            "tool": "",
+                            "detail": {
+                                "outcome": "failed",
+                                "error": f"{type(failed).__name__}: {failed}",
+                            },
+                        },
+                    )()
                 )
             )
         finally:
@@ -215,7 +243,9 @@ class Started(BaseModel):
 async def start_session(started: Started):
     """Begin a new conversation, with its own folder."""
     if busy.locked():
-        return JSONResponse({"error": "still working on the last thing"}, status_code=409)
+        return JSONResponse(
+            {"error": "still working on the last thing"}, status_code=409
+        )
     if conversation is not None:
         await conversation.close()
     _adopt(sessions.create(agent=started.agent, base=SESSIONS))
@@ -230,7 +260,9 @@ class Opened(BaseModel):
 async def open_session(opened: Opened):
     """Reopen a conversation. Everything about it is read back from its folder."""
     if busy.locked():
-        return JSONResponse({"error": "still working on the last thing"}, status_code=409)
+        return JSONResponse(
+            {"error": "still working on the last thing"}, status_code=409
+        )
     session = sessions.load(opened.id, SESSIONS)
     if session is None:
         return JSONResponse({"error": f"no session {opened.id}"}, status_code=404)
@@ -245,7 +277,9 @@ async def delete_session(identifier: str):
     """Delete a conversation and everything in it."""
     global conversation, current
     if busy.locked():
-        return JSONResponse({"error": "still working on the last thing"}, status_code=409)
+        return JSONResponse(
+            {"error": "still working on the last thing"}, status_code=409
+        )
     if not sessions.remove(identifier, SESSIONS):
         return JSONResponse({"error": f"no session {identifier}"}, status_code=404)
     if current and current.id == identifier:
@@ -280,7 +314,9 @@ async def choose_stage(chosen: Chosen):
     not told to begin, because choosing to look at a stage is not asking it to spend anything.
     """
     if busy.locked():
-        return JSONResponse({"error": "still working on the last thing"}, status_code=409)
+        return JSONResponse(
+            {"error": "still working on the last thing"}, status_code=409
+        )
     if conversation is None or current is None:
         return JSONResponse({"error": "no session open"}, status_code=404)
     try:
@@ -312,7 +348,9 @@ async def say(said: Said):
         return JSONResponse({"error": "no session open"}, status_code=404)
     if busy.locked():
         return JSONResponse(
-            {"error": f"still working on the {conversation.stage_name} stage — one moment"},
+            {
+                "error": f"still working on the {conversation.stage_name} stage — one moment"
+            },
             status_code=409,
         )
 
@@ -381,35 +419,64 @@ async def say(said: Said):
 async def run_scenarios(said: Said):
     """Run the written scenarios against the world, streaming the conversations as they happen."""
     if busy.locked():
-        return JSONResponse({"error": "still working on the last thing"}, status_code=409)
+        return JSONResponse(
+            {"error": "still working on the last thing"}, status_code=409
+        )
     out = current.path if current else None
     contract = load_contract(out) if out else None
     scenarios = load_scenarios(out) if out else []
     if not contract or not scenarios:
-        return JSONResponse({"error": "nothing to run yet: need a contract and scenarios"}, 400)
+        return JSONResponse(
+            {"error": "nothing to run yet: need a contract and scenarios"}, 400
+        )
 
     only = [name for name in said.text.split() if name]
     chosen = [s for s in scenarios if s.name in only] if only else scenarios
 
     async def run(on_event):
         def exchange(spoken):
-            on_event(type("E", (), {
-                "kind": "exchange", "text": spoken.text, "tool": "",
-                "detail": {"speaker": spoken.speaker}})())
+            on_event(
+                type(
+                    "E",
+                    (),
+                    {
+                        "kind": "exchange",
+                        "text": spoken.text,
+                        "tool": "",
+                        "detail": {"speaker": spoken.speaker},
+                    },
+                )()
+            )
 
         def result(one):
-            on_event(type("E", (), {
-                "kind": "result_card", "text": one.line(), "tool": "",
-                "detail": {
-                    "scenario": one.scenario, "passed": one.passed,
-                    "met": one.met, "of": len(one.checkpoints),
-                    "checkpoints": [asdict(check) for check in one.checkpoints],
-                    "ended": one.ended, "turns": one.turns, "calls": one.calls,
-                    "transcript": one.transcript, "actions": one.actions,
-                }})())
+            on_event(
+                type(
+                    "E",
+                    (),
+                    {
+                        "kind": "result_card",
+                        "text": one.line(),
+                        "tool": "",
+                        "detail": {
+                            "scenario": one.scenario,
+                            "passed": one.passed,
+                            "met": one.met,
+                            "of": len(one.checkpoints),
+                            "checkpoints": [asdict(check) for check in one.checkpoints],
+                            "ended": one.ended,
+                            "turns": one.turns,
+                            "calls": one.calls,
+                            "transcript": one.transcript,
+                            "actions": one.actions,
+                        },
+                    },
+                )()
+            )
 
         async with busy:
-            await run_suite(chosen, contract, out, on_result=result, on_exchange=exchange)
+            await run_suite(
+                chosen, contract, out, on_result=result, on_exchange=exchange
+            )
 
     return StreamingResponse(_stream_turn(run), media_type="text/event-stream")
 
@@ -431,23 +498,33 @@ async def world():
         return JSONResponse({"tables": []})
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        names = [row[0] for row in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        names = [
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
         tables = []
         for name in names:
             count = db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
             cursor = db.execute(f"SELECT * FROM {name} LIMIT 200")
             columns = [col[0] for col in cursor.description]
             rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-            tables.append({"name": name, "count": count, "columns": columns, "rows": rows})
+            tables.append(
+                {"name": name, "count": count, "columns": columns, "rows": rows}
+            )
         manifest = {}
         manifest_path = out / "manifest.json"
         if manifest_path.exists():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        handlers = [
-            {"name": source.stem, "source": source.read_text(encoding="utf-8")}
-            for source in sorted((out / "handlers").glob("*.py"))
-        ] if (out / "handlers").exists() else []
+        handlers = (
+            [
+                {"name": source.stem, "source": source.read_text(encoding="utf-8")}
+                for source in sorted((out / "handlers").glob("*.py"))
+            ]
+            if (out / "handlers").exists()
+            else []
+        )
         return {
             "tables": tables,
             "tools": manifest.get("tools", []),
