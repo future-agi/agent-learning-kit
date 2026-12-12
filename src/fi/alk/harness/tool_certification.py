@@ -7,6 +7,7 @@ behaviour can only be observed safely during a real call.
 
 from __future__ import annotations
 
+import ast
 import functools
 import hashlib
 import json
@@ -23,12 +24,14 @@ from .contract import AgentContract, runtime_owns_tools
 from .runtime_selection import charged_path
 from .source_tool_evidence import (
     adk_agent_tool_names,
+    contract_search_bases,
     module_defines_top_level_function,
     script_module_defines,
 )
 from .world_door import READ_METHODS
 
 if TYPE_CHECKING:
+    from .failure_reasons import ToolBinding
     from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
@@ -211,27 +214,80 @@ def framework_coordination(
 
 def traced_framework_tool(entry: Any, source: Path) -> bool:
     """Whether the source supplies an Agents SDK tool observed in its own process."""
-    from .python_source import read_module
+    return bool(traced_framework_tool_bindings(entry, source))
+
+
+def traced_framework_tool_bindings(entry: Any, source: Path) -> list[dict[str, str]]:
+    """Source functions the local observer can watch without enabling SDK tracing.
+
+    Discovery may name a module relative to the selected package. Resolve its actual
+    package name from the submitted files, without importing the customer's code.
+    """
+    from .python_source import parsed, read_module
 
     if entry.mode != "unreachable" or not entry.module or not entry.callable:
-        return False
+        return []
     parts = entry.module.split(".")
     name = entry.callable.rsplit(".", 1)[-1]
     if not all(part.isidentifier() for part in parts) or not name.isidentifier():
-        return False
+        return []
     if not _source_imports(source, "agents"):
-        return False
+        return []
     module = "/".join(parts)
-    pattern = re.compile(rf"^[ \t]*(?:async[ \t]+)?def[ \t]+{re.escape(name)}[ \t]*\(", re.M)
+    matches = []
     for path in (*source.rglob(f"{module}.py"), *source.rglob(f"{module}/__init__.py")):
         if any(
             part.startswith(".") or part in {"site-packages", "node_modules"}
             for part in path.relative_to(source).parts
         ):
             continue
-        if pattern.search(read_module(path) or ""):
-            return True
-    return False
+        tree = parsed(read_module(path) or "")
+        if tree is None:
+            continue
+        decorators = {"function_tool"}
+        sdk_modules = {"agents"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "agents":
+                decorators.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "function_tool"
+                )
+            elif isinstance(node, ast.Import):
+                sdk_modules.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "agents"
+                )
+
+        def sdk_decorator(node: ast.expr) -> bool:
+            target = node.func if isinstance(node, ast.Call) else node
+            return (
+                isinstance(target, ast.Name) and target.id in decorators
+            ) or (
+                isinstance(target, ast.Attribute)
+                and target.attr == "function_tool"
+                and isinstance(target.value, ast.Name)
+                and target.value.id in sdk_modules
+            )
+
+        # Nested helpers are not SDK tools merely because their module imports agents.
+        # Parse real definitions, excluding function-shaped text inside strings/comments.
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+            and (node in tree.body or any(sdk_decorator(d) for d in node.decorator_list))
+            for node in ast.walk(tree)
+        ):
+            parts = [] if path.name == "__init__.py" else [path.stem]
+            parent = path.parent
+            while (parent / "__init__.py").is_file() and parent.is_relative_to(source):
+                parts.insert(0, parent.name)
+                parent = parent.parent
+            resolved = ".".join(parts)
+            matches.append({"name": entry.tool, "module": resolved, "callable": entry.callable})
+    # An ambiguous basename cannot identify which implementation the agent invokes.
+    return matches if len(matches) == 1 else []
 
 
 def _watched_in_source(entry: Any, source: Path) -> bool:
@@ -259,36 +315,7 @@ def javascript_runtime(contract: AgentContract) -> bool:
 
 
 def _script_search_bases(contract: AgentContract, source: Path) -> list[Path]:
-    root = source.resolve()
-    start = root
-    runtime = contract.runtime
-    if runtime is not None and runtime.workdir.strip():
-        workdir = runtime.workdir.strip().strip("/")
-        subfolder = (runtime.source_subfolder or "").strip().strip("/")
-        if subfolder and (workdir == subfolder or workdir.startswith(subfolder + "/")):
-            rel = workdir[len(subfolder) :].lstrip("/")
-        else:
-            rel = workdir
-        if rel and "\\" not in rel and ".." not in Path(rel).parts:
-            candidate_raw = root / rel
-            try:
-                candidate = candidate_raw.resolve()
-                if candidate.is_relative_to(root) and candidate.is_dir():
-                    start = candidate
-            except OSError:
-                pass
-    bases: list[Path] = []
-    seen: set[Path] = set()
-    cur = start
-    while True:
-        for folder in (cur, cur / "src"):
-            if folder not in seen:
-                seen.add(folder)
-                bases.append(folder)
-        if cur == root or not cur.is_relative_to(root):
-            break
-        cur = cur.parent
-    return bases
+    return contract_search_bases(contract, source)
 
 
 def _script_defined_in_source(
@@ -303,7 +330,22 @@ def _script_defined_in_source(
     )
 
 
-def _js_runtime_only_certification(tool_name: str, entry: Any) -> ToolCertification:
+def _js_runtime_only_certification(
+    tool_name: str, entry: Any, *, binding: ToolBinding | None = None
+) -> ToolCertification:
+    from .failure_reasons import Binding
+
+    if binding is not None and binding.code is Binding.FACTORY_CREATED:
+        reason = (
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            f"created inside {entry.callable}() each conversation, so no harness tracer "
+            "binds it and its calls are observed only in the agent's responses"
+        )
+    else:
+        reason = (
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            "no harness tracer binds it, so its calls are observed only in the agent's responses"
+        )
     return ToolCertification(
         tool=tool_name,
         entrypoint_mode=entry.mode or "unreachable",
@@ -311,10 +353,7 @@ def _js_runtime_only_certification(tool_name: str, entry: Any) -> ToolCertificat
         availability=ToolAvailability.RUNTIME_ONLY,
         schema_validated=True,
         implementation_validated=False,
-        reason=(
-            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
-            "no harness tracer binds it, so its calls are observed only in the agent's responses"
-        ),
+        reason=reason,
     )
 
 
@@ -448,6 +487,7 @@ def certify_tool_inventory(
 
     results: list[ToolCertification] = []
     is_js = javascript_runtime(contract)
+    js_bindings: dict[str, Any] | None = None
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
         if external_provider and not _http_seam(matches):
@@ -569,7 +609,15 @@ def certify_tool_inventory(
             if not reachable and is_js and source is not None and _script_defined_in_source(
                 contract, tool.name, entry, source
             ):
-                results.append(_js_runtime_only_certification(tool.name, entry))
+                if js_bindings is None:
+                    from .tool_binding import tool_bindings
+
+                    js_bindings = tool_bindings(contract, source)
+                results.append(
+                    _js_runtime_only_certification(
+                        tool.name, entry, binding=js_bindings.get(tool.name)
+                    )
+                )
             else:
                 results.append(
                     ToolCertification(
@@ -608,7 +656,30 @@ def certify_tool_inventory(
             and entry.mode in {"", "unreachable"}
             and _script_defined_in_source(contract, tool.name, entry, source)
         ):
-            results.append(_js_runtime_only_certification(tool.name, entry))
+            if js_bindings is None:
+                from .tool_binding import tool_bindings
+
+                js_bindings = tool_bindings(contract, source)
+            results.append(
+                _js_runtime_only_certification(
+                    tool.name, entry, binding=js_bindings.get(tool.name)
+                )
+            )
+        elif source is not None and not is_js and traced_framework_tool(entry, source):
+            # The SDK traces tools created inside factories as well as module-level
+            # functions. Use the same source evidence as the initial build gate;
+            # their execution still has to be observed in the real agent process.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode,
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason="the Agents SDK runs this source-defined tool; calls are traced during runs",
+                )
+            )
         elif source is not None and not is_js and _watched_in_source(entry, source):
             # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
             # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,

@@ -1539,6 +1539,27 @@ def _requires_simulated_site(contract: AgentContract) -> bool:
     )
 
 
+def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
+    """The tools the world's own handlers serve through the stdio stand-in (`with_stdio_mcp`): those of a server
+    the sandbox can't start that the agent's own code does not serve. They are not runtime-owned, so prove replays
+    them. Every other server's tools, and a stood-in tool a function of the agent's serves, stay the agent's own."""
+    root = Path(source_root) if source_root else None
+    runtime = contract.runtime
+    # No source folder, or a contract that names no runtime: nothing starts a stdio server.
+    if root is None or not root.is_dir() or runtime is None:
+        return set()
+    from ..bundle_author_v2 import unstartable_stdio_servers
+
+    _, servers, bound = unstartable_stdio_servers(
+        root,
+        list(runtime.command or ()),
+        str(getattr(runtime, "workdir", ".") or "."),
+        contract.model_dump(mode="json"),
+        str(runtime.language or "python"),
+    )
+    return {tool for mapped in servers.values() for tool in mapped.values()} - {item["name"] for item in bound}
+
+
 _BLUEPRINT_SECTIONS = frozenset(
     {
         "summary",
@@ -2904,11 +2925,13 @@ def world_tools(
     # their own state has no database, and opening one for it would be carrying something unused
     # and describing the world as something it is not.
     named = str(getattr(getattr(contract, "data_store", None), "kind", "") or "")
+    # Read once: the tools the world's own handlers serve through the stdio stand-in, which are not the runtime's.
+    stood_in = _stdio_mcp_tools(contract, source_root)
     if existing:
         world = restore(destination)
     elif native_runtime:
         world = GeneratedWorld(kind="in_process")
-        world.runtime_tools = set(contract.tool_names())
+        world.runtime_tools = set(contract.tool_names()) - stood_in
     elif (destination / "environment.json").exists():
         from ..provision import ProvisionedEnvironment, attached_postgres_store
 
@@ -2949,7 +2972,7 @@ def world_tools(
             # These tools execute only through a real call to the submitted worker. They need no
             # harness-authored handler and must not be smoke-called outside their captured RTC
             # session state while the world is being constructed.
-            world.runtime_tools = set(contract.tool_names())
+            world.runtime_tools = set(contract.tool_names()) - stood_in
     elif deferred_runtime or external_runtime:
         # Hosted authoring runs on a control-plane worker without Docker. The repository's
         # exact processes and declared datastore are compiled into Bundle V2 and started in
@@ -2963,7 +2986,7 @@ def world_tools(
         # runtime-owned instead: process_runtime installs the repository dependencies in its
         # writable build tree, starts the target as svc-agent, and the real scenario calls prove
         # the tool behavior and capture its tool trace there.
-        world.runtime_tools = set(contract.tool_names())
+        world.runtime_tools = set(contract.tool_names()) - stood_in
     else:
         world = GeneratedWorld(":memory:", kind=named)
     native_runtime = native_runtime or bool(getattr(world, "native_runtime", False))
@@ -3003,7 +3026,7 @@ def world_tools(
                     world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
-    scores: list[float] = []
+    check_failures: list[tuple[str, ...]] = []
     # The checks that decide whether this world is usable, written here rather than fixed in
     # advance, because what makes a world usable is a judgement about this agent.
     draft_path = destination / DRAFT
@@ -3047,10 +3070,10 @@ def world_tools(
         )
 
     def _runtime_owned() -> set[str]:
-        # The submitted runtime owns exactly the contract's tools: tools declared since a
-        # restore join them, and tools the contract no longer has leave.
+        # The submitted runtime owns the contract's in-process tools, excluding stdio MCP
+        # stand-in tools that run against the world's own handlers.
         if deferred_runtime or external_runtime:
-            world.runtime_tools = set(contract.tool_names())
+            world.runtime_tools = set(contract.tool_names()) - stood_in
         return set(getattr(world, "runtime_tools", set()))
 
     gaps = (
@@ -3427,6 +3450,15 @@ def world_tools(
     async def run_tool(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime:
             return _err(NATIVE_RUNTIME_HELP)
+        name = str(args["tool_name"])
+        if name in _runtime_owned():
+            return _ok(
+                f"DEFERRED: {name} runs inside the submitted agent process. This authoring "
+                "probe did not call it and proves no result or state change. Keep its real "
+                "runtime implementation; do not add a mock or a static import binding. "
+                "Write the scenario and its expected outcome, then use the live runtime "
+                "check to exercise it through the agent's conversation interface."
+            )
         call = world.call(str(args["tool_name"]), args.get("arguments") or {})
         if call.refused:
             return _ok(f"refused: {call.error}")
@@ -3490,7 +3522,11 @@ def world_tools(
             )
         name = str(args.get("name") or f"sequence-{len(sequences)}")
         calls = args.get("calls") or []
-
+        owned = _runtime_owned()
+        deferred = sorted({
+            str(step.get("tool")) for step in calls
+            if isinstance(step, dict) and step.get("tool") in owned
+        })
         # Checked here rather than at save time. A malformed sequence that only fails three
         # tools later reads as a mystery, and there is nothing to learn from it in between.
         problems: list[str] = []
@@ -3505,13 +3541,20 @@ def world_tools(
             called = str(step.get("tool") or "")
             if not called:
                 problems.append(f"call {index} has no tool name")
-            elif called not in world.handlers:
+            elif called not in world.handlers and called not in owned:
                 problems.append(
                     f"call {index} names {called!r}, which has no handler yet. Defined: "
                     f"{', '.join(sorted(world.handlers)) or 'none'}"
                 )
         if problems:
             return _err(f"{name} not declared:\n  - " + "\n  - ".join(problems))
+        if deferred:
+            return _ok(
+                f"DEFERRED: {', '.join(deferred)} run inside the submitted agent process. "
+                "No local sequence was registered or run. Put these actions in the scenario's "
+                "solution and verify the expected result through the live runtime check. "
+                "Do not create replacement handlers for runtime-owned tools."
+            )
 
         replaced = any(existing["name"] == name for existing in sequences)
         sequences[:] = [existing for existing in sequences if existing["name"] != name]
@@ -4066,18 +4109,22 @@ def world_tools(
             )
         _runtime_owned()
         report = _probed()
-        scores.append(report.score)
-        # Saying the score is going nowhere, rather than leaving it to be noticed. A stage that
-        # has misdiagnosed something will otherwise keep applying the same non-fix, and every
-        # round of that costs money and gets no closer.
+        failing, cannot_fail, survived = _verified()
+        remaining = tuple(sorted([
+            *(f"{one.kind}:{one.name}:{one.detail}" for one in report.failures),
+            *(f"check:{name}" for name in failing),
+            *(f"blind:{name}" for name in cannot_fail),
+        ]))
+        check_failures.append(remaining)
+        # An unchanged score is not a failure: all-green worlds stay at 1.00, and
+        # different failures may have the same fraction. Name only a real repeated blocker.
         stuck = ""
-        if len(scores) >= 3 and len({round(s, 2) for s in scores[-3:]}) == 1:
+        if remaining and len(check_failures) >= 3 and len(set(check_failures[-3:])) == 1:
             stuck = (
-                "\n\nThis is the third check with the same score. Whatever you are changing is "
-                "not what is failing. Read the failures above literally and fix one of them, or "
+                "\n\nThis is the third check with the same remaining failures. "
+                "Read the failures above literally and fix one of them, or "
                 "say what you are stuck on."
             )
-        failing, cannot_fail, survived = _verified()
         own = ""
         if world_checks:
             own = f"\n{len(world_checks) - len(failing)}/{len(world_checks)} of your own world checks hold"
@@ -4085,8 +4132,8 @@ def world_tools(
                 own += "\n  failing: " + ", ".join(failing)
             if cannot_fail:
                 own += (
-                    "\n  these stayed green even with the world emptied and every tool "
-                    "silenced, so they are not checking anything: "
+                    "\n  these stayed green through all world mutations (empty data, silenced "
+                    "tools, missing collections, and unexpected records): "
                     + ", ".join(cannot_fail)
                 )
             # Said out loud, because the alternative is a person rewriting checks that were right.
@@ -4110,8 +4157,9 @@ def world_tools(
             and not load_call_actors(destination).call_actors
         ):
             listed = (
-                "\nNo actor speaks on calls yet. Add who this agent's users could have around "
-                "them with add_actor and a `channel`."
+                "\nNo additional actors are configured. Add one with add_actor and a `channel` "
+                "only if the agent's source or the user's request puts that person in the "
+                "situation. Otherwise no additional actor is needed."
             )
         return _ok(f"{report.summary()}\nscore {report.score:.2f}{own}{listed}{stuck}")
 
@@ -5389,8 +5437,8 @@ def world_tools(
             )
         if cannot_fail:
             return _err(
-                "Not saved. These checks stayed green with the world emptied and every tool "
-                "silenced, so they are not verifying anything: "
+                "Not saved. These checks stayed green through all world mutations (empty "
+                "data, silenced tools, missing collections, and unexpected records): "
                 + ", ".join(cannot_fail)
                 + ".\nA check has to inspect something that could actually be wrong. Make each "
                 "of them read the part of the world it claims to be about, and fail when it is "

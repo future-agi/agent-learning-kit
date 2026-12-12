@@ -357,6 +357,12 @@ Find, in roughly this order:
    the environment stage must stop and tell the person which runnable seam the agent needs. It
    never writes a replacement implementation.
 
+   In JavaScript/TypeScript agents (such as Omega or Vercel AI SDK) where a factory function like
+   `createTools(backend, state)` constructs `defineTool({...})` or `tool({...})` objects per
+   conversation, set `callable` to that factory function's name (for example `createTools`) and
+   `notes` to `"factory-created"`. Never invent a module-level function name that does not exist
+   in the file.
+
 11. **How its code says no.** Code written for production often reports failure by returning a
    value rather than raising, so a returned string can be a refusal. Read one or two of its tools
    and record the convention. Without it, every refusal is recorded as a success, which hides the

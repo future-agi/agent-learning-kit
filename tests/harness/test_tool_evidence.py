@@ -1990,3 +1990,124 @@ def test_the_agents_own_account_of_the_proxys_failure_answer_is_a_failed_call_of
     assert (answered.ok, answered.result) == (True, {"status": "pending"})
     # The code kept tells the customer's tools server failing from our world failing, as on the file-traced path.
     assert (ours.ok, ours.error) == (False, WORLD_FAILED)
+
+
+def test_failed_tool_calls_never_record_empty_error(tmp_path) -> None:
+    world = _World()
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-1"},
+        response={"success": False},
+    )
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-2"},
+        response={"success": False, "message": "employee record missing"},
+    )
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-3"},
+        response={"ok": False, "detail": "state not seeded"},
+    )
+
+    bare, with_msg, with_detail = world.calls
+    assert (bare.ok, bare.error) == (False, "no error given")
+    assert (with_msg.ok, with_msg.error) == (False, "employee record missing")
+    assert (with_detail.ok, with_detail.error) == (False, "state not seeded")
+
+    runtime = _runtime(
+        tmp_path,
+        [
+            {
+                "name": "verify_requester",
+                "arguments": "{}",
+                "output": "",
+                "is_error": True,
+                "source": "otel",
+            },
+            {
+                "name": "get_leave_balance",
+                "arguments": "{}",
+                "output": "",
+                "error": "backend not initialized",
+                "is_error": True,
+                "source": "otel",
+            },
+        ],
+    )
+    _, from_spans = call_runner._read_file_tool_calls(runtime)
+    assert [(call.name, call.ok, call.error) for call in from_spans] == [
+        ("verify_requester", False, "no error given"),
+        ("get_leave_balance", False, "backend not initialized"),
+    ]
+
+
+def test_paired_errored_span_lends_real_error_words_to_sentinel_failed_call() -> None:
+    """P1: merging an agent/hook failed call carrying NO_ERROR_GIVEN with a paired errored span
+    keeps one call and adopts the span's real error words."""
+    from fi.alk.harness.failure_reasons import NO_ERROR_GIVEN
+
+    agent_line = _call(
+        "verify_requester",
+        AGENT,
+        at=10.0,
+        arguments={"employee_id": "E-1"},
+        result=None,
+        ok=False,
+        error=NO_ERROR_GIVEN,
+    )
+    errored_span = _call(
+        "verify_requester",
+        SPAN,
+        at=9.9,
+        ended_at=10.1,
+        arguments={"employee_id": "E-1"},
+        result=None,
+        ok=False,
+        error="backend not initialized",
+    )
+
+    merged = call_runner._merge_span_calls([agent_line], [errored_span])
+
+    assert len(merged) == 1
+    assert merged[0].ok is False
+    assert merged[0].error == "backend not initialized"
+    assert merged[0].source == AGENT
+    assert merged[0].seen_by == [SPAN]
+
+
+def test_span_error_detail_reads_status_description_and_exception_events() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.simulation_worker_events import _span_error_detail
+
+    with_status = SimpleNamespace(
+        status=SimpleNamespace(description="directory lookup timed out"),
+        events=(),
+    )
+    assert _span_error_detail(with_status) == "directory lookup timed out"
+
+    with_exc_msg = SimpleNamespace(
+        status=SimpleNamespace(description=""),
+        events=(
+            SimpleNamespace(
+                attributes={
+                    "exception.type": "RuntimeError",
+                    "exception.message": "backend not seeded",
+                }
+            ),
+        ),
+    )
+    assert _span_error_detail(with_exc_msg) == "backend not seeded"
+
+    with_exc_type_only = SimpleNamespace(
+        status=SimpleNamespace(description=""),
+        events=(SimpleNamespace(attributes={"exception.type": "KeyError"}),),
+    )
+    assert _span_error_detail(with_exc_type_only) == "KeyError"
+
+    empty = SimpleNamespace(status=SimpleNamespace(description=""), events=())
+    assert _span_error_detail(empty) == ""

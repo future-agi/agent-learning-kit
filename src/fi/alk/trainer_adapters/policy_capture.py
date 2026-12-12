@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import re
@@ -12,10 +13,11 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
 
 from .. import trainer as sdk
+from ._core import LabelState, resolve_pad_id
 from ..harness.policy_relay import (
     ATTEMPT_HEADER,
     ATTEMPT_ID_HEADER,
@@ -35,9 +37,6 @@ from ..harness.policy_relay import (
 )
 
 _PATH_MODE_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)(/v1(?:/.*)?)$")
-_TERMINAL_RUN_STATES = frozenset(
-    {"completed", "complete", "failed", "cancelled", "canceled", "stopped", "error"}
-)
 
 _DROPPED_REQUEST_HEADERS = frozenset(
     {
@@ -226,16 +225,26 @@ class PolicyCaptureProxy:
         timeout: float = 60.0,
         max_request_bytes: int = _MAX_REQUEST_BYTES,
         max_records: int = 10000,
+        port: int = 0,
     ) -> None:
         target = urlsplit(upstream_base_url.rstrip("/"))
         if target.scheme not in {"http", "https"} or not target.hostname:
             raise ValueError("upstream_base_url must be an absolute http(s) URL")
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+            raise ValueError("port must be an integer from 0 to 65535 (0 picks a free one)")
+        self._bind_port = port
         if max_request_bytes < 1:
             raise ValueError("max_request_bytes must be positive")
         if max_records < 1:
             raise ValueError("max_records must be positive")
-        if inbound_api_key is not None and not inbound_api_key:
-            raise ValueError("inbound_api_key must be non-empty when provided")
+        if inbound_api_key is not None and (
+            not inbound_api_key.strip()
+            or inbound_api_key != inbound_api_key.strip()
+            or not inbound_api_key.isascii()
+        ):
+            raise ValueError(
+                "inbound_api_key must be non-empty ASCII without surrounding whitespace when provided"
+            )
         if public_url is not None:
             pub = urlsplit(public_url.rstrip("/"))
             if pub.scheme != "https" or not pub.hostname:
@@ -278,6 +287,11 @@ class PolicyCaptureProxy:
         return int(self._server.server_address[1])
 
     @property
+    def port(self) -> int:
+        """The loopback port this proxy listens on: the ``port`` you gave, or the free one picked for ``0``."""
+        return self._port
+
+    @property
     def base_url(self) -> str:
         """Root HTTP URL (without ``/v1``)."""
         return f"http://127.0.0.1:{self._port}"
@@ -296,7 +310,15 @@ class PolicyCaptureProxy:
         """Start the local HTTP server if it is not already running."""
         if self._server is not None:
             return self
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self))
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", self._bind_port), _make_handler(self))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            raise RuntimeError(
+                f"PolicyCaptureProxy could not listen on port {self._bind_port}: {exc}. Close the proxy that holds "
+                "it (proxy.close()) or pass another port="
+            ) from exc
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -409,14 +431,26 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(content)
             self.close_connection = True
 
-        def _forward_post(self) -> None:
+        def _require_auth(self) -> bool:
             if not secrets.compare_digest(
-                self.headers.get("authorization", ""),
-                f"Bearer {proxy._inbound_api_key}",
+                self.headers.get("authorization", "").encode("utf-8", "surrogateescape"),
+                f"Bearer {proxy._inbound_api_key}".encode(),
             ):
                 self._send_error_json(
                     401, "unauthorized", "missing or invalid bearer token"
                 )
+                return False
+            return True
+
+        def _reject_unsupported_method(self) -> None:
+            if not self._require_auth():
+                return
+            self._send_error_json(
+                405, "method_not_allowed", f"method {self.command} is not supported"
+            )
+
+        def _forward_post(self) -> None:
+            if not self._require_auth():
                 return
             try:
                 episode_id, attempt_id, subpath = _parse_route(self.path, self.headers)
@@ -554,6 +588,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
 
         do_POST = _forward_post  # noqa: N815 - BaseHTTPRequestHandler API
+        do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = (  # noqa: N815
+            _reject_unsupported_method
+        )
 
     return Handler
 
@@ -745,6 +782,7 @@ def join_path_b_rollouts(
     *,
     expected_tasks: Sequence[str] | None = None,
     trials: int = 1,
+    pad_id: int = 0,
 ) -> dict[str, list[Any]]:
     """Join Path B episode rewards with captured ``PolicyCaptureProxy`` token/logprob calls.
 
@@ -753,8 +791,11 @@ def join_path_b_rollouts(
       ``completion_ids`` with ``0`` in ``env_mask`` and ``0.0`` in ``logprobs``, while model
       completion tokens carry ``1`` in ``env_mask`` and their captured ``logprobs``.
     * When ``expected_tasks`` is given (e.g. from ``rollout_func``), ungraded or missing episodes
-      are emitted as empty sequences with ``reward=None`` so sample count stays aligned with
-      ``expected_tasks`` and ``trials`` and TRL masks the pad rows via ``unscorable_mask``.
+      are emitted as single-token pad rows (``[pad_id]`` / ``[0.0]`` / ``[0]``) with ``reward=None``
+      so sample count stays aligned with ``expected_tasks`` and ``trials`` and TRL masks the pad
+      rows via ``unscorable_mask`` (zeroing advantage, and leaving them out of the loss under
+      ``dapo`` / ``bnpo``; under ``grpo`` / ``dr_grpo`` they add ``0`` to the numerator while
+      still counting in the batch denominator).
     """
     episode_list = list(
         episodes.get("episodes") or () if isinstance(episodes, Mapping) else episodes
@@ -837,10 +878,10 @@ def join_path_b_rollouts(
                     unkeyed_cursor += 1
                     ep = unkeyed[idx] if idx < len(unkeyed) else None
                 if ep is None or not _emit_episode(ep):
-                    prompt_ids.append([])
-                    completion_ids.append([])
-                    logprobs.append([])
-                    env_mask.append([])
+                    prompt_ids.append([pad_id])
+                    completion_ids.append([pad_id])
+                    logprobs.append([0.0])
+                    env_mask.append([0])
                     rewards.append(None)
     else:
         for ep in episode_list:
@@ -865,6 +906,25 @@ def _validate_public_https_url(url: str) -> str:
     return url.rstrip("/")
 
 
+class PathBRolloutFunc(Protocol):
+    """TRL-compatible rollout callable that tracks started Path B run IDs."""
+
+    run_ids: list[str]
+    last_run_id: str | None
+
+    def set_labels(
+        self,
+        *,
+        training_run: str | None = None,
+        round: int | None = None,  # noqa: A002
+        checkpoint: str | None = None,
+    ) -> None: ...
+
+    def __call__(
+        self, prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
+    ) -> dict[str, list[Any]]: ...
+
+
 def make_path_b_rollout_func(
     environment: str,
     *,
@@ -875,6 +935,8 @@ def make_path_b_rollout_func(
     trials: int = 1,
     poll_interval: float = 2.0,
     timeout: float = 1800.0,
+    training_run: str | None = None,
+    checkpoint: str | None = None,
     sdk_options: Mapping[str, Any] | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
@@ -882,10 +944,21 @@ def make_path_b_rollout_func(
     transport: Any = None,
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
-) -> Callable[..., dict[str, list[Any]]]:
-    """Build a TRL-compatible ``rollout_func(prompts, trainer)`` for Path B hosted-agent runs."""
+    sleep_fn: Callable[[float], None] | None = None,
+) -> PathBRolloutFunc:
+    """Build a TRL-compatible ``rollout_func(prompts, trainer)`` for Path B hosted-agent runs.
+
+    Exposes ``run_ids`` (started run IDs in call order) and ``last_run_id`` (most recently
+    started run ID, initially ``None``) on the returned callable.
+
+    With ``training_run`` every hosted run it starts carries that label and a ``round`` (the trainer's
+    ``state.global_step``, or the number of runs started so far when there is no trainer), so the steps of one
+    training show as one run. ``checkpoint`` is sent when set; change any of them between steps with
+    ``set_labels(...)`` on the returned callable.
+    """
     if url_mode not in ("path", "header"):
         raise ValueError("url_mode must be 'path' or 'header'")
+    sdk._check_wait_interval(poll_interval, sleep_fn)
     raw_policy_url = (
         policy_base_url
         if policy_base_url is not None
@@ -897,10 +970,10 @@ def make_path_b_rollout_func(
             "the proxy's loopback http://127.0.0.1 URL cannot be used for /runs"
         )
     effective_policy_url = _validate_public_https_url(raw_policy_url)
-    effective_policy_api_key = (
+    effective_policy_api_key: str = (
         policy_api_key
         if policy_api_key is not None
-        else (proxy.inbound_api_key if proxy is not None else None)
+        else (proxy.inbound_api_key if proxy is not None else "")
     )
     if not effective_policy_api_key:
         raise ValueError(
@@ -921,92 +994,129 @@ def make_path_b_rollout_func(
         if k not in {"base_url", "api_key", "secret_key", "transport"}
     }
 
-    def rollout_func(
-        prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
-    ) -> dict[str, list[Any]]:
-        if proxy is not None:
-            proxy.clear()
-        prompt_tasks = _extract_tasks(prompts)
-        tasks = list(dict.fromkeys(prompt_tasks))
-        unique_tasks = tasks or None
-        num_generations = getattr(getattr(trainer, "args", None), "num_generations", None)
-        if num_generations is not None:
-            effective_trials = int(num_generations)
-        elif (
-            tasks
-            and len(prompt_tasks) > len(tasks)
-            and len(prompt_tasks) % len(tasks) == 0
-        ):
-            per_task = len(prompt_tasks) // len(tasks)
-            counts = Counter(prompt_tasks)
-            effective_trials = (
-                per_task if all(counts[t] == per_task for t in tasks) else trials
-            )
-        else:
-            effective_trials = trials
+    class _RolloutFunc:
+        # Tells ``trainer_adapters.trl.GRPOTrainer`` this rollout is ours, so it keeps each batch on ``last_rollout``.
+        _alk_rollout = True
 
-        if start_run_fn is not None:
-            run = start_run_fn(
-                environment,
-                policy={
-                    "base_url": effective_policy_url,
-                    "api_key": effective_policy_api_key,
-                    "url_mode": url_mode,
-                },
-                tasks=unique_tasks,
-                trials=effective_trials,
-            )
-        else:
-            run = sdk.start_run(
-                environment,
-                policy_base_url=effective_policy_url,
-                policy_api_key=effective_policy_api_key,
-                policy_url_mode=url_mode,
-                tasks=unique_tasks,
-                trials=effective_trials,
-                base_url=effective_base_url,
-                api_key=effective_api_key,
-                secret_key=effective_secret_key,
-                transport=effective_transport,
-                **start_run_options,
-            )
-        run_id = str(run["run_id"])
-        deadline = time.monotonic() + timeout
-        while True:
-            if run_episodes_fn is not None:
-                resp = run_episodes_fn(run_id)
+        def __init__(self) -> None:
+            self.run_ids: list[str] = []
+            self.last_run_id: str | None = None
+            # ``FutureAGILabels`` binds to this, as it does to an environment class's.
+            self._label_state = LabelState()
+            self.set_labels(training_run=training_run, checkpoint=checkpoint)
+
+        def set_labels(
+            self,
+            *,
+            training_run: str | None = None,
+            round: int | None = None,  # noqa: A002
+            checkpoint: str | None = None,
+        ) -> None:
+            """Change the labels the next hosted run carries; ``None`` leaves one as it is."""
+            self._label_state.set_labels(training_run=training_run, round=round, checkpoint=checkpoint)
+
+        def _labels(self, trainer: Any) -> dict[str, Any]:
+            """This call's labels: none without a training run; the round defaults to the trainer's step."""
+            labels = self._label_state.as_kwargs()
+            if "training_run" not in labels:
+                return {}
+            if "round" not in labels:
+                step = getattr(getattr(trainer, "state", None), "global_step", None)
+                labels["round"] = step if type(step) is int else len(self.run_ids)
+            return labels
+
+        def __call__(
+            self, prompts: Sequence[Any] = (), trainer: Any = None, **_: Any
+        ) -> dict[str, list[Any]]:
+            if proxy is not None:
+                proxy.clear()
+            prompt_tasks = _extract_tasks(prompts)
+            tasks = list(dict.fromkeys(prompt_tasks))
+            unique_tasks = tasks or None
+            num_generations = getattr(getattr(trainer, "args", None), "num_generations", None)
+            if num_generations is not None:
+                effective_trials = int(num_generations)
+            elif (
+                tasks
+                and len(prompt_tasks) > len(tasks)
+                and len(prompt_tasks) % len(tasks) == 0
+            ):
+                per_task = len(prompt_tasks) // len(tasks)
+                counts = Counter(prompt_tasks)
+                effective_trials = (
+                    per_task if all(counts[t] == per_task for t in tasks) else trials
+                )
             else:
-                resp = sdk.run_episodes(
+                effective_trials = trials
+
+            labels = self._labels(trainer)
+            if start_run_fn is not None:
+                run = start_run_fn(
+                    environment,
+                    policy={
+                        "base_url": effective_policy_url,
+                        "api_key": effective_policy_api_key,
+                        "url_mode": url_mode,
+                    },
+                    tasks=unique_tasks,
+                    trials=effective_trials,
+                    **labels,
+                )
+            else:
+                run = sdk.start_run(
+                    environment,
+                    policy_base_url=effective_policy_url,
+                    policy_api_key=effective_policy_api_key,
+                    policy_url_mode=url_mode,
+                    tasks=unique_tasks,
+                    trials=effective_trials,
+                    base_url=effective_base_url,
+                    api_key=effective_api_key,
+                    secret_key=effective_secret_key,
+                    transport=effective_transport,
+                    **{**start_run_options, **labels},
+                )
+            run_id = str(run["run_id"])
+            self.run_ids.append(run_id)
+            self.last_run_id = run_id
+            # One poller and one set of end states with ``sdk.wait_for_run``; ``run_episodes_fn`` only swaps the read.
+            resp = sdk._poll(
+                (lambda: run_episodes_fn(run_id))
+                if run_episodes_fn is not None
+                else lambda: sdk.run_episodes(
                     run_id,
                     base_url=effective_base_url,
                     api_key=effective_api_key,
                     secret_key=effective_secret_key,
                     transport=effective_transport,
+                ),
+                lambda state: state in sdk.RUN_TERMINAL_STATES,
+                what=f"Path B run {run_id}",
+                poll_interval=poll_interval,
+                timeout=timeout,
+                sleep=sleep_fn or time.sleep,
+            )
+            join_trials = (
+                1
+                if (
+                    prompt_tasks
+                    and effective_trials > 1
+                    and len(prompt_tasks) == len(tasks) * effective_trials
                 )
-            state = str(resp.get("state") or resp.get("status") or "").lower()
-            if state in _TERMINAL_RUN_STATES or resp.get("done") is True:
-                join_trials = (
-                    1
-                    if (
-                        prompt_tasks
-                        and effective_trials > 1
-                        and len(prompt_tasks) == len(tasks) * effective_trials
-                    )
-                    else effective_trials
-                )
-                return join_path_b_rollouts(
-                    resp,
-                    proxy,
-                    expected_tasks=prompt_tasks if prompt_tasks else None,
-                    trials=join_trials,
-                )
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Path B run {run_id!r} did not finish within {timeout}s"
-                )
-            time.sleep(poll_interval)
+                else effective_trials
+            )
+            tokenizer = getattr(trainer, "_tokenizer", None) or getattr(
+                trainer, "processing_class", None
+            )
+            return join_path_b_rollouts(
+                resp,
+                proxy,
+                expected_tasks=prompt_tasks if prompt_tasks else None,
+                trials=join_trials,
+                pad_id=resolve_pad_id(tokenizer),
+            )
 
-    return rollout_func
+    return _RolloutFunc()
 
 
 __all__ = [
@@ -1015,6 +1125,7 @@ __all__ = [
     "CALL_SEQ_HEADER",
     "EPISODE_HEADER",
     "ORIGINAL_MODEL_HEADER",
+    "PathBRolloutFunc",
     "PolicyCaptureProxy",
     "build_grpo_batch",
     "join_path_b_rollouts",

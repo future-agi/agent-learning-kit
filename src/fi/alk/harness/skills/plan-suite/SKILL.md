@@ -943,8 +943,13 @@ one.
 **Hand every new scenario to `scenario_writer` sub-agents, even when the suite is one scenario.** You plan,
 brief and save; the writers write, all of them at the same time, so the suite is written as fast as it can be.
 
-- **Fewer than ten left to write:** brief one writer with all of them, directly. No deal.
-- **Ten or more left to write:** declare the grid with `aim_for`, then call `suite_progress` with `deal: true`.
+- **You choose how many writers a round has.** Enough that each writer has a few cases and the whole round is
+  written at the same time: one or two cases are one writer; around ten are at least three writers; a large
+  suite takes as many as a round allows (`suite_progress` holds the number to its ceiling). Each writer reads
+  the world once, so never give a writer a single case when the suite has many.
+- **One or two left to write:** brief one writer with them, directly. No deal.
+- **More left to write:** declare the grid with `aim_for`, then call `suite_progress` with `writers` set to
+  the number you chose.
   It deals everything still to write in one round: one deal per writer, each the writer's own share of your
   grid's cells. While the suite holds no scenario yet, one writer goes first, alone (below). Then brief one
   `scenario_writer` per deal, ALL of them in ONE message so they run in parallel, each
@@ -964,13 +969,16 @@ second step, never your first. First brief ONE writer, alone, with three cells o
 deal: where the cells allow, one case that changes a record, one the agent must refuse, one about something
 that does not exist. Wait for its report. Where a refusal named a sub-goal's check, repair that sub-goal
 yourself with `add_sub_goal` before anyone else writes against it, from the report and the check as
-`sub_goals.json` holds it: never brief a sub-agent to ask about a refusal. In the same turn as the repair,
+`sub_goals.json` holds it, and add the sub-goal a task had none of: never brief a sub-agent to ask about a
+refusal. Then, in that same turn and whatever the first writer kept, even nothing,
 brief every deal in one message (a plain
 `suite_progress` lists every deal that still has cases to write, with what each has left),
-the first deal with the cells it has left, and put what that writer learned at the top of every brief, word
-for word the same in each: what `setup_code` and the fixture may hold for this agent, how a check here must
-read the calls, and each refusal it met with what fixed it. Every writer starts cold, so a lesson left out of
-the brief is learned again by each of them, and a catalogue fault left in is met by all of them at once.
+the first deal with the cells it has left, and pass what that writer learned in `for_writers` on that
+`suite_progress`: what `setup_code` and the fixture may hold for this agent, how a check here must
+read the calls, and each refusal it met with what fixed it. The cases the first writer could not get kept go
+back to a writer with the rest of its deal: your part is the catalogue and the briefs, and a case you write
+under a deal yourself is written alone while every other deal waits. Every writer starts cold, so a lesson left out
+is learned again by each of them, and a catalogue fault left in is met by all of them at once.
 
 Changing, dropping or restoring a scenario that already exists stays with you. While a round is out, call
 `suite_progress` with `end_round` once every writer has reported, then make the change.
@@ -995,17 +1003,19 @@ what the plan holds, and the build reports "this agent supports about X distinct
 ## 8. Hand each writer its part
 
 The worker is called `scenario_writer`. The whole round is briefed in one message, and a deal that message
-leaves out has no writer until every writer in it has returned, so keep what the briefs repeat to about twenty
-lines. A writer that stopped early (its turn limit, a refusal) leaves its deal open: the next `suite_progress`
-lists what it has left, and a new writer takes it. **Every brief opens with what every writer needs, the same
-text in each brief:** where the agent keeps its data and whether `setup_code` may write to it; every axis of the grid
+leaves out has no writer until every writer in it has returned. So what every writer needs is written once,
+never in the briefs: pass it as `for_writers` on `suite_progress`, which writes it to one file with the suite
+summary and every deal's cells, and brief each writer with the one line the reply gives (that file, and its
+deal). A writer that stopped early (its turn limit, a refusal) leaves its deal open: the next
+`suite_progress` lists what it has left, and a new writer takes it. **`for_writers` holds:** where the agent
+keeps its data and whether `setup_code` may write to it; every axis of the grid
 with its levels as `aim_for` took them and a line on what each means, the axes a deal does not name included;
-the suite summary that comes with the deals, word for word; the persona values `offered_values` returns; each
-sub-goal with the cases it applies to; and what the first writer learned. Then its deal, word for word. Never
-write the scenarios themselves in a brief (their names, people, solutions or controls): that is the writer's
+the persona values `offered_values` returns; each
+sub-goal with the cases it applies to; and what the first writer learned. Never
+write the scenarios themselves for a writer (their names, people, solutions or controls): that is the writer's
 work, and written here it is written one after another instead of at the same time.
 
-**Every brief MUST carry, for each cell it deals:**
+**What `for_writers` MUST carry, for each level the round deals (a brief carries only what is one deal's alone):**
 
 - the task the person wants done, end to end, and what the person must hold to finish it, including
   when the scenario's difficulty sits in an earlier step, so the call carries on past it (never a

@@ -300,6 +300,56 @@ def test_the_world_is_released_even_when_the_terminal_call_fails() -> None:
     ) == 1
 
 
+class _FlakyTerminal(_Transport):
+    """The terminal call fails before running, a given number of times, then behaves."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+        self.terminal_ids: list[str] = []
+
+    def stream(self, method: str, url: str, **kwargs: Any) -> Iterator[tuple[str, str]]:
+        body = kwargs.get("json_body") or {}
+        if body.get("name") == TERMINAL:
+            self.terminal_ids.append(str(body.get("task_id")))
+        if body.get("name") == TERMINAL and self.failures:
+            self.failures -= 1
+            raise TrainerError(
+                "sandbox busy", code="sandbox_unavailable", status=503, retryable=True
+            )
+        yield from super().stream(method, url, **kwargs)
+
+
+def test_a_terminal_call_that_fails_once_before_running_is_retried_and_graded() -> None:
+    transport = _FlakyTerminal(failures=1)
+    with _open(transport) as open_episode:
+        result = open_episode.finish()
+    assert result.reward == 1.0
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests].count(
+        "delete"
+    ) == 1
+
+
+def test_the_terminal_retry_reuses_the_first_calls_id_so_it_never_runs_twice() -> None:
+    transport = _FlakyTerminal(failures=1)
+    with _open(transport) as open_episode:
+        open_episode.finish()
+    assert len(transport.terminal_ids) == 2
+    assert transport.terminal_ids[0] == transport.terminal_ids[1]
+
+
+def test_a_terminal_call_that_fails_twice_is_raised_and_the_world_still_released() -> (
+    None
+):
+    transport = _FlakyTerminal(failures=2)
+    with pytest.raises(TrainerError, match="sandbox busy"):
+        with _open(transport) as open_episode:
+            open_episode.finish()
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests].count(
+        "delete"
+    ) == 1
+
+
 def test_a_refused_terminal_call_is_an_error_not_a_label() -> None:
     transport = _Transport()
     transport.scripted = [

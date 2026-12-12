@@ -971,7 +971,7 @@ def open_for_adapting(
             + "\n\n## The work in front of you now\n\n"
             + load_skill(BIND_AGENT, preamble=False)
             + "\n\n## This adaptation\n\n"
-            + workbench.brief()
+            + workbench.brief(full_scenarios=False)
             + hosted_prompt
         ),
         servers={
@@ -984,7 +984,7 @@ def open_for_adapting(
         model=chosen_model(),
         ask=ask,
     )
-    return Stage(spec, name=BUILDER)
+    return Stage(spec, name=BUILDER, idle_retries=0)
 
 
 def open_for_composition(

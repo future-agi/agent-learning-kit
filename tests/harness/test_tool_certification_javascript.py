@@ -105,6 +105,7 @@ export function createHermasTools(ctx: any) {
     assert all(item.probe_mode is ToolProbeMode.RUNTIME_ONLY for item in report.tools)
     assert all(item.implementation_validated is False for item in report.tools)
     assert all("JavaScript agent" in item.reason for item in report.tools)
+    assert all("inside createHermasTools()" in item.reason for item in report.tools)
     assert len(report.external_driver_blockers) == 4
     assert report.serves_external_driver is False
     verdicts = drivable_tools(contract, report, {})

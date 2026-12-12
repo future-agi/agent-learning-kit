@@ -4,6 +4,26 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Path B rollout (`fi.alk.trainer_adapters.trl.path_b_rollout_func`, `policy_capture.make_path_b_rollout_func`):
+  a missing, ungraded or uncaptured episode now gives a one-token pad row (`env_mask=[0]`, `reward=None`) instead of
+  an empty `[]` row, so the batch keeps one row per task and trial. A `poll_interval` of zero or below is refused
+  before any run starts unless you pass your own `sleep_fn`.
+- Trainer SDK episodes (`fi.alk.trainer`): the call that ends an episode is retried once, under the same action id,
+  when it fails to connect or gets a retryable 5xx, and each episode the TRL adapter drops now logs one warning,
+  `episode dropped (<reason>): <error>`.
+- `alk rl`: a network error prints one `alk rl: ...` line and exits 1 instead of a traceback, and `start-run` takes
+  `--release-digest` to pin the environment version a run trains on.
+- `PolicyCaptureProxy.auth_token` is removed; use `inbound_api_key`, the same token.
+- Retail environment (`fi.alk.environments.retail`): every coded check fails when a change to a customer's records
+  was tried for a customer other than the one in the conversation, including a try the store refused.
+- Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
+  - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`
+    for user-built Bundle V2 runs with authored world handlers, and bound `world_mcp` endpoints during live proving.
+  - A stdio server the sandbox can't start (a Node launcher) is always swapped for the stand-in. A tool of it the
+    contract binds to a function of the agent's own code is served by that function, in the stand-in the agent
+    starts and behind the world's door; one the world has a handler for is served by `world-mcp`, which beside a
+    door has the door record its calls; a tool nothing serves is named in a warning at the seal.
 - RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
   `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
   - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,
@@ -15,6 +35,32 @@ All notable release changes for Agent Learning Kit are tracked here.
   - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
     returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
     `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+- RL training SDK (`fi.alk.trainer`) covers the calls around a training loop: `check_key`, `environments`,
+  `sessions`, `runs`, `cancel_run`, `wait_for_run`, `start_evaluation` and `evaluation`. `start_run` gains
+  `policy_model`, `parallelism` and `release_digest`; `run_episodes` gains `finished` and
+  `include_tool_calls`. A new `alk rl` command (`check-key`, `environments`, `tasks`, `sessions`, `session`, `runs`,
+  `run`, `start-run`, `cancel`, `eval-start`, `eval`, `finish`) prints each answer as JSON and reads a model
+  endpoint's key from an environment variable, never from an argument.
+- `Episode.speech_tool` (and `await AsyncEpisode.speech_tool()`) names the tool that speaks to the simulated
+  person (one `task_tools?format=openai` call per episode on first read). Once it is known, `say()` speaks through
+  it when no `tool=` is given; before that `say()` still uses `"say"` and makes no extra call.
+- Path B set-up in `fi.alk.trainer_adapters`: `trl.path_b_train_dataset` builds the dataset a Path B rollout reads;
+  `path_b_rollout_func` and `make_path_b_rollout_func` take `training_run=` and `checkpoint=` so every step's hosted
+  run carries the same training run and the trainer's step as its round (`FutureAGILabels` binds to the rollout
+  function too); `PolicyCaptureProxy(port=...)` listens on a port you choose and reports it as `.port`, and a port
+  already in use raises a `RuntimeError` that says how to free it.
+- `fi.alk.trainer_adapters.trl.GRPOTrainer` keeps the newest batch a rollout produced on `last_rollout` (the token
+  ids, log-probs, mask and rewards TRL trained on, plus each row's task handle), for both paths, and binds a
+  `FutureAGILabels` callback to a Path B rollout function as it already did to an environment class.
+  `alk rl finish` names the missing flag when `--policy-base-url` comes without `--policy-model`.
+- Path B policy capture proxy (`fi.alk.trainer_adapters.policy_capture.PolicyCaptureProxy`) now requires the
+  bearer token on every method (`GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` answer 401 without it and 405
+  with it), and refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace;
+  `examples/path_b_grpo.py` passes `proxy.inbound_api_key` as `policy_api_key`.
+- TRL adapter (`fi.alk.trainer_adapters.trl`): a tool whose parameters carry `enum` or `items` is now shown to
+  the model as its `/task_tools?format=openai` schema, so the allowed values and the item types reach the prompt
+  as they do in verl and in the evaluation. Every other tool renders exactly as before. The typed tool methods
+  (the stock `trl.GRPOTrainer` path) gain `Literal` and typed `list` annotations for the same tools.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
   clipped at `max_completion_length` or producing no action never re-run their last turn.
 - TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,

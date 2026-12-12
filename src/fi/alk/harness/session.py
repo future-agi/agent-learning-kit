@@ -82,6 +82,10 @@ class StageIdleTimeout(TimeoutError):
     """The provider stream stayed open without producing any observable event."""
 
 
+class StageStalled(RuntimeError):
+    """The model repeats the same rejected operation without making progress."""
+
+
 @dataclass
 class Event:
     """One observable thing the stage did.
@@ -161,7 +165,7 @@ _TARGET_KEYS = (
 
 def _why_it_failed(done: StageDone) -> str:
     """What actually went wrong, said in terms somebody can act on."""
-    said = "; ".join(str(error) for error in done.errors)[:400]
+    said = _redact_text("; ".join(str(error) for error in done.errors), [], [])[:400]
     if "invalid_rapt" in said or "invalid_grant" in said:
         return (
             "the provider rejected the credentials. GOOGLE_APPLICATION_CREDENTIALS is probably "
@@ -243,6 +247,8 @@ class Stage:
         self._idle_retries = idle_retries
         # Local validation can advance without a provider message. Monotonic, actual work only.
         self.tool_progress_at: Callable[[], float] | None = None
+        # Optional artifact fingerprint: successful inspection is not build progress.
+        self.validation_progress: Callable[[], object] | None = None
         # Replaying a turn is unsafe while its local work is still running or unwinding.
         self.idle_retry_allowed: Callable[[], bool] | None = None
         # Whether this stage's turns are echoed to the run's conversation channel.
@@ -338,6 +344,9 @@ class Stage:
             raise
 
     async def _pending_events(self) -> AsyncIterator[Event]:
+        from .stalls import ValidationStall
+
+        stall = ValidationStall(self.validation_progress)
         turn = Turn()
         replies = self._session.replies().__aiter__()  # type: ignore[union-attr]
         # A stage may ask for a longer silence than the default, because for some stages silence
@@ -400,6 +409,12 @@ class Stage:
                         event.kind, event.text, tool=event.tool, **event.detail
                     )
                 yield event
+                if blocker := stall.observe(event):
+                    await self.interrupt_response()
+                    self._record_interrupted_usage()
+                    turn.outcome, turn.error = "failed", blocker
+                    self.history.append(turn)
+                    raise StageStalled(blocker)
         self.history.append(turn)
 
     def _record_interrupted_usage(self) -> None:
@@ -489,7 +504,10 @@ class Stage:
             # The reported outcome alone is not the outcome. A call that failed upstream can
             # still arrive saying "success", so reporting it verbatim tells somebody their
             # stage worked when nothing happened at all.
-            failed = bool(received.is_error or received.api_error_status)
+            failed = bool(
+                received.is_error or received.api_error_status or received.errors
+                or received.outcome == "failed" or received.outcome.startswith("error")
+            )
             turn.outcome = "failed" if failed else received.outcome
             turn.turns = received.turns
             turn.cost_usd = received.cost_usd
@@ -518,6 +536,7 @@ class Stage:
                     DONE,
                     detail={
                         "outcome": turn.outcome,
+                        "stop_reason": received.outcome,
                         "turns": received.turns,
                         "cost_usd": received.cost_usd,
                         "error": turn.error,
