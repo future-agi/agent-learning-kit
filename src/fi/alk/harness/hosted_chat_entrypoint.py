@@ -3419,7 +3419,10 @@ class HostedChatRuntime:
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={"command_message_id": message_id, "ignored": "the build is over"},
+                payload={
+                    "command_message_id": message_id,
+                    "ignored": "the build is over",
+                },
                 acknowledge_through=sequence,
             )
             self._journal_unsuccessful(journal, message_id)

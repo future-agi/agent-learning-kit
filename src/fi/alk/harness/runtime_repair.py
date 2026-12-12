@@ -3262,27 +3262,34 @@ def validate_runtime_plan_patch(
                 and original.interface.protocol == "json_template"
             ):
                 mutable_interface.add("response_path")
-            if (
-                allowed_diagnostic_codes
-                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
-                and original.interface.kind in {"mcp", "callable"}
-            ):
+            if allowed_diagnostic_codes in (
+                {"chat_ingress_failed"},
+                {"chat_ingress_timeout"},
+            ) and original.interface.kind in {"mcp", "callable"}:
                 mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
                 exclude=mutable_interface
-            ) != original.interface.model_dump(
-                exclude=mutable_interface
-            ):
-                raise ValueError("runtime_repair_readiness_interface_changed" + ingress_hint)
+            ) != original.interface.model_dump(exclude=mutable_interface):
+                raise ValueError(
+                    "runtime_repair_readiness_interface_changed" + ingress_hint
+                )
             original_setup = original.interface.setup_requests
             repaired_setup = runtime.interface.setup_requests
-            added_setup = repaired_setup[len(original_setup):]
+            added_setup = repaired_setup[len(original_setup) :]
             setup_count_valid = len(repaired_setup) == len(original_setup) or (
                 add_local_auth and len(repaired_setup) == len(original_setup) + 1
             )
             if not setup_count_valid or any(
-                before.model_dump(exclude={"headers_template"} if repair_setup_auth else {"body_template"})
-                != after.model_dump(exclude={"headers_template"} if repair_setup_auth else {"body_template"})
+                before.model_dump(
+                    exclude={"headers_template"}
+                    if repair_setup_auth
+                    else {"body_template"}
+                )
+                != after.model_dump(
+                    exclude={"headers_template"}
+                    if repair_setup_auth
+                    else {"body_template"}
+                )
                 for before, after in zip(original_setup, repaired_setup)
             ):
                 raise ValueError("runtime_repair_readiness_setup_protocol_changed")
@@ -3590,7 +3597,9 @@ def validate_runtime_plan_patch(
         from .tools import _build_writes_the_interface
 
         problem = generated_chat_interface_problem(candidate.runtime)
-        if problem and not _build_writes_the_interface(candidate.runtime, root, recorded):
+        if problem and not _build_writes_the_interface(
+            candidate.runtime, root, recorded
+        ):
             raise ValueError(problem)
     # Here, so the submit tool answers "patch rejected" naming the field and the model can send
     # a placeholder; write_contract refuses the same contract when it is applied.

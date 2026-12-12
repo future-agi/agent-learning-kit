@@ -1175,8 +1175,7 @@ def _credentials_in_copied_files(scenario: Scenario, catalogue: Catalogue) -> li
         f"{file} holds a credential. It is copied into the scenario as written, so give the agent "
         "the secret through its settings and use a placeholder here"
         for file, code in files.items()
-        if code
-        and credential_in_check_code(code)
+        if code and credential_in_check_code(code)
     ]
 
 

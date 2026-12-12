@@ -2345,9 +2345,8 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
             for name in environment.get("skipped_setting_names") or []
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", str(name))
         )
-        untestable = (
-            load_untestable_rules(run_root)
-            or load_untestable_rules(run_root / "environment-bundle")
+        untestable = load_untestable_rules(run_root) or load_untestable_rules(
+            run_root / "environment-bundle"
         )
         env_data: dict[str, Any] = {
             "services": services,
