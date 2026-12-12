@@ -13746,6 +13746,7 @@ def _idle_stage(*lines, bound=0.05, session=None):
     stage._spec = SimpleNamespace(idle_timeout_seconds=bound)
     stage._session = session or Scripted()
     stage.tool_progress_at = None
+    stage.validation_progress = None
     stage._overheard = False
     stage.history = []
     stage.name = "builder"
