@@ -4,6 +4,20 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Agent entry from the start command (`fi.alk.harness.scan_entry`, `fi.alk.harness.agent_scan`,
+  `fi.alk.harness.scan_document`, `fi.alk.harness.scan_walk`, `fi.alk.harness.job`,
+  `fi.alk.harness.bundle_author_v2`, `find-agents` skill):
+  - The scan names the file the agent's folder starts, from its Dockerfile's last `CMD`/`ENTRYPOINT`, else
+    its `package.json` start script, else a Procfile `web:` line, over the code check's or the model's pick.
+    A start command the scan can't read falls back to that pick. Folders shared by several agents keep each
+    agent's own entry.
+  - Each agent row gains an optional `entry_options` list (at most 10 `{"path", "reason"}` items, the entry
+    first; reasons `start_command`, `serves`, `picked`, `runnable`) so a person can pick another start file.
+  - Among Python entry candidates that otherwise tie, a file that serves requests wins over a shorter path.
+  - Jobs take an optional `source.entry` (relative to the source root, inside any subfolder; an invalid one is
+    ignored). The reading and the build are told to start it, and a Dockerfile `CMD` fill that starts another
+    file of the same language starts the named entry instead, as does a Python plan that would otherwise
+    start `agent.py`.
 - Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
   - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`

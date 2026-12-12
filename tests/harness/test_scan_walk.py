@@ -4372,3 +4372,27 @@ def test_a_script_without_a_process_env_alias_reads_no_alias(tmp_path: Path) -> 
 
     assert described is not None
     assert {name for name, *_ in described.env_reads} == {"REGION"}
+
+
+SERVES_CHAT = (
+    "from fastapi import FastAPI\n"
+    "app = FastAPI()\n"
+    "@app.post('/chat')\n"
+    "def chat(message: dict):\n"
+    "    return message\n"
+)
+
+
+def test_a_file_that_serves_wins_its_tie_over_a_shorter_path(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "openai\nfastapi\n",
+            "main.py": "import server\n" + CLIENT,
+            "server.py": "import main\n" + CLIENT + SERVES_CHAT,
+        },
+    )
+
+    assert {agent.entry: agent.sign for agent in _walk(tmp_path).agents} == {
+        "server.py": "client"
+    }
