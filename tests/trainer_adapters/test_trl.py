@@ -2160,3 +2160,302 @@ def test_trl_rollout_func_truncated_post_seq_stops_rollout() -> None:
     assert len(out["completion_ids"][0]) == 4
     assert out["rewards"][1] == 1.0
     assert Env.gate.active == 0
+
+
+_CHOICE_TOOL = {
+    "name": "verify_identity",
+    "description": "Verify customer identity.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "challenge_type": {
+                "type": "string",
+                "enum": ["passcode", "kba", "otp"],
+                "description": "Verification method.",
+            },
+            "flags": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["urgent", "vip"]},
+                "description": "Priority flags.",
+            },
+            "line_items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "sku": {"type": "string"},
+                        "quantities": {"type": "array", "items": {"type": "integer"}},
+                    },
+                    "required": ["sku"],
+                },
+                "description": "Order line items.",
+            },
+        },
+        "required": ["challenge_type", "flags"],
+    },
+}
+_PLAIN_TOOL = {
+    "name": "refund-order",
+    "description": "Refund an order.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            "order_id": {
+                "type": "string",
+                "description": "Order to refund.\nSecond line.",
+            },
+            "amount": {"type": "integer", "description": "Amount in cents."},
+        },
+        "required": ["order_id", "amount"],
+    },
+}
+# What dev (614b68a00) renders for _PLAIN_TOOL: transformers.get_json_schema of its typed method.
+_PLAIN_TOOL_ON_DEV = {
+    "type": "function",
+    "function": {
+        "name": "refund_order",
+        "description": "Refund an order.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "description": "Order to refund."},
+                "amount": {"type": "integer", "description": "Amount in cents."},
+                "note": {"type": "string", "description": "note"},
+            },
+            "required": ["order_id", "amount"],
+        },
+        "return": {"type": "string"},
+    },
+}
+
+
+def _listed(spec: Mapping[str, Any], name: str | None = None) -> dict[str, Any]:
+    """The ``/task_tools?format=openai`` entry for an ORS tool spec."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name or spec["name"],
+            "description": spec["description"],
+            "parameters": spec["input_schema"] or {"type": "object", "properties": {}},
+        },
+    }
+
+
+class _ListingService(Service):
+    """Lists ``ors_tools`` plus the terminal tool, as ORS specs or as openai entries by ``format``."""
+
+    def __init__(self, ors_tools: list[dict[str, Any]], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.ors_tools = [
+            *ors_tools,
+            {"name": TERMINAL, "description": "End.", "input_schema": {}},
+        ]
+
+    def request(self, method, url, *, headers, json_body=None):
+        if "task_tools" in url:
+            openai = "format=openai" in url
+            return 200, {
+                "tools": [_listed(s) for s in self.ors_tools]
+                if openai
+                else self.ors_tools,
+                "terminal_tool": {"name": TERMINAL},
+                "speech_tool": None,
+            }
+        return super().request(method, url, headers=headers, json_body=json_body)
+
+
+def _listing_env(*ors_tools: dict[str, Any]) -> Any:
+    return environment_factory(
+        ENV,
+        transport=_ListingService(list(ors_tools), reward=1.0),
+        keepalive_seconds=None,
+        **KEYS,
+    )
+
+
+def test_trl_tool_with_enum_or_items_renders_its_openai_listing() -> None:
+    """A tool with enum or items reaches apply_chat_template as its /task_tools?format=openai entry."""
+    import typing
+
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    Env = _listing_env(_CHOICE_TOOL)
+    expected = [_listed(_CHOICE_TOOL), Env.end_conversation]
+    assert Env._tool_schemas() == expected
+
+    # The typed method carries the same choices, for the stock trl.GRPOTrainer path.
+    ann = Env.verify_identity.__annotations__
+    assert ann["challenge_type"] == typing.Literal["passcode", "kba", "otp"]
+    assert ann["flags"] == list[typing.Literal["urgent", "vip"]]
+    assert ann["line_items"] == list[dict]
+
+    seen_tools: list[Any] = []
+
+    class _CaptureTok:
+        eos_token_id = 2
+
+        def apply_chat_template(self, conversation, tools=None, **_kw):
+            if tools:
+                seen_tools.append(tools)
+            return {"input_ids": [1, len(conversation)]}
+
+    class _Trainer:
+        processing_class = _CaptureTok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+        args = SimpleNamespace(max_tool_calling_iterations=None)
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "h1"}
+        ]
+
+        def _generate_single_turn(
+            self, prompt_ids, _i=None, _m=None, num_generations=1
+        ):
+            return [[9] for _ in prompt_ids], None, None
+
+        def _parse_response(self, _tok, _ids, *, prefix=None, tools=None):
+            del prefix, tools
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {"name": TERMINAL, "arguments": {}},
+                    }
+                ],
+            }
+
+    out = make_rollout_func(Env)([[{"role": "user", "content": ""}]], _Trainer())
+    assert out["rewards"] == [1.0]
+    assert seen_tools and seen_tools[0] == expected
+    assert Env.gate.active == 0
+
+
+def test_trl_tool_without_enum_or_items_renders_as_on_dev() -> None:
+    """A tool with no enum and no items keeps dev's rendering, byte for byte, in the Qwen2.5 prompt."""
+    pytest.importorskip("trl")
+    from transformers import AutoTokenizer
+    from transformers.utils import get_json_schema
+
+    Env = _listing_env(_PLAIN_TOOL, _CHOICE_TOOL)
+    assert Env._tool_schemas() == [
+        Env.refund_order,
+        _listed(_CHOICE_TOOL),
+        Env.end_conversation,
+    ]
+    assert get_json_schema(Env.refund_order) == _PLAIN_TOOL_ON_DEV
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    convo = [{"role": "user", "content": "Help me."}]
+    rendered = tok.apply_chat_template(
+        convo, tools=Env._tool_schemas(), tokenize=False, add_generation_prompt=True
+    )
+    assert json.dumps(_PLAIN_TOOL_ON_DEV) in rendered
+    assert json.dumps(_listed(_CHOICE_TOOL)) in rendered
+    assert '"enum": ["passcode", "kba", "otp"]' in rendered
+    assert '"required": ["challenge_type", "flags"]' in rendered
+
+    # With no enum or items anywhere, the whole prompt is the one dev renders from the typed methods.
+    Plain = _listing_env(_PLAIN_TOOL)
+    assert Plain._tool_schemas() == Plain._tool_methods()
+    assert not Plain._listed_tool_schemas
+
+
+def test_trl_scalar_and_text_union_types_keep_the_scalar_type() -> None:
+    """A number, integer or flag published as "that type or a string" renders as that type, not as text."""
+    from fi.alk.trainer_adapters.trl import _schema_to_annotation
+
+    assert _schema_to_annotation({"type": ["number", "string"]}) is float
+    assert _schema_to_annotation({"type": ["integer", "string"]}) is int
+    assert _schema_to_annotation({"type": ["boolean", "string"]}) is bool
+    assert _schema_to_annotation({"type": ["number", "null"]}) is float
+    assert _schema_to_annotation({"type": "number"}) is float
+    assert _schema_to_annotation({"type": "string"}) is str
+    assert _schema_to_annotation({"type": ["string"]}) is str
+    assert _schema_to_annotation({"type": ["integer", "number", "string"]}) is str
+
+
+def test_trl_enum_of_objects_or_arrays_keeps_the_plain_type() -> None:
+    """An enum typing.Literal cannot hold falls back to the declared type, so the typed method still renders."""
+    pytest.importorskip("transformers")
+    from transformers.utils import get_json_schema
+
+    from fi.alk.trainer_adapters.trl import _schema_to_annotation
+
+    assert _schema_to_annotation({"type": "string", "enum": [{"k": 1}]}) is str
+    assert _schema_to_annotation({"type": "array", "enum": [[1], [2]]}) is list
+    assert _schema_to_annotation({"enum": ["a", ["b"]]}) is str
+
+    Env = environment_factory(
+        ENV,
+        tools=[
+            {
+                "name": "pick",
+                "description": "Pick one.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "choice": {"type": "object", "enum": [{"k": 1}, {"k": 2}]},
+                        "pair": {"type": "array", "enum": [[1, 2], [3, 4]]},
+                    },
+                    "required": ["choice"],
+                },
+            }
+        ],
+        transport=Service(),
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    assert Env.pick.__annotations__ == {"return": str, "choice": dict, "pair": list}
+    params = get_json_schema(Env.pick)["function"]["parameters"]
+    assert set(params["properties"]) == {"choice", "pair"}
+    assert "enum" not in params["properties"]["choice"]
+
+
+def test_trl_explicit_tools_and_renamed_tools_keep_enum_and_items() -> None:
+    """With ``tools=`` (no listing probe) and with a tool renamed for Python, the schema keeps enum and items."""
+    renamed_choice = {**_CHOICE_TOOL, "name": "verify-identity"}
+
+    svc = Service()
+    Env = environment_factory(
+        ENV,
+        tools=[renamed_choice, _PLAIN_TOOL],
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    assert svc.calls == []
+    assert Env._tool_name_map == {
+        "verify_identity": "verify-identity",
+        "refund_order": "refund-order",
+    }
+    assert Env._tool_schemas() == [
+        _listed(_CHOICE_TOOL, name="verify_identity"),
+        Env.refund_order,
+    ]
+
+    Probed = _listing_env(renamed_choice, _PLAIN_TOOL)
+    assert Probed._tool_schemas() == [
+        _listed(_CHOICE_TOOL, name="verify_identity"),
+        Probed.refund_order,
+        Probed.end_conversation,
+    ]
+
+
+def test_a_dropped_episode_logs_why(caplog: pytest.LogCaptureFixture) -> None:
+    from fi.alk.trainer_adapters._core import classify
+
+    error = TrainerError(
+        "sandbox busy", code="sandbox_unavailable", status=503, retryable=True
+    )
+    with caplog.at_level("WARNING", logger="fi.alk.trainer_adapters._core"):
+        dropped = classify(error)
+    assert dropped == Dropped("sandbox_unavailable")
+    assert (
+        "episode dropped (sandbox_unavailable): TrainerError: sandbox busy"
+        in caplog.text
+    )

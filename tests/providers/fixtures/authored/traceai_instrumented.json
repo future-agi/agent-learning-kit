@@ -72,7 +72,7 @@
     "name": "support-langgraph-agent",
     "provider_ref": null,
     "schema_version": "1.0",
-    "setup_hash": "sh1:85bf42eb28af01829be047090dbd63b101d0347029fffac55533f230009d54af",
+    "setup_hash": "sh1:9dec088f40f150c276f51f7f33a4dc827bdb29a0aa5481193b7d85b7dc5b6531",
     "supports": [],
     "telephony": [],
     "tools": [
@@ -85,9 +85,7 @@
           "properties": {
             "invoice_id": {}
           },
-          "required": [
-            "invoice_id"
-          ],
+          "required": [],
           "type": "object"
         }
       }

@@ -94,7 +94,7 @@
     "name": "order-status-agent",
     "provider_ref": null,
     "schema_version": "1.0",
-    "setup_hash": "sh1:4e99d00281b806c269c5334663b9f7626c20c7e3d8fc52cb6bcb420f2ea9de1f",
+    "setup_hash": "sh1:6a298511b83dd47edd0a43c4b42b6dc6fd3c41e086fd5787c46807f1dc927648",
     "supports": [],
     "telephony": [],
     "tools": [
@@ -107,9 +107,7 @@
           "properties": {
             "order_id": {}
           },
-          "required": [
-            "order_id"
-          ],
+          "required": [],
           "type": "object"
         }
       }

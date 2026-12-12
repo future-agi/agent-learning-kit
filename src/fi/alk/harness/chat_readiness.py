@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +24,9 @@ from .chat_transport import create_chat_wrapper, filter_request_variables
 from .diagnostics import (
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
+    DiagnosticLocation,
     HarnessDiagnostic,
+    RepairOwner,
 )
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -39,15 +41,157 @@ from .egress_failure import (
     runtime_proxy_blocked_hosts,
     strip_egress_blocked_note,
 )
+from .failure_reasons import (
+    MAX_EVIDENCE,
+    NO_ERROR_GIVEN,
+    Binding,
+    FailureReason,
+    ReasonCode,
+    ToolBinding,
+    portable_candidates,
+    sanitize_tool_bindings,
+)
 from .job import FailureCause, HarnessFailure, HarnessStage
+from .tool_binding import tool_bindings
+from .tool_certification import javascript_runtime
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
 
 if TYPE_CHECKING:
+    from .contract import AgentContract
     from .hosted_scheduler import CallOutcome
+    from .world.runtime import Call
 
 logger = logging.getLogger(__name__)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
+
+
+def _tool_not_bound_failure(
+    contract: AgentContract, calls: Sequence[Call], source: Path | None
+) -> tuple[str, FailureReason | None]:
+    """Assemble the per-tool readiness failure message and optional typed ``FailureReason``.
+
+    Returns a typed ``TOOL_NOT_BOUND`` reason only when at least one called tool has a static
+    unbindable verdict (e.g. ``factory_created``, ``not_module_level``, ``no_entrypoint``,
+    ``started_as_script``). When every called tool is statically bindable and failed at runtime,
+    returns ``reason=None`` so callers keep ``cause=None`` while preserving non-empty error text.
+    """
+    distinct: dict[str, Call] = {}
+    for call in calls:
+        name = call.name
+        if not name:
+            continue
+        prev = distinct.get(name)
+        if prev is None or (
+            not (prev.refusal_code or prev.error)
+            and (call.refusal_code or call.error)
+        ):
+            distinct[name] = call
+
+    static_bindings = tool_bindings(contract, source)
+    effective: list[tuple[str, Call, ToolBinding]] = []
+    for name, call in distinct.items():
+        static = static_bindings.get(name)
+        if static is not None and static.code is not Binding.BOUND:
+            verdict = static
+        else:
+            verdict = ToolBinding(
+                tool=name,
+                code=Binding.CALL_FAILED,
+                path=static.path if static is not None else None,
+                line=static.line if static is not None else None,
+            )
+        effective.append((name, call, verdict))
+
+    parts: list[str] = []
+    for name, call, verdict in effective[:5]:
+        if verdict.code is Binding.FACTORY_CREATED:
+            entry = contract.entry_for(name)
+            factory = (
+                entry.callable.strip()
+                if entry is not None and entry.callable.strip()
+                else "a factory function"
+            )
+            if verdict.path and verdict.line:
+                site = f" in {verdict.path}:{verdict.line}"
+            elif verdict.path:
+                site = f" in {verdict.path}"
+            else:
+                site = ""
+            line = f"{name}: factory-created ({factory}{site} builds it each conversation)"
+        elif verdict.code is Binding.NOT_MODULE_LEVEL:
+            site = f" in {verdict.path}" if verdict.path else ""
+            line = f"{name}: not defined at module level{site}"
+        elif verdict.code is Binding.NO_ENTRYPOINT:
+            line = f"{name}: no implementation entrypoint was found"
+        elif verdict.code is Binding.STARTED_AS_SCRIPT:
+            line = f"{name}: agent started as a script, so the world's door cannot reach it"
+        elif verdict.code is Binding.IMPORT_FAILED:
+            # Shared Platform/docs vocabulary; reserved for future build-time import classification.
+            site = (
+                f" ({verdict.path}:{verdict.line})"
+                if verdict.path and verdict.line
+                else ""
+            )
+            line = f"{name}: module failed to import{site}"
+        else:
+            detail = call.refusal_code or call.error or NO_ERROR_GIVEN
+            line = f"{name}: {detail}"
+        parts.append(line[:200])
+
+    has_unbindable = any(
+        verdict.code not in (Binding.BOUND, Binding.CALL_FAILED)
+        for _name, _call, verdict in effective
+    )
+    if not has_unbindable:
+        message = (
+            "Every tool call stopped before the world ran it: "
+            + "; ".join(parts)
+            + ". Inspect how the agent's tools are bound to the world."
+        )
+        return message, None
+
+    if javascript_runtime(contract):
+        expected_shape = (
+            "The world binds a Node/TypeScript agent's tools when each is a module-level "
+            "export or is served over HTTP; see Supported agents -> Tool shapes."
+        )
+    else:
+        expected_shape = (
+            "The world binds a Python agent's tools when each is a module-level function, "
+            "a Class.method, a watched framework tool, or is served over HTTP; see Supported "
+            "agents -> Tool shapes."
+        )
+    message = (
+        "Every tool call stopped before the world ran it: "
+        + "; ".join(parts)
+        + ". "
+        + expected_shape
+    )
+
+    safe_tools = sanitize_tool_bindings(verdict for _name, _call, verdict in effective)
+    evidence: list[DiagnosticLocation] = []
+    seen_evidence: set[tuple[str, int]] = set()
+    for cleaned in safe_tools:
+        if (
+            cleaned.path is not None
+            and cleaned.line is not None
+            and (cleaned.path, cleaned.line) not in seen_evidence
+            and len(evidence) < MAX_EVIDENCE
+        ):
+            seen_evidence.add((cleaned.path, cleaned.line))
+            evidence.append(DiagnosticLocation(source_path=cleaned.path, line=cleaned.line))
+
+    reason = FailureReason(
+        code=ReasonCode.TOOL_NOT_BOUND,
+        owner=RepairOwner.SOURCE,
+        candidates=portable_candidates(
+            item.path for item in safe_tools if item.path is not None
+        ),
+        evidence=tuple(evidence),
+        tools=safe_tools,
+    )
+    return message, reason
 
 
 def _chat_target_cause(trace):
@@ -528,6 +672,7 @@ async def probe_chat_workflow(
         noted_blocked_hosts=(),
         *,
         retryable_probe_candidate=False,
+        reason=None,
     ):
         if confirmed_blocked_hosts:
             egress_failure = egress_blocked_failure(
@@ -604,6 +749,7 @@ async def probe_chat_workflow(
             blocked_egress_notes=note_hosts,
             unconfirmed_proxy_blocked_hosts=detection.unconfirmed_proxy_hosts,
             retryable_probe_candidate=retryable_probe_candidate,
+            reason=reason,
         )
 
     def simulator_failure(message: str) -> RuntimeValidationError:
@@ -710,14 +856,18 @@ async def probe_chat_workflow(
             receipt["tool_evidence_status"] = "not_observed"
         elif not any(_reached_world(call) for call in outcome.calls):
             if requires_tool_evidence:
+                detail_message, binding_reason = _tool_not_bound_failure(
+                    runner._contract, outcome.calls, source
+                )
                 raise failure(
                     "chat_tool_evidence_unverified",
-                    "Every tool call stopped before the world ran it: "
-                    + "; ".join(
-                        f"{call.name}: {call.refusal_code or call.error or 'failed'}"[:200]
-                        for call in outcome.calls[:5]
-                    )
-                    + ". Inspect how the agent's tools are bound to the world.",
+                    detail_message,
+                    cause=(
+                        FailureCause.TOOL_NOT_BOUND
+                        if binding_reason is not None
+                        else None
+                    ),
+                    reason=binding_reason,
                 )
             receipt["tool_evidence_status"] = "never_reached_world"
         record_tool_routing(

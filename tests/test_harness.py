@@ -172,12 +172,12 @@ def test_a_provider_schema_marks_only_required_arguments_and_carries_limits():
     }
 
 
-def test_a_provider_schema_without_required_arguments_still_requires_them_all():
+def test_a_provider_schema_without_required_arguments_requires_none():
     from fi.alk.providers.agent import _authored_tool
 
     tool = _authored_tool({"name": "order", "args": ["item_id", "quantity"]}, [])
 
-    assert tool["parameters"]["required"] == ["item_id", "quantity"]
+    assert tool["parameters"]["required"] == []
 
 
 def test_brief_carries_argument_types_into_downstream_prompts():

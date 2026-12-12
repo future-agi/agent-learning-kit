@@ -457,15 +457,23 @@ def test_certify_tool_inventory_keeps_a_traced_function_tool_runtime_only(tmp_pa
 
 
 @pytest.mark.parametrize("sdk_import", [True, False])
-def test_certification_of_factory_tools_agrees_with_the_build_gate(tmp_path, sdk_import):
+@pytest.mark.parametrize(("sdk_statement", "decorator"), [
+    ("from agents import function_tool", "function_tool"),
+    ("from agents import function_tool as sdk_tool", "sdk_tool()"),
+    ("import agents", "agents.function_tool"),
+    ("import agents as sdk", "sdk.function_tool()"),
+])
+def test_certification_of_factory_tools_agrees_with_the_build_gate(
+    tmp_path, sdk_import, sdk_statement, decorator
+):
     from fi.alk.harness.build import blockers
     from fi.alk.harness.tool_certification import ToolProbeMode
 
     (tmp_path / "agent.py").write_text(
-        ("from agents import function_tool\n" if sdk_import else "")
+        (sdk_statement + "\n" if sdk_import else "")
         + "class Desk:\n"
         "    def make_tool(self):\n"
-        "        @function_tool\n"
+        f"        @{decorator}\n"
         "        def look_up_order(order_id: str) -> str: ...\n"
         "        return look_up_order\n"
     )
