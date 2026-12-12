@@ -23,13 +23,17 @@ Example:
     uninstrument_all()
 
 Prompt and completion attributes follow TraceConfig.content, published by
-setup_tracing and read at call time. instrument(**kwargs) does not change
-content handling; pass capture flags to an instrumentor's constructor.
+setup_tracing and read at call time. For the built-in instrumentors, instrument()
+and instrument_all() accept capture_prompts, capture_completions and capture_streaming.
+Explicit flags override the constructor for this installation; None for prompts or
+completions follows the published policy. Invalid capture options raise TypeError.
+If another instance owns the SDK patch, installation raises RuntimeError. Reconfigure
+that instance or uninstrument it before switching to a different instrumentor.
 """
 
 from typing import List, Optional
 
-from .base import BaseInstrumentor, InstrumentorManager
+from .base import BaseInstrumentor, InstrumentorManager, _CaptureOptionError, _PatchConflictError
 from .openai import OpenAIInstrumentor
 from .anthropic import AnthropicInstrumentor
 
@@ -89,6 +93,8 @@ def instrument(library: str, **kwargs) -> bool:
     try:
         instrumentor.instrument(**kwargs)
         return instrumentor.is_instrumented
+    except (_CaptureOptionError, _PatchConflictError):
+        raise
     except Exception:
         return False
 

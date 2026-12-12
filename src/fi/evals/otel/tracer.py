@@ -15,6 +15,7 @@ from .config import (
     ExporterConfig,
     SamplingStrategy,
 )
+from . import content_policy
 from .content_policy import redaction_patterns, reset_content_policy, set_content_policy
 from .types import ExporterType, ProcessorType
 from .processors import (
@@ -402,6 +403,35 @@ def is_tracing_enabled() -> bool:
     return _is_initialized and _tracer_provider is not None
 
 
+def _record_span_error(span, error, error_filter=None):
+    if not OTEL_AVAILABLE:
+        return
+    # Imported here: the instrumentors package imports this module.
+    from .instrumentors._stream import _failure, _record_failure
+
+    # The same rule as provider create calls: the status carries the error text only
+    # when the request's error filter allows it, else the type; the event names the type.
+    _record_failure(span, _failure(error, error_filter, "Call failed"), error)
+
+
+@contextmanager
+def _start_span(tracer, name, *, attributes=None, capture_prompts=None, capture_completions=None):
+    # The error text decision uses the policy in force when the span starts.
+    error_filter = content_policy.stream_filters(capture_prompts, capture_completions).error
+    # Otherwise OTEL records the escaping exception again, without redaction.
+    with tracer.start_as_current_span(
+        name, attributes=attributes, record_exception=False, set_status_on_exception=False
+    ) as span:
+        try:
+            yield span
+        except BaseException as error:
+            try:
+                _record_span_error(span, error, error_filter)
+            except Exception:
+                logger.debug("Could not record the span failure")
+            raise
+
+
 @contextmanager
 def trace_llm_call(
     name: str,
@@ -443,7 +473,7 @@ def trace_llm_call(
         span_attrs[GenAIAttributes.PROVIDER_NAME] = system
     span_attrs.update(attributes)
 
-    with tracer.start_as_current_span(name, attributes=span_attrs) as span:
+    with _start_span(tracer, name, attributes=span_attrs) as span:
         yield span
 
 

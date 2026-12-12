@@ -5,12 +5,13 @@ Automatic instrumentation for the Anthropic Python client library.
 Supports both sync and async APIs.
 """
 
-from typing import Any, Dict, Callable, Optional
+from typing import Any, Dict, Callable
 import functools
 import logging
 
-from .base import BaseInstrumentor
-from ..content_policy import message_text
+from ._stream import response_span, wrap_stream
+from .base import BaseInstrumentor, _PatchConflictError, _serialized_patch
+from ..content_policy import message_text, stream_filters
 from ..processors import OTEL_AVAILABLE
 from ..conventions import (
     GenAIAttributes,
@@ -22,6 +23,8 @@ if OTEL_AVAILABLE:
     from opentelemetry.trace import Status, StatusCode
 
 logger = logging.getLogger(__name__)
+
+_TEXT_BLOCK_SEPARATOR = "\n"
 
 
 class AnthropicInstrumentor(BaseInstrumentor):
@@ -54,32 +57,19 @@ class AnthropicInstrumentor(BaseInstrumentor):
     system_name = "anthropic"
     library_name = "anthropic"
 
-    def __init__(
-        self,
-        capture_prompts: Optional[bool] = None,
-        capture_completions: Optional[bool] = None,
-        capture_streaming: bool = True,
-    ):
-        """
-        Initialize the Anthropic instrumentor.
-
-        Args:
-            capture_prompts: Whether to capture input prompts (None: content policy)
-            capture_completions: Whether to capture outputs (None: content policy)
-            capture_streaming: Whether to trace streaming responses
-        """
-        super().__init__()
-        self._capture_prompts = capture_prompts
-        self._capture_completions = capture_completions
-        self._capture_streaming = capture_streaming
-
+    @_serialized_patch
     def instrument(self, **kwargs) -> None:
-        """Apply instrumentation to Anthropic client."""
+        """Apply instrumentation to Anthropic client, optionally overriding capture flags."""
+        self._configure_capture(**kwargs)
         if self._instrumented:
             return
 
         try:
             from anthropic.resources import messages
+
+            primary_create = self._wrap_primary_create(
+                messages.Messages.create, self._wrap_messages_create
+            )
 
             # Store original methods
             self._original_methods["messages_create"] = messages.Messages.create
@@ -88,10 +78,7 @@ class AnthropicInstrumentor(BaseInstrumentor):
             )
 
             # Patch messages.create
-            messages.Messages.create = self._wrap_messages_create(
-                self._original_methods["messages_create"],
-                is_async=False,
-            )
+            messages.Messages.create = primary_create
             messages.AsyncMessages.create = self._wrap_messages_create(
                 self._original_methods["async_messages_create"],
                 is_async=True,
@@ -100,11 +87,14 @@ class AnthropicInstrumentor(BaseInstrumentor):
             self._instrumented = True
             logger.info("Anthropic instrumentation applied")
 
+        except _PatchConflictError:
+            raise
         except ImportError:
             logger.warning("Anthropic library not installed, skipping instrumentation")
         except Exception as e:
             logger.error(f"Failed to instrument Anthropic: {e}")
 
+    @_serialized_patch
     def uninstrument(self, **kwargs) -> None:
         """Remove instrumentation from Anthropic client."""
         if not self._instrumented:
@@ -135,14 +125,14 @@ class AnthropicInstrumentor(BaseInstrumentor):
         if is_async:
             @functools.wraps(original)
             async def async_wrapper(self_arg, *args, **kwargs):
-                return await instrumentor._trace_messages_create(
+                return await instrumentor._for_request()._trace_messages_create(
                     original, self_arg, args, kwargs, is_async=True
                 )
             return async_wrapper
         else:
             @functools.wraps(original)
             def wrapper(self_arg, *args, **kwargs):
-                return instrumentor._trace_messages_create(
+                return instrumentor._for_request()._trace_messages_create(
                     original, self_arg, args, kwargs, is_async=False
                 )
             return wrapper
@@ -176,6 +166,9 @@ class AnthropicInstrumentor(BaseInstrumentor):
         if max_tokens is not None:
             attributes[GenAIAttributes.REQUEST_MAX_TOKENS] = max_tokens
 
+        # One policy snapshot for the completion and error text, taken before the prompt is prepared.
+        bound_filters = stream_filters(self._capture_prompts, self._capture_completions)
+        filters = bound_filters if stream and self._capture_streaming else None
         # Capture prompt; a one-shot iterable is materialised so the client still gets every message
         prompt_text = None
         if self._captures_prompts():
@@ -187,14 +180,10 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
         span_name = "anthropic.messages.create"
 
-        if is_async:
-            return self._trace_async(
-                original, self_arg, args, kwargs, span_name, attributes, stream
-            )
-        else:
-            return self._trace_sync(
-                original, self_arg, args, kwargs, span_name, attributes, stream
-            )
+        trace = self._trace_async if is_async else self._trace_sync
+        return trace(
+            original, self_arg, args, kwargs, span_name, attributes, stream, filters, bound_filters.error,
+        )
 
     def _trace_sync(
         self,
@@ -205,31 +194,21 @@ class AnthropicInstrumentor(BaseInstrumentor):
         span_name: str,
         attributes: Dict[str, Any],
         stream: bool,
+        filters,
+        error_filter=None,
     ):
         """Trace a synchronous call."""
-        tracer = self.get_tracer()
-
-        with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-            try:
-                response = original(self_arg, *args, **kwargs)
-
-                if stream and self._capture_streaming:
-                    # Wrap streaming response
-                    return self._wrap_stream_response(response, span)
-
-                # Extract response data
+        with response_span(
+            self.get_tracer(), span_name, attributes, streaming=stream, filters=filters, error_filter=error_filter,
+        ) as span:
+            response = original(self_arg, *args, **kwargs)
+            if filters is not None:
+                return wrap_stream(response, span, filters.completion, _collect_event)
+            if not stream:
                 self._extract_response_data(response, span)
-
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.OK))
-
-                return response
-
-            except Exception as e:
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                raise
+            if OTEL_AVAILABLE:
+                span.set_status(Status(StatusCode.OK))
+            return response
 
     async def _trace_async(
         self,
@@ -240,29 +219,21 @@ class AnthropicInstrumentor(BaseInstrumentor):
         span_name: str,
         attributes: Dict[str, Any],
         stream: bool,
+        filters,
+        error_filter=None,
     ):
         """Trace an asynchronous call."""
-        tracer = self.get_tracer()
-
-        with tracer.start_as_current_span(span_name, attributes=attributes) as span:
-            try:
-                response = await original(self_arg, *args, **kwargs)
-
-                if stream and self._capture_streaming:
-                    return self._wrap_async_stream_response(response, span)
-
+        with response_span(
+            self.get_tracer(), span_name, attributes, streaming=stream, filters=filters, error_filter=error_filter,
+        ) as span:
+            response = await original(self_arg, *args, **kwargs)
+            if filters is not None:
+                return wrap_stream(response, span, filters.completion, _collect_event, is_async=True)
+            if not stream:
                 self._extract_response_data(response, span)
-
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.OK))
-
-                return response
-
-            except Exception as e:
-                if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                raise
+            if OTEL_AVAILABLE:
+                span.set_status(Status(StatusCode.OK))
+            return response
 
     def _extract_response_data(self, response: Any, span: Any) -> None:
         """Extract data from a messages response."""
@@ -315,7 +286,7 @@ class AnthropicInstrumentor(BaseInstrumentor):
                         elif hasattr(block, "type") and block.type == "text":
                             text_parts.append(getattr(block, "text", ""))
 
-                    text = self._completion_value("\n".join(text_parts))
+                    text = self._completion_value(_TEXT_BLOCK_SEPARATOR.join(text_parts))
                     if text:
                         span.set_attribute(
                             GenAIAttributes.completion_content(0),
@@ -349,168 +320,31 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
         return "\n".join(parts)
 
-    def _wrap_stream_response(self, stream: Any, span: Any):
-        """Wrap a streaming response to capture data."""
-        return _AnthropicStreamWrapper(stream, span, self)
 
-    def _wrap_async_stream_response(self, stream: Any, span: Any):
-        """Wrap an async streaming response."""
-        return _AnthropicAsyncStreamWrapper(stream, span, self)
-
-
-class _AnthropicStreamWrapper:
-    """Wrapper for sync streaming responses from Anthropic."""
-
-    def __init__(self, stream, span, instrumentor: BaseInstrumentor):
-        self._stream = stream
-        self._span = span
-        self._instrumentor = instrumentor
-        self._content_parts = []
-        self._usage = {"input_tokens": 0, "output_tokens": 0}
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        try:
-            event = next(self._stream)
-            self._process_event(event)
-            return event
-        except StopIteration:
-            self._finalize()
-            raise
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self._finalize()
-
-    def _process_event(self, event):
-        """Process a stream event."""
-        # Anthropic uses different event types
-        event_type = getattr(event, "type", None)
-
-        if event_type == "content_block_delta":
-            delta = getattr(event, "delta", None)
-            if delta and hasattr(delta, "text"):
-                self._content_parts.append(delta.text)
-
-        elif event_type == "message_delta":
-            usage = getattr(event, "usage", None)
-            if usage:
-                if hasattr(usage, "output_tokens"):
-                    self._usage["output_tokens"] = usage.output_tokens
-
-        elif event_type == "message_start":
-            message = getattr(event, "message", None)
-            if message and hasattr(message, "usage"):
-                self._usage["input_tokens"] = message.usage.input_tokens
-
-    def _finalize(self):
-        """Finalize the stream and update span."""
-        content = self._instrumentor._completion_value("".join(self._content_parts))
-        if content:
-            self._span.set_attribute(
-                GenAIAttributes.completion_content(0),
-                content
-            )
-
-        if self._usage["input_tokens"]:
-            self._span.set_attribute(
-                GenAIAttributes.USAGE_INPUT_TOKENS,
-                self._usage["input_tokens"]
-            )
-        if self._usage["output_tokens"]:
-            self._span.set_attribute(
-                GenAIAttributes.USAGE_OUTPUT_TOKENS,
-                self._usage["output_tokens"]
-            )
-        if self._usage["input_tokens"] or self._usage["output_tokens"]:
-            self._span.set_attribute(
-                GenAIAttributes.USAGE_TOTAL_TOKENS,
-                self._usage["input_tokens"] + self._usage["output_tokens"]
-            )
-
-        if OTEL_AVAILABLE:
-            self._span.set_status(Status(StatusCode.OK))
-
-
-class _AnthropicAsyncStreamWrapper:
-    """Wrapper for async streaming responses from Anthropic."""
-
-    def __init__(self, stream, span, instrumentor: BaseInstrumentor):
-        self._stream = stream
-        self._span = span
-        self._instrumentor = instrumentor
-        self._content_parts = []
-        self._usage = {"input_tokens": 0, "output_tokens": 0}
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        try:
-            event = await self._stream.__anext__()
-            self._process_event(event)
-            return event
-        except StopAsyncIteration:
-            self._finalize()
-            raise
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        self._finalize()
-
-    def _process_event(self, event):
-        """Process a stream event."""
-        event_type = getattr(event, "type", None)
-
-        if event_type == "content_block_delta":
-            delta = getattr(event, "delta", None)
-            if delta and hasattr(delta, "text"):
-                self._content_parts.append(delta.text)
-
-        elif event_type == "message_delta":
-            usage = getattr(event, "usage", None)
-            if usage:
-                if hasattr(usage, "output_tokens"):
-                    self._usage["output_tokens"] = usage.output_tokens
-
-        elif event_type == "message_start":
-            message = getattr(event, "message", None)
-            if message and hasattr(message, "usage"):
-                self._usage["input_tokens"] = message.usage.input_tokens
-
-    def _finalize(self):
-        """Finalize the stream and update span."""
-        content = self._instrumentor._completion_value("".join(self._content_parts))
-        if content:
-            self._span.set_attribute(
-                GenAIAttributes.completion_content(0),
-                content
-            )
-
-        if self._usage["input_tokens"]:
-            self._span.set_attribute(
-                GenAIAttributes.USAGE_INPUT_TOKENS,
-                self._usage["input_tokens"]
-            )
-        if self._usage["output_tokens"]:
-            self._span.set_attribute(
-                GenAIAttributes.USAGE_OUTPUT_TOKENS,
-                self._usage["output_tokens"]
-            )
-        if self._usage["input_tokens"] or self._usage["output_tokens"]:
-            self._span.set_attribute(
-                GenAIAttributes.USAGE_TOTAL_TOKENS,
-                self._usage["input_tokens"] + self._usage["output_tokens"]
-            )
-
-        if OTEL_AVAILABLE:
-            self._span.set_status(Status(StatusCode.OK))
+def _collect_event(event, state):
+    usage = state.usage
+    event_type = getattr(event, "type", None)
+    if event_type == "message_stop":
+        state.terminal(0)
+    elif event_type == "content_block_start":
+        block = getattr(event, "content_block", None)
+        if getattr(block, "type", None) == "text":
+            state.text(0, block.text, block_separator=_TEXT_BLOCK_SEPARATOR)
+    elif event_type == "content_block_delta":
+        state.text(0, getattr(getattr(event, "delta", None), "text", None))
+    elif event_type == "message_start":
+        counts = getattr(getattr(event, "message", None), "usage", None)
+        input_tokens = getattr(counts, "input_tokens", None)
+        if input_tokens is not None:
+            usage[GenAIAttributes.USAGE_INPUT_TOKENS] = input_tokens
+    elif event_type == "message_delta":
+        output_tokens = getattr(getattr(event, "usage", None), "output_tokens", None)
+        if output_tokens is not None:
+            usage[GenAIAttributes.USAGE_OUTPUT_TOKENS] = output_tokens
+            if GenAIAttributes.USAGE_INPUT_TOKENS in usage:
+                usage[GenAIAttributes.USAGE_TOTAL_TOKENS] = (
+                    usage[GenAIAttributes.USAGE_INPUT_TOKENS] + output_tokens
+                )
 
 
 __all__ = ["AnthropicInstrumentor"]

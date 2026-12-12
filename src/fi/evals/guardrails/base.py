@@ -40,6 +40,7 @@ def _trace_guardrail(fn):
             if not is_auto_enrichment_enabled():
                 raise ImportError
             from fi.evals.otel import content_policy
+            from fi.evals.otel.tracer import _start_span
             from fi.evals.otel.conventions import (
                 GenAIAttributes,
                 GuardrailAttributes,
@@ -52,7 +53,7 @@ def _trace_guardrail(fn):
         rail_type = args[0] if args else kwargs.get("rail_type", RailType.INPUT)
         span_name = f"guardrail.screen_{rail_type.value}"
 
-        with tracer.start_as_current_span(span_name) as span:
+        with _start_span(tracer, span_name) as span:
             span.set_attribute(GenAIAttributes.SPAN_KIND, "GUARDRAIL")
             span.set_attribute(GuardrailAttributes.GEN_AI_NAME, span_name)
             span.set_attribute(GuardrailAttributes.GEN_AI_TYPE, rail_type.value)

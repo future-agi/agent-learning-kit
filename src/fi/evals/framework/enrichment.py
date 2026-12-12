@@ -7,6 +7,7 @@ Works with the current span or spans identified by trace context.
 
 from typing import Dict, Any, Optional, Union
 from .context import EvalContext
+from .types import _span_error_attributes, _span_result_attributes
 
 # Type alias for span attribute values
 SpanValue = Union[str, int, float, bool, None]
@@ -249,6 +250,7 @@ class SpanEnricher:
     def __enter__(self) -> "SpanEnricher":
         import time
         self._start_time = time.perf_counter()
+        self._failed = False
 
         # Add start event
         add_eval_event(self.eval_name, "started", {
@@ -265,7 +267,7 @@ class SpanEnricher:
             latency_ms = (time.perf_counter() - self._start_time) * 1000
 
         # Add completion attributes
-        status = "failed" if exc_type else "completed"
+        status = "failed" if exc_type or self._failed else "completed"
 
         enrich_current_span(self.eval_name, {
             "latency_ms": latency_ms,
@@ -273,12 +275,7 @@ class SpanEnricher:
             "version": self.eval_version,
         }, prefix=self.prefix)
 
-        if exc_type:
-            add_eval_event(self.eval_name, "failed", {
-                "error": str(exc_val) if exc_val else "Unknown error",
-            })
-        else:
-            add_eval_event(self.eval_name, "completed")
+        add_eval_event(self.eval_name, status, _span_error_attributes(exc_val) if exc_type else None)
 
     def set_result(self, attributes: Dict[str, Any]) -> bool:
         """
@@ -291,6 +288,9 @@ class SpanEnricher:
             True if attributes were added
         """
         self._result_set = True
+        attributes = _span_result_attributes(attributes)
+        if attributes.get("status") == "failed":
+            self._failed = True
         return enrich_current_span(self.eval_name, attributes, prefix=self.prefix)
 
     def set_error(self, error: str) -> bool:
@@ -303,4 +303,6 @@ class SpanEnricher:
         Returns:
             True if attribute was added
         """
-        return enrich_current_span(self.eval_name, {"error": error}, prefix=self.prefix)
+        self._failed = True
+        attributes = _span_error_attributes(error)
+        return bool(attributes) and enrich_current_span(self.eval_name, attributes, prefix=self.prefix)
