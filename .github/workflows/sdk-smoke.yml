@@ -586,6 +586,8 @@ jobs:
               tests/test_retell_evidence.py \
               tests/test_retell_webcall_bridge.py \
               tests/harness/test_process_runtime.py \
+              tests/harness/test_compile_postgres.py \
+              tests/harness/test_compile_sqlite.py \
               tests/harness/test_provider_import.py \
               tests/harness/test_provider_drift.py \
               tests/harness/test_provider_binding_cleaning_rule.py \
@@ -978,6 +980,14 @@ jobs:
           python -m pytest -q -rs tests/harness/test_world_database_role.py \
             -k "judge_snapshot_clone or off_slot_judge_on_real_postgres or what_an_agent_does_to_its_own_role or role_settings_neither_refuse" | tee pytest.out
           ! grep -qi "skipped" pytest.out
+      - name: Run real Postgres seed compiler and runtime flows
+        shell: bash
+        env:
+          ALK_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_compile_postgres.py | tee seed-pytest.out
+          ! grep -qi "skipped" seed-pytest.out
 
   kit-tests:
     # Final gate for the sharded suites (preserving exact required check names and
