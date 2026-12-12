@@ -23,6 +23,7 @@ from claude_agent_sdk import ResultMessage
 
 from fi.alk.harness import spend
 from fi.alk.harness.backends import ConversationSession, SessionSpec, StageDone
+from fi.alk.harness.backends import claude as claude_backend
 from fi.alk.harness.backends import vertex_gemini
 from fi.alk.harness.backends.claude import ClaudeBackend, ClaudeSession
 from fi.alk.harness.backends.vertex_gemini import priced
@@ -41,6 +42,7 @@ def _a_priced_day(monkeypatch):
     monkeypatch.delenv(spend.JOURNAL_ALIAS, raising=False)
     spend._stages.clear()
     spend.journal_to(None)
+    claude_backend._kept.clear()
     yield
     spend._stages.clear()
     spend.journal_to(None)
@@ -234,15 +236,59 @@ def test_fewer_fresh_input_tokens_take_all_three_counts_whole():
     assert after.tokens_cached <= after.tokens_in
 
 
-def test_a_resumed_result_with_no_usage_says_so(caplog):
-    """Its carried totals can't be told apart from the old process's, so it records 0, aloud."""
+def test_a_resumed_result_with_no_usage_and_no_baseline_is_unpriced(caplog):
+    """Its carried totals can't be told apart from the old process's, so the turn is unpriced,
+    never a silent 0."""
     caplog.set_level(logging.WARNING, logger="fi.alk.harness.backends.claude")
     done = _done(
         _session(resume="earlier"), _result({M: _usage(500_000, 5_000)}, usage=None)
     )
 
     assert (done.tokens_in, done.tokens_out, done.tokens_cached) == (0, 0, 0)
+    assert done.cost_usd is None
     assert "reported no usage" in caplog.text
+    Stage(SessionSpec(system_prompt="x"), name="builder")._events(done, Turn())
+    assert spend.snapshot()["unpriced_turns"] == 1
+
+
+def _with_writer(session, model_usage, usage):
+    """A result whose totals carry a worker's tokens that `usage` (main thread only) leaves out."""
+    return _done(
+        session,
+        ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id="builder-session",
+            total_cost_usd=0.0,
+            usage=usage,
+            model_usage=model_usage,
+        ),
+    )
+
+
+@pytest.mark.parametrize("first_usage", [{"input_tokens": 30_000, "output_tokens": 300}, None])
+def test_a_resumed_turn_bills_the_writer_workers_tokens(tmp_path, first_usage):
+    """TH-12332: a builder turn on a resumed connection bills its scenario writer's tokens too.
+
+    The old process left totals of 500k/5k. On the resumed connection the first result's totals
+    are those plus the main thread's M (30k/300) and the writer's W (200k/2k); `usage` is M alone.
+    The second result's totals grow by N (20k/100). The ledger must hold M + W + N."""
+    env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "config")}
+    old = ClaudeSession(SimpleNamespace(resume=None, env=env))
+    _with_writer(old, {M: _usage(500_000, 5_000)}, {"input_tokens": 1, "output_tokens": 1})
+
+    resumed = ClaudeSession(SimpleNamespace(resume="builder-session", env=env))
+    first = _with_writer(resumed, {M: _usage(730_000, 7_300)}, first_usage)
+    second = _with_writer(resumed, {M: _usage(750_000, 7_400)}, None)
+
+    assert (first.tokens_in + second.tokens_in, first.tokens_out + second.tokens_out) == (
+        30_000 + 200_000 + 20_000,
+        300 + 2_000 + 100,
+    )
+    assert first.cost_usd is not None and first.cost_usd > 0
 
 
 def test_an_unpriced_model_is_unpriced_even_with_the_cli_estimate():
