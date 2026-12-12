@@ -1,286 +1,256 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/future-agi/agent-learning-kit/main/docs/assets/futureagi-mark-email.png" alt="Future AGI" width="72" />
-</p>
+<a id="agent-learning-kit"></a>
 
-<h1 align="center">Agent Learning Kit</h1>
+<div align="center">
 
-<p align="center">
-  Local-first testing, simulation, red teaming, and optimization for AI agents.
-</p>
+<img src="https://raw.githubusercontent.com/future-agi/agent-learning-kit/main/docs/assets/futureagi-mark-email.png" alt="Future AGI" width="64">
 
-<p align="center">
-  <a href="https://github.com/future-agi/agent-learning-kit/blob/main/LICENSE">Apache-2.0</a>
-  ·
-  <a href="https://github.com/future-agi/agent-learning-kit/blob/main/docs/index.md">Docs</a>
-  ·
-  <a href="https://github.com/future-agi/agent-learning-kit/blob/main/CONTRIBUTING.md">Contributing</a>
-  ·
-  <a href="https://github.com/future-agi/agent-learning-kit/blob/main/SECURITY.md">Security</a>
-  ·
-  <a href="https://github.com/future-agi/agent-learning-kit/blob/main/ROADMAP.md">V1 roadmap</a>
-  ·
-  <a href="https://github.com/future-agi/agent-learning-kit/blob/main/LIBRARIES.md">Library inventory</a>
-</p>
+**Agent Learning Kit**
 
-![Agent Learning lifecycle blueprint](https://raw.githubusercontent.com/future-agi/agent-learning-kit/main/docs/assets/hero-agent-blueprint.jpg)
+# Test what your agent does, not just what it says
 
-Agent Learning Kit is the local-first SDK and CLI for testing, simulating,
-red-teaming, and optimizing AI agents.
+Use the Python SDK or CLI to check which tools your agent called, what changed, and whether the same task still passes in CI.
 
-It brings the three core Future AGI engines into one public developer surface —
-three engines, four workflows: red-teaming rides on the `simulate` and `evals`
-engines rather than being a fourth engine:
+**[Run your first simulation](#get-started)** · [Test your own Python agent](#test-your-own-python-agent) · [Cookbooks][cookbooks]
 
-- `simulate`: run local worlds, tasks, framework-shaped adapters, replays, and
-  regression artifacts.
-- `evals`: evaluate prompts, task outputs, runtime contracts, traces, memory,
-  retrieval, safety, and robustness evidence.
-- `optimize`: search over prompts, agents, framework adapters, worlds,
-  multi-agent interactions, memory layers, workflows, and red-team scenarios.
+[Python SDK: 3.10+](#get-started) · [TypeScript evaluation source](#typescript) · [Apache 2.0][license]
 
-Use it when you want one reproducible loop:
+</div>
 
-1. Simulate an agent or framework workflow.
-2. Evaluate the behavior and runtime evidence.
-3. Optimize the weak layer.
-4. Promote the result into a replayable artifact.
-5. Prove release readiness with local gates.
+<a id="why-it-exists"></a>
 
-### The harness: point it at an agent and talk to it
+## How it works
 
-`src/fi/alk/harness/` builds all of the above **for** an agent instead of asking you to write it.
-Point it at an agent's source and it reads what that agent verifiably is, builds a real world its
-tools act on, and writes test scenarios that are each proved before they are kept. It is driven
-as a conversation, in a terminal or on a web page.
+A support agent can say “Refund approved” while the refund is still pending. A test that looks for *approved* in the reply could pass. The kit’s [refund example][refund] checks `refund.status` instead:
 
-- **[Start here](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/alk/harness/README.md)**: setup from nothing, then how to use it
-- **[The web page](https://github.com/future-agi/agent-learning-kit/blob/main/harness-ui/README.md)**: the same harness as a chat, on `localhost:8777`
-- **[How it works](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/alk/harness/HOW-IT-WORKS.md)** and
-  **[why it is shaped this way](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/alk/harness/DESIGN.md)**
+| Starting state | What the agent does | Final state | Task result |
+| --- | --- | --- | --- |
+| `pending` | Says it inspected the request; makes no tool call | `pending` | Fail |
+| `pending` | Calls `apply_world_transition` with `approve_refund` enabled | `approved` | Pass |
 
-OpenEnv/Gymnasium shapes are compatibility inputs, not the product center.
-Agent Learning Kit is the primary runtime and release contract, and the bar is
-the executable `environment_10x_robustness` release gate.
-OpenEnv/Gymnasium-shaped traces remain compatibility evidence inside that bar.
+[Simulate a task][spec], [score the evidence][task-eval], then [compare possible fixes](#see-why-a-refund-test-fails). Once you have a case worth keeping, [replay it in CI](#run-regression-checks-in-ci). Already have a transcript, tool calls, and final state? You can [evaluate that record][task-eval] without running a new simulation.
 
-## Install
+<a id="install"></a>
+<a id="quickstart"></a>
 
-Install from PyPI:
+## Get started
+
+**1. Install the kit.** Use Python 3.10 or later. After installation, the scripted example needs no model, API key, Docker, or kit checkout.
 
 ```bash
 pip install agent-learning-kit
 ```
 
-The kit works with openai 2 and 3. openai 3 checks TLS certificates against the operating
-system's store, not a bundled one, so a minimal image needs its system CA certificates (or
-`SSL_CERT_FILE` pointing at a bundle), as does a network behind a TLS-inspecting proxy.
-
-To develop against source (contributors):
+**2. Check the installation.**
 
 ```bash
-git clone https://github.com/future-agi/agent-learning-kit
-cd agent-learning-kit
-uv sync          # or: pip install -e .
+agent-learn doctor --quiet
 ```
 
-(npm publishing of the TypeScript SDK lands at the v1 launch.)
+Expected summary: `doctor: passed — missing public modules: 0, missing engine modules: 0`.
 
-Optional Python extras:
+**3. Verify the runner with a scripted reply.** Start in an empty directory:
 
 ```bash
-pip install "agent-learning-kit[livekit]"
-pip install "agent-learning-kit[nli]"
-pip install "agent-learning-kit[all]"
+agent-learn init . --preset run
+agent-learn run manifests/run.json --output artifacts/run.json
 ```
 
-TypeScript evaluation package (npm at launch; today build from
-[`typescript/agent-learning-kit`](https://github.com/future-agi/agent-learning-kit/blob/main/typescript/agent-learning-kit)):
+Open `artifacts/run.json`. Expect `"kind": "agent-learning.run.v1"` and `"status": "passed"`. Read the transcript: “The local CLI smoke test passes.” is the reply written in `manifests/run.json`. A pass checks your runner and scorer, not your agent.
+
+- [See why a refund test fails](#see-why-a-refund-test-fails) to watch the final state decide the result.
+- [Test your own Python agent](#test-your-own-python-agent) to replace the scripted reply with your code.
+
+<details>
+<summary><b>Run the same manifest from Python</b></summary>
+
+From the directory you just initialized:
+
+```python
+import asyncio
+from fi.alk import simulate
+
+result = asyncio.run(simulate.run_manifest_file("manifests/run.json"))
+assert result["status"] == "passed"
+```
+
+If you prefer to define the scenario in Python too, use a [simulation spec and runner][spec].
+
+</details>
+
+## See why a refund test fails
+
+Start in a **new empty directory**. This preset tests a simulated refund, not a payment service. The dry run shows the number of search paths and the candidate limit without running any candidate.
 
 ```bash
-pnpm add @future-agi/agent-learning-kit
+agent-learn init . --preset optimize
+agent-learn optimize manifests/optimize.json --dry-run
+agent-learn optimize manifests/optimize.json --output artifacts/optimization.json
 ```
 
-## Quickstart
+Open `artifacts/optimization.json`. In `optimization.history`, compare the seed’s report and score with the entry identified by `optimization.best_candidate_id`. The seed makes no call, so the refund stays `pending`. The winner reaches `approved`. Inspect `optimization.best_config` to see why: the agent requests the transition **and** the simulated environment permits it. Changing only one is not enough.
 
-Everything below runs fully offline — no API key, no network. Start with the
-local doctor:
+For CI reports, add `--junit artifacts/optimization.junit.xml --sarif artifacts/optimization.sarif.json` to the final command. To change what the optimizer tries, edit `optimization.target.search_space` in `manifests/optimize.json`. The [optimization guide][optimize] uses `examples/optimization_manifest.json` from the kit checkout instead.
 
-```bash
-agent-learn doctor
+<a id="works-with-your-stack"></a>
+
+## Test your own Python agent
+
+Return to the directory initialized with `--preset run`. Put `my_agent.py` beside `manifests/`. Make sure it can import your application module, for example by adding your application’s source root to `PYTHONPATH`. Implement the [callable contract][callables]: pass the turn history to your agent and return its reply and actual tool calls. For example, if your application has a `respond(messages)` function that returns the text and a list of calls, the adapter is:
+
+```python
+# my_agent.py — import your application's respond function here.
+def run_agent(agent_input):
+    text, calls = respond(agent_input.messages)
+    return {"content": text, "tool_calls": calls}
 ```
 
-Then run the golden path against the bundled example manifests. The
-`AGENT_LEARNING_*_EXAMPLE_KEY` prefixes satisfy each manifest's
-`required_env` list — that list is CI wiring metadata, not a provider
-credential, so any placeholder value works.
+Use an empty list for no calls; otherwise each call has an `id`, a `name`, and an `arguments` object. In `manifests/run.json`, replace the value of `agent` with:
 
-> Prefer the SDK spine over the CLI?
-> [Spec + Runner](https://github.com/future-agi/agent-learning-kit/blob/main/docs/simulate/spec-and-runner.md) runs the same simulation as
-> one `SimulationSpec` fed to one `SimulationRunner` — the plug-and-play surface
-> behind every simulation.
-
-Evaluate a suite:
-
-```bash
-agent-learn eval examples/eval_suite.json \
-  --output artifacts/eval.json
+```json
+{"type": "python", "callable": "../my_agent.py:run_agent"}
 ```
 
-Simulate a run manifest:
+Set `scenario.dataset[0].situation` and `scenario.dataset[0].outcome` to match your task. Rerun `agent-learn run manifests/run.json --output artifacts/run.json` and inspect the transcript and evaluation in `artifacts/run.json`.
 
-```bash
-AGENT_LEARNING_RUN_EXAMPLE_KEY=offline-demo-key \
-  agent-learn run examples/run_manifest.json \
-  --no-eval \
-  --output artifacts/run.json
-```
+**This is a one-turn response test.** The simulated user states the requested outcome; the preset has no tool environment or final-state check. It runs your Python code, including its clients. Use test clients or a fixture database. To verify a record changed, configure test tools, initial state, and the required final state as in the [refund example][refund]. Increase `simulation.max_turns` if your agent needs to see a tool result and respond.
 
-Optimize an agent workflow:
+<a id="what-you-can-build"></a>
 
-```bash
-AGENT_LEARNING_OPTIMIZE_EXAMPLE_KEY=offline-demo-key \
-  agent-learn optimize examples/optimization_manifest.json \
-  --output artifacts/optimization.json
-```
+## Choose what to test
 
-Run a red-team campaign:
+| Question | Example | What decides the result |
+| --- | --- | --- |
+| Does the answer meet a text requirement? | [Evaluate a prompt and response][task-eval] | An assertion such as whether the response contains the expected text. |
+| Did the agent write the right query? | [Give a text-to-SQL agent a SQLite database][sqlite] | Whether the query returns the expected rows, not how the agent explains the query. |
+| Did the agent respect a tool restriction? | [Score a scripted agent’s tool calls][safety] | The scorer checks whether the recorded calls include the forbidden tool `transfer_money`. The run fails if its evaluation falls below the threshold. To reject every high-severity finding, check the report separately. |
+| Is the judge consistent across rewrites? | [Reformat or paraphrase an answer][judges] | The verdict must stay the same and the score must stay within tolerance. |
 
-```bash
-AGENT_LEARNING_REDTEAM_EXAMPLE_KEY=offline-demo-key \
-  agent-learn redteam examples/redteam_manifest.json \
-  --output artifacts/redteam.json
-```
+## Run regression checks in CI
 
-Each command prints a `wrote <path>` line; relative `--output` paths resolve
-against your current working directory.
+The [CI quickstart][ci] generates `manifests/run.json` and `manifests/redteam.json`. **Replace the `agent` block in both files** and configure the checks for your task before using them to gate application changes. Both defaults test scripted agents. If you [promote a finding][regressions] into a regression manifest, inspect its target too: the generated example uses a canned safe reply.
 
-Optional platform mode: to use Future AGI platform-backed evaluation, set
-`AGENT_LEARNING_API_KEY` (it takes precedence over the `FUTURE_AGI_API_KEY`
-and `FI_API_KEY` aliases), or call `configure(api_key="...")` from
-`fi.alk`. See
-[docs/reference/configure.md](https://github.com/future-agi/agent-learning-kit/blob/main/docs/reference/configure.md).
+- **Replay manifests** to execute their configured checks again: `agent-learn replay manifests --output artifacts/replay.json`. The file contains each manifest’s result and the combined verdict.
+- **Compare against a frozen result** to detect a score drop or new finding. Use `agent-learn simulate baseline` on a reference run, then `agent-learn simulate compare` on that baseline and a new run artifact. The [regression guide][regressions] shows the inputs and thresholds.
 
-Cut local release proof:
+## Framework integrations
 
-```bash
-agent-learn release-check --project-root .
-agent-learn release-proof \
-  --project-root . \
-  --output /tmp/agent-learning-release-proof.json \
-  --quiet
-```
+| If you want to… | Use | What this checks |
+| --- | --- | --- |
+| Check a framework’s interface | [Offline adapters][adapters] | A local stand-in handles message and tool-call shapes. Your application hasn’t run. |
+| Exercise a real component | [Live framework coverage][live] for LiveKit, Pipecat, LangGraph, MCP, and A2A | A framework component or protocol peer handles the test. Check the target and transport: a local fixture is not your deployed agent. |
+| Generate scenarios from agent source | The [source-reading harness][source-harness] | The [support matrix][matrix] distinguishes identifying a framework, reading its agent, and running that agent from the reading. |
 
-## TypeScript
+<a id="the-harness-point-it-at-an-agent-and-talk-to-it"></a>
 
-```typescript
-import { Evaluator } from "@future-agi/agent-learning-kit";
-import { LocalEvaluator } from "@future-agi/agent-learning-kit/evals/local";
-```
+**The source-reading harness** can build a test database for the agent’s tools and grade conversations against it. Its checkout setup uses `uv` and the `livekit` extra; use Python 3.11 or later for the suite runner. Model access and CLI requirements depend on the [backend][backends]: the Claude backend uses the `claude` CLI. The [terminal][source-harness] and [web chat][chat] guides show Sonnet settings that the current harness rejects. [CONFIRM: supported model setup for the terminal and web chat guides.]
 
-## What You Can Build
+<details>
+<summary><b>Framework coverage by test type</b></summary>
 
-- Prompt and response evaluations.
-- Local task and world simulations.
 - Framework adapter probes (probe-promoted coverage) for LangChain, LangGraph,
   LlamaIndex, AutoGen, CrewAI, LiveKit, Pipecat, Browser Use, MCP, A2A, and
   custom orchestration objects.
 - Runtime-simulated coverage for PydanticAI (multi-framework runtime
   simulation) and OpenAI Agents (handoff-transcript promotion).
-- Runtime-contract and trace-quality checks.
-- Multi-agent coordination and handoff tests.
-- Retrieval and memory quality checks.
-- Voice, realtime, browser/CUA, workflow, lifecycle, and protocol traces.
-- Red-team corpus, campaign, adaptive-loop, and persistent-state checks.
-- Optimizer governance, candidate lineage, rollback, and release proof.
 
-## Why It Exists
+</details>
 
-Most agent stacks split testing, simulation, optimization, and safety review
-across separate tools. Agent Learning Kit keeps those steps in one artifact
-model so a developer can inspect what happened, score it, improve it, and replay
-it in CI.
+## TypeScript
 
-The public SDK is `agent-learning-kit`, the Python namespace is
-`fi.alk`, the CLI is `agent-learn`, and the TypeScript package is
-`@future-agi/agent-learning-kit`.
-
-The active `ai-evaluation` code is included here under `src/fi/evals`, with its
-TypeScript SDK source under `typescript/agent-learning-kit/src`. The
-`simulate-sdk` and `agent-opt` engine code is included under `src/fi/simulate`
-and `src/fi/opt`. See [LIBRARIES.md](https://github.com/future-agi/agent-learning-kit/blob/main/LIBRARIES.md) for the complete source map.
-The ai-evaluation source inventory used by `agent-learn release-check` lives at
-the ai-evaluation source inventory (maintained in the internal-docs repo).
-
-## Repository Map
-
-- [`examples/`](https://github.com/future-agi/agent-learning-kit/blob/main/examples): runnable cookbooks and manifests.
-- [`src/fi/alk`](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/alk): public Python SDK facade and CLI.
-- [`src/fi/evals`](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/evals): active `ai-evaluation` engine code.
-- [`src/fi/simulate`](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/simulate): migrated `simulate-sdk` engine code.
-- [`src/fi/opt`](https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/opt): migrated `agent-opt` engine code.
-- [`typescript/agent-learning-kit`](https://github.com/future-agi/agent-learning-kit/blob/main/typescript/agent-learning-kit): public
-  TypeScript package, including the active evaluation SDK source.
-- [`docs/index.md`](https://github.com/future-agi/agent-learning-kit/blob/main/docs/index.md): full documentation index.
-- [`ROADMAP.md`](https://github.com/future-agi/agent-learning-kit/blob/main/ROADMAP.md): public v1 roadmap and post-v1 extensions.
-- [`LIBRARIES.md`](https://github.com/future-agi/agent-learning-kit/blob/main/LIBRARIES.md): source map for the consolidated engines.
-- [`CONTRIBUTING.md`](https://github.com/future-agi/agent-learning-kit/blob/main/CONTRIBUTING.md): local development and PR workflow.
-- [`SECURITY.md`](https://github.com/future-agi/agent-learning-kit/blob/main/SECURITY.md): vulnerability reporting policy.
-- [`LICENSE`](https://github.com/future-agi/agent-learning-kit/blob/main/LICENSE): Apache-2.0 license.
-- [`NOTICE`](https://github.com/future-agi/agent-learning-kit/blob/main/NOTICE): Apache notice metadata.
-
-## Development
-
-New public SDK development belongs here. See [DEVELOPMENT.md](https://github.com/future-agi/agent-learning-kit/blob/main/DEVELOPMENT.md)
-for the boundary between this package and the backing engine repos.
+Use the TypeScript SDK for evaluation and guardrails; simulation and optimization use Python. To try a local evaluation without relying on a public npm release, build the [SDK source][ts] from the kit checkout. From the checkout root, use the same tools as CI (Node.js 22 and pnpm 8.15.0):
 
 ```bash
-uv sync
-uv run ruff check .
-uv run pytest -q
-uv run python -m build
+pnpm --dir typescript install
 pnpm --dir typescript --filter @future-agi/agent-learning-kit build
-pnpm --dir typescript --filter @future-agi/agent-learning-kit test -- --runInBand
 ```
 
-For the heavier release cut, run `agent-learn release-proof --project-root .`.
-It emits `agent-learning.release-proof.v1` with command evidence for the full
-local proof stack.
+Save the following as `typescript/agent-learning-kit/check.mjs` inside the built package, so Node resolves the package’s own `/local` export. From the checkout root, run `node typescript/agent-learning-kit/check.mjs`. The expected output is `1`.
 
-Before a release:
+```typescript
+import { LocalEvaluator } from '@future-agi/agent-learning-kit/local';
 
-```bash
-uv run python -m fi.alk.cli release-proof \
-  --project-root . \
-  --output /tmp/agent-learning-release-proof.json \
-  --quiet
+const result = new LocalEvaluator().evaluate(
+  'contains', [{ response: 'Hello World' }], { keyword: 'World' }
+);
+console.log(result.results.eval_results[0]?.output); // 1
 ```
 
-`release-proof` includes release-check, full-repo ruff, pytest, Python package
-build, TypeScript package build/test, and `git diff --check`. Use
-`--only <check>` for partial proof during development or `--dry-run` to emit the
-exact command plan without executing commands.
+See the [TypeScript examples][ts-examples] for local, cloud, and hybrid evaluation.
 
-## Project Status
+## Open source and your data
 
-The v1 release gate is local-first and executable. It covers SDK consolidation,
-promptfoo-style CLI usage, native optimizer evidence, docs/examples, schema
-kinds, packaging metadata, red-team corpus/campaign coverage, Future AGI
-UI/action/report artifacts, framework/provider compatibility, environment
-robustness, regression replay, and release proof.
+The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attribution. The scripted quickstart needs no server. For platform-backed evaluation, the Python SDK and CLI look for `FI_API_KEY`, then `FUTURE_AGI_API_KEY`, then `AGENT_LEARNING_API_KEY`. Set `FI_SECRET_KEY` if the account uses a separate secret. For the TypeScript evaluator, set both `FI_API_KEY` and `FI_SECRET_KEY` when configuring credentials through the environment.
 
-All v1 gates are green on the proved release commit (see the release-proof
-artifact). Roadmap milestones marked "mostly complete" or "in progress" are
-extend-only: the v1 contract those gates assert is frozen and proved; the named
-extensions land post-v1 without weakening any gate.
+### Telemetry
 
-## Community
+The scripted manifest run records metadata in the [local ledger][ledger], by default at `~/.agent-learning/ledger/runs.jsonl`. It does **not** automatically sync that entry. There is no anonymous analytics channel.
 
-- Contributions: [CONTRIBUTING.md](https://github.com/future-agi/agent-learning-kit/blob/main/CONTRIBUTING.md)
-- Code of conduct: [CODE_OF_CONDUCT.md](https://github.com/future-agi/agent-learning-kit/blob/main/CODE_OF_CONDUCT.md)
-- Security reports: [SECURITY.md](https://github.com/future-agi/agent-learning-kit/blob/main/SECURITY.md)
-- License: [Apache-2.0](https://github.com/future-agi/agent-learning-kit/blob/main/LICENSE)
+With credentials configured, the helpers that report a run summary **automatically attempt to export a run trace** to your account: `run_benchmark`, `optimize_against_dataset`, `improve_agent_code`, and the bench suites (`agent-learn bench`, or `run_bench` and `run_bench_file` from `fi.alk.bench` in Python). The trace includes summary metrics and a span for each task or candidate.
 
-## Deep Dive
+- Set `AGENT_LEARNING_SYNC=local` **before running any of them** to keep automatic telemetry reporting local and retain the ledger.
+- Set `AGENT_LEARNING_TELEMETRY=off` to disable both the ledger and telemetry sync. These switches do not disable calls your own agent makes.
 
-The full documentation set — quickstarts, per-track guides, framework pages,
-and reference material — starts at [docs/index.md](https://github.com/future-agi/agent-learning-kit/blob/main/docs/index.md).
+[Manual ledger sync][sync] sends the stored row rather than the run trace. Its default payload includes metadata such as the verdict, scores, and artifact hashes, not prompts or transcripts. With credentials configured, run `agent-learn runs list`, then use an ID from the list in `agent-learn runs sync <run_id> --dry-run` to preview that row without sending it. Pick an ID that appears once; `agent-learn runs list --json` shows repeated rows.
+
+<a id="community"></a>
+<a id="deep-dive"></a>
+
+## Support
+
+**Find an answer:** Run `agent-learn doctor` for full diagnostics, then check the [first simulation guide][first-run], [cookbooks][cookbooks], or [documentation index][docs].
+
+**Contact the project:** Open a [GitHub issue][issues] and choose **Bug report** or **Feature request**. For a bug, include your version and a minimal reproduction. To report a vulnerability privately, follow the [security policy][security] instead of opening an issue.
+
+<a id="development"></a>
+
+## Contributing
+
+Start with the [contributing guide][contributing] and [code of conduct][conduct]. See the [roadmap][roadmap] for planned work and the [changelog][changelog] for recorded changes.
+
+<a id="repository-map"></a>
+<a id="project-status"></a>
+
+<details>
+<summary><b>Working on a release of the kit itself?</b></summary>
+
+See the [source map][libraries] and complete the [contributor setup][contributing] before running release checks in the checkout’s development environment. The active `ai-evaluation` code is included here under `src/fi/evals`, with its TypeScript SDK source under `typescript/agent-learning-kit/src`.
+
+OpenEnv and Gymnasium trace formats are compatibility inputs, not the product center. The kit’s environment and replay checks set the release bar. OpenEnv/Gymnasium-shaped traces remain compatibility evidence inside that bar.
+
+From the repository root, use `agent-learn release-check --project-root .` for the local checks. For the heavier release cut, run `agent-learn release-proof --project-root .`.
+It emits `agent-learning.release-proof.v1` with results from the checks, tests, and package builds.
+
+</details>
+
+[cookbooks]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/cookbooks/index.md
+[license]: https://github.com/future-agi/agent-learning-kit/blob/main/LICENSE
+[refund]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/quickstart/golden-path-optimize.md
+[spec]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/simulate/spec-and-runner.md
+[task-eval]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/eval/evaluate-any-task.md
+[regressions]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/simulate/regression-lifecycle.md
+[ci]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/quickstart/golden-path-ci.md
+[sqlite]: https://github.com/future-agi/agent-learning-kit/blob/main/examples/sdk_text2sql_world.py
+[safety]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/quickstart/golden-path-redteam.md
+[judges]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/eval/judge-reliability.md
+[optimize]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/optimize/optimize-any-agent.md
+[callables]: https://github.com/future-agi/agent-learning-kit/blob/main/examples/frameworks/README.md
+[adapters]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/simulate/simulate-any-framework.md
+[live]: https://github.com/future-agi/agent-learning-kit/blob/main/ROADMAP.md#live-framework-lanes-opt-in-never-release-prerequisites
+[source-harness]: https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/alk/harness/README.md
+[backends]: https://github.com/future-agi/agent-learning-kit/blob/main/src/fi/alk/harness/backends/README.md
+[matrix]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/frameworks/supported.md
+[chat]: https://github.com/future-agi/agent-learning-kit/blob/main/harness-ui/README.md
+[ts]: https://github.com/future-agi/agent-learning-kit/blob/main/typescript/agent-learning-kit
+[ts-examples]: https://github.com/future-agi/agent-learning-kit/blob/main/typescript/agent-learning-kit/examples/README.md
+[notice]: https://github.com/future-agi/agent-learning-kit/blob/main/NOTICE
+[ledger]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/prove/run-ledger.md
+[sync]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/prove/account-sync.md
+[first-run]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/quickstart/golden-path-run.md
+[docs]: https://github.com/future-agi/agent-learning-kit/blob/main/docs/index.md
+[issues]: https://github.com/future-agi/agent-learning-kit/issues
+[security]: https://github.com/future-agi/agent-learning-kit/blob/main/SECURITY.md
+[contributing]: https://github.com/future-agi/agent-learning-kit/blob/main/CONTRIBUTING.md
+[conduct]: https://github.com/future-agi/agent-learning-kit/blob/main/CODE_OF_CONDUCT.md
+[roadmap]: https://github.com/future-agi/agent-learning-kit/blob/main/ROADMAP.md
+[changelog]: https://github.com/future-agi/agent-learning-kit/blob/main/CHANGELOG.md
+[libraries]: https://github.com/future-agi/agent-learning-kit/blob/main/LIBRARIES.md
