@@ -35,6 +35,8 @@ describe('Evaluator', () => {
 
     beforeEach(() => {
         __clearRegistryCache();
+        // The registry fetches through a private axios.create() instance.
+        (axios.create as jest.Mock).mockReturnValue(axios);
         (axios.get as jest.Mock).mockReset().mockResolvedValue({ data: { result:
             [...new Set(['factual_accuracy', ...Object.values(Templates).map(template => template.eval_name)])]
                 .map(name => ({ name, config: { required_keys: ['query', 'response'] } }))
