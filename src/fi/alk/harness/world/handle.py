@@ -493,12 +493,21 @@ class HostedWorld(HttpObservationHandle):
         return reader(statement) if reader is not None else self.query(statement)
 
     def events(
-        self, actor_id: str | None = None, outcome: str | None = None
+        self,
+        actor_id: str | None = None,
+        outcome: str | None = None,
+        *,
+        call_execution_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """This trial's action log: every action attempted in the world, whose it was and what came of it. No log is
         no events; a log that cannot be read raises `EvidenceUnavailable`."""
         from ..world_door import EvidenceUnavailable, is_attempt, logged_rows
 
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         try:
             rows = self._read_log(
                 "SELECT * FROM public._alk_tool_trace ORDER BY at, id"
@@ -517,12 +526,18 @@ class HostedWorld(HttpObservationHandle):
             raise EvidenceUnavailable(
                 "the world's action log could not be read"
             ) from exc
+        has_call_column = any("call_execution_id" in row for row in rows)
         return [
             row
             for row in logged_rows(rows)
             if is_attempt(row)
             and (actor_id is None or (row.get("actor_id") or "agent") == actor_id)
             and (outcome is None or row["outcome"] == outcome)
+            and (
+                active_call_id is None
+                or not has_call_column
+                or row.get("call_execution_id") == active_call_id
+            )
         ]
 
     # -- writing ------------------------------------------------------------------------------

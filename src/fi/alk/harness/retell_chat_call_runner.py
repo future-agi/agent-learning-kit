@@ -26,6 +26,7 @@ from .call_runner import (
     ToolCaptureFailed,
     WORLD_RAN_NONE,
     _bind_call,
+    _clean_call_execution_id,
     _clear_tool_trace_calls,
     collect_tool_trace_calls,
     _find_postgres_endpoint,
@@ -358,8 +359,17 @@ class RetellChatCallRunner:
         )
         version_value = config.get("agent_version")
         agent_version = int(version_value) if version_value not in (None, "") else None
-        binding = _bind_call(self._context, runtime, scenario.scenario_key)
+        call_execution_id = _clean_call_execution_id(
+            getattr(scenario, "call_execution_id", None)
+        )
+        binding = (
+            _bind_call(self._context, runtime, scenario.scenario_key, call_execution_id)
+            if call_execution_id
+            else _bind_call(self._context, runtime, scenario.scenario_key)
+        )
         bound = binding.call_values() if binding else {}
+        if call_execution_id:
+            bound = {**bound, "call_execution_id": call_execution_id}
         # A request-bound world's tool server runs the agent's calls and traces them as the
         # environment's own tools; that trace, not the names Retell reports, is what checks read.
         # Only a release bundle binds requests, and its seam is the tool trace, so the binding
@@ -368,7 +378,12 @@ class RetellChatCallRunner:
         if traced:
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:
-                _clear_tool_trace_calls(endpoint.address)
+                if call_execution_id:
+                    _clear_tool_trace_calls(
+                        endpoint.address, call_execution_id=call_execution_id
+                    )
+                else:
+                    _clear_tool_trace_calls(endpoint.address)
         dynamic_variables.update(bound)
         wrapper = RetellChatWrapper(
             api_key=api_key,
@@ -452,7 +467,13 @@ class RetellChatCallRunner:
             # environment's: graded as they are, a correct call reads as one never made. A trace
             # that could not be read leaves the trial unmeasured, never graded on those names.
             try:
-                world_calls = collect_tool_trace_calls(runtime, strict=True)
+                world_calls = (
+                    collect_tool_trace_calls(
+                        runtime, strict=True, call_execution_id=call_execution_id
+                    )
+                    if call_execution_id
+                    else collect_tool_trace_calls(runtime, strict=True)
+                )
             except ToolCaptureFailed as exc:
                 logger.warning(
                     "tool capture failed for %s: %s", scenario.scenario_key, exc
@@ -473,7 +494,11 @@ class RetellChatCallRunner:
                         unmeasured = (WORLD_RAN_NONE,)
                     calls = own
         await _upload_tool_trace(
-            self._adapter, calls, scenario_key=scenario.scenario_key, binding=binding
+            self._adapter,
+            calls,
+            scenario_key=scenario.scenario_key,
+            binding=binding,
+            **({"call_execution_id": call_execution_id} if call_execution_id else {}),
         )
         outcome = CallOutcome(
             calls=calls,

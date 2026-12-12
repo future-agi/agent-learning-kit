@@ -969,6 +969,11 @@ class _ToolSpans:
             "parent_span_id": parent_span_id,
             "relationship": relationship,
         }
+        call_execution_id = _first(
+            attributes, ("fi.simulator.call_execution_id",)
+        ) or _current_call_execution_id(self._path)
+        if call_execution_id:
+            record["call_execution_id"] = call_execution_id
         self._nested(record, span, span_id)
         _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
         _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
@@ -1064,7 +1069,36 @@ class _ToolSpans:
             self._join_waiting(job_id)
 
 
+def _current_call_execution_id(trace_path=""):
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path:
+        candidates.append(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(str(trace_path)))),
+                "simulation_call_execution_id",
+            )
+        )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
 def _append(path, record) -> None:
+    if not record.get("call_execution_id"):
+        call_execution_id = _current_call_execution_id(path)
+        if call_execution_id:
+            record = {**record, "call_execution_id": call_execution_id}
     line = json.dumps(record, sort_keys=True, default=str)
     if len(line) > _TRACE_LINE_MAX:
         record.update(

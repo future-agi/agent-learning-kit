@@ -4075,6 +4075,12 @@ def spawn_source_process(
             env[name] = value
     if mark_hook_due:
         env["FI_SIMULATION_CALL_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
+    if (
+        process.user is ProcessUser.SVC_DOOR
+        or process.source_origin == "bundle"
+        or livekit_hook_due
+    ):
+        env["ALK_CALL_EXECUTION_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
     if process.local_auth:
         process.local_auth.reject_collisions(set(env) | set(secret_values))
         token = (local_auth_values or {}).get(process.local_auth.server_environment)

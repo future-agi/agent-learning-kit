@@ -29,13 +29,35 @@ from urllib import request
 TIMEOUT_SECONDS = 35.0  # the world's own limit is 30; the same as the in-process door's
 
 
+_CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
+
+
+def _current_call_execution_id() -> str | None:
+    for env_name in ("FI_SIMULATION_CALL_FILE", "ALK_CALL_EXECUTION_FILE"):
+        candidate = os.environ.get(env_name, "").strip()
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
 def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
     """One message to the world's endpoint; its JSON answer, or None when it answers with nothing."""
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    call_execution_id = _current_call_execution_id()
+    if call_execution_id:
+        headers[_CALL_EXECUTION_ID_HEADER] = call_execution_id
     outgoing = request.Request(
         url,
         data=json.dumps(message, default=str).encode(),
         method="POST",
-        headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        headers=headers,
     )
     with request.urlopen(outgoing, timeout=timeout) as response:
         raw = response.read().decode("utf-8", "replace")

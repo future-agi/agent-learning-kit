@@ -22,6 +22,8 @@ from typing import Any
 SECRET_HEADER = "x-alk-tool-secret"
 BINDING_HEADER = "x-alk-binding"
 BINDING_KEY = "alk_binding"
+CALL_EXECUTION_ID_HEADER = "x-alk-call-execution-id"
+CALL_EXECUTION_ID_KEY = "call_execution_id"
 # Where the runtime keeps a world's clone secret (`ProcessRuntime` world metadata).
 SECRET_METADATA_KEY = "provider_tool_secret"
 
@@ -58,7 +60,8 @@ ALTER TABLE _alk_tool_trace
   ADD COLUMN IF NOT EXISTS agent_tool text,
   ADD COLUMN IF NOT EXISTS provider_call_id text,
   ADD COLUMN IF NOT EXISTS tool_call_id text,
-  ADD COLUMN IF NOT EXISTS status text;
+  ADD COLUMN IF NOT EXISTS status text,
+  ADD COLUMN IF NOT EXISTS call_execution_id text;
 """
 
 
@@ -82,9 +85,15 @@ def secret_matches(presented: str | None, expected_sha256: str) -> bool:
     return hmac.compare_digest(secret_sha256(presented), expected_sha256)
 
 
-def call_metadata(token: str) -> dict[str, str]:
+def call_metadata(
+    token: str, *, call_execution_id: str | None = None
+) -> dict[str, str]:
     """What a runner attaches to the provider call or chat it creates (metadata and variables)."""
-    return {BINDING_KEY: token}
+    values = {BINDING_KEY: token}
+    cleaned = _text(call_execution_id)
+    if cleaned:
+        values[CALL_EXECUTION_ID_KEY] = cleaned
+    return values
 
 
 def register_active_call(
@@ -161,6 +170,29 @@ def token_from_request(headers: Mapping[str, str] | Any, body: Any) -> str | Non
         ),
     )
     return next((token for token in map(_text, candidates) if token), None)
+
+
+def call_execution_id_from_request(
+    headers: Mapping[str, str] | Any, body: Any
+) -> str | None:
+    """The active call execution id, from request headers or provider metadata."""
+    candidates = (
+        _header(headers, CALL_EXECUTION_ID_HEADER),
+        _at(body, "call", "metadata", CALL_EXECUTION_ID_KEY),
+        _at(body, "chat", "metadata", CALL_EXECUTION_ID_KEY),
+        _at(body, "message", "call", "metadata", CALL_EXECUTION_ID_KEY),
+        _at(body, "call", "retell_llm_dynamic_variables", CALL_EXECUTION_ID_KEY),
+        _at(
+            body,
+            "message",
+            "call",
+            "assistantOverrides",
+            "variableValues",
+            CALL_EXECUTION_ID_KEY,
+        ),
+        _at(body, CALL_EXECUTION_ID_KEY),
+    )
+    return next((value for value in map(_text, candidates) if value), None)
 
 
 def presented_secret(headers: Mapping[str, str] | Any) -> str | None:

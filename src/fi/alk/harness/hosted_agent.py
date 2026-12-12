@@ -24,6 +24,7 @@ from .bundle_v2 import _canonical_json
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
+    _clean_call_execution_id,
     _clear_tool_trace_calls,
     _find_postgres_endpoint,
     _read_tool_trace,
@@ -46,6 +47,7 @@ from .releases import HOSTED_AGENT as CONNECTOR
 from .releases import WORLD_MCP_CAPABILITY
 from .run.conversation import Transcript, converse
 from .usage import simulator_funding
+from .world_door import CALL_EXECUTION_ID_HEADER
 from .world_mcp import MCP_PATH
 
 # Gateway names: the `vertex_ai/` prefix routes to Vertex; a bare name would go to the Gemini API.
@@ -108,11 +110,13 @@ class McpAgent:
         client: Any,
         *,
         tool_timeout: float | None = None,
+        call_execution_id: str | None = None,
     ) -> None:
         self._spec = spec
         self._url = mcp_url
         self._client = client
         self._tool_timeout = tool_timeout
+        self._call_execution_id = _clean_call_execution_id(call_execution_id)
         self._stack = AsyncExitStack()
         self._session: Any = None
         self._tools: list[dict[str, Any]] = []
@@ -129,6 +133,10 @@ class McpAgent:
             client_kwargs: dict[str, Any] = {}
             if self._tool_timeout is not None:
                 client_kwargs["timeout"] = self._tool_timeout
+            if self._call_execution_id:
+                client_kwargs["headers"] = {
+                    CALL_EXECUTION_ID_HEADER: self._call_execution_id
+                }
             read, write, _ = await self._stack.enter_async_context(
                 streamablehttp_client(self._url, **client_kwargs)
             )
@@ -261,10 +269,20 @@ class HostedAgentCallRunner:
         mcp_url = endpoint.address.rstrip("/")
         if not mcp_url.endswith(MCP_PATH):
             mcp_url = mcp_url + MCP_PATH
-        agent = McpAgent(self._spec, mcp_url, _client())
+        call_execution_id = _clean_call_execution_id(
+            getattr(scenario, "call_execution_id", None)
+        )
+        agent = McpAgent(
+            self._spec, mcp_url, _client(), call_execution_id=call_execution_id
+        )
         funding = simulator_funding()
         if world_db is not None:
-            _clear_tool_trace_calls(world_db.address)
+            if call_execution_id:
+                _clear_tool_trace_calls(
+                    world_db.address, call_execution_id=call_execution_id
+                )
+            else:
+                _clear_tool_trace_calls(world_db.address)
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
@@ -308,7 +326,11 @@ class HostedAgentCallRunner:
         trace = (
             ()
             if (world_db is None and is_benchmark_world)
-            else _read_tool_trace(runtime)
+            else (
+                _read_tool_trace(runtime, call_execution_id=call_execution_id)
+                if call_execution_id
+                else _read_tool_trace(runtime)
+            )
         )
         calls = trace or ()
         transcript.calls = list(calls)
@@ -318,7 +340,11 @@ class HostedAgentCallRunner:
             scenario_key=scenario.scenario_key,
         )
         await _upload_tool_trace(
-            self._adapter, calls, scenario_key=scenario.scenario_key, binding=None
+            self._adapter,
+            calls,
+            scenario_key=scenario.scenario_key,
+            binding=None,
+            **({"call_execution_id": call_execution_id} if call_execution_id else {}),
         )
         outcome = CallOutcome(
             calls=calls,

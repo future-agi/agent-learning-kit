@@ -894,3 +894,124 @@ def test_world_door_commits_write_after_terminated_faults_connection_reconnects(
     assert outcome.outcome == "committed"
     assert outcome.status == 200
     assert executor.seen == ["mcp"]
+
+
+def test_two_concurrent_calls_against_one_world_write_and_read_only_their_own_rows(
+    proxy, store
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.process_runtime import (
+        EnvironmentRuntime,
+        RuntimeEndpoint,
+        RuntimeState,
+    )
+    from fi.alk.harness.world_door import CALL_EXECUTION_ID_HEADER, PostgresLog
+
+    url, _rows = proxy
+    dsn = store.dsn()
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-concurrent",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "database": RuntimeEndpoint(
+                capability="database",
+                protocol="postgres",
+                address=dsn,
+                configuration_name="DATABASE_URL",
+            )
+        },
+    )
+    barrier = threading.Barrier(2)
+
+    def run_call(call_execution_id: str, item_id: str) -> tuple[list[dict], list[str]]:
+        barrier.wait(timeout=10)
+        cr._clear_tool_trace_calls(dsn, call_execution_id=call_execution_id)
+        status, _body = _post(
+            url,
+            "/ok",
+            {"item": item_id},
+            **{CALL_EXECUTION_ID_HEADER: call_execution_id},
+        )
+        assert status == 201
+        barrier.wait(timeout=10)
+        # A second clear for the other call must not wipe this call's rows.
+        own_calls = cr.collect_tool_trace_calls(
+            runtime, strict=True, call_execution_id=call_execution_id
+        )
+        own_log_rows = PostgresLog(dsn).rows(call_execution_id=call_execution_id)
+        return own_log_rows, [
+            f"{call.name}:{call.arguments.get('item')}:{call.call_execution_id}"
+            for call in own_calls
+        ]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(run_call, "call-alpha", "A1")
+        second = pool.submit(run_call, "call-beta", "B2")
+        alpha_rows, alpha_calls = first.result(timeout=20)
+        beta_rows, beta_calls = second.result(timeout=20)
+
+    assert alpha_calls == ["ok:A1:call-alpha"]
+    assert beta_calls == ["ok:B2:call-beta"]
+    assert [row["call_execution_id"] for row in alpha_rows] == ["call-alpha"]
+    assert [row["call_execution_id"] for row in beta_rows] == ["call-beta"]
+
+
+def test_old_table_without_call_execution_id_column_still_writes_and_reads(
+    proxy, store
+):
+    import psycopg
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.process_runtime import (
+        EnvironmentRuntime,
+        RuntimeEndpoint,
+        RuntimeState,
+    )
+    from fi.alk.harness.world_door import CALL_EXECUTION_ID_HEADER, PostgresLog
+
+    url, rows = proxy
+    dsn = store.dsn()
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute("DROP TABLE _alk_tool_trace")
+        connection.execute(
+            "CREATE TABLE _alk_tool_trace (id bigserial PRIMARY KEY, name text NOT NULL, arguments jsonb NOT NULL, "
+            "result jsonb, ok boolean NOT NULL, error text, at double precision NOT NULL)"
+        )
+
+    assert (
+        _post(
+            url,
+            "/ok",
+            {"item": "legacy"},
+            **{CALL_EXECUTION_ID_HEADER: "call-legacy"},
+        )[0]
+        == 201
+    )
+    # Scoped clear on an old table without call_execution_id must not wipe rows or raise.
+    cr._clear_tool_trace_calls(dsn, call_execution_id="call-other")
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-legacy",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "database": RuntimeEndpoint(
+                capability="database",
+                protocol="postgres",
+                address=dsn,
+                configuration_name="DATABASE_URL",
+            )
+        },
+    )
+    calls = cr.collect_tool_trace_calls(
+        runtime, strict=True, call_execution_id="call-legacy"
+    )
+    assert [(call.name, call.arguments) for call in calls] == [
+        ("ok", {"item": "legacy"})
+    ]
+    assert len(PostgresLog(dsn).rows(call_execution_id="call-legacy")) == 1
+    assert len(rows()) == 1

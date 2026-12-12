@@ -37,6 +37,7 @@ from .call_runner import (
     CallRunnerContext,
     ToolCaptureFailed,
     record_key_columns,
+    _clean_call_execution_id,
     _clear_file_tool_calls,
     _with_scenario_edits,
     collect_seam_calls,
@@ -593,11 +594,13 @@ def _at(row: Mapping[str, Any]) -> float:
         return 0.0
 
 
-def _trial_log(door: Any, since: float = 0.0) -> list[dict[str, Any]]:
+def _trial_log(
+    door: Any, since: float = 0.0, *, call_execution_id: str | None = None
+) -> list[dict[str, Any]]:
     """This trial's action log. The world's own table holds every row, the agent's calls through its tool proxy
     included; this process's memory holds only what passed its own door. The table keeps every trial played on it, so
     this trial's rows are the ones from its start on."""
-    return _readable_trial_log(door, since) or []
+    return _readable_trial_log(door, since, call_execution_id=call_execution_id) or []
 
 
 def _faults_readable(runtime: Any) -> bool:
@@ -609,18 +612,37 @@ def _faults_readable(runtime: Any) -> bool:
 
 
 def _readable_trial_log(
-    door: Any, since: float = 0.0, *, proxied: bool = False
+    door: Any,
+    since: float = 0.0,
+    *,
+    proxied: bool = False,
+    call_execution_id: str | None = None,
 ) -> list[dict[str, Any]] | None:
     """This trial's action log as `_trial_log` reads it, or None when it could not be read: neither the world's table
     nor this process's own rows, or, on a proxied trial, the world's table, which alone holds the agent's calls."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
     try:
-        log = door.log.rows()
+        log = (
+            door.log.rows(call_execution_id=active_call_id)
+            if active_call_id
+            else door.log.rows()
+        )
     except Exception:  # noqa: BLE001 - this process's own rows unreadable: the world's table may stand
         log = None
     mirror = getattr(door.log, "mirror", None)
     if mirror is not None:
         try:
-            own = [row for row in mirror.rows() if _at(row) >= since]
+            mirrored = (
+                mirror.rows(call_execution_id=active_call_id)
+                if active_call_id
+                else mirror.rows()
+            )
+            own = [
+                row
+                for row in mirrored
+                if (active_call_id and row.get("call_execution_id") == active_call_id)
+                or _at(row) >= since
+            ]
             log = own or (log if log is not None else own)
         except Exception:  # noqa: BLE001 - the world's table unreadable: this process's own rows stand, unless proxied
             if proxied:
@@ -638,6 +660,7 @@ def _world_actors_record(
     since: float = 0.0,
     contract: Any = None,
     keys: Any = frozenset(),
+    call_execution_id: str | None = None,
 ) -> dict[str, Any] | None:
     """What actors did in the world this trial and what each participant changed, sealed beside the transcript as a
     call seals it, on every trial with a door, actors or not (`actions` and `decisions` then empty); None only when
@@ -653,7 +676,7 @@ def _world_actors_record(
         return None
 
     listed = listing.by_id()
-    log = _trial_log(door, since)
+    log = _trial_log(door, since, call_execution_id=call_execution_id)
     decisions = dispatcher.record() if dispatcher is not None else []
     if cast is not None:
         decisions += [
@@ -1000,6 +1023,7 @@ class HostedChatTarget:
         faults: list[dict[str, Any]] | None = None,
         door: Any = None,
         scenario_variables: Mapping[str, Any] | None = None,
+        call_execution_id: str | None = None,
     ) -> None:
         from .chat_transport import filter_request_variables
 
@@ -1009,6 +1033,7 @@ class HostedChatTarget:
         self.world = world
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
+        self._call_execution_id = _clean_call_execution_id(call_execution_id)
         self._scenario_variables = filter_request_variables(
             interface, dict(scenario_variables or {})
         )
@@ -1066,6 +1091,7 @@ class HostedChatTarget:
                 arguments=arguments,
                 method=method,
                 effect=effect,
+                call_execution_id=self._call_execution_id,
             )
         )
         if outcome.fault is not None:
@@ -1626,7 +1652,12 @@ class HostedChatCallRunner:
             bundle_dir=self._context.bundle_dir,
             records_dsn=world_db.tool_address if world_db is not None else None,
         )
-        acts = DoorActs(door, self._contract.model_dump())
+        call_execution_id = _clean_call_execution_id(
+            getattr(scenario, "call_execution_id", None)
+        )
+        acts = DoorActs(
+            door, self._contract.model_dump(), call_execution_id=call_execution_id
+        )
         meter = ActorMeter()
         limits = actor_limits(document, self._context.bundle_dir, "chat")
         records = getattr(getattr(target_world, "store", None), "records", None)
@@ -1654,7 +1685,9 @@ class HostedChatCallRunner:
             document,
             self._context.bundle_dir,
             act=acts,
-            read_log=lambda: _trial_log(door, trial_started),
+            read_log=lambda: _trial_log(
+                door, trial_started, call_execution_id=call_execution_id
+            ),
             records=records,
             trial_id=trial,
             meter=meter,
@@ -1675,7 +1708,11 @@ class HostedChatCallRunner:
                 about=action_descriptions(self._contract.model_dump()),
                 # Each actor's own rows in this trial's log (scheduled ones included), so it decides knowing them.
                 history=lambda key, since=time.time(): [
-                    row for row in _trial_log(door, since) if row.get("actor_id") == key
+                    row
+                    for row in _trial_log(
+                        door, since, call_execution_id=call_execution_id
+                    )
+                    if row.get("actor_id") == key
                 ],
             )
             if chat_actors
@@ -1707,6 +1744,8 @@ class HostedChatCallRunner:
                 if interface.kind == "mcp"
                 else interface
             )
+            from .world_door import CALL_EXECUTION_ID_HEADER
+
             wrapper = create_chat_wrapper(
                 wrapper_interface,
                 endpoint.address,
@@ -1715,9 +1754,19 @@ class HostedChatCallRunner:
                 local_auth_values=getattr(runtime, "_local_auth_values", None),
                 timeout=target_timeout,
                 total_timeout=target_timeout if interface.sse else None,
+                headers=(
+                    {CALL_EXECUTION_ID_HEADER: call_execution_id}
+                    if call_execution_id
+                    else None
+                ),
                 metadata={
                     "target": "hosted_repository_runtime",
                     "scenario": scenario.scenario_key,
+                    **(
+                        {"call_execution_id": call_execution_id}
+                        if call_execution_id
+                        else {}
+                    ),
                 },
             )
             if hasattr(wrapper, "abandon_on_cancel"):
@@ -1783,6 +1832,7 @@ class HostedChatCallRunner:
                 mcp_url,
                 hosted_agent._client(),
                 tool_timeout=target_timeout,
+                call_execution_id=call_execution_id,
             )
             self.received = []
         else:
@@ -1796,6 +1846,7 @@ class HostedChatCallRunner:
                 scenario_variables=document.get("variables")
                 if isinstance(document.get("variables"), Mapping)
                 else None,
+                call_execution_id=call_execution_id,
             )
             self.received = target.received
         try:
@@ -1935,6 +1986,11 @@ class HostedChatCallRunner:
                     transcript.calls,
                     worker_names=contract_worker_names(self._context.bundle_dir),
                     strict=True,
+                    **(
+                        {"call_execution_id": call_execution_id}
+                        if call_execution_id
+                        else {}
+                    ),
                 )
                 capture_failed = False
             except ToolCaptureFailed as exc:
@@ -1953,6 +2009,7 @@ class HostedChatCallRunner:
             since=trial_started,
             contract=self._contract,
             keys=record_key_columns(self._context.bundle_dir),
+            call_execution_id=call_execution_id,
         )
         from .call_runner import (
             NOT_RECORDED,
@@ -1986,7 +2043,7 @@ class HostedChatCallRunner:
                 self._adapter,
                 scenario.scenario_key,
                 sealed,
-                _trial_log(door, trial_started),
+                _trial_log(door, trial_started, call_execution_id=call_execution_id),
             )
             # `door` says a door stood for these counts, so a reader never takes a record from before it for one.
             world_record = {
@@ -2039,7 +2096,12 @@ class HostedChatCallRunner:
 
         # The world applied one of the agent's writes twice after its answer was lost: the scenario fails.
         trial_log = (
-            _readable_trial_log(door, trial_started, proxied=(proxied or site_world))
+            _readable_trial_log(
+                door,
+                trial_started,
+                proxied=(proxied or site_world),
+                call_execution_id=call_execution_id,
+            )
             if door is not None
             else []
         )
@@ -2109,7 +2171,9 @@ class HostedChatCallRunner:
                 else faults_not_held(faults, transcript.calls, self._context.bundle_dir)
                 or fault_notices(
                     faults,
-                    _trial_log(door, trial_started),
+                    _trial_log(
+                        door, trial_started, call_execution_id=call_execution_id
+                    ),
                     transcript.calls,
                     contract=_bundle_contract(self._context.bundle_dir),
                 )
@@ -2165,7 +2229,11 @@ class HostedChatCallRunner:
         if calls:
             workers = declared_worker_ids(self._context.bundle_dir)
             tool_trace = "\n".join(
-                json.dumps(trace_row(call, workers), sort_keys=True, default=str)
+                json.dumps(
+                    trace_row(call, workers, call_execution_id=call_execution_id),
+                    sort_keys=True,
+                    default=str,
+                )
                 for call in calls
             ).encode("utf-8")
             await self._adapter.upload_artifact(

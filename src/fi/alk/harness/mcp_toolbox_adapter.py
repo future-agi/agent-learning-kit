@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import keyword
 import logging
@@ -12,6 +13,39 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+_CALL_EXECUTION_HEADER_BYTES = b"x-alk-call-execution-id"
+_CALL_EXECUTION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mcp_toolbox_call_execution_id", default=None
+)
+
+
+def _read_call_file(trace_path: Path | None = None) -> str | None:
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path is not None:
+        candidates.append(str(trace_path.parent.parent / "simulation_call_execution_id"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
+def _header_call_execution_id(scope: dict[str, Any]) -> str | None:
+    for raw_name, raw_value in scope.get("headers") or ():
+        if raw_name.lower() == _CALL_EXECUTION_HEADER_BYTES:
+            decoded = raw_value.decode("latin-1").strip()
+            if decoded:
+                return decoded
+    return None
 
 
 def _signature(parameters: list[dict[str, Any]]) -> str:
@@ -66,6 +100,7 @@ def _execute(
     database_url: str,
     trace_path: Path,
     records_url: str = "",
+    call_execution_id: str | None = None,
 ) -> str:
     """Run a tool's statement with the world's own role (`records_url`; a bundle sealed before it has only the door's)
     and log it with the door's: a trigger or a statement of the customer's never runs with the door's rights."""
@@ -106,6 +141,11 @@ def _execute(
         error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
+        active_call_id = (
+            (call_execution_id.strip() if isinstance(call_execution_id, str) else "")
+            or _CALL_EXECUTION_ID.get()
+            or _read_call_file(trace_path)
+        ) or None
         try:
             # The world's own call log, as the tool proxy keeps it: what reached the world.
             # The door's role, on the system's own search path (`world_door.PINNED_SEARCH_PATH`; this file ships alone).
@@ -119,34 +159,59 @@ def _execute(
                 error or "",
                 started,
             )
+            outcome_label = "committed" if error is None else "faulted"
             with psycopg.connect(database_url, autocommit=True, options="-c search_path=pg_catalog,pg_temp") as log:
                 try:
-                    log.execute(
-                        "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at, outcome, actor_id) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                        (*basic, "committed" if error is None else "faulted", "agent"),
-                    )
+                    if active_call_id:
+                        log.execute(
+                            "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at, outcome, actor_id, call_execution_id) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                            (*basic, outcome_label, "agent", active_call_id),
+                        )
+                    else:
+                        log.execute(
+                            "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at, outcome, actor_id) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                            (*basic, outcome_label, "agent"),
+                        )
                 except psycopg.errors.UndefinedColumn:
-                    log.execute(
-                        "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at) "
-                        "VALUES (%s, %s, %s, %s, %s, %s)",
-                        basic,
-                    )
+                    if active_call_id:
+                        try:
+                            log.execute(
+                                "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at, outcome, actor_id) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                                (*basic, outcome_label, "agent"),
+                            )
+                        except psycopg.errors.UndefinedColumn:
+                            log.execute(
+                                "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at) "
+                                "VALUES (%s, %s, %s, %s, %s, %s)",
+                                basic,
+                            )
+                    else:
+                        log.execute(
+                            "INSERT INTO public._alk_tool_trace(name, arguments, result, ok, error, at) "
+                            "VALUES (%s, %s, %s, %s, %s, %s)",
+                            basic,
+                        )
         except Exception as unlogged:  # noqa: BLE001 - the log must never change the tool's response
             logger.warning("call log not written: %s", type(unlogged).__name__)
             logger.debug("the failure in full", exc_info=True)
         trace_path.parent.mkdir(parents=True, exist_ok=True)
+        record: dict[str, Any] = {
+            "name": tool_name,
+            "arguments": arguments,
+            "output": result,
+            "is_error": error is not None,
+            "error": error,
+            "at": started,
+        }
+        if active_call_id:
+            record["call_execution_id"] = active_call_id
         with trace_path.open("a", encoding="utf-8") as trace:
             trace.write(
                 json.dumps(
-                    {
-                        "name": tool_name,
-                        "arguments": arguments,
-                        "output": result,
-                        "is_error": error is not None,
-                        "error": error,
-                        "at": started,
-                    },
+                    record,
                     default=str,
                     sort_keys=True,
                 )
@@ -239,7 +304,11 @@ def _application(
                 "raw_path": b"/mcp/",
                 "headers": _json_accepted(list(scope.get("headers") or [])),
             }
-        await application(scope, receive, send)
+        token = _CALL_EXECUTION_ID.set(_header_call_execution_id(scope))
+        try:
+            await application(scope, receive, send)
+        finally:
+            _CALL_EXECUTION_ID.reset(token)
 
     return toolset_compatible
 

@@ -33,6 +33,7 @@ imports.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
@@ -43,6 +44,7 @@ from typing import Any
 import psycopg
 
 from fi.alk.harness import request_binding
+from fi.alk.harness.world_door import read_call_execution_id_file
 from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
 
 RESULT_LIMIT = 15_000
@@ -128,19 +130,35 @@ def make_handler(
         tool.name for tool in getattr(world.binding, "agent_tools", None) or []
     ) or sorted(world.handlers)
 
+    try:
+        call_params = inspect.signature(world.call).parameters
+        pass_call_execution_id = "call_execution_id" in call_params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in call_params.values()
+        )
+    except (TypeError, ValueError):
+        pass_call_execution_id = False
+
     def call(
         name: str,
         arguments: Any,
         call_id: str | None = None,
         tool_id: str | None = None,
+        call_execution_id: str | None = None,
     ) -> Any:
         # Only a bound request is remembered: its tables exist and its ids are the provider's.
+        extra = (
+            {"call_execution_id": call_execution_id}
+            if pass_call_execution_id
+            else {}
+        )
         return world.call(
             name,
             arguments,
             provider_call_id=call_id,
             tool_call_id=tool_id,
             remember=request_binding_on,
+            **extra,
         )
 
     def check_binding(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
@@ -235,7 +253,13 @@ def make_handler(
             elif path.startswith("/tools/"):
                 self._canonical(path.removeprefix("/tools/"), body)
             elif is_tool_path:
-                self._answer_retell(call(path.rsplit("/", 1)[-1], body))
+                execution_id = (
+                    request_binding.call_execution_id_from_request(self.headers, body)
+                    or read_call_execution_id_file()
+                )
+                self._answer_retell(
+                    call(path.rsplit("/", 1)[-1], body, call_execution_id=execution_id)
+                )
             else:
                 self._reply(404, {"error": "not found"})
 
@@ -272,10 +296,14 @@ def make_handler(
                     )
                     return
             call_id = request_binding.provider_call_id(body)
+            execution_id = (
+                request_binding.call_execution_id_from_request(self.headers, body)
+                or read_call_execution_id_file()
+            )
             results = []
             for entry, (name, arguments) in zip(entries, requests, strict=True):
                 tool_id = str(entry.get("id") or "") or None
-                outcome = call(name, arguments, call_id, tool_id)
+                outcome = call(name, arguments, call_id, tool_id, execution_id)
                 results.append(
                     {"toolCallId": entry.get("id")}
                     | (
@@ -299,12 +327,17 @@ def make_handler(
                             200, {"error": f"request refused: {refused.reason}"}
                         )
                     return
+            execution_id = (
+                request_binding.call_execution_id_from_request(self.headers, body)
+                or read_call_execution_id_file()
+            )
             self._answer_retell(
                 call(
                     name,
                     arguments,
                     request_binding.provider_call_id(body),
                     retell_operation_id(body, name, arguments),
+                    execution_id,
                 )
             )
 
@@ -327,7 +360,13 @@ def make_handler(
 
         def _canonical(self, name: str, body: Any) -> None:
             body = body if isinstance(body, dict) else {}
-            outcome = call(name, _parsed(body.get("arguments", {})))
+            execution_id = (
+                request_binding.call_execution_id_from_request(self.headers, body)
+                or read_call_execution_id_file()
+            )
+            outcome = call(
+                name, _parsed(body.get("arguments", {})), call_execution_id=execution_id
+            )
             self._reply(
                 500 if outcome.status == "fault" else 200,
                 {

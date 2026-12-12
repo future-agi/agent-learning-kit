@@ -15,6 +15,7 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
     from world_door import (
         pinned_options,
         AGENT,
+        CALL_EXECUTION_ID_HEADER,
         HttpExecutor,
         MCP_REQUEST_HEADERS,
         PostgresLog,
@@ -37,6 +38,7 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
         forwarded,
         is_timeout,
         method_action,
+        read_call_execution_id_file,
         route_values,
         world_action,
     )
@@ -44,6 +46,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
     from fi.alk.harness.world_door import (  # type: ignore[no-redef]
         pinned_options,
         AGENT,
+        CALL_EXECUTION_ID_HEADER,
         HttpExecutor,
         MCP_REQUEST_HEADERS,
         PostgresLog,
@@ -66,6 +69,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
         forwarded,
         is_timeout,
         method_action,
+        read_call_execution_id_file,
         route_values,
         world_action,
     )
@@ -296,6 +300,19 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(arguments, dict):
             # The values a templated route's path carries are the call's arguments too; the body's own win.
             arguments = {**route_values(actions, sealed), **arguments}
+        fallback_call_files = (
+            (
+                os.path.join(
+                    os.path.dirname(os.path.dirname(WORKER_CHANNELS_FILE)),
+                    "simulation_call_execution_id",
+                ),
+            )
+            if WORKER_CHANNELS_FILE
+            else ()
+        )
+        call_execution_id = (
+            self.headers.get(CALL_EXECUTION_ID_HEADER) or ""
+        ).strip() or read_call_execution_id_file(fallback_paths=fallback_call_files)
         return ToolCall(
             action=action,
             name=route.rstrip("/").rsplit("/", 1)[-1] or "unknown",
@@ -315,6 +332,7 @@ class Handler(BaseHTTPRequestHandler):
             # A templated read (`GET <resource>.{id}`) covers each record it is called for, as an allow-list does.
             effect="read" if declared_read(READ_ACTIONS, sealed, (actions or {}).keys()) else "",
             headers=forwarded(self.headers, MCP_REQUEST_HEADERS),
+            call_execution_id=call_execution_id,
         )
 
     def _enter(self) -> None:

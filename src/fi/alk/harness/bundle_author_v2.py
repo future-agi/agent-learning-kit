@@ -235,8 +235,8 @@ _TOOL_TRACE_DDL = (
     "ADD COLUMN IF NOT EXISTS status text, ADD COLUMN IF NOT EXISTS effect text, ADD COLUMN IF NOT EXISTS attribution text, "
     # How each call was made and the scenario's fault the door applied on it.
     "ADD COLUMN IF NOT EXISTS method text, ADD COLUMN IF NOT EXISTS fault jsonb, "
-    # The HTTP path a call through the tool proxy went to.
-    "ADD COLUMN IF NOT EXISTS endpoint text;\n"
+    # The HTTP path a call through the tool proxy went to, and the active call execution identifier.
+    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text;\n"
     # Each trial's own tables, made here so they are in the sealed template, owned by the harness, and the rights on
     # them are set before any world is cloned; a role that owns no table cannot make one later.
     + "".join(f"{statement};\n" for statement in HARNESS_TABLES_DDL)

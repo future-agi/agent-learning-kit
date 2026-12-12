@@ -364,6 +364,54 @@ def test_two_keys_that_mask_to_the_same_text_are_both_kept() -> None:
     assert not any("?q=" in key for key in masked)
 
 
+def test_tool_trace_masking_keeps_call_execution_id() -> None:
+    call_id = "123e4567-e89b-12d3-a456-426614174000"
+    clean_trace = _trace(
+        _line(call_execution_id=call_id, arguments={"order_id": "A-1001"}),
+        {"stray_calls": {"count": 0, "calls": []}, "call_execution_id": call_id},
+    )
+    assert mask_artifact(clean_trace, ArtifactKind.TOOL_TRACE, (DECLARED,)) is clean_trace
+
+    secret_trace = _trace(
+        _line(
+            call_execution_id=call_id,
+            arguments={"password": "plainpass1", "token_hint": DECLARED},
+            result="failed with " + KEY,
+            error="bad key " + DECLARED,
+        ),
+        {"stray_calls": {"count": 1, "calls": []}, "call_execution_id": call_id},
+    )
+    masked_lines = _lines(
+        mask_artifact(secret_trace, ArtifactKind.TOOL_TRACE, (DECLARED,))
+    )
+    assert len(masked_lines) == 2
+    assert masked_lines[0]["call_execution_id"] == call_id
+    assert masked_lines[0]["arguments"]["password"] == "[redacted]"
+    assert DECLARED not in masked_lines[0]["arguments"]["token_hint"]
+    assert KEY not in masked_lines[0]["result"]
+    assert DECLARED not in masked_lines[0]["error"]
+    assert masked_lines[1]["call_execution_id"] == call_id
+
+    world_state = json.dumps(
+        {
+            "schema": "futureagi.world-state.v1",
+            "tables": {},
+            "action_log": [
+                {
+                    "name": "lookup",
+                    "arguments": {"password": "plainpass1"},
+                    "call_execution_id": call_id,
+                }
+            ],
+        }
+    ).encode("utf-8")
+    masked_state = json.loads(
+        mask_artifact(world_state, ArtifactKind.WORLD_STATE, (DECLARED,)).decode("utf-8")
+    )
+    assert masked_state["action_log"][0]["call_execution_id"] == call_id
+    assert masked_state["action_log"][0]["arguments"]["password"] == "[redacted]"
+
+
 def test_tool_content_that_is_not_json_is_masked_as_its_text() -> None:
     class Answer:
         def __str__(self) -> str:
