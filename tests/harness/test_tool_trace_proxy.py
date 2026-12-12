@@ -986,13 +986,25 @@ def test_old_table_without_call_execution_id_column_still_writes_and_reads(
         _post(
             url,
             "/ok",
+            {"item": "stale"},
+            **{CALL_EXECUTION_ID_HEADER: "call-stale"},
+        )[0]
+        == 201
+    )
+    assert len(rows()) == 1
+    # An old table without call_execution_id falls back to the legacy full clear.
+    cr._clear_tool_trace_calls(dsn, call_execution_id="call-other")
+    assert rows() == []
+
+    assert (
+        _post(
+            url,
+            "/ok",
             {"item": "legacy"},
             **{CALL_EXECUTION_ID_HEADER: "call-legacy"},
         )[0]
         == 201
     )
-    # Scoped clear on an old table without call_execution_id must not wipe rows or raise.
-    cr._clear_tool_trace_calls(dsn, call_execution_id="call-other")
     runtime = EnvironmentRuntime(
         runtime_id="rt-legacy",
         world_index=0,
