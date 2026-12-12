@@ -4,6 +4,20 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Agent entry from the start command (`fi.alk.harness.scan_entry`, `fi.alk.harness.agent_scan`,
+  `fi.alk.harness.scan_document`, `fi.alk.harness.scan_walk`, `fi.alk.harness.job`,
+  `fi.alk.harness.bundle_author_v2`, `find-agents` skill):
+  - The scan names the file the agent's folder starts, from its Dockerfile's last `CMD`/`ENTRYPOINT`, else
+    its `package.json` start script, else a Procfile `web:` line, over the code check's or the model's pick.
+    A start command the scan can't read falls back to that pick. Folders shared by several agents keep each
+    agent's own entry.
+  - Each agent row gains an optional `entry_options` list (at most 10 `{"path", "reason"}` items, the entry
+    first; reasons `start_command`, `serves`, `picked`, `runnable`) so a person can pick another start file.
+  - Among Python entry candidates that otherwise tie, a file that serves requests wins over a shorter path.
+  - Jobs take an optional `source.entry` (relative to the source root, inside any subfolder; an invalid one is
+    ignored). The reading and the build are told to start it, and a Dockerfile `CMD` fill that starts another
+    file of the same language starts the named entry instead, as does a Python plan that would otherwise
+    start `agent.py`.
 - Path B rollout (`fi.alk.trainer_adapters.trl.path_b_rollout_func`, `policy_capture.make_path_b_rollout_func`):
   a missing, ungraded or uncaptured episode now gives a one-token pad row (`env_mask=[0]`, `reward=None`) instead of
   an empty `[]` row, so the batch keeps one row per task and trial. A `poll_interval` of zero or below is refused
@@ -79,6 +93,21 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
   (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
   `process.env.KEY`.
+- Agent scan and framework detection (`fi.alk.harness.scan_walk`, `fi.alk.harness.framework_detection`):
+  JavaScript and TypeScript agents built with `@openai/agents`, `@langchain/langgraph`, the Claude Agent SDK,
+  the Vercel AI SDK (only with `tools`, `maxSteps`, `stopWhen` or an SDK agent class) and other listed SDKs are
+  now found as entry points, and zod schemas parsed against `process.env` or built with `createEnv` are read as
+  settings. Pydantic `BaseSettings` fields (v2 aliases, v1 `Field(env=...)`, an inherited `env_prefix`) are read
+  as settings, `browser_use` and `mcp_agent` are named, and settings read by config modules an entry imports are
+  listed. A local `agents` package (with `__init__.py`) beside the importing file also shadows `openai-agents`, a
+  `workflows` import counts as LlamaIndex only when the repo declares or imports LlamaIndex, and a
+  `package.json` moves only a script agent's folder. Each model client the code builds still requires its own key.
+  Config modules are followed up to three imports deep and 256 files, for agents in a subfolder only.
+  `os.environ.pop` reads are listed, script comments and `import type` lines are not read as code, a script
+  check that logs before it exits or throws still makes its setting required, and a client given its key
+  through a prefixed argument (`openai_api_key=`), a `**` spread, a positional key or an `apiKey` shorthand
+  implies no model key. The `package.json` framework fallback reads the nearest `package.json`, and only for a
+  folder with script source and no Python, under the file limit.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

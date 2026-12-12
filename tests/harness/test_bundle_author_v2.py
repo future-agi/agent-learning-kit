@@ -25,6 +25,7 @@ from fi.alk.harness.bundle_author_v2 import (
     _contract_column_declarations,
     _contract_sql_type,
     _docker_python,
+    _dockerfile_run,
     _observed_by_frameworks,
     _source_schema_artifacts,
     _sqlite_sql,
@@ -11429,6 +11430,122 @@ def test_node_reads_the_dockerfile_in_its_workdir(tmp_path):
     assert plan.packaging == "generated_node"
     assert agent.working_directory == "agent"
     assert agent.run_command == ["node", "server.js"]
+
+
+def _with_entry(job: HarnessJob, entry: str | None) -> HarnessJob:
+    return job.model_copy(
+        update={"source": job.source.model_copy(update={"entry": entry})}
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "started"),
+    [
+        ("agent/main.js", "main.js"),
+        ("agent/server.js", "server.js"),
+        ("agent/main.ts", "server.js"),
+        ("other/main.js", "server.js"),
+        (None, "server.js"),
+    ],
+    ids=[
+        "another-file",
+        "the-same-file",
+        "another-language",
+        "outside-the-workdir",
+        "none",
+    ],
+)
+def test_the_jobs_entry_is_started_in_place_of_the_dockerfile_cmds_file(
+    tmp_path, entry, started
+):
+    source = _repo(
+        tmp_path,
+        {
+            "agent/server.js": _NODE_CHAT_SERVER,
+            "agent/main.js": _NODE_CHAT_SERVER,
+            "agent/main.ts": "export {};\n",
+            "other/main.js": _NODE_CHAT_SERVER,
+            "agent/Dockerfile": 'FROM node:22\nCMD ["node", "server.js"]\n',
+        },
+    )
+    _node_package(source / "agent")
+
+    plan = resolve_environment_plan(
+        source,
+        _with_entry(_job(connector="auto"), entry),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={"workdir": "agent", "interface": _NODE_JSON_INTERFACE},
+    )
+
+    assert _agent_of(plan).run_command == ["node", started]
+
+
+@pytest.mark.parametrize(
+    ("entry", "started"),
+    [("main.py", "main.py"), ("app.py", "app.py"), ("notes.md", "app.py")],
+)
+def test_a_python_dockerfile_cmd_starts_the_jobs_entry_with_its_launcher(
+    tmp_path, entry, started
+):
+    source = _repo(
+        tmp_path,
+        {
+            "app.py": "print('app')\n",
+            "main.py": "print('main')\n",
+            "notes.md": "notes\n",
+            "requirements.txt": "fastapi\n",
+            "Dockerfile": 'FROM python:3.12\nCMD ["python", "app.py", "--port", "8080"]\n',
+        },
+    )
+
+    assert _dockerfile_run(source, entry=source / entry) == [
+        ".venv/bin/python",
+        started,
+        "--port",
+        "8080",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("files", "started"),
+    [({}, "worker.py"), ({"agent.py": "print('agent')\n"}, "agent.py")],
+    ids=["no-agent-py", "agent-py-kept"],
+)
+def test_a_python_plan_with_no_command_starts_the_jobs_entry(tmp_path, files, started):
+    source = _repo(
+        tmp_path,
+        {
+            "requirements.txt": "livekit-agents\n",
+            "worker.py": "print('worker')\n",
+            "helper.py": "print('helper')\n",
+            **files,
+        },
+    )
+
+    plan = resolve_environment_plan(
+        source,
+        _with_entry(_job(connector="livekit"), "worker.py"),
+        contract_modality="voice",
+    )
+
+    assert _agent_of(plan).run_command[-1] == started
+
+
+def test_a_python_plan_with_no_agent_py_and_no_entry_still_refuses(tmp_path):
+    source = _repo(
+        tmp_path,
+        {
+            "requirements.txt": "livekit-agents\n",
+            "worker.py": "print('worker')\n",
+            "helper.py": "print('helper')\n",
+        },
+    )
+
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        resolve_environment_plan(
+            source, _job(connector="livekit"), contract_modality="voice"
+        )
 
 
 def _plan_with_workdir(source: Path, runtime: dict):
