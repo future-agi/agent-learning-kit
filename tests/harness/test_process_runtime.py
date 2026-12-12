@@ -752,9 +752,7 @@ def test_spawn_source_process_keeps_a_variable_set_from_an_endpoint_over_a_saved
         secret_purposes=["target_provider"], environment={"STORE_URL": template}
     )
     captured = _spawned_environment(
-        process,
-        tmp_path,
-        {"STORE_URL": "store://saved", "KEY": "saved"} if saved else {},
+        process, tmp_path, {"STORE_URL": "store://saved", "KEY": "saved"} if saved else {}
     )
 
     assert captured["STORE_URL"] == expected
@@ -767,8 +765,7 @@ def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
 ) -> None:
     # A Redis database number is the source's own, so the address does not drop it.
     process = _source_process(
-        secret_purposes=["target_provider"],
-        environment={"CACHE_URL": "{{CACHE_URL}}/2"},
+        secret_purposes=["target_provider"], environment={"CACHE_URL": "{{CACHE_URL}}/2"}
     )
 
     captured = _spawned_environment(process, tmp_path, {"CACHE_URL": "redis://saved"})
@@ -776,25 +773,17 @@ def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
     assert captured["CACHE_URL"] == "redis://localhost:16379/2"
 
 
-@pytest.mark.parametrize(
-    "name, template", [("PORT", "{{PORT_svc}}"), ("HOST", "{{HOST_svc}}")]
-)
+@pytest.mark.parametrize("name, template", [("PORT", "{{PORT_svc}}"), ("HOST", "{{HOST_svc}}")])
 def test_spawn_source_process_keeps_its_allocated_port_over_a_saved_value(
     tmp_path: Path, name: str, template: str
 ) -> None:
     # A saved agent environment (PORT=8080 from a pasted .env) used to replace the allocated port, so
     # the process bound 8080 while its readiness probe dialed the allocated one.
-    process = _source_process(
-        secret_purposes=["target_provider"], environment={name: template}
-    )
+    process = _source_process(secret_purposes=["target_provider"], environment={name: template})
 
     captured = _spawned_environment(process, tmp_path, {name: "8080"})
 
-    expected = (
-        str(_solo_port_plan("svc").port_for("svc", 0))
-        if name == "PORT"
-        else "localhost"
-    )
+    expected = str(_solo_port_plan("svc").port_for("svc", 0)) if name == "PORT" else "localhost"
     assert captured[name] == expected
 
 
@@ -1263,9 +1252,7 @@ def test_a_missing_non_interpreter_build_tool_is_build_failed_not_runtime_unsupp
     assert excinfo.value.code == "build_failed"
 
 
-def test_a_toolchain_probe_that_finds_no_node_is_runtime_unsupported(
-    tmp_path: Path,
-) -> None:
+def test_a_toolchain_probe_that_finds_no_node_is_runtime_unsupported(tmp_path: Path) -> None:
     """The harness's own Node probe failing is the image's fault, not the agent's build."""
     from fi.alk.harness.bundle_author_v2 import _NODE_TOOLCHAIN_PROBE
 
@@ -2207,9 +2194,7 @@ def test_spawn_source_process_creates_the_per_world_scratch_directory(
     assert world_dir.is_dir()
 
 
-@pytest.mark.parametrize(
-    ("mode", "expected"), [("per_user", 0o711), ("fixed_user", 0o700)]
-)
+@pytest.mark.parametrize(("mode", "expected"), [("per_user", 0o711), ("fixed_user", 0o700)])
 def test_the_harness_s_workers_can_pass_through_a_world_dir_only_under_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected: int
 ) -> None:
@@ -2531,9 +2516,7 @@ _EXITED = [
 ]
 _STALLED = [
     pytest.param("tools-api", FailureCause.AGENT_NOT_READY_IN_TIME, id="the agent"),
-    pytest.param(
-        "agent", FailureCause.DEPENDENCY_NOT_READY_IN_TIME, id="a helper service"
-    ),
+    pytest.param("agent", FailureCause.DEPENDENCY_NOT_READY_IN_TIME, id="a helper service"),
 ]
 
 
@@ -2817,9 +2800,7 @@ def test_started_check_port_variant_dials_the_world_specific_formula_port(
 
 
 @pytest.mark.parametrize(("control", "cause"), _STALLED)
-def test_started_check_port_variant_timeout_when_nothing_listens(
-    control, cause
-) -> None:
+def test_started_check_port_variant_timeout_when_nothing_listens(control, cause) -> None:
     manifest = _manifest(
         lambda body: _control(control)(
             {
@@ -3591,7 +3572,7 @@ def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(
         "    def do_POST(self):\n"
         "        self.send_response(200)\n"
         "        self.end_headers()\n"
-        '        self.wfile.write(b\'{"reply":"ok"}\')\n'
+        "        self.wfile.write(b'{\"reply\":\"ok\"}')\n"
         "    def log_message(self, *args):\n"
         "        pass\n"
         "http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()\n",
@@ -4262,23 +4243,14 @@ def test_canonical_seed_checks_the_world_as_built_whatever_alk_adds_later(
     ],
 )
 def test_canonical_seed_reads_the_harness_tables_as_the_build_recorded_them(
-    tmp_path: Path,
-    monkeypatch,
-    built: tuple[str, ...],
-    live: tuple[str, ...],
-    applies: bool,
+    tmp_path: Path, monkeypatch, built: tuple[str, ...], live: tuple[str, ...], applies: bool
 ) -> None:
     """Certify-only seeds a saved World IR under whatever harness runs it: the harness's own
     `_alk_` tables never change the fingerprint, any change to the agent's schema does."""
     from contextlib import nullcontext
 
     from fi.alk.harness.compile import postgres as compiler
-    from fi.alk.harness.source_model import (
-        LogicalType,
-        SourceColumn,
-        SourceModel,
-        SourceTable,
-    )
+    from fi.alk.harness.source_model import LogicalType, SourceColumn, SourceModel, SourceTable
     from fi.alk.harness.source_schema import postgres as schema
     from fi.alk.harness.world_ir import WorldIR
 
@@ -4298,32 +4270,20 @@ def test_canonical_seed_reads_the_harness_tables_as_the_build_recorded_them(
         return SourceTable(name=name, columns=columns, primary_key=("id",))
 
     digest = "sha256:" + "b" * 64
-    recorded = SourceModel.create(
-        source_digest=digest, engine="postgres", tables=tuple(map(table, built))
-    )
-    inspected = SourceModel.create(
-        source_digest=digest, engine="postgres", tables=tuple(map(table, live))
-    )
+    recorded = SourceModel.create(source_digest=digest, engine="postgres", tables=tuple(map(table, built)))
+    inspected = SourceModel.create(source_digest=digest, engine="postgres", tables=tuple(map(table, live)))
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "source-model.json").write_text(recorded.model_dump_json())
     (seed / "world-ir.json").write_text(
-        WorldIR.create(
-            source_model_fingerprint=recorded.fingerprint, tables=()
-        ).model_dump_json()
+        WorldIR.create(source_model_fingerprint=recorded.fingerprint, tables=()).model_dump_json()
     )
     applied = []
     monkeypatch.setitem(
-        sys.modules,
-        "psycopg",
-        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+        sys.modules, "psycopg", types.SimpleNamespace(connect=lambda **_: nullcontext(object()))
     )
     monkeypatch.setattr(schema, "inspect_postgres", lambda *_args, **_kwargs: inspected)
-    monkeypatch.setattr(
-        compiler,
-        "apply_postgres",
-        lambda _connection, compiled: applied.append(compiled),
-    )
+    monkeypatch.setattr(compiler, "apply_postgres", lambda _connection, compiled: applied.append(compiled))
 
     def seed_world():
         pr.apply_postgres_world_ir(
@@ -5087,8 +5047,7 @@ def test_freeze_baseline_readiness_timeout_is_a_typed_depends_on_timeout(
 
 
 def test_freeze_baseline_template_database_seeds_seals_and_measures_row_counts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The store's SQL files run through the driver against a real server; this spy records statements only.
     monkeypatch.setattr(pr, "_run_sql_as_login", lambda path, **kwargs: None)
@@ -5195,11 +5154,7 @@ def test_freeze_baseline_seed_commands_run_under_the_stores_declared_user(
 
     ran: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        pr,
-        "_run_sql_as_login",
-        lambda path, **kwargs: ran.append(
-            (kwargs["relative_path"], kwargs["login"].username)
-        ),
+        pr, "_run_sql_as_login", lambda path, **kwargs: ran.append((kwargs["relative_path"], kwargs["login"].username))
     )
 
     pr.freeze_baseline(manifest, bundle_digest=manifest.digest, context=ctx)
@@ -6423,26 +6378,14 @@ def test_without_provider_targets_a_provider_backed_world_starts_with_no_provide
     )
     source, bundle_dir = _provision_dirs(tmp_path)
     (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
-    provider = _sql_spy_provider(
-        secrets_path=tmp_path / "secrets.json",
-        sync_run=lifecycle_run,
-        provider_targets=False,
-    )
+    provider = _sql_spy_provider(secrets_path=tmp_path / "secrets.json", sync_run=lifecycle_run, provider_targets=False)
 
     runtimes = asyncio.run(
         provider.provision(
-            manifest,
-            source=source,
-            bundle_dir=bundle_dir,
-            work_directory=tmp_path,
-            instances=1,
-            require_declared_user=False,
+            manifest, source=source, bundle_dir=bundle_dir, work_directory=tmp_path, instances=1, require_declared_user=False
         )
     )
-    assert (
-        runtimes[0].state is pr.RuntimeState.READY
-        and "provider_target_id" not in runtimes[0].metadata
-    )
+    assert runtimes[0].state is pr.RuntimeState.READY and "provider_target_id" not in runtimes[0].metadata
     asyncio.run(provider.close(work_directory=tmp_path))
     assert lifecycle == []
 
@@ -6490,9 +6433,7 @@ def _lifecycle_provider(
     source, bundle_dir = _provision_dirs(tmp_path)
     (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
     secrets_path = tmp_path / "secrets.json"
-    secrets_path.write_text(
-        json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8"
-    )
+    secrets_path.write_text(json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8")
     provider = _sql_spy_provider(
         **{
             "secrets_path": secrets_path,
@@ -6505,9 +6446,7 @@ def _lifecycle_provider(
     return provider, manifest, source, bundle_dir
 
 
-def _provision_one(
-    provider: Any, manifest: Any, source: Path, bundle_dir: Path, work: Path
-):
+def _provision_one(provider: Any, manifest: Any, source: Path, bundle_dir: Path, work: Path):
     return asyncio.run(
         provider.provision(
             manifest,
@@ -6523,12 +6462,8 @@ def _provision_one(
 def test_a_nested_receipt_is_read_below_its_lifecycle_folder(tmp_path: Path) -> None:
     def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         if argv[-1] == "provision":
-            context = json.loads(
-                Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text()
-            )
-            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(
-                _vapi_receipt(context)
-            )
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     provider, manifest, source, bundle_dir = _lifecycle_provider(
@@ -6548,9 +6483,7 @@ def test_a_receipt_reached_through_a_linked_folder_is_refused(tmp_path: Path) ->
 
     def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         if argv[-1] == "provision":
-            context = json.loads(
-                Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text()
-            )
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
             output = Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"])
             (elsewhere / "deep").mkdir(parents=True)
             (elsewhere / "deep" / output.name).write_text(_vapi_receipt(context))
@@ -6563,9 +6496,7 @@ def test_a_receipt_reached_through_a_linked_folder_is_refused(tmp_path: Path) ->
         tmp_path, lifecycle_run, "receipts/deep/provider-target.json"
     )
 
-    with pytest.raises(
-        pr.ProcessRuntimeError, match="provider_provision_receipt_invalid"
-    ):
+    with pytest.raises(pr.ProcessRuntimeError, match="provider_provision_receipt_invalid"):
         _provision_one(provider, manifest, source, bundle_dir, tmp_path)
 
 
@@ -6577,12 +6508,8 @@ def test_a_re_provision_never_writes_its_context_through_a_link(tmp_path: Path) 
 
     def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         if argv[-1] == "provision":
-            context = json.loads(
-                Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text()
-            )
-            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(
-                _vapi_receipt(context)
-            )
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     provider, manifest, source, bundle_dir = _lifecycle_provider(
@@ -6628,8 +6555,7 @@ def test_teardown_stops_a_world_whatever_its_lifecycle_user_left_in_its_folder(
     handles = [
         spawned.handle
         for name, spawned in provider._world_handles[0].items()
-        if name
-        not in provider._job_shared_handles  # a job's shared engine outlives a world
+        if name not in provider._job_shared_handles  # a job's shared engine outlives a world
     ]
     _link_the_receipt_folder(tmp_path)
 
@@ -6670,9 +6596,7 @@ def test_a_re_provision_through_a_linked_output_folder_fails_as_the_environment(
     provider._destroy_provider_target(0)
     _link_the_receipt_folder(tmp_path)
 
-    with pytest.raises(
-        pr.ProcessRuntimeError, match="provider_lifecycle_output_unsafe"
-    ) as info:
+    with pytest.raises(pr.ProcessRuntimeError, match="provider_lifecycle_output_unsafe") as info:
         provider._ensure_provider_target(0, runtimes[0])
 
     assert info.value.domain is FailureDomain.ENVIRONMENT
@@ -6812,12 +6736,8 @@ def test_provider_lifecycle_uses_policy_relay_for_model_secrets_on_path_b(
         if argv[-1] in {"provision", "destroy"}:
             captured_envs.append((argv[-1], dict(kwargs["env"])))
         if argv[-1] == "provision":
-            context = json.loads(
-                Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text()
-            )
-            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(
-                _vapi_receipt(context)
-            )
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
@@ -6879,12 +6799,8 @@ def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
         if argv[-1] in {"provision", "destroy"}:
             captured_envs.append(dict(kwargs["env"]))
         if argv[-1] == "provision":
-            context = json.loads(
-                Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text()
-            )
-            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(
-                _vapi_receipt(context)
-            )
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     missing_dir = tmp_path / "missing"
@@ -6904,11 +6820,7 @@ def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
         match="provider_required_secrets_missing: OPENAI_API_KEY",
     ):
         _provision_one(
-            provider_missing,
-            manifest_missing,
-            source_missing,
-            bundle_missing,
-            missing_dir,
+            provider_missing, manifest_missing, source_missing, bundle_missing, missing_dir
         )
 
     present_dir = tmp_path / "present"
@@ -7332,8 +7244,7 @@ def test_what_a_clone_cleanup_leaves_is_tried_again_and_never_reused(
                 ProviderResource(kind="assistant", id="source-assistant", owned=True),
             ]
             raise pr.ProviderCleanupIncomplete(
-                "provider_cleanup_incomplete: assistant cloned-assistant (HTTP 500)",
-                left,
+                "provider_cleanup_incomplete: assistant cloned-assistant (HTTP 500)", left
             )
 
     monkeypatch.setattr(pr, "destroy_imported_target", destroy)
@@ -7363,9 +7274,7 @@ def test_close_names_the_clone_resources_it_could_not_delete(
 
     def destroy(spec, *, receipt, api_key, **_kwargs):
         left = [r for r in receipt.resources if r.id == "cloned-tool"]
-        raise pr.ProviderCleanupIncomplete(
-            "provider_cleanup_incomplete: HTTP 503", left
-        )
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
 
     monkeypatch.setattr(pr, "destroy_imported_target", destroy)
 
@@ -7377,9 +7286,7 @@ def test_close_names_the_clone_resources_it_could_not_delete(
     assert "provider_cleanup_incomplete" in caplog.text
 
 
-def _another_clone(
-    receipt: ProviderProvisionReceipt, clone_id: str
-) -> ProviderProvisionReceipt:
+def _another_clone(receipt: ProviderProvisionReceipt, clone_id: str) -> ProviderProvisionReceipt:
     return receipt.model_copy(
         update={
             "target": ProviderTarget(kind="assistant", id=clone_id),
@@ -7403,15 +7310,11 @@ def test_a_dropped_connection_during_cleanup_never_loses_a_clone_id(
         attempts.append([resource.id for resource in receipt.resources])
         if len(attempts) == 1:
             left = [r for r in receipt.resources if r.id == "cloned-tool"]
-            raise pr.ProviderCleanupIncomplete(
-                "provider_cleanup_incomplete: HTTP 503", left
-            )
+            raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
         raise ConnectionResetError(54, "Connection reset by peer")
 
     monkeypatch.setattr(pr, "destroy_imported_target", destroy)
-    assert asyncio.run(provider.destroy_provider_targets()) == [
-        "w0 assistant cloned-tool"
-    ]
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant cloned-tool"]
     # The world is rebuilt with a clone of its own, then the connection drops on every delete.
     provider._provider_receipts[0] = _another_clone(receipt, "second-clone")
     provider._provider_contexts[0] = context
@@ -7441,9 +7344,7 @@ def test_leftovers_are_deleted_with_the_import_spec_that_made_them(
     def destroy(spec, *, receipt, api_key, **_kwargs):
         seen.append((spec.type.value, [resource.id for resource in receipt.resources]))
         left = [r for r in receipt.resources if r.id == "cloned-tool"]
-        raise pr.ProviderCleanupIncomplete(
-            "provider_cleanup_incomplete: HTTP 503", left
-        )
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
 
     monkeypatch.setattr(pr, "destroy_imported_target", destroy)
     asyncio.run(provider.destroy_provider_targets())
@@ -7478,9 +7379,7 @@ def test_close_forgets_what_it_could_not_delete_once_it_has_named_it(
     def destroy(spec, *, receipt, api_key, **_kwargs):
         attempts.append([resource.id for resource in receipt.resources])
         left = [r for r in receipt.resources if r.id == "cloned-tool"]
-        raise pr.ProviderCleanupIncomplete(
-            "provider_cleanup_incomplete: HTTP 503", left
-        )
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
 
     monkeypatch.setattr(pr, "destroy_imported_target", destroy)
     asyncio.run(provider.close(work_directory=tmp_path))
@@ -7507,9 +7406,7 @@ def test_a_cleanup_pass_hands_one_deadline_to_every_delete_and_retries_leftovers
     def destroy(spec, *, receipt, api_key, deadline, retry=True, **_kwargs):
         handed.append((deadline - time.monotonic(), retry))
         left = [r for r in receipt.resources if r.id == "cloned-tool"]
-        raise pr.ProviderCleanupIncomplete(
-            "provider_cleanup_incomplete: HTTP 503", left
-        )
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
 
     monkeypatch.setattr(pr, "destroy_imported_target", destroy)
     asyncio.run(provider.destroy_provider_targets())
@@ -7625,10 +7522,7 @@ def test_urls_keep_the_two_hour_lifetime_when_the_attempt_end_is_unknown(
         return f"https://signed.example/{port}"
 
     provider, manifest, source, bundle_dir = _lifecycle_provider(
-        tmp_path,
-        _nested_receipt_run,
-        "provider-target.json",
-        public_url_resolver=resolver,
+        tmp_path, _nested_receipt_run, "provider-target.json", public_url_resolver=resolver
     )
 
     _provision_one(provider, manifest, source, bundle_dir, tmp_path)
@@ -7639,17 +7533,11 @@ def test_urls_keep_the_two_hour_lifetime_when_the_attempt_end_is_unknown(
 
 @pytest.mark.parametrize(
     "from_now",
-    [
-        timedelta(hours=-1),
-        timedelta(minutes=30),
-        timedelta(hours=2) - timedelta(seconds=1),
-    ],
+    [timedelta(hours=-1), timedelta(minutes=30), timedelta(hours=2) - timedelta(seconds=1)],
     ids=["already-past", "half-an-hour-left", "just-under-two-hours-left"],
 )
 def test_urls_are_never_asked_for_less_than_two_hours(from_now: timedelta) -> None:
-    provider = _sql_spy_provider(
-        provider_expires_at=datetime.now(timezone.utc) + from_now
-    )
+    provider = _sql_spy_provider(provider_expires_at=datetime.now(timezone.utc) + from_now)
 
     assert provider._public_url_ttl_seconds() == 7200
 
@@ -7710,9 +7598,7 @@ def test_a_lifecycle_target_a_world_rebuild_failed_to_destroy_is_named_by_the_ne
     assert len(destroys) == 1
     assert provider._provider_receipts == {}
     # Named, not destroyed again: a rebuilt world's provision reuses the folder its destroy reads.
-    assert asyncio.run(provider.destroy_provider_targets()) == [
-        "w0 assistant asst-test"
-    ]
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant asst-test"]
     assert len(destroys) == 1
 
     asyncio.run(provider.close(work_directory=tmp_path))
@@ -7820,9 +7706,7 @@ def test_provision_reads_seed_files_from_bundle_dir_not_source(
 
     calls: list[Any] = []
     applied: list[Path] = []
-    monkeypatch.setattr(
-        pr, "_run_sql_as_login", lambda path, **kwargs: applied.append(Path(path))
-    )
+    monkeypatch.setattr(pr, "_run_sql_as_login", lambda path, **kwargs: applied.append(Path(path)))
     provider = _sql_spy_provider(
         sync_run=_recording_sync_run(calls),
         secrets_path=tmp_path / "secrets.json",
@@ -8951,9 +8835,7 @@ def test_spawn_managed_process_data_dir_setup_failure_is_typed_spawn_failed(
     postgres = manifest.processes[0]
     creds = pr.EngineCredentials(username="harness", password="pw")
 
-    def failing_chown(
-        path: Path, uid: int, gid: int, *, dir_fd: int | None = None
-    ) -> None:
+    def failing_chown(path: Path, uid: int, gid: int, *, dir_fd: int | None = None) -> None:
         raise PermissionError("simulated: svc-control cannot chown this path")
 
     with pytest.raises(pr.ProcessRuntimeError) as excinfo:
@@ -9043,9 +8925,7 @@ def _rabbitmq_process() -> Any:
     )
 
 
-def test_a_managed_engine_runs_with_its_declared_user_s_home(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_a_managed_engine_runs_with_its_declared_user_s_home(tmp_path: Path, monkeypatch) -> None:
     """Under per-user isolation the harness's HOME is not the engine's to write. RabbitMQ's Erlang
     keeps its cookie there, and a broker given the harness's HOME crashes at boot."""
     monkeypatch.setenv("HOME", "/home/svc-control")
@@ -9504,9 +9384,7 @@ def test_spawn_managed_process_chmods_before_chowning_the_data_dir(
     data_dir = tmp_path / "pg"
     mode_at_chown_time: list[int] = []
 
-    def recording_chown(
-        path: Path, uid: int, gid: int, *, dir_fd: int | None = None
-    ) -> None:
+    def recording_chown(path: Path, uid: int, gid: int, *, dir_fd: int | None = None) -> None:
         if chown_path(path, dir_fd) == data_dir:
             mode_at_chown_time.append(data_dir.stat().st_mode & 0o777)
 
@@ -10667,9 +10545,7 @@ def test_provision_gate_branch_declared_port_bind_by_consumable_heals_onto_one_w
     )
     build = json.loads((tmp_path / "artifacts" / "build.json").read_text())
     assert build["effective_parallelism"] == 1
-    assert [event["reason"] for event in build["degrade_events"]] == [
-        "world_start_failed"
-    ]
+    assert [event["reason"] for event in build["degrade_events"]] == ["world_start_failed"]
 
 
 def test_provision_gate_branch_formula_squat_is_graceful_world_start_failed(
@@ -10725,9 +10601,7 @@ def test_provision_gate_listener_check_finds_declared_listener_heals_onto_one_wo
     )
     build = json.loads((tmp_path / "artifacts" / "build.json").read_text())
     assert build["effective_parallelism"] == 1
-    assert [event["reason"] for event in build["degrade_events"]] == [
-        "world_start_failed"
-    ]
+    assert [event["reason"] for event in build["degrade_events"]] == ["world_start_failed"]
 
 
 def test_port_not_consumable_is_in_the_section_2f_table_with_agent_domain() -> None:
@@ -11248,10 +11122,7 @@ def test_every_world_can_run_the_environment_its_build_created(tmp_path: Path) -
         return subprocess.CompletedProcess(step, 0)
 
     build = pr.build_process_tree(
-        process,
-        source_root=tmp_path / "source",
-        build_root=tmp_path / "build",
-        run=build_run,
+        process, source_root=tmp_path / "source", build_root=tmp_path / "build", run=build_run
     )
     cwds: list[Path] = []
 
@@ -11339,29 +11210,18 @@ def _sdk_reads(variable: str) -> dict[str, Any]:
         return dict(OTELResourceDetector().detect().attributes)
 
 
-def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(
-    tmp_path: Path,
-) -> None:
-    process = _source_process(
-        environment={
-            "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl",
-            "ALK_CREWAI_TOOL_TRACE": "1",
-        }
-    )
-    expected = (
-        Path(pr.__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes()
-    )
+def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(tmp_path: Path) -> None:
+    process = _source_process(environment={
+        "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl", "ALK_CREWAI_TOOL_TRACE": "1",
+    })
+    expected = Path(pr.__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes()
     for name in ("first", "second", "first"):
         captured = _spawn(tmp_path / name, process)
         observer = captured["world_dir"] / "crewai_runtime_observer_bootstrap.py"
         assert observer.read_bytes() == expected
         assert observer.stat().st_mode & 0o777 == 0o444
-        assert captured["env"]["HARNESS_TOOL_TRACE"] == str(
-            captured["world_dir"] / "calls.jsonl"
-        )
-        assert (
-            captured["world_dir"] / "sitecustomize.py"
-        ).read_bytes() == _LIVEKIT_HOOK.read_bytes()
+        assert captured["env"]["HARNESS_TOOL_TRACE"] == str(captured["world_dir"] / "calls.jsonl")
+        assert (captured["world_dir"] / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
 
 
 @pytest.mark.parametrize(
@@ -11376,9 +11236,7 @@ def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(
 )
 def test_reset_does_not_write_hooks_through_symlinks(tmp_path: Path, hook: str) -> None:
     # TH-12544: the agent's user owns world_dir and may leave a link where a hook was.
-    process = _source_process(
-        environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"}
-    )
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
     root = tmp_path / "root"
     captured = _spawn(root, process, _EXPORT)
     placed = captured["world_dir"] / hook
@@ -11398,9 +11256,7 @@ def test_reset_does_not_write_hooks_through_symlinks(tmp_path: Path, hook: str) 
 
 
 def test_reset_reuses_existing_hook_files_unchanged(tmp_path: Path) -> None:
-    process = _source_process(
-        environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"}
-    )
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
     first = _spawn(tmp_path, process, _EXPORT)
     hook = first["world_dir"] / "sitecustomize.py"
     before = hook.stat()
@@ -11737,9 +11593,7 @@ def test_mark_hook_written_with_its_module_first_on_pythonpath_for_every_exporti
     captured = _spawn(tmp_path / "livekit-only", both)
     world = captured["world_dir"]
     assert (world / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
-    assert (
-        world / "simulation_mark_bootstrap.py"
-    ).read_bytes() == _MARK_HOOK.read_bytes()
+    assert (world / "simulation_mark_bootstrap.py").read_bytes() == _MARK_HOOK.read_bytes()
 
     # Framework observation reads spans through the mark module, exported or not.
     observed = both.model_copy(
@@ -11763,9 +11617,7 @@ def test_mark_hook_written_with_its_module_first_on_pythonpath_for_every_exporti
     assert again["env"]["PYTHONPATH"] == str(world)
 
 
-def test_node_mark_hook_is_preloaded_first_for_every_exporting_process(
-    tmp_path: Path,
-) -> None:
+def test_node_mark_hook_is_preloaded_first_for_every_exporting_process(tmp_path: Path) -> None:
     node_hook = Path(pr.__file__).with_name("simulation_mark_node.cjs")
     process = _source_process(
         name="agent", environment={"NODE_OPTIONS": "--max-old-space-size=512"}
@@ -11780,11 +11632,7 @@ def test_node_mark_hook_is_preloaded_first_for_every_exporting_process(
     )
 
     # No export decision, no hook and no option: the process's own value is left as it is.
-    for environment in (
-        {},
-        None,
-        {"OTEL_RESOURCE_ATTRIBUTES": "fi.simulation.origin=simulation"},
-    ):
+    for environment in ({}, None, {"OTEL_RESOURCE_ATTRIBUTES": "fi.simulation.origin=simulation"}):
         captured = _spawn(tmp_path / "no-mode", process, environment)
         assert not (captured["world_dir"] / "simulation_mark_node.cjs").exists()
         assert captured["env"]["NODE_OPTIONS"] == "--max-old-space-size=512"
@@ -11792,9 +11640,7 @@ def test_node_mark_hook_is_preloaded_first_for_every_exporting_process(
     assert "NODE_OPTIONS" not in captured["env"]
 
 
-def test_node_mark_hook_leaves_the_future_agi_keys_to_the_customer(
-    tmp_path: Path,
-) -> None:
+def test_node_mark_hook_leaves_the_future_agi_keys_to_the_customer(tmp_path: Path) -> None:
     # The ingest pair reaches the process only under its own names, as for the Python hook.
     exporting = {
         **_EXPORT,
@@ -11812,9 +11658,7 @@ def test_node_mark_hook_leaves_the_future_agi_keys_to_the_customer(
     assert "FI_SECRET_KEY" not in captured["env"]
 
 
-def test_node_mark_hook_drops_node_debug_which_prints_request_headers(
-    tmp_path: Path,
-) -> None:
+def test_node_mark_hook_drops_node_debug_which_prints_request_headers(tmp_path: Path) -> None:
     # NODE_DEBUG=http or net writes each request's headers, the ingest pair's included, to stderr.
     process = _source_process(name="agent", environment={"NODE_DEBUG": "http,net"})
     captured = _spawn(tmp_path / "exporting", process, _EXPORT)
@@ -12338,9 +12182,7 @@ def test_mark_read_from_job_json_reaches_every_source_process(tmp_path: Path) ->
             assert name not in env
 
 
-def test_a_controlled_run_points_only_the_agent_at_the_refusing_proxy(
-    tmp_path: Path,
-) -> None:
+def test_a_controlled_run_points_only_the_agent_at_the_refusing_proxy(tmp_path: Path) -> None:
     """`job.json` naming the allowed hosts gives the agent process HTTP(S)_PROXY at a refusing proxy and NO_PROXY
     covering loopback, the world's own hosts and every allowed domain; without it nothing changes."""
     allowed = ["api.openai.com", "*.hf.co", "platform.example"]
@@ -12356,14 +12198,7 @@ def test_a_controlled_run_points_only_the_agent_at_the_refusing_proxy(
         assert env["HTTP_PROXY"].startswith("http://127.0.0.1:")
         excluded = env["NO_PROXY"].split(",")
         assert env["no_proxy"] == env["NO_PROXY"]
-        for host in (
-            "localhost",
-            "127.0.0.1",
-            "::1",
-            "api.openai.com",
-            ".hf.co",
-            "platform.example",
-        ):
+        for host in ("localhost", "127.0.0.1", "::1", "api.openai.com", ".hf.co", "platform.example"):
             assert host in excluded
     # Each world has its own proxy, so a refusal lands in that world's action log.
     assert len({env["HTTP_PROXY"] for env in agents}) == 2
@@ -12374,11 +12209,7 @@ def test_a_controlled_run_points_only_the_agent_at_the_refusing_proxy(
     unrestricted.mkdir()
     spawned, _ = _provision_from_job_json(unrestricted, {})
     for argv, env in spawned:
-        assert (
-            "HTTP_PROXY" not in env
-            and "HTTPS_PROXY" not in env
-            and "NO_PROXY" not in env
-        )
+        assert "HTTP_PROXY" not in env and "HTTPS_PROXY" not in env and "NO_PROXY" not in env
 
 
 @pytest.mark.parametrize(
@@ -12670,16 +12501,11 @@ def _clone_provider(strategies, *, shared=True):
 
 
 def test_clone_world_database_points_a_copy_at_a_fresh_baseline_clone():
-    provider, runtime, statements = _clone_provider(
-        [pr.BaselineStrategy.TEMPLATE_DATABASE]
-    )
+    provider, runtime, statements = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE])
 
     lane = asyncio.run(provider.clone_world_database(runtime, "lane3"))
 
-    assert (
-        lane.endpoints["db"].address
-        == "postgresql://harness:p%40w@localhost:14000/lane3"
-    )
+    assert lane.endpoints["db"].address == "postgresql://harness:p%40w@localhost:14000/lane3"
     assert lane.endpoints["api"] == runtime.endpoints["api"]
     assert runtime.endpoints["db"].address.endswith("/w0")
     assert statements[1:] == [
@@ -12705,9 +12531,7 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
 
 def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
-    provider, runtime, _ = _clone_provider(
-        [pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True
-    )
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
     assert provider.can_snapshot_world_database(runtime) is True
     # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
     provider._context.require_declared_user = True
@@ -12985,18 +12809,13 @@ print('alias-won')
         port_plan=_solo_port_plan("svc"),
         configuration_addresses={},
         secret_values={"API_KEY": "other", "SUPPLIED_KEY": "private"},
-        secret_purposes={
-            "API_KEY": "target_provider",
-            "SUPPLIED_KEY": "target_provider",
-        },
+        secret_purposes={"API_KEY": "target_provider", "SUPPLIED_KEY": "target_provider"},
     )
     _reap(spawned.handle)
     assert spawned.handle.captured_output() == "alias-won\n"
 
 
-def test_materialize_config_resources_empty_secret_keeps_literal_and_address_wins(
-    tmp_path,
-):
+def test_materialize_config_resources_empty_secret_keeps_literal_and_address_wins(tmp_path):
     from fi.alk.harness.contract import RuntimeConfigFile
     from fi.alk.harness.runtime_files import materialize_config_resources
 
@@ -13031,9 +12850,7 @@ def test_materialize_config_resources_empty_secret_keeps_literal_and_address_win
     "bad_value",
     ["line1\nline2", "null\x00byte", "${OTHER_SECRET}", "x" * 70000],
 )
-def test_materialize_config_resources_rejects_invalid_supplied_override(
-    tmp_path, bad_value
-):
+def test_materialize_config_resources_rejects_invalid_supplied_override(tmp_path, bad_value):
     from fi.alk.harness.contract import RuntimeConfigFile
     from fi.alk.harness.runtime_files import materialize_config_resources
 
@@ -13214,17 +13031,13 @@ def test_native_config_rejects_unavailable_secret_and_source_overwrite(
         assert (build / ".env").read_text() == "source-content"
 
 
-@pytest.mark.parametrize(
-    "path", ["../outside.env", "/tmp/outside.env", ".git/config.env"]
-)
+@pytest.mark.parametrize("path", ["../outside.env", "/tmp/outside.env", ".git/config.env"])
 def test_native_config_resource_path_rejects_escape_at_model_boundary(path):
     with pytest.raises(ValueError, match="runtime_resource_path_invalid"):
         _source_process(config_files={path: {"values": {"MODE": "test"}}})
 
 
-def test_each_worker_gets_its_own_channel_token_per_world_written_where_the_tool_proxy_reads_it(
-    tmp_path: Path,
-) -> None:
+def test_each_worker_gets_its_own_channel_token_per_world_written_where_the_tool_proxy_reads_it(tmp_path: Path) -> None:
     import json
 
     plan = pr.plan_ports(_manifest(), instances=2)
@@ -13245,20 +13058,12 @@ def test_each_worker_gets_its_own_channel_token_per_world_written_where_the_tool
     assert render(0, "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_order_lookup}}") == lookup
     other = render(1, "{{WORKER_CHANNEL_refund}}")
     token = lookup.rsplit("/", 1)[-1]
-    assert (
-        lookup.startswith("http://proxy/w/")
-        and len(token) == 32
-        and len({token, refund, other}) == 3
-    )
-    channels = json.loads(
-        (tmp_path / "worlds" / "w0" / "tool-proxy" / "worker-channels.json").read_text()
-    )
+    assert lookup.startswith("http://proxy/w/") and len(token) == 32 and len({token, refund, other}) == 3
+    channels = json.loads((tmp_path / "worlds" / "w0" / "tool-proxy" / "worker-channels.json").read_text())
     assert channels == {token: "order_lookup", refund: "refund"}
 
 
-def test_worker_channel_tokens_are_readable_by_their_owner_alone(
-    tmp_path: Path,
-) -> None:
+def test_worker_channel_tokens_are_readable_by_their_owner_alone(tmp_path: Path) -> None:
     import stat
 
     pr.render_template(
@@ -13310,7 +13115,10 @@ def _start(captured: dict[str, Any], repo: Path, marker: Path, code: str = "pass
     )
 
 
-_CHAIN_AGAIN = "import simulation_mark_bootstrap as m\nm._chain()\n"
+_CHAIN_AGAIN = (
+    "import simulation_mark_bootstrap as m\n"
+    "m._chain()\n"
+)
 
 # What the repository hook logged at start-up, before the test's own _chain() call.
 _LOG_AT_START = (
@@ -13331,9 +13139,7 @@ _INSTALLED_STATE = (
     [
         pytest.param(dict(_GATEWAY_MARK), None, id="gateway_without_export"),
         pytest.param(
-            {"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"},
-            None,
-            id="traced_without_export",
+            {"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"}, None, id="traced_without_export"
         ),
         pytest.param(dict(_GATEWAY_MARK), _EXPORT, id="gateway_with_export"),
     ],
@@ -13386,18 +13192,12 @@ def test_a_failing_repository_hook_is_reported_and_the_kit_hook_still_traces(
     )
     (tmp_path / "agent.py").write_text("def lookup():\n    return 'found'\n")
     trace = captured["world_dir"] / "calls.jsonl"
-    env = {
-        **captured["env"],
-        "PYTHONPATH": os.pathsep.join(
-            [str(captured["world_dir"]), str(repo), str(tmp_path)]
-        ),
-    }
+    env = {**captured["env"], "PYTHONPATH": os.pathsep.join(
+        [str(captured["world_dir"]), str(repo), str(tmp_path)]
+    )}
     result = subprocess.run(
         [sys.executable, "-c", "import agent; print(agent.lookup())"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
+        env=env, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "found"
@@ -13410,7 +13210,9 @@ def test_a_failing_repository_hook_is_reported_and_the_kit_hook_still_traces(
 
 
 def test_without_a_repository_hook_nothing_is_said_or_run(tmp_path: Path) -> None:
-    captured = _spawn(tmp_path / "w", _source_process(environment=dict(_GATEWAY_MARK)))
+    captured = _spawn(
+        tmp_path / "w", _source_process(environment=dict(_GATEWAY_MARK))
+    )
     repo = tmp_path / "empty"
     repo.mkdir()
     result = _start(captured, repo, tmp_path / "never.log")
@@ -13419,20 +13221,16 @@ def test_without_a_repository_hook_nothing_is_said_or_run(tmp_path: Path) -> Non
     assert not (tmp_path / "never.log").exists()
 
 
-def test_a_pythons_own_sitecustomize_runs_once_after_the_kit_hook(
-    tmp_path: Path,
-) -> None:
-    captured = _spawn(tmp_path / "w", _source_process(environment=dict(_GATEWAY_MARK)))
+def test_a_pythons_own_sitecustomize_runs_once_after_the_kit_hook(tmp_path: Path) -> None:
+    captured = _spawn(
+        tmp_path / "w", _source_process(environment=dict(_GATEWAY_MARK))
+    )
     directory = tmp_path / "own-venv"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(directory)
     python = directory / "bin" / "python"
     site_dir = Path(
         subprocess.run(
-            [
-                str(python),
-                "-c",
-                "import sysconfig; print(sysconfig.get_path('purelib'))",
-            ],
+            [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
             capture_output=True,
             text=True,
             check=True,
@@ -13483,51 +13281,32 @@ def test_the_agents_sdk_tracing_switch_alone_places_no_hook(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     ("agent_env", "traced_by"),
-    [
-        ({}, "mcp-toolbox"),
-        ({"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl"}, "agent"),
-    ],
-    ids=[
-        "an older seal traces in its tools service",
-        "the control service traces itself",
-    ],
+    [({}, "mcp-toolbox"), ({"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl"}, "agent")],
+    ids=["an older seal traces in its tools service", "the control service traces itself"],
 )
-def test_the_tool_trace_is_read_from_the_process_that_writes_it(
-    tmp_path: Path, agent_env, traced_by
-) -> None:
+def test_the_tool_trace_is_read_from_the_process_that_writes_it(tmp_path: Path, agent_env, traced_by) -> None:
     from types import SimpleNamespace
 
     toolbox = SimpleNamespace(
         name="mcp-toolbox",
-        environment={
-            "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
-            "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
-        },
+        environment={"DATABASE_URL": "{{WORLD_DATABASE_URL}}", "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl"},
     )
-    agent = SimpleNamespace(
-        name="agent", environment={"HARNESS_MODE": "1", **agent_env}
-    )
+    agent = SimpleNamespace(name="agent", environment={"HARNESS_MODE": "1", **agent_env})
     provider = object.__new__(pr.ProcessRuntimeProvider)
     provider._manifest = SimpleNamespace(
         processes=[SimpleNamespace(name="world-db", environment=None), agent, toolbox],
         runtime=SimpleNamespace(control_service="agent"),
     )
-    provider._context = SimpleNamespace(
-        work_directory=tmp_path, dispatch_id="", job_id="job-1"
-    )
+    provider._context = SimpleNamespace(work_directory=tmp_path, dispatch_id="", job_id="job-1")
 
     metadata = provider._control_metadata(0)
 
-    assert metadata["tool_trace_path"] == str(
-        tmp_path / "worlds" / "w0" / traced_by / "agent-tool-calls.jsonl"
-    )
+    assert metadata["tool_trace_path"] == str(tmp_path / "worlds" / "w0" / traced_by / "agent-tool-calls.jsonl")
     # Spans not switched on with the callback rule: the reader joins them as kit dev does.
     assert "tool_spans_join" not in metadata
 
 
-def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_starts(
-    tmp_path: Path,
-) -> None:
+def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_starts(tmp_path: Path) -> None:
     world_dir = tmp_path / "worlds" / "w0" / "svc"
     world_dir.mkdir(parents=True)
     stale = world_dir / "agent-tool-calls.jsonl.observing"
@@ -13535,52 +13314,35 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
 
     captured = _spawn(
         tmp_path,
-        _source_process(
-            environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl"}
-        ),
+        _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl"}),
     )
 
     assert captured["env"]["HARNESS_TOOL_TRACE"] + ".observing" == str(stale)
     assert not stale.exists()
 
 
-@pytest.mark.parametrize(
-    "engine,binary,package",
-    [
-        ("postgres", "postgres", "postgresql"),
-        ("postgres", "initdb", "postgresql"),
-        ("redis", "redis-server", "redis"),
-        ("rabbitmq", "rabbitmq-server", "rabbitmq"),
-    ],
-)
-def test_missing_managed_engine_binary_fails_before_provision(
-    tmp_path, monkeypatch, engine, binary, package
-):
+@pytest.mark.parametrize("engine,binary,package", [
+    ("postgres", "postgres", "postgresql"),
+    ("postgres", "initdb", "postgresql"),
+    ("redis", "redis-server", "redis"),
+    ("rabbitmq", "rabbitmq-server", "rabbitmq"),
+])
+def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypatch, engine, binary, package):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(
-        pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name
-    )
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
     # A host PostgreSQL install outside PATH would otherwise satisfy the check.
     monkeypatch.setattr(pr, "_resolve_postgres_binary", lambda name: name)
-    process = pr.ManagedProcess(
-        name="store",
-        kind="managed",
-        user="svc-data",
-        engine=engine,
-        version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13",
-    )
+    process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
     provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
     with pytest.raises(pr.ProcessRuntimeError) as caught:
-        _provision_one(
-            provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path
-        )
+        _provision_one(provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path)
     error = caught.value
     assert error.code == "host_engine_binary_missing"
     assert binary in str(error)
     assert "brew install " + package in str(error)
     assert "PATH" in str(error)
-    (diagnostic,) = error.diagnostics
+    diagnostic, = error.diagnostics
     assert diagnostic.code == error.code
     assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
     assert not diagnostic.retryable
@@ -13602,10 +13364,7 @@ def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_mi
     present = tmp_path / "python"
     present.write_text("", encoding="utf-8")
     monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(present))
-    assert runtime.harness_interpreter([str(present), "server.py"]) == [
-        str(present),
-        "server.py",
-    ]
+    assert runtime.harness_interpreter([str(present), "server.py"]) == [str(present), "server.py"]
     # Any other command is left exactly as sealed.
     assert runtime.harness_interpreter(command[1:]) == ["server.py"]
     assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
@@ -13630,14 +13389,8 @@ def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_t
         work_directory=tmp_path,
         port_plan=plan,
         credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
-        secret_values={
-            "OPENAI_API_KEY": "customer-key",
-            "FI_POLICY_API_KEY": "sk-trainer-7d1",
-        },
-        secret_purposes={
-            "OPENAI_API_KEY": "target_provider",
-            "FI_POLICY_API_KEY": "policy_endpoint",
-        },
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
         policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
         runner=fake_runner,
         sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
@@ -13651,11 +13404,7 @@ def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_t
 
     agent = envs["python3"]
     assert agent["OPENAI_BASE_URL"] == agent["OPENAI_API_BASE"] == relay.url
-    assert (
-        agent["OPENAI_API_KEY"]
-        == relay.environment()["OPENAI_API_KEY"]
-        != "customer-key"
-    )
+    assert agent["OPENAI_API_KEY"] == relay.environment()["OPENAI_API_KEY"] != "customer-key"
     assert "OPENAI_BASE_URL" not in envs["node"]
     assert all("sk-trainer-7d1" not in json.dumps(env) for env in envs.values())
 
@@ -13720,14 +13469,8 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
         work_directory=tmp_path,
         port_plan=plan,
         credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
-        secret_values={
-            "OPENAI_API_KEY": "customer-key",
-            "FI_POLICY_API_KEY": "sk-trainer-7d1",
-        },
-        secret_purposes={
-            "OPENAI_API_KEY": "target_provider",
-            "FI_POLICY_API_KEY": "policy_endpoint",
-        },
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
         policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
         runner=fake_runner,
         sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
@@ -13764,17 +13507,9 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
     tools_only_context = pr.SpawnContext(
         work_directory=tmp_path,
         port_plan=plan,
-        credentials=pr.generate_engine_credentials(
-            tools_only_manifest, token=lambda: "PW"
-        ),
-        secret_values={
-            "ANTHROPIC_API_KEY": "sk-ant-123",
-            "FI_POLICY_API_KEY": "sk-trainer-7d1",
-        },
-        secret_purposes={
-            "ANTHROPIC_API_KEY": "target_provider",
-            "FI_POLICY_API_KEY": "policy_endpoint",
-        },
+        credentials=pr.generate_engine_credentials(tools_only_manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
         policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
         runner=fake_runner,
         sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
@@ -13790,14 +13525,8 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
         work_directory=tmp_path,
         port_plan=plan,
         credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
-        secret_values={
-            "ANTHROPIC_API_KEY": "sk-ant-123",
-            "FI_POLICY_API_KEY": "sk-trainer-7d1",
-        },
-        secret_purposes={
-            "ANTHROPIC_API_KEY": "target_provider",
-            "FI_POLICY_API_KEY": "policy_endpoint",
-        },
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
         policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
         runner=fake_runner,
         sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
@@ -13913,10 +13642,8 @@ def test_spawn_source_process_rematerializes_generic_credential_file(
     process = _source_process(secret_purposes=["target_provider"])
     for _ in range(2):  # Reset rematerializes, including empty and binary files.
         result = pr._materialize_process_secret_files(
-            process,
-            injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
-            world_dir=world,
-            resolved_user=user,
+            process, injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
+            world_dir=world, resolved_user=user,
             chown=lambda path, uid, gid: owners.append((Path(path), uid, gid)),
         )
         copied = Path(result["TOKEN_FILE"])
@@ -13928,21 +13655,13 @@ def test_spawn_source_process_rematerializes_generic_credential_file(
         assert (copied.parent, 12345, 12346) in owners
 
 
-def test_generic_credential_materializer_does_not_read_arbitrary_paths(
-    tmp_path: Path,
-) -> None:
+def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path: Path) -> None:
     process = _source_process(secret_purposes=["target_provider"])
     values = {"TOKEN_FILE": "/run/futureagi/simulator-secrets.json"}
-    assert (
-        pr._materialize_process_secret_files(
-            process,
-            injected=values,
-            world_dir=tmp_path,
-            resolved_user=None,
-            chown=lambda *args: None,
-        )
-        == values
-    )
+    assert pr._materialize_process_secret_files(
+        process, injected=values, world_dir=tmp_path, resolved_user=None,
+        chown=lambda *args: None,
+    ) == values
 
 
 def test_provision_reset_and_close_expose_and_clear_private_agent_log_path(
@@ -14057,9 +13776,7 @@ def test_customer_subprocess_gets_customer_fi_secrets_and_never_controller_harne
     monkeypatch.setenv("FI_SECRET_KEY", "ambient-controller-fi-secret")
     monkeypatch.setenv("FI_BASE_URL", "https://ambient-controller.invalid")
 
-    without_customer = _spawn(
-        tmp_path / "no-customer-fi", _source_process(name="agent")
-    )
+    without_customer = _spawn(tmp_path / "no-customer-fi", _source_process(name="agent"))
     for name in (
         "HARNESS_OBSERVABILITY_API_KEY",
         "HARNESS_OBSERVABILITY_SECRET_KEY",
@@ -14140,9 +13857,7 @@ def test_build_cache_oserror_maps_to_infrastructure_build_cache_unavailable(
     )
 
 
-def test_depends_on_timeout_splits_exited_dependency_source_vs_slow_running_infrastructure() -> (
-    None
-):
+def test_depends_on_timeout_splits_exited_dependency_source_vs_slow_running_infrastructure() -> None:
     from fi.alk.harness.diagnostics import RepairOwner
     from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
 
@@ -14332,9 +14047,7 @@ def test_started_check_timeout_splits_exited_dependency_vs_slow_running() -> Non
             "tools-api",
             world_index=0,
             port_plan=plan,
-            spawned=pr.SpawnedWorldProcess(
-                "tools-api", FakeHandle("booting\n"), 15001, 0
-            ),
+            spawned=pr.SpawnedWorldProcess("tools-api", FakeHandle("booting\n"), 15001, 0),
             clock=lambda: ticks["t"],
             sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
         )

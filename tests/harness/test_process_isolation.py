@@ -49,12 +49,8 @@ def _hardlinks(tmp_path: Path, value: str = "1") -> Path:
 
 def test_the_granted_capabilities_turn_on_per_user_isolation(tmp_path, monkeypatch):
     cleared, umasks, enabled = [], [], []
-    monkeypatch.setattr(
-        privilege, "_clear_ambient_capabilities", lambda: cleared.append(1)
-    )
-    monkeypatch.setattr(
-        privilege.os, "umask", lambda mask: umasks.append(mask) or 0o022
-    )
+    monkeypatch.setattr(privilege, "_clear_ambient_capabilities", lambda: cleared.append(1))
+    monkeypatch.setattr(privilege.os, "umask", lambda mask: umasks.append(mask) or 0o022)
     monkeypatch.setattr(privilege.containment, "enable", enabled.append)
     subtree = privilege.containment.Containment(tmp_path / "cgroup")
 
@@ -76,22 +72,8 @@ def test_per_user_isolation_never_changes_the_harness_s_own_user(tmp_path, monke
     """Only the harness's children switch users. The harness keeps its own, so the files it writes privately (proofs
     under umask 077) stay readable to the sandbox user that packs and downloads them."""
     switched = []
-    for name in (
-        "setuid",
-        "seteuid",
-        "setreuid",
-        "setresuid",
-        "setgid",
-        "setegid",
-        "setregid",
-        "setresgid",
-    ):
-        monkeypatch.setattr(
-            privilege.os,
-            name,
-            lambda *args, name=name: switched.append(name),
-            raising=False,
-        )
+    for name in ("setuid", "seteuid", "setreuid", "setresuid", "setgid", "setegid", "setregid", "setresgid"):
+        monkeypatch.setattr(privilege.os, name, lambda *args, name=name: switched.append(name), raising=False)
     monkeypatch.setattr(privilege, "_clear_ambient_capabilities", lambda: None)
     monkeypatch.setattr(privilege.containment, "enable", lambda subtree: None)
     before = os.umask(0o022)
@@ -107,18 +89,12 @@ def test_per_user_isolation_never_changes_the_harness_s_own_user(tmp_path, monke
     assert mode is IsolationMode.PER_USER and switched == []
 
 
-def test_a_required_isolation_without_containment_refuses_to_start(
-    tmp_path, monkeypatch
-):
+def test_a_required_isolation_without_containment_refuses_to_start(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        privilege,
-        "_clear_ambient_capabilities",
-        lambda: pytest.fail("isolation went on"),
+        privilege, "_clear_ambient_capabilities", lambda: pytest.fail("isolation went on")
     )
 
-    with pytest.raises(
-        IsolationUnavailable, match="process_isolation_unavailable: .*cgroup"
-    ):
+    with pytest.raises(IsolationUnavailable, match="process_isolation_unavailable: .*cgroup"):
         privilege.establish_isolation(
             {privilege.ISOLATION_ENV: "required"},
             status_path=_status(tmp_path, _ALL),
@@ -132,13 +108,9 @@ def test_without_containment_or_a_request_it_runs_as_before_and_says_so(
 ):
     # A local Docker harness: the capabilities, but a read-only cgroupfs and no request.
     monkeypatch.setattr(
-        privilege,
-        "_clear_ambient_capabilities",
-        lambda: pytest.fail("isolation went on"),
+        privilege, "_clear_ambient_capabilities", lambda: pytest.fail("isolation went on")
     )
-    monkeypatch.setattr(
-        privilege.os, "umask", lambda mask: pytest.fail("umask changed")
-    )
+    monkeypatch.setattr(privilege.os, "umask", lambda mask: pytest.fail("umask changed"))
 
     mode = privilege.establish_isolation(
         {},
@@ -157,15 +129,11 @@ def test_a_required_isolation_where_a_user_can_hard_link_any_file_refuses_to_sta
 ):
     # The link-count checks before the harness acts on a user's file hold only with this on.
     monkeypatch.setattr(
-        privilege,
-        "_clear_ambient_capabilities",
-        lambda: pytest.fail("isolation went on"),
+        privilege, "_clear_ambient_capabilities", lambda: pytest.fail("isolation went on")
     )
     hardlinks = tmp_path / "absent" if value is None else _hardlinks(tmp_path, value)
 
-    with pytest.raises(
-        IsolationUnavailable, match="process_isolation_unavailable: .*hard-link"
-    ):
+    with pytest.raises(IsolationUnavailable, match="process_isolation_unavailable: .*hard-link"):
         privilege.establish_isolation(
             {privilege.ISOLATION_ENV: "required"},
             status_path=_status(tmp_path, _ALL),
@@ -178,9 +146,7 @@ def test_where_a_user_can_hard_link_any_file_it_runs_as_before_and_says_so(
     tmp_path, monkeypatch, caplog
 ):
     monkeypatch.setattr(
-        privilege,
-        "_clear_ambient_capabilities",
-        lambda: pytest.fail("isolation went on"),
+        privilege, "_clear_ambient_capabilities", lambda: pytest.fail("isolation went on")
     )
     subtree = privilege.containment.Containment(tmp_path / "cgroup")
 
@@ -203,9 +169,7 @@ def test_without_the_grant_every_process_stays_the_harness_s_own_user(
         privilege, "_clear_ambient_capabilities", lambda: pytest.fail("cleared")
     )
 
-    mode = privilege.establish_isolation(
-        {}, status_path=_status(tmp_path, capabilities)
-    )
+    mode = privilege.establish_isolation({}, status_path=_status(tmp_path, capabilities))
 
     assert mode is IsolationMode.FIXED_USER
 
@@ -267,9 +231,7 @@ def test_a_declared_user_runs_with_no_groups_and_the_usual_umask(per_user, monke
 
 def test_without_isolation_the_seam_passes_its_arguments_through(monkeypatch):
     seen = {}
-    monkeypatch.setattr(
-        pr.containment, "run", lambda args, **kwargs: seen.update(kwargs)
-    )
+    monkeypatch.setattr(pr.containment, "run", lambda args, **kwargs: seen.update(kwargs))
 
     pr.declared_user_run(["true"], user=os.getuid(), group=os.getgid())
 
@@ -383,21 +345,13 @@ def test_a_declared_user_can_pass_through_to_its_own_trees_but_not_list_them(tmp
         os.umask(previous)
 
     for relative in (
-        "",
-        "build",
-        "worlds",
-        "managed",
-        "provider",
-        "worlds/w0",
-        "worlds/w1",
+        "", "build", "worlds", "managed", "provider", "worlds/w0", "worlds/w1"
     ):
         mode = (tmp_path / "work" / relative).stat().st_mode & 0o777
         assert mode == 0o711, relative
 
 
-def test_a_digest_rebuild_opens_the_directories_it_just_recreated(
-    tmp_path, monkeypatch
-):
+def test_a_digest_rebuild_opens_the_directories_it_just_recreated(tmp_path, monkeypatch):
     work = tmp_path / "work"
     provider = object.__new__(pr.ProcessRuntimeProvider)
     provider._manifest = object()
@@ -417,9 +371,7 @@ def test_a_digest_rebuild_opens_the_directories_it_just_recreated(
 
     monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
     monkeypatch.setattr(pr, "_open_seed_files_for_declared_users", lambda *a: None)
-    monkeypatch.setattr(
-        provider, "_teardown_processes_and_directories", teardown, raising=False
-    )
+    monkeypatch.setattr(provider, "_teardown_processes_and_directories", teardown, raising=False)
     monkeypatch.setattr(provider, "_verify_secret_refs_resolved", stop, raising=False)
 
     previous = os.umask(0o077)
@@ -427,12 +379,7 @@ def test_a_digest_rebuild_opens_the_directories_it_just_recreated(
         pr._open_for_declared_users(work, worlds=2)
         with pytest.raises(Stop):
             provider._provision_sync(
-                SimpleNamespace(
-                    digest="new",
-                    seed=None,
-                    processes=[],
-                    runtime=SimpleNamespace(kind=None),
-                ),
+                SimpleNamespace(digest="new", seed=None, processes=[], runtime=SimpleNamespace(kind=None)),
                 source=tmp_path,
                 bundle_dir=tmp_path,
                 work_directory=work,
@@ -442,14 +389,7 @@ def test_a_digest_rebuild_opens_the_directories_it_just_recreated(
     finally:
         os.umask(previous)
 
-    for relative in (
-        "build",
-        "worlds",
-        "managed",
-        "provider",
-        "worlds/w0",
-        "worlds/w1",
-    ):
+    for relative in ("build", "worlds", "managed", "provider", "worlds/w0", "worlds/w1"):
         assert (work / relative).stat().st_mode & 0o777 == 0o711, relative
 
 
@@ -506,10 +446,7 @@ def test_per_user_provisioning_opens_the_seed_files_before_anything_runs(
 
     monkeypatch.setattr(pr, "_open_seed_files_for_declared_users", record)
     bundle = SimpleNamespace(
-        digest="sha256:" + "0" * 64,
-        seed=None,
-        processes=[],
-        runtime=SimpleNamespace(kind=None),
+        digest="sha256:" + "0" * 64, seed=None, processes=[], runtime=SimpleNamespace(kind=None)
     )
     provider = object.__new__(pr.ProcessRuntimeProvider)
 
@@ -644,9 +581,7 @@ print(json.dumps({
     sys.platform != "linux" or os.geteuid() == 0,
     reason="needs Linux and the harness's own user holding the six capabilities",
 )
-def test_a_workspace_bundle_runs_setup_ready_and_check_under_per_user_isolation(
-    tmp_path,
-):
+def test_a_workspace_bundle_runs_setup_ready_and_check_under_per_user_isolation(tmp_path):
     import json
     import subprocess
 
@@ -680,10 +615,7 @@ def test_every_declared_process_user_exists_in_the_images_and_the_template_check
     for image in ("Dockerfile.hosted", "Dockerfile.sandbox"):
         dockerfile = (root / image).read_text()
         for user, uid in uids.items():
-            assert (
-                f"useradd --uid {uid} --gid {uid} --create-home --shell /usr/sbin/nologin {user}"
-                in dockerfile
-            )
+            assert f"useradd --uid {uid} --gid {uid} --create-home --shell /usr/sbin/nologin {user}" in dockerfile
     for user, uid in uids.items():
         assert f'test "$(id -u {user})" = {uid}' in template
 
@@ -700,10 +632,7 @@ def test_the_agent_s_user_can_write_nothing_in_the_harness_s_own_source(tmp_path
     (source / "evals").mkdir()
     # As unpacked by the user that runs it: every part writable, the grader among it.
     found = writable_harness_source([source])
-    assert (
-        str(source / "alk" / "harness" / "checks.py") in found
-        and str(source / "evals") in found
-    )
+    assert str(source / "alk" / "harness" / "checks.py") in found and str(source / "evals") in found
 
     for path in [*source.rglob("*"), source]:
         path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
@@ -718,10 +647,7 @@ def test_the_template_refuses_a_harness_source_its_user_can_write():
     root = Path(__file__).resolve().parents[2]
     template = (root / "scripts" / "e2b-template.py").read_text()
     assert '"harness-source-read-only"' in template
-    assert (
-        "writable_harness_source" in template
-        and "sys.exit(1 if found else 0)" in template
-    )
+    assert "writable_harness_source" in template and "sys.exit(1 if found else 0)" in template
 
 
 def test_a_proposer_s_candidate_in_the_certify_sandbox_gets_no_author_credential_and_no_verifier_evidence(
@@ -735,17 +661,10 @@ def test_a_proposer_s_candidate_in_the_certify_sandbox_gets_no_author_credential
     from fi.alk.harness.proofs import PROOFS, record_proof
     from fi.alk.harness.prove import Proof
 
-    names = sorted(
-        hosted_authoring_entrypoint._PASSTHROUGH
-        | hosted_authoring_entrypoint._OBSERVABILITY_PASSTHROUGH
-    )
+    names = sorted(hosted_authoring_entrypoint._PASSTHROUGH | hosted_authoring_entrypoint._OBSERVABILITY_PASSTHROUGH)
     monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
-    hosted_authoring_entrypoint._configure_generation_environment(
-        {name: f"author-{name}" for name in names}
-    )
-    hosted_authoring_entrypoint._configure_observability_environment(
-        {name: f"author-{name}" for name in names}
-    )
+    hosted_authoring_entrypoint._configure_generation_environment({name: f"author-{name}" for name in names})
+    hosted_authoring_entrypoint._configure_observability_environment({name: f"author-{name}" for name in names})
     candidate = pr._allowlisted_ambient_env(dict(os.environ))
     assert not [name for name in candidate if candidate[name].startswith("author-")]
 
@@ -753,9 +672,7 @@ def test_a_proposer_s_candidate_in_the_certify_sandbox_gets_no_author_credential
     before = os.umask(0o077)  # what establish_isolation sets under per-user isolation
     try:
         record_proof(tmp_path, "refund", Proof())
-        live_proof.write_live(
-            tmp_path, {"refund": {"with_solution": [], "controls": []}}
-        )
+        live_proof.write_live(tmp_path, {"refund": {"with_solution": [], "controls": []}})
         prove_suite._write(tmp_path / "scenario-proofs.json", {})
     finally:
         os.umask(before)
@@ -798,11 +715,7 @@ def test_agent_user_cannot_read_suite(per_user):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("secret", encoding="utf-8")
 
-        control = (
-            pwd.getpwnam("svc-control")
-            if _user_exists("svc-control")
-            else pwd.getpwuid(os.getuid())
-        )
+        control = pwd.getpwnam("svc-control") if _user_exists("svc-control") else pwd.getpwuid(os.getuid())
         for root_dir, _dirnames, filenames in os.walk(bundle):
             os.chown(root_dir, control.pw_uid, control.pw_gid)
             os.chmod(root_dir, 0o700)
@@ -863,9 +776,7 @@ def test_agent_user_cannot_read_suite(per_user):
 
 def test_as_declared_user_sets_no_new_privs_only_for_svc_agent(per_user, monkeypatch):
     called = []
-    monkeypatch.setattr(
-        privilege, "set_no_new_privs", lambda: called.append("no_new_privs")
-    )
+    monkeypatch.setattr(privilege, "set_no_new_privs", lambda: called.append("no_new_privs"))
     agent_result = pr._as_declared_user(
         {"user": 2001, "group": 2001, "preexec_fn": lambda: called.append("existing")}
     )
@@ -877,11 +788,7 @@ def test_as_declared_user_sets_no_new_privs_only_for_svc_agent(per_user, monkeyp
     assert "preexec_fn" not in tools_result
 
     tools_with_preexec = pr._as_declared_user(
-        {
-            "user": 2002,
-            "group": 2002,
-            "preexec_fn": lambda: called.append("tools_existing"),
-        }
+        {"user": 2002, "group": 2002, "preexec_fn": lambda: called.append("tools_existing")}
     )
     tools_with_preexec["preexec_fn"]()
     assert called == ["tools_existing"]
@@ -899,9 +806,7 @@ def test_desktop_and_browser_launchers_set_no_new_privs(monkeypatch):
     assert session._run_as_agent_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
 
 
-def test_a_sandbox_that_cannot_isolate_clears_ambient_capabilities_before_serving(
-    monkeypatch,
-):
+def test_a_sandbox_that_cannot_isolate_clears_ambient_capabilities_before_serving(monkeypatch):
     import uvicorn
 
     from fi.alk.harness import privilege, sandbox_server
@@ -912,9 +817,7 @@ def test_a_sandbox_that_cannot_isolate_clears_ambient_capabilities_before_servin
         raise IsolationUnavailable("process_isolation_unavailable: no capabilities")
 
     monkeypatch.setattr(privilege, "establish_isolation", unavailable)
-    monkeypatch.setattr(
-        privilege, "drop_ambient_capabilities", lambda: order.append("drop") or True
-    )
+    monkeypatch.setattr(privilege, "drop_ambient_capabilities", lambda: order.append("drop") or True)
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: order.append("serve"))
     monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
     monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
@@ -936,9 +839,7 @@ def test_dropping_ambient_capabilities_never_raises(monkeypatch):
 
 
 _REQUIRES_ISOLATION_CONTAINER = pytest.mark.skipif(
-    os.geteuid() != 0
-    or not _user_exists("svc-agent")
-    or not _user_exists("svc-control"),
+    os.geteuid() != 0 or not _user_exists("svc-agent") or not _user_exists("svc-control"),
     reason="requires root and svc-control/svc-agent users (hosted isolation container)",
 )
 
@@ -974,20 +875,13 @@ def test_agent_user_cannot_read_svc_control_environ(per_user):
 
     control = pwd.getpwnam("svc-control")
     control_proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)",
-        ],
+        [sys.executable, "-c", "import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         user=control.pw_uid,
         group=control.pw_gid,
-        env={
-            "PATH": os.environ.get("PATH", "/usr/bin"),
-            "ALK_CONTROL_SECRET": "control-only-secret",
-        },
+        env={"PATH": os.environ.get("PATH", "/usr/bin"), "ALK_CONTROL_SECRET": "control-only-secret"},
     )
     try:
         assert control_proc.stdout is not None
@@ -1059,10 +953,7 @@ def test_real_staging_layout_ownership_and_permissions(per_user):
         os.chmod(source_dir, 0o755)
         os.chmod(agent_py, 0o644)
         os.chmod(bundle_dir, 0o755)
-        hosted_entrypoint.close_actor_files(
-            bundle_dir,
-            chown=lambda p, u, g: os.chown(p, control.pw_uid, control.pw_gid),
-        )
+        hosted_entrypoint.close_actor_files(bundle_dir, chown=lambda p, u, g: os.chown(p, control.pw_uid, control.pw_gid))
         releases._restrict_tree_permissions(bundle_dir / "suite")
         releases._restrict_tree_permissions(verifier_dir)
         _chown_tree(run_dir, control.pw_uid, control.pw_gid)
@@ -1085,15 +976,8 @@ def test_real_staging_layout_ownership_and_permissions(per_user):
             "        out[path] = 'PermissionError'\n"
             "print(json.dumps(out))\n"
         )
-        blocked_paths = [
-            str(actors),
-            str(actor_rules),
-            str(check_file),
-            str(verifier_file),
-        ]
-        results = _run_as_svc_agent(
-            probe, str(work_root), str(agent_py), str(checks_dir), *blocked_paths
-        )
+        blocked_paths = [str(actors), str(actor_rules), str(check_file), str(verifier_file)]
+        results = _run_as_svc_agent(probe, str(work_root), str(agent_py), str(checks_dir), *blocked_paths)
         assert results["agent_py"] == "print('agent')"
         assert results[str(work_root / "probe.txt")] == "PermissionError"
         assert results[str(checks_dir / "tamper.py")] == "PermissionError"
@@ -1159,22 +1043,15 @@ def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
             "-m",
             "fi.alk.harness.sandbox_server",
         ]
-        server = subprocess.Popen(
-            cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
+        server = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         base_url = f"http://127.0.0.1:{port}"
-        auth_headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        }
+        auth_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
         health = None
         for _ in range(50):
             if server.poll() is not None:
                 out, err = server.communicate(timeout=2)
-                pytest.fail(
-                    f"sandbox_server exited early ({server.returncode}):\n{out}\n{err}"
-                )
+                pytest.fail(f"sandbox_server exited early ({server.returncode}):\n{out}\n{err}")
             try:
                 with urllib.request.urlopen(f"{base_url}/health", timeout=1) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
@@ -1186,9 +1063,7 @@ def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
 
         serve_req = urllib.request.Request(
             f"{base_url}/rl/serve",
-            data=json.dumps(
-                {"environment": "retail", "bundle_root": str(staged), "roster": roster}
-            ).encode("utf-8"),
+            data=json.dumps({"environment": "retail", "bundle_root": str(staged), "roster": roster}).encode("utf-8"),
             headers=auth_headers,
             method="POST",
         )
@@ -1198,10 +1073,7 @@ def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
         assert served["environment"] == "retail"
         assert served["tasks"] > 0
 
-        list_req = urllib.request.Request(
-            f"{base_url}/list_environments",
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        list_req = urllib.request.Request(f"{base_url}/list_environments", headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(list_req, timeout=5) as resp:
             envs = json.loads(resp.read().decode("utf-8"))
         assert "retail" in envs
@@ -1323,9 +1195,7 @@ def test_world_copy_refuses_build_entries_swapped_for_links(
 
     monkeypatch.setattr(os, "scandir", scandir)
     monkeypatch.setattr(os, "listdir", listdir)
-    process = _source_process().model_copy(
-        update={"workspaces": {"project": "workspace"}}
-    )
+    process = _source_process().model_copy(update={"workspaces": {"project": "workspace"}})
     calls: list[object] = []
 
     def runner(argv, *, cwd, env, log_path, user=None, group=None):
@@ -1355,9 +1225,7 @@ def test_world_copy_refuses_build_entries_swapped_for_links(
             assert b"CANARY" not in path.read_bytes()
 
 
-def test_world_copy_keeps_existing_links_and_skips_generated_folders(
-    tmp_path: Path,
-) -> None:
+def test_world_copy_keeps_existing_links_and_skips_generated_folders(tmp_path: Path) -> None:
     from fi.alk.harness import user_files
 
     build = tmp_path / "build"
@@ -1369,9 +1237,7 @@ def test_world_copy_keeps_existing_links_and_skips_generated_folders(
     (build / "link").symlink_to("pkg/mod.py")
     runtime = tmp_path / "runtime"
 
-    user_files.copy_tree(
-        build, runtime, ignore=pr._IGNORED_GENERATED_SOURCE_DIRECTORIES
-    )
+    user_files.copy_tree(build, runtime, ignore=pr._IGNORED_GENERATED_SOURCE_DIRECTORIES)
 
     assert (runtime / "pkg" / "mod.py").read_text() == "print(1)"
     assert (runtime / "pkg" / "mod.py").stat().st_mode & 0o777 == 0o755

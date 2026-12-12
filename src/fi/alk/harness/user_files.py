@@ -313,9 +313,7 @@ def read_appended_text(
     return data.decode("utf-8", errors="replace")
 
 
-def read_text(
-    path: Path, *, beneath: Path | None = None, limit: int | None = None
-) -> str:
+def read_text(path: Path, *, beneath: Path | None = None, limit: int | None = None) -> str:
     """The text of ``path``, which must be a regular file of its own, else ``OSError``.
 
     With ``beneath``, a folder the harness trusts, every folder between it and the file is opened
@@ -340,9 +338,7 @@ class Chown(Protocol):
     ) -> None: ...
 
 
-def chown_no_follow(
-    path: str | Path, uid: int, gid: int, *, dir_fd: int | None = None
-) -> None:
+def chown_no_follow(path: str | Path, uid: int, gid: int, *, dir_fd: int | None = None) -> None:
     """Re-own ``path``; a link is re-owned itself, never what it points at."""
     os.chown(path, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
 
@@ -368,9 +364,7 @@ def own_tree(
     owner, and an entry removed meanwhile is passed over. ``check`` sees every other entry
     first: False leaves it as it is, and it may raise.
     """
-    descriptor = os.open(
-        root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    )
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         chown(".", uid, gid, dir_fd=descriptor)
         for _, directories, files, current in os.fwalk(
