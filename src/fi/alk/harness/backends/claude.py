@@ -656,6 +656,18 @@ class ClaudeSession:
                 *list(getattr(received, "errors", None) or []),
                 *self._mirror_errors,
             ]
+            failed = bool(
+                getattr(received, "is_error", False)
+                or getattr(received, "api_error_status", None)
+                or errors
+                or received.subtype.startswith("error")
+            )
+            # The SDK may put the provider failure in result instead of errors.
+            # Successful result text is an answer, never an error.
+            if failed and not errors and getattr(received, "result", None):
+                errors.append(received.result)
+            if failed and not errors and received.subtype != "success":
+                errors.append(received.subtype)
             return [
                 StageDone(
                     outcome=received.subtype,
@@ -678,9 +690,7 @@ class ClaudeSession:
                         if self._reported_model
                         else set(model_usage or {})
                     ),
-                    is_error=bool(
-                        getattr(received, "is_error", False) or self._mirror_errors
-                    ),
+                    is_error=failed,
                     api_error_status=getattr(received, "api_error_status", None),
                     errors=errors,
                 )

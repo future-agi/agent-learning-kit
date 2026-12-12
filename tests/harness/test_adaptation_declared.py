@@ -700,6 +700,8 @@ def test_a_fixed_value_the_reference_also_passes_needs_no_agent_argument():
         agent_tools=[SCHEDULE],
         fixtures={"reason": "check-up"},
     )
+    # Existing fixture-backed compositions must still seal and remain editable.
+    check_tool_routed(binding, TOOLS)
     steps = [
         Step(
             tool="book_appointment",
