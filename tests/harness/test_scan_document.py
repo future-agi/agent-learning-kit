@@ -180,6 +180,14 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "required_env_names",
         "required_env_choices",
         "entry_options",
+        "tools",
+        "tool_names",
+        "prompt",
+        "run_mode",
+        "install_command",
+        "start_command",
+        "framework_version",
+        "secondary_frameworks",
     )
 
     none, _, _ = _finish([])
