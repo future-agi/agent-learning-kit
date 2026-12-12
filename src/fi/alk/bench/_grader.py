@@ -185,6 +185,17 @@ def run_command_graded(
     return _run_subprocess_graded(task, candidate_files, timeout_s=timeout_s)
 
 
+def _open_tree(root: Path) -> None:
+    """Make ``root`` and everything under it readable and writable by any uid."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    for path in [root, *root.rglob("*")]:
+        if path.is_symlink():
+            continue
+        mode = path.stat().st_mode & 0o777
+        path.chmod(mode | (0o777 if path.is_dir() else 0o666))
+
+
 def _candidate_cases(task: Mapping[str, Any]) -> tuple[str, list[str]] | None:
     """``(run_cmd, [stdin, ...])`` when the harness runs the candidate per case."""
 
@@ -344,12 +355,14 @@ def _run_docker_graded(
                 f"docker run failed: {_tail(started.stderr, 300)}", raw
             )
         try:
-            # dirs: /work candidate-writable, /grader root-only. chmod, not chown:
-            # without CAP_CHOWN root can change modes of its own files but not owners.
+            # dirs: /work candidate-writable, /grader root-only. docker cp keeps the
+            # host owner and root has no CAP_CHOWN/CAP_FOWNER here, so /work's modes
+            # are set on the host before the copy (its parent stays 0700 there).
+            _open_tree(work_host)
             setup = [
                 _docker("exec", name, "mkdir", "-p", "/work", "/grader"),
                 _docker("cp", f"{work_host}/.", f"{name}:/work"),
-                _docker("exec", name, "sh", "-c", "chmod -R a+rwX /work && chmod 700 /grader"),
+                _docker("exec", name, "chmod", "700", "/grader"),
             ]
             if cases:
                 # Tasks whose candidate runs per case must not fall back to root.
