@@ -3772,11 +3772,33 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     ):
         # A LangGraph.js graph has no Python callable: its own JS dev server serves it (`server_runtime`).
         return None
-    if not isinstance(graphs, dict) or len(graphs) != 1:
+    if not isinstance(graphs, dict) or not graphs:
         raise BundleAuthorError(
             "langgraph_graph_ambiguous: expected exactly one declared graph"
         )
-    declaration = next(iter(graphs.values()))
+    if len(graphs) == 1:
+        declaration = next(iter(graphs.values()))
+    else:
+        policy = active_input_policy()
+        chosen = policy.entrypoint_choice() if policy is not None else None
+        matched = (
+            next(
+                (
+                    val
+                    for val in graphs.values()
+                    if isinstance(val, str)
+                    and val.strip().removeprefix("./") == chosen
+                ),
+                None,
+            )
+            if chosen
+            else None
+        )
+        if matched is None:
+            raise BundleAuthorError(
+                "langgraph_graph_ambiguous: expected exactly one declared graph"
+            )
+        declaration = matched
     if not isinstance(declaration, str) or ":" not in declaration:
         raise BundleAuthorError("langgraph_graph_invalid: expected path:attribute")
     file_name, attribute = declaration.rsplit(":", 1)
@@ -4019,7 +4041,28 @@ def _discovered_python_component(
         )
     )
     if len(candidates) != 1:
-        raise BundleAuthorError("component_ambiguous: expected exactly one agent.py")
+        policy = active_input_policy()
+        chosen = policy.entrypoint_choice() if policy is not None else None
+        resolved_root = root.resolve()
+        matched = (
+            [
+                path
+                for path in candidates
+                if path.resolve().is_relative_to(resolved_root)
+                and (
+                    path.resolve().relative_to(resolved_root).as_posix() == chosen
+                    or path.relative_to(base).as_posix() == chosen
+                )
+            ]
+            if chosen and len(candidates) > 1
+            else []
+        )
+        if len(matched) == 1:
+            candidates = matched
+        else:
+            raise BundleAuthorError(
+                "component_ambiguous: expected exactly one agent.py"
+            )
     if search is not None:
         return _install_root_for(root, search, candidates[0])
     component = candidates[0].parent
@@ -5505,6 +5548,37 @@ def _shell_port_command(argv: list[str], port: str, env_key: str) -> str | None:
     return " ".join(rendered)
 
 
+def _wire_port_placeholder_command(process: SourceProcess) -> SourceProcess:
+    """Wire a ``{{PORT_<self>}}`` placeholder inside ``run_command`` through ``sh -c`` + ``$PORT``.
+
+    C1 §1 forbids literal ``{{PORT_<self>}}`` tokens in a verbatim-exec'd argv; wiring through
+    ``environment["PORT"]`` and ``sh -c`` satisfies ``_verify_fixed_port_consumable_wiring``.
+    """
+    port_token = f"{{{{PORT_{process.name}}}}}"
+    if not any(port_token in token for token in process.run_command):
+        return process
+    rendered: list[str] = []
+    for token in process.run_command:
+        if token == port_token:
+            rendered.append("$PORT")
+        elif port_token in token:
+            parts = token.split(port_token)
+            rendered.append(
+                "${PORT}".join(shlex.quote(part) if part else "" for part in parts)
+            )
+        else:
+            rendered.append(shlex.quote(token))
+    environment = dict(process.environment)
+    environment["PORT"] = port_token
+    updates: dict[str, Any] = {
+        "run_command": ["sh", "-c", " ".join(rendered)],
+        "environment": environment,
+    }
+    if process.fixed_port is not None:
+        updates["fixed_port_consumable"] = True
+    return process.model_copy(update=updates)
+
+
 def _consumable_source_process(
     process: SourceProcess, env_key: str, port_token: str
 ) -> SourceProcess:
@@ -6001,7 +6075,7 @@ def resolve_environment_plan(
 ) -> EnvironmentPlanV2:
     """Resolve packaging once.  Authoring and provisioning consume this same immutable plan. ``dependencies`` are the
     contract's own, read beside ``runtime_dependencies`` for a service the agent's tools call."""
-    input_policy = InputPolicy.from_job(job)
+    input_policy = active_input_policy() or InputPolicy.from_job(job)
     root = Path(source).resolve()
     if not root.is_dir():
         raise BundleAuthorError(f"source_unavailable: {root}")
@@ -7071,6 +7145,10 @@ def resolve_environment_plan(
             process = _consumable_source_process(
                 process, "PORT", f"{{{{PORT_{control_name}}}}}"
             )
+        from . import features
+
+        if features.enabled("observe_launch", job):
+            process = _wire_port_placeholder_command(process)
         if (
             port is not None
             and not process.fixed_port_consumable
@@ -8264,7 +8342,10 @@ def author_bundle_v2(
     include_scenarios: bool = True,
     reviewed_scenarios_only: bool = False,
 ) -> EnvironmentBundleV2:
-    with use_input_policy(InputPolicy.from_job(job)):
+    with use_input_policy(
+        active_input_policy()
+        or InputPolicy.from_job(job, authoring=Path(authoring).resolve())
+    ):
         return _author_bundle_v2_impl(
             source=source,
             job=job,
@@ -8369,7 +8450,9 @@ def _author_bundle_v2_impl(
         elif (
             contract_modality == "chat"
             and _discover_callback_entrypoint(
-                run_folder, input_policy=InputPolicy.from_job(job)
+                run_folder,
+                input_policy=active_input_policy()
+                or InputPolicy.from_job(job, authoring=authoring_root),
             )
             is not None
         ):
@@ -8446,7 +8529,9 @@ def _author_bundle_v2_impl(
             and contract_interface_kind == "callable"
             and runtime.get("command")
             and _discover_callback_entrypoint(
-                run_folder, input_policy=InputPolicy.from_job(job)
+                run_folder,
+                input_policy=active_input_policy()
+                or InputPolicy.from_job(job, authoring=authoring_root),
             )
             is None
         ):
@@ -8490,9 +8575,10 @@ def _author_bundle_v2_impl(
         data_store=contract_body.get("data_store"),
         environment_needs=contract_body.get("environment_needs"),
     )
-    from . import install_ladder
+    from . import install_ladder, observe
 
     plan = install_ladder.promote(plan, authoring_root)
+    plan = observe.promote(plan, authoring_root)
     node_control = _node_control(plan.processes, plan.control_service or "")
     trace_bindings = (
         _source_tool_trace_bindings(

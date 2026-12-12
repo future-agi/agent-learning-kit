@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .job import HarnessJob
 
-FEATURES: tuple[str, ...] = ("live_schema", "install_ladder")
+FEATURES: tuple[str, ...] = (
+    "live_schema",
+    "install_ladder",
+    "observe_launch",
+    "observe_request_shape",
+)
 
 
 def enabled(name: str, job: HarnessJob | None = None) -> bool:

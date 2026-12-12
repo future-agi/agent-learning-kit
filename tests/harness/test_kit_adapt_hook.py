@@ -2322,3 +2322,163 @@ def test_failed_repair_updating_cost_and_bookkeeping_files_still_runs_kit_adapt(
         RepairAction.CERTIFY,
     ]
     assert controller.history.results[0].outcome is RepairOutcome.FAILED
+
+
+def test_ask_decision_runs_adapters_before_writing_question_and_adopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ALK-6, ASK is in _KIT_TERMINAL: adapters run before input_requests.write_request."""
+    from fi.alk.harness import input_requests
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "main_cli.py").write_text("print('cli')\n", encoding="utf-8")
+    (source / "server.py").write_text("print('server')\n", encoding="utf-8")
+
+    reason = FailureReason(
+        code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+        owner=RepairOwner.SOURCE,
+        candidates=("main_cli.py", "server.py"),
+    )
+    events: list[str] = []
+
+    def fail_write_request(req: Any, **_kwargs: Any) -> None:
+        events.append(f"write_request:{req.question_id}")
+        pytest.fail("write_request must not be called when adapter resolves ASK")
+
+    monkeypatch.setattr(input_requests, "write_request", fail_write_request)
+    monkeypatch.setattr(kit_adapt, "isolation_mode", lambda: IsolationMode.PER_USER)
+    monkeypatch.delenv("ALK_FEATURES_FORCE_OFF", raising=False)
+    monkeypatch.setenv("ALK_FEATURE_OBSERVE_LAUNCH", "1")
+
+    async def fake_validate(job: Any, _src: Path, auth: Path) -> int:
+        choice = input_requests.InputPolicy.from_job(
+            job, authoring=auth
+        ).entrypoint_choice()
+        events.append(f"validate:{choice}")
+        if choice == "server.py":
+            return 1
+        raise RuntimeValidationError(
+            "environment",
+            "generated_runtime_entrypoint_ambiguous: multiple entrypoints",
+            diagnostics=(_diagnostic("unsupported_source_construct"),),
+            reason=reason,
+        )
+
+    async def fake_repair(*_args: Any) -> int:
+        pytest.fail("model repair must not run")
+
+    job = SimpleNamespace(
+        metadata={
+            "generic_harness_v1": True,
+            "input_requests": {"version": 1, "warm_seconds": 60},
+            "alk_features": {"observe_launch": True},
+        },
+        scenario_count=1,
+    )
+    controller = RepairController()
+    outcome = asyncio.run(
+        validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=fake_validate,
+            repair=fake_repair,
+            controller=controller,
+        )
+    )
+    assert outcome is not None
+    assert events == [
+        "validate:None",
+        "validate:main_cli.py",
+        "validate:server.py",
+        "validate:server.py",
+    ]
+    assert [d.action for d in controller.history.decisions] == [
+        RepairAction.ASK,
+        RepairAction.CERTIFY,
+    ]
+    # Adapted ASK released its reserved question slot so user's question budget is untouched.
+    assert controller.input_policy is not None
+    assert controller.input_policy.asked == set()
+
+
+def test_ask_decision_narrows_options_when_multiple_entrypoint_candidates_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When >=2 candidates pass in ObserveEntrypointAdapter, ALK-2 writes only narrowed options."""
+    from fi.alk.harness import input_requests
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    for name in ("cli.py", "api_a.py", "api_b.py"):
+        (source / name).write_text("print('ok')\n", encoding="utf-8")
+
+    reason = FailureReason(
+        code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+        owner=RepairOwner.SOURCE,
+        candidates=("cli.py", "api_a.py", "api_b.py"),
+    )
+    written_requests: list[input_requests.InputRequest] = []
+
+    def capture_write_request(req: input_requests.InputRequest, **_kwargs: Any) -> None:
+        written_requests.append(req)
+
+    async def fake_await_answer(
+        req: input_requests.InputRequest, **_kwargs: Any
+    ) -> input_requests.InputAnswer:
+        raise input_requests.AwaitingInput(req)
+
+    monkeypatch.setattr(input_requests, "write_request", capture_write_request)
+    monkeypatch.setattr(input_requests, "await_answer", fake_await_answer)
+    monkeypatch.setattr(kit_adapt, "isolation_mode", lambda: IsolationMode.PER_USER)
+    monkeypatch.delenv("ALK_FEATURES_FORCE_OFF", raising=False)
+    monkeypatch.setenv("ALK_FEATURE_OBSERVE_LAUNCH", "1")
+
+    async def fake_validate(job: Any, _src: Path, auth: Path) -> int:
+        choice = input_requests.InputPolicy.from_job(
+            job, authoring=auth
+        ).entrypoint_choice()
+        if choice in {"api_a.py", "api_b.py"}:
+            return 1
+        raise RuntimeValidationError(
+            "environment",
+            "generated_runtime_entrypoint_ambiguous: multiple entrypoints",
+            diagnostics=(_diagnostic("unsupported_source_construct"),),
+            reason=reason,
+        )
+
+    async def fake_repair(*_args: Any) -> int:
+        pytest.fail("model repair must not run")
+
+    job = SimpleNamespace(
+        metadata={
+            "generic_harness_v1": True,
+            "input_requests": {"version": 1, "warm_seconds": 60},
+            "alk_features": {"observe_launch": True},
+        },
+        scenario_count=1,
+    )
+    with pytest.raises(input_requests.AwaitingInput) as exc_info:
+        asyncio.run(
+            validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=fake_validate,
+                repair=fake_repair,
+                controller=RepairController(),
+            )
+        )
+
+    assert len(written_requests) == 1
+    assert written_requests[0].options == ("api_a.py", "api_b.py")
+    assert exc_info.value.request.options == ("api_a.py", "api_b.py")

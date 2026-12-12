@@ -4641,7 +4641,7 @@ async def validate_and_repair(
         controller.input_policy
         if controller is not None
         and getattr(controller, "input_policy", None) is not None
-        else input_requests.InputPolicy.from_job(job)
+        else input_requests.InputPolicy.from_job(job, authoring=authoring)
     )
     token = _SOURCE_MASKS.set({})
     try:
@@ -4868,7 +4868,7 @@ async def _validate_and_repair(
         policy = (
             input_policy
             if input_policy is not None
-            else InputPolicy.from_job(job)
+            else InputPolicy.from_job(job, authoring=authoring)
         )
         if controller is not None:
             repair_controller = controller
@@ -5089,6 +5089,7 @@ async def _validate_and_repair(
                             headroom=lambda: deadline_headroom(adapt_estimate),
                         )
                     )
+                    policy.reload_observed(authoring)
                     if adapted is not None:
                         remaining = deadline_headroom(adapt_estimate)
                         if remaining is not None and remaining <= 0:
@@ -5126,17 +5127,18 @@ async def _validate_and_repair(
                             continue
                 if decision.action is RepairAction.ASK:
                     assert decision.request is not None
+                    request = policy.narrow_request(decision.request)
                     started_wait = _wall_clock()
-                    input_requests.write_request(decision.request)
+                    input_requests.write_request(request)
                     answer = await input_requests.await_answer(
-                        decision.request,
+                        request,
                         warm_seconds=policy.warm_seconds,
                         sleeper=sleeper,
                     )
                     if deadline_at is not None:
                         deadline_at += max(0.0, _wall_clock() - started_wait)
                     input_requests.clear_request()
-                    policy.apply(answer, request=decision.request, authoring=authoring)
+                    policy.apply(answer, request=request, authoring=authoring)
                     repair_controller.record_result(
                         decision.sequence,
                         after_candidate_hash=candidate_hash,

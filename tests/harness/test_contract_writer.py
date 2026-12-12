@@ -2738,6 +2738,14 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "sessions.record_run writes the session's own record (session.json)",
     ),
+    ("fi.alk.harness.observe", "trial", "apply_runtime_plan_patch"): (
+        1,
+        "applies a kit-made observed RuntimePlanPatch through write_contract",
+    ),
+    ("fi.alk.harness.observe", "trial", "_restore_file"): (
+        1,
+        "atomically restores the pre-trial contract.json snapshot after a failed trial",
+    ),
 }
 
 
