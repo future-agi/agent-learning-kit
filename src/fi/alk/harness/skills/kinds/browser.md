@@ -65,8 +65,8 @@ category on compact suites):
 1. **`core_workflow` — Core Multi-Step Stateful Workflows**
    - Multi-step flows with real state transitions: authenticate (`logged_out` or `sso_redirect`),
      search/filter/paginate a non-trivial dataset, inspect a detail view, use browser navigation
-     (`go_back` / tab or route transitions) to compare two records, perform a multi-field mutation
-     or approval, and persist it cleanly.
+     (`browser_back` / tab or route transitions) to compare two records, perform a multi-field
+     mutation or approval, and persist it cleanly.
    - Reject 1-click tasks: require at least 3 distinct UI state transitions and a durable backend
      state change verified in `world.state()`.
 2. **`ui_resilience` — UI & Network Resilience**

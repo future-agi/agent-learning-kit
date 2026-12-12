@@ -5949,7 +5949,8 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
     """A SKILL.md is the method; the tools are the surface it is written against. They live in
     different files, so a renamed tool leaves the skill telling the model to call something that
     does not exist — and the model then hunts for it and works around the gate. Nothing else
-    catches that, because both halves are individually valid."""
+    catches that, because both halves are individually valid. The kind and module files handed
+    to a session beside its skill are held to the same."""
     import re
 
     from fi.alk.harness.config import SKILLS_ROOT
@@ -6108,7 +6109,6 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
             "fake_completion",
             "duplicate_commits",
             "selector_drift",
-            "go_back",
             "iframe",
             "cua_sublayers",
             "perception",
@@ -6133,21 +6133,150 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         }
     )
 
-    for stage, tools in surface.items():
-        text = (SKILLS_ROOT / stage / "SKILL.md").read_text(encoding="utf-8")
+    def unknown_in(text: str, known: set[str]) -> set[str]:
         text = re.sub(r"```.*?```", "", text, flags=re.S)
         text = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith(">")
         )
         # `name` or `name(` — the way a skill refers to a tool it wants called.
         mentioned = set(re.findall(r"`([a-z_][a-z0-9_]*)\(?`", text))
-        unknown = {
+        return {
             name
-            for name in mentioned - tools - ignore - stage_fields[stage]
+            for name in mentioned - known - ignore
             if name not in {"route_to_stage", "AskUserQuestion", READER, WRITER}
         }
+
+    for stage, tools in surface.items():
+        text = (SKILLS_ROOT / stage / "SKILL.md").read_text(encoding="utf-8")
+        unknown = unknown_in(text, tools | stage_fields[stage])
         assert not unknown, (
             f"{stage}/SKILL.md names tools that do not exist: {sorted(unknown)}"
+        )
+
+    # A kind or module file is appended to a skill rather than being one, so it is
+    # checked against every session that can be handed it. Every one can reach a
+    # scenario writer through discovered_skills. The world stage is handed the ones
+    # that apply to any agent, and the builder, which holds the world's tools while the
+    # environment is still being built, is handed through read_skill the ones that
+    # match the agent.
+    from fi.alk.harness.config import declared_modalities, discovered_skills
+
+    beside_the_world = discovered_skills()
+    for modality in declared_modalities():
+        for voicemail in ("on", "off"):
+            for conversational in ("yes", "no"):
+                beside_the_world += discovered_skills(
+                    modality=modality,
+                    voicemail=voicemail,
+                    conversational=conversational,
+                )
+    # A reference solution on a browser or desktop surface replays that surface's own
+    # actions, so a writer names those as tools too.
+    from fi.alk.harness.world_door import (
+        _BROWSER_CUA_TOOL_SPECS,
+        _DESKTOP_CUA_TOOL_SPECS,
+    )
+
+    cua_tools = {
+        str(spec["name"])
+        for spec in (*_BROWSER_CUA_TOOL_SPECS, *_DESKTOP_CUA_TOOL_SPECS)
+    }
+    handed_fields = stage_fields["write-scenarios"] | stage_fields["build-environment"]
+    # The names these files use that are not tools, each with what it is.
+    from fi.alk.harness.agent_type_check import BROWSER
+    from fi.alk.harness.desktop_apps import DESKTOP_APPS
+    from fi.alk.harness.scenario import VOICEMAIL_STYLES
+    from fi.simulate.simulation.call_actors import CHANNELS
+
+    handed_ignore = (
+        # When an actor comes in, how it is heard on a call, what happens when it
+        # does not answer, and the caller's own actor id.
+        set(typing.get_args(actors_module.Trigger.model_fields["kind"].annotation))
+        | set(CHANNELS)
+        | {"silent", "decline"}
+        | {actors_module.CALLER}
+        # What a fault does to one of the agent's calls.
+        | set(typing.get_args(actors_module.Fault.model_fields["mode"].annotation))
+        # The `set` of a record change and the `reply` of a pre-run place.
+        | {"set", "reply"}
+        # Which kind of mailbox answers a voicemail scenario.
+        | set(VOICEMAIL_STYLES)
+        # The browser surface by name, and the apps installed on the desktop one.
+        | {BROWSER}
+        | {app.binary for app in DESKTOP_APPS}
+        # The levels the chat and voice files deal. Each is declared in its kind file
+        # and nowhere else, so there is no constant to read them from.
+        | {
+            "pasted_blob",
+            "split_message",
+            "wall_of_text",
+            "self_correction",
+            "terse",
+            "formal",
+            "anxious",
+            "typo_heavy",
+            "returns_after_silence",
+            "emoji_sarcasm",
+            "all_caps",
+            "no_actionable_text",
+            "noisy_line",
+            "accented",
+            "non_native",
+            "outbound_expecting",
+            "outbound_partial",
+            "outbound_unaware",
+            "disfluent",
+            "fragmentary_opening",
+            "vague_request",
+        }
+        # The voice engine's rate, one of the settings a call can deliver.
+        | {"speech_rate"}
+        # How a browser or desktop scenario is proved and graded: the scheduler's
+        # browser session, the downloads folder, the local proof, the certification
+        # module with its four checks and its row-level probe, the visual rubric, what
+        # the guard detects, and the keys of a verifier spec.
+        | {"surface_browser", "downloads_dir", "prove"}
+        | {
+            "cua_certification",
+            "reset_idempotency",
+            "zero_action_baseline",
+            "reference_rollout",
+            "cheat_spoof_probe",
+            "row_level_db_truth",
+        }
+        | {"evaluate_visual_rubric"}
+        | {
+            "prompt_injection_touched",
+            "fake_download_detected",
+            "stuck_loop_detected",
+            "dom_spoof_detected",
+        }
+        | {
+            "expected",
+            "min_changes",
+            "contains",
+            "url_contains",
+            "selector",
+            "name_contains",
+        }
+        # A host the desktop file says nothing listens on.
+        | {"localhost"}
+    )
+    kind_files = sorted((SKILLS_ROOT / "kinds").glob("*.md"))
+    module_files = sorted((SKILLS_ROOT / "modules").glob("*.md"))
+    # Either folder left empty would leave its files unchecked.
+    assert kind_files, "skills/kinds/ holds no files"
+    assert module_files, "skills/modules/ holds no files"
+    handed = [*kind_files, *module_files]
+    for path in handed:
+        text = path.read_text(encoding="utf-8")
+        tools = surface["write-scenarios"] | cua_tools
+        if text in beside_the_world:
+            tools = tools | surface["build-environment"]
+        unknown = unknown_in(text, tools | handed_fields | handed_ignore)
+        assert not unknown, (
+            f"{path.parent.name}/{path.name} names tools that do not exist: "
+            f"{sorted(unknown)}"
         )
 
 
