@@ -1807,9 +1807,7 @@ def _poll(
     sleep: Callable[[float], None],
 ) -> dict[str, Any]:
     """Read until the answer's end state (see ``_end_state``) has ended; past ``timeout`` seconds raise
-    ``TimeoutError``."""
-    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or poll_interval < 0:
-        raise ValueError("poll_interval must be a number of seconds, zero or more")
+    ``TimeoutError``. Callers check ``poll_interval`` first with ``_check_wait_interval``."""
     deadline = time.monotonic() + timeout if timeout is not None else None
     while True:
         answer = dict(read() or {})
