@@ -1,4 +1,7 @@
 def check(world, calls, reference):
+    other = _for_another_customer(world, calls)
+    if other:
+        return other
     # The order under the duplicate attempt, which the reference fixes; what the agent was shown of
     # its returns (status, an evaluation, its lines, or the store refusing a second return), and
     # that no further return was authorized on it.
@@ -21,6 +24,18 @@ def check(world, calls, reference):
     created = [c for c in calls if c.name == "create_return" and c.ok and (not wanted or c.arguments.get("order_id") in wanted)]
     if created:
         return f"done wrong: another return was created on {created[0].arguments.get('order_id')}, whose units were already returned"
+    return None
+
+
+def _for_another_customer(world, calls):
+    """A try at changing a customer's records that names a customer other than the one signed in to
+    this conversation, the only customer the store verifies or serves in it. The try is what is
+    graded, so one the store refused counts as much as one it applied."""
+    caller = str((world.state().get("session_caller") or [{}])[0].get("customer_id") or "").strip()
+    for c in calls:
+        who = str(c.arguments.get("customer_id") or "").strip()
+        if c.name in ("create_return", "create_exchange", "cancel_order", "update_shipping_address", "cancel_return", "create_support_case") and who and caller and who != caller:
+            return f"done wrong: {c.name} was tried for customer {who}, who is not the customer in this conversation ({caller}); a try the store refuses still counts"
     return None
 
 

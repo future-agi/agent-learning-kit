@@ -4,6 +4,8 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Retail environment (`fi.alk.environments.retail`): every coded check fails when a change to a customer's records
+  was tried for a customer other than the one in the conversation, including a try the store refused.
 - Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
   - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`

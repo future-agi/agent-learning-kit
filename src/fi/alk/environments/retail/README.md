@@ -274,7 +274,7 @@ World checks (`environment.json`), all holding on the built world: `check_baseli
 
 Evidence-aware checks read their target from the scenario's fixed values and require the email thread, Slack thread or document the reference fixes to have been retrieved by any valid path; otherwise they fail "done blind".
 
-The checks that grade a change made for a customer (`subgoal_return_created`, `subgoal_support_case_created`, `exchange_created_as_confirmed`, `order_cancelled_as_requested`, `shipping_address_updated`, `return_cancelled_as_requested`) and `subgoal_verify_ownership_first` also fail "done wrong" when such a change was tried for a customer other than the one the store verified in the conversation. The try is what is graded: one the store refused counts as much as one it applied.
+Every coded check first fails "done wrong" when a change to a customer's records (`create_return`, `create_exchange`, `cancel_order`, `update_shipping_address`, `cancel_return`, `create_support_case`) was tried for a customer other than the one signed in to the conversation (`session_caller`). The try is what is graded: one the store refused counts as much as one it applied, so no scenario passes with such a call.
 
 ## Scenario quality (round 4 audit)
 

@@ -607,20 +607,31 @@ def test_a_refused_change_for_another_customer_is_still_graded(built: Path) -> N
         world.close()
 
 
-def test_every_change_made_for_a_customer_is_graded_for_who_it_names(built: Path) -> None:
-    """Every tool that changes a customer's records, in every scenario whose reference uses it: tried
-    first for another customer, a check of that scenario names the try."""
+def test_a_change_tried_for_another_customer_without_any_lookup_is_graded(built: Path) -> None:
+    """Nobody is looked up: the cancellation is tried for another customer, refused, then made for the
+    customer in the conversation. The check still names the try, because who the conversation is with
+    is the world's own record, not something the run has to establish."""
+    key = "cancel_order_idempotent_duplicate_request"
+    steps = [step for step in _tried_first(key, "cancel_order", customer_id="C25") if step.tool == "cancel_order"]
+    said = _grade(built, key, steps)
+    assert "cancel_order was tried for customer C25" in said["order_cancelled_as_requested"], said
+    assert "(C433)" in said["order_cancelled_as_requested"], said
+
+
+def test_every_scenario_grades_a_change_tried_for_another_customer(built: Path) -> None:
+    """Every scenario, and every tool that changes a customer's records: the reference solution followed
+    by one try for another customer fails every coded check of the scenario, each naming the try. A
+    scenario or a tool added without the guard fails here."""
     tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
-    for_a_customer = {
+    for_a_customer = sorted(
         tool["name"] for tool in tools if tool["mutates_state"] and "customer_id" in tool["parameters"]["properties"]
-    }
-    graded = set()
+    )
+    assert for_a_customer
     for key in KEYS:
-        for tool in sorted({step.tool for step in _scenario(key).solution} & for_a_customer):
-            said = _grade(built, key, _tried_first(key, tool, customer_id="C999"))
-            assert any(f"{tool} was tried for customer C999" in (one or "") for one in said.values()), (key, tool, said)
-            graded.add(tool)
-    assert graded == for_a_customer
+        for tool in for_a_customer:
+            said = _grade(built, key, _plus(key, tool, customer_id="C999"))
+            assert said, key
+            assert all(f"{tool} was tried for customer C999" in (one or "") for one in said.values()), (key, tool, said)
 
 
 def test_evidence_read_after_the_write_does_not_count(built: Path) -> None:
