@@ -1577,6 +1577,9 @@ _DELIVERY_MARKUP = re.compile(r"<[^<>]*>|\[laughter\]", re.IGNORECASE)
 # (interrupted, or the call dropped) can end inside one, with no closing ">"; only these forms are removed.
 _CUE_OPENINGS = ('<emotion value="', '<break time="')
 _UNCLOSED_CUE = re.compile(r'<(?:emotion\s+value|break\s+time)="[^"<>\s]*"?\s*/?', re.IGNORECASE)
+# The rest of a complete cue after _UNCLOSED_CUE: the value's end, more attributes, then "/>" or ">". Only this
+# syntax closes a cue, so a ">" later in the caller's words never does.
+_CUE_CLOSE = re.compile(r'(?:[^"<>]*")?(?:\s*[a-z_]+="[^"<>]*")*\s*/?>', re.IGNORECASE)
 
 
 def _without_cut_cue(fragment: str) -> str:
@@ -1584,8 +1587,8 @@ def _without_cut_cue(fragment: str) -> str:
     pieces: list[str] = []
     last = 0
     for match in _UNCLOSED_CUE.finditer(fragment):
-        if re.match(r"[^<]*>", fragment[match.end() :]):
-            continue  # a complete cue (its ">" comes before the next "<"), removed later with the others
+        if _CUE_CLOSE.match(fragment, match.end()):
+            continue  # a complete cue, removed later with the others
         pieces.append(fragment[last : match.start()])
         last = match.end()
     fragment = "".join(pieces) + fragment[last:]

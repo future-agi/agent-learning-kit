@@ -822,6 +822,8 @@ def test_report_messages_leave_the_caller_s_delivery_cues_unsaid() -> None:
         ('<emotion value="very angry"/> Fine.', "Fine."),
         ('<break time="1 s"/> ok', "ok"),
         ('<emotion value="calm" speed="slow"/> Fine.', "Fine."),
+        ('I\'m <emotion value="frust and my order is 1042, 5 > 3', "I'm and my order is 1042, 5 > 3"),
+        ('<emotion value="frust my order is 1042 -> next', "my order is 1042 -> next"),
         ("It costs x < 5 dollars.", "It costs x < 5 dollars."),
         ("if a<b then c", "if a<b then c"),
         ("so a<b", "so a<b"),
