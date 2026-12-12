@@ -718,24 +718,28 @@ def test_text_that_code_just_outside_the_lines_changes_stays_as_written(
 
 
 @pytest.mark.parametrize(
-    ("source", "text"),
+    ("source", "start", "end", "text"),
     [
         pytest.param(
             'P = ("Be brief. "\n     "Be kind.")\n',
+            1,
+            2,
             "Be brief. Be kind.",
             id="side-by-side",
         ),
         pytest.param(
-            'agent = Agent(model, instructions="Be brief.")\n',
+            'agent = Agent(\n    model,\n    instructions="Be brief.",\n)\n',
+            3,
+            3,
             "Be brief.",
             id="keyword",
         ),
     ],
 )
 def test_text_given_to_a_name_or_a_keyword_is_still_text(
-    tmp_path, source, text
+    tmp_path, source, start, end, text
 ) -> None:
-    assert copied(tmp_path, source, 1, source.count("\n"))[1] == [text]
+    assert copied(tmp_path, source, start, end)[1] == [text]
 
 
 @pytest.mark.parametrize(
