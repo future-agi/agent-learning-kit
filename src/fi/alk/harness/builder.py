@@ -984,7 +984,7 @@ def open_for_adapting(
         model=chosen_model(),
         ask=ask,
     )
-    return Stage(spec, name=BUILDER)
+    return Stage(spec, name=BUILDER, idle_retries=0)
 
 
 def open_for_composition(

@@ -4,6 +4,14 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
+  - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`
+    for user-built Bundle V2 runs with authored world handlers, and bound `world_mcp` endpoints during live proving.
+  - A stdio server the sandbox can't start (a Node launcher) is always swapped for the stand-in. A tool of it the
+    contract binds to a function of the agent's own code is served by that function, in the stand-in the agent
+    starts and behind the world's door; one the world has a handler for is served by `world-mcp`, which beside a
+    door has the door record its calls; a tool nothing serves is named in a warning at the seal.
 - RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
   `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
   - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,

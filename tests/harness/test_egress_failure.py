@@ -969,7 +969,10 @@ def test_hosted_authoring_entrypoint_writes_failure_file_and_cause_on_egress_blo
     )
 
     assert exit_code == 78
-    assert json.loads(cause_path.read_text(encoding="utf-8")) == {"cause": "egress_blocked"}
+    cause_payload = json.loads(cause_path.read_text(encoding="utf-8"))
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == "egress_blocked"
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
     written = json.loads((output / FAILURE_FILE).read_text(encoding="utf-8"))
     assert_platform_reads(written)
     assert written["code"] == EGRESS_BLOCKED

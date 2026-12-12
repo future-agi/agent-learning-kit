@@ -22,6 +22,7 @@ import math
 import os
 import re
 import stat
+import tempfile
 import threading
 import logging
 import textwrap
@@ -1169,16 +1170,17 @@ def cases_per_cell() -> int:
     return _count_setting("ALK_HARNESS_CASES_PER_CELL", 4, 1000)
 
 
-# Higher than any suite a build writes, so no round is dealt unasked by default.
-DEAL_ABOVE_DEFAULT = 100_000
+# Higher than any suite a build writes: a deployment that sets it deals no round.
+DEAL_ABOVE_OFF = 100_000
+# From ten cases left, the suite is dealt to parallel writers.
+DEAL_ABOVE_DEFAULT = 9
 
 
 def deal_above() -> int:
-    """How many cases must be left to write before a round of writers is dealt without being asked: below it one
-    session writes the suite, unless the builder deals one itself."""
-    # Off unless set: a deal's brief does not yet carry the records the agent's tools can read, so dealt writers invent ids.
+    """How many cases must be left to write before a round of writers is dealt: at or below it one writer or one
+    session writes the suite."""
     return _count_setting(
-        "ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_DEFAULT
+        "ALK_HARNESS_DEAL_ABOVE", DEAL_ABOVE_DEFAULT, DEAL_ABOVE_OFF
     )
 
 
@@ -1307,6 +1309,43 @@ def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) 
             ),
         ]
     )
+
+
+# What every writer of a round reads first, written once so that a brief is a few lines however many deals go out.
+WRITERS_FILE = "writers.md"
+
+
+def writer_brief(deal: str, where: Path) -> str:
+    """The whole of one writer's brief: the file every writer reads, and its deal."""
+    return f"Read {where} first, then write deal {deal}, passing deal={deal!r} on every submit_scenario."
+
+
+def round_file(destination: Path) -> Path:
+    """Where a build's round file is kept: beside the authoring tree, never inside it, so it is not sealed, hashed
+    or shipped with the environment."""
+    tree = Path(destination).resolve()
+    return tree.parent / f".{tree.name}-round" / WRITERS_FILE
+
+
+def write_round_file(destination: Path, shared: str, summary: str, briefs: Sequence[str]) -> Path:
+    """Write what the builder says every writer needs, the suite summary and each deal's cells to one file."""
+    where = round_file(destination)
+    try:
+        where.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Nowhere to write beside the tree: the machine's scratch space, so a round is still dealt.
+        where = Path(tempfile.mkdtemp(prefix="alk-round-")) / WRITERS_FILE
+    parts = [
+        "# For every writer of this round",
+        shared.strip(),
+        "## The suite so far\n\n" + summary,
+        "## The deals: write only yours\n\n" + "\n\n".join(briefs),
+    ]
+    # Rewritten while writers of the round may be reading it, so it is replaced whole, never half-written.
+    draft = where.with_suffix(".draft")
+    draft.write_text("\n\n".join(part for part in parts if part) + "\n", encoding="utf-8")
+    os.replace(draft, where)
+    return where
 
 
 # How many caller names a summary shows; submit_scenario refuses any repeat whether shown or not.
@@ -3759,6 +3798,34 @@ def _contract_surface_args(contract: AgentContract) -> dict[str, Any]:
     }
 
 
+def _proof_basis(scenario: Scenario, catalogue: Catalogue, goals: Sequence[str]) -> str:
+    """What a proof was made of: the case, the catalogue, and the sub-goals that set the case apart in its suite."""
+    return json.dumps(
+        [scenario.model_dump(mode="json"), catalogue.model_dump(mode="json"), list(goals)],
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _proves_on_its_own_copy(world_root: Path) -> bool:
+    """Whether a proof here runs on a private copy of the world (`restore` in memory), so two can run at once: a
+    SQLite world that is not provisioned into a service every proof would share."""
+    try:
+        return (
+            not (Path(world_root) / "environment.json").exists()
+            and str(read_manifest(Path(world_root)).get("store") or "sqlite") == "sqlite"
+        )
+    except Exception:  # noqa: BLE001 - a world that cannot be read is proved one at a time, as before
+        return False
+
+
+def _proofs_at_once() -> int:
+    """How many proofs run side by side: one a CPU and never more than 28, which leaves the shared worker pool
+    (CPUs + 4, at most 32) room for the keep that follows a proof, so the step holding the admission lock never
+    waits behind proofs."""
+    return max(1, min(os.cpu_count() or 1, 28))
+
+
 def accept_scenario(
     payload: dict[str, Any],
     *,
@@ -3785,8 +3852,14 @@ def accept_scenario(
     site_hosts: frozenset[str] = frozenset(),
     live_hosts: frozenset[str] = frozenset(),
     restoring_as_saved: bool = False,
+    proved: tuple[str, Any] | None = None,
+    prove_only: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
+
+    ``prove_only`` validates and proves, then returns ``{"proved": (basis, proof)}`` without keeping or writing
+    anything, so a caller can prove outside its lock. ``proved`` hands that pair back: the proof is used only while
+    its basis (`_proof_basis`) still reads the same, else the case is proved again here.
 
     ``renaming`` keeps a proved scenario under a new name without proving it again: what it tests
     is unchanged. ``used`` is every key the environment has given a scenario, so a new one never
@@ -3984,13 +4057,21 @@ def accept_scenario(
             if not (named_key and one.scenario_key == named_key)
             and one.name != scenario.name
         ] + [scenario]
-        proof = prove(
-            scenario,
-            catalogue,
-            world_root,
-            postgres_only=attached,
-            case_goals=distinctive_goals(scenario, suite),
+        goals = distinctive_goals(scenario, suite)
+        basis = _proof_basis(scenario, catalogue, goals)
+        proof = (
+            proved[1]
+            if proved is not None and proved[0] == basis
+            else prove(
+                scenario,
+                catalogue,
+                world_root,
+                postgres_only=attached,
+                case_goals=goals,
+            )
         )
+        if prove_only:
+            return {"proved": (basis, proof)}
         if single_call and not _a_read_that_declines(scenario, proof, world_root):
             return _err(
                 "Not kept. Fix these and submit again:\n  - "
@@ -4662,6 +4743,8 @@ def scenario_tools(
     deals: dict[str, dict[str, Any]] = {}
     # One submission is checked and kept at a time, so writers submitting side by side never both take the last place.
     admitting = asyncio.Lock()
+    # Proofs made ahead of the keep, outside `admitting`, wait here for their turn, never in the worker pool.
+    proving = asyncio.Semaphore(_proofs_at_once())
     accept_guard = StepGuard("scenario admission")
 
     def call_actor_share() -> float:
@@ -5518,6 +5601,38 @@ def scenario_tools(
                 return _refuse("Not kept. " + " ".join(unwritable))
             # The actors write their pre-run conversations now, once, so every trial replays the same thread.
             args = await written(dict(args), world_root)
+        ahead = None
+        if reviewed is None and _proves_on_its_own_copy(world_root):
+            # The proof is the slow part, so it runs outside `admitting`: the gates are read first so a case with no
+            # place is not proved, and read again below when the place is taken.
+            async with admitting:
+                early = await admit(
+                    args, _refuse, restoring_as_saved=restoring_as_saved, gates_only=True
+                )
+            if early:
+                return early
+            try:
+                async with proving:
+                    ahead = (
+                        await run_blocking_with_progress(
+                            accept_scenario,
+                            args,
+                            **_accepting(args, restoring_as_saved),
+                            kept=list(kept),
+                            persist=False,
+                            used=set(used),
+                            prove_only=True,
+                            max_duration_seconds=600.0,
+                            progress_factory=progress_factory,
+                            keepalive_message="proving scenario",
+                        )
+                    ).get("proved")
+            except TimeoutError:
+                # It kept nothing and wrote nothing, so the writer is told and nobody waits: it is never proved
+                # again under the lock.
+                raise
+            except Exception:  # noqa: BLE001 - proved under the lock below instead, as it always was
+                ahead = None
         async with admitting:
             if reviewed is not None:
                 try:
@@ -5532,7 +5647,9 @@ def scenario_tools(
                     )
                 except ReleaseError as exc:
                     return _refuse(str(exc))
-            return await admit(args, _refuse, restoring_as_saved=restoring_as_saved)
+            return await admit(
+                args, _refuse, restoring_as_saved=restoring_as_saved, proved=ahead
+            )
 
     def _round_out() -> list[str]:
         """The deals still being written: open, with cases left to write."""
@@ -5596,7 +5713,11 @@ def scenario_tools(
         if dealt is None:
             return f"There is no deal {deal!r}."
         if not dealt["open"]:
-            return f"Deal {deal} was closed when its round ended. Report what you wrote and stop."
+            return (
+                f"Deal {deal} was closed when its round ended. "
+                + (f"The deals out now are {', '.join(out)}. " if out else "")
+                + "Report what you wrote and stop."
+            )
         if held is not None and held.scenario_key not in dealt["owned"]:
             return f"{held.name} was not written under deal {deal}: a deal changes or removes only its own cases."
         if coverage is None:
@@ -5622,13 +5743,49 @@ def scenario_tools(
             + ("; ".join(free) or "none is left")
         )
 
+    def _accepting(args: dict[str, Any], restoring_as_saved: bool) -> dict[str, Any]:
+        """What `accept_scenario` is told about this agent and suite, the same for a proof made ahead and the keep."""
+        return dict(
+            world_root=world_root,
+            catalogue=catalogue,
+            simulator_prompt=simulator_prompt,
+            hard_constraints=contract.hard_constraints,
+            allow_empty_solution=tool_free_target or (
+                reviewed is not None
+                and SOURCE_FIXTURE in (args.get("fixture") or {})
+                and bool(args.get("sub_goals"))
+                and all(
+                    (goal := catalogue.named(name)) and goal.conversation_only()
+                    for name in args["sub_goals"]
+                )
+            ),
+            rename_on_collision=rename_on_collision,
+            vocabulary=target.get("keywords"),
+            spoken=_is_spoken(contract),
+            instructions="\n".join(
+                [contract.system_prompt_excerpt, *contract.hard_constraints]
+            ),
+            call_actor_list=load_call_actors(destination),
+            tools=set(contract.tool_names()),
+            attached=attached,
+            service_tools=_service_tools(contract),
+            read_tools=_read_tools(contract),
+            case_key=reviewed is not None,
+            restoring_as_saved=restoring_as_saved,
+            **_contract_surface_args(contract),
+        )
+
     async def admit(
         args: dict[str, Any],
         _refuse: Callable[..., dict[str, Any]],
         *,
         restoring_as_saved: bool = False,
+        proved: tuple[str, Any] | None = None,
+        gates_only: bool = False,
     ) -> dict[str, Any]:
-        """Everything after the slow preparation, checked and kept as one step while `admitting` is held."""
+        """Everything after the slow preparation, checked and kept as one step while `admitting` is held. With
+        `gates_only`, only the suite's gates: a refusal, or {} when the case has a place. `proved` is a proof made
+        ahead of this call, outside the lock."""
         # A submission carrying a kept scenario's key replaces that one, under its new name if renamed,
         # so the checks below never count it against itself.
         key = str(args.get("scenario_key") or "").strip()
@@ -5641,8 +5798,8 @@ def scenario_tools(
         held = next((one for one in kept if one.name == same), None)
         unrounded = (
             f"{cap() - len(kept)} cases are left to write, more than {max(cases_per_writer(), deal_above())}, so "
-            "this suite is written in deals: call suite_progress to deal the round, then either brief one "
-            "scenario_writer per deal in one message, or write a deal yourself by passing deal=<its name> on each "
+            "this suite is written in deals: call suite_progress to deal the round, then brief one "
+            "scenario_writer per deal in one message, each passing deal=<its name> on every "
             "submit_scenario. To write the whole suite in this session instead, call suite_progress with "
             "deal=false. A writer handed no deal reports this and stops."
             if held is None and not deal and needs_a_round()
@@ -5785,6 +5942,8 @@ def scenario_tools(
                     "for in output tokens. Submitting again under "
                     "an existing name is the only submission left to you, for fixing one of yours."
                 )
+        if gates_only:
+            return {}
         if said := await _attached_unproved(
             args, attached, catalogue, postgres_proof, progress_factory=progress_factory
         ):
@@ -5793,37 +5952,12 @@ def scenario_tools(
             result = await run_blocking_with_progress(
                 accept_scenario,
                 args,
-                world_root=world_root,
-                catalogue=catalogue,
+                **_accepting(args, restoring_as_saved),
                 kept=kept,
-                simulator_prompt=simulator_prompt,
-                hard_constraints=contract.hard_constraints,
-                allow_empty_solution=tool_free_target or (
-                    reviewed is not None
-                    and SOURCE_FIXTURE in (args.get("fixture") or {})
-                    and bool(args.get("sub_goals"))
-                    and all(
-                        (goal := catalogue.named(name)) and goal.conversation_only()
-                        for name in args["sub_goals"]
-                    )
-                ),
                 persist=can_save,
-                rename_on_collision=rename_on_collision,
-                vocabulary=target.get("keywords"),
-                spoken=_is_spoken(contract),
-                instructions="\n".join(
-                    [contract.system_prompt_excerpt, *contract.hard_constraints]
-                ),
-                call_actor_list=load_call_actors(destination),
-                tools=set(contract.tool_names()),
                 used=used,
-                attached=attached,
-                service_tools=_service_tools(contract),
+                proved=proved,
                 guard=accept_guard,
-                read_tools=_read_tools(contract),
-                case_key=reviewed is not None,
-                restoring_as_saved=restoring_as_saved,
-                **_contract_surface_args(contract),
                 max_duration_seconds=600.0,
                 progress_factory=progress_factory,
                 keepalive_message="proving scenario",
@@ -6563,10 +6697,14 @@ def scenario_tools(
         "the one expensive part of this reply."
         + (
             ""
-            if deal_above() >= DEAL_ABOVE_DEFAULT
+            if deal_above() >= DEAL_ABOVE_OFF
             else "\n\n"
             "`deal` divides what is still to write across writers: each deal is one writer's own cells of the "
-            f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Brief one "
+            f"plan, at most {cases_per_writer()} cases, and at most {MOST_WORKERS_AT_ONCE} deals a round. Pass "
+            "`writers` with the number of writers you choose for the round instead: everything left is dealt across "
+            f"that many (never more than {MOST_WORKERS_AT_ONCE}), whatever the size of the suite. Pass "
+            f"`for_writers` with what every writer needs: it is written once to {WRITERS_FILE} with the summary "
+            "and every deal, so each brief is one line naming that file and the deal. Brief one "
             "`scenario_writer` per deal, all in one message, each with its deal as given and the suite summary that "
             "comes with them, never the cases already written. A writer submits under its deal and is stopped when "
             "the deal is written; dealing again closes the round before it. While a round is out, a case is changed or "
@@ -6574,14 +6712,23 @@ def scenario_tools(
             "so you can change the suite yourself. When more is left to write than a large suite's threshold "
             f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
             "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
-            "Then either brief one scenario_writer per deal in one message, or write a deal yourself by passing "
-            "deal=<its name> on each submit_scenario. `deal: false` writes the suite without rounds from then on: no "
+            "Then brief one scenario_writer per deal in one message, each passing deal=<its name> on every "
+            "submit_scenario. `deal: false` writes the suite without rounds from then on: no "
             "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
-        schema({"names": bool, "deal": bool, "end_round": bool}, []),
+        schema({"names": bool, "deal": bool, "end_round": bool, "writers": int, "for_writers": str}, []),
     )
     async def suite_progress(args: dict[str, Any]) -> dict[str, Any]:
         design = {"axes": target.get("axes") or {}}
+        # How many writers the builder chose for this round; naming a number deals the round.
+        try:
+            chosen = max(0, int(args.get("writers") or 0))
+        except (TypeError, ValueError):
+            chosen = 0
+        if chosen:
+            args = {**args, "deal": True}
+        if str(args.get("for_writers") or "").strip():
+            target["for_writers"] = str(args["for_writers"]).strip()
         from .proofs import proof_counts
 
         counts = proof_counts(
@@ -6602,12 +6749,17 @@ def scenario_tools(
             lines.append(
                 capacity_line(int(target["supports"]), len(kept), asked_count()) + "."
             )
-        if args.get("deal") is True and cap() - len(kept) <= deal_above():
-            # Parallel writers are dealt only above the threshold; below it one session writes the suite.
+        if (
+            args.get("deal") is True
+            and cap() - len(kept) <= deal_above()
+            and (not chosen or deal_above() >= DEAL_ABOVE_OFF)
+        ):
+            # Without a number of writers, a round is dealt only above the threshold; a deployment can switch it off.
             return _err(
                 "\n".join(lines)
-                + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; write "
-                "the suite in this session."
+                + f"\n\nNot dealt: dealing is off for suites with {deal_above()} or fewer cases left to write; brief "
+                "one scenario_writer with all of them."
+                + ("" if deal_above() >= DEAL_ABOVE_OFF else " To deal them, pass `writers` with how many.")
             )
         if args.get("deal") is not None:
             # An explicit choice for the build: false writes it without rounds, true deals again.
@@ -6628,11 +6780,16 @@ def scenario_tools(
             for one in deals.values():
                 one["open"] = False
             axes = list(_dealt_axes(target["axes"]))
+            left = cap() - len(kept)
+            # The builder's number of writers, held only to the ceiling, shares out everything left; with none
+            # named, each writer takes the default share.
+            at_once = min(chosen, MOST_WORKERS_AT_ONCE) if chosen else MOST_WORKERS_AT_ONCE
             shares = deal_cells(
                 target["axes"],
                 kept,
-                cap() - len(kept),
-                writers_at_once=MOST_WORKERS_AT_ONCE,
+                left,
+                writers_at_once=at_once,
+                per_writer=-(-left // min(at_once, left)) if chosen and left > 0 else 0,
             )
             if not shares:
                 return _ok(
@@ -6645,13 +6802,41 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 briefs.append(deal_brief(name, share, axes))
+            summary = suite_summary(kept, target["axes"])
+            where = write_round_file(destination, str(target.get("for_writers") or ""), summary, briefs)
             return _ok(
                 "\n".join(lines)
-                + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message, each with its own "
-                "deal and this summary, and with what each cell means and the sub-goal that must fail there:\n\n"
-                + suite_summary(kept, target["axes"])
+                + f"\n\n{len(briefs)} deals. Brief one scenario_writer per deal in ONE message. {where} holds what "
+                "you passed as `for_writers`, this summary and every deal, so a brief is one line, for each deal "
+                f"its own: \"{writer_brief('<deal>', where)}\" Put what every writer needs (what each level means "
+                "and the sub-goal that must fail there, the records, what the first writer learned) in "
+                "`for_writers`, never in the briefs: a deal left out of that message has no writer until every "
+                "writer in it has returned:\n\n"
+                + summary
                 + "\n\n"
                 + "\n\n".join(briefs)
+            )
+        if out := _round_out():
+            # The round is still being written: say what each deal has left, so handing it out never rests on an
+            # earlier answer being remembered.
+            left = []
+            for name in out:
+                share = deals[name]["cells"] - Counter(deals[name]["owned"].values())
+                left.append(deal_brief(name, share, deals[name]["axes"]))
+            summary = suite_summary(kept, target["axes"])
+            where = write_round_file(destination, str(target.get("for_writers") or ""), summary, left)
+            lines.append(
+                f"\nA round is out and {len(out)} of its deals still have cases to write, a deal whose writer "
+                "stopped early (its turn limit, a refusal) among them. Brief one new scenario_writer for each deal "
+                "no writer is working on now, ALL of them in ONE message, whatever the last writer kept; leave "
+                f"their cases to them and write none under a deal yourself. {where} holds what you passed as "
+                "`for_writers` (pass it again to change it), this summary and what each deal has left, so a brief "
+                f"is one line, for each deal its own: \"{writer_brief('<deal>', where)}\" A deal left out of that "
+                "message has no writer until every writer in it has returned:\n\n"
+                + summary
+                + "\n\n"
+                + "\n\n".join(left)
+                + "\n"
             )
         report = coverage_report(kept, design)
         for axis, body in report.get("axes", {}).items():

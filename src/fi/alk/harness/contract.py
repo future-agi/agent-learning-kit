@@ -664,6 +664,15 @@ class DataStore(BaseModel):
     # rather than reading its files and rebuilding the structure itself, which would be a second
     # implementation of the one thing this path exists to stop reimplementing.
     schema_from: str = ""
+
+    @field_validator("schema_from", mode="before")
+    @classmethod
+    def _normalize_schema_from(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item).strip() for item in value if str(item or "").strip())
+        return str(value)
     loaded_by: str = ""
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
@@ -966,6 +975,11 @@ class RuntimeInterface(BaseModel):
         "header set to a trusted origin cited from source. Session cookies are preserved in an "
         "isolated cookie jar.",
     )
+    content_type: Literal["application/json", "application/x-www-form-urlencoded"] | None = Field(
+        default=None,
+        description="Optional HTTP request body content type for chat turns. Omitted defaults to "
+        "application/json; application/x-www-form-urlencoded encodes flat request fields as form data.",
+    )
     completed_tool_events: CompletedToolEvents | None = None
     completed_tools: CompletedToolRows | None = None
     local_auth: LocalHttpAuth | None = Field(
@@ -1172,7 +1186,7 @@ class RuntimeInterface(BaseModel):
                     )
             unknown = _runtime_template_names(self.path) - available
             unknown |= _runtime_template_names(self.headers_template) - (
-                available | set(self.setup_secrets)
+                available | set(self.setup_secrets) | {"base_url"}
             )
             if unknown:
                 raise ValueError(
@@ -1234,6 +1248,8 @@ class RuntimeInterface(BaseModel):
                 data.pop(field_name, None)
         if data.get("command_input") is None:
             data.pop("command_input", None)
+        if data.get("content_type") is None:
+            data.pop("content_type", None)
         return data
 
 
@@ -2305,11 +2321,16 @@ class AgentContract(BaseModel):
             )
         if self.data_store:
             store = self.data_store
+            schema_from_display = (
+                ", ".join(line.strip() for line in store.schema_from.splitlines() if line.strip())
+                if "\n" in store.schema_from
+                else store.schema_from
+            )
             parts.append(
                 "ITS DATA STORE:\n"
                 f"  kind: {store.kind or 'unspecified'}\n"
                 f"  connection comes from: {store.configured_by or 'unknown'}\n"
-                f"  schema from: {store.schema_from or 'unknown'}\n"
+                f"  schema from: {schema_from_display or 'unknown'}\n"
                 f"  its own loader: {store.loaded_by or 'none'}"
             )
         if self.runtime:

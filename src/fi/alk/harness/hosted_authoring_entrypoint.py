@@ -8,8 +8,10 @@ uses ``CLOUD_ML_REGION`` (default ``us-east5``).
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -17,6 +19,11 @@ from . import observability
 from .authoring_entrypoint import main as authoring_main
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .failure_file import write_failure_file
+from .failure_reasons import (
+    FailureReason,
+    build_failure_cause_payload,
+    reason_of,
+)
 from .privilege import IsolationUnavailable, establish_isolation
 from .secrets import mark_controller_process
 
@@ -24,8 +31,12 @@ _SECRETS_PATH = Path("/run/futureagi/secrets.json")
 _ADC_PATH = Path("/work/.authoring-credentials/google.json")
 _TARGET_SECRETS_PATH = Path("/run/futureagi/authoring-target-secrets.json")
 _SIMULATOR_SECRETS_PATH = Path("/run/futureagi/simulator-secrets.json")
-# The platform reads this after exit 78: {"cause": <FailureCause value or null>}, no other text.
+# The platform reads this after exit 78: C1 v2 schema with closed cause/reason codes only.
 _FAILURE_CAUSE_PATH = Path("/run/futureagi/failure-cause.json")
+_ALK_DIST_NAME = "agent-learning-kit"
+# Matches git SHAs from ALK_BUILD_ID (Dockerfile.hosted / scripts/e2b-template.py),
+# optionally suffixed with -dirty / -desktop, while rejecting the non-sha Dockerfile default.
+_KIT_SHA_RE = re.compile(r"^([0-9a-f]{7,40})(?:-(?:dirty|desktop))*$")
 _TARGET_CREDENTIAL_NAMES = {"RETELL_API_KEY", "VAPI_API_KEY"}
 _PASSTHROUGH = {
     "AGENTCC_API_KEY",
@@ -147,8 +158,23 @@ def _configure_observability_environment(gateway_values: dict[str, str]) -> None
             os.environ[name] = values[name]
 
 
-def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
-    """The ids authoring reports under. It is a separate process and is handed none of its own."""
+def _authoring_output_dir(forwarded: list[str]) -> Path | None:
+    """Locate the ``--output`` directory from forwarded authoring CLI arguments."""
+    for index, token in enumerate(forwarded):
+        if token == "--output" and index + 1 < len(forwarded):
+            return Path(forwarded[index + 1]).resolve()
+        if token.startswith("--output="):
+            value = token.partition("=")[2]
+            if value:
+                return Path(value).resolve()
+    return None
+
+
+def _authoring_job_context(
+    forwarded: list[str],
+) -> tuple[str, str, dict, str | None]:
+    """The ids authoring reports under, and the job's provider. It is a separate process and is
+    handed none of its own."""
     for candidate in forwarded:
         if candidate.startswith("-"):
             continue
@@ -156,35 +182,65 @@ def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
             body = json.loads(Path(candidate).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(body, dict) or "job_id" not in body:
+        if not isinstance(body, dict) or (
+            "job_id" not in body and not isinstance(body.get("agent"), dict)
+        ):
             continue
         telemetry = (body.get("metadata") or {}).get("telemetry") or {}
-        return str(body.get("job_id") or ""), str(body.get("run_id") or ""), telemetry
-    return "", "", {}
+        agent = body.get("agent") if isinstance(body.get("agent"), dict) else {}
+        connector = str(agent.get("connector") or "").strip().lower()
+        provider = {
+            "vapi": "vapi",
+            "retell": "retell",
+            "retell_chat": "retell",
+        }.get(connector)
+        return (
+            str(body.get("job_id") or ""),
+            str(body.get("run_id") or ""),
+            telemetry,
+            provider,
+        )
+    return "", "", {}, None
 
 
-def _authoring_output_dir(forwarded: list[str]) -> Path | None:
-    for index, token in enumerate(forwarded):
-        if token == "--output" and index + 1 < len(forwarded):
-            return Path(forwarded[index + 1])
-        if token.startswith("--output="):
-            value = token.partition("=")[2]
-            if value:
-                return Path(value)
+def _kit_version() -> str:
+    try:
+        return importlib.metadata.version(_ALK_DIST_NAME)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def _kit_sha() -> str | None:
+    raw = (os.environ.get("ALK_BUILD_ID") or "").strip().lower()
+    if raw:
+        match = _KIT_SHA_RE.fullmatch(raw)
+        if match:
+            return match.group(1)
     return None
 
 
-def _write_failure_cause(cause: str | None) -> None:
-    """Record the closed failure cause for the platform. The agent's processes have stopped by
-    now; removing the path first and creating it exclusively means nothing they left there,
-    a file or a symlink, survives as the answer. Never changes the exit code."""
+def _write_failure_cause(
+    cause: str | None,
+    reason: FailureReason | None = None,
+) -> None:
+    """Record the closed failure cause and typed reason (C1 v2) for the platform.
+
+    The agent's processes have stopped by now; removing the path first and creating it
+    exclusively with mode 0600 means nothing they left there, a file or a symlink, survives
+    as the answer. Never changes the exit code.
+    """
     try:
-        _FAILURE_CAUSE_PATH.unlink(missing_ok=True)
-        fd = os.open(
-            _FAILURE_CAUSE_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+        payload = build_failure_cause_payload(
+            cause,
+            reason,
+            kit_version=_kit_version(),
+            kit_sha=_kit_sha(),
         )
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"cause": cause}, handle)
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        _FAILURE_CAUSE_PATH.unlink(missing_ok=True)
+        fd = os.open(_FAILURE_CAUSE_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
     except OSError as exc:
         print(f"could not record the failure cause: {exc}", file=sys.stderr)
 
@@ -252,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         forwarded.extend(["--target-secrets", str(_TARGET_SECRETS_PATH)])
     if "--conversation-capabilities" in forwarded:
         os.environ["ALK_FOREGROUND_COORDINATOR"] = "1"
-    job_id, run_id, telemetry = _authoring_job_context(forwarded)
+    job_id, run_id, telemetry, default_provider = _authoring_job_context(forwarded)
     if job_id:
         # Spans carry tool output, and a tool can print a key.
         observability.begin(
@@ -263,29 +319,84 @@ def main(argv: list[str] | None = None) -> int:
         )
         observability.stage("authoring")
     try:
+        from . import input_requests
         from .authoring_runtime_validation import RuntimeValidationError
+        from .input_needed import (
+            EXIT_NEEDS_INPUT,
+            BuildInputRequest,
+            checkpoint_resume_point,
+            missing_inputs_from_exception,
+            write_input_needed,
+        )
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT
         from .outbound import redact_outbound_text
+
+        input_requests.clear_request()
+        output_dir = _authoring_output_dir(forwarded)
+
+        def park(input_request: BuildInputRequest | None) -> int | None:
+            if input_request is None or output_dir is None:
+                return None
+            write_input_needed(input_request, output_dir)
+            print(
+                "InputNeeded: " + redact_outbound_text(input_request.summary),
+                file=sys.stderr,
+                flush=True,
+            )
+            return EXIT_NEEDS_INPUT
 
         try:
             return authoring_main(forwarded, validate_runtime=True)
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
         except RuntimeValidationError as exc:
-            if exc.failure is not None:
-                output_dir = _authoring_output_dir(forwarded)
-                if output_dir is not None:
-                    try:
-                        write_failure_file(exc.failure, output_dir)
-                    except OSError as write_exc:
-                        print(
-                            f"could not record the failure file: {write_exc}",
-                            file=sys.stderr,
-                        )
+            if exc.failure is None:
+                parked = park(
+                    missing_inputs_from_exception(
+                        exc,
+                        failed_stage="validating_environment",
+                        resume_stage="validation",
+                        default_provider=default_provider,
+                    )
+                )
+                if parked is not None:
+                    return parked
+            elif output_dir is not None:
+                try:
+                    write_failure_file(exc.failure, output_dir)
+                except OSError as write_exc:
+                    print(
+                        f"could not record the failure file: {write_exc}",
+                        file=sys.stderr,
+                    )
             print(
                 "RuntimeValidationError: " + redact_outbound_text(str(exc)),
                 file=sys.stderr,
             )
-            _write_failure_cause(exc.cause.value if exc.cause else None)
+            _write_failure_cause(
+                exc.cause.value if exc.cause else None,
+                reason=reason_of(exc),
+            )
             # EX_CONFIG: deterministic generated-environment failure, not retryable infra.
             return 78
+        except Exception as exc:
+            resume_stage, failed_stage = (
+                checkpoint_resume_point(output_dir)
+                if output_dir is not None
+                else ("start", "reading_agent")
+            )
+            parked = park(
+                missing_inputs_from_exception(
+                    exc,
+                    failed_stage=failed_stage,
+                    resume_stage=resume_stage,
+                    default_provider=default_provider,
+                )
+            )
+            if parked is not None:
+                return parked
+            raise
     finally:
         observability.end()
         try:

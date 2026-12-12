@@ -313,10 +313,13 @@ class WorldTools:
         *,
         binding: Any = None,
         attached: AttachedServers | None = None,
+        traced: bool = True,
     ) -> None:
         self.handlers = handlers
         self.environment_tools = list(environment_tools)
         self.database_url = database_url
+        # False beside a world's door, which alone may write the call log there and records each call itself.
+        self.traced = traced
         self.binding = binding
         self.attached = attached
 
@@ -394,14 +397,15 @@ class WorldTools:
                         operation.keep_writes for operation in outcome.operations
                     ):
                         raise psycopg.Rollback(effect)
-                self._trace(
-                    connection,
-                    outcome,
-                    agent_tool,
-                    arguments,
-                    provider_call_id,
-                    tool_call_id,
-                )
+                if self.traced:
+                    self._trace(
+                        connection,
+                        outcome,
+                        agent_tool,
+                        arguments,
+                        provider_call_id,
+                        tool_call_id,
+                    )
                 if remembered:
                     connection.execute(
                         "INSERT INTO _alk_tool_responses "
@@ -541,6 +545,8 @@ class WorldTools:
         """Record a call whose transaction failed. Its rows failing too would leave a trace that
         reads as complete without it, so a durable mark (`TRACE_FAILURES_TABLE`) says the trace
         is not the whole record; the agent's answer never changes for it."""
+        if not self.traced:
+            return
         try:
             with psycopg.connect(self.database_url, autocommit=True) as connection:
                 self._trace(
