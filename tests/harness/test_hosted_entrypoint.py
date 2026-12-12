@@ -7152,3 +7152,129 @@ def test_run_job_marks_controller_process_so_ambient_fi_cannot_enable_observabil
         assert _run(harness) == he.EXIT_OK
 
     assert observed_states == [(True, False)]
+
+
+def test_job_json_without_protected_evidence_bytes_parses_with_zero() -> None:
+    payload = _job().model_dump(mode="json")
+    payload["artifacts"].pop("protected_evidence_bytes", None)
+    assert "protected_evidence_bytes" not in payload["artifacts"]
+
+    parsed_old = HarnessJob.model_validate_json(json.dumps(payload))
+    assert parsed_old.artifacts.protected_evidence_bytes == 0
+
+    payload_with_share = {
+        **payload,
+        "artifacts": {**payload["artifacts"], "protected_evidence_bytes": 1024},
+    }
+    parsed_new = HarnessJob.model_validate_json(json.dumps(payload_with_share))
+    assert parsed_new.artifacts.protected_evidence_bytes == 1024
+
+    payload_larger_than_budget = {
+        **payload,
+        "artifacts": {
+            **payload["artifacts"],
+            "max_artifact_bytes": 500,
+            "protected_evidence_bytes": 1000,
+        },
+    }
+    parsed_clamped = HarnessJob.model_validate_json(
+        json.dumps(payload_larger_than_budget)
+    )
+    assert parsed_clamped.artifacts.protected_evidence_bytes == 1000
+
+
+def test_recording_past_the_protected_share_is_refused_locally_and_result_log_still_upload() -> (
+    None
+):
+    async def scenario() -> None:
+        recording_payload = b"R" * 5_001
+        recording_digest = hashlib.sha256(recording_payload).hexdigest()
+
+        class BudgetRecordingCallRunner:
+            def __init__(self, adapter: he.OutboundAdapter) -> None:
+                self._adapter = adapter
+
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> CallOutcome:
+                del runtime
+                transcript_id = await self._adapter.upload_artifact(
+                    b"transcript-bytes",
+                    kind=ob.ArtifactKind.TRANSCRIPT,
+                    scenario_key=scenario.scenario_key,
+                )
+                recording_id = await self._adapter.upload_artifact(
+                    recording_payload,
+                    kind=ob.ArtifactKind.RECORDING_COMBINED,
+                    scenario_key=scenario.scenario_key,
+                )
+                now = _rfc3339(datetime.now(timezone.utc))
+                return CallOutcome(
+                    calls=(
+                        Call(
+                            name="tool",
+                            arguments={},
+                            result="ok",
+                            ok=True,
+                            error="",
+                            refused=False,
+                            at=0.0,
+                        ),
+                    ),
+                    turns=1,
+                    started_at=now,
+                    ended_at=now,
+                    duration_ms=10,
+                    transcript_artifact=transcript_id,
+                    recording_artifacts=(recording_id,) if recording_id else (),
+                )
+
+        scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+        # B=10_000, P=5_000 -> media cap is 5_000. The 5_001-byte recording fits inside B
+        # but exceeds B - P, so the guest refuses it locally while tier-0 evidence still uploads.
+        harness = _build_harness(
+            scenarios=scenarios,
+            instances=1,
+            artifacts=HarnessArtifactPolicy(
+                level=ArtifactLevel.TRACES_AND_RECORDINGS,
+                max_artifact_bytes=10_000,
+                protected_evidence_bytes=5_000,
+            ),
+        )
+        harness.deps.build_call_runner = lambda adapter, context: (
+            BudgetRecordingCallRunner(adapter)
+        )
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        assert code == he.EXIT_OK
+
+        receipt_body = harness.transport.receipts[("job-1", "s1")]
+        assert receipt_body["status"] == "passed"
+        assert receipt_body["call"]["transcript_artifact"] is not None
+        assert receipt_body["call"]["recording_artifacts"] == []
+
+        assert recording_digest not in harness.transport.artifacts
+        assert harness.transport.manifests
+        manifest = harness.transport.manifests[-1]
+        assert manifest["complete"] is True
+        kinds = {entry["kind"] for entry in manifest["entries"]}
+        assert "recording_combined" not in kinds
+        assert {"build", "result", "log", "transcript"} <= kinds
+        for entry in manifest["entries"]:
+            assert (
+                entry["artifact_id"].removeprefix("sha256:")
+                in harness.transport.artifacts
+            )
+
+        log_events = [
+            r for r in harness.transport.event_records if r.get("type") == "log"
+        ]
+        assert any(
+            r["payload"]["level"] == "error"
+            and "kind=recording_combined" in r["payload"]["message"]
+            and "budget exhausted" in r["payload"]["message"]
+            for r in log_events
+        )
+
+    asyncio.run(scenario())

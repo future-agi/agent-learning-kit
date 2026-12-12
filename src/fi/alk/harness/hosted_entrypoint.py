@@ -1384,11 +1384,15 @@ class OutboundAdapter:
         # after this adapter is built, so the provenance echo is wired through
         # the same post-parse hook pattern as `configure_artifacts`.
         self._certification_metadata: dict[str, Any] | None = None
+        # Per-attempt budget tracker (each attempt's guest starts at 0, matching the platform).
+        # `protected_evidence_bytes` comes from `job.artifacts` once job.json is parsed (see
+        # `configure_artifacts`), reserving a share of the attempt budget for tier-0 evidence.
         # `recording_headroom_bytes` stays 0 -- this adapter has no visibility into how many
         # scenarios are still to run (or how large their recordings will be) at construction time,
         # unlike the scheduler; sizing it here would be a guess dressed up as enforcement.
         self._budget_tracker = ob.ArtifactBudgetTracker(
-            self._artifacts_policy.max_artifact_bytes
+            self._artifacts_policy.max_artifact_bytes,
+            protected_evidence_bytes=self._artifacts_policy.protected_evidence_bytes,
         )
         # `would_admit` (check) and `record` (reserve) must run as one atomic step -- two
         # concurrent scenarios at W>1 racing the same remaining budget could otherwise both pass
@@ -1493,7 +1497,10 @@ class OutboundAdapter:
 
     def configure_artifacts(self, policy: HarnessArtifactPolicy) -> None:
         self._artifacts_policy = policy
-        self._budget_tracker = ob.ArtifactBudgetTracker(policy.max_artifact_bytes)
+        self._budget_tracker = ob.ArtifactBudgetTracker(
+            policy.max_artifact_bytes,
+            protected_evidence_bytes=policy.protected_evidence_bytes,
+        )
 
     def arm_flush_window(self) -> None:
         if self._flush_window_start is None:
