@@ -1,0 +1,5 @@
+CREATE TABLE accounts (
+    id SERIAL PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    active BOOLEAN NOT NULL DEFAULT TRUE
+);

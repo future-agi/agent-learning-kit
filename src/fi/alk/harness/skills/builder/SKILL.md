@@ -185,8 +185,8 @@ what the gates check. Then:
   scenario and submit it again to edit or rename it: it would come back as a new one, without its
   history.
 - **Add**: `aim_for` the new total first, then hand the new ones to `scenario_writer`
-  sub-agents, even when it is one scenario: brief them as plan-suite section 7 says (one writer below ten,
-  one writer per `suite_progress` deal from ten, all in one message). Write a new one in this session only
+  sub-agents, even when it is one scenario: brief them as plan-suite section 7 says (you choose how many writers,
+  one writer per `suite_progress` deal, all in one message). Write a new one in this session only
   where it has no `scenario_writer` to brief; if `submit_scenario` then asks for a deal, call `suite_progress`
   with `deal: false` first. When a writer returns with cases unwritten, hand those to a new writer at once.
   When the person asks for a level of an axis (no

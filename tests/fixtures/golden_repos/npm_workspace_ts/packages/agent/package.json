@@ -1,0 +1,7 @@
+{
+  "name": "@demo/agent",
+  "version": "1.0.0",
+  "dependencies": {
+    "@demo/shared": "1.0.0"
+  }
+}
