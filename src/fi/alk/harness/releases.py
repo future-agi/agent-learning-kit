@@ -3142,6 +3142,7 @@ def _code_agent_process(
     from .bundle_author_v2 import (
         ROUTE_START_FORMS,
         BundleAuthorError,
+        in_process_callables,
         in_process_door_bindings,
         resolve_environment_plan,
         route_start_refusal,
@@ -3230,7 +3231,10 @@ def _code_agent_process(
         bound = in_process_door_bindings(entrypoints, language)
         # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
         # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
-        stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
+        # The planner is told every tool the agent runs itself, a door-unbound one included.
+        stdio = _code_agent_stdio_plan(
+            source, control, agent_tools, in_process_callables(entrypoints, language), language
+        )
         if stdio is not None and stdio.unreadable:
             # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
             # would start them for real.

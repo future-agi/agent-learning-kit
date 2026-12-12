@@ -1913,3 +1913,35 @@ def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(mo
     assert getattr(mod.plain.run, "__alk_world_door__", False)
     assert mod.plain.run("q") == "plain:q"
     assert [body["name"] for path, body in sent if path == "/begin"] == ["plain_tool"]
+
+
+def test_tools_left_off_the_door_for_sharing_a_callable_are_not_planned_onto_a_stdio_server(tmp_path):
+    """Two tools one factory builds are left off the door, but they are still the agent's own. The stdio planner
+    must not also hand them to the agent's only `.mcp.json` server, or the agent sees each name twice and the
+    model API refuses its tool list ("Tool names must be unique")."""
+    from fi.alk.harness.bundle_author_v2 import in_process_door_bindings, unstartable_stdio_servers
+
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    (folder / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "some-slack-server"]}}}),
+        encoding="utf-8",
+    )
+    contract = {
+        "tools": [{"name": "describe_schema"}, {"name": "run_sql"}, {"name": "slack_post_message"}],
+        "tool_entrypoints": [
+            {"tool": "describe_schema", "mode": "construct", "module": "agent.graph", "callable": "invoke",
+             "factory": "from agent.graph import make_db_tools; return make_db_tools()[0]"},
+            {"tool": "run_sql", "mode": "construct", "module": "agent.graph", "callable": "invoke",
+             "factory": "from agent.graph import make_db_tools; return make_db_tools()[1]"},
+        ],
+        "dependencies": [{"engine": "mcp", "used_by": ["slack_post_message"]}],
+    }
+    assert in_process_door_bindings(contract["tool_entrypoints"]) == []
+
+    plan, servers, _bound = unstartable_stdio_servers(folder, ["python", "-m", "agent.server"], ".", contract, "python")
+
+    assert plan is not None
+    offered = {tool for mapped in servers.values() for tool in mapped.values()}
+    assert "slack_post_message" in offered
+    assert not offered & {"describe_schema", "run_sql"}
