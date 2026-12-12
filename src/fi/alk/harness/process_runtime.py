@@ -399,7 +399,12 @@ class PortPlan:
         ordinal = self.ordinals[process_name]
         if process_name in self.job_shared:
             return _JOB_SHARED_BASE + self.port_offset + ordinal
-        return _PER_WORLD_BASE + self.port_offset + _PER_WORLD_STRIDE * world_index + ordinal
+        return (
+            _PER_WORLD_BASE
+            + self.port_offset
+            + _PER_WORLD_STRIDE * world_index
+            + ordinal
+        )
 
 
 def _is_loopback_port_free(port: int) -> bool:
@@ -447,7 +452,10 @@ def _select_available_port_offset(
             else:
                 for world_idx in range(effective_instances):
                     ports_to_check.append(
-                        _PER_WORLD_BASE + offset + _PER_WORLD_STRIDE * world_idx + ordinal
+                        _PER_WORLD_BASE
+                        + offset
+                        + _PER_WORLD_STRIDE * world_idx
+                        + ordinal
                     )
         if all(_is_loopback_port_free(port) for port in ports_to_check):
             return offset
@@ -1524,7 +1532,9 @@ def _materialize_process_secret_files(
         if value != f"/run/futureagi/credential-{alias}":
             continue
         try:
-            fd = os.open(value, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(
+                value, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+            )
             with os.fdopen(fd, "rb") as source:
                 if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                     raise ValueError("credential source must be a regular file")
@@ -1534,8 +1544,11 @@ def _materialize_process_secret_files(
                 files[alias] = content
         except (OSError, ValueError) as exc:
             raise ProcessRuntimeError(
-                "spawn", "spawn_failed", "Credential file could not be materialized",
-                process=process.name, domain=FailureDomain.AGENT,
+                "spawn",
+                "spawn_failed",
+                "Credential file could not be materialized",
+                process=process.name,
+                domain=FailureDomain.AGENT,
             ) from exc
 
     raw = injected.get(_GOOGLE_ADC_JSON_ALIAS)
@@ -1591,7 +1604,11 @@ def _materialize_process_secret_files(
     result = dict(injected)
     result.pop(_GOOGLE_ADC_JSON_ALIAS, None)
     for alias, content in files.items():
-        filename = "google-application-credentials.json" if alias == _GOOGLE_ADC_PATH_ALIAS else alias
+        filename = (
+            "google-application-credentials.json"
+            if alias == _GOOGLE_ADC_PATH_ALIAS
+            else alias
+        )
         credential_path = secret_dir / filename
         credential_path.unlink(missing_ok=True)
         fd = os.open(
@@ -1910,7 +1927,10 @@ def _rewrite_stdio_servers(
             validation=validation and not world_url,
             passthrough=passthrough,
             local=local,
-            local_environment={STDIO_ROOT_ENV: str(target.parent), "ALK_WORLD_DOOR_URL": door_url},
+            local_environment={
+                STDIO_ROOT_ENV: str(target.parent),
+                "ALK_WORLD_DOOR_URL": door_url,
+            },
             local_interpreter=str(own_interpreter) if own_interpreter.is_file() else "",
         )
         if validation and not world_url:
@@ -2102,9 +2122,7 @@ def _classify_build_step_failure(
                 requires_python = raw_requires.strip()
         rel_dir = working_directory.strip().strip("/")
         rel_pyproject = (
-            "pyproject.toml"
-            if rel_dir in ("", ".")
-            else f"{rel_dir}/pyproject.toml"
+            "pyproject.toml" if rel_dir in ("", ".") else f"{rel_dir}/pyproject.toml"
         )
         line_no = find_pyproject_line(pyproject_path, "requires-python")
         if is_portable_relative_path(rel_pyproject) and line_no is not None:
@@ -3555,8 +3573,11 @@ def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
                 location=DiagnosticLocation(process=process.name),
             )
             raise ProcessRuntimeError(
-                "environment", "host_engine_binary_missing", message,
-                process=process.name, domain=FailureDomain.INFRASTRUCTURE,
+                "environment",
+                "host_engine_binary_missing",
+                message,
+                process=process.name,
+                domain=FailureDomain.INFRASTRUCTURE,
                 diagnostics=(diagnostic,),
             )
 
@@ -4095,13 +4116,17 @@ def spawn_source_process(
         if process.environment.get("ALK_CREWAI_TOOL_TRACE") == "1":
             user_files.place_file(
                 world_dir / "crewai_runtime_observer_bootstrap.py",
-                Path(__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes(),
+                Path(__file__)
+                .with_name("crewai_runtime_observer_bootstrap.py")
+                .read_bytes(),
                 0o444,
             )
         if process.environment.get("ALK_LANGGRAPH_POSTGRES_SETUP") == "1":
             user_files.place_file(
                 world_dir / "langgraph_postgres_bootstrap.py",
-                Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
+                Path(__file__)
+                .with_name("langgraph_postgres_bootstrap.py")
+                .read_bytes(),
                 0o444,
             )
         if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
@@ -4214,7 +4239,9 @@ def spawn_source_process(
     # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
     # tree, and the customer's file in it, are never changed.
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
-    validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
+    validation = (
+        runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
+    )
     if not stdio_plan and runtime_validation:
         from .mcp_stdio_plan import plan_process_stdio_servers
 
@@ -4509,7 +4536,10 @@ def spawn_source_process(
         output_redactions["SITE_KEY"] = site_key
     world_password = world_parts.get("WORLD_DATABASE_PASSWORD")
     if world_password and (
-        any("{{WORLD_DATABASE_PASSWORD}}" in value for value in process.environment.values())
+        any(
+            "{{WORLD_DATABASE_PASSWORD}}" in value
+            for value in process.environment.values()
+        )
         or any(
             value == "{{WORLD_DATABASE_PASSWORD}}"
             for resource in process.config_files.values()
@@ -10583,7 +10613,9 @@ def _read_policy_endpoint(
         if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
     ]
     if len(keys) != 1:
-        raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
+        raise _policy_unusable(
+            "a policy endpoint needs exactly one policy_endpoint secret"
+        )
     if isolation_mode() is not IsolationMode.PER_USER:
         # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
         # user keeps them out of reach, so a sandbox that runs every process as one user does not run path B.
@@ -10996,7 +11028,8 @@ class ProcessRuntimeProvider:
         if self._context is not None and self._context.egress_proxies:
             proxies = (
                 [self._context.egress_proxies[world_index]]
-                if world_index is not None and world_index in self._context.egress_proxies
+                if world_index is not None
+                and world_index in self._context.egress_proxies
                 else list(self._context.egress_proxies.values())
                 if world_index is None
                 else []
@@ -11013,7 +11046,8 @@ class ProcessRuntimeProvider:
         if self._context is not None and self._context.egress_proxies:
             proxies = (
                 [self._context.egress_proxies[world_index]]
-                if world_index is not None and world_index in self._context.egress_proxies
+                if world_index is not None
+                and world_index in self._context.egress_proxies
                 else list(self._context.egress_proxies.values())
                 if world_index is None
                 else []
@@ -11888,7 +11922,8 @@ class ProcessRuntimeProvider:
             name: (
                 raw_secret_values.get(name, "")
                 if (
-                    self._secret_purposes.get(name) == SecretPurpose.TARGET_PROVIDER.value
+                    self._secret_purposes.get(name)
+                    == SecretPurpose.TARGET_PROVIDER.value
                     or (
                         self._context is not None
                         and self._context.policy_endpoint is not None
@@ -13141,7 +13176,9 @@ class ProcessRuntimeProvider:
             and process_name in self._job_shared_handles
         )
 
-    def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
+    def policy_calls(
+        self, episode: str, attempt: int | str | None = None
+    ) -> int | None:
         """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
         endpoint, so every other run's receipts stay as they were."""
         if self._context is None or self._context.policy_endpoint is None:
