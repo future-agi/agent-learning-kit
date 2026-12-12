@@ -55,8 +55,10 @@ def _trace_environment(tmp_path: Path, bindings: list[dict[str, str]]):
     bootstrap = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
     shutil.copy2(bootstrap, tmp_path / "sitecustomize.py")
     trace = tmp_path / "calls.jsonl"
+    # Each subprocess here is a fresh start, so it must not inherit a start id another test left in this process.
+    inherited = {key: value for key, value in os.environ.items() if key != "ALK_TOOL_TRACE_NOTE_START"}
     return trace, {
-        **os.environ,
+        **inherited,
         "PYTHONPATH": str(tmp_path),
         "HARNESS_TOOL_TRACE": str(trace),
         "ALK_TOOL_TRACE_BINDINGS": json.dumps(bindings),
@@ -114,6 +116,71 @@ def test_declared_python_tool_is_traced_without_changing_result(tmp_path: Path) 
     assert started <= weather["at"] <= forecast["at"] <= finished
     # The tool began before its 200 ms await, not when it resumed after it.
     assert finished - forecast["at"] >= 0.2
+
+
+def test_the_tracer_notes_the_tools_it_is_in_place_for_and_a_start_without_it_removes_the_note(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agent.py").write_text("def get_weather(location):\n    return 'sunny'\n")
+    trace, env = _trace_environment(
+        tmp_path, [{"name": "get_weather", "module": "agent", "callable": "get_weather"}]
+    )
+    note = Path(str(trace) + ".armed")
+
+    # The agent starts and calls no tool: no trace is written, and the note still says the tool is traced.
+    subprocess.run([_TRACED_PYTHON, "-c", "import agent"], check=True, env=env)
+
+    assert not trace.exists()
+    [record] = [json.loads(line) for line in note.read_text().splitlines()]
+    assert (record["tracer"], record["tools"]) == ("declared_tools", ["get_weather"])
+    # Each record names the start that wrote it.
+    assert record["start"].isdigit()
+
+    # A process the agent starts adds what it finds to the start's note; it never removes it.
+    child = "import subprocess, sys; import agent; subprocess.run([sys.executable, '-c', 'pass'], check=True)"
+    subprocess.run([_TRACED_PYTHON, "-c", child], check=True, env=env)
+
+    assert {tool for line in note.read_text().splitlines() for tool in json.loads(line)["tools"]} == {"get_weather"}
+
+    # A later start whose tracer binds nothing never leaves the earlier start's note to speak for it.
+    subprocess.run(
+        [_TRACED_PYTHON, "-c", "import agent"], check=True, env={**env, "ALK_TOOL_TRACE_BINDINGS": "[]"}
+    )
+
+    assert not note.exists()
+
+
+def test_a_tool_whose_module_is_loaded_under_another_name_is_never_noted_as_traced(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "tools.py").write_text("def get_weather(location):\n    return 'sunny'\n")
+    # The binding names the module as the reading saw it; the agent imports it through its package.
+    trace, env = _trace_environment(
+        tmp_path, [{"name": "get_weather", "module": "tools", "callable": "get_weather"}]
+    )
+
+    subprocess.run(
+        [_TRACED_PYTHON, "-c", "from pkg.tools import get_weather; get_weather('Paris')"], check=True, env=env
+    )
+
+    # Its call is not seen, so nothing says its silence is a result.
+    assert not trace.exists()
+    assert not Path(str(trace) + ".armed").exists()
+
+
+def test_a_tool_of_a_module_run_as_a_script_is_noted_as_traced_at_its_first_call(tmp_path: Path) -> None:
+    source = "def get_weather(location):\n    return 'sunny'\n"
+    (tmp_path / "agent.py").write_text(source + "import sys\nif sys.argv[1:] == ['call']:\n    get_weather('Paris')\n")
+    trace, env = _trace_environment(
+        tmp_path, [{"name": "get_weather", "module": "agent", "callable": "get_weather"}]
+    )
+    note = Path(str(trace) + ".armed")
+
+    subprocess.run([_TRACED_PYTHON, "agent.py"], check=True, env=env, cwd=tmp_path)
+    assert not note.exists()
+
+    subprocess.run([_TRACED_PYTHON, "agent.py", "call"], check=True, env=env, cwd=tmp_path)
+    assert json.loads(note.read_text().splitlines()[0])["tools"] == ["get_weather"]
 
 
 def test_a_large_tool_result_is_cut_without_breaking_the_trace_line(

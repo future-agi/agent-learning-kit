@@ -2663,12 +2663,13 @@ def test_a_voice_worker_s_job_process_records_the_hand_offs_its_agents_make(tmp_
     """A LiveKit worker runs each call in a job process it starts. With the voice bundle's environment and the hook
     laid out as the sandbox lays it out for a LiveKit agent, the framework's instrumentor is turned on in the job
     process, and the hand-off it reports is in the trace."""
-    from fi.alk.harness import livekit_tool_trace_bootstrap
+    # Read the hook as a file: importing it here would run its start-up code in the test process.
+    bootstrap = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
 
     hook = tmp_path / "hook"
     hook.mkdir()
     _place_hook(hook)
-    (hook / "sitecustomize.py").write_bytes(Path(livekit_tool_trace_bootstrap.__file__).read_bytes())
+    (hook / "sitecustomize.py").write_bytes(bootstrap.read_bytes())
     site = tmp_path / "site"
     site.mkdir()
     # A framework whose agents hand off only through its instrumentor's spans, as the OpenAI Agents SDK's do.

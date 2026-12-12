@@ -4633,6 +4633,70 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
     return noted or None
 
 
+# The tool tracer's note beside the trace (`livekit_tool_trace_bootstrap._note_armed`): the declared tools the agent's
+# process traces since its last start.
+_ARMED = ".armed"
+
+
+def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
+    """The declared tools the agent's process said its tracer is in place for; none when the note is missing or any of
+    it cannot be read."""
+    path = _tool_trace_file(runtime)
+    if path is None:
+        return set()
+    note = Path(str(path) + _ARMED)
+    try:
+        # The agent's process can write this folder: only a plain file is read, never a pipe or device it left.
+        if not note.is_file():
+            return set()
+        with open(note, "rb") as handle:
+            raw = handle.read(_LARGEST_OBSERVING_NOTE + 1)
+        if len(raw) > _LARGEST_OBSERVING_NOTE:
+            # Each process of the start adds the tools it found: the whole lines that fit are read, and a tool named
+            # only past them reads as not traced.
+            raw = raw[: raw.rfind(b"\n", 0, _LARGEST_OBSERVING_NOTE) + 1]
+        records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError, RecursionError):
+        return set()
+    armed: set[str] = set()
+    for record in records:
+        tools = record.get("tools") if isinstance(record, dict) else None
+        if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
+            return set()
+        armed.update(tools)
+    return armed
+
+
+def no_call_is_a_result(
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path | None,
+    seam: EvidenceSeam | None,
+    *,
+    proxy_log_read: bool = False,
+) -> bool:
+    """Whether a capture that did not fail and holds no call says the agent made none, for every runner: only where
+    each tool the contract declares was watched. A tool the agent runs in its own process is watched where the process
+    said its tracer found it in place since its last start. A tool the seal put behind the tool proxy (mode `service`
+    on `tools-api`, `bundle_author_v2._tools_behind_the_proxy`) is watched where the world has that proxy and its log
+    of this trial, the world's table, was read (``proxy_log_read``); a voice runner does not say so, so there such a
+    tool is never counted. Whether a trace file is there says nothing: the harness removes it between trials where it
+    can, and a hand-off or a span line creates it. The ``http_tool`` seam has no capture surface, so its empty read is
+    never whole (`_collect_http_tool_calls`)."""
+    if seam is EvidenceSeam.HTTP_TOOL or bundle_dir is None:
+        return False
+    entries = [
+        entry
+        for entry in _bundle_contract(Path(bundle_dir)).get("tool_entrypoints") or []
+        if isinstance(entry, Mapping) and entry.get("tool")
+    ]
+    armed = _armed_tools(runtime)
+    return bool(entries) and all(
+        str(entry["tool"]) in armed
+        or (proxy_log_read and entry.get("mode") == "service" and entry.get("service") == "tools-api")
+        for entry in entries
+    )
+
+
 def tool_span_notices(
     runtime: EnvironmentRuntime, calls: Sequence[Call], *, silent: bool = True
 ) -> list[dict[str, Any]]:
@@ -6505,8 +6569,16 @@ class CallRunnerImpl:
             logger.warning("tool capture failed for %s: %s", scenario_key, exc)
             calls, capture_failed = exc.calls, True
         # A request-bound world's tool server traces every call it runs, so a trace read without
-        # failure is the complete record, even when it holds no call (§6.4, "No calls").
-        collected = binding is not None and case is not None and not capture_failed
+        # failure is the complete record, even when it holds no call (§6.4, "No calls"). So is the
+        # agent's own trace where its tracer said it is in place for every declared tool.
+        collected = (
+            case is not None
+            and not capture_failed
+            and (
+                binding is not None
+                or no_call_is_a_result(runtime, self._context.bundle_dir, self._context.evidence_seam)
+            )
+        )
         # Provider-hosted agents execute tools outside the guest process, so their
         # authoritative call evidence is returned by Vapi/Retell after the call.
         # Preserve provider-native controls such as ``end_call`` because scenario

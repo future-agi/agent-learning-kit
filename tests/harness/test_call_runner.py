@@ -3085,6 +3085,88 @@ def test_a_completed_call_says_whether_its_tool_capture_failed(
     assert [call.name for call in outcome.calls] == captured
 
 
+@pytest.mark.parametrize(
+    "seam,armed,trace,kept,collected",
+    [
+        # The tracer is in place for every declared tool and the trial wrote nothing: no call is a result, whether
+        # the harness could remove the trace between trials or not.
+        pytest.param(None, ["lookup", "refund"], None, False, True, id="trace-removed-and-no-call"),
+        pytest.param(None, ["lookup", "refund"], None, True, True, id="trace-kept-and-no-call"),
+        # A trace file being there says nothing: a hand-off line wrote it, or an earlier trial, with no tracer in place.
+        pytest.param(None, None, "handoff", False, False, id="file-of-a-hand-off-line-only"),
+        pytest.param(None, None, None, True, False, id="trace-kept-with-the-tracer-not-installed"),
+        pytest.param(None, ["lookup"], None, False, False, id="one-declared-tool-not-traced"),
+        pytest.param(None, ["lookup", "refund"], "cut", False, False, id="this-trials-line-is-cut"),
+        # The seam with no capture surface never reads whole.
+        pytest.param(EvidenceSeam.HTTP_TOOL, ["lookup", "refund"], None, False, False, id="http-tool-seam"),
+    ],
+)
+def test_a_file_traced_call_with_no_tool_call_is_a_result_only_where_every_declared_tool_is_traced(
+    tmp_path: Path, monkeypatch, seam, armed, trace: str | None, kept: bool, collected: bool
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=seam)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    contract = context.bundle_dir / "contract.json"
+    body = json.loads(contract.read_text()) if contract.is_file() else {}
+    entries = [{"tool": name, "mode": "import", "module": "agent", "callable": name} for name in ("lookup", "refund")]
+    contract.write_text(json.dumps({**body, "tool_entrypoints": entries}))
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    if armed is not None:
+        # Written by the agent's process when its tracer starts (`livekit_tool_trace_bootstrap._note_armed`).
+        Path(str(trace_path) + ".armed").write_text(json.dumps({"tracer": "declared_tools", "tools": armed}) + "\n")
+    if kept:
+        # Under per-user isolation the harness cannot remove the agent's trace between trials.
+        _trace_lines(trace_path, {"name": "lookup", "arguments": {}, "at": 1.0})
+        unlink = Path.unlink
+
+        def unlink_unless_kept(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self == trace_path:
+                raise PermissionError("denied")
+            unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(trace_path), "unlink", unlink_unless_kept)
+
+    async def place_call(spec):
+        if trace == "handoff":
+            _trace_lines(trace_path, _HANDOFF_LINE)
+        elif trace == "cut":
+            trace_path.write_text('{"name": "lookup", "argu\n', encoding="utf-8")
+        return _report()
+
+    outcome = _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace_path)}),
+    )
+
+    assert graded_calls(outcome.calls) == []
+    assert outcome.evidence_collected is collected
+
+
+@pytest.mark.parametrize(
+    "mode,service,proxy_log_read,result",
+    [
+        # As the seal writes a tool the proxy fronts (`bundle_author_v2._tools_behind_the_proxy`).
+        pytest.param("service", "tools-api", True, True, id="behind-the-proxy-and-its-log-read"),
+        pytest.param("service", "tools-api", False, False, id="the-proxys-log-not-read"),
+        # A tool the seal left as the reading found it calls a host the proxy does not front.
+        pytest.param("unreachable", "", True, False, id="a-route-the-proxy-does-not-front"),
+        pytest.param("service", "billing", True, False, id="another-service"),
+    ],
+)
+def test_a_tool_behind_the_proxy_is_watched_only_where_the_proxys_log_was_read(
+    tmp_path: Path, mode: str, service: str, proxy_log_read: bool, result: bool
+) -> None:
+    entry = {"tool": "refund", "mode": mode, "service": service, "endpoint": "refunds/issue"}
+    (tmp_path / "contract.json").write_text(json.dumps({"tool_entrypoints": [entry]}))
+    runtime = _runtime(metadata={"tool_trace_path": str(tmp_path / "agent-tool-calls.jsonl")})
+
+    assert cr.no_call_is_a_result(runtime, tmp_path, None, proxy_log_read=proxy_log_read) is result
+    # A contract that declares no tool has nothing whose silence could be a result.
+    (tmp_path / "contract.json").write_text(json.dumps({"tool_entrypoints": []}))
+    assert cr.no_call_is_a_result(runtime, tmp_path, None, proxy_log_read=True) is False
+
+
 def test_tool_trace_result_string_form_is_truncated_at_2000_chars(monkeypatch) -> None:
     long_string = "x" * 3000
     columns = ["name", "arguments", "result", "ok", "error", "at"]
