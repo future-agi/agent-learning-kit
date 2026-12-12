@@ -5011,6 +5011,7 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "source_subfolder",
         "unconfirmed_prompt_from",
         "system_prompt_copied",
+        "system_prompt_is_text",
         "door_unreached",
         # Set by the gate from the reading's answer: a browser agent needs a browser.
         "environment_needs",
