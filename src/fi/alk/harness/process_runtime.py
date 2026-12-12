@@ -157,6 +157,7 @@ from .job import HarnessStage
 from .mcp_servers import READER_ROLE
 from .mcp_stdio_plan import (
     STDIO_PLAN_ENV,
+    STDIO_ROOT_ENV,
     STDIO_VALIDATION_ENV,
     WORLD_MCP_URL_ENV,
     rewrite_config,
@@ -1856,10 +1857,15 @@ def _rewrite_stdio_servers(
     resolved_user: Any,
     chown: Any,
     validation: bool = False,
-) -> None:
+    door_url: str = "",
+) -> bool:
     """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
-    (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
-    can't be rewritten the agent is not started either, since it would start them."""
+    (`world_mcp_stdio.py`), with this world's endpoint. The servers the plan names are never started (one it does
+    not name is left as written); when the file can't be rewritten the agent is not started either, since it would
+    start them. A tool the plan says a function
+    of the agent's own serves is given to the stand-in with the agent's folder and the door's address (`door_url`).
+    Returns False only when the agent's own functions serve every tool there is, so nothing waits on the world's
+    endpoint and validation without one stubs nothing."""
 
     def refuse(
         why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE
@@ -1878,9 +1884,11 @@ def _rewrite_stdio_servers(
         config = Path(str(plan["config"]))
         servers = dict(plan["servers"])
         passthrough = list(plan.get("passthrough") or ())
+        local = dict(plan.get("local") or {})
     except (ValueError, KeyError, TypeError) as exc:
         raise refuse(f"the plan is not readable ({exc})") from exc
-    if not world_url and not validation:
+    needs_world = bool(passthrough) or any(servers.values())
+    if needs_world and not world_url and not validation:
         raise refuse("the world's endpoint has no address")
     if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
         raise refuse(f"{config} is outside this world's copy")
@@ -1889,6 +1897,8 @@ def _rewrite_stdio_servers(
         raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
     stand_in = world_dir / STDIO_STAND_IN
     interpreter = shutil.which("python3", path=search_path) or sys.executable
+    # The agent's own interpreter, where its build made one: a tool its function serves needs its packages.
+    own_interpreter = runtime_dir / ".venv" / "bin" / "python"
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         rewritten = rewrite_config(
@@ -1899,6 +1909,9 @@ def _rewrite_stdio_servers(
             world_url=world_url,
             validation=validation and not world_url,
             passthrough=passthrough,
+            local=local,
+            local_environment={STDIO_ROOT_ENV: str(target.parent), "ALK_WORLD_DOOR_URL": door_url},
+            local_interpreter=str(own_interpreter) if own_interpreter.is_file() else "",
         )
         if validation and not world_url:
             logger.info(
@@ -1924,6 +1937,7 @@ def _rewrite_stdio_servers(
             chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
     except OSError as exc:
         raise refuse(str(exc)) from exc
+    return needs_world or not local
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -4137,13 +4151,22 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    # Validation may start a bundle without its world-mcp; the stand-in is stubbed then, so the address it would
+    # have been given renders empty instead of failing the render.
+    from .releases import WORLD_MCP_CAPABILITY
+
+    effective_addresses = (
+        {f"{WORLD_MCP_CAPABILITY.upper()}_URL": "", **configuration_addresses}
+        if runtime_validation
+        else configuration_addresses
+    )
     rendered = render_environment(
         process,
         job_id=job_id,
         world_index=world_index,
         world_dir=world_dir,
         port_plan=port_plan,
-        configuration_addresses=configuration_addresses,
+        configuration_addresses=effective_addresses,
         site_key=site_key,
     )
     injected = select_process_secrets(
@@ -4210,31 +4233,20 @@ def spawn_source_process(
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
     validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
     if not stdio_plan and runtime_validation:
-        from .bundle_author_v2 import _unwrapped_start
-        from .mcp_stdio_plan import MCP_CONFIG_FILE, plan_stdio_servers
+        from .mcp_stdio_plan import plan_process_stdio_servers
 
-        root = build_dir.resolve()
-        _, folder = _unwrapped_start(list(process.run_command))
-        config_file = root / folder / MCP_CONFIG_FILE
-        if config_file.exists() or config_file.is_symlink():
-            start = (root / folder).resolve()
-            if not start.is_relative_to(root):
-                if plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None:
-                    logger.warning(
-                        "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
-                        config_file,
-                        process.name,
-                        start,
-                        root,
-                    )
-            else:
-                relative = start.relative_to(root) / MCP_CONFIG_FILE
-                stdio = plan_stdio_servers(
-                    start, (), (), config_path=relative.as_posix()
-                )
-                if stdio is not None and not stdio.unreadable:
-                    stdio_plan = stdio.as_environment()
-                    validation = True
+        result = plan_process_stdio_servers(build_dir, process.run_command)
+        if result.outside_root:
+            logger.warning(
+                "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
+                result.config_file,
+                process.name,
+                result.start,
+                result.root,
+            )
+        elif result.plan is not None and not result.plan.unreadable:
+            stdio_plan = result.plan.as_environment()
+            validation = True
     private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
@@ -4276,7 +4288,7 @@ def spawn_source_process(
     stubbed_stdio_mcp = False
     if stdio_plan:
         world_url = rendered.get(WORLD_MCP_URL_ENV, "")
-        _rewrite_stdio_servers(
+        stubbed_without_world = _rewrite_stdio_servers(
             process,
             stdio_plan,
             runtime_dir=runtime_dir,
@@ -4286,8 +4298,10 @@ def spawn_source_process(
             resolved_user=resolved_user,
             chown=chown,
             validation=validation,
+            door_url=rendered.get("ALK_WORLD_DOOR_URL", ""),
         )
-        stubbed_stdio_mcp = validation and not world_url
+        # A tool the agent's own function serves runs for real in validation too.
+        stubbed_stdio_mcp = validation and not world_url and stubbed_without_world
     from .runtime_files import prepare_runtime_environment
 
     try:
