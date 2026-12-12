@@ -758,3 +758,83 @@ def test_a_prompt_saved_as_text_reaches_the_agent_document_whole(
 
     assert saved["system_prompt_excerpt"] == text
     assert agent["behaviour"][0]["instructions"] == text
+
+
+# A prompt in a file that is not Python is kept as the lines are written, so the agent document
+# still unwraps its key or its block as it does for any such file
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "start", "end", "quote", "instructions"),
+    [
+        pytest.param(
+            "prompts.yaml",
+            'instruction: "You are a billing helper."\n',
+            1,
+            1,
+            'instruction: "You are a billing helper."',
+            "You are a billing helper.",
+            id="a-yaml-key-and-a-quote",
+        ),
+        pytest.param(
+            "prompts.yaml",
+            "instructions: |\n  You help with bills.\n  Be brief.\n",
+            1,
+            3,
+            "instructions: |\n  You help with bills.\n  Be brief.",
+            "You help with bills.\nBe brief.",
+            id="a-yaml-block",
+        ),
+    ],
+)
+def test_a_yaml_prompt_saved_through_the_contract_is_still_unwrapped(
+    tmp_path, name, source, start, end, quote, instructions
+) -> None:
+    (tmp_path / name).write_text(source, encoding="utf-8")
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    call = {
+        "agent": "support",
+        "modality": "chat",
+        "real_use_cases": ["a bill"],
+        "hard_constraints": ["Never guess."],
+        "tools": [{"name": "look_up_bill", "args": ["bill_id"]}],
+        "system_prompt_excerpt": quote,
+        "system_prompt_from": [{"path": name, "start_line": start, "end_line": end}],
+    }
+    for _ in range(4):
+        result = asyncio.run(submit.handler(dict(call)))
+        if not result.get("is_error"):
+            break
+    assert not result.get("is_error"), result
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    assert not saved.get("system_prompt_is_text")
+    assert build_authored_agent(saved)["behaviour"][0]["instructions"] == instructions
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param('P = (\n    "Hello. Be brief."\n)[:5]\n', 2, 2, id="sliced"),
+        pytest.param(
+            'P = (\n    "Hello {user}."\n    if short else\n    "Hi {user}."\n).format(user=u)\n',
+            2,
+            2,
+            id="either-of-two-then-format",
+        ),
+        pytest.param(
+            'P = ("Hello {user}." or FALLBACK).format(user=u)\n',
+            1,
+            1,
+            id="or-then-format",
+        ),
+    ],
+)
+def test_text_that_is_sliced_or_chosen_then_changed_stays_as_written(
+    tmp_path, source, start, end
+) -> None:
+    excerpt, as_text = copied(tmp_path, source, start, end)
+
+    assert as_text == []
+    assert excerpt == as_written(source, start, end)
