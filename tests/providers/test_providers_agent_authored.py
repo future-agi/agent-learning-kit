@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from fi.alk.harness.bindings import AgentTool, agent_call_problems
 from fi.alk.harness.contract import AgentContract
 from fi.alk.providers.agent import AgentBuildError, build_authored_agent
 from fi.alk.providers.setup_hash import compute_setup_hash
@@ -99,8 +100,54 @@ def test_authored_tool_parameters() -> None:
     )["parameters"] == {
         "type": "object",
         "properties": {"order_id": {}, "region": {"enum": ["eu", "us"]}},
-        "required": ["order_id", "region"],
+        "required": [],
     }
+    assert _only_tool(
+        spec={
+            "args": ["order_id", "region"],
+            "arg_required": ["order_id"],
+            "arg_values": {"region": ["eu", "us"], "order_id": "A-1"},
+        }
+    )["parameters"] == {
+        "type": "object",
+        "properties": {"order_id": {}, "region": {"enum": ["eu", "us"]}},
+        "required": ["order_id"],
+    }
+
+
+def test_a_call_leaving_out_unrecorded_arguments_is_not_refused() -> None:
+    """When a contract records no arg_required for a tool, authored tool parameters must
+    leave required empty so calls omitting optional parameters are not refused."""
+    contract = _contract(
+        tools=[
+            {
+                "name": "search_threads",
+                "description": "Search email threads.",
+                "args": ["query", "pageSize", "pageToken", "includeTrash", "view"],
+            },
+            {
+                "name": "get_return_status",
+                "description": "Look up a return by return_id or order_id.",
+                "args": ["order_id", "return_id"],
+            },
+        ]
+    )
+    agent = build_authored_agent(contract)
+    agent_tools = [
+        AgentTool(
+            name=tool["name"],
+            description=tool["description"] or "",
+            parameters=tool["parameters"],
+            admission="routed",
+        )
+        for tool in agent["tools"]
+    ]
+
+    assert agent_call_problems(agent_tools, "search_threads", {"query": "O22"}) == []
+    assert (
+        agent_call_problems(agent_tools, "get_return_status", {"order_id": "O462"})
+        == []
+    )
 
 
 @pytest.mark.parametrize("modality", ["sms", "", ["voice", "chat"]])
