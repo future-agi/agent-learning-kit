@@ -1011,7 +1011,10 @@ def _adapter_public_callable_names(agent: Any) -> list[str]:
         names.append(name)
 
     try:
-        members = inspect.getmembers_static(agent)
+        if hasattr(inspect, "getmembers_static"):
+            members = inspect.getmembers_static(agent)
+        else:
+            members = _getmembers_static_py310(agent)
     except Exception:
         members = []
 
@@ -1034,6 +1037,47 @@ def _adapter_public_callable_names(agent: Any) -> list[str]:
     public_names.sort(key=lambda item: (_adapter_method_rank(item), item))
     names.extend(public_names[:24])
     return names
+
+
+def _getmembers_static_py310(obj: Any) -> list[tuple[str, Any]]:
+    """``inspect.getmembers_static(obj)`` as Python 3.11 defines it, for Python 3.10, which lacks it.
+
+    The names come from ``dir(obj)``, so a custom ``__dir__`` decides what is found, exactly as
+    on 3.11; each is read with ``inspect.getattr_static``, and a name it cannot find is skipped.
+    """
+    import types
+
+    results: list[tuple[str, Any]] = []
+    processed: set[str] = set()
+    names = dir(obj)
+    mro: tuple[type, ...] = ()
+    if inspect.isclass(obj):
+        mro = (obj,) + inspect.getmro(obj)
+        # A class also lists its bases' DynamicClassAttributes, as 3.11 does.
+        try:
+            for base in obj.__bases__:
+                for name, attribute in base.__dict__.items():
+                    if isinstance(attribute, types.DynamicClassAttribute):
+                        names.append(name)
+        except AttributeError:
+            pass
+    for key in names:
+        try:
+            value = inspect.getattr_static(obj, key)
+            if key in processed:
+                raise AttributeError
+        except AttributeError:
+            for base in mro:
+                if key in base.__dict__:
+                    value = base.__dict__[key]
+                    break
+            else:
+                # A slot with no value yet, or a name a buggy __dir__ made up.
+                continue
+        results.append((key, value))
+        processed.add(key)
+    results.sort(key=lambda pair: pair[0])
+    return results
 
 
 def _adapter_resolve_callable_attr_path(agent: Any, method_name: str | None) -> Callable[..., Any] | None:

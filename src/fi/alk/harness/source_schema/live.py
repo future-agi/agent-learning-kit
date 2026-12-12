@@ -29,7 +29,6 @@ import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -56,6 +55,16 @@ from ..source_model import SourceModel
 from ..world_door import PINNED_SEARCH_PATH
 from ..world_roles import PG_CATALOG_PLANTS, seed_escalation_queries
 from .postgres import inspect_postgres
+
+if sys.version_info >= (3, 11):
+    from enum import StrEnum as _StrEnum
+else:  # pragma: no cover - Python 3.10 fallback
+    from enum import Enum
+
+    class _StrEnum(str, Enum):
+        def __str__(self) -> str:
+            return str(self.value)
+
 
 if TYPE_CHECKING:
     from ..bundle_author_v2 import _SourceSchemaArtifact
@@ -117,7 +126,7 @@ def _namespace_shell(mount_bin: str) -> str:
     )
 
 
-class MigrationTool(StrEnum):
+class MigrationTool(_StrEnum):
     ALEMBIC = "alembic"
     DJANGO = "django"
     PRISMA_SQL = "prisma_sql"
@@ -2640,7 +2649,7 @@ class LiveSchemaAdapter:
                 asyncio.to_thread(_run_and_cleanup),
                 timeout=timeout_s + 5.0,
             )
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             print("kit adaptation: live_schema failed - tool_timeout", flush=True)
             return None
         tool_label = result.tool.value if result.tool is not None else "-"

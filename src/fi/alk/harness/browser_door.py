@@ -2329,7 +2329,7 @@ class CdpProxy:
             cid, fut = transport.send_async_call("Target.getTargets", {}, loop=loop)
             try:
                 res = await asyncio.wait_for(fut, timeout=3.0)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 transport.cancel_async_call(cid)
                 return "target verification timed out"
         except Exception:  # noqa: BLE001
@@ -2416,7 +2416,7 @@ class CdpProxy:
                 )
                 try:
                     attached = await asyncio.wait_for(attach_fut, timeout=5.0)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     transport.cancel_async_call(attach_cid)
                     raise TimeoutError("Target.attachToTarget timed out")
                 fixed_session_id = str(attached.get("sessionId") or "")
@@ -2570,7 +2570,7 @@ class CdpProxy:
                 )
                 try:
                     cap_res = await asyncio.wait_for(cap_fut, timeout=2.5)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     transport.cancel_async_call(cap_cid)
                     return
                 b64 = cap_res.get("data")
@@ -2649,7 +2649,7 @@ class CdpProxy:
                             )
                             try:
                                 await asyncio.wait_for(ctx_fut, timeout=5.0)
-                            except TimeoutError:
+                            except (TimeoutError, asyncio.TimeoutError):
                                 transport.cancel_async_call(ctx_cid)
                         except Exception:  # noqa: BLE001
                             pass
@@ -2683,7 +2683,7 @@ class CdpProxy:
             except (ConnectionResetError, asyncio.CancelledError):
                 transport.cancel_async_call(pipe_cid)
                 return
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 transport.cancel_async_call(pipe_cid)
                 err_resp = {
                     "id": cid,
@@ -2824,7 +2824,7 @@ class CdpProxy:
                         )
                         try:
                             await asyncio.wait_for(ffut, timeout=2.0)
-                        except TimeoutError:
+                        except (TimeoutError, asyncio.TimeoutError):
                             transport.cancel_async_call(fcid)
                     except Exception:  # noqa: BLE001
                         pass
@@ -2855,7 +2855,7 @@ class CdpProxy:
                         )
                         try:
                             await asyncio.wait_for(dfut, timeout=2.0)
-                        except TimeoutError:
+                        except (TimeoutError, asyncio.TimeoutError):
                             transport.cancel_async_call(dcid)
                     except Exception:  # noqa: BLE001
                         pass

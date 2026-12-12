@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
+from ._toml import tomllib
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -3519,7 +3520,7 @@ def _docker_python(root: Path) -> str:
         elif direct:
             candidate = direct.group(1)
 
-    doc = _pyproject_document(root / "pyproject.toml")
+    doc = {} if tomllib is None else _pyproject_document(root / "pyproject.toml")
     project_table = doc.get("project")
     requires = (
         str(project_table.get("requires-python") or "").strip()

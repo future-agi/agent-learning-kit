@@ -48901,8 +48901,11 @@ def _read_full_pyproject(root: Path) -> dict[str, Any]:
         return {}
     try:
         import tomllib
-    except ModuleNotFoundError:  # pragma: no cover - Python <3.11 fallback
-        return {}
+    except ModuleNotFoundError:  # Python 3.10 fallback
+        try:
+            import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+        except ModuleNotFoundError:
+            return {}
     try:
         loaded = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     except Exception:

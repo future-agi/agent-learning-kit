@@ -3,12 +3,16 @@ import builtins
 import json
 import os
 from pathlib import Path
-import tomllib
 from types import SimpleNamespace as NS
 
 import pytest
 
 from fi.alk.harness import cli, submit as module
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 class Fake:

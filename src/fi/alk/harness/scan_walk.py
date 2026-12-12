@@ -799,8 +799,10 @@ def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ..
 
 
 def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
-    import tomllib
+    from ._toml import tomllib
 
+    if tomllib is None:  # Python 3.10 without tomli: the caller skips the file
+        raise ImportError("tomllib")
     document = tomllib.loads(data.decode("utf-8-sig"))
     tool = document.get("tool")
     setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
@@ -2459,11 +2461,13 @@ def _is_project_pyproject(data: bytes) -> bool:
     as projects so a broken or stub manifest never drops a project's folder."""
     if not data.strip():
         return True
-    try:
-        import tomllib
+    from ._toml import tomllib
 
+    if tomllib is None:
+        return True
+    try:
         document = tomllib.loads(data.decode("utf-8-sig"))
-    except (ImportError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return True
     if not isinstance(document, dict) or not document:
         return True

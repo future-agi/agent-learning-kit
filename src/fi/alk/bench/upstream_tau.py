@@ -39,7 +39,10 @@ from ._errors import BenchError
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -1887,9 +1890,7 @@ def _build_loguru_shim() -> types.ModuleType:
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
     if tomllib is not None:
         return tomllib.loads(text)
-    raise BenchError(
-        "Python 3.11+ stdlib tomllib is required to parse TOML when 'toml' package is absent"
-    )
+    raise BenchError("Parsing TOML requires tomllib or tomli when 'toml' is absent")
 
 
 def _build_toml_shim() -> types.ModuleType:

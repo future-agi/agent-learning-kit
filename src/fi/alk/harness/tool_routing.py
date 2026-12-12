@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 from collections import Counter
@@ -376,8 +377,13 @@ async def request_uncovered_tools(
                 scenario_id=key,
             )
             # One bound for the whole request: say() may call the agent up to eight times.
-            async with asyncio.timeout(request_timeout):
-                await target.say(_tool_request(tool))
+            if sys.version_info >= (3, 11):
+                async with asyncio.timeout(request_timeout):
+                    await target.say(_tool_request(tool))
+            else:
+                from ._deadline import within_py310
+
+                await within_py310(target.say(_tool_request(tool)), request_timeout)
             if target.world.timed_out:
                 raise TimeoutError(f"{tool.name} outlasted the readiness request deadline")
             reported = [

@@ -1385,6 +1385,136 @@ def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
     )
 
 
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10. ``longest_wait`` cuts each wait_for short,
+    so a test need not sit out a long bound."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    def __init__(self, longest_wait: float | None = None) -> None:
+        self._longest_wait = longest_wait
+
+    async def wait_for(self, awaitable, timeout):
+        import builtins
+
+        if self._longest_wait is not None:
+            timeout = min(timeout, self._longest_wait)
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def test_on_python310_the_activity_pump_keeps_waiting_past_each_half_second(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "asyncio", _Python310Asyncio())
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.client = SimpleNamespace()
+    runtime.stopping = asyncio.Event()
+
+    async def exercise():
+        task = asyncio.create_task(runtime._pump_authoring_activity())
+        await asyncio.sleep(0.7)  # Past one half-second wait for the stop.
+        still_waiting = not task.done()
+        runtime.stopping.set()
+        await asyncio.wait_for(task, timeout=5)
+        return still_waiting
+
+    assert asyncio.run(exercise())
+
+
+def test_on_python310_the_conversation_loop_keeps_polling_for_commands_past_each_half_second(monkeypatch):
+    from contextlib import ExitStack
+
+    from fi.alk.harness import hosted_chat_entrypoint
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "asyncio", _Python310Asyncio())
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.stopping = asyncio.Event()
+    polls = []
+    closed = []
+
+    async def commands():
+        polls.append(True)
+        if len(polls) == 2:  # Polled again after a wait that ran out: that is enough.
+            runtime.stopping.set()
+        return []
+
+    async def nothing():
+        return None
+
+    async def not_building():
+        return False
+
+    async def activity():
+        await runtime.stopping.wait()
+
+    class Conversation:
+        async def close(self):
+            closed.append(True)
+
+    runtime._restore_provider_sessions = nothing
+    runtime._control_only = lambda: False
+    runtime._pump_authoring_activity = activity
+    runtime._carry_on = not_building
+    runtime.client = SimpleNamespace(commands=commands, command_watermark=0)
+    runtime.conversation = Conversation()
+    runtime._view_proof = None
+    runtime._design_cluster = ExitStack()
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5))
+    assert polls == [True, True]
+    assert closed == [True]
+
+
+def test_on_python310_a_graceful_interrupt_that_outlasts_its_wait_closes_the_conversation(monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+
+    # The interrupted turn's 30 s to wind down is cut to a moment here.
+    monkeypatch.setattr(hosted_chat_entrypoint, "asyncio", _Python310Asyncio(longest_wait=0.05))
+    runtime = object.__new__(HostedChatRuntime)
+    runtime._turn_acknowledged_through = 0
+    closed = []
+
+    async def commands():
+        return [{"sequence": 2, "message_id": "m2", "kind": "interrupt", "payload": {}}]
+
+    class Interrupted:
+        async def interrupt_response(self):
+            return True
+
+        async def close(self):
+            closed.append(True)
+
+    runtime.client = SimpleNamespace(commands=commands)
+    runtime.conversation = Interrupted()
+
+    async def endless_turn():
+        await asyncio.Event().wait()
+
+    interrupt = asyncio.run(
+        asyncio.wait_for(runtime._turn_until_interrupted(endless_turn(), command_sequence=1), timeout=5)
+    )
+    assert interrupt["sequence"] == 2
+    assert closed == [True]
+    # An interrupt is no message of its own: the turn acknowledges it.
+    assert runtime._turn_acknowledged_through == 2
+
+
 def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
     policy_path = tmp_path / 'policy.yaml'
     policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')

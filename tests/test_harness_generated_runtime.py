@@ -2773,6 +2773,83 @@ def test_an_env_file_parse_error_is_still_shown_off_the_sandbox(
     assert "parse-canary" in str(raised.value)
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+class _UnloadableModule:
+    """An import finder for which loading one module fails with an OSError, as an unreadable file would."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def find_spec(self, name, path=None, target=None):
+        if name == self.name:
+            raise PermissionError(name)
+        return None
+
+
+def _pyproject(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_pyproject_metadata_reads_the_same_on_either_branch(tmp_path: Path, monkeypatch, python310) -> None:
+    from fi.alk.harness import generated_runtime
+
+    if python310:
+        monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
+    path = _pyproject(tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n')
+    assert generated_runtime._pyproject_document(path)["project"]["name"] == "a"
+    assert generated_runtime._pyproject_scripts(path) == ["serve"]
+    path.write_text("not = [toml", encoding="utf-8")
+    assert generated_runtime._pyproject_document(path) == {}
+    assert generated_runtime._pyproject_scripts(path) == []
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_toml_reader_that_cannot_load_reads_as_no_metadata(tmp_path: Path, monkeypatch, python310) -> None:
+    """Loading the reader is inside the read's exception boundary: an OSError there reads as nothing, not a crash."""
+    import sys
+
+    from fi.alk.harness import generated_runtime
+
+    if python310:
+        monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
+        reader = "fi.alk.harness._toml"
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    else:
+        reader = "tomllib"
+    path = _pyproject(tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n')
+    monkeypatch.delitem(sys.modules, reader, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_UnloadableModule(reader), *sys.meta_path])
+    assert generated_runtime._pyproject_document(path) == {}
+    assert generated_runtime._pyproject_scripts(path) == []
+
+
+def test_on_the_python310_branch_a_missing_toml_reader_is_named(tmp_path: Path, monkeypatch) -> None:
+    """Python 3.10 has no stdlib TOML reader; without tomli the read says so rather than reading nothing."""
+    from fi.alk.harness import _toml, generated_runtime
+
+    monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    path = _pyproject(tmp_path, '[project]\nname = "a"\n')
+    with pytest.raises(GeneratedRuntimeError, match="Install tomli on Python 3.10"):
+        generated_runtime._pyproject_document(path)
+    with pytest.raises(GeneratedRuntimeError, match="Install tomli on Python 3.10"):
+        generated_runtime._pyproject_scripts(path)
+
+
 def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_insensitively(
     tmp_path: Path, monkeypatch
 ) -> None:

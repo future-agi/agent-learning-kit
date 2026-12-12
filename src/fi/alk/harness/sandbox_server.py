@@ -421,6 +421,10 @@ class LocalSandbox:
         (self.secret_files_root / "jobs").mkdir(parents=True, mode=0o700)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        if sys.version_info < (3, 11):
+            from weakref import WeakSet
+
+            self._cancel_requested: WeakSet[asyncio.Task[None]] = WeakSet()
         # Values supplied through the platform's .env flow live only for the lifetime of the
         # job. Persisted job/state artifacts contain the opaque mounted references created below.
         self._ephemeral_secrets: dict[str, dict[str, str]] = {}
@@ -1863,7 +1867,11 @@ class LocalSandbox:
         if task and not task.done():
             # The job's own task stops its worker and environment (_cleanup_cancelled).
             # asyncio.wait neither raises the task's cancel into this request nor re-cancels it.
-            task.cancel()
+            if sys.version_info >= (3, 11):
+                task.cancel()
+            elif task.cancel():
+                # Without Task.cancelling(), shutdown needs a record of this request.
+                self._cancel_requested.add(task)
             await asyncio.wait({task}, timeout=_CANCEL_RESPONSE_SECONDS)
             # The job's task clears its secrets as it ends (_release_job), while it still holds
             # the job; clearing them here could take a rerun's that has already started.
@@ -2770,8 +2778,11 @@ def create_app(
         # and its environment before the server exits.
         tasks = [task for task in sandbox._tasks.values() if not task.done()]
         for task in tasks:
-            if not task.cancelling():
-                task.cancel()
+            if sys.version_info >= (3, 11):
+                if not task.cancelling():
+                    task.cancel()
+            elif task not in sandbox._cancel_requested and task.cancel():
+                sandbox._cancel_requested.add(task)
         if tasks:
             await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SECONDS)
 

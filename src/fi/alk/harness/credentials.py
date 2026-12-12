@@ -16,6 +16,7 @@ import math
 import os
 import re
 import stat
+import sys
 from collections import deque
 from collections.abc import Sequence
 from enum import Enum
@@ -993,12 +994,22 @@ class _Workspace:
             self.cut = True
             return None
         self.read += len(raw)
-        try:
-            import tomllib
+        if sys.version_info >= (3, 11):
+            try:
+                import tomllib
 
-            table = tomllib.loads(raw.decode("utf-8-sig"))
-        except (ValueError, UnicodeError, RecursionError, ImportError):
-            return None
+                table = tomllib.loads(raw.decode("utf-8-sig"))
+            except (ValueError, UnicodeError, RecursionError, ImportError):
+                return None
+        else:
+            try:
+                from ._toml import tomllib
+
+                if tomllib is None:
+                    return None
+                table = tomllib.loads(raw.decode("utf-8-sig"))
+            except (ValueError, UnicodeError, RecursionError, ImportError):
+                return None
         return table if isinstance(table, dict) else None
 
     def expand(self, workspace: Path, patterns: object) -> list[Path]:

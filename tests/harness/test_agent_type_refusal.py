@@ -6412,7 +6412,10 @@ def test_the_pyprojects_read_up_the_folders_parents_share_one_total(
         folder.mkdir()
         (folder / "pyproject.toml").symlink_to(repo / "big.toml")
     parsed: list[int] = []
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
     real = tomllib.loads
     monkeypatch.setattr(

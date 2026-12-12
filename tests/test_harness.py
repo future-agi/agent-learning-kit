@@ -13715,3 +13715,355 @@ def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
 
     assert reported.ui_url == provision_link
     assert reported.url == provision_link
+
+
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+def _idle_stage(*lines, bound=0.05, session=None):
+    """A stage whose model says each (delay, text) line in turn, bounded by `bound` seconds of silence."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import ModelReply, Say
+    from fi.alk.harness.session import Stage
+
+    class Scripted:
+        async def replies(self):
+            for delay, text in lines:
+                await asyncio.sleep(delay)
+                yield ModelReply(parts=[Say(text)])
+
+    stage = Stage.__new__(Stage)
+    stage._spec = SimpleNamespace(idle_timeout_seconds=bound)
+    stage._session = session or Scripted()
+    stage.tool_progress_at = None
+    stage.validation_progress = None
+    stage._overheard = False
+    stage.history = []
+    stage.name = "builder"
+    return stage
+
+
+async def _stage_said(stage):
+    return [event.text async for event in stage._pending_events()]
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_stage_s_model_stream_keeps_its_context_across_replies(monkeypatch, python310):
+    """The model's stream is one context across replies, on the native wait and on the Python 3.10 one."""
+    import asyncio
+    from contextvars import ContextVar
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+
+    if python310:
+        monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    marker = ContextVar("stream_marker")
+
+    class ContextSession:
+        async def replies(self):
+            token = marker.set("first")
+            try:
+                yield ModelReply(parts=[Say(marker.get())])
+                yield ModelReply(parts=[Say(marker.get())])
+            finally:
+                marker.reset(token)
+
+    assert asyncio.run(_stage_said(_idle_stage(bound=1, session=ContextSession()))) == ["first", "first"]
+
+
+@pytest.mark.parametrize("outside_cancel", [False, True], ids=["idle", "cancelled-from-outside"])
+def test_on_the_python310_branch_an_idle_stage_times_out_but_an_outside_cancel_stays_a_cancel(
+    monkeypatch, outside_cancel
+):
+    """The 3.10 wait for the next reply: silence past the bound is an idle stage, and a cancel from outside landing in
+    the same turn of the loop as that bound stays a cancel."""
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.session import StageIdleTimeout
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.create_task(_stage_said(_idle_stage((0.3, "too late"))))
+        if outside_cancel:
+            call_later = loop.call_later
+
+            def with_outside_cancel(delay, callback, *args):
+                # The first timer is the wait's bound: an outside cancel lands with it, in the same turn of the loop.
+                when = loop.time() + delay
+                loop.call_later = call_later
+                handle = loop.call_at(when, callback, *args)
+                loop.call_at(when, waiting.cancel)
+                return handle
+
+            loop.call_later = with_outside_cancel
+        await waiting
+
+    with pytest.raises(asyncio.CancelledError if outside_cancel else StageIdleTimeout):
+        asyncio.run(run())
+
+
+def test_on_the_python310_branch_a_person_asked_keeps_the_stage_waiting(monkeypatch):
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.session import asking_a_person
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    with asking_a_person():
+        assert asyncio.run(_stage_said(_idle_stage((0.3, "answered")))) == ["answered"]
+    assert session_module._ASKING == 0
+
+
+@pytest.mark.parametrize("progress", ["advancing", "none", "stopped"])
+def test_on_the_python310_branch_local_tool_progress_keeps_the_stage_waiting(progress):
+    """As on the native wait: local tool work that advances with no model reply restarts the idle bound, so a long
+    validation is not an idle stage. With no progress, or once the progress stops, the bound still ends the wait."""
+    import asyncio
+    import time
+
+    from fi.alk.harness.session import StageIdleTimeout, _idle_replies_310
+
+    bound = 0.2
+    progressed = [0.0]
+
+    async def validating():
+        # Local work for twice the bound with no model reply, advancing every quarter of the bound.
+        for _ in range(8):
+            await asyncio.sleep(bound / 4)
+            if progress != "none":
+                progressed[0] = time.monotonic()
+        if progress == "stopped":
+            await asyncio.sleep(30)  # Still running, but no longer advancing.
+        yield "validated"
+
+    async def run():
+        said = []
+        replies = (
+            _idle_replies_310(validating(), bound, "builder")
+            if progress == "none"
+            else _idle_replies_310(validating(), bound, "builder", lambda: progressed[0])
+        )
+        started = time.monotonic()
+        if progress == "advancing":
+            async for item in replies:
+                said.append(item)
+        else:
+            with pytest.raises(StageIdleTimeout, match="builder produced no event for 0.2s"):
+                async for item in replies:
+                    said.append(item)
+        return said, time.monotonic() - started
+
+    said, elapsed = asyncio.run(run())
+    assert said == ([] if progress != "advancing" else ["validated"])
+    if progress != "none":
+        # Kept waiting past the base bound while the work advanced.
+        assert elapsed >= bound * 1.5
+
+
+def test_on_the_python310_branch_a_stage_s_tool_progress_keeps_it_waiting(monkeypatch):
+    """The 3.10 wait reads the stage's own tool progress, as the native watcher does."""
+    import asyncio
+    import time
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    bound = 0.2
+    progressed = [0.0]
+
+    class Validating:
+        async def replies(self):
+            for _ in range(8):
+                await asyncio.sleep(bound / 4)
+                progressed[0] = time.monotonic()
+            yield ModelReply(parts=[Say("validated")])
+
+    stage = _idle_stage(bound=bound, session=Validating())
+    stage.tool_progress_at = lambda: progressed[0]
+    assert asyncio.run(_stage_said(stage)) == ["validated"]
+
+
+def test_on_the_python310_branch_an_idle_stage_records_its_usage_and_closes_the_model_stream(monkeypatch):
+    """Silence past the bound on the 3.10 wait: the replies before it are given, the model's interrupted usage is
+    recorded as on the native wait, and the model's stream is closed before the timeout reaches the caller."""
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+    from fi.alk.harness.session import StageIdleTimeout
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    taken = []
+    closed = []
+
+    class FallsSilent:
+        async def replies(self):
+            try:
+                yield ModelReply(parts=[Say("first")])
+                await asyncio.sleep(30)
+                yield ModelReply(parts=[Say("never")])
+            finally:
+                closed.append(True)
+
+        def take_interrupted_usage(self):
+            taken.append(True)
+            return None
+
+    async def run():
+        said = []
+        with pytest.raises(StageIdleTimeout, match="builder produced no event for 0.05s"):
+            async for event in _idle_stage(session=FallsSilent())._pending_events():
+                said.append(event.text)
+        return said, list(closed)
+
+    said, closed_when_raised = asyncio.run(run())
+    assert said == ["first"]
+    assert taken == [True]
+    assert closed_when_raised == [True]
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import asyncio
+        import builtins
+
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        import asyncio
+
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def test_on_python310_a_console_question_unanswered_in_time_parks_the_design(tmp_path, monkeypatch):
+    """On 3.10 `asyncio.wait_for` raises asyncio's own TimeoutError: a question left unanswered past the window must
+    still park the design, not end it with that error."""
+    import asyncio
+    import threading
+
+    from fi.alk.harness.design import __main__ as design_command
+
+    monkeypatch.setattr(design_command, "asyncio", _Python310Asyncio())
+    released = threading.Event()
+
+    def unanswered(_prompt):
+        released.wait(10)
+        return "too late"
+
+    monkeypatch.setattr(design_command, "input", unanswered, raising=False)
+    person = design_command.Person(tmp_path, mode="console", window=0.05, park_at=0)
+
+    async def ask():
+        try:
+            return await person.answer("Which database?", ["Postgres"])
+        finally:
+            released.set()
+
+    assert asyncio.run(ask()) == design_command.PARKED
+    assert person.parked
+    # Parked, so the question is asked again when the design resumes.
+    assert (tmp_path / design_command.PENDING_QUESTION).is_file()
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_workspace_pyproject_reads_the_same_on_either_branch(tmp_path, monkeypatch, python310):
+    import sys
+
+    from fi.alk.harness import _toml, credentials
+
+    if python310:
+        if _toml.tomllib is None:
+            pytest.skip("no TOML reader: Python 3.10 without tomli")
+        monkeypatch.setattr(credentials, "sys", _Python310Sys())
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "a"\n', encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) == {"project": {"name": "a"}}
+    pyproject.write_text("not = [toml", encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) is None
+
+
+def test_on_the_python310_branch_a_workspace_pyproject_without_a_toml_reader_reads_as_nothing(tmp_path, monkeypatch):
+    from fi.alk.harness import _toml, credentials
+
+    monkeypatch.setattr(credentials, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "a"\n', encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) is None
+
+
+def _ingress_evidence(tmp_path):
+    """A runtime whose command is a script the pyproject names, with the pyproject and the script as evidence."""
+    from types import SimpleNamespace
+
+    root = tmp_path.resolve()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "a"\n\n[project.scripts]\nserve-agent = "app:main"\n', encoding="utf-8"
+    )
+    (root / "app.py").write_text("def main():\n    pass\n", encoding="utf-8")
+    runtime = SimpleNamespace(command=["serve-agent"], workdir=".")
+    return root, runtime, [root / "pyproject.toml", root / "app.py"]
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_an_ingress_command_the_pyproject_names_is_accepted_on_either_branch(tmp_path, monkeypatch, python310):
+    import sys
+    from types import SimpleNamespace
+
+    from fi.alk.harness import _toml, runtime_repair
+
+    if python310:
+        if _toml.tomllib is None:
+            pytest.skip("no TOML reader: Python 3.10 without tomli")
+        monkeypatch.setattr(runtime_repair, "sys", _Python310Sys())
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    root, runtime, evidence = _ingress_evidence(tmp_path)
+    assert runtime_repair._validate_ingress_command(root, runtime, evidence) is None
+    with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+        runtime_repair._validate_ingress_command(
+            root, SimpleNamespace(command=["other-agent"], workdir="."), evidence
+        )
+
+
+def test_on_the_python310_branch_an_ingress_pyproject_without_a_toml_reader_is_named(tmp_path, monkeypatch):
+    from fi.alk.harness import _toml, runtime_repair
+
+    monkeypatch.setattr(runtime_repair, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    root, runtime, evidence = _ingress_evidence(tmp_path)
+    with pytest.raises(ValueError, match="Install tomli on Python 3.10"):
+        runtime_repair._validate_ingress_command(root, runtime, evidence)
